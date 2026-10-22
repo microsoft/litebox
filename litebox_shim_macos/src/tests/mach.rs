@@ -46,6 +46,20 @@ fn new_task() -> Task<Platform> {
     task(MacosShimBuilder::new(Platform::new()).build())
 }
 
+pub(super) fn guest_page(task: &Task<Platform>) -> usize {
+    let own = trap(task, mach_trap::TASK_SELF, &[]);
+    let mut address = 0usize;
+    assert_eq!(
+        kr(
+            task,
+            mach_trap::MACH_VM_ALLOCATE,
+            &[own, (&raw mut address) as usize, PAGE_SIZE, 1]
+        ),
+        KernReturn::SUCCESS
+    );
+    address
+}
+
 /// `mach_msg2` with a scalar buffer, as libsyscall packs it.
 #[expect(clippy::too_many_arguments)]
 fn msg2(
@@ -320,6 +334,53 @@ fn port_rights_follow_xnu_reference_rules() {
         ),
         KernReturn::SUCCESS
     );
+}
+
+/// Of two receivers racing for one message, one gets it and the other times out.
+#[test]
+fn racing_receivers_for_one_message_never_report_an_invalid_name() {
+    use crate::syscalls::mm::hook;
+    let task = new_task();
+    let port = construct(&task, mpo::INSERT_SEND_RIGHT);
+    assert_eq!(
+        simple_send(&task, msg_type::COPY_SEND, port, 0, 0),
+        msg_return::SUCCESS
+    );
+    let receive = |task: &Task<Platform>| receive_now(task, port, &mut [0u8; 256]);
+    let racer = task.new_sibling(0);
+    let (go, start) = std::sync::mpsc::channel::<()>();
+    let (report, held) = std::sync::mpsc::channel::<bool>();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let racer = scope.spawn(move || {
+            <Platform as litebox::platform::ThreadProvider>::run_test_thread(|| {
+                start.recv_timeout(BOUND).unwrap();
+                report.send(racer.global.ipc.try_lock().is_none()).unwrap();
+                let result = receive(&racer);
+                // Only a hook that let this racer run first waits for this.
+                let _ = finish.send(());
+                result
+            })
+        });
+        let mut go = Some(go);
+        task.global.mapping_hook.set(move |point| {
+            if point == hook::Point::MessageFound
+                && let Some(go) = go.take()
+            {
+                go.send(()).unwrap();
+                // A racer that can take the IPC lock may receive before this receiver resumes.
+                if !held.recv_timeout(BOUND).unwrap() {
+                    finished.recv_timeout(BOUND).unwrap();
+                }
+            }
+        });
+        let received = receive(&task);
+        task.global.mapping_hook.clear();
+        assert_eq!(
+            (received, racer.join().unwrap()),
+            (msg_return::SUCCESS, msg_return::RCV_TIMED_OUT)
+        );
+    });
 }
 
 #[test]

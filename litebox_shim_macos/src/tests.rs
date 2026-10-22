@@ -8,6 +8,7 @@ use crate::shared_cache::{
     SHARED_CACHE_MIN_ADDRESS, SharedCacheBacking, SharedCacheCodeRegion, SharedCacheInstallError,
     SharedCacheLayout, SharedCachePage, SharedCachePager, SharedCachePiece,
 };
+use crate::syscalls::mm::hook::Point;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
 use litebox::platform::{
     RawConstPointer as _,
@@ -16,18 +17,20 @@ use litebox::platform::{
 use litebox_common_linux::vmem::{CreatePagesFlags, VmFlags};
 use litebox_common_macos::VmProtection;
 use litebox_platform_macos_userland::MacosUserland as Platform;
+use std::sync::mpsc;
 
 mod mach;
 
+/// Bounds every wait on another thread, so a failing test fails instead of hanging.
+pub(crate) const BOUND: core::time::Duration = core::time::Duration::from_secs(10);
+
 pub(crate) fn task(shim: MacosShim<Platform>) -> Task<Platform> {
-    let thread = ThreadState::new(1u64 << 32, shim.global.platform);
-    Task {
-        global: shim.global,
-        files: shim.files,
-        params: TaskParams::default(),
-        process: Process(Arc::new(AtomicI32::new(-1))),
-        thread,
-    }
+    Task::new_main(
+        shim.global,
+        shim.files,
+        TaskParams::default(),
+        Process::new(),
+    )
 }
 
 #[test]
@@ -52,6 +55,269 @@ fn syscall_return_registers_and_carry() {
     ctx.regs[16] = litebox_common_macos::syscall::nr::GETPPID;
     task.handle_syscall_request(&mut ctx);
     assert_eq!(ctx.regs[0], 1);
+}
+
+/// Past a recorded exit, a syscall or a fault ends its thread without taking effect.
+#[test]
+fn shim_entries_after_a_recorded_exit_terminate_without_effect() {
+    let (program, base) = install_test_cache(0x179_0000_0000);
+    let (main, process, _) = program.into_parts();
+    let address = mach::guest_page(&main.task);
+    let page = base + 4 * PAGE_SIZE;
+    let faulting = MacosShimEntrypoints {
+        task: main.task.new_sibling(0),
+        _not_send: core::marker::PhantomData,
+    };
+    let (mut syscall, mut fault) = (PtRegs::default(), PtRegs::default());
+    assert_eq!(
+        main.task.continuation(&mut syscall),
+        ContinueOperation::Resume
+    );
+    assert_eq!(
+        faulting.task.continuation(&mut fault),
+        ContinueOperation::Resume
+    );
+    assert!(process.record_exit(0));
+    syscall.regs[16] = litebox_common_macos::syscall::nr::MUNMAP;
+    syscall.regs[..2].copy_from_slice(&[address, PAGE_SIZE]);
+    assert_eq!(main.syscall(&mut syscall), ContinueOperation::Terminate);
+    // A page-in pauses the other threads: none is left idle for it to wait on.
+    let global = Arc::clone(&main.task.global);
+    drop(main);
+    let info = litebox::shim::ExceptionInfo {
+        exception: litebox::shim::Exception::DATA_ABORT_LOWER_EL,
+        fault_address: page,
+        // A level 3 translation fault on a read.
+        esr: (0x24 << 26) | (1 << 25) | 0x07,
+        kernel_mode: false,
+        bus_error: false,
+    };
+    assert_eq!(
+        faulting.exception(&mut fault, &info),
+        ContinueOperation::Terminate
+    );
+    assert_eq!(syscall.regs[0], address);
+    assert!(global.mm.range_has_permissions(
+        address..address + PAGE_SIZE,
+        Permissions::READ | Permissions::WRITE
+    ));
+    let cache = global.shared_cache.lock();
+    assert!(cache.as_ref().unwrap().mapping_at(page).unwrap().paged);
+}
+
+/// Sends on each wake: the platform wakes a thread's registered waker when interrupting it.
+struct SendOnWake(mpsc::Sender<()>);
+
+impl std::task::Wake for SendOnWake {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+/// Runs `f(task)` on a thread the caller does not join, so a stuck pause fails after `BOUND`.
+fn on_thread<T: Send + 'static>(
+    task: Task<Platform>,
+    f: impl FnOnce(Task<Platform>) -> T + Send + 'static,
+) -> mpsc::Receiver<T> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        <Platform as litebox::platform::ThreadProvider>::run_test_thread(|| {
+            task.start_thread();
+            let _ = done.send(f(task));
+        });
+    });
+    result
+}
+
+/// Simulates guest execution, entered after `entering`, until a platform interrupt, then calls
+/// `interrupted`.
+pub(crate) fn spawn_guest_sibling<T: Send + 'static>(
+    task: &Task<Platform>,
+    entering: impl FnOnce(&Task<Platform>) + Send + 'static,
+    in_guest: mpsc::Sender<()>,
+    interrupted: impl FnOnce(MacosShimEntrypoints<Platform>, PtRegs) -> T + Send + 'static,
+) -> mpsc::Receiver<T> {
+    use litebox_platform::sync::WaitWakerProvider as _;
+
+    on_thread(task.new_sibling(0), move |task| {
+        let sibling = MacosShimEntrypoints {
+            task,
+            _not_send: core::marker::PhantomData,
+        };
+        let (interrupt, interrupt_received) = mpsc::channel();
+        let platform = sibling.task.global.platform;
+        platform.update_waker(Some(Arc::new(SendOnWake(interrupt)).into()));
+        entering(&sibling.task);
+        let mut ctx = PtRegs::default();
+        assert_eq!(
+            sibling.task.continuation(&mut ctx),
+            ContinueOperation::Resume
+        );
+        in_guest.send(()).unwrap();
+        let woken = interrupt_received.recv_timeout(BOUND).is_ok();
+        platform.update_waker(None);
+        assert!(woken, "the sibling running guest code was not interrupted");
+        interrupted(sibling, ctx)
+    })
+}
+
+/// Sends on `sender` each time `task`'s thread reaches `at`.
+fn send_at(task: &Task<Platform>, at: Point, sender: mpsc::Sender<()>) {
+    task.global.mapping_hook.set(move |point| {
+        if point == at {
+            let _ = sender.send(());
+        }
+    });
+}
+
+fn enter_guest(task: &Task<Platform>) -> ContinueOperation {
+    let entered = task.continuation(&mut PtRegs::default());
+    task.leave_guest();
+    entered
+}
+
+/// A page-in pauses siblings in the guest, in the shim, and admitted during the pause, which
+/// resume only once the whole page is in.
+#[test]
+fn page_in_pauses_siblings_wherever_they_are_and_admitted_during_it() {
+    use litebox_platform::sync::RawMutex as _;
+
+    let (program, base) = install_test_cache(0x177_0000_0000);
+    let task = program.into_parts().0.task;
+    let page = base + 4 * PAGE_SIZE;
+    let process = task.process.clone();
+    let (waiting, pauser_waiting) = mpsc::channel();
+    let (counted, siblings_counted) = mpsc::channel();
+    let (admitted, new_thread) = mpsc::channel();
+    let (entered, in_guest) = mpsc::channel();
+    let guest_counted = counted.clone();
+    let running = spawn_guest_sibling(
+        &task,
+        |_| {},
+        entered,
+        move |sibling, mut ctx| {
+            send_at(&sibling.task, Point::Paused, guest_counted);
+            let resumed = sibling.interrupt(&mut ctx);
+            sibling.task.leave_guest();
+            (resumed, read_guest(page, PAGE_SIZE))
+        },
+    );
+    in_guest.recv_timeout(BOUND).unwrap();
+    let creator = on_thread(task.new_sibling(0), move |creator| {
+        pauser_waiting.recv_timeout(BOUND).unwrap();
+        admitted.send(creator.new_sibling(0)).unwrap();
+        send_at(&creator, Point::Paused, counted);
+        (enter_guest(&creator), read_guest(page, PAGE_SIZE))
+    });
+    let pauser = on_thread(task, move |task| {
+        send_at(&task, Point::PauseWaiting, waiting);
+        task.page_in_shared_cache(page + 8)
+    });
+    let new_thread = new_thread.recv_timeout(BOUND).unwrap();
+    siblings_counted.recv_timeout(BOUND).unwrap();
+    siblings_counted.recv_timeout(BOUND).unwrap();
+    // The pauser and the new thread.
+    let unpaused = process.0.unpaused_threads.underlying_atomic();
+    assert_eq!(unpaused.load(core::sync::atomic::Ordering::SeqCst), 2);
+    let new_thread = on_thread(new_thread, move |task| {
+        (enter_guest(&task), read_guest(page, PAGE_SIZE))
+    });
+    assert_eq!(pauser.recv_timeout(BOUND), Ok(true));
+    for sibling in [running, creator, new_thread] {
+        let whole_page = Some(vec![0x77; PAGE_SIZE]);
+        assert_eq!(
+            sibling.recv_timeout(BOUND),
+            Ok((ContinueOperation::Resume, whole_page))
+        );
+    }
+}
+
+/// A sibling past its pause check is interrupted out of the guest, and a would-be pauser pauses
+/// until the pause ends, then pauses the others. A thread end or a process exit releases a
+/// pause; a thread paused at the exit then ends.
+#[test]
+fn pauses_reach_racing_threads_and_end_with_them() {
+    let first = task(MacosShimBuilder::new(Platform::new()).build());
+    let second = first.new_sibling(0);
+    let (checked, sibling_checked) = mpsc::channel();
+    let (waiting, first_waiting) = mpsc::channel();
+    let (go, start) = mpsc::channel();
+    let (ended, pause_ended) = mpsc::channel();
+    let (second_waiting, wait_for_second) = mpsc::channel();
+    let (entered, _in_guest) = mpsc::channel();
+    let racing = spawn_guest_sibling(
+        &first,
+        move |racing| {
+            let mut first_waiting = Some(first_waiting);
+            racing.global.mapping_hook.set(move |point| {
+                if point == Point::PauseChecked
+                    && let Some(first_waiting) = first_waiting.take()
+                {
+                    checked.send(()).unwrap();
+                    let _ = first_waiting.recv_timeout(BOUND);
+                    go.send(()).unwrap();
+                }
+            });
+        },
+        entered,
+        move |racing, mut ctx| {
+            let resumed = racing.interrupt(&mut ctx);
+            racing.task.leave_guest();
+            (resumed, pause_ended.try_recv().is_ok())
+        },
+    );
+    let second = on_thread(second, move |second| {
+        start.recv_timeout(BOUND).unwrap();
+        send_at(&second, Point::PauseWaiting, second_waiting);
+        drop(second.pause_other_threads());
+    });
+    sibling_checked.recv_timeout(BOUND).unwrap();
+    let first = on_thread(first, move |first| {
+        send_at(&first, Point::PauseWaiting, waiting);
+        let pause = first.pause_other_threads();
+        first.global.mapping_hook.clear();
+        ended.send(()).unwrap();
+        drop(pause);
+        wait_for_second.recv_timeout(BOUND).unwrap();
+        enter_guest(&first)
+    });
+    assert_eq!(
+        racing.recv_timeout(BOUND),
+        Ok((ContinueOperation::Resume, true))
+    );
+    assert_eq!(second.recv_timeout(BOUND), Ok(()));
+    assert_eq!(first.recv_timeout(BOUND), Ok(ContinueOperation::Resume));
+
+    let pauser = task(MacosShimBuilder::new(Platform::new()).build());
+    let (ending, exiting) = (pauser.new_sibling(0), pauser.new_sibling(0));
+    let (end, end_thread) = mpsc::channel::<()>();
+    let (exit, exit_process) = mpsc::channel::<()>();
+    let (waiting, pauser_waiting) = mpsc::channel();
+    let ending = on_thread(ending, move |ending| {
+        let ended = end_thread.recv_timeout(BOUND).is_ok();
+        drop(ending);
+        ended
+    });
+    let exiting = on_thread(exiting, move |exiting| {
+        exit_process.recv_timeout(BOUND).unwrap();
+        exiting.exit_process(7);
+        exiting.continuation(&mut PtRegs::default())
+    });
+    let completed = on_thread(pauser, move |pauser| {
+        send_at(&pauser, Point::PauseWaiting, waiting);
+        let _pause = pauser.pause_other_threads();
+        pauser.process.exit_status()
+    });
+    pauser_waiting.recv_timeout(BOUND).unwrap();
+    end.send(()).unwrap();
+    assert_eq!(ending.recv_timeout(BOUND), Ok(true));
+    pauser_waiting.recv_timeout(BOUND).unwrap();
+    exit.send(()).unwrap();
+    assert_eq!(completed.recv_timeout(BOUND), Ok(Some(7)));
+    assert_eq!(
+        exiting.recv_timeout(BOUND),
+        Ok(ContinueOperation::Terminate)
+    );
 }
 
 #[test]
@@ -796,6 +1062,40 @@ fn shared_cache_page_in_uses_the_recorded_protection() {
     assert!(task.page_in_shared_cache(page.start));
     assert_eq!(read_guest(page.start, 1).unwrap(), [0x77]);
     assert!(!guest_flags(task, page.start).contains(VmFlags::VM_WRITE));
+}
+
+/// A fault that raced a page-in is retried unless it needs access the page lacks.
+#[test]
+fn shared_cache_fault_after_a_concurrent_page_in_is_retried() {
+    /// ESR of a data abort from EL0 (EC 0x24, IL set) with this DFSC.
+    const fn data_abort(dfsc: u64) -> u64 {
+        (0x24 << 26) | (1 << 25) | dfsc
+    }
+    /// A level 3 translation fault on a read.
+    const READ_TRANSLATION: u64 = data_abort(0x07);
+    /// A level 3 permission fault on a write (WnR).
+    const WRITE_PERMISSION: u64 = data_abort(0x0f) | (1 << 6);
+    /// Cache maintenance (CM) reports WnR even for operations that only read.
+    const CM_TRANSLATION: u64 = data_abort(0x07) | (1 << 8) | (1 << 6);
+    const CM_PERMISSION: u64 = data_abort(0x0f) | (1 << 8) | (1 << 6);
+    let (program, base) = install_test_cache(0x176_0000_0000);
+    let task = &program.entrypoints.task;
+    let page = base + 4 * PAGE_SIZE;
+    assert!(
+        !task.shared_cache_fault_resolved(page, READ_TRANSLATION),
+        "not supplied yet"
+    );
+    assert_eq!(
+        task.sys_mprotect(page, PAGE_SIZE, VmProtection::READ),
+        Ok(())
+    );
+    // Model two faults taken before either thread supplies the page.
+    assert!(task.page_in_shared_cache(page + 8));
+    assert!(!task.page_in_shared_cache(page + 16));
+    assert!(task.shared_cache_fault_resolved(page + 16, READ_TRANSLATION));
+    assert!(!task.shared_cache_fault_resolved(page + 16, WRITE_PERMISSION));
+    assert!(task.shared_cache_fault_resolved(page + 16, CM_TRANSLATION));
+    assert!(!task.shared_cache_fault_resolved(page + 16, CM_PERMISSION));
 }
 
 #[test]

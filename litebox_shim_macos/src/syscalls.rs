@@ -21,6 +21,7 @@ pub(crate) mod mig;
 pub(crate) mod misc;
 pub(crate) mod mm;
 pub(crate) mod process;
+pub(crate) mod thread;
 
 /// The only sysctl nodes the shim exposes: read-only system identity that
 /// any sandboxed process can read, which the guest's own OS components
@@ -46,7 +47,7 @@ pub struct HostSysctl {
 
 impl<P: ShimPlatform> Task<P> {
     pub(crate) fn sys_exit(&self, status: i32) {
-        self.process.exit(status & 0xff);
+        self.exit_process(status & 0xff);
     }
 
     pub(crate) fn sys_getpid(&self) -> i32 {

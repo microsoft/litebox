@@ -681,8 +681,8 @@ impl<P: ShimPlatform> Task<P> {
             return KernReturn::SUCCESS;
         }
         drop(ipc);
-        // Only another thread could signal it: wait until interrupted, which
-        // aborts the wait.
+        // TODO: a signal wakes no waiter, so the wait lasts until an interrupt aborts it.
+        self.log_unsupported_once("waking a blocked semaphore_wait", 0, format_args!(""));
         let _ = self.wait_cx().sleep();
         KernReturn::ABORTED
     }
