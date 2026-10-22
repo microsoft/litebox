@@ -911,4 +911,5 @@ mod c {
     c_test!(pthread_cond);
     c_test!(semaphore);
     c_test!(sleep);
+    c_test!(mach_msg);
 }

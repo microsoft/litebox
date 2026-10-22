@@ -14,7 +14,7 @@
 //! (XNU's `thread_go` with a wait result), so a later destroy or timeout cannot change it.
 
 use crate::{ShimPlatform, Task, ThreadId};
-use alloc::{collections::VecDeque, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use litebox::event::wait::{WaitError, Waker};
 
 /// What a [`WaitQueue`] holds for each queued thread.
@@ -48,6 +48,20 @@ impl<P: ShimPlatform> QueueEntry for Waiter<P> {
     }
 }
 
+impl<E: ?Sized + QueueEntry> QueueEntry for Box<E> {
+    fn thread(&self) -> ThreadId {
+        E::thread(self)
+    }
+
+    fn is_waiting(&self) -> bool {
+        E::is_waiting(self)
+    }
+
+    fn wake(&self) {
+        E::wake(self);
+    }
+}
+
 /// As a wait until `deadline` finds it.
 fn deadline_passed<P: ShimPlatform>(platform: &P, deadline: Option<P::Instant>) -> bool {
     use litebox_platform::time::Instant as _;
@@ -63,12 +77,24 @@ pub(crate) struct WaitQueue<E> {
     fifo: bool,
 }
 
+/// A [`Waiter`] with its platform type erased, for Mach port queues.
+pub(crate) type PortWaitQueue = WaitQueue<Box<dyn QueueEntry + Send>>;
+
 impl<E> Default for WaitQueue<E> {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
             fifo: true,
         }
+    }
+}
+
+impl<E> core::fmt::Debug for WaitQueue<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WaitQueue")
+            .field("waiters", &self.entries.len())
+            .field("fifo", &self.fifo)
+            .finish()
     }
 }
 
@@ -97,6 +123,34 @@ impl<E: QueueEntry> WaitQueue<E> {
     pub(crate) fn wake_one(&mut self) -> Option<E> {
         let index = self.entries.iter().position(QueueEntry::is_waiting)?;
         let entry = self.entries.remove(index).expect("just found");
+        self.trim();
+        entry.wake();
+        Some(entry)
+    }
+
+    /// [`WaitQueue::wake_one`] until a thread `takes` the wakeup: dequeues and wakes the first
+    /// waiting thread that does and returns it, after the waiting threads before it, which go to
+    /// `passed`. Wakes none if no waiting thread takes it.
+    pub(crate) fn wake_through(
+        &mut self,
+        takes: impl Fn(&E) -> bool,
+        mut passed: impl FnMut(&E),
+    ) -> Option<E> {
+        let found = self
+            .entries
+            .iter()
+            .position(|entry| entry.is_waiting() && takes(entry))?;
+        let entry = self.entries.remove(found).expect("just found");
+        let mut index = 0;
+        self.entries.retain(|before| {
+            index += 1;
+            if index > found || !before.is_waiting() {
+                return true;
+            }
+            before.wake();
+            passed(before);
+            false
+        });
         self.trim();
         entry.wake();
         Some(entry)
@@ -244,6 +298,13 @@ impl<P: ShimPlatform> Task<P> {
             self.global.waited_deadlines.lock().push(deadline);
         }
         self.wait_cx().with_deadline(deadline)
+    }
+
+    pub(crate) fn msg_deadline(&self, milliseconds: u32) -> P::Instant {
+        use litebox_platform::time::Instant as _;
+        let now = self.global.platform.now();
+        now.checked_add(core::time::Duration::from_millis(u64::from(milliseconds)))
+            .unwrap_or(now)
     }
 
     /// `None`, a wait without a deadline, if `timeout` from now overflows the clock.
