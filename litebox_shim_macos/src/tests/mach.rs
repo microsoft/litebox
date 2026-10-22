@@ -1457,7 +1457,10 @@ fn destroyed_ports_and_released_names_are_reclaimed() {
     let task = new_task();
     let own = u32::try_from(trap(&task, mach_trap::TASK_SELF, &[])).unwrap();
     let reply = u32::try_from(trap(&task, mach_trap::MACH_REPLY_PORT, &[])).unwrap();
-    let counts = || task.global.ipc.lock().live_counts();
+    let counts = || {
+        let semaphores = task.global.semaphores.lock().live_count();
+        (task.global.ipc.lock().live_counts(), semaphores)
+    };
     let cycle = || {
         let port = trap(&task, mach_trap::MACH_REPLY_PORT, &[]);
         assert_eq!(
@@ -1478,6 +1481,23 @@ fn destroyed_ports_and_released_names_are_reclaimed() {
         }));
         let destroyed = mig_call_on(&task, reply, own, 3419, &destroy, true);
         assert_eq!(word(&destroyed, 32), 0);
+        // Releasing the last send right reclaims a semaphore that was never destroyed, also
+        // after it moved into its own name and then to the next name of its index.
+        let created = mig_call_on(&task, reply, own, 3418, &ndr(&[0, 0]), false);
+        let semaphore = word(&created, 28);
+        let renamed = (semaphore & !0xff) | (semaphore + 0x10) & 0xff;
+        for (name, disposition, result) in [
+            (semaphore, msg_type::MOVE_SEND, KernReturn::SUCCESS),
+            (renamed, msg_type::COPY_SEND, KernReturn::FAILURE),
+            (renamed, msg_type::MOVE_SEND, KernReturn::SUCCESS),
+        ] {
+            assert_eq!(insert_right(&task, name, semaphore, disposition), result);
+        }
+        let released = [own as usize, renamed as usize];
+        assert_eq!(
+            kr(&task, mach_trap::MACH_PORT_DEALLOCATE, &released),
+            KernReturn::SUCCESS
+        );
         port
     };
     let first = cycle();
@@ -1490,28 +1510,68 @@ fn destroyed_ports_and_released_names_are_reclaimed() {
     assert_eq!(cycle() & !0xff, first & !0xff);
 }
 
+/// `semaphore_create` accepts exactly the user policies; `SYNC_POLICY_LIFO` wakes the last waiter
+/// first.
 #[test]
 fn semaphore_create_accepts_exactly_the_user_policies() {
+    use super::sync::{await_waits, spawn_sibling};
     let task = new_task();
     let own = u32::try_from(trap(&task, mach_trap::TASK_SELF, &[])).unwrap();
-    for (policy, accepted) in [
-        (0, true),
-        (1, false),
-        (2, true),
-        (3, false),
-        (4, true),
-        (6, true),
-        (8, false),
+    let seconds: usize = BOUND.as_secs().try_into().unwrap();
+    let mut waits = 0;
+    // The policy and, if accepted, which of two waiters queued in order a signal wakes.
+    for (policy, first) in [
+        (0, Some(0)),
+        (1, None),
+        (2, Some(1)),
+        (3, None),
+        (4, Some(0)),
+        (6, Some(1)),
+        (8, None),
     ] {
         let reply = mig_call(&task, own, 3418, &ndr(&[policy, 0]), false);
         let complex = header_of(&reply).bits & msgh_bits::COMPLEX != 0;
-        assert_eq!(complex, accepted, "policy {policy}");
-        if !accepted {
+        assert_eq!(complex, first.is_some(), "policy {policy}");
+        let Some(first) = first else {
             assert_eq!(
                 word(&reply, 32),
                 KernReturn::INVALID_ARGUMENT.raw().cast_unsigned()
             );
-        }
+            continue;
+        };
+        let semaphore = word(&reply, 28) as usize;
+        let signal = || kr(&task, mach_trap::SEMAPHORE_SIGNAL, &[semaphore]);
+        std::thread::scope(|scope| {
+            let waiters = [0; 2].map(|_| {
+                let waiter = spawn_sibling(scope, task.new_sibling(0), move |waiter| {
+                    kr(
+                        waiter,
+                        mach_trap::SEMAPHORE_TIMEDWAIT,
+                        &[semaphore, seconds, 0],
+                    )
+                });
+                waits += 1;
+                await_waits(&task, waits);
+                waiter
+            });
+            assert_eq!(signal(), KernReturn::SUCCESS);
+            let start = std::time::Instant::now();
+            let woken = loop {
+                if let Some(woken) = waiters
+                    .iter()
+                    .position(std::thread::ScopedJoinHandle::is_finished)
+                {
+                    break woken;
+                }
+                assert!(start.elapsed() < BOUND, "no waiter woke");
+                std::thread::yield_now();
+            };
+            assert_eq!(woken, first, "policy {policy}");
+            assert_eq!(signal(), KernReturn::SUCCESS);
+            for waiter in waiters {
+                assert_eq!(waiter.join().unwrap(), KernReturn::SUCCESS);
+            }
+        });
     }
 }
 

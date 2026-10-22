@@ -133,12 +133,6 @@ impl<P: ShimPlatform> Task<P> {
         let Some(registration) = *self.global.pthread_registration.lock() else {
             return Err(Errno::EINVAL);
         };
-        // TODO: caller-supplied stacks; libpthread joins such a thread through
-        // __semwait_signal_nocancel. Any error but EMFILE makes pthread_create fail with EAGAIN.
-        if stack != pthread {
-            self.log_unsupported_once("bsdthread_create(custom stack)", 0, format_args!(""));
-            return Err(Errno::ENOTSUP);
-        }
         let tsd_base = if registration.tsd_offset == 0 {
             0
         } else {
@@ -238,16 +232,19 @@ impl<P: ShimPlatform> Task<P> {
         let mut port = port;
         // pthread_shims.c: port names end in 0x3 and ulocks are aligned, so any other value is
         // a join ulock, woken once the thread has left the task; the port name lives until then.
-        let semaphore = MachPortName(sema_or_ulock.trunc());
+        let mut semaphore = MachPortName(sema_or_ulock.trunc());
         if sema_or_ulock != 0 && sema_or_ulock != (semaphore.0 | 0x3) as usize {
             self.thread.join_ulock.set(Some((sema_or_ulock, port)));
+            semaphore = MachPortName::NULL;
             port = MachPortName::NULL;
         }
-        // TODO: signal the semaphore libpthread passes for a thread on a caller-supplied
-        // stack, which bsdthread_create refuses.
         if stack != 0 && size != 0 {
             // TODO: XNU keeps the main thread's stack mapped, made reusable and inaccessible.
             let _ = self.mach_vm_deallocate(stack, size);
+        }
+        if semaphore != MachPortName::NULL {
+            // semaphore_signal_internal_trap.
+            let _ = self.sys_semaphore_signal(semaphore);
         }
         if port != MachPortName::NULL {
             let _ = self.global.ipc.lock().deallocate(port.0);

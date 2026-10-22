@@ -752,7 +752,7 @@ impl<P: ShimPlatform> Task<P> {
             state: KweState::InWait,
             lockseq: lockseq & PTHRW_COUNT_MASK,
             count: 1,
-            blocked: Some(self.new_waiter()),
+            blocked: Some(self.new_waiter(deadline)),
         };
         if let Err(error) = table.kwq(key).insert(kwe, firstfit) {
             return (table, Blocking::Refused(error));

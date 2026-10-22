@@ -5,14 +5,23 @@
 //!
 //! A queue lives under its subsystem's lock: a thread enqueues itself under it, then sleeps
 //! without it until a waker dequeues it under the same lock.
+//!
+//! A wait that times out leaves its queue (`clear_wait_internal`): wakers pass by a waiter whose
+//! deadline has passed, on the clock its wait checks, and the waiter withdraws itself. A waiter
+//! dequeued before its deadline was woken, however its wait ends.
+//!
+//! A queue whose wakeups carry a result records it in [`WaitEnds`] as it dequeues the waiter
+//! (XNU's `thread_go` with a wait result), so a later destroy or timeout cannot change it.
 
 use crate::{ShimPlatform, Task, ThreadId};
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 use litebox::event::wait::{WaitError, Waker};
 
 /// What a [`WaitQueue`] holds for each queued thread.
 pub(crate) trait QueueEntry {
     fn thread(&self) -> ThreadId;
+    /// Whether the thread still waits: its deadline has not passed.
+    fn is_waiting(&self) -> bool;
     /// Callers hold the queue owner's lock and have dequeued the entry.
     fn wake(&self);
 }
@@ -21,6 +30,8 @@ pub(crate) trait QueueEntry {
 pub(crate) struct Waiter<P: ShimPlatform> {
     thread: ThreadId,
     waker: Waker<P>,
+    platform: &'static P,
+    deadline: Option<P::Instant>,
 }
 
 impl<P: ShimPlatform> QueueEntry for Waiter<P> {
@@ -28,52 +39,93 @@ impl<P: ShimPlatform> QueueEntry for Waiter<P> {
         self.thread
     }
 
+    fn is_waiting(&self) -> bool {
+        !deadline_passed(self.platform, self.deadline)
+    }
+
     fn wake(&self) {
         self.waker.wake();
     }
 }
 
-/// FIFO: XNU orders by priority, and every guest thread shares one priority band. A thread
-/// waits on at most one queue at a time, so its ID names its entry.
+/// As a wait until `deadline` finds it.
+fn deadline_passed<P: ShimPlatform>(platform: &P, deadline: Option<P::Instant>) -> bool {
+    use litebox_platform::time::Instant as _;
+    deadline.is_some_and(|deadline| deadline.checked_duration_since(&platform.now()).is_none())
+}
+
+/// FIFO, or LIFO with `SYNC_POLICY_REVERSED`: XNU orders by priority, and every guest thread
+/// shares one priority band. A thread waits on at most one queue at a time, so its ID names
+/// its entry.
 pub(crate) struct WaitQueue<E> {
     entries: VecDeque<E>,
+    /// `waitq_fifo`; otherwise a thread queues at the head.
+    fifo: bool,
 }
 
 impl<E> Default for WaitQueue<E> {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
+            fifo: true,
         }
     }
 }
 
 impl<E: QueueEntry> WaitQueue<E> {
+    pub(crate) fn lifo() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            fifo: false,
+        }
+    }
+
+    /// `waitq_thread_insert`.
     pub(crate) fn push(&mut self, entry: E) {
-        self.entries.push_back(entry);
+        if self.fifo {
+            self.entries.push_back(entry);
+        } else {
+            self.entries.push_front(entry);
+        }
     }
 
     pub(crate) fn contains(&self, thread: ThreadId) -> bool {
         self.entries.iter().any(|entry| entry.thread() == thread)
     }
 
-    /// `waitq_wakeup64_identify`.
-    pub(crate) fn wake_one(&mut self) -> Option<ThreadId> {
-        let entry = self.entries.pop_front()?;
+    /// `waitq_wakeup64_identify`: dequeues and wakes the first waiting thread.
+    pub(crate) fn wake_one(&mut self) -> Option<E> {
+        let index = self.entries.iter().position(QueueEntry::is_waiting)?;
+        let entry = self.entries.remove(index).expect("just found");
+        self.trim();
         entry.wake();
-        Some(entry.thread())
+        Some(entry)
     }
 
-    pub(crate) fn wake_all(&mut self) {
-        for entry in self.entries.drain(..) {
+    /// `waitq_wakeup64_all`: dequeues and wakes every waiting thread, passing each to `woken`.
+    pub(crate) fn wake_all(&mut self, mut woken: impl FnMut(&E)) {
+        self.entries.retain(|entry| {
+            if !entry.is_waiting() {
+                return true;
+            }
             entry.wake();
-        }
+            woken(entry);
+            false
+        });
+        self.trim();
     }
 
     /// `waitq_wakeup64_thread`.
     pub(crate) fn wake_thread(&mut self, thread: ThreadId) -> bool {
-        let Some(entry) = self.remove(thread) else {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.thread() == thread && entry.is_waiting())
+        else {
             return false;
         };
+        let entry = self.entries.remove(index).expect("just found");
+        self.trim();
         entry.wake();
         true
     }
@@ -88,7 +140,53 @@ impl<E: QueueEntry> WaitQueue<E> {
             .entries
             .iter()
             .position(|entry| entry.thread() == thread)?;
-        self.entries.remove(index)
+        let entry = self.entries.remove(index);
+        self.trim();
+        entry
+    }
+
+    /// Releases capacity once at most a quarter is used, keeping twice the remaining entries,
+    /// at least four; an emptied queue holds none.
+    fn trim(&mut self) {
+        let length = self.entries.len();
+        if length == 0 {
+            self.entries = VecDeque::new();
+        } else if length <= self.entries.capacity() / 4 {
+            self.entries.shrink_to((2 * length).max(4));
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+}
+
+/// The ends wakers recorded for dequeued waiters that have not returned yet.
+pub(crate) struct WaitEnds<T> {
+    ends: Vec<(ThreadId, T)>,
+}
+
+impl<T> Default for WaitEnds<T> {
+    fn default() -> Self {
+        Self { ends: Vec::new() }
+    }
+}
+
+impl<T> WaitEnds<T> {
+    /// Under the lock the waiter was dequeued under.
+    pub(crate) fn record(&mut self, thread: ThreadId, end: T) {
+        debug_assert!(!self.contains(thread), "a wait ends once");
+        self.ends.push((thread, end));
+    }
+
+    pub(crate) fn contains(&self, thread: ThreadId) -> bool {
+        self.ends.iter().any(|&(id, _)| id == thread)
+    }
+
+    pub(crate) fn take(&mut self, thread: ThreadId) -> Option<T> {
+        let index = self.ends.iter().position(|&(id, _)| id == thread)?;
+        Some(self.ends.swap_remove(index).1)
     }
 }
 
@@ -102,25 +200,31 @@ pub(crate) enum WaitResult {
 }
 
 impl<P: ShimPlatform> Task<P> {
-    /// Enqueue under the queue owner's lock.
-    pub(crate) fn new_waiter(&self) -> Waiter<P> {
+    /// Enqueue under the queue owner's lock, with the deadline the wait will have.
+    pub(crate) fn new_waiter(&self, deadline: Option<P::Instant>) -> Waiter<P> {
         Waiter {
             thread: self.thread.guest.id,
             waker: self.wait_cx().waker().clone(),
+            platform: self.global.platform,
+            deadline,
         }
     }
 
-    /// Call without the queue owner's lock. `queued` takes that lock and finds the waiter still
-    /// queued; a queue gone with its last waiter counts as dequeued. Unless
-    /// [`WaitResult::Awakened`], the caller retakes the lock and [`WaitQueue::withdraw`]s the
-    /// waiter.
+    /// Call without the queue owner's lock. `waiting` takes that lock and finds the wait not
+    /// ended: no end recorded in the queue's [`WaitEnds`], or without one, the waiter still
+    /// queued. The caller then retakes the lock: a recorded end, or a dequeue by a waker, wins
+    /// over the result returned here; otherwise the caller [`WaitQueue::withdraw`]s the waiter.
     pub(crate) fn wait_for_wakeup(
         &self,
         deadline: Option<P::Instant>,
-        mut queued: impl FnMut() -> bool,
+        mut waiting: impl FnMut() -> bool,
     ) -> WaitResult {
-        let cx = self.guest_wait_cx(deadline);
-        match cx.wait_until(|| !queued()) {
+        let result = self.guest_wait_cx(deadline).wait_until(|| !waiting());
+        #[cfg(all(test, target_os = "macos"))]
+        self.global
+            .mapping_hook
+            .reach(crate::syscalls::mm::hook::Point::GuestWaited);
+        match result {
             Ok(()) => WaitResult::Awakened,
             Err(WaitError::TimedOut) => WaitResult::TimedOut,
             Err(WaitError::Interrupted) => WaitResult::Interrupted,

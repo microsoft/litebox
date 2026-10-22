@@ -38,10 +38,8 @@ pub(crate) enum KernelObject {
     Host,
     /// `SYSTEM_CLOCK` (`REALTIME_CLOCK`) or `CALENDAR_CLOCK`.
     Clock(mig::ClockId),
-    Semaphore {
-        policy: i32,
-        count: i32,
-    },
+    /// A semaphore of [`super::semaphore::SemaphoreTable`].
+    Semaphore(super::semaphore::SemaphoreId),
 }
 
 #[derive(Debug)]
@@ -286,6 +284,11 @@ pub(crate) struct IpcSpace {
     /// Messages whose rights are still to be released (XNU's
     /// `ipc_kmsg_delayed_destroy` queue); drained by [`IpcSpace::reap`].
     doomed: VecDeque<Message>,
+    /// Send rights outside names, by port ([`IpcSpace::add_send`]).
+    transit_sends: BTreeMap<PortId, u32>,
+    /// Semaphores whose ports [`IpcSpace::check_senders`] reclaimed, for
+    /// [`super::semaphore::SemaphoreTable::destroy`].
+    reclaimed_semaphores: Vec<super::semaphore::SemaphoreId>,
 }
 
 /// The low byte of a name on the first use of its index: XNU's generation
@@ -407,6 +410,44 @@ impl IpcSpace {
         }
     }
 
+    /// A send right to `port` is made or leaves a name (`ip_srights_inc`). Send rights outside
+    /// names are in messages (being sent, queued, or served by the kernel) and in task special
+    /// ports; each is consumed once through [`IpcSpace::drop_send`].
+    fn add_send(&mut self, port: PortId) {
+        if self.port_is_active(port) {
+            *self.transit_sends.entry(port).or_default() += 1;
+        }
+    }
+
+    /// A send right outside names is consumed or named (`ip_srights_dec`).
+    fn drop_send(&mut self, port: PortId) {
+        if let Some(count) = self.transit_sends.get_mut(&port) {
+            *count -= 1;
+            if *count == 0 {
+                self.transit_sends.remove(&port);
+            }
+        } else {
+            debug_assert!(!self.port_is_active(port), "every send right was counted");
+        }
+        self.check_senders(port);
+    }
+
+    /// `semaphore_no_senders`: a semaphore port without send rights is reclaimed.
+    fn check_senders(&mut self, port: PortId) {
+        if let Some(KernelObject::Semaphore(id)) = self.kernel_object(port)
+            && !self.transit_sends.contains_key(&port)
+            && self.names_of(port).next().is_none()
+        {
+            self.ports.remove(&port);
+            self.reclaimed_semaphores.push(id);
+        }
+    }
+
+    /// Semaphores reclaimed since the last call.
+    pub(crate) fn take_reclaimed_semaphores(&mut self) -> Vec<super::semaphore::SemaphoreId> {
+        core::mem::take(&mut self.reclaimed_semaphores)
+    }
+
     /// The port of a singleton kernel object, or a new semaphore port.
     fn kernel_port(&mut self, object: KernelObject) -> Result<PortId, KernReturn> {
         let slot = match object {
@@ -421,7 +462,7 @@ impl IpcSpace {
                 self.clocks.push((id, port));
                 return Ok(port);
             }
-            KernelObject::Semaphore { .. } => return self.new_port(PortKind::Kernel(object)),
+            KernelObject::Semaphore(_) => return self.new_port(PortKind::Kernel(object)),
         };
         if let Some(port) = *slot {
             return Ok(port);
@@ -451,12 +492,19 @@ impl IpcSpace {
 
     /// A copy of the send right stashed as special port `which`
     /// (`ipc_port_copy_send`); a dead port reads as a dead name.
-    pub(crate) fn special_port(&self, which: i32) -> Option<Right> {
-        match self.special_ports.get(&which)? {
-            Right::Send(port) if self.port_is_active(*port) => Some(Right::Send(*port)),
+    pub(crate) fn special_port(&mut self, which: i32) -> Option<Right> {
+        match *self.special_ports.get(&which)? {
+            Right::Send(port) if self.port_is_active(port) => {
+                self.add_send(port);
+                Some(Right::Send(port))
+            }
             Right::Send(_) | Right::Dead => Some(Right::Dead),
             Right::SendOnce(_) | Right::Receive(_) => None,
         }
+    }
+
+    pub(crate) fn has_special_port(&self, which: i32) -> bool {
+        self.special_ports.contains_key(&which)
     }
 
     pub(crate) fn kernel_object(&self, port: PortId) -> Option<KernelObject> {
@@ -465,16 +513,6 @@ impl IpcSpace {
                 kind: PortKind::Kernel(object),
             }) => Some(*object),
             _ => None,
-        }
-    }
-
-    pub(crate) fn set_kernel_object(&mut self, port: PortId, object: KernelObject) {
-        if let Some(Port {
-            kind: PortKind::Kernel(current),
-            ..
-        }) = self.ports.get_mut(&port)
-        {
-            *current = object;
         }
     }
 
@@ -564,7 +602,11 @@ impl IpcSpace {
         };
         let (port, kind, urefs) = match right {
             Right::Dead => return MACH_PORT_DEAD,
-            Right::Send(port) => return self.copyout_send(port),
+            Right::Send(port) => {
+                let name = self.copyout_send(port);
+                self.drop_send(port);
+                return name;
+            }
             Right::SendOnce(port) => {
                 if !self.port_is_active(port) {
                     return MACH_PORT_DEAD;
@@ -607,6 +649,9 @@ impl IpcSpace {
             .names_of(port)
             .find(|name| self.entries[name].kind.contains(EntryType::RECEIVE));
         if let Some(name) = receiver {
+            if let Right::Send(port) = destination {
+                self.drop_send(port);
+            }
             return name;
         }
         // The receive right moved away before copyout: a send-once right
@@ -618,7 +663,9 @@ impl IpcSpace {
     /// A send right to a kernel object, like `task_self_trap` and friends.
     /// Only a new semaphore can fail, when the port budget is exhausted.
     pub(crate) fn kernel_send_right(&mut self, object: KernelObject) -> Result<Right, KernReturn> {
-        self.kernel_port(object).map(Right::Send)
+        let port = self.kernel_port(object)?;
+        self.add_send(port);
+        Ok(Right::Send(port))
     }
 
     /// `convert_thread_to_port`.
@@ -663,9 +710,8 @@ impl IpcSpace {
         })
     }
 
-    /// Destroy a receive right or a kernel object (`semaphore_destroy`): the
-    /// port dies, queued messages are destroyed, and other names for it
-    /// become dead names.
+    /// Destroy a receive right or a thread's port: the port dies, queued
+    /// messages are destroyed, and other names for it become dead names.
     pub(crate) fn destroy_port(&mut self, port: PortId) {
         self.kill_port(port);
         self.reap();
@@ -684,6 +730,7 @@ impl IpcSpace {
                 self.doomed.push_back(message);
             }
         }
+        self.transit_sends.remove(&port);
         self.kill_names(port);
     }
 
@@ -721,7 +768,8 @@ impl IpcSpace {
     /// [`IpcSpace::reap`].
     fn release_right(&mut self, right: Right) {
         match right {
-            Right::Send(_) | Right::Dead => {}
+            Right::Send(port) => self.drop_send(port),
+            Right::Dead => {}
             Right::Receive(port) => self.kill_port(port),
             Right::SendOnce(port) => {
                 // MACH_NOTIFY_SEND_ONCE: delivered only to guest ports. One
@@ -768,6 +816,9 @@ impl IpcSpace {
             }
             _ => EnqueueError::Dead,
         };
+        if let Right::Send(port) = message.destination {
+            self.drop_send(port);
+        }
         message.destination = Right::Dead;
         self.doomed.push_back(message);
         Err(error)
@@ -841,6 +892,7 @@ impl IpcSpace {
                 }
                 let port = entry.port.expect("receive rights name a port");
                 Ok(if disposition == msg_type::MAKE_SEND {
+                    self.add_send(port);
                     Right::Send(port)
                 } else {
                     Right::SendOnce(port)
@@ -857,6 +909,7 @@ impl IpcSpace {
                     return Err(KernReturn::INVALID_RIGHT);
                 }
                 let port = entry.port.expect("send rights name a port");
+                self.add_send(port);
                 if disposition == msg_type::MOVE_SEND {
                     self.drop_urefs(name, 1);
                 }
@@ -987,6 +1040,8 @@ impl IpcSpace {
                 .filter(|entry| entry.kind.contains(EntryType::SEND) && entry.urefs >= moves)
                 .ok_or(msg_return::SEND_INVALID_DEST)?;
             let port = entry.port.expect("send rights name a port");
+            self.add_send(port);
+            self.add_send(port);
             if moves != 0 {
                 self.drop_urefs(dest_name, moves);
             }
@@ -1000,7 +1055,7 @@ impl IpcSpace {
             let Ok(reply) = self.copyin(reply_name, reply_type) else {
                 // The reply was checked, so only a copyin of the destination
                 // could have invalidated it: undo that copyin.
-                self.restore_entry(dest_name, saved_dest);
+                self.restore_entry(dest_name, saved_dest, Some(destination));
                 return Err(msg_return::SEND_INVALID_REPLY);
             };
             Some(reply)
@@ -1012,13 +1067,15 @@ impl IpcSpace {
         Ok((destination, reply))
     }
 
-    /// Undo a copyin from `name` by restoring its entry as saved before it.
-    /// The rights the copyin produced are dropped without being released.
-    fn restore_entry(&mut self, name: u32, saved: Option<Entry>) {
-        let Some(saved) = saved else {
-            return;
-        };
-        self.insert_name(name, saved);
+    /// Undo a copyin from `name` of `right` by restoring its entry as saved
+    /// before it. The right is dropped without being released.
+    fn restore_entry(&mut self, name: u32, saved: Option<Entry>, right: Option<Right>) {
+        if let Some(saved) = saved {
+            self.insert_name(name, saved);
+        }
+        if let Some(Right::Send(port)) = right {
+            self.drop_send(port);
+        }
     }
 
     /// `ipc_right_copyin_check_reply`: whether `copyin(name, disposition)`
@@ -1057,8 +1114,12 @@ impl IpcSpace {
         entry.urefs -= count;
         if entry.urefs == 0 {
             entry.kind.remove(EntryType::SEND | EntryType::DEAD_NAME);
+            let port = entry.port;
             if entry.kind.is_empty() {
                 self.free_name(name);
+            }
+            if let Some(port) = port {
+                self.check_senders(port);
             }
         }
     }
@@ -1075,6 +1136,26 @@ impl IpcSpace {
         }
         let port = entry.port?;
         Some((port, self.kernel_object(port)?))
+    }
+
+    /// `port_name_to_semaphore`.
+    pub(crate) fn semaphore_for_name(
+        &mut self,
+        name: MachPortName,
+    ) -> Result<super::semaphore::SemaphoreId, KernReturn> {
+        if !port_name_is_valid(name.0) {
+            return Err(KernReturn::INVALID_NAME);
+        }
+        // A right to a dead port is a dead name, which names no object.
+        let entry = self.check(name.0).ok_or(KernReturn::INVALID_NAME)?;
+        let port = entry.port.ok_or(KernReturn::INVALID_NAME)?;
+        if !entry.kind.contains(EntryType::SEND) {
+            return Err(KernReturn::INVALID_RIGHT);
+        }
+        match self.kernel_object(port) {
+            Some(KernelObject::Semaphore(id)) => Ok(id),
+            _ => Err(KernReturn::INVALID_CAPABILITY),
+        }
     }
 
     fn is_task_name(&mut self, name: MachPortName) -> bool {
@@ -1257,7 +1338,7 @@ impl IpcSpace {
     /// (`ipc_entry_alloc_name`), then the port's other name for its send and
     /// receive rights (`ipc_right_reverse`; never for a send-once right,
     /// which always takes an unused name). On failure the caller still owns
-    /// `right`.
+    /// `right`; on success a send right leaves transit.
     fn copyout_name(&mut self, name: u32, right: Right) -> KernReturn {
         if !port_name_is_valid(name) {
             return KernReturn::INVALID_VALUE;
@@ -1294,7 +1375,17 @@ impl IpcSpace {
             // The port's send-and-receive name, or an unused one.
             Some(_) | None => {}
         }
-        let Some(entry) = self.entries.get_mut(&name) else {
+        if let Some(entry) = self.entries.get_mut(&name) {
+            // ipc_right_copyout_any_send / ipc_right_copyout_recv: merge into
+            // the port's send-and-receive name.
+            if kind == EntryType::SEND && entry.kind.contains(EntryType::SEND) {
+                // Pegged at the maximum like XNU.
+                entry.urefs = (entry.urefs + 1).min(MACH_PORT_UREFS_MAX);
+            } else {
+                entry.kind |= kind;
+                entry.urefs += urefs;
+            }
+        } else {
             self.insert_name(
                 name,
                 Entry {
@@ -1303,16 +1394,9 @@ impl IpcSpace {
                     urefs,
                 },
             );
-            return KernReturn::SUCCESS;
-        };
-        // ipc_right_copyout_any_send / ipc_right_copyout_recv: merge into
-        // the port's send-and-receive name.
-        if kind == EntryType::SEND && entry.kind.contains(EntryType::SEND) {
-            // Pegged at the maximum like XNU.
-            entry.urefs = (entry.urefs + 1).min(MACH_PORT_UREFS_MAX);
-        } else {
-            entry.kind |= kind;
-            entry.urefs += urefs;
+        }
+        if kind == EntryType::SEND {
+            self.drop_send(port);
         }
         KernReturn::SUCCESS
     }
@@ -1728,8 +1812,8 @@ impl<P: ShimPlatform> Task<P> {
             ipc.copyin_header(dest_name, dest_type, reply_name, reply_type)?;
         let Some(port) = destination.port() else {
             // Unreachable: a dead destination was rejected above.
-            ipc.restore_entry(reply_name, saved_reply);
-            ipc.restore_entry(dest_name, saved_dest);
+            ipc.restore_entry(reply_name, saved_reply, reply);
+            ipc.restore_entry(dest_name, saved_dest, Some(destination));
             return Err(msg_return::SEND_INVALID_DEST);
         };
         // ipc_mqueue_send: if the message cannot queue, the sender gets its
@@ -1741,8 +1825,8 @@ impl<P: ShimPlatform> Task<P> {
         let payload = payload_charge(body.len(), descriptor_count as usize);
         let space = ipc.queue_space(port, payload, send_once);
         if !matches!(space, QueueSpace::Available) {
-            ipc.restore_entry(reply_name, saved_reply);
-            ipc.restore_entry(dest_name, saved_dest);
+            ipc.restore_entry(reply_name, saved_reply, reply);
+            ipc.restore_entry(dest_name, saved_dest, Some(destination));
         }
         match space {
             QueueSpace::Available => {}
@@ -2223,14 +2307,7 @@ mod tests {
             space.allocate_receive(MACH_PORT_QLIMIT_DEFAULT, 0),
             Err(KernReturn::RESOURCE_SHORTAGE)
         );
-        assert!(
-            space
-                .kernel_send_right(KernelObject::Semaphore {
-                    policy: 0,
-                    count: 0
-                })
-                .is_err()
-        );
+        assert!(space.kernel_send_right(KernelObject::Semaphore(0)).is_err());
         // Singleton kernel objects do not count against the budget.
         assert!(space.kernel_send_right(KernelObject::Task).is_ok());
     }

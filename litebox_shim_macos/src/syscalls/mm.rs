@@ -97,6 +97,11 @@ pub(crate) mod hook {
         MessageFound,
         /// A guest wait has its deadline and any waiter queued, not waited yet.
         GuestWaiting,
+        /// A guest wait queued by its caller ended; the queue owner's lock is not taken again
+        /// yet.
+        GuestWaited,
+        /// A semaphore trap found its semaphores and holds the table, not operated yet.
+        SemaphoreFound,
         /// A blocked psynch call's wait ended; the table is not locked again yet.
         PsynchWaited,
     }

@@ -191,6 +191,7 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 pthread_registration: Mutex::new(None),
                 ulocks: Mutex::new(syscalls::ulock::UlockTable::default()),
                 psynch: Mutex::new(syscalls::psynch::PsynchTable::default()),
+                semaphores: Mutex::new(syscalls::semaphore::SemaphoreTable::default()),
                 #[cfg(all(test, target_os = "macos"))]
                 mapping_hook: syscalls::mm::hook::Slot::default(),
                 #[cfg(all(test, target_os = "macos"))]
@@ -384,9 +385,10 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 /// 4. `macho_trampolines`, then `shared_cache`, then `shared_cache_reservation`;
 ///    `maximum_protections`, only under `macho_mappings`;
 /// 5. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
-/// 6. leaves: `ipc` (taken under `ulocks` to resolve an owner), `ProcessState::threads`,
-///    `restartable_ranges`, `pthread_registration`, `reported_unsupported`,
-///    `reported_syscalls`, and each [`GuestThread`]'s `interrupt`.
+/// 6. `ipc` (taken under `ulocks` to resolve an owner), then `semaphores` (a semaphore trap
+///    locks the table before it releases `ipc`);
+/// 7. leaves: `ProcessState::threads`, `restartable_ranges`, `pthread_registration`,
+///    `reported_unsupported`, `reported_syscalls`, and each [`GuestThread`]'s `interrupt`.
 ///
 /// Under any of these a thread may wake another (platform wait-state locks). Exit and a
 /// pause copy threads out of the registry and lock each `interrupt` without it.
@@ -415,6 +417,7 @@ struct GlobalState<P: ShimPlatform> {
     pthread_registration: Mutex<P, Option<syscalls::thread::PthreadRegistration>>,
     ulocks: Mutex<P, syscalls::ulock::UlockTable<P>>,
     psynch: Mutex<P, syscalls::psynch::PsynchTable<P>>,
+    semaphores: Mutex<P, syscalls::semaphore::SemaphoreTable<P>>,
     /// Test hook run at each [`syscalls::mm::hook::Point`] on the thread that set it.
     #[cfg(all(test, target_os = "macos"))]
     mapping_hook: syscalls::mm::hook::Slot,
@@ -775,6 +778,13 @@ impl<P: ShimPlatform> Task<P> {
             } => self
                 .sys_sigprocmask(how, mask, old_mask)
                 .to_syscall_result(),
+            SyscallRequest::SemwaitSignal {
+                semaphore,
+                signal,
+                timeout,
+            } => self
+                .sys_semwait_signal(semaphore, signal, timeout)
+                .to_syscall_result(),
             SyscallRequest::BsdthreadRegister {
                 threadstart,
                 pthread_size,
@@ -1033,8 +1043,8 @@ impl<P: ShimPlatform> Task<P> {
             SyscallRequest::SemaphoreSignal { semaphore } => {
                 Ok(self.sys_semaphore_signal(semaphore).into())
             }
-            SyscallRequest::SemaphoreWait { semaphore } => {
-                Ok(self.sys_semaphore_wait(semaphore).into())
+            SyscallRequest::SemaphoreWait { semaphore, timeout } => {
+                Ok(self.sys_semaphore_wait(semaphore, timeout).into())
             }
             SyscallRequest::SharedRegionCheckNp { start_address } => self
                 .sys_shared_region_check_np(start_address)

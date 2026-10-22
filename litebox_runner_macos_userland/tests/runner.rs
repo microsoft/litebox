@@ -909,4 +909,6 @@ mod c {
     c_test!(stdout_lock);
     c_test!(pthread_mutex);
     c_test!(pthread_cond);
+    c_test!(semaphore);
+    c_test!(sleep);
 }
