@@ -329,4 +329,19 @@ impl<P: ShimPlatform> Task<P> {
         }
         Ok(())
     }
+
+    /// `ulock_wake(UL_UNFAIR_LOCK | ULF_WAKE_ALL | ULF_WAKE_ALLOW_NON_OWNER)`
+    /// on behalf of a terminated thread (`uthread_joiner_wake`).
+    pub(crate) fn ulock_wake_all_unfair(&self, address: usize) {
+        if address == 0 {
+            return;
+        }
+        let _ = self.ulock_wake_address(
+            address,
+            UlockOpcode::UnfairLock,
+            UlockFlags::WAKE_ALL | UlockFlags::WAKE_ALLOW_NON_OWNER,
+            None,
+            true,
+        );
+    }
 }

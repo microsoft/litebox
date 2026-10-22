@@ -18,7 +18,7 @@ use litebox_common_macos::{
 use std::time::Instant;
 
 pub(super) const UL_COMPARE_AND_WAIT: usize = 1;
-const UL_UNFAIR_LOCK: usize = 2;
+pub(super) const UL_UNFAIR_LOCK: usize = 2;
 const UL_UNFAIR_LOCK64_SHARED: usize = 4;
 const UL_COMPARE_AND_WAIT64: usize = 5;
 pub(super) const ULF_WAKE_ALL: usize = 0x100;
@@ -27,10 +27,10 @@ const ULF_WAKE_ALLOW_NON_OWNER: usize = 0x400;
 const ULF_WAIT_WORKQ_DATA_CONTENTION: usize = 0x1_0000;
 const ULF_WAIT_CANCEL_POINT: usize = 0x2_0000;
 const ULF_WAIT_ADAPTIVE_SPIN: usize = 0x4_0000;
-pub(super) const ULF_NO_ERRNO: usize = 0x100_0000;
+const ULF_NO_ERRNO: usize = 0x100_0000;
 const ULF_DEADLINE: usize = 0x200_0000;
 /// [`BOUND`] in microseconds, as `ulock_wait` takes it.
-const BOUND_US: usize = 10_000_000;
+pub(super) const BOUND_US: usize = 10_000_000;
 
 pub(super) fn ulock_wait(
     task: &Task<Platform>,
@@ -70,19 +70,19 @@ pub(super) fn ulock_wake(
 }
 
 /// A name for `thread`'s port in its task's space, like the TSD slot holds.
-fn port_of(task: &Task<Platform>, thread: &Task<Platform>) -> usize {
+pub(super) fn port_of(task: &Task<Platform>, thread: &Task<Platform>) -> usize {
     task.global
         .ipc
         .lock()
         .copyout_send(thread.thread.guest.port) as usize
 }
 
-fn errno(error: Errno) -> Result<usize, usize> {
+pub(super) fn errno(error: Errno) -> Result<usize, usize> {
     Err(error.raw())
 }
 
 /// A `ULF_NO_ERRNO` error result: the negated errno, sign-extended.
-pub(super) fn negative(error: Errno) -> usize {
+fn negative(error: Errno) -> usize {
     (-(error as isize)).cast_unsigned()
 }
 

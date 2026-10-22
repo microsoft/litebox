@@ -1087,7 +1087,7 @@ impl IpcSpace {
     }
 
     /// `mach_port_deallocate`.
-    fn deallocate(&mut self, name: u32) -> KernReturn {
+    pub(crate) fn deallocate(&mut self, name: u32) -> KernReturn {
         if !port_name_is_valid(name) {
             return KernReturn::SUCCESS;
         }

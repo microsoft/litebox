@@ -12,11 +12,13 @@
 //! (`thread_terminate_self` -> `proc_exit`).
 
 use crate::{
-    GlobalState, GuestThread, Process, ShimPlatform, Task, ThreadState, syscalls::file::FilesState,
+    GlobalState, GuestThread, MacosShimEntrypoints, Process, ShimPlatform, Task, ThreadId,
+    ThreadState, syscalls::file::FilesState,
 };
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use litebox::sync::Mutex;
+use litebox_common_linux::PtRegs;
 use litebox_common_macos::TaskParams;
 use litebox_platform::sync::RawMutex as _;
 
@@ -38,22 +40,29 @@ impl<P: ShimPlatform> Task<P> {
     }
 
     /// A new thread of `self`'s process, inheriting the creator's signal
-    /// mask, whose TSD base is `tsd_base`.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn new_sibling(&self, tsd_base: usize) -> Self {
+    /// mask. It starts with the TSD base `tsd_base`. `None` when the process
+    /// has `TASK_THREADMAX` threads.
+    pub(crate) fn try_new_sibling(&self, tsd_base: usize) -> Option<Self> {
         let task = Self::new_thread(
             Arc::clone(&self.global),
             Arc::clone(&self.files),
             self.params,
             self.process.clone(),
             Some(&self.thread.guest),
-        )
-        .expect("below task_threadmax");
+        )?;
+        task.thread.start.set(Some(tsd_base));
         task.thread
             .guest
             .tsd_base
             .store(tsd_base, Ordering::Relaxed);
-        task
+        Some(task)
+    }
+
+    /// [`Self::try_new_sibling`] below the thread limit.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn new_sibling(&self, tsd_base: usize) -> Self {
+        self.try_new_sibling(tsd_base)
+            .expect("below task_threadmax")
     }
 
     /// A thread of `process`, created by `creator`; `None` creates the
@@ -82,7 +91,10 @@ impl<P: ShimPlatform> Task<P> {
         let guest = Arc::new(GuestThread {
             id,
             port,
+            is_main: creator.is_none(),
             signal_mask: AtomicU32::new(0),
+            no_signals: AtomicBool::new(false),
+            qos: Mutex::new(crate::syscalls::thread::THREAD_QOS_UNSPECIFIED),
             tsd_base: AtomicUsize::new(0),
             interrupt: Mutex::new(None),
             reset_pcs: AtomicBool::new(false),
@@ -106,6 +118,9 @@ impl<P: ShimPlatform> Task<P> {
         let thread = ThreadState {
             guest,
             wait_state: litebox::event::wait::WaitState::new(global.platform),
+            start: core::cell::Cell::new(None),
+            terminated: core::cell::Cell::new(false),
+            user_join: core::cell::Cell::new(None),
         };
         Some(Self {
             global,
@@ -115,6 +130,11 @@ impl<P: ShimPlatform> Task<P> {
             thread,
             _live: live,
         })
+    }
+
+    /// The guest thread `id` of this process, if it has not terminated.
+    pub(crate) fn guest_thread(&self, id: ThreadId) -> Option<Arc<GuestThread<P>>> {
+        self.process.0.threads.lock().get(&id).cloned()
     }
 
     /// Visit every live guest thread of this process.
@@ -150,9 +170,26 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    /// The thread's first shim entry: make it interruptible.
+    /// The thread's first shim entry: make it interruptible and install the
+    /// state `bsdthread_create` gave it.
     pub(crate) fn start_thread(&self) {
         *self.thread.guest.interrupt.lock() = Some(self.thread.wait_state.thread_handle());
+        if let Some(tsd_base) = self.thread.start.take() {
+            use litebox::platform::ArchSpecificRegister;
+            let platform = self.global.platform;
+            // thread_create gives a thread zeroed floating-point state.
+            litebox::platform::GuestVectorStateProvider::set_guest_vector_state(
+                platform,
+                &litebox_common_linux::GuestVectorState::default(),
+            );
+            if platform
+                .set_arch_specific_register(&ArchSpecificRegister::TpidrroEl0, tsd_base)
+                .is_err()
+            {
+                litebox_util_log::error!("cannot set a new guest thread's TSD base");
+                self.exit_process(128 + litebox_common_macos::SIGSEGV);
+            }
+        }
     }
 }
 
@@ -160,18 +197,30 @@ impl<P: ShimPlatform> Drop for Task<P> {
     fn drop(&mut self) {
         let guest = &self.thread.guest;
         // thread_terminate_self, then thread_deallocate_complete: the thread
-        // leaves the task and the port dies.
+        // leaves the task; a user join is published and its joiners woken
+        // while the port still names the thread (pthread_shims.c
+        // bsdthread_terminate), then the saved port name is released
+        // (uthread_joiner_wake) and the port dies.
+        // A host signal recorded after `continuation`'s drain, before the
+        // platform blocks forwarded signals again, still ends the process.
+        if self.thread.terminated.get() {
+            self.take_host_signal();
+        }
         self.process.0.threads.lock().remove(&guest.id);
         *guest.interrupt.lock() = None;
         // The thread leaves the guest for good (`synchronize_restartable_ranges`).
         guest.in_guest.store(false, Ordering::SeqCst);
         self.acknowledge_reset_pcs();
+        if let Some((address, port)) = self.thread.user_join.take() {
+            self.wake_user_joiner(address, port);
+            let _ = self.global.ipc.lock().deallocate(port);
+        }
         self.global.ipc.lock().thread_port_died(guest.port);
     }
 }
 
-/// Counts a thread among its process's live threads from admission until
-/// dropped.
+/// Counts a thread among its process's live threads, which
+/// [`Process::wait_for_exit`] waits for, from admission until dropped.
 pub(crate) struct LiveThread<P: ShimPlatform>(Process<P>);
 
 impl<P: ShimPlatform> Drop for LiveThread<P> {
@@ -191,5 +240,19 @@ impl<P: ShimPlatform> Drop for LiveThread<P> {
         if last {
             process.0.live_threads.wake_all();
         }
+    }
+}
+
+/// A thread created by `bsdthread_create`, handed to the platform to run.
+pub(crate) struct NewThread<P: ShimPlatform>(pub(crate) Task<P>);
+
+impl<P: ShimPlatform> litebox::shim::InitThread for NewThread<P> {
+    type ExecutionContext = PtRegs;
+
+    fn init(self: Box<Self>) -> Box<dyn litebox::shim::EnterShim<ExecutionContext = PtRegs>> {
+        Box::new(MacosShimEntrypoints {
+            task: self.0,
+            _not_send: core::marker::PhantomData,
+        })
     }
 }
