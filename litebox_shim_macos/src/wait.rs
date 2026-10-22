@@ -132,6 +132,13 @@ impl<P: ShimPlatform> Task<P> {
         &self,
         deadline: Option<P::Instant>,
     ) -> litebox::event::wait::WaitContext<'_, P> {
+        #[cfg(all(test, target_os = "macos"))]
+        {
+            self.global
+                .mapping_hook
+                .reach(crate::syscalls::mm::hook::Point::GuestWaiting);
+            self.global.waited_deadlines.lock().push(deadline);
+        }
         self.wait_cx().with_deadline(deadline)
     }
 

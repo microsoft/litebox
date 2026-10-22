@@ -20,6 +20,7 @@ use litebox_platform_macos_userland::MacosUserland as Platform;
 use std::sync::mpsc;
 
 mod mach;
+mod psynch;
 mod restartable;
 mod thread;
 mod ulock;

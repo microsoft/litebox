@@ -21,9 +21,6 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 /// `PTHREAD_FEATURE_SUPPORTED` without the workqueue features (KEVENT, WORKLOOP,
 /// COOPERATIVE_WORKQ), which are not emulated. The guest is not JIT-entitled.
 pub(crate) const PTHREAD_FEATURE_SUPPORTED: u32 = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x4000_0000;
-/// `_PTHREAD_REG_DEFAULT_USE_ULOCK` (kern_internal.h).
-const PTHREAD_REG_DEFAULT_USE_ULOCK: u32 = 0x100;
-const PTHREAD_MUTEX_POLICY_FIRSTFIT_NP: u32 = 3;
 const MAX_PTHREAD_SIZE: i32 = 64 * 1024;
 
 /// `struct _pthread_registration_data` (libpthread `kern/kern_internal.h`).
@@ -115,10 +112,8 @@ impl<P: ShimPlatform> Task<P> {
             // without main-thread QoS; without a hint libpthread keeps its own.
             registration.main_qos = 0;
             registration.stack_addr_hint = 0;
-            // First-fit with ulocks (the pthread_mutex_default_policy boot-arg); psynch is not
-            // emulated. 0 keeps libpthread's psynch default (`_pthread_mutex_global_init`).
-            registration.mutex_default_policy =
-                PTHREAD_REG_DEFAULT_USE_ULOCK | PTHREAD_MUTEX_POLICY_FIRSTFIT_NP;
+            // XNU's default kern.pthread_mutex_default_policy: mutexes contend through psynch.
+            registration.mutex_default_policy = 0;
             UserPtrMut::<u8>::from_usize(data)
                 .copy_from_slice::<P>(0, &registration.as_bytes()[..copy_size])
                 .ok_or(Errno::EINVAL)?;
