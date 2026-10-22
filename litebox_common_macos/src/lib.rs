@@ -63,10 +63,14 @@ impl From<KernReturn> for usize {
 }
 
 /// Darwin's sleep-adjusted absolute clock interface.
-pub trait MachClock {
+pub trait MachClock: litebox_platform::time::TimeProvider {
     fn mach_absolute_time(&self) -> u64;
     fn mach_timebase_info(&self) -> syscall::MachTimebaseInfo;
     fn mach_wait_until(&self, deadline: u64) -> KernReturn;
+    /// The [`TimeProvider::now`](litebox_platform::time::TimeProvider::now) instant at which
+    /// `mach_absolute_time` reads `mach_time`, computed without reading either clock. `None`
+    /// if the instant type cannot hold it.
+    fn instant_at_mach_time(&self, mach_time: u64) -> Option<Self::Instant>;
 }
 
 impl From<KernReturn> for litebox::platform::page_mgmt::AllocationError {

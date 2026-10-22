@@ -23,6 +23,7 @@ pub(crate) mod mm;
 pub(crate) mod process;
 pub(crate) mod restartable;
 pub(crate) mod thread;
+pub(crate) mod ulock;
 
 /// The only sysctl nodes the shim exposes: read-only system identity that
 /// any sandboxed process can read, which the guest's own OS components

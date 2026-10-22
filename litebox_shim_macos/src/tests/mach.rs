@@ -30,7 +30,7 @@ fn kr(task: &Task<Platform>, number: u32, args: &[usize]) -> KernReturn {
     KernReturn::from_raw(i32::try_from(trap(task, number, args)).unwrap())
 }
 
-fn bsd(task: &Task<Platform>, number: usize, args: &[usize]) -> Result<usize, usize> {
+pub(super) fn bsd(task: &Task<Platform>, number: usize, args: &[usize]) -> Result<usize, usize> {
     let mut ctx = PtRegs::default();
     ctx.regs[16] = number;
     ctx.regs[..args.len()].copy_from_slice(args);

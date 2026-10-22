@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use super::mach::{mig_call, ndr, new_task, trap, word};
+use super::mach::{bsd, guest_page, mig_call, ndr, new_task, trap, word};
+use super::ulock::{BOUND_US, UL_COMPARE_AND_WAIT, ULF_WAKE_ALL, await_waiters, ulock_wait};
 use super::*;
 use litebox::utils::TruncateExt as _;
-use litebox_common_macos::syscall::mach_trap;
+use litebox_common_macos::syscall::{mach_trap, nr};
 use std::sync::mpsc;
 
 const RANGE: usize = 0x1_0000;
@@ -36,12 +37,22 @@ fn resume_at(task: &Task<Platform>, pc: usize) -> usize {
     ctx.pc
 }
 
-/// Each sibling, in the guest or in the shim, resumes at the recovery address once; a
-/// synchronize overlapping it fails with `KERN_ALREADY_WAITING` (`task_rr_in_flight`).
+/// Each sibling, in the guest, in the shim or blocked in a wait (which goes on), resumes at the
+/// recovery address once; a synchronize overlapping it fails with `KERN_ALREADY_WAITING`
+/// (`task_rr_in_flight`).
 #[test]
 fn synchronize_resets_each_siblings_pc_once() {
     let task = new_task();
     assert_eq!(register(&task), KernReturn::SUCCESS);
+    let lock = guest_page(&task);
+    let blocked = |pc| {
+        on_thread(task.new_sibling(0), move |sibling| {
+            let waited = ulock_wait(&sibling, UL_COMPARE_AND_WAIT, lock, 0, BOUND_US).is_ok();
+            (waited, resume_at(&sibling, pc))
+        })
+    };
+    let (inside, outside) = (blocked(INSIDE), blocked(RANGE + 0x40));
+    await_waiters(&task, lock, 2);
     let (entered, in_guest) = mpsc::channel();
     let (waiting, synchronizer_waiting) = mpsc::channel();
     let running = spawn_guest_sibling(
@@ -64,6 +75,8 @@ fn synchronize_resets_each_siblings_pc_once() {
         send_at(&task, Point::PauseWaiting, waiting);
         let synchronized = synchronize(&task);
         task.global.mapping_hook.clear();
+        let wake_all = [UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, lock, 0];
+        assert_eq!(bsd(&task, nr::ULOCK_WAKE, &wake_all), Ok(0));
         (synchronized, resume_at(&task, INSIDE))
     });
     assert_eq!(
@@ -75,4 +88,6 @@ fn synchronize_resets_each_siblings_pc_once() {
         in_shim.recv_timeout(BOUND),
         Ok((KernReturn::ALREADY_WAITING, RECOVERY))
     );
+    assert_eq!(inside.recv_timeout(BOUND), Ok((true, RECOVERY)));
+    assert_eq!(outside.recv_timeout(BOUND), Ok((true, RANGE + 0x40)));
 }
