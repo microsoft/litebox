@@ -21,7 +21,7 @@
 extern crate alloc;
 
 use alloc::{collections::BTreeMap, ffi::CString, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
 use litebox::{
     LiteBox,
@@ -163,7 +163,8 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 shared_cache: Mutex::new(None),
                 host_sysctls: self.host_sysctls,
                 ipc: Mutex::new(syscalls::mach_ipc::IpcSpace::default()),
-                restartable_ranges: Mutex::new(None),
+                restartable_ranges: Mutex::new(syscalls::restartable::RestartableRanges::default()),
+                restartable_ranges_registered: AtomicBool::new(false),
                 reported_unsupported: Mutex::new(alloc::collections::BTreeSet::new()),
                 reported_syscalls: Mutex::new(ReportedSyscalls::default()),
                 next_thread_id: AtomicU64::new(FIRST_THREAD_ID),
@@ -358,8 +359,9 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 ///
 /// Under any of these a thread may wake another, which takes the platform's
 /// per-thread wait-state locks; `interrupt` also takes the platform's thread
-/// identity and waker locks. Code that visits other threads (exit) copies
-/// them out of the registry and locks each `interrupt` without it.
+/// identity and waker locks. Code that visits other threads (exit, a
+/// restartable-ranges synchronize) copies them out of the registry and locks
+/// each `interrupt` without it.
 struct GlobalState<P: ShimPlatform> {
     platform: &'static P,
     litebox: Arc<LiteBox<P>>,
@@ -373,8 +375,10 @@ struct GlobalState<P: ShimPlatform> {
     shared_cache: Mutex<P, Option<shared_cache::SharedCacheState>>,
     host_sysctls: Vec<HostSysctl>,
     ipc: Mutex<P, syscalls::mach_ipc::IpcSpace>,
-    /// `task_restartable_ranges_register` state.
-    restartable_ranges: Mutex<P, Option<Vec<syscalls::mig::RestartableRange>>>,
+    restartable_ranges: Mutex<P, syscalls::restartable::RestartableRanges<P>>,
+    /// Whether `restartable_ranges` has ranges; set before the task has a
+    /// second thread, so every later thread sees it.
+    restartable_ranges_registered: AtomicBool,
     /// `(feature, id)` pairs [`Task::log_unsupported_once`] logged.
     reported_unsupported: Mutex<P, alloc::collections::BTreeSet<(&'static str, i64)>>,
     reported_syscalls: Mutex<P, ReportedSyscalls>,
@@ -459,6 +463,16 @@ struct GuestThread<P: ShimPlatform> {
     /// Interrupts the thread's waits or guest execution; set when the thread
     /// first enters the shim.
     interrupt: Mutex<P, Option<litebox::event::wait::ThreadHandle<P>>>,
+    /// `AST_RESET_PCS`: a restartable-ranges synchronize marked the thread,
+    /// which resets its PC before it next returns to the guest.
+    reset_pcs: AtomicBool,
+    /// `trr_ipi_ack_pending`: the synchronizer waits until the thread,
+    /// interrupted in the guest, has left it.
+    reset_pcs_ack: AtomicBool,
+    /// Set from before the thread's PC-reset check on entering the guest
+    /// until it leaves the guest or terminates; a synchronize waits only for
+    /// a thread it sees set.
+    in_guest: AtomicBool,
 }
 
 /// A guest thread's own state, used only by that thread.
@@ -925,6 +939,8 @@ impl<P: ShimPlatform> Task<P> {
     /// The thread entered the shim from guest code.
     fn leave_guest(&self) {
         self.thread.wait_state.finish_running_guest();
+        self.thread.guest.in_guest.store(false, Ordering::SeqCst);
+        self.acknowledge_reset_pcs();
     }
 
     /// Whether the thread resumes the guest. Arms interruption of guest
@@ -936,11 +952,19 @@ impl<P: ShimPlatform> Task<P> {
             return ContinueOperation::Terminate;
         }
         let resume = self.thread.wait_state.prepare_to_run_guest(|| {
+            self.thread.guest.in_guest.store(true, Ordering::SeqCst);
+            #[cfg(all(test, target_os = "macos"))]
+            self.global
+                .mapping_hook
+                .reach(syscalls::mm::hook::Point::EnteringGuest);
+            self.reset_pcs(ctx);
             !self.take_host_signal() && self.process.exit_status().is_none()
         });
         if resume {
             ContinueOperation::Resume
         } else {
+            self.thread.guest.in_guest.store(false, Ordering::SeqCst);
+            self.acknowledge_reset_pcs();
             ContinueOperation::Terminate
         }
     }

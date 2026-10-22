@@ -42,6 +42,7 @@ impl KernReturn {
     pub const INVALID_CAPABILITY: Self = Self(20);
     pub const RIGHT_EXISTS: Self = Self(21);
     pub const INVALID_HOST: Self = Self(22);
+    pub const ALREADY_WAITING: Self = Self(30);
     pub const NOT_SUPPORTED: Self = Self(46);
     pub const OPERATION_TIMED_OUT: Self = Self(49);
     pub const DENIED: Self = Self(53);

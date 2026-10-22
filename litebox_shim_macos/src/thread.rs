@@ -15,7 +15,7 @@ use crate::{
     GlobalState, GuestThread, Process, ShimPlatform, Task, ThreadState, syscalls::file::FilesState,
 };
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use litebox::sync::Mutex;
 use litebox_common_macos::TaskParams;
 use litebox_platform::sync::RawMutex as _;
@@ -85,6 +85,9 @@ impl<P: ShimPlatform> Task<P> {
             signal_mask: AtomicU32::new(0),
             tsd_base: AtomicUsize::new(0),
             interrupt: Mutex::new(None),
+            reset_pcs: AtomicBool::new(false),
+            reset_pcs_ack: AtomicBool::new(false),
+            in_guest: AtomicBool::new(false),
         });
         // uthread_init: the creator's mask is copied and the thread linked
         // into the process under the proc lock that sigprocmask's
@@ -160,6 +163,9 @@ impl<P: ShimPlatform> Drop for Task<P> {
         // leaves the task and the port dies.
         self.process.0.threads.lock().remove(&guest.id);
         *guest.interrupt.lock() = None;
+        // The thread leaves the guest for good (`synchronize_restartable_ranges`).
+        guest.in_guest.store(false, Ordering::SeqCst);
+        self.acknowledge_reset_pcs();
         self.global.ipc.lock().thread_port_died(guest.port);
     }
 }

@@ -21,6 +21,7 @@ pub(crate) mod mig;
 pub(crate) mod misc;
 pub(crate) mod mm;
 pub(crate) mod process;
+pub(crate) mod restartable;
 pub(crate) mod thread;
 
 /// The only sysctl nodes the shim exposes: read-only system identity that

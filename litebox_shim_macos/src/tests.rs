@@ -18,6 +18,7 @@ use litebox_common_macos::VmProtection;
 use litebox_platform_macos_userland::MacosUserland as Platform;
 
 mod mach;
+mod restartable;
 
 /// Bounds every wait a test expects another thread to end, so a failing
 /// test fails instead of hanging.

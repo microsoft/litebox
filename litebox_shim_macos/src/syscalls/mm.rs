@@ -101,6 +101,11 @@ pub(crate) mod hook {
         /// A Mach message receive found a message on its port and has not
         /// dequeued it yet.
         MessageFound,
+        /// A thread resuming the guest set `in_guest` and has not checked
+        /// for a PC reset yet.
+        EnteringGuest,
+        /// A synchronize found an acknowledgement it waits for still pending.
+        SynchronizeWaiting,
     }
 
     type Hook = Box<dyn FnMut(Point) + Send>;
