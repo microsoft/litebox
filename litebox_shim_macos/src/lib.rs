@@ -12,8 +12,10 @@
 //! messages between its ports queue in the shim, and its kernel objects
 //! (task, thread, host, clocks, semaphores) are served by a typed MIG server.
 //! No host Mach right is ever exposed to or used on behalf of the guest.
-//! Networking, threads and signal delivery are not implemented yet; calls
-//! the shim does not implement fail closed with XNU's error, logged once.
+//!
+//! Each guest thread runs on its own host thread. Networking, workqueue (GCD) threads and
+//! signal delivery are not implemented; unimplemented calls fail closed with XNU's error,
+//! logged once.
 
 #![no_std]
 #![cfg(target_arch = "aarch64")]
@@ -169,6 +171,7 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 reported_unsupported: Mutex::new(alloc::collections::BTreeSet::new()),
                 reported_syscalls: Mutex::new(ReportedSyscalls::default()),
                 next_thread_id: AtomicU64::new(FIRST_THREAD_ID),
+                pthread_registration: Mutex::new(None),
                 ulocks: Mutex::new(syscalls::ulock::UlockTable::default()),
                 #[cfg(all(test, target_os = "macos"))]
                 mapping_hook: syscalls::mm::hook::Slot::default(),
@@ -302,6 +305,18 @@ impl<P: ShimPlatform> Process<P> {
         (status >= 0).then_some(status)
     }
 
+    pub fn wait_for_exit(&self) -> Option<i32> {
+        use litebox_platform::sync::RawMutex as _;
+        let live = &self.0.live_threads;
+        loop {
+            let count = live.underlying_atomic().load(Ordering::Acquire);
+            if count == 0 {
+                return self.exit_status();
+            }
+            let _ = live.block(count);
+        }
+    }
+
     fn record_exit(&self, status: i32) -> bool {
         self.0
             .exit_status
@@ -313,7 +328,7 @@ impl<P: ShimPlatform> Process<P> {
 struct ProcessState<P: ShimPlatform> {
     /// -1 until the process exits.
     exit_status: AtomicI32,
-    /// Guest threads whose `Task` exists; changed only under `threads`.
+    /// Guest threads that have not left the task; changed only under `threads`.
     live_threads: P::RawMutex,
     threads: Mutex<P, BTreeMap<ThreadId, Arc<GuestThread<P>>>>,
     /// 1 while a thread pauses the others ([`Task::pause_other_threads`]), which block on it;
@@ -354,8 +369,8 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 ///    `maximum_protections`, only under `macho_mappings`;
 /// 5. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
 /// 6. leaves: `ipc` (taken under `ulocks` to resolve an owner), `ProcessState::threads`,
-///    `restartable_ranges`, `reported_unsupported`, `reported_syscalls`, and each
-///    [`GuestThread`]'s `interrupt`.
+///    `restartable_ranges`, `pthread_registration`, `reported_unsupported`,
+///    `reported_syscalls`, and each [`GuestThread`]'s `interrupt`.
 ///
 /// Under any of these a thread may wake another (platform wait-state locks). Exit and a
 /// pause copy threads out of the registry and lock each `interrupt` without it.
@@ -380,6 +395,7 @@ struct GlobalState<P: ShimPlatform> {
     reported_unsupported: Mutex<P, alloc::collections::BTreeSet<(&'static str, i64)>>,
     reported_syscalls: Mutex<P, ReportedSyscalls>,
     next_thread_id: AtomicU64,
+    pthread_registration: Mutex<P, Option<syscalls::thread::PthreadRegistration>>,
     ulocks: Mutex<P, syscalls::ulock::UlockTable<P>>,
     /// Test hook run at each [`syscalls::mm::hook::Point`] on the thread that set it.
     #[cfg(all(test, target_os = "macos"))]
@@ -467,6 +483,12 @@ struct GuestThread<P: ShimPlatform> {
 struct ThreadState<P: ShimPlatform> {
     guest: Arc<GuestThread<P>>,
     wait_state: litebox::event::wait::WaitState<P>,
+    /// Set by `bsdthread_create`; installed when the thread first enters the shim.
+    start: core::cell::Cell<Option<usize>>,
+    /// Set by `bsdthread_terminate`: the thread never returns to the guest.
+    terminated: core::cell::Cell<bool>,
+    /// `uus_bsdthread_terminate`: the join ulock's address and the thread's port name.
+    join_ulock: core::cell::Cell<Option<(usize, litebox_common_macos::syscall::MachPortName)>>,
 }
 
 struct Task<P: ShimPlatform> {
@@ -475,7 +497,8 @@ struct Task<P: ShimPlatform> {
     params: TaskParams,
     process: Process<P>,
     thread: ThreadState<P>,
-    _live: thread::LiveThread<P>,
+    /// `None` once the thread has left the task.
+    live: Option<thread::LiveThread<P>>,
 }
 
 impl<P: ShimPlatform> Task<P> {
@@ -730,6 +753,30 @@ impl<P: ShimPlatform> Task<P> {
             } => self
                 .sys_sigprocmask(how, mask, old_mask)
                 .to_syscall_result(),
+            SyscallRequest::BsdthreadRegister {
+                threadstart,
+                pthread_size,
+                data,
+                data_size,
+            } => self
+                .sys_bsdthread_register(threadstart, pthread_size, data, data_size)
+                .to_syscall_result(),
+            SyscallRequest::BsdthreadCreate {
+                function,
+                argument,
+                stack,
+                pthread,
+                flags,
+            } => self.sys_bsdthread_create(function, argument, stack, pthread, flags),
+            SyscallRequest::BsdthreadTerminate {
+                stack,
+                size,
+                port,
+                sema_or_ulock,
+            } => {
+                self.sys_bsdthread_terminate(stack, size, port, sema_or_ulock);
+                Ok(0)
+            }
             SyscallRequest::UlockWait {
                 opcode,
                 flags,
@@ -944,6 +991,9 @@ impl<P: ShimPlatform> Task<P> {
     /// Arms interruption of guest execution, so a process exit or a pause from here on
     /// reaches the thread at its next shim entry.
     fn continuation(&self, ctx: &mut PtRegs) -> ContinueOperation {
+        if self.thread.terminated.get() {
+            return ContinueOperation::Terminate;
+        }
         if !ctx.pc.is_multiple_of(size_of::<u32>()) || !ctx.sp.is_multiple_of(STACK_ALIGNMENT) {
             self.exit_process(128 + SIGSEGV);
             return ContinueOperation::Terminate;

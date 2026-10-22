@@ -336,11 +336,6 @@ impl<const PAGE_SIZE: usize> MachClock for MacosUserlandWithPageSize<PAGE_SIZE> 
         info
     }
 
-    fn mach_wait_until(&self, deadline: u64) -> KernReturn {
-        // SAFETY: the deadline is a scalar in mach_absolute_time's clock domain.
-        unsafe { mach_wait_until(deadline) }
-    }
-
     /// Exact: [`TimeProvider::now`] reads `CLOCK_UPTIME_RAW`, which Libc's `clock_gettime`
     /// computes as `mach_absolute_time() * numer / denom` nanoseconds (`clock_gettime.c`).
     fn instant_at_mach_time(&self, mach_time: u64) -> Option<Instant> {
@@ -873,7 +868,6 @@ enum MachVmInheritance {
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> KernReturn;
-    fn mach_wait_until(deadline: u64) -> KernReturn;
     fn mach_task_self() -> u32;
     fn mach_vm_allocate(task: u32, address: *mut u64, size: u64, flags: MachVmFlags) -> KernReturn;
     #[cfg(test)]

@@ -26,7 +26,7 @@ pub(super) fn trap(task: &Task<Platform>, number: u32, args: &[usize]) -> usize 
     ctx.regs[0]
 }
 
-fn kr(task: &Task<Platform>, number: u32, args: &[usize]) -> KernReturn {
+pub(super) fn kr(task: &Task<Platform>, number: u32, args: &[usize]) -> KernReturn {
     KernReturn::from_raw(i32::try_from(trap(task, number, args)).unwrap())
 }
 

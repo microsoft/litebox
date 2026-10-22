@@ -66,7 +66,6 @@ impl From<KernReturn> for usize {
 pub trait MachClock: litebox_platform::time::TimeProvider {
     fn mach_absolute_time(&self) -> u64;
     fn mach_timebase_info(&self) -> syscall::MachTimebaseInfo;
-    fn mach_wait_until(&self, deadline: u64) -> KernReturn;
     /// The [`TimeProvider::now`](litebox_platform::time::TimeProvider::now) instant at which
     /// `mach_absolute_time` reads `mach_time`, computed without reading either clock. `None`
     /// if the instant type cannot hold it.
