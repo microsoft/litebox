@@ -905,4 +905,5 @@ mod c {
     c_test!(main_thread_exit);
     c_test!(exit_ends_waits);
     c_test!(ulock);
+    c_test!(gettimeofday);
 }
