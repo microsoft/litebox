@@ -107,6 +107,10 @@ impl<P: ShimPlatform> Task<P> {
         value: u64,
         timeout: u64,
     ) -> Result<usize, Errno> {
+        if flags.contains(UlockFlags::WAIT_CANCEL_POINT) {
+            // Before any check, and an errno even with ULF_NO_ERRNO.
+            self.testcancel()?;
+        }
         ulock_result(
             flags,
             self.ulock_wait(opcode, flags, address, value, timeout),
@@ -199,9 +203,10 @@ impl<P: ShimPlatform> Task<P> {
             nanoseconds => self.deadline_after(core::time::Duration::from_nanos(nanoseconds)),
         };
         let thread = self.thread.guest.id;
-        ull.queue.push(self.new_waiter(deadline));
+        let (waiter, registered) = self.new_waiter(deadline);
+        ull.queue.push(waiter);
         drop(table);
-        let mut result = self.wait_for_wakeup(deadline, || {
+        let mut result = self.wait_for_wakeup(registered, deadline, || {
             self.global
                 .ulocks
                 .lock()

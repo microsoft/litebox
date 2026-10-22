@@ -204,7 +204,7 @@ impl<P: ShimPlatform> Task<P> {
     ) -> WaitOutcome {
         let deadline = timeout.and_then(|timeout| self.deadline_after(timeout));
         let thread = self.thread.guest.id;
-        let mut queued = false;
+        let mut registered = None;
         let mut result = match table.semaphores.get_mut(&id) {
             None => KernReturn::TERMINATED,
             Some(semaphore) if semaphore.count > 0 => {
@@ -214,31 +214,37 @@ impl<P: ShimPlatform> Task<P> {
             Some(_) if timeout == Some(Duration::ZERO) => KernReturn::OPERATION_TIMED_OUT,
             Some(semaphore) => {
                 semaphore.count = -1;
-                semaphore.waiters.push(self.new_waiter(deadline));
-                queued = true;
-                KernReturn::SUCCESS
+                // thread_mark_wait_locked: aborted before queueing, so a signal below preposts.
+                if self.thread.guest.take_abort() {
+                    KernReturn::ABORTED
+                } else {
+                    let (waiter, instant) = self.new_waiter(deadline);
+                    semaphore.waiters.push(waiter);
+                    registered = Some(instant);
+                    KernReturn::SUCCESS
+                }
             }
         };
         // A failed signal ends only a wait still outstanding (`clear_wait`). The table lock is
         // held since queueing, so nothing woke the waiter.
         if let Some(signal) = signal
             && !table.signal(signal)
-            && queued
+            && registered.is_some()
         {
             if let Some(semaphore) = table.semaphores.get_mut(&id) {
                 semaphore.waiters.withdraw(thread);
             }
-            queued = false;
+            registered = None;
             result = KernReturn::TERMINATED;
         }
         drop(table);
-        if !queued {
+        let Some(registered) = registered else {
             return WaitOutcome {
                 result,
                 blocked: false,
             };
-        }
-        let ended = self.wait_for_wakeup(deadline, || {
+        };
+        let ended = self.wait_for_wakeup(registered, deadline, || {
             !self.global.semaphores.lock().ends.contains(thread)
         });
         let mut table = self.global.semaphores.lock();
@@ -258,13 +264,18 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    /// `__semwait_signal` (BSD 334) and `__semwait_signal_nocancel` (BSD 423).
+    /// `__semwait_signal` (BSD 334, a cancellation point when `cancelable`) and
+    /// `__semwait_signal_nocancel` (BSD 423).
     pub(crate) fn sys_semwait_signal(
         &self,
+        cancelable: bool,
         semaphore: MachPortName,
         signal: MachPortName,
         timeout: Option<SemwaitTimeout>,
     ) -> Result<(), Errno> {
+        if cancelable {
+            self.testcancel_wait();
+        }
         let signal = (signal != MachPortName::NULL).then_some(signal);
         let mut truncated = false;
         let timeout = timeout.map(|timeout| {

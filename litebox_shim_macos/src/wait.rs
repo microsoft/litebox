@@ -12,15 +12,20 @@
 //!
 //! A queue whose wakeups carry a result records it in [`WaitEnds`] as it dequeues the waiter
 //! (XNU's `thread_go` with a wait result), so a later destroy or timeout cannot change it.
+//!
+//! Every wait is `THREAD_ABORTSAFE`, as in XNU: a pending safe abort ends it. Wakers pass by
+//! a queued waiter whose abort is pending, so the abort and a wakeup end its wait once.
+//! An abort posted at or after the wait's deadline leaves it timed out.
 
-use crate::{ShimPlatform, Task, ThreadId};
-use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
+use crate::{GuestThread, ShimPlatform, Task, ThreadId};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
 use litebox::event::wait::{WaitError, Waker};
 
 /// What a [`WaitQueue`] holds for each queued thread.
 pub(crate) trait QueueEntry {
     fn thread(&self) -> ThreadId;
-    /// Whether the thread still waits: its deadline has not passed.
+    /// Whether the thread still waits: neither its deadline has passed nor its abort is pending,
+    /// so XNU's `clear_wait` has not dequeued it.
     fn is_waiting(&self) -> bool;
     /// Callers hold the queue owner's lock and have dequeued the entry.
     fn wake(&self);
@@ -28,7 +33,7 @@ pub(crate) trait QueueEntry {
 
 /// A queued thread, which is woken once it is no longer queued.
 pub(crate) struct Waiter<P: ShimPlatform> {
-    thread: ThreadId,
+    guest: Arc<GuestThread<P>>,
     waker: Waker<P>,
     platform: &'static P,
     deadline: Option<P::Instant>,
@@ -36,11 +41,11 @@ pub(crate) struct Waiter<P: ShimPlatform> {
 
 impl<P: ShimPlatform> QueueEntry for Waiter<P> {
     fn thread(&self) -> ThreadId {
-        self.thread
+        self.guest.id
     }
 
     fn is_waiting(&self) -> bool {
-        !deadline_passed(self.platform, self.deadline)
+        !deadline_passed(self.platform, self.deadline) && !self.guest.abort_pending()
     }
 
     fn wake(&self) {
@@ -249,19 +254,40 @@ impl<T> WaitEnds<T> {
 pub(crate) enum WaitResult {
     Awakened,
     TimedOut,
-    /// The process is exiting (`THREAD_INTERRUPTED`).
+    /// The process is exiting or the thread was aborted (`THREAD_INTERRUPTED`).
     Interrupted,
 }
 
+/// How a wait registered at `registered` ends, from its own `result` and the instant its
+/// thread's pending abort was `posted`, if any. A wakeup wins. An abort posted before
+/// registration interrupts the wait (`thread_mark_wait_locked`); a later one leaves a timeout
+/// if posted at or after the deadline (`clear_wait` fails), and interrupts it otherwise.
+pub(crate) fn resolve_wait_end<I: Ord>(
+    result: WaitResult,
+    registered: I,
+    deadline: Option<I>,
+    posted: Option<I>,
+) -> WaitResult {
+    match (result, posted) {
+        (WaitResult::Awakened, _) | (_, None) => result,
+        (_, Some(posted)) if registered <= posted && deadline.is_some_and(|d| d <= posted) => {
+            WaitResult::TimedOut
+        }
+        _ => WaitResult::Interrupted,
+    }
+}
+
 impl<P: ShimPlatform> Task<P> {
-    /// Enqueue under the queue owner's lock, with the deadline the wait will have.
-    pub(crate) fn new_waiter(&self, deadline: Option<P::Instant>) -> Waiter<P> {
-        Waiter {
-            thread: self.thread.guest.id,
+    /// Enqueue under the queue owner's lock, with the deadline the wait will have; returns the
+    /// waiter and the instant it is registered, for [`Task::wait_for_wakeup`].
+    pub(crate) fn new_waiter(&self, deadline: Option<P::Instant>) -> (Waiter<P>, P::Instant) {
+        let waiter = Waiter {
+            guest: Arc::clone(&self.thread.guest),
             waker: self.wait_cx().waker().clone(),
             platform: self.global.platform,
             deadline,
-        }
+        };
+        (waiter, self.global.platform.now())
     }
 
     /// Call without the queue owner's lock. `waiting` takes that lock and finds the wait not
@@ -270,19 +296,44 @@ impl<P: ShimPlatform> Task<P> {
     /// over the result returned here; otherwise the caller [`WaitQueue::withdraw`]s the waiter.
     pub(crate) fn wait_for_wakeup(
         &self,
+        registered: P::Instant,
         deadline: Option<P::Instant>,
         mut waiting: impl FnMut() -> bool,
     ) -> WaitResult {
-        let result = self.guest_wait_cx(deadline).wait_until(|| !waiting());
+        let mut aborted = false;
+        let result = self.guest_wait_cx(deadline).wait_until(|| {
+            if !waiting() {
+                return true;
+            }
+            // A wakeup that already happened wins over a racing abort (`clear_wait` fails).
+            aborted = self.thread.guest.abort_pending();
+            aborted
+        });
         #[cfg(all(test, target_os = "macos"))]
         self.global
             .mapping_hook
             .reach(crate::syscalls::mm::hook::Point::GuestWaited);
-        match result {
+        let ended = match result {
+            Ok(()) if aborted => WaitResult::Interrupted,
             Ok(()) => WaitResult::Awakened,
             Err(WaitError::TimedOut) => WaitResult::TimedOut,
             Err(WaitError::Interrupted) => WaitResult::Interrupted,
+        };
+        self.wait_end(ended, registered, deadline)
+    }
+
+    /// [`resolve_wait_end`] with this thread's abort; process exit and host signals interrupt.
+    fn wait_end(
+        &self,
+        result: WaitResult,
+        registered: P::Instant,
+        deadline: Option<P::Instant>,
+    ) -> WaitResult {
+        if result == WaitResult::Interrupted && self.process.exit_status().is_some() {
+            return result;
         }
+        let posted = self.thread.guest.abort_posted();
+        resolve_wait_end(result, registered, deadline, posted)
     }
 
     /// `deadline` must be fixed before enqueueing any waiter.
@@ -298,6 +349,23 @@ impl<P: ShimPlatform> Task<P> {
             self.global.waited_deadlines.lock().push(deadline);
         }
         self.wait_cx().with_deadline(deadline)
+    }
+
+    /// `assert_wait_deadline` on a private event, then `thread_block`.
+    pub(crate) fn abortable_sleep(&self, deadline: Option<P::Instant>) -> WaitError {
+        let registered = self.global.platform.now();
+        let result = self
+            .guest_wait_cx(deadline)
+            .wait_until(|| self.thread.guest.abort_pending());
+        let ended = match result {
+            Ok(()) | Err(WaitError::Interrupted) => WaitResult::Interrupted,
+            Err(WaitError::TimedOut) => WaitResult::TimedOut,
+        };
+        if self.wait_end(ended, registered, deadline) == WaitResult::TimedOut {
+            return WaitError::TimedOut;
+        }
+        self.thread.guest.take_abort();
+        WaitError::Interrupted
     }
 
     pub(crate) fn msg_deadline(&self, milliseconds: u32) -> P::Instant {

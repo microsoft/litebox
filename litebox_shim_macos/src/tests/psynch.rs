@@ -20,7 +20,7 @@ fn pair(high: u32, low: u32) -> usize {
 
 const BOUND: Duration = Duration::from_secs(10);
 
-const INC: u32 = 0x100;
+pub(super) const INC: u32 = 0x100;
 const KBIT: u32 = 0x01;
 const EBIT: u32 = 0x02;
 const CV_CBIT: u32 = 0x01;
@@ -63,7 +63,7 @@ fn lsgen(l: u32, s: u32) -> usize {
 
 /// `psynch_cvwait` without a mutex.
 #[expect(clippy::too_many_arguments)]
-fn cvwait(
+pub(super) fn cvwait(
     task: &Task<Platform>,
     cv: usize,
     l: u32,
@@ -89,7 +89,7 @@ fn cvwait(
     )
 }
 
-fn cvsignal(
+pub(super) fn cvsignal(
     task: &Task<Platform>,
     cv: usize,
     l: u32,
@@ -105,7 +105,7 @@ fn cvsignal(
     )
 }
 
-fn cvbroad(
+pub(super) fn cvbroad(
     task: &Task<Platform>,
     cv: usize,
     l: u32,
@@ -168,7 +168,7 @@ impl Drop for Watchdog {
     }
 }
 
-fn await_waiters(task: &Task<Platform>, address: usize, count: usize) {
+pub(super) fn await_waiters(task: &Task<Platform>, address: usize, count: usize) {
     let start = Instant::now();
     while task.global.psynch.lock().waiters(address) != count {
         assert!(start.elapsed() < BOUND, "waiters never blocked");

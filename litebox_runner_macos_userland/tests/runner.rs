@@ -821,6 +821,7 @@ fn dynamic_guest_cache_instance_is_private() {
         program_and_arguments: vec![binary.to_str().unwrap().to_owned()],
         environment_variables: Vec::new(),
         test_mmap_image: None,
+        test_open_stdin: false,
     })
     .unwrap();
     assert_eq!(status, 0);
@@ -833,19 +834,29 @@ fn dynamic_guest_cache_instance_is_private() {
     );
 }
 
-/// Runs `command` with a minute to exit, and returns its exit code, stdout and stderr.
+/// Runs `command` with a minute to exit, and returns its exit code, stdout and stderr. With
+/// `open_stdin`, its standard input is a pipe held open until it exits.
 #[cfg(feature = "test-broker")]
-fn run_with_timeout(command: &mut Command) -> (Option<i32>, Vec<u8>, String) {
-    let child = command
+fn run_with_timeout(command: &mut Command, open_stdin: bool) -> (Option<i32>, Vec<u8>, String) {
+    let mut child = command
         .env_remove("LITEBOX_LOG")
-        .stdin(Stdio::null())
+        .stdin(if open_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let pid = child.id().to_string();
     let (exited, output) = std::sync::mpsc::channel();
-    std::thread::spawn(move || exited.send(child.wait_with_output().unwrap()));
+    let stdin = child.stdin.take();
+    std::thread::spawn(move || {
+        let output = child.wait_with_output().unwrap();
+        drop(stdin);
+        exited.send(output)
+    });
     let wait = |seconds| output.recv_timeout(std::time::Duration::from_secs(seconds));
     let output = wait(60).unwrap_or_else(|_| {
         Command::new("kill").args(["-KILL", &pid]).status().unwrap();
@@ -862,22 +873,29 @@ fn run_with_timeout(command: &mut Command) -> (Option<i32>, Vec<u8>, String) {
 fn run_runner_with_timeout(arguments: &[&str]) -> (Option<i32>, Vec<u8>, String) {
     run_with_timeout(
         Command::new(env!("CARGO_BIN_EXE_litebox_runner_macos_userland")).args(arguments),
+        false,
     )
 }
 
 /// Builds `tests/c/<name>.c`, which checks itself and ends its output with `<name>: OK`, and
 /// runs it natively, so its expectations hold on XNU, then under the runner.
 #[cfg(feature = "test-broker")]
-fn run_c_test(name: &str, source: &str) {
+fn run_c_test(name: &str, source: &str, open_stdin: bool) {
     let dir = tempfile::tempdir().unwrap();
     let binary = compile(dir.path(), "clang", &format!("{name}.c"), source, &["-O1"]);
     let ok = format!("{name}: OK");
+    let path = binary.to_str().unwrap();
+    let arguments: &[&str] = if open_stdin {
+        &["--test-open-stdin", path]
+    } else {
+        &[path]
+    };
     for (how, (code, stdout, stderr)) in [
-        ("natively", run_with_timeout(&mut Command::new(&binary))),
         (
-            "under LiteBox",
-            run_runner_with_timeout(&[binary.to_str().unwrap()]),
+            "natively",
+            run_with_timeout(&mut Command::new(&binary), open_stdin),
         ),
+        ("under LiteBox", run_runner_with_timeout(arguments)),
     ] {
         let stdout = String::from_utf8(stdout).unwrap();
         assert_eq!(
@@ -890,13 +908,20 @@ fn run_c_test(name: &str, source: &str) {
 
 #[cfg(feature = "test-broker")]
 mod c {
-    /// Runs `tests/c/<name>.c` with [`super::run_c_test`].
+    /// Runs `tests/c/<name>.c` with [`super::run_c_test`]; `open_stdin` keeps its standard
+    /// input open and empty.
     macro_rules! c_test {
         ($name:ident) => {
+            c_test!(@ $name, false);
+        };
+        ($name:ident, open_stdin) => {
+            c_test!(@ $name, true);
+        };
+        (@ $name:ident, $open_stdin:literal) => {
             #[test]
             fn $name() {
                 let source = include_str!(concat!("c/", stringify!($name), ".c"));
-                super::run_c_test(stringify!($name), source);
+                super::run_c_test(stringify!($name), source, $open_stdin);
             }
         };
     }
@@ -912,4 +937,5 @@ mod c {
     c_test!(semaphore);
     c_test!(sleep);
     c_test!(mach_msg);
+    c_test!(pthread_cancel, open_stdin);
 }

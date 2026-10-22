@@ -2099,13 +2099,15 @@ impl<P: ShimPlatform> Task<P> {
             reserved = message.charge();
             ipc.queued_bytes += reserved;
             let thread = self.thread.guest.id;
+            let (waiter, registered) = self.new_waiter(deadline);
             ipc.guest_queue_mut(port)
                 .expect("only a guest queue is full")
                 .senders
-                .push(Box::new(self.new_waiter(deadline)));
+                .push(Box::new(waiter));
             drop(ipc);
-            let ended =
-                self.wait_for_wakeup(deadline, || !self.global.ipc.lock().ends.contains(thread));
+            let ended = self.wait_for_wakeup(registered, deadline, || {
+                !self.global.ipc.lock().ends.contains(thread)
+            });
             ipc = self.global.ipc.lock();
             match ipc.ends.take(thread) {
                 Some(MsgWaitEnd::Room) => {
@@ -2354,15 +2356,17 @@ impl<P: ShimPlatform> Task<P> {
                 return Err(msg_return::RCV_TIMED_OUT);
             }
             let thread = self.thread.guest.id;
+            let (waiter, registered) = self.new_waiter(deadline);
             queue.receivers.push(Receiver {
-                waiter: Box::new(self.new_waiter(deadline)),
+                waiter: Box::new(waiter),
                 receive_size,
                 trailer_size,
                 large: options.contains(MachMsgOptions::RCV_LARGE),
             });
             drop(ipc);
-            let ended =
-                self.wait_for_wakeup(deadline, || !self.global.ipc.lock().ends.contains(thread));
+            let ended = self.wait_for_wakeup(registered, deadline, || {
+                !self.global.ipc.lock().ends.contains(thread)
+            });
             ipc = self.global.ipc.lock();
             match ipc.ends.take(thread) {
                 Some(MsgWaitEnd::Received(message, seqno, context)) => {

@@ -75,8 +75,20 @@ pub mod nr {
     pub const CLOSE_NOCANCEL: usize = 399;
     pub const GETENTROPY: usize = 500;
     pub const GETTIMEOFDAY: usize = 116;
+    pub const DISABLE_THREADSIGNAL: usize = 331;
+    pub const PTHREAD_MARKCANCEL: usize = 332;
+    pub const PTHREAD_CANCELED: usize = 333;
     pub const SEMWAIT_SIGNAL: usize = 334;
     pub const SEMWAIT_SIGNAL_NOCANCEL: usize = 423;
+}
+
+/// Whether the BSD call `number` (x16) tests for cancellation before it runs: the implemented
+/// calls whose XNU handler starts with `__pthread_testcancel(1)`, not their `_nocancel` twins.
+pub fn is_cancelable_bsd(number: usize) -> bool {
+    matches!(
+        number,
+        nr::READ | nr::WRITE | nr::OPEN | nr::OPENAT | nr::CLOSE | nr::FCNTL
+    )
 }
 
 /// Selector of XNU's AArch64 machine-dependent `platform_syscall` trap
@@ -626,8 +638,19 @@ pub enum SyscallRequest {
         mask: Option<UserPtr<SigSet>>,
         old_mask: Option<UserPtrMut<SigSet>>,
     },
+    DisableThreadsignal,
+    /// `__pthread_markcancel(thread_port)`.
+    PthreadMarkcancel {
+        thread: MachPortName,
+    },
+    /// `__pthread_canceled(action)`.
+    PthreadCanceled {
+        action: i32,
+    },
     /// `__semwait_signal` and `__semwait_signal_nocancel`.
     SemwaitSignal {
+        /// `__semwait_signal`, a cancellation point.
+        cancelable: bool,
         semaphore: MachPortName,
         signal: MachPortName,
         timeout: Option<SemwaitTimeout>,
@@ -1070,7 +1093,13 @@ impl SyscallRequest {
                 mask: (args[1] != 0).then(|| UserPtr::from_usize(args[1])),
                 old_mask: (args[2] != 0).then(|| UserPtrMut::from_usize(args[2])),
             },
+            nr::DISABLE_THREADSIGNAL => Self::DisableThreadsignal,
+            nr::PTHREAD_MARKCANCEL => Self::PthreadMarkcancel {
+                thread: port_arg(0),
+            },
+            nr::PTHREAD_CANCELED => Self::PthreadCanceled { action: int_arg(0) },
             nr::SEMWAIT_SIGNAL | nr::SEMWAIT_SIGNAL_NOCANCEL => Self::SemwaitSignal {
+                cancelable: number == nr::SEMWAIT_SIGNAL,
                 semaphore: port_arg(0),
                 signal: port_arg(1),
                 timeout: (int_arg(2) != 0).then(|| SemwaitTimeout {

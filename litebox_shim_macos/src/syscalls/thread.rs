@@ -268,6 +268,15 @@ impl<P: ShimPlatform> Task<P> {
         let _ = self.global.ipc.lock().deallocate(port.0);
     }
 
+    /// `__disable_threadsignal`: the thread cannot be canceled afterwards.
+    pub(crate) fn sys_disable_threadsignal(&self) {
+        use super::cancel::ut;
+        self.thread
+            .guest
+            .flags
+            .fetch_or(ut::NO_SIGMASK | ut::CANCELDISABLE, Ordering::AcqRel);
+    }
+
     /// `sigprocmask`: XNU applies the process mask to every thread.
     pub(crate) fn sys_sigprocmask(
         &self,

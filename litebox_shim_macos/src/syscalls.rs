@@ -14,6 +14,7 @@ use litebox_common_macos::{
     user_pointers::{UserPtr, UserPtrMut},
 };
 
+pub(crate) mod cancel;
 pub(crate) mod file;
 pub(crate) mod mach;
 pub(crate) mod mach_ipc;
@@ -157,9 +158,9 @@ impl<P: ShimPlatform> Task<P> {
         KernReturn::SUCCESS
     }
 
-    /// `mach_wait_until_trap`: process exit ends it with `KERN_ABORTED`.
+    /// `mach_wait_until_trap`: process exit or an abort ends it with `KERN_ABORTED`.
     pub(crate) fn sys_mach_wait_until(&self, deadline: u64) -> KernReturn {
-        match self.guest_wait_cx(self.mach_deadline(deadline)).sleep() {
+        match self.abortable_sleep(self.mach_deadline(deadline)) {
             litebox::event::wait::WaitError::TimedOut => KernReturn::SUCCESS,
             litebox::event::wait::WaitError::Interrupted => KernReturn::ABORTED,
         }
