@@ -21,7 +21,7 @@
 extern crate alloc;
 
 use alloc::{collections::BTreeMap, ffi::CString, sync::Arc, vec, vec::Vec};
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
 use litebox::{
     LiteBox,
@@ -164,6 +164,7 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 host_sysctls: self.host_sysctls,
                 ipc: Mutex::new(syscalls::mach_ipc::IpcSpace::default()),
                 restartable_ranges: Mutex::new(None),
+                restartable_synchronizing: AtomicBool::new(false),
                 reported_unsupported: Mutex::new(alloc::collections::BTreeSet::new()),
                 reported_syscalls: Mutex::new(ReportedSyscalls::default()),
                 next_thread_id: AtomicU64::new(FIRST_THREAD_ID),
@@ -367,6 +368,8 @@ struct GlobalState<P: ShimPlatform> {
     ipc: Mutex<P, syscalls::mach_ipc::IpcSpace>,
     /// `task_restartable_ranges_register` state.
     restartable_ranges: Mutex<P, Option<Vec<syscalls::mig::RestartableRange>>>,
+    /// `task_rr_in_flight`: a restartable-ranges synchronize is in flight.
+    restartable_synchronizing: AtomicBool,
     /// `(feature, id)` pairs [`Task::log_unsupported_once`] logged.
     reported_unsupported: Mutex<P, alloc::collections::BTreeSet<(&'static str, i64)>>,
     reported_syscalls: Mutex<P, ReportedSyscalls>,
@@ -446,6 +449,8 @@ struct GuestThread<P: ShimPlatform> {
     tsd_base: AtomicUsize,
     /// Set when the thread first enters the shim.
     interrupt: Mutex<P, Option<litebox::event::wait::ThreadHandle<P>>>,
+    /// `AST_RESET_PCS`: reset the PC before the thread next returns to the guest.
+    reset_pcs: AtomicBool,
 }
 
 /// A guest thread's own state, used only by that thread.
@@ -923,6 +928,7 @@ impl<P: ShimPlatform> Task<P> {
         // Checked once interruptible: a pausing thread either interrupts this one or is seen.
         let resume = self.thread.wait_state.prepare_to_run_guest(|| {
             self.wait_while_paused();
+            self.reset_pcs(ctx);
             #[cfg(all(test, target_os = "macos"))]
             self.global
                 .mapping_hook
