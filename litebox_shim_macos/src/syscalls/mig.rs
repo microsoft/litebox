@@ -681,8 +681,7 @@ impl<P: ShimPlatform> Task<P> {
             return KernReturn::SUCCESS;
         }
         drop(ipc);
-        // Only another thread could signal it: wait until interrupted, which
-        // aborts the wait.
+        // TODO: a signal wakes no waiter, so the wait lasts until an interrupt aborts it.
         let _ = self.wait_cx().sleep();
         KernReturn::ABORTED
     }

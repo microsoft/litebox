@@ -388,7 +388,10 @@ impl<P: ShimPlatform> LoadedProgram<P> {
         }
         // The pieces replace the reservation's pages; `SharedCacheState`
         // holds their maximum protections.
-        task.forget_replaced_maximum_protections(cache.range.clone(), true);
+        {
+            let _mappings = task.global.macho_mappings.lock();
+            task.forget_replaced_maximum_protections(cache.range.clone(), true);
+        }
         let mut gates: Vec<Vec<u8>> = vec![Vec::new(); cache.gate_islands.len()];
         for (piece, ranges) in cache.pieces.iter().zip(&code_ranges) {
             match (piece.backing, ranges) {
@@ -875,6 +878,18 @@ impl<P: ShimPlatform> Task<P> {
     // TODO: shim user copies of a slid DATA page the pager has not supplied yet fail with EFAULT;
     // like XNU's copyin/copyout, supply the page and retry.
     pub(crate) fn page_in_shared_cache(&self, address: usize) -> bool {
+        let cache = self.global.shared_cache.lock();
+        if !cache
+            .as_ref()
+            .is_some_and(|cache| cache.range.contains(&address))
+        {
+            return false;
+        }
+        drop(cache);
+        // No sibling runs guest code while the page is partly copied. Paused before the locks,
+        // which a sibling may hold until its pause point.
+        let _paused = self.pause_other_threads();
+        let _mappings = self.global.macho_mappings.lock();
         let mut cache = self.global.shared_cache.lock();
         let Some(cache) = cache.as_mut() else {
             return false;
@@ -921,6 +936,25 @@ impl<P: ShimPlatform> Task<P> {
         );
         cache.page_in(&page);
         true
+    }
+
+    /// Whether to retry a fault on a cache page a sibling supplied after the fault occurred.
+    pub(crate) fn shared_cache_fault_resolved(&self, address: usize, esr: u64) -> bool {
+        let Some(needed) = crate::syscalls::mm::vm_fault_access(esr) else {
+            return false;
+        };
+        let cache = self.global.shared_cache.lock();
+        if !cache
+            .as_ref()
+            .is_some_and(|cache| cache.range.contains(&address))
+        {
+            return false;
+        }
+        self.global
+            .mm
+            .overlapping(address..address + 1)
+            .first()
+            .is_some_and(|(_, flags)| flags.contains(needed))
     }
 }
 
