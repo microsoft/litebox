@@ -18,6 +18,7 @@ use litebox_common_macos::{MmapFlags, VmProtection};
 use litebox_platform_macos_userland::MacosUserland as Platform;
 
 mod mach;
+mod restartable;
 
 /// Bounds every wait on another thread, so a failing test fails instead of hanging.
 pub(crate) const BOUND: core::time::Duration = core::time::Duration::from_secs(10);
