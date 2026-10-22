@@ -19,15 +19,17 @@ use litebox_platform_macos_userland::MacosUserland as Platform;
 
 mod mach;
 
+/// Bounds every wait a test expects another thread to end, so a failing
+/// test fails instead of hanging.
+const BOUND: core::time::Duration = core::time::Duration::from_secs(10);
+
 pub(crate) fn task(shim: MacosShim<Platform>) -> Task<Platform> {
-    let thread = ThreadState::new(1u64 << 32, shim.global.platform);
-    Task {
-        global: shim.global,
-        files: shim.files,
-        params: TaskParams::default(),
-        process: Process(Arc::new(AtomicI32::new(-1))),
-        thread,
-    }
+    Task::new_main(
+        shim.global,
+        shim.files,
+        TaskParams::default(),
+        Process::new(),
+    )
 }
 
 #[test]
@@ -348,21 +350,22 @@ fn install_test_cache(hint: usize) -> (LoadedProgram<Platform>, usize) {
 }
 
 /// Reserve the first free `length`-byte range at or above `hint` as
-/// `program`'s instance range; if `claim_below`, also map the page below it
-/// anonymously, read-only. Hints lie above host malloc (which macOS 27 places
-/// above 448 GiB), with room for task-memory trampolines in branch reach.
-fn reserve_test_cache(
+/// `program`'s instance range; if `claim_neighbors`, also map the pages below
+/// and above it anonymously, read-only. Hints lie above host malloc (which
+/// macOS 27 places above 448 GiB), with room for task-memory trampolines in
+/// branch reach.
+pub(crate) fn reserve_test_cache(
     program: &LoadedProgram<Platform>,
     hint: usize,
     length: usize,
-    claim_below: bool,
+    claim_neighbors: bool,
 ) -> core::ops::Range<usize> {
     use crate::syscalls::mm::AnonymousPlacement;
     use litebox_common_macos::shared_cache::HostSharedCache as _;
 
     let platform = Platform::new();
     let task = &program.entrypoints.task;
-    let lead = if claim_below { PAGE_SIZE } else { 0 };
+    let margin = if claim_neighbors { PAGE_SIZE } else { 0 };
     let refused = |range: core::ops::Range<usize>| {
         assert!(
             platform
@@ -371,35 +374,50 @@ fn reserve_test_cache(
             "the host refused a free test range"
         );
     };
+    let claim = |page: usize| {
+        let claimed = task
+            .map_anonymous(
+                page,
+                PAGE_SIZE,
+                AnonymousPlacement::Fixed { replace: false },
+                VmProtection::READ,
+                VmProtection::all(),
+            )
+            .is_ok();
+        if !claimed {
+            refused(page..page + PAGE_SIZE);
+        }
+        claimed
+    };
     let mut from = hint as u64;
     for _ in 0..64 {
         let start = platform
-            .free_host_range(from, (lead + length) as u64, Platform::TASK_ADDR_MAX as u64)
+            .free_host_range(
+                from,
+                (length + 2 * margin) as u64,
+                Platform::TASK_ADDR_MAX as u64,
+            )
             .unwrap()
             .expect("a free test range");
         from = start + PAGE_SIZE as u64;
-        let below = usize::try_from(start).unwrap();
-        let base = below + lead;
-        if claim_below
-            && task
-                .map_anonymous(
-                    below,
-                    PAGE_SIZE,
-                    AnonymousPlacement::Fixed { replace: false },
-                    VmProtection::READ,
-                    VmProtection::all(),
-                )
-                .is_err()
-        {
-            refused(below..base);
-            continue;
+        let base = usize::try_from(start).unwrap() + margin;
+        let range = base..base + length;
+        if claim_neighbors {
+            if !claim(base - PAGE_SIZE) {
+                continue;
+            }
+            if !claim(range.end) {
+                task.sys_munmap(base - PAGE_SIZE, PAGE_SIZE).unwrap();
+                continue;
+            }
         }
-        match program.reserve_shared_cache(base..base + length) {
-            Ok(()) => return base..base + length,
+        match program.reserve_shared_cache(range.clone()) {
+            Ok(()) => return range,
             Err(SharedCacheInstallError::ReservationConflict) => {
-                refused(base..base + length);
-                if claim_below {
-                    task.sys_munmap(below, PAGE_SIZE).unwrap();
+                refused(range.clone());
+                if claim_neighbors {
+                    task.sys_munmap(base - PAGE_SIZE, PAGE_SIZE).unwrap();
+                    task.sys_munmap(range.end, PAGE_SIZE).unwrap();
                 }
             }
             Err(error) => panic!("reserving a test instance: {error:?}"),
@@ -460,14 +478,14 @@ fn test_cache_pager(base: usize) -> SharedCachePager {
 
 /// Install [`test_cache_pieces`] for `task` at or above `hint`, with page 2
 /// as the used gate island, and return its base; see [`reserve_test_cache`]
-/// for `claim_below`.
+/// for `claim_neighbors`.
 pub(crate) fn install_test_cache_for(
     task: Task<Platform>,
     hint: usize,
-    claim_below: bool,
+    claim_neighbors: bool,
 ) -> (LoadedProgram<Platform>, usize) {
     let program = loaded_program(task);
-    let range = reserve_test_cache(&program, hint, 6 * PAGE_SIZE, claim_below);
+    let range = reserve_test_cache(&program, hint, 6 * PAGE_SIZE, claim_neighbors);
     let base = range.start;
     let page = |index: usize| base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE;
     let pieces = test_cache_pieces(base);
@@ -798,6 +816,78 @@ fn shared_cache_page_in_uses_the_recorded_protection() {
     assert!(!guest_flags(task, page.start).contains(VmFlags::VM_WRITE));
 }
 
+/// A thread that faults on a page another thread has just supplied retries
+/// its access if it was a VM fault and the page now allows it.
+#[test]
+fn shared_cache_fault_after_a_concurrent_page_in_is_retried() {
+    /// ESR of a data abort from EL0 (EC 0x24, IL set) with this DFSC.
+    const fn data_abort(dfsc: u64) -> u64 {
+        (0x24 << 26) | (1 << 25) | dfsc
+    }
+    /// A level 3 translation fault on a read.
+    const READ_TRANSLATION: u64 = data_abort(0x07);
+    /// A level 3 permission fault on a write (WnR).
+    const WRITE_PERMISSION: u64 = data_abort(0x0f) | (1 << 6);
+    let (program, base) = install_test_cache(0x176_0000_0000);
+    let task = &program.entrypoints.task;
+    let page = base + 4 * PAGE_SIZE;
+    assert!(
+        !task.shared_cache_fault_resolved(page, READ_TRANSLATION),
+        "not supplied yet"
+    );
+    assert_eq!(
+        task.sys_mprotect(page, PAGE_SIZE, VmProtection::READ),
+        Ok(())
+    );
+    // The first fault supplies the page; a fault racing it then retries.
+    assert!(task.page_in_shared_cache(page + 8));
+    assert!(!task.page_in_shared_cache(page + 16));
+    assert!(task.shared_cache_fault_resolved(page + 16, READ_TRANSLATION));
+    // A write to the read-only page stays a fault.
+    assert!(!task.shared_cache_fault_resolved(page + 16, WRITE_PERMISSION));
+    assert!(!task.shared_cache_fault_resolved(base - PAGE_SIZE, READ_TRANSLATION));
+    // Supplying a page cannot fix an alignment fault or a fault that is not
+    // from EL0.
+    assert!(!task.shared_cache_fault_resolved(page + 16, data_abort(0x21)));
+    assert!(!task.shared_cache_fault_resolved(page + 16, (0x25 << 26) | 0x07));
+}
+
+/// A thread reading a page another thread is supplying faults (and then
+/// waits for the page-in) or sees the complete page, never a partial one.
+#[test]
+fn shared_cache_page_in_publishes_only_the_complete_page() {
+    let (program, base) = install_test_cache(0x177_0000_0000);
+    let task = &program.entrypoints.task;
+    let page = base + 4 * PAGE_SIZE;
+    let (supplying, start) = std::sync::mpsc::channel::<()>();
+    let (read, done) = std::sync::mpsc::channel::<()>();
+    let observed = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            start.recv_timeout(BOUND).unwrap();
+            let observed = read_guest(page, PAGE_SIZE);
+            read.send(()).unwrap();
+            observed
+        });
+        let mut supplying = Some(supplying);
+        task.global.mapping_hook.set(move |point| {
+            if point == crate::syscalls::mm::hook::Point::PageInSupplied {
+                supplying.take().unwrap().send(()).unwrap();
+                done.recv_timeout(BOUND).unwrap();
+            }
+        });
+        let supplied = task.page_in_shared_cache(page + 8);
+        task.global.mapping_hook.clear();
+        assert!(supplied);
+        reader.join().unwrap()
+    });
+    let complete = vec![0x77; PAGE_SIZE];
+    assert!(
+        observed.as_ref().is_none_or(|bytes| *bytes == complete),
+        "a concurrent read saw a partial page"
+    );
+    assert_eq!(read_guest(page, PAGE_SIZE), Some(complete));
+}
+
 #[test]
 fn shared_cache_pages_with_an_invalid_maximum_are_refused() {
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
@@ -851,6 +941,8 @@ fn mprotect_across_the_shared_cache_boundary_splits_at_the_instance() {
     let task = &program.entrypoints.task;
     let range = reserve_test_cache(&program, 0x173_0000_0000, 2 * PAGE_SIZE, true);
     let base = range.start;
+    // The page above stays unmapped for the guest.
+    task.sys_munmap(range.end, PAGE_SIZE).unwrap();
     let data = [0x22u8; 4];
     let pieces = [
         SharedCachePiece {

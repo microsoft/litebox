@@ -240,6 +240,33 @@ impl<const PAGE_SIZE: usize> MacosUserlandWithPageSize<PAGE_SIZE> {
             PageTable::Subpage(_) => Err(PermissionUpdateError::PermissionDenied),
         }
     }
+
+    /// Replace the owned pages of `range` with private pages holding `bytes`; see
+    /// [`HostSharedCache::publish_cache_pages`].
+    ///
+    /// # Safety
+    ///
+    /// Nothing may write the pages of `range` during the call.
+    unsafe fn publish_pages(
+        &self,
+        range: Range<usize>,
+        bytes: &[u8],
+        permissions: MemoryRegionPermissions,
+    ) -> Result<(), PermissionUpdateError> {
+        if range.is_empty()
+            || range.len() != bytes.len()
+            || !range.start.is_multiple_of(HOST_PAGE_SIZE)
+            || !range.end.is_multiple_of(HOST_PAGE_SIZE)
+        {
+            return Err(PermissionUpdateError::Unaligned);
+        }
+        match &mut *self.pages.lock().unwrap() {
+            PageTable::Native(pages) => pages.publish(&range, bytes, permissions),
+            // A 4 KiB guest page cannot own a host page of the published pages.
+            #[cfg(feature = "subpage_compat")]
+            PageTable::Subpage(_) => Err(PermissionUpdateError::PermissionDenied),
+        }
+    }
 }
 
 #[cfg(feature = "shared_cache")]
@@ -285,6 +312,25 @@ impl<const PAGE_SIZE: usize> HostSharedCache for MacosUserlandWithPageSize<PAGE_
         unsafe { self.map_file_view(range, file, offset, permissions) }.map_err(|error| {
             HostSharedCacheError::new(format_args!(
                 "mapping cache bytes {address:#x}+{length:#x} at {target:#x}: {error}"
+            ))
+        })
+    }
+
+    unsafe fn publish_cache_pages(
+        &self,
+        target: usize,
+        bytes: &[u8],
+        permissions: MemoryRegionPermissions,
+    ) -> Result<(), HostSharedCacheError> {
+        let range = target
+            ..target
+                .checked_add(bytes.len())
+                .ok_or_else(|| HostSharedCacheError::new("pages outside the address space"))?;
+        // SAFETY: the caller excludes writers of the target pages.
+        unsafe { self.publish_pages(range, bytes, permissions) }.map_err(|error| {
+            HostSharedCacheError::new(format_args!(
+                "publishing {:#x} bytes at {target:#x}: {error}",
+                bytes.len()
             ))
         })
     }
@@ -822,10 +868,12 @@ bitflags::bitflags! {
         const FIXED = 0;
         #[cfg(feature = "subpage_compat")]
         const ANYWHERE = 0x0000_0001;
+        #[cfg(feature = "shared_cache")]
+        const OVERWRITE = 0x0000_4000;
     }
 }
 
-#[cfg(any(test, feature = "subpage_compat"))]
+#[cfg(any(test, feature = "subpage_compat", feature = "shared_cache"))]
 bitflags::bitflags! {
     #[repr(transparent)]
     struct MachVmProtection: i32 {
@@ -836,23 +884,26 @@ bitflags::bitflags! {
     }
 }
 
-#[cfg(any(test, feature = "subpage_compat"))]
+#[cfg(any(test, feature = "subpage_compat", feature = "shared_cache"))]
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 struct MachBoolean(i32);
 
-#[cfg(any(test, feature = "subpage_compat"))]
+#[cfg(any(test, feature = "subpage_compat", feature = "shared_cache"))]
 impl MachBoolean {
-    #[cfg(feature = "subpage_compat")]
+    #[cfg(any(feature = "subpage_compat", feature = "shared_cache"))]
     const FALSE: Self = Self(0);
     #[cfg(test)]
     const TRUE: Self = Self(1);
 }
 
-#[cfg(feature = "subpage_compat")]
+#[cfg(any(feature = "subpage_compat", feature = "shared_cache"))]
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum MachVmInheritance {
+    #[cfg(feature = "shared_cache")]
+    Copy = 1,
+    #[cfg(feature = "subpage_compat")]
     None = 2,
 }
 
@@ -870,7 +921,7 @@ unsafe extern "C" {
         set_maximum: MachBoolean,
         protection: MachVmProtection,
     ) -> KernReturn;
-    #[cfg(feature = "subpage_compat")]
+    #[cfg(any(feature = "subpage_compat", feature = "shared_cache"))]
     fn mach_vm_remap(
         task: u32,
         target: *mut u64,
@@ -4661,6 +4712,54 @@ mod tests {
                     assert_eq!(ptr.write_at_offset(offset + 1, 0x6b), Some(()));
                 }
             }
+        }
+
+        #[test]
+        fn published_pages_replace_only_owned_pages() {
+            const VM_REGION_EXTENDED_INFO: i32 = 13;
+            let p = MacosUserland::new();
+            let (range, _release) = owned_marked_pages(p, TASK_ADDR_MIN + (7 << 40), 2, 0x5a);
+            let ptr =
+                <MacosUserland as litebox::platform::RawPointerProvider>::RawMutPointer::<u8>::from_usize(
+                    range.start,
+                );
+            let owned = range.start..range.start + HOST_PAGE_SIZE;
+            // SAFETY: the test-owned page is idle; later probes use fallible accesses.
+            unsafe { p.release_pages(owned.end..range.end) }.unwrap();
+            let read = MemoryRegionPermissions::READ;
+            let bytes = vec![0x11; 2 * HOST_PAGE_SIZE];
+            // SAFETY: the test-owned page is idle; the free page must be refused.
+            let result = unsafe { p.publish_pages(range.clone(), &bytes, read) };
+            assert!(matches!(result, Err(PermissionUpdateError::Unallocated)));
+            assert_eq!(ptr.read_at_offset(0), Some(0x5a));
+            assert_eq!(ptr.write_at_offset(1, 0x6b), Some(()));
+            assert_eq!(ptr.read_at_offset(HOST_PAGE_SIZE.cast_signed()), None);
+
+            // SAFETY: the test-owned page is idle.
+            unsafe { p.publish_pages(owned.clone(), &bytes[..HOST_PAGE_SIZE], read) }.unwrap();
+            assert_eq!(
+                ptr.read_at_offset(HOST_PAGE_SIZE.cast_signed() - 1),
+                Some(0x11)
+            );
+            assert_eq!(ptr.write_at_offset(0, 0x44), None);
+            // `vm_region_extended_info.ref_count`: no staging mapping shares the page.
+            let (mut address, mut size, mut object) = (owned.start as u64, 0, 0);
+            let mut info = [0i32; 9];
+            let mut count = 9u32;
+            // SAFETY: all outputs are valid; VM_REGION_EXTENDED_INFO writes 9 ints.
+            let result = unsafe {
+                shared_cache::mach_vm_region(
+                    mach_task_self(),
+                    &raw mut address,
+                    &raw mut size,
+                    VM_REGION_EXTENDED_INFO,
+                    info.as_mut_ptr(),
+                    &raw mut count,
+                    &raw mut object,
+                )
+            };
+            assert_eq!(result, KernReturn::SUCCESS);
+            assert_eq!((address, info[6]), (owned.start as u64, 1));
         }
 
         #[test]
