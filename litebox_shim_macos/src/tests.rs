@@ -21,6 +21,7 @@ use std::sync::mpsc;
 
 mod mach;
 mod restartable;
+mod thread;
 mod ulock;
 
 /// Bounds every wait on another thread, so a failing test fails instead of hanging.
@@ -131,13 +132,18 @@ fn on_thread<T: Send + 'static>(
     result
 }
 
+/// Ends a started thread as `bsdthread_terminate` would.
+pub(crate) fn terminate_thread(task: Task<Platform>) {
+    task.thread.terminated.set(true);
+}
+
 /// Simulates guest execution, entered after `entering`, until a platform interrupt, then calls
-/// `interrupted`.
+/// `interrupted` and ends the thread.
 pub(crate) fn spawn_guest_sibling<T: Send + 'static>(
     task: &Task<Platform>,
     entering: impl FnOnce(&Task<Platform>) + Send + 'static,
     in_guest: mpsc::Sender<()>,
-    interrupted: impl FnOnce(MacosShimEntrypoints<Platform>, PtRegs) -> T + Send + 'static,
+    interrupted: impl FnOnce(&MacosShimEntrypoints<Platform>, PtRegs) -> T + Send + 'static,
 ) -> mpsc::Receiver<T> {
     use litebox_platform::sync::WaitWakerProvider as _;
 
@@ -159,7 +165,9 @@ pub(crate) fn spawn_guest_sibling<T: Send + 'static>(
         let woken = interrupt_received.recv_timeout(BOUND).is_ok();
         platform.update_waker(None);
         assert!(woken, "the sibling running guest code was not interrupted");
-        interrupted(sibling, ctx)
+        let result = interrupted(&sibling, ctx);
+        terminate_thread(sibling.task);
+        result
     })
 }
 
@@ -209,11 +217,15 @@ fn page_in_pauses_siblings_wherever_they_are_and_admitted_during_it() {
         pauser_waiting.recv_timeout(BOUND).unwrap();
         admitted.send(creator.new_sibling(0)).unwrap();
         send_at(&creator, Point::Paused, counted);
-        (enter_guest(&creator), read_guest(page, PAGE_SIZE))
+        let resumed = (enter_guest(&creator), read_guest(page, PAGE_SIZE));
+        terminate_thread(creator);
+        resumed
     });
     let pauser = on_thread(task, move |task| {
         send_at(&task, Point::PauseWaiting, waiting);
-        task.page_in_shared_cache(page + 8)
+        let paged_in = task.page_in_shared_cache(page + 8);
+        terminate_thread(task);
+        paged_in
     });
     let new_thread = new_thread.recv_timeout(BOUND).unwrap();
     siblings_counted.recv_timeout(BOUND).unwrap();
@@ -222,7 +234,9 @@ fn page_in_pauses_siblings_wherever_they_are_and_admitted_during_it() {
     let unpaused = process.0.unpaused_threads.underlying_atomic();
     assert_eq!(unpaused.load(core::sync::atomic::Ordering::SeqCst), 2);
     let new_thread = on_thread(new_thread, move |task| {
-        (enter_guest(&task), read_guest(page, PAGE_SIZE))
+        let resumed = (enter_guest(&task), read_guest(page, PAGE_SIZE));
+        terminate_thread(task);
+        resumed
     });
     assert_eq!(pauser.recv_timeout(BOUND), Ok(true));
     for sibling in [running, creator, new_thread] {
@@ -272,6 +286,7 @@ fn pauses_reach_racing_threads_and_end_with_them() {
         start.recv_timeout(BOUND).unwrap();
         send_at(&second, Point::PauseWaiting, second_waiting);
         drop(second.pause_other_threads());
+        terminate_thread(second);
     });
     sibling_checked.recv_timeout(BOUND).unwrap();
     let first = on_thread(first, move |first| {
@@ -281,7 +296,9 @@ fn pauses_reach_racing_threads_and_end_with_them() {
         ended.send(()).unwrap();
         drop(pause);
         wait_for_second.recv_timeout(BOUND).unwrap();
-        enter_guest(&first)
+        let resumed = enter_guest(&first);
+        terminate_thread(first);
+        resumed
     });
     assert_eq!(
         racing.recv_timeout(BOUND),
@@ -297,7 +314,7 @@ fn pauses_reach_racing_threads_and_end_with_them() {
     let (waiting, pauser_waiting) = mpsc::channel();
     let ending = on_thread(ending, move |ending| {
         let ended = end_thread.recv_timeout(BOUND).is_ok();
-        drop(ending);
+        terminate_thread(ending);
         ended
     });
     let exiting = on_thread(exiting, move |exiting| {

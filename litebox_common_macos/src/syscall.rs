@@ -29,6 +29,9 @@ pub mod nr {
     pub const CROSSARCH_TRAP: usize = 38;
     pub const GETPPID: usize = 39;
     pub const SIGPROCMASK: usize = 48;
+    pub const BSDTHREAD_CREATE: usize = 360;
+    pub const BSDTHREAD_TERMINATE: usize = 361;
+    pub const BSDTHREAD_REGISTER: usize = 366;
     pub const ULOCK_WAIT: usize = 515;
     pub const ULOCK_WAKE: usize = 516;
     pub const ULOCK_WAIT2: usize = 544;
@@ -498,6 +501,17 @@ fn ulock_operation(operation: usize) -> (UlockOpcode, UlockFlags) {
     )
 }
 
+bitflags::bitflags! {
+    /// `bsdthread_create` flags (`PTHREAD_START_*`), every bit retained: XNU checks them once
+    /// the thread and its port exist.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct BsdthreadCreateFlags: u32 {
+        const CUSTOM = 0x0100_0000;
+        const TSD_BASE_SET = 0x1000_0000;
+        const SUSPENDED = 0x2000_0000;
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SyscallRequest {
     Exit {
@@ -584,6 +598,29 @@ pub enum SyscallRequest {
         how: SigmaskHow,
         mask: Option<UserPtr<SigSet>>,
         old_mask: Option<UserPtrMut<SigSet>>,
+    },
+    /// `bsdthread_register`; libpthread passes its registration data where `syscalls.master`
+    /// names `stack_addr_hint` and `targetconc_ptr`.
+    BsdthreadRegister {
+        threadstart: usize,
+        pthread_size: i32,
+        data: usize,
+        data_size: usize,
+    },
+    BsdthreadCreate {
+        function: usize,
+        argument: usize,
+        stack: usize,
+        pthread: usize,
+        flags: BsdthreadCreateFlags,
+    },
+    BsdthreadTerminate {
+        stack: usize,
+        size: usize,
+        port: MachPortName,
+        /// The joiner's ulock address, or a port name: the semaphore of a thread on a
+        /// caller-supplied stack.
+        sema_or_ulock: usize,
     },
     /// `ulock_wait` and `ulock_wait2` (or a deadline with `ULF_DEADLINE`), in nanoseconds.
     UlockWait {
@@ -947,6 +984,25 @@ impl SyscallRequest {
                 how: SigmaskHow::from(int_arg(0)),
                 mask: (args[1] != 0).then(|| UserPtr::from_usize(args[1])),
                 old_mask: (args[2] != 0).then(|| UserPtrMut::from_usize(args[2])),
+            },
+            nr::BSDTHREAD_REGISTER => Self::BsdthreadRegister {
+                threadstart: args[0],
+                pthread_size: int_arg(2),
+                data: args[3],
+                data_size: args[4],
+            },
+            nr::BSDTHREAD_CREATE => Self::BsdthreadCreate {
+                function: args[0],
+                argument: args[1],
+                stack: args[2],
+                pthread: args[3],
+                flags: BsdthreadCreateFlags::from_bits_retain(TruncateExt::<u32>::trunc(args[4])),
+            },
+            nr::BSDTHREAD_TERMINATE => Self::BsdthreadTerminate {
+                stack: args[0],
+                size: args[1],
+                port: port_arg(2),
+                sema_or_ulock: args[3],
             },
             nr::ULOCK_WAIT | nr::ULOCK_WAIT2 => {
                 let (opcode, flags) = ulock_operation(args[0]);

@@ -4,11 +4,13 @@
 //! Guest thread lifecycle (XNU `thread_terminate_self` / `proc_exit`).
 
 use crate::{
-    GlobalState, GuestThread, Process, ShimPlatform, Task, ThreadState, syscalls::file::FilesState,
+    GlobalState, GuestThread, MacosShimEntrypoints, Process, ShimPlatform, Task, ThreadState,
+    syscalls::file::FilesState,
 };
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use litebox::sync::Mutex;
+use litebox_common_linux::PtRegs;
 use litebox_common_macos::TaskParams;
 use litebox_platform::sync::RawMutex as _;
 
@@ -26,22 +28,27 @@ impl<P: ShimPlatform> Task<P> {
             .expect("the first thread is below task_threadmax")
     }
 
-    /// A new thread inheriting the creator's signal mask.
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn new_sibling(&self, tsd_base: usize) -> Self {
+    /// A new thread inheriting the creator's signal mask; `None` at `TASK_THREADMAX` threads.
+    pub(crate) fn try_new_sibling(&self, tsd_base: usize) -> Option<Self> {
         let task = Self::new_thread(
             Arc::clone(&self.global),
             Arc::clone(&self.files),
             self.params,
             self.process.clone(),
             Some(&self.thread.guest),
-        )
-        .expect("below task_threadmax");
+        )?;
+        task.thread.start.set(Some(tsd_base));
         task.thread
             .guest
             .tsd_base
             .store(tsd_base, Ordering::Relaxed);
-        task
+        Some(task)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn new_sibling(&self, tsd_base: usize) -> Self {
+        self.try_new_sibling(tsd_base)
+            .expect("below task_threadmax")
     }
 
     /// `None` creates the process's first thread.
@@ -90,6 +97,10 @@ impl<P: ShimPlatform> Task<P> {
         let thread = ThreadState {
             guest,
             wait_state: litebox::event::wait::WaitState::new(global.platform),
+            start: core::cell::Cell::new(None),
+            started: core::cell::Cell::new(false),
+            terminated: core::cell::Cell::new(false),
+            join_ulock: core::cell::Cell::new(None),
         };
         Some(Self {
             global,
@@ -97,7 +108,7 @@ impl<P: ShimPlatform> Task<P> {
             params,
             process,
             thread,
-            _live: live,
+            live: Some(live),
         })
     }
 
@@ -131,9 +142,23 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    /// The thread's first shim entry: make it interruptible.
     pub(crate) fn start_thread(&self) {
+        self.thread.started.set(true);
         *self.thread.guest.interrupt.lock() = Some(self.thread.wait_state.thread_handle());
+        if let Some(tsd_base) = self.thread.start.take() {
+            use litebox::platform::ArchSpecificRegister;
+            // TODO: thread_create gives a thread zeroed floating-point state; the platform
+            // copies the creator's.
+            if self
+                .global
+                .platform
+                .set_arch_specific_register(&ArchSpecificRegister::TpidrroEl0, tsd_base)
+                .is_err()
+            {
+                litebox_util_log::error!("cannot set a new guest thread's TSD base");
+                self.exit_process(128 + litebox_common_macos::SIGSEGV);
+            }
+        }
     }
 
     /// Pauses every other thread at its next pause point until the result drops; a thread
@@ -222,10 +247,19 @@ impl<P: ShimPlatform> Drop for Pause<'_, P> {
 
 impl<P: ShimPlatform> Drop for Task<P> {
     fn drop(&mut self) {
+        // Only bsdthread_terminate or a process exit ends a started thread.
+        if self.thread.started.get() && !self.thread.terminated.get() {
+            self.exit_process(128 + litebox_common_macos::SIGABRT);
+        }
         let guest = &self.thread.guest;
-        // thread_terminate_self: the thread leaves the task and the port dies.
+        // thread_terminate_self: the thread leaves the task. thread_terminate_queue_invoke wakes a
+        // joiner while the port still names the thread; thread_deallocate_complete kills the port.
         self.process.0.threads.lock().remove(&guest.id);
         *guest.interrupt.lock() = None;
+        drop(self.live.take());
+        if let Some((address, port)) = self.thread.join_ulock.take() {
+            self.wake_joiner(address, port);
+        }
         self.global.ipc.lock().thread_port_died(guest.port);
     }
 }
@@ -254,5 +288,18 @@ impl<P: ShimPlatform> Drop for LiveThread<P> {
         if last {
             process.0.live_threads.wake_all();
         }
+    }
+}
+
+pub(crate) struct NewThread<P: ShimPlatform>(pub(crate) Task<P>);
+
+impl<P: ShimPlatform> litebox::shim::InitThread for NewThread<P> {
+    type ExecutionContext = PtRegs;
+
+    fn init(self: Box<Self>) -> Box<dyn litebox::shim::EnterShim<ExecutionContext = PtRegs>> {
+        Box::new(MacosShimEntrypoints {
+            task: self.0,
+            _not_send: core::marker::PhantomData,
+        })
     }
 }

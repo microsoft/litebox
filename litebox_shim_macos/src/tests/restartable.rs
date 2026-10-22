@@ -48,7 +48,9 @@ fn synchronize_resets_each_siblings_pc_once() {
     let blocked = |pc| {
         on_thread(task.new_sibling(0), move |sibling| {
             let waited = ulock_wait(&sibling, UL_COMPARE_AND_WAIT, lock, 0, BOUND_US).is_ok();
-            (waited, resume_at(&sibling, pc))
+            let resumed = (waited, resume_at(&sibling, pc));
+            terminate_thread(sibling);
+            resumed
         })
     };
     let (inside, outside) = (blocked(INSIDE), blocked(RANGE + 0x40));
@@ -68,7 +70,9 @@ fn synchronize_resets_each_siblings_pc_once() {
     );
     let in_shim = on_thread(task.new_sibling(0), move |in_shim| {
         synchronizer_waiting.recv_timeout(BOUND).unwrap();
-        (synchronize(&in_shim), resume_at(&in_shim, INSIDE))
+        let resumed = (synchronize(&in_shim), resume_at(&in_shim, INSIDE));
+        terminate_thread(in_shim);
+        resumed
     });
     in_guest.recv_timeout(BOUND).unwrap();
     let synchronizer = on_thread(task, move |task| {
@@ -77,7 +81,9 @@ fn synchronize_resets_each_siblings_pc_once() {
         task.global.mapping_hook.clear();
         let wake_all = [UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, lock, 0];
         assert_eq!(bsd(&task, nr::ULOCK_WAKE, &wake_all), Ok(0));
-        (synchronized, resume_at(&task, INSIDE))
+        let resumed = (synchronized, resume_at(&task, INSIDE));
+        terminate_thread(task);
+        resumed
     });
     assert_eq!(
         synchronizer.recv_timeout(BOUND),
