@@ -89,6 +89,8 @@ pub(crate) mod hook {
         Paused,
         /// A Mach message receive found a message, not dequeued yet.
         MessageFound,
+        /// A guest wait has its deadline and any waiter queued, not waited yet.
+        GuestWaiting,
     }
 
     type Hook = Box<dyn FnMut(Point) + Send>;

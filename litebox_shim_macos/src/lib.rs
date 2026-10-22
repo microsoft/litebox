@@ -53,6 +53,7 @@ pub mod syscalls;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 mod thread;
+mod wait;
 
 /// Platform capabilities required for descriptor, page, gate, and wait management.
 pub trait ShimPlatform:
@@ -168,8 +169,11 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 reported_unsupported: Mutex::new(alloc::collections::BTreeSet::new()),
                 reported_syscalls: Mutex::new(ReportedSyscalls::default()),
                 next_thread_id: AtomicU64::new(FIRST_THREAD_ID),
+                ulocks: Mutex::new(syscalls::ulock::UlockTable::default()),
                 #[cfg(all(test, target_os = "macos"))]
                 mapping_hook: syscalls::mm::hook::Slot::default(),
+                #[cfg(all(test, target_os = "macos"))]
+                waited_deadlines: Mutex::new(Vec::new()),
             }),
             files: self.files,
             random_source: self.random_source,
@@ -345,11 +349,13 @@ pub struct MacosShimEntrypoints<P: ShimPlatform> {
 /// 1. a pause of the other threads ([`Task::pause_other_threads`]), begun holding no lock: a
 ///    sibling may hold any lock until its pause point, where it holds none;
 /// 2. `macho_mappings`, XNU's map lock: held across a whole address-space change;
-/// 3. `macho_trampolines`, then `shared_cache`, then `shared_cache_reservation`;
+/// 3. `ulocks`;
+/// 4. `macho_trampolines`, then `shared_cache`, then `shared_cache_reservation`;
 ///    `maximum_protections`, only under `macho_mappings`;
-/// 4. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
-/// 5. leaves: `ipc`, `ProcessState::threads`, `restartable_ranges`, `reported_unsupported`,
-///    `reported_syscalls`, and each [`GuestThread`]'s `interrupt`.
+/// 5. the page manager's vmem lock (`mm`), released before a mapping's initializer runs;
+/// 6. leaves: `ipc` (taken under `ulocks` to resolve an owner), `ProcessState::threads`,
+///    `restartable_ranges`, `reported_unsupported`, `reported_syscalls`, and each
+///    [`GuestThread`]'s `interrupt`.
 ///
 /// Under any of these a thread may wake another (platform wait-state locks). Exit and a
 /// pause copy threads out of the registry and lock each `interrupt` without it.
@@ -374,9 +380,13 @@ struct GlobalState<P: ShimPlatform> {
     reported_unsupported: Mutex<P, alloc::collections::BTreeSet<(&'static str, i64)>>,
     reported_syscalls: Mutex<P, ReportedSyscalls>,
     next_thread_id: AtomicU64,
+    ulocks: Mutex<P, syscalls::ulock::UlockTable<P>>,
     /// Test hook run at each [`syscalls::mm::hook::Point`] on the thread that set it.
     #[cfg(all(test, target_os = "macos"))]
     mapping_hook: syscalls::mm::hook::Slot,
+    /// The deadline each guest wait past [`syscalls::mm::hook::Point::GuestWaiting`] was given.
+    #[cfg(all(test, target_os = "macos"))]
+    waited_deadlines: Mutex<P, Vec<Option<P::Instant>>>,
 }
 
 /// `thread_tid`: a system-wide unique 64-bit thread ID.
@@ -720,6 +730,19 @@ impl<P: ShimPlatform> Task<P> {
             } => self
                 .sys_sigprocmask(how, mask, old_mask)
                 .to_syscall_result(),
+            SyscallRequest::UlockWait {
+                opcode,
+                flags,
+                address,
+                value,
+                timeout,
+            } => self.sys_ulock_wait(opcode, flags, address, value, timeout),
+            SyscallRequest::UlockWake {
+                opcode,
+                flags,
+                address,
+                wake_value,
+            } => self.sys_ulock_wake(opcode, flags, address, wake_value),
             SyscallRequest::Csops {
                 pid,
                 operation,

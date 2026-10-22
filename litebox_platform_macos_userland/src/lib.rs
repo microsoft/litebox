@@ -340,6 +340,20 @@ impl<const PAGE_SIZE: usize> MachClock for MacosUserlandWithPageSize<PAGE_SIZE> 
         // SAFETY: the deadline is a scalar in mach_absolute_time's clock domain.
         unsafe { mach_wait_until(deadline) }
     }
+
+    /// Exact: [`TimeProvider::now`] reads `CLOCK_UPTIME_RAW`, which Libc's `clock_gettime`
+    /// computes as `mach_absolute_time() * numer / denom` nanoseconds (`clock_gettime.c`).
+    fn instant_at_mach_time(&self, mach_time: u64) -> Option<Instant> {
+        let timebase = self.mach_timebase_info();
+        let nanoseconds =
+            u128::from(mach_time) * u128::from(timebase.numer) / u128::from(timebase.denom);
+        Some(Instant {
+            inner: Duration::new(
+                u64::try_from(nanoseconds / 1_000_000_000).ok()?,
+                u32::try_from(nanoseconds % 1_000_000_000).unwrap(),
+            ),
+        })
+    }
 }
 
 impl<const PAGE_SIZE: usize> TimeProvider for MacosUserlandWithPageSize<PAGE_SIZE> {
@@ -3725,6 +3739,20 @@ mod tests {
             unsafe { run_thread(PanickingShim, &mut ctx) };
         });
         assert!(result.is_err(), "the panic must propagate to the caller");
+    }
+
+    #[test]
+    fn mach_times_convert_to_the_instants_they_bracket() {
+        let platform = MacosUserland::new();
+        for _ in 0..1000 {
+            let before = platform.mach_absolute_time();
+            let now = platform.now();
+            let after = platform.mach_absolute_time();
+            let earliest = platform.instant_at_mach_time(before).unwrap();
+            let latest = platform.instant_at_mach_time(after).unwrap();
+            assert!(earliest <= now && now <= latest);
+        }
+        assert!(platform.instant_at_mach_time(u64::MAX).is_some());
     }
 
     #[test]

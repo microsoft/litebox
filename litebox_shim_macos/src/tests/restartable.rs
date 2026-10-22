@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use super::mach::{mig_call, ndr, new_task, trap, word};
+use super::mach::{guest_page, mig_call, ndr, new_task, trap, word};
+use super::ulock::{UL_COMPARE_AND_WAIT, ULF_WAKE_ALL, await_waiters, ulock_wait, ulock_wake};
 use super::*;
 use litebox::utils::TruncateExt as _;
 use litebox_common_macos::syscall::mach_trap;
@@ -24,6 +25,18 @@ fn register(task: &Task<Platform>) -> KernReturn {
 fn synchronize(task: &Task<Platform>) -> KernReturn {
     let own = trap(task, mach_trap::TASK_SELF, &[]);
     KernReturn::from_raw(word(&mig_call(task, own.trunc(), 8001, &[], false), 32).cast_signed())
+}
+
+fn block_on(task: &Task<Platform>, word: usize) -> bool {
+    let timeout_us = usize::try_from(BOUND.as_micros()).unwrap();
+    ulock_wait(task, UL_COMPARE_AND_WAIT, word, 0, timeout_us).is_ok()
+}
+
+fn wake_all(task: &Task<Platform>, word: usize) {
+    assert_eq!(
+        ulock_wake(task, UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, word, 0),
+        Ok(0)
+    );
 }
 
 fn resume_at(task: &Task<Platform>, pc: usize) -> usize {
@@ -94,6 +107,31 @@ fn overlapping_synchronize_fails_with_already_waiting() {
         overlapping.recv_timeout(BOUND),
         Ok((KernReturn::ALREADY_WAITING, KernReturn::SUCCESS))
     );
+}
+
+/// A synchronize marks siblings blocked in a wait without ending the wait.
+#[test]
+fn synchronize_marks_a_sibling_blocked_in_a_wait_without_ending_it() {
+    let task = new_task();
+    assert_eq!(register(&task), KernReturn::SUCCESS);
+    let lock = guest_page(&task);
+    let blocked = |pc| {
+        on_thread(task.new_sibling(0), move |sibling| {
+            let waited = block_on(&sibling, lock);
+            (waited, resume_at(&sibling, pc))
+        })
+    };
+    let inside = blocked(INSIDE);
+    let outside = blocked(RANGE + 0x40);
+    await_waiters(&task, lock, 2);
+    let synchronizer = on_thread(task, move |task| {
+        let synchronized = synchronize(&task);
+        wake_all(&task, lock);
+        synchronized
+    });
+    assert_eq!(synchronizer.recv_timeout(BOUND), Ok(KernReturn::SUCCESS));
+    assert_eq!(inside.recv_timeout(BOUND), Ok((true, RECOVERY)));
+    assert_eq!(outside.recv_timeout(BOUND), Ok((true, RANGE + 0x40)));
 }
 
 /// A marked sibling's unresolved fault is delivered (`AST_BSD` before `AST_RESET_PCS`).
