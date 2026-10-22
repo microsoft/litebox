@@ -5,7 +5,8 @@
 //! between [`Task::continuation`] and [`Task::leave_guest`]; on failure
 //! [`ExitOnFailure`] ends the process, which bounds every shim wait.
 
-use super::mach::{mig_call, ndr, new_task, trap, word};
+use super::mach::{guest_page, mig_call, ndr, new_task, trap, word};
+use super::ulock::{UL_COMPARE_AND_WAIT, ULF_WAKE_ALL, await_waiters, ulock_wait, ulock_wake};
 use super::*;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
@@ -32,6 +33,20 @@ fn register(task: &Task<Platform>) -> KernReturn {
 fn synchronize(task: &Task<Platform>) -> KernReturn {
     let own = trap(task, mach_trap::TASK_SELF, &[]);
     KernReturn::from_raw(word(&mig_call(task, own.trunc(), 8001, &[], false), 32).cast_signed())
+}
+
+/// Block in `ulock_wait` on the zero at `word` until a wake; whether it
+/// returned success.
+fn block_on(task: &Task<Platform>, word: usize) -> bool {
+    ulock_wait(task, UL_COMPARE_AND_WAIT, word, 0, 0).is_ok()
+}
+
+/// Wake every thread blocked on `word`.
+fn wake_all(task: &Task<Platform>, word: usize) {
+    assert_eq!(
+        ulock_wake(task, UL_COMPARE_AND_WAIT | ULF_WAKE_ALL, word, 0),
+        Ok(0)
+    );
 }
 
 /// Resume `task`'s guest code at `pc`.
@@ -155,6 +170,80 @@ fn synchronize_waits_for_a_sibling_in_the_guest_and_moves_it_to_recovery() {
         assert_eq!(worker.join().unwrap(), (RECOVERY, INSIDE));
     });
     assert!(!synchronizing(&task));
+}
+
+/// A sibling interrupted in the guest that enters the shim through a
+/// syscall acknowledges at that entry: the synchronize returns while the
+/// syscall blocks, and the sibling resumes at the recovery address when it
+/// returns.
+#[test]
+fn synchronize_returns_while_an_interrupted_sibling_blocks_in_a_syscall() {
+    let task = new_task();
+    assert_eq!(register(&task), KernReturn::SUCCESS);
+    let lock = guest_page(&task);
+    std::thread::scope(|scope| {
+        let (leave, left) = mpsc::channel::<()>();
+        let (entered, in_guest) = mpsc::channel();
+        let _exit_on_failure = ExitOnFailure(&task);
+        let worker = spawn_sibling(scope, &task, move |worker| {
+            resume_at(&worker, INSIDE);
+            entered.send(Arc::clone(&worker.thread.guest)).unwrap();
+            left.recv().unwrap();
+            worker.leave_guest();
+            let waited = block_on(&worker, lock);
+            (waited, resume_at(&worker, INSIDE).pc)
+        });
+        let guest = in_guest.recv_timeout(BOUND).unwrap();
+        let synchronizer = spawn_sibling(scope, &task, |synchronizer| synchronize(&synchronizer));
+        await_bounded("the synchronize never waited", || {
+            synchronizing(&task) && guest.reset_pcs_ack.load(Ordering::Acquire)
+        });
+        leave.send(()).unwrap();
+        await_bounded("the synchronize waited for a blocked sibling", || {
+            synchronizer.is_finished()
+        });
+        assert_eq!(synchronizer.join().unwrap(), KernReturn::SUCCESS);
+        assert!(!worker.is_finished());
+        await_waiters(&task, lock, 1);
+        wake_all(&task, lock);
+        await_bounded("the wake never reached the sibling", || {
+            worker.is_finished()
+        });
+        assert_eq!(worker.join().unwrap(), (true, RECOVERY));
+    });
+}
+
+/// A sibling already blocked in a syscall is not waited for: it is marked,
+/// and resets its PC when the syscall returns. A sibling outside every
+/// range keeps its PC.
+#[test]
+fn synchronize_marks_a_sibling_blocked_in_a_syscall_without_waiting() {
+    let task = new_task();
+    assert_eq!(register(&task), KernReturn::SUCCESS);
+    let lock = guest_page(&task);
+    std::thread::scope(|scope| {
+        let _exit_on_failure = ExitOnFailure(&task);
+        let blocked = |pc| {
+            spawn_sibling(scope, &task, move |worker| {
+                let waited = block_on(&worker, lock);
+                (waited, resume_at(&worker, pc).pc)
+            })
+        };
+        let inside = blocked(INSIDE);
+        let outside = blocked(RANGE + 0x40);
+        await_waiters(&task, lock, 2);
+        let synchronizer = spawn_sibling(scope, &task, |synchronizer| synchronize(&synchronizer));
+        await_bounded("the synchronize waited for blocked siblings", || {
+            synchronizer.is_finished()
+        });
+        assert_eq!(synchronizer.join().unwrap(), KernReturn::SUCCESS);
+        wake_all(&task, lock);
+        await_bounded("the wake never reached the siblings", || {
+            inside.is_finished() && outside.is_finished()
+        });
+        assert_eq!(inside.join().unwrap(), (true, RECOVERY));
+        assert_eq!(outside.join().unwrap(), (true, RANGE + 0x40));
+    });
 }
 
 /// A sibling interrupted in the guest that terminates instead of entering

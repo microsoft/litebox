@@ -627,6 +627,17 @@ impl IpcSpace {
         self.insert_port(PortKind::Kernel(KernelObject::Thread(thread)))
     }
 
+    /// The thread a send right names in this space (`port_name_to_thread`).
+    pub(crate) fn thread_for_name(&mut self, name: u32) -> Option<crate::ThreadId> {
+        if !port_name_is_valid(name) {
+            return None;
+        }
+        match self.object_for_send_name(MachPortName(name))? {
+            (_, KernelObject::Thread(thread)) => Some(thread),
+            _ => None,
+        }
+    }
+
     /// A thread's control port dies with the thread (`ipc_thread_disable`):
     /// names for it become dead names.
     pub(crate) fn thread_port_died(&mut self, port: PortId) {

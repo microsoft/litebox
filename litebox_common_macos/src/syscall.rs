@@ -29,6 +29,9 @@ pub mod nr {
     pub const CROSSARCH_TRAP: usize = 38;
     pub const GETPPID: usize = 39;
     pub const SIGPROCMASK: usize = 48;
+    pub const ULOCK_WAIT: usize = 515;
+    pub const ULOCK_WAKE: usize = 516;
+    pub const ULOCK_WAIT2: usize = 544;
     pub const IOCTL: usize = 54;
     pub const CSOPS: usize = 169;
     pub const CSOPS_AUDITTOKEN: usize = 170;
@@ -423,6 +426,81 @@ impl From<i32> for SigmaskHow {
 #[repr(transparent)]
 pub struct SigSet(pub u32);
 
+/// A `ulock` operation code (`UL_*`, `sys/ulock.h`): the low byte of the
+/// operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UlockOpcode {
+    /// `UL_COMPARE_AND_WAIT`.
+    CompareAndWait,
+    /// `UL_UNFAIR_LOCK`.
+    UnfairLock,
+    /// `UL_COMPARE_AND_WAIT_SHARED`.
+    CompareAndWaitShared,
+    /// `UL_COMPARE_AND_WAIT64`.
+    CompareAndWait64,
+    /// `UL_COMPARE_AND_WAIT64_SHARED`.
+    CompareAndWait64Shared,
+    /// Any other code: EINVAL, in the order `ulock_wait2` and `ulock_wake`
+    /// check it.
+    Unknown(u8),
+}
+
+impl From<u8> for UlockOpcode {
+    fn from(opcode: u8) -> Self {
+        match opcode {
+            1 => Self::CompareAndWait,
+            2 => Self::UnfairLock,
+            3 => Self::CompareAndWaitShared,
+            5 => Self::CompareAndWait64,
+            6 => Self::CompareAndWait64Shared,
+            opcode => Self::Unknown(opcode),
+        }
+    }
+}
+
+bitflags::bitflags! {
+    /// `ulock` flags (`ULF_*`, `sys/ulock.h`): the operation's upper 24 bits.
+    /// Decoded with every bit retained: `ulock_wait2` and `ulock_wake`
+    /// reject unknown bits in their own order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UlockFlags: u32 {
+        const WAKE_ALL = 0x0000_0100;
+        const WAKE_THREAD = 0x0000_0200;
+        const WAKE_ALLOW_NON_OWNER = 0x0000_0400;
+        const WAIT_WORKQ_DATA_CONTENTION = 0x0001_0000;
+        const WAIT_CANCEL_POINT = 0x0002_0000;
+        const WAIT_ADAPTIVE_SPIN = 0x0004_0000;
+        const NO_ERRNO = 0x0100_0000;
+        const DEADLINE = 0x0200_0000;
+    }
+}
+
+impl UlockFlags {
+    /// `ULF_WAIT_MASK`.
+    pub const WAIT_MASK: Self = Self::NO_ERRNO
+        .union(Self::DEADLINE)
+        .union(Self::WAIT_WORKQ_DATA_CONTENTION)
+        .union(Self::WAIT_CANCEL_POINT)
+        .union(Self::WAIT_ADAPTIVE_SPIN);
+    /// `ULF_WAKE_MASK`.
+    pub const WAKE_MASK: Self = Self::NO_ERRNO
+        .union(Self::WAKE_ALL)
+        .union(Self::WAKE_THREAD)
+        .union(Self::WAKE_ALLOW_NON_OWNER);
+}
+
+/// Split a `ulock` operation into its opcode and flags, as `sys_ulock.c` does.
+fn ulock_operation(operation: usize) -> (UlockOpcode, UlockFlags) {
+    // `bsd/sys/ulock.h`.
+    const UL_OPCODE_MASK: u32 = 0x0000_00ff;
+    const UL_FLAGS_MASK: u32 = 0xffff_ff00;
+    let operation = TruncateExt::<u32>::trunc(operation);
+    (
+        UlockOpcode::from(TruncateExt::<u8>::trunc(operation & UL_OPCODE_MASK)),
+        UlockFlags::from_bits_retain(operation & UL_FLAGS_MASK),
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SyscallRequest {
     Exit {
@@ -509,6 +587,22 @@ pub enum SyscallRequest {
         how: SigmaskHow,
         mask: Option<UserPtr<SigSet>>,
         old_mask: Option<UserPtrMut<SigSet>>,
+    },
+    /// `ulock_wait` (timeout in microseconds) and `ulock_wait2` (timeout in
+    /// nanoseconds, or a deadline with `ULF_DEADLINE`), normalized to
+    /// nanoseconds.
+    UlockWait {
+        opcode: UlockOpcode,
+        flags: UlockFlags,
+        address: usize,
+        value: u64,
+        timeout: u64,
+    },
+    UlockWake {
+        opcode: UlockOpcode,
+        flags: UlockFlags,
+        address: usize,
+        wake_value: u64,
     },
     Csops {
         pid: i32,
@@ -859,6 +953,30 @@ impl SyscallRequest {
                 mask: (args[1] != 0).then(|| UserPtr::from_usize(args[1])),
                 old_mask: (args[2] != 0).then(|| UserPtrMut::from_usize(args[2])),
             },
+            nr::ULOCK_WAIT | nr::ULOCK_WAIT2 => {
+                let (opcode, flags) = ulock_operation(args[0]);
+                Self::UlockWait {
+                    opcode,
+                    flags,
+                    address: args[1],
+                    value: u64_arg(2),
+                    timeout: if number == nr::ULOCK_WAIT {
+                        // sys_ulock_wait: a 32-bit count of microseconds.
+                        u64::from(TruncateExt::<u32>::trunc(args[3])) * 1000
+                    } else {
+                        u64_arg(3)
+                    },
+                }
+            }
+            nr::ULOCK_WAKE => {
+                let (opcode, flags) = ulock_operation(args[0]);
+                Self::UlockWake {
+                    opcode,
+                    flags,
+                    address: args[1],
+                    wake_value: u64_arg(2),
+                }
+            }
             nr::CSOPS_AUDITTOKEN if args[4] == 0 => return Err(Errno::EINVAL),
             nr::CSOPS | nr::CSOPS_AUDITTOKEN => Self::Csops {
                 pid: int_arg(0),

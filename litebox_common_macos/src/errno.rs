@@ -71,6 +71,7 @@ pub enum Errno {
     EOPNOTSUPP = 102,
     /// No such MAC policy registered.
     ENOPOLICY = 103,
+    EOWNERDEAD = 105,
 }
 
 impl core::error::Error for Errno {}
