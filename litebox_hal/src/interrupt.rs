@@ -473,4 +473,9 @@ impl LocalApic {
             Some(_) => self.write(reg::TIMER_INITIAL_COUNT, 0),
         }
     }
+
+    /// Whether the timer runs in TSC-deadline mode, rather than counting down.
+    pub fn has_tsc_deadline(&self) -> bool {
+        self.one_shot.is_none()
+    }
 }
