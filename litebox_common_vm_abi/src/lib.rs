@@ -169,24 +169,25 @@
 //!   (`StartChildWithExistingRunner`), which [`encode_clone_descriptor`]
 //!   describes. The kernel then makes the clone's handshake, as a launched
 //!   process's, with the request runners make (for the current
-//!   `litebox_broker_protocol` version), before the clone runs. The clone's
+//!   `litebox_broker_protocol` version), as the clone runs. The clone's
 //!   [`CallId::BrokerHandshake`] returns its response, with the startup data
 //!   passed along, if its request is that one, else
 //!   [`Status::InvalidArgument`]; either way, it is the clone's one attempt.
-//! - The runner publishes requests and consumes responses, with
-//!   [`CallId::Futex`] on ring words, as the userland transport uses the
-//!   host's futex. The kernel's broker changes the ring words, and serves the
-//!   published requests apart from the call, as the userland broker's
-//!   workers do; so on a word of the control ring:
-//!   - [`FutexOp::Wake`] on the requests' producer wake counter has the kernel
-//!     serve them (before the call returns, unless a request waits, e.g., for
-//!     a device); on other words, it wakes nothing.
-//!   - [`FutexOp::Wait`] needs no wake: it returns once the word differs from
-//!     `expected`, the kernel serving the published requests meanwhile. It
-//!     is not interrupted ([`Status::Interrupted`]); a thread interrupted
-//!     meanwhile takes the interrupt once it resumes. Without a deadline, a
-//!     word other than the notification wake counter is [`Status::Stalled`]
-//!     once the kernel has served every published request.
+//! - The runner publishes requests and consumes responses as the userland
+//!   transport does, with [`CallId::Futex`] in place of the host's futex, on
+//!   the waitable words of `litebox_broker_transport`'s single-lane
+//!   `ControlRingLayout`. On those words:
+//!   - [`FutexOp::Wake`] wakes the broker first if it waits there, then up to
+//!     the rest of `count` of the process's threads; `woken` counts both. On
+//!     the notifications' consumer wake counter, it publishes what a full ring
+//!     held back and wakes nobody.
+//!   - [`FutexOp::Wait`] returns at a Wake, once the word differs from
+//!     `expected`, or at its deadline; it is not interrupted
+//!     ([`Status::Interrupted`]). Without a deadline, on a word other than the
+//!     notifications' producer wake counter, the Wait of a process's only live
+//!     thread is [`Status::Stalled`] once the broker waits on the ring.
+//!   - A wake counter that moves four times in a row without a new request or
+//!     room for a response fails the association.
 //! - The ring's notification direction carries readiness of broker objects
 //!   (e.g., standard input) from the kernel, published as it changes; the
 //!   runner consumes them and waits for them on the direction's producer
@@ -198,9 +199,8 @@
 //! - If the response ring is full, the kernel holds one response and consumes
 //!   no further request.
 //! - A malformed ring or request kills the process. Before the handshake, a
-//!   futex operation on the control ring is [`Status::Denied`]; on the ring,
-//!   only the words that `litebox_broker_transport`'s single-lane
-//!   `ControlRingLayout` lets a peer access as `u32` are valid.
+//!   futex operation on the control ring is [`Status::Denied`]; one on a word
+//!   that is not waitable, [`Status::InvalidArgument`].
 
 #![no_std]
 
@@ -961,7 +961,8 @@ pub struct CloneReply {
 
 /// `clear`: zero, or a `u32` word of the process that the kernel sets to
 /// zero, waking its futex waiters, once the thread is gone (as Linux's
-/// `CLONE_CHILD_CLEARTID`); failing to is ignored.
+/// `CLONE_CHILD_CLEARTID`); failing to is ignored, as is a word of the
+/// broker's control ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct ExitThreadRequest {

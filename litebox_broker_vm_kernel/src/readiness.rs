@@ -20,6 +20,7 @@ use litebox_broker_transport::control_ring::{
 use litebox_platform_vm_kernel::cpu;
 use litebox_platform_vm_kernel::preempt::KernelMutex;
 
+use crate::HostAssociationFailureCoordinator;
 use crate::memory::PinnedControlRing;
 use publisher::KernelPublisher;
 
@@ -29,8 +30,7 @@ pub(crate) struct KernelReadiness {
     publisher: KernelPublisher,
     /// Until the handshake and after the association ends: `None`.
     notifications: KernelMutex<Option<Producer>>,
-    /// The process corrupted its notification ring.
-    failed: AtomicBool,
+    pub(crate) failure_coordinator: HostAssociationFailureCoordinator,
     /// A notification was written since [`Self::take_published`].
     published: AtomicBool,
     /// A thread of the process blocks in a wait that a notification would
@@ -47,7 +47,7 @@ impl KernelReadiness {
         Self {
             publisher: KernelPublisher::default(),
             notifications: KernelMutex::new(None),
-            failed: AtomicBool::new(false),
+            failure_coordinator: HostAssociationFailureCoordinator::default(),
             published: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             console_wakes: AtomicU32::new(0),
@@ -113,27 +113,23 @@ impl KernelReadiness {
             written: false,
         };
         let result = self.publisher.publish_pending(&mut ring);
-        if ring.written {
+        let written = ring.written;
+        if written {
             self.published.store(true, Ordering::Relaxed);
+        }
+        if let Err(RingError::Ring(error)) = &result {
+            *notifications = None;
+            self.publisher.close();
+            self.failure_coordinator
+                .report(format_args!("notification ring: {error:?}"));
         }
         // See `set_waiting`.
         fence(Ordering::SeqCst);
         // For the CPUs to poll the waits again, wherever they run. (A process
         // with none, running on another CPU, sees `published` at its next
         // kernel entry.)
-        if (ring.written || matches!(result, Err(RingError::Ring(_))))
-            && self.waiting.load(Ordering::SeqCst)
-        {
+        if written && self.waiting.load(Ordering::SeqCst) {
             cpu::notify_all();
-        }
-        match result {
-            Ok(()) | Err(RingError::Full) => {}
-            Err(RingError::Ring(error)) => {
-                log::warn!("broker notification ring failed: {error:?}");
-                *notifications = None;
-                self.publisher.close();
-                self.failed.store(true, Ordering::Relaxed);
-            }
         }
     }
 
@@ -149,12 +145,6 @@ impl KernelReadiness {
     /// Whether a notification was written since the last call.
     pub(crate) fn take_published(&self) -> bool {
         self.published.swap(false, Ordering::Relaxed)
-    }
-
-    /// Whether the process corrupted its notification ring, which fails the
-    /// association.
-    pub(crate) fn failed(&self) -> bool {
-        self.failed.load(Ordering::Relaxed)
     }
 }
 

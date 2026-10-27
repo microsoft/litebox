@@ -28,6 +28,7 @@ use spin::Mutex;
 /// How often a console that does not interrupt is polled while output waits
 /// for it.
 const OUTPUT_POLL: Duration = Duration::from_millis(1);
+const INPUT_POLL: Duration = Duration::from_millis(10);
 
 /// A byte-stream device behind the standard streams.
 pub trait Console: Sync {
@@ -45,8 +46,6 @@ pub trait Console: Sync {
     /// Whether [`Self::write`] would take something now.
     fn can_write(&self) -> bool;
 
-    /// Whether the device interrupts once it can take output again; if not,
-    /// the broker polls it while output waits for it.
     fn interrupts(&self) -> bool;
 }
 
@@ -125,6 +124,11 @@ struct Stdin {
     watchers: ReadinessWatchers,
     /// Whether input was pending when last looked at.
     readable: bool,
+    polled: Option<Instant>,
+    // TODO: clear it once the last registration ends: while it is set, the
+    // input poll keeps a wait that nothing else can end from being found
+    // stalled.
+    watched: bool,
 }
 
 impl ConsoleStdio {
@@ -141,7 +145,7 @@ impl ConsoleStdio {
     /// Wakes standard-input watchers if input started to be pending, and
     /// output watchers once the device can take output again after a failure
     /// (see [`OutputLevel`]).
-    pub(crate) fn poll(&self) {
+    pub(crate) fn poll(&self, now: Instant) {
         {
             let mut stdin = self.stdin.lock();
             let readable = self.console.has_input();
@@ -149,6 +153,7 @@ impl ConsoleStdio {
                 stdin.watchers.publish(ReadinessFlags::READ);
             }
             stdin.readable = readable;
+            stdin.polled = Some(now);
         }
         if self.writable.poll(|| self.console.can_write()) {
             self.publish_writable(|| self.output.lock().publish(ReadinessFlags::WRITE));
@@ -188,18 +193,31 @@ impl ConsoleStdio {
         self.writable.fail();
     }
 
-    /// While output waits for a console that does not interrupt, when to poll
-    /// it next.
-    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        (!self.writable.is_up() && !self.console.interrupts())
-            .then(|| now.saturating_add(OUTPUT_POLL))
+    /// Input may be watched while a process is `associated`: broker core does not
+    /// tell when the last registration ends.
+    pub(crate) fn next_deadline(&self, now: Instant, associated: bool) -> Option<Instant> {
+        if self.console.interrupts() {
+            return None;
+        }
+        let output = (!self.writable.is_up()).then(|| now.saturating_add(OUTPUT_POLL));
+        let stdin = self.stdin.lock();
+        let due = stdin
+            .polled
+            .map_or(now, |polled| polled.saturating_add(INPUT_POLL));
+        let input = (associated && stdin.watched && !stdin.readable).then_some(due);
+        [output, input].into_iter().flatten().min()
     }
 }
 
 impl StdioProvider for ConsoleStdio {
     fn read(&self, output: &mut dyn ReadBuffer) -> Result<usize, StdioProviderError> {
         let mut staged = bounce_buffer(output.len())?;
-        match self.console.read(&mut staged) {
+        let read = self.console.read(&mut staged);
+        if read.is_some_and(|read| read < staged.len()) {
+            // Short: it took all that was pending.
+            self.stdin.lock().readable = false;
+        }
+        match read {
             None => Ok(0),
             Some(0) => Err(StdioProviderError::WouldBlock),
             Some(read) => {
@@ -265,7 +283,10 @@ impl StdioProvider for ConsoleStdio {
     ) -> litebox_broker_core::Result<()> {
         match stream {
             StdioStream::Stdin => {
-                self.stdin.lock().watchers.watch(registration)?;
+                let mut stdin = self.stdin.lock();
+                stdin.watchers.watch(registration)?;
+                stdin.watched = true;
+                drop(stdin);
                 if self.console.has_input() {
                     registration.publish(ReadinessFlags::READ);
                 }
@@ -294,6 +315,7 @@ mod tests {
         /// How many times [`Console::can_write`] looked at the room.
         looks: AtomicUsize,
         interrupts: bool,
+        input: AtomicBool,
     }
 
     impl Console for Device {
@@ -302,7 +324,7 @@ mod tests {
         }
 
         fn has_input(&self) -> bool {
-            true
+            self.input.load(Ordering::Relaxed)
         }
 
         fn write(&self, _stream: StdioOutputStream, input: &[u8]) -> usize {
@@ -329,6 +351,7 @@ mod tests {
             taken: Mutex::new(Vec::new()),
             looks: AtomicUsize::new(0),
             interrupts,
+            input: AtomicBool::new(true),
         }))
     }
 
@@ -476,7 +499,7 @@ mod tests {
                     Event::Poll => {
                         let looks = device.looks.load(Ordering::Relaxed);
                         let was_up = stdio.writable.is_up();
-                        stdio.poll();
+                        stdio.poll(Instant::from_nanos(0));
                         assert_eq!(
                             !was_up && stdio.writable.is_up(),
                             failed && room,
@@ -580,19 +603,62 @@ mod tests {
         for interrupts in [false, true] {
             let device = device(0, interrupts);
             let stdio = ConsoleStdio::new(device);
-            assert_eq!(stdio.next_deadline(now), None);
+            assert_eq!(stdio.next_deadline(now, true), None);
             assert!(
                 stdio
                     .write(StdioOutputStream::Stdout, &[0u8].as_slice())
                     .is_err()
             );
             let poll = (!interrupts).then(|| now.saturating_add(OUTPUT_POLL));
-            assert_eq!(stdio.next_deadline(now), poll);
-            stdio.poll();
-            assert_eq!(stdio.next_deadline(now), poll);
+            assert_eq!(stdio.next_deadline(now, true), poll);
+            stdio.poll(now);
+            assert_eq!(stdio.next_deadline(now, true), poll);
             device.room.store(1, Ordering::Relaxed);
-            stdio.poll();
-            assert_eq!(stdio.next_deadline(now), None);
+            stdio.poll(now);
+            assert_eq!(stdio.next_deadline(now, true), None);
+        }
+    }
+
+    #[test]
+    fn a_console_without_interrupts_is_polled_for_watched_input() {
+        let now = Instant::from_nanos(0);
+        for interrupts in [false, true] {
+            let device = device(1, interrupts);
+            device.input.store(false, Ordering::Relaxed);
+            let stdio = ConsoleStdio::new(device);
+            stdio.poll(now);
+            assert_eq!(stdio.next_deadline(now, true), None, "not watched");
+            stdio.stdin.lock().watched = true;
+            let polled = (!interrupts).then(|| now.saturating_add(INPUT_POLL));
+            assert_eq!(stdio.next_deadline(now, true), polled, "watched, no input");
+            let later = now.saturating_add(INPUT_POLL / 2);
+            assert_eq!(
+                stdio.next_deadline(later, true),
+                polled,
+                "a deadline published without a poll keeps the last poll's"
+            );
+            assert_eq!(
+                stdio.next_deadline(now, false),
+                None,
+                "the last process, and its registrations, gone"
+            );
+            device.input.store(true, Ordering::Relaxed);
+            stdio.poll(now);
+            assert_eq!(stdio.next_deadline(now, true), None, "input pending");
+            device.input.store(false, Ordering::Relaxed);
+            stdio.poll(now);
+            device.room.store(0, Ordering::Relaxed);
+            assert!(
+                stdio
+                    .write(StdioOutputStream::Stdout, &[0u8].as_slice())
+                    .is_err()
+            );
+            let late = now.saturating_add(INPUT_POLL.saturating_sub(OUTPUT_POLL / 2));
+            assert_eq!(
+                stdio.next_deadline(late, true),
+                polled,
+                "output waiting keeps an earlier input poll"
+            );
         }
     }
 }

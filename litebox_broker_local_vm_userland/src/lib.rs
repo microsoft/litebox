@@ -7,10 +7,8 @@
 //! shared buffers (see `litebox_common_vm_abi`, Broker).
 //!
 //! Where the userland transport uses the host's futex, this one uses the
-//! kernel's (`Futex`), on the same ring words. The kernel serves the ring
-//! apart from it, so a call takes a Wake (on the requests' producer wake
-//! counter) and, unless the response is already there, a Wait. Shared memory
-//! is accessed only through `peer_memory`.
+//! kernel's (`Futex`), on the same ring words. Shared memory is accessed only
+//! through `peer_memory`.
 //!
 //! Notifications (readiness of broker objects, e.g., standard input) have no
 //! receiver thread: the runner receives them with [`Notifications::receive`],
@@ -50,6 +48,7 @@ use litebox_common_vm_abi::{
 };
 use litebox_platform::buffer::RawBytes;
 use litebox_platform::peer_memory;
+#[cfg(debug_assertions)]
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_userland::{Instant, NotificationReceiver, VmUserland, kcall};
 
@@ -115,8 +114,6 @@ impl LocalSetupChannel for KernelBrokerSetup {
 struct Rings {
     requests: ControlRingProducer<KernelControlRing>,
     responses: ControlRingConsumer<KernelControlRing>,
-    /// For the Wake that has the kernel serve requests.
-    words: KernelControlRing,
 }
 
 impl Rings {
@@ -136,8 +133,7 @@ impl Rings {
                 }
             }
         }
-        // The kernel announces no waits, so `wake_consumer` would skip this.
-        broker_wake(self.words.start).map_err(ChannelError::Kernel)?;
+        self.requests.wake_consumer()?;
         let response = loop {
             match self.responses.try_read(wire::decode_response) {
                 Ok(ControlRingReadStatus::Message(response)) => break response,
@@ -160,7 +156,10 @@ impl Rings {
 pub struct KernelBrokerChannel {
     /// `None` once a call has failed the association. A thread may be
     /// preempted, or wait in the kernel, holding it.
+    #[cfg(not(debug_assertions))]
     rings: litebox_platform::sync::Mutex<VmUserland, Option<Rings>>,
+    #[cfg(debug_assertions)]
+    rings: Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>,
 }
 
 impl LocalCallChannel for KernelBrokerChannel {
@@ -358,10 +357,10 @@ impl WaitableSharedMemory for KernelControlRing {
         broker_wait(self.start, offset, expected, None).map_err(ChannelError::Kernel)
     }
 
-    /// The kernel waits on no ring word, so it announces no waits for this
-    /// to wake; [`broker_wake`] has it serve new requests.
-    fn wake_one(&self, _offset: usize) -> Result<(), ChannelError> {
-        Ok(())
+    fn wake_one(&self, offset: usize) -> Result<(), ChannelError> {
+        broker_wake(self.start, offset, 1)
+            .map(|_| ())
+            .map_err(ChannelError::Kernel)
     }
 }
 
@@ -370,6 +369,8 @@ pub struct Notifications {
     consumer: ControlRingConsumer<KernelControlRing>,
     /// For [`self_check`].
     words: KernelControlRing,
+    #[cfg(debug_assertions)]
+    rings: Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>,
 }
 
 /// Returns the broker's local endpoint, the startup data of a launched
@@ -406,17 +407,19 @@ pub fn connect(
                 .unwrap_or_else(|_| unreachable!("a single-lane layout has one lane"));
             let (request_producer, response_consumer) =
                 (lane.request_producer, lane.response_consumer);
+            let rings = litebox_platform::sync::Mutex::new(Some(Rings {
+                requests: request_producer,
+                responses: response_consumer,
+            }));
+            #[cfg(debug_assertions)]
+            let rings = Arc::new(rings);
             let notifications = Notifications {
                 consumer: notification_consumer,
                 words: ring()?,
+                #[cfg(debug_assertions)]
+                rings: rings.clone(),
             };
-            let channel = KernelBrokerChannel {
-                rings: litebox_platform::sync::Mutex::new(Some(Rings {
-                    requests: request_producer,
-                    responses: response_consumer,
-                    words: ring()?,
-                })),
-            };
+            let channel = KernelBrokerChannel { rings };
             let shared_memory: Arc<dyn SharedMemory> = Arc::new(KernelSharedMemory {
                 region: info.broker_shared_memory,
             });
@@ -443,7 +446,7 @@ impl Notifications {
         loop {
             let start = self.words.start;
             let (received, wake_count) =
-                self.read_published(&mut dispatch, || broker_wake(start))?;
+                self.read_published(&mut dispatch, || publish_rest(start))?;
             if received != 0 {
                 return Ok(received);
             }
@@ -468,13 +471,14 @@ impl Notifications {
         mut dispatch: impl FnMut(BrokerNotification),
     ) -> Result<usize, ChannelError> {
         let start = self.words.start;
-        Ok(self.read_published(&mut dispatch, || broker_wake(start))?.0)
+        Ok(self
+            .read_published(&mut dispatch, || publish_rest(start))?
+            .0)
     }
 
     /// As [`Self::try_receive`], also returning the producer wake count to
-    /// wait on while the ring stays empty; `publish_rest` (e.g.,
-    /// [`broker_wake`]) has the kernel publish what did not fit in a full
-    /// ring.
+    /// wait on while the ring stays empty; `publish_rest` has the kernel publish
+    /// what did not fit in a full ring.
     ///
     /// Reads what is published, publishes its progress, and only then
     /// dispatches it, until a read finds nothing: dispatching may take long
@@ -655,25 +659,17 @@ fn read_error(error: ControlRingReadError<WireError>) -> ChannelError {
     }
 }
 
-/// The kernel's futex on the control ring at `start`, at `offset`.
-fn futex(
-    start: usize,
-    request: impl FnOnce(u64) -> FutexRequest,
-    offset: usize,
-) -> Result<(), Status> {
-    kcall::call(&request((start + offset) as u64)).map(|_| ())
+fn broker_wake(start: usize, offset: usize, count: u64) -> Result<u64, Status> {
+    kcall::call(&FutexRequest::wake((start + offset) as u64, count)).map(|reply| reply.woken)
 }
 
-/// Has the kernel serve published broker requests: a wake on the requests'
-/// producer wake counter of the control ring at `start`.
-fn broker_wake(start: usize) -> Result<(), Status> {
-    let offset = LAYOUT.requests(0).producer_wake_offset();
-    futex(start, |addr| FutexRequest::wake(addr, 1), offset)
+/// Whatever the kernel's announcement: the kernel never waits for room in the
+/// notification ring.
+fn publish_rest(start: usize) -> Result<(), Status> {
+    let offset = LAYOUT.notifications().consumer_wake_offset();
+    broker_wake(start, offset, 1).map(|_| ())
 }
 
-/// Has the kernel serve published broker requests, and waits while the word
-/// at `offset` into the control ring at `start` equals `expected`, until
-/// `deadline`, if any.
 fn broker_wait(
     start: usize,
     offset: usize,
@@ -682,44 +678,44 @@ fn broker_wait(
 ) -> Result<(), Status> {
     // Zero means none, so the (theoretical) instant zero waits from 1 ns.
     let deadline = deadline.map_or(0, |deadline| deadline.as_nanos().max(1));
-    futex(
-        start,
-        |addr| FutexRequest::wait(addr, expected, deadline),
-        offset,
-    )
+    kcall::call(&FutexRequest::wait(
+        (start + offset) as u64,
+        expected,
+        deadline,
+    ))
+    .map(|_| ())
 }
 
-/// Self-check (debug builds): the broker's futex operations, on the
-/// notification ring's producer wake counter and on the request ring's
-/// consumer wake counter, which only the kernel's serving changes.
+/// Self-check (debug builds) of the ring `Futex`'s contract.
 ///
 /// # Panics
 ///
 /// On a failed check.
+#[cfg(debug_assertions)]
 pub fn self_check(notifications: &Notifications, platform: &VmUserland) {
-    let notified = LAYOUT.notifications().producer_wake_offset();
-    let served = LAYOUT.requests(0).consumer_wake_offset();
-    let now = || platform.now();
+    let start = notifications.words.start;
     let current = |offset| {
         notifications
             .words
             .load_u32_acquire(offset)
             .expect("a ring word")
     };
-    let start = notifications.words.start;
-    broker_wake(start).expect("waking an idle broker");
-    // The broker waits on no other word.
-    assert_eq!(
-        futex(start, |addr| FutexRequest::wake(addr, 1), notified),
-        Ok(())
-    );
-    let wake_count = current(notified);
-    assert_eq!(
-        broker_wait(start, notified, wake_count.wrapping_add(1), None),
-        Ok(()),
-        "word differs"
-    );
-    let soon = now()
+    let requested = LAYOUT.requests(0).producer_wake_offset();
+    let served = LAYOUT.requests(0).consumer_wake_offset();
+    let responded = LAYOUT.responses(0).producer_wake_offset();
+    let notified = LAYOUT.notifications().producer_wake_offset();
+    for _ in 0..4 {
+        assert!(
+            broker_wake(start, requested, 1).is_ok_and(|woken| woken <= 1),
+            "a Wake with nothing published"
+        );
+    }
+    assert_eq!(broker_wake(start, requested, 0), Ok(0), "a Wake of none");
+    assert_eq!(broker_wake(start, notified, 1), Ok(0), "no waiter");
+    let mut rings = notifications.rings.lock();
+    let rings = rings.as_mut().expect("the association works");
+    let soon = platform
+        .now()
         .checked_add(core::time::Duration::from_millis(1))
         .expect("the clock is far from overflowing");
     assert_eq!(
@@ -730,12 +726,106 @@ pub fn self_check(notifications: &Notifications, platform: &VmUserland) {
         broker_wait(start, served, current(served), Some(soon)),
         Err(Status::TimedOut)
     );
-    assert!(now() >= soon, "a timed wait returned early");
+    assert!(platform.now() >= soon, "a timed Wait returned early");
+    assert_eq!(
+        broker_wait(start, served, current(served).wrapping_add(1), None),
+        Ok(()),
+        "the word differs"
+    );
+    let announcement = (0..LAYOUT.memory_size())
+        .step_by(size_of::<u32>())
+        .find(|&offset| LAYOUT.permits_u32(offset) && LAYOUT.waitable_word_index(offset).is_none())
+        .expect("an announcement word");
+    assert_eq!(
+        broker_wait(start, announcement, 0, None),
+        Err(Status::InvalidArgument)
+    );
+    assert_eq!(
+        broker_wake(start, announcement, 1),
+        Err(Status::InvalidArgument)
+    );
     assert_eq!(broker_wait(start, 0, 0, None), Err(Status::InvalidArgument));
     let mut wake = FutexRequest::wake((start + served) as u64, 1);
     wake.expected = 1;
-    assert_eq!(kcall::call(&wake), Err(Status::InvalidArgument));
-    broker_wake(start).expect("the association survives");
+    assert_eq!(kcall::call(&wake).map(|_| ()), Err(Status::InvalidArgument));
+    let held = LAYOUT.responses(0).slot_count();
+    for request_id in 0..=held {
+        write_request(rings, request_id);
+    }
+    let stalled = loop {
+        match broker_wait(start, responded, current(responded), None) {
+            Ok(()) => {}
+            stalled => break stalled,
+        }
+    };
+    assert_eq!(stalled, Err(Status::Stalled), "the broker holds a response");
+    assert_eq!(drain_responses(rings, 0).0, held);
+    rings
+        .responses
+        .wake_producer()
+        .expect("a Wake of the broker");
+    await_response(rings, held);
+}
+
+#[cfg(debug_assertions)]
+fn await_response(rings: &mut Rings, request_id: u64) {
+    loop {
+        let (answered, wake_count) = drain_responses(rings, request_id);
+        if answered > request_id {
+            return;
+        }
+        rings
+            .responses
+            .wait_for_message(wake_count)
+            .expect("the response's Wait");
+    }
+}
+
+#[cfg(debug_assertions)]
+fn write_request(rings: &mut Rings, request_id: u64) {
+    let request = wire::encode_request(&BrokerRequest {
+        request_id: litebox_broker_protocol::RequestId(request_id),
+        operation: litebox_broker_protocol::message::BrokerOperation::CheckReadiness(
+            litebox_broker_protocol::ObjectHandle(u64::MAX),
+        ),
+    });
+    while let ControlRingWriteStatus::Full { wake_count } = rings
+        .requests
+        .try_write(&request)
+        .expect("a ring that works")
+    {
+        rings
+            .requests
+            .wait_for_capacity(wake_count)
+            .expect("room for a request");
+    }
+    rings
+        .requests
+        .wake_consumer()
+        .expect("a Wake of the broker");
+}
+
+#[cfg(debug_assertions)]
+fn drain_responses(rings: &mut Rings, mut answered: u64) -> (u64, u32) {
+    let wake_count = loop {
+        match rings
+            .responses
+            .try_read(wire::decode_response)
+            .expect("a well-formed response")
+        {
+            ControlRingReadStatus::Message(response) => {
+                assert_eq!(
+                    response.request_id,
+                    litebox_broker_protocol::RequestId(answered),
+                    "responses in order"
+                );
+                answered += 1;
+            }
+            ControlRingReadStatus::Empty { wake_count } => break wake_count,
+        }
+    };
+    rings.responses.publish_head().expect("a ring that works");
+    (answered, wake_count)
 }
 
 #[cfg(test)]
@@ -760,6 +850,8 @@ mod tests {
                 .into_local()
                 .notification_consumer,
             words: ring(),
+            #[cfg(debug_assertions)]
+            rings: Arc::new(litebox_platform::sync::Mutex::new(None)),
         };
         let producer = ControlRing::new(ring(), LAYOUT)
             .expect("ring")

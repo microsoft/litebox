@@ -5,12 +5,15 @@
 //! mapping: the shared buffers, populated as they are accessed, and the
 //! control ring. The runner may write either at any time, from other CPUs.
 
-use crate::{CONTROL_RING_LAYOUT, CONTROL_RING_SIZE};
+use crate::inbox::{Inbox, RingWait, Watched};
+use crate::{CONTROL_RING_LAYOUT, CONTROL_RING_SIZE, Runtime};
 use alloc::sync::Arc;
 use core::ops::Range;
+use litebox_broker_transport::control_ring::WaitableSharedMemory;
 use litebox_broker_transport::shared_memory::{ControlRingMemory, SharedMemory, SharedMemoryError};
 use litebox_platform::peer_memory;
 use litebox_platform_vm_kernel::PinnedUserPages;
+use litebox_platform_vm_kernel::kthread;
 
 /// Calls `copy` for each page's part of `offset..offset + len` of `pages`,
 /// with that part's range within `0..len`.
@@ -83,12 +86,33 @@ impl SharedMemory for UserSharedMemory {
 /// The control ring at the start of pinned pages, through the kernel's
 /// mapping. Accesses keep to [`CONTROL_RING_LAYOUT`].
 #[derive(Clone)]
-pub(crate) struct PinnedControlRing(Arc<PinnedUserPages>);
+pub(crate) struct PinnedControlRing(Arc<Pinned>);
+
+struct Pinned {
+    pages: PinnedUserPages,
+    inbox: Inbox,
+}
 
 impl PinnedControlRing {
-    /// `None` if `pages` cannot hold the ring.
-    pub(crate) fn new(pages: PinnedUserPages) -> Option<Self> {
-        (pages.len() >= CONTROL_RING_SIZE).then_some(Self(Arc::new(pages)))
+    pub(crate) fn new(pages: PinnedUserPages, runtime: Arc<Runtime>) -> Option<Self> {
+        (pages.len() >= CONTROL_RING_SIZE).then(|| {
+            Self(Arc::new(Pinned {
+                pages,
+                inbox: Inbox::new(runtime),
+            }))
+        })
+    }
+
+    pub(crate) fn inbox(&self) -> &Inbox {
+        &self.0.inbox
+    }
+
+    pub(crate) fn wait(&self, ring: Option<RingWait>) {
+        self.inbox().wait(ring, |wait| self.differs(wait));
+    }
+
+    pub(crate) fn differs(&self, wait: RingWait) -> bool {
+        self.load_u32_acquire(wait.watched.offset()) != Ok(wait.expected)
     }
 
     fn word<T>(&self, offset: usize, permitted: bool) -> Result<*mut T, SharedMemoryError> {
@@ -101,6 +125,7 @@ impl PinnedControlRing {
         // An aligned word never crosses a page.
         let (address, _) = self
             .0
+            .pages
             .kernel_address(offset)
             .map_err(|_| SharedMemoryError::InvalidRange)?;
         Ok(address.cast())
@@ -125,7 +150,7 @@ impl PinnedControlRing {
         if !CONTROL_RING_LAYOUT.permits_byte_range(offset, len) {
             return Err(SharedMemoryError::InvalidRange);
         }
-        for_each_page_part(&self.0, offset, len, copy)
+        for_each_page_part(&self.0.pages, offset, len, copy)
     }
 }
 
@@ -198,6 +223,32 @@ impl ControlRingMemory for PinnedControlRing {
             peer_memory::store_u64_release(store, value);
             peer_memory::increment_u32_release(increment);
         }
+        Ok(())
+    }
+}
+
+/// No spin (the default `spin_limit`): it would delay a handoff's caller.
+impl WaitableSharedMemory for PinnedControlRing {
+    type Error = SharedMemoryError;
+
+    fn wait_access_error(error: SharedMemoryError) -> SharedMemoryError {
+        error
+    }
+
+    fn wait_while_equal(&self, offset: usize, expected: u32) -> Result<(), SharedMemoryError> {
+        debug_assert!(kthread::in_kthread(), "only the association's thread waits");
+        let watched = Watched::at(offset).ok_or(SharedMemoryError::InvalidRange)?;
+        self.wait(Some(RingWait { watched, expected }));
+        Ok(())
+    }
+
+    /// The runner's waits are the scheduler's, which polls them at the thread's stop.
+    fn wake_one(&self, offset: usize) -> Result<(), SharedMemoryError> {
+        debug_assert!(
+            matches!(CONTROL_RING_LAYOUT.waitable_word_index(offset), Some(1 | 2)),
+            "the thread wakes the runner only on the requests' consumer wake counter and the \
+             responses' producer wake counter"
+        );
         Ok(())
     }
 }
