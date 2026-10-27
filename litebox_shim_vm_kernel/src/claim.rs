@@ -33,7 +33,7 @@ use core::time::Duration;
 use litebox_broker_vm_kernel::AssociationThread;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::cpu::{self, CpuId, MAX_CPUS};
-use litebox_platform_vm_kernel::{Instant, LOCK_WARNING};
+use litebox_platform_vm_kernel::{AddressSpaceId, Instant, LOCK_WARNING};
 
 const NO_CPU: u8 = u8::MAX;
 
@@ -87,9 +87,9 @@ pub(crate) struct Owned {
 // references, and add to their `broker_time`, atomically.
 // What other CPUs reach otherwise is thread-safe itself: the parts of
 // `inner` it shares with the broker (e.g., its readiness) and the platform,
-// and its `platform`, which never changes (e.g., for a claim wait's clock);
-// the rest of `Owned` is atomic. Its last reference drops it, with exclusive
-// access.
+// and its `platform` (e.g., for a claim wait's clock) and `address_space`,
+// which never change; the rest of `Owned` is atomic. Its last reference drops
+// it, with exclusive access.
 unsafe impl Send for Owned {}
 // Safety: as for `Send`.
 unsafe impl Sync for Owned {}
@@ -237,6 +237,10 @@ impl Owned {
     /// Without the claim: set at creation, and atomic.
     pub(crate) fn broker_usage(&self) -> &Arc<AtomicU64> {
         &self.inner.broker_usage
+    }
+
+    pub(crate) fn address_space(&self) -> AddressSpaceId {
+        self.inner.address_space
     }
 
     /// Whether a CPU holds the claim.

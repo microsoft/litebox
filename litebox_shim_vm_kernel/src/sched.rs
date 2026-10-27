@@ -18,7 +18,7 @@ use litebox_common_vm_abi::Status;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::cpu::{self, CpuId, MAX_CPUS, NOTIFIED};
 use litebox_platform_vm_kernel::kthread::{self, Check, Kthread, Point, Ran, Stack};
-use litebox_platform_vm_kernel::{Instant, VmKernel};
+use litebox_platform_vm_kernel::{AddressSpaceId, Instant, VmKernel};
 use spin::mutex::SpinMutex;
 
 const QUANTUM_NANOS: u64 = 10_000_000;
@@ -256,6 +256,7 @@ impl Scheduler {
                 break;
             }
         }
+        leave_address_space(self.0.platform);
     }
 
     pub fn run_until_idle(&self) {
@@ -567,6 +568,14 @@ fn elapsed_since(platform: &VmKernel, start: u64) -> u64 {
     platform.cpu_clock().saturating_sub(start)
 }
 
+/// Makes the kernel's address space current, so that the CPU no longer keeps
+/// a process's page table alive or takes its TLB shootdowns.
+fn leave_address_space(platform: &VmKernel) {
+    // Safety: between runs, the kernel holds no references into user memory.
+    unsafe { platform.switch_address_space(AddressSpaceId::KERNEL) }
+        .expect("the kernel address space always exists");
+}
+
 fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     [a, b].into_iter().flatten().min()
 }
@@ -627,6 +636,16 @@ impl Shared {
             let queue = self.queue.lock();
             (queue.processes.clone(), queue.last, queue.floor)
         };
+        // Before any claim, so that no switch in this step frees a page table
+        // in another process's run: the snapshot keeps the process alive.
+        let current = self.platform.current_address_space();
+        if current != AddressSpaceId::KERNEL
+            && !processes
+                .iter()
+                .any(|process| process.address_space() == current)
+        {
+            leave_address_space(self.platform);
+        }
         // Whether a claim taken before `claims` was read may still be held:
         // every other is counted, or was released before, its effects seen by
         // the polls (see `Self::quiet`).
@@ -676,6 +695,7 @@ impl Shared {
             // meanwhile is freed then, not once this CPU wakes.
             let found = found.detach();
             drop(processes);
+            leave_address_space(self.platform);
             // None if a claim held as it began may have effects it missed.
             let claims = (!held).then_some(claims + claimed);
             return self.idle(cpu, found, claims);

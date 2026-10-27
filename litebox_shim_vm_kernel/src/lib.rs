@@ -10,11 +10,10 @@
 //!   on the others, [`sched::Scheduler::run`]. A process's threads run in
 //!   parallel, on different CPUs, in ring 3 without its claim, which each of
 //!   their kernel entries takes (see `claim`).
-//! - A process's address space is current on a CPU only while the CPU runs
-//!   one of its threads, or briefly as the kernel creates the process or a
-//!   clone of it (see `fork`). Any other CPU that kept it current would take
-//!   its TLB shootdowns needlessly, and keep its page table and frames alive
-//!   until switching away (see `litebox_platform_vm_kernel`).
+//! - A process's address space is made current on a CPU to run one of its
+//!   threads, or briefly as the kernel creates the process or a clone of it
+//!   (see `fork`). It stays current after the run, for kernel threads to run
+//!   on, until the CPU switches (see `sched`).
 //! - The kernel does not use FS; user state across switches is the address
 //!   space, and, per thread (see `thread`), the FS base and
 //!   [`UserThreadState`].
@@ -633,7 +632,7 @@ impl Inner {
     }
 
     /// Makes the process's address space current, and `thread`'s FS base, to
-    /// run the thread, until the result ends.
+    /// run the thread.
     fn activate_thread(&self, thread: &Thread) -> Activated {
         use litebox::platform::{ArchSpecificProvider as _, ArchSpecificRegister};
         // Safety: the kernel holds no references into user memory.
@@ -707,9 +706,8 @@ impl Drop for Inner {
     }
 }
 
-/// A process's address space, current on the calling CPU (see
-/// [`Inner::activate_thread`]) until this drops: then the kernel's is again.
-#[must_use = "dropping it makes the kernel's address space current at once"]
+/// A run of a thread on the calling CPU, until [`Self::end`].
+#[must_use = "a run ends with `end`"]
 struct Activated {
     platform: &'static VmKernel,
     timer: &'static dyn ProcessTimer,
@@ -726,18 +724,6 @@ impl Activated {
         self.platform
             .get_arch_specific_register(&ArchSpecificRegister::FsBase)
             .expect("the platform supports FS")
-    }
-}
-
-impl Drop for Activated {
-    fn drop(&mut self) {
-        // Freeing a process can have left it already (see
-        // `release_address_space`).
-        if self.platform.current_address_space() != AddressSpaceId::KERNEL {
-            // Safety: the kernel holds no references into user memory.
-            unsafe { self.platform.switch_address_space(AddressSpaceId::KERNEL) }
-                .expect("the kernel address space always exists");
-        }
     }
 }
 
