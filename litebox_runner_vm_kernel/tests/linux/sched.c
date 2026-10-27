@@ -4,9 +4,9 @@
 // For the kernel's scheduler, with several programs at once. The first
 // argument picks a mode:
 // - "spin MS MIN_GAP_MS MAX_GAP_MS [DELAY_MS]": busy-waits for MS milliseconds, with no
-//   syscalls but clock reads (which the runner serves without the kernel),
-//   computing in floating point all along. Fails unless the longest gap
-//   between consecutive clock reads, while other programs ran, is in
+//   syscalls (it reads the TSC, calibrated against the clock first), computing
+//   in floating point all along. Fails unless the longest gap between
+//   consecutive TSC reads, while other programs ran, is in
 //   [MIN_GAP_MS, MAX_GAP_MS], and unless the computation and the rounding
 //   mode survived the switches. With DELAY_MS, sleeps that long first.
 // - "sleep MS COUNT [MAX_LATE_MS]": sleeps COUNT times for MS milliseconds;
@@ -34,6 +34,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <x86intrin.h>
 #include <xmmintrin.h>
 
 static long long now_us(void) {
@@ -42,16 +43,34 @@ static long long now_us(void) {
     return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
 }
 
+static double ticks_per_us;
+
+// Calibrates `tsc_us` against the monotonic clock.
+static void calibrate(void) {
+    unsigned long long ticks = __rdtsc();
+    long long start = now_us();
+    struct timespec five_ms = {0, 5 * 1000 * 1000};
+    nanosleep(&five_ms, NULL);
+    ticks_per_us = (double)(__rdtsc() - ticks) / (double)(now_us() - start);
+}
+
+// Microseconds from the TSC, with no syscall: at one, the kernel could notice
+// an expired time slice without preempting the computation.
+static long long tsc_us(void) {
+    return (long long)(__rdtsc() / ticks_per_us);
+}
+
 // One step of a computation that any lost x87/SSE state would change.
 static double step(double x) {
     return x * 1.000000119 + 0.5;
 }
 
 static int spin_mode(long long ms, long long min_gap_ms, long long max_gap_ms) {
+    calibrate();
     // Rounds up: not the default, so a switch that dropped MXCSR would show.
     unsigned int mxcsr = _mm_getcsr();
     _mm_setcsr((mxcsr & ~_MM_ROUND_MASK) | _MM_ROUND_UP);
-    long long start = now_us();
+    long long start = tsc_us();
     long long last = start;
     long long max_gap = 0;
     long long steps = 0;
@@ -59,7 +78,7 @@ static int spin_mode(long long ms, long long min_gap_ms, long long max_gap_ms) {
     while (last - start < ms * 1000) {
         x = step(x);
         steps++;
-        long long now = now_us();
+        long long now = tsc_us();
         if (now - last > max_gap) {
             max_gap = now - last;
         }

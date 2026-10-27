@@ -431,6 +431,18 @@ pub trait SystemInfoProvider {
     /// execution context and transfer control to the syscall handler.
     fn get_syscall_entry_point(&self) -> usize;
 
+    /// Whether the syscalls of code not rewritten ahead of time are rewritten
+    /// as the code is mapped, to reach the entry point. A platform whose other
+    /// `syscall`s reach the shim anyway (e.g., a kernel reflects them) may
+    /// decline; code rewritten ahead of time gets its trampoline either way.
+    /// (`Self: Sized` keeps the trait dyn-compatible.)
+    fn patches_syscalls_at_load() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
     /// Get the address of the VDSO (Virtual Dynamic Shared Object).
     ///
     /// Return `Some(address)` if the VDSO is available on the platform, or `None`

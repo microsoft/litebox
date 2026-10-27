@@ -239,9 +239,9 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         // Try to parse an embedded trampoline. For pre-patched binaries this
         // succeeds and the trampoline is mapped while the ELF is loaded. For
         // unpatched binaries (UnpatchedBinary error), the runtime patching
-        // during mmap will patch code segments as they are mapped; RISC-V does
-        // not support runtime patching yet, so its unpatched binaries are
-        // refused.
+        // during mmap will patch code segments as they are mapped, if the
+        // platform patches at load; RISC-V does not support runtime patching
+        // yet, so its unpatched binaries are refused.
         if parse_entry_point != 0 {
             match parsed.parse_trampoline(&mut &file, parse_entry_point) {
                 Ok(()) => {}
@@ -265,6 +265,7 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         // runtime trampoline region. RISC-V does not support runtime rewriting
         // yet.
         let reserve = cfg!(not(target_arch = "riscv64"))
+            && Platform::patches_syscalls_at_load()
             && syscall_entry_point != 0
             && !self.parsed.has_trampoline();
         self.file.reserve_runtime_trampoline = reserve;

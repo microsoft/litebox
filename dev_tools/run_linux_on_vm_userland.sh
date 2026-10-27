@@ -14,11 +14,15 @@
 # litebox_runner_linux_userland's tests, the root also has the dynamic
 # programs' shared libraries and interpreter, as ldd lists them, and
 # libgcc_s.so.1, at their host paths; as the root has no symbolic links, they
-# are copies of what the links name. The shim patches their syscalls as the
-# programs map them. The root, or for the tests through the guest service a
-# pod archive of it (the static guest service at /.litebox/guest-service, and
-# the root as the container's, at /run/containers/test/rootfs), is packed with
-# the userland runner (linux-runner.elf) into a tar passed as the initrd.
+# are copies of what the links name. libc, the interpreter, the guest service
+# and /container_init are syscall-rewritten ahead of time (unless -u), so that
+# their syscalls call into the shim; the kernel reflects every other syscall to
+# it. Strictly, as the image test runs the root on the host runner too, where
+# nothing reflects: a file that cannot be is an error. The root, or for the
+# tests through the guest service a pod archive of it (the static guest service
+# at /.litebox/guest-service, and the root as the container's, at
+# /run/containers/test/rootfs), is packed with the userland runner
+# (linux-runner.elf) into a tar passed as the initrd.
 #
 # A test is litebox_runner_vm_kernel/tests/linux/<test>.json, a programs.json
 # of the host test client (dev_tools/guest_service_test_client), which runs
@@ -36,8 +40,9 @@
 # <test>.input.txt, if any, is the input of its `console_stdin` runs, sent
 # once a run prints a line `ready`. An entry with `min_reflected_syscalls` or
 # `replay` runs in a boot of its own, checked from the kernel's log. The
-# programs are unmodified: the shim patches their syscalls as it loads them,
-# and the kernel reflects any it misses (reflect.c).
+# programs themselves are not rewritten: the kernel reflects their syscalls,
+# except those through libc (reflect.c), and nothing else in the boot reflects
+# any.
 #
 # <test>.host.py, if any, runs alongside as `python3 <test>.host.py PATH
 # OUTPUT` (the vsock device's Unix socket, and the runs' output), and must
@@ -53,6 +58,8 @@
 #   writable_root: the root is writable.
 #   egress: sockets reach only the policy's destinations.
 #   console_flood: the console keeps 4 writers' records (check_records).
+#   reflected: the kernel reflects at least 5 of a static program's syscalls,
+#     /hello's, counted from the kernel's log, as no other process runs.
 # Hooked init tests, named GROUP.CASE, also give a debug kernel the keys of
 # INIT_KARGS (see litebox_runner_vm_kernel/src/test_hooks.rs).
 #   bthread_stress: broker threads' slices of 50 us, with no grace.
@@ -95,10 +102,12 @@
 # would be skipped is an error instead. Release builds skip the hooked init
 # tests.
 #
-# Usage: dev_tools/run_linux_on_vm_userland.sh [-t <test>]... [-r] [-v]
+# Usage: dev_tools/run_linux_on_vm_userland.sh [-t <test>]... [-r] [-u] [-v]
 #   -t   test to run, e.g. hello (repeatable; default: every test but the
 #        hosted ones)
 #   -r   build and run the release kernel, runner and guest service
+#   -u   copy libc, the interpreter, the guest service and /container_init
+#        unmodified
 #   -v   print the full guest log and console output for passing runs too
 #
 # Environment:
@@ -145,8 +154,9 @@ source "$SCRIPT_DIR/vm_test_lib.sh"
 tests=()
 profile=debug
 cargo_flags=()
+rewrite=1
 verbose=0
-while getopts "t:rvh" opt; do
+while getopts "t:ruvh" opt; do
     case $opt in
         t)
             # Plain names only, or a hooked init test's GROUP.CASE: boots' files
@@ -158,6 +168,7 @@ while getopts "t:rvh" opt; do
             tests+=("$OPTARG")
             ;;
         r) profile=release; cargo_flags+=(--release) ;;
+        u) rewrite=0 ;;
         v) verbose=1 ;;
         *) awk 'NR >= 6 { if (!/^#/) exit; print }' "$0"; exit 2 ;;
     esac
@@ -179,7 +190,7 @@ virtiofsd=
 
 # Init tests (see the header): their init's path in the root.
 declare -A INIT_TESTS=([pid1]=/pid1 [init_exit]=/init_exit [writable_root]=/writable_root [egress]=/egress
-    [console_flood]=/console_flood [lifecycle]=/lifecycle
+    [console_flood]=/console_flood [lifecycle]=/lifecycle [reflected]=/hello
     [bthread_stress.fork_chain]=/fork [bthread_stress.fork_many]=/fork
     [bthread_stress.net_loopback]=/net [bthread_stress.virtiofs]=/share)
 
@@ -408,10 +419,11 @@ build_guest_service_and_client "$profile" "${cargo_flags[@]}"
 # The image test's LocalFs run's (see the header).
 BROKER="$(target_dir "$REPO_DIR")/$profile/litebox-broker-userland"
 HOST_RUNNER="$(target_dir "$REPO_DIR")/$profile/litebox_runner_linux_userland"
+REWRITER="$(target_dir "$REPO_DIR")/$profile/litebox_syscall_rewriter"
 # shellcheck disable=SC2086 # CARGO_BUILD is a command line
 (cd "$REPO_DIR" && $CARGO_BUILD "${cargo_flags[@]}" -p litebox_broker_userland \
-    -p litebox_runner_linux_userland)
-for f in "$KERNEL" "$USERLAND" "$GUEST_SERVICE" "$CLIENT" "$BROKER" "$HOST_RUNNER"; do
+    -p litebox_runner_linux_userland -p litebox_syscall_rewriter)
+for f in "$KERNEL" "$USERLAND" "$GUEST_SERVICE" "$CLIENT" "$BROKER" "$HOST_RUNNER" "$REWRITER"; do
     [[ -x $f ]] || { echo "error: the build did not produce $f" >&2; exit 2; }
 done
 echo "[*] kernel: $KERNEL"
@@ -488,13 +500,28 @@ libs=$(ldd "$WORK"/rootfs/*-dyn "${extra_programs[@]}" |
 # Not a link-time dependency, but glibc loads it (dlopen) to unwind threads
 # for pthread_exit and pthread_cancel; without it, they abort.
 libs+=$'\n'$(realpath "$(${CC:-cc} -print-file-name=libgcc_s.so.1)")
+# Copies $1 to $2, syscall-rewritten unless -u (see the header).
+copy_rewritten() {
+    if [[ $rewrite -eq 0 ]]; then
+        cp -L "$1" "$2"
+    elif ! "$REWRITER" "$1" -o "$2"; then
+        echo "error: $1 cannot be rewritten strictly (see the header)" >&2
+        exit 2
+    fi
+}
 while read -r lib; do
     [[ -f $lib ]] || { echo "error: no shared library $lib" >&2; exit 2; }
     mkdir -p "$WORK/rootfs$(dirname "$lib")"
-    cp -L "$lib" "$WORK/rootfs$lib"
+    if [[ $(basename "$lib") =~ ^(libc|ld-linux-x86-64)\.so ]]; then
+        copy_rewritten "$lib" "$WORK/rootfs$lib"
+    else
+        cp -L "$lib" "$WORK/rootfs$lib"
+    fi
 done <<<"$libs"
 mkdir -p "$WORK/rootfs/.litebox"
-cp "$GUEST_SERVICE" "$WORK/rootfs/.litebox/guest-service"
+copy_rewritten "$GUEST_SERVICE" "$WORK/rootfs/.litebox/guest-service"
+mv "$WORK/rootfs/container_init" "$WORK/container_init"
+copy_rewritten "$WORK/container_init" "$WORK/rootfs/container_init"
 # Files only: the broker's root infers directories from paths.
 (cd "$WORK/rootfs" && find . -type f -printf '%P\n' |
     tar --format=ustar --owner=0 --group=0 -cf "$WORK/rootfs.tar" -T -)
@@ -818,6 +845,8 @@ check_boot() {
         elif [[ ${INIT_TESTS[$1]} == /share ]]; then
             share_output | cmp -s - "$WORK/$1.console" ||
                 { echo "the console is not virtiofs.json's output of /share"; return 1; }
+        elif [[ -n $counted ]]; then
+            check_counts "$1"
         fi
         return
     fi
@@ -972,6 +1001,11 @@ for test in "${tests[@]}"; do
         fi
         pack_payload "$test" "$WORK/$test/rootfs.tar"
         kernel_args="litebox.init=${INIT_TESTS[$test]}${INIT_KARGS[$test]:+ ${INIT_KARGS[$test]}}"
+        if [[ $test == reflected ]]; then
+            counted=1 min_reflected=5 replay=
+            LITEBOX_LOG=$counted_log boot "$test" "$WORK/$test.tar"
+            continue
+        fi
         boot "$test" "$WORK/$test.tar"
         continue
     fi

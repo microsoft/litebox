@@ -679,6 +679,12 @@ impl litebox::platform::SystemInfoProvider for VmUserland {
         thread::syscall_callback_address()
     }
 
+    /// Never: the kernel reflects the syscalls of code not rewritten ahead of
+    /// time.
+    fn patches_syscalls_at_load() -> bool {
+        false
+    }
+
     fn get_vdso_address(&self) -> Option<usize> {
         None
     }
