@@ -450,6 +450,9 @@ impl Inner {
         if self.broker.has_failed() {
             return Err(EnterError::Failed);
         }
+        if r.count != 0 && CONTROL_RING_LAYOUT.demand_wake_offset() == Some(offset) {
+            self.broker.demand_lanes()?;
+        }
         for other in self
             .threads
             .borrow()

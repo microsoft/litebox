@@ -55,6 +55,7 @@
 #   pid1: process 1 adopts and reaps orphans.
 #   init_exit: init's exit kills the other processes.
 #   lifecycle: processes end in each way the other tests end theirs.
+#   lanes_exit: init exits while its child has broker calls outstanding.
 #   writable_root: the root is writable.
 #   egress: sockets reach only the policy's destinations.
 #   console_flood: the console keeps 4 writers' records (check_records).
@@ -205,9 +206,10 @@ virtiofsd=
 
 # Init tests (see the header): their init's path in the root.
 declare -A INIT_TESTS=([pid1]=/pid1 [init_exit]=/init_exit [writable_root]=/writable_root [egress]=/egress
-    [console_flood]=/console_flood [lifecycle]=/lifecycle [reflected]=/hello
+    [console_flood]=/console_flood [lifecycle]=/lifecycle [lanes_exit]=/lanes_exit [reflected]=/hello
     [bthread_stress.fork_chain]=/fork [bthread_stress.fork_many]=/fork
-    [bthread_stress.net_loopback]=/net [bthread_stress.virtiofs]=/share)
+    [bthread_stress.net_loopback]=/net [bthread_stress.virtiofs]=/share
+    [bthread_stress.failed_start]=/failed_start)
 
 # Only with -t (see the header).
 HOSTED=(hosted hosted_dedicated hosted_init hosted_unlisted)
@@ -240,6 +242,7 @@ declare -A INIT_KARGS=(
     [bthread_stress.fork_many]="litebox.init.args=many,100 $stress"
     [bthread_stress.net_loopback]="litebox.init.args=loopback $stress"
     [bthread_stress.virtiofs]="$stress"
+    [bthread_stress.failed_start]="$stress"
 )
 
 # Why test $1 is skipped with these CPUs, this RAM or this build profile (see
@@ -382,7 +385,7 @@ for entry in init:
     statuses = [statuses] if isinstance(statuses, str) else statuses
     good = all(re.fullmatch(r"(exited|signaled) \d+", status) for status in statuses)
     good &= all("\0" not in arg for arg in argv)
-    good &= re.fullmatch(r"[\w.=, ]*", entry.get("kernel_args", "")) is not None
+    good &= re.fullmatch(r"[\w.=,: ]*", entry.get("kernel_args", "")) is not None
     if not (re.fullmatch(r"\w+", name) and argv and statuses and good):
         sys.exit(f"error: {init_path}: a bad entry {entry}")
     path = argv[0]

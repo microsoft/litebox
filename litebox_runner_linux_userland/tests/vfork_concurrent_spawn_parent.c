@@ -117,15 +117,15 @@ static int spawn_while_child_held(void) {
     return ok && result == NULL;
 }
 
+// Every round starts together, so the parent always has many starts pending at once.
 static void *spawn_children(void *argument) {
     (void)argument;
-    pthread_barrier_wait(&start_together);
+    int failed = 0;
     for (int i = 0; i < SPAWNS_PER_THREAD; i++) {
-        if (!spawn_and_reap()) {
-            return (void *)1;
-        }
+        pthread_barrier_wait(&start_together);
+        failed |= !spawn_and_reap();
     }
-    return NULL;
+    return (void *)(long)failed;
 }
 
 int main(int argc, char **argv) {

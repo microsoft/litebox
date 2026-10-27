@@ -186,7 +186,7 @@ impl Inner {
 
     /// Gives the broker the process's final CPU time, once nothing more can
     /// be charged to it: it is dead, no thread of it runs, and its
-    /// association's thread awaits it, parked (which the scheduler commits
+    /// lane zero's thread awaits it, parked (which the scheduler commits
     /// only after charging its run).
     pub(crate) fn report_final_usage(&self, running: bool) {
         if running || !self.is_dead() || !self.broker.awaits_usage() {

@@ -348,7 +348,7 @@ impl Drop for Claim<'_> {
         let was_stopped = owned.stopped.swap(stopped, Ordering::SeqCst);
         owned.dead.store(dead, Ordering::SeqCst);
         owned.quiescent.store(quiescent, Ordering::SeqCst);
-        // For its association's thread, whose park then wakes the boot CPU.
+        // For its lanes' workers, whose parks then wake the boot CPU.
         inner.broker.set_stopped(stopped);
         let share = inner.shared.take();
         if share {

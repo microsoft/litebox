@@ -8,6 +8,7 @@
 use crate::inbox::{Inbox, RingWait, Watched};
 use crate::objects::Objects;
 use crate::{CONTROL_RING_LAYOUT, CONTROL_RING_SIZE, Runtime};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ops::Range;
 use litebox_broker_transport::control_ring::WaitableSharedMemory;
@@ -87,31 +88,107 @@ impl SharedMemory for UserSharedMemory {
 /// The control ring at the start of pinned pages, through the kernel's
 /// mapping. Accesses keep to [`CONTROL_RING_LAYOUT`].
 #[derive(Clone)]
-pub(crate) struct PinnedControlRing(Arc<Pinned>);
+pub(crate) struct PinnedControlRing {
+    pinned: Arc<Pinned>,
+    /// The lane whose inbox and wait words this handle uses; 0 is the primary.
+    lane: usize,
+}
 
 struct Pinned {
     pages: PinnedUserPages,
+    /// Lane zero's, which also holds the association's flags.
     inbox: Inbox,
+    /// The other lanes' inboxes, each made as its worker starts.
+    workers: [spin::Once<Box<Inbox>>; CONTROL_RING_LAYOUT.lane_count() - 1],
+    /// Where lane zero's thread waits for the other workers to exit.
+    joined: kthread::WaitQueue,
     objects: Objects,
 }
 
 impl PinnedControlRing {
     pub(crate) fn new(pages: PinnedUserPages, runtime: Arc<Runtime>) -> Option<Self> {
-        (pages.len() >= CONTROL_RING_SIZE).then(|| {
-            Self(Arc::new(Pinned {
+        (pages.len() >= CONTROL_RING_SIZE).then(|| Self {
+            pinned: Arc::new(Pinned {
                 pages,
                 inbox: Inbox::new(runtime),
+                workers: core::array::from_fn(|_| spin::Once::new()),
+                joined: kthread::WaitQueue::new(),
                 objects: Objects::default(),
-            }))
+            }),
+            lane: 0,
         })
     }
 
+    pub(crate) fn primary(&self) -> &Inbox {
+        &self.pinned.inbox
+    }
+
     pub(crate) fn inbox(&self) -> &Inbox {
-        &self.0.inbox
+        self.lane_inbox(self.lane).expect("started lane")
+    }
+
+    /// Lane `i`'s inbox, once the lane started.
+    pub(crate) fn lane_inbox(&self, i: usize) -> Option<&Inbox> {
+        match i.checked_sub(1) {
+            None => Some(self.primary()),
+            Some(worker) => self.pinned.workers.get(worker)?.get().map(Box::as_ref),
+        }
+    }
+
+    pub(crate) fn lane(&self, i: usize) -> Option<Self> {
+        self.lane_inbox(i)?;
+        Some(self.on_lane(i))
+    }
+
+    /// # Panics
+    ///
+    /// If lane `i` is lane zero, beyond the layout, or already started.
+    pub(crate) fn start_lane(&self, i: usize, runtime: Arc<Runtime>) -> Self {
+        let mut started = false;
+        self.pinned.workers[i - 1].call_once(|| {
+            started = true;
+            let inbox = Box::new(Inbox::new(runtime));
+            inbox.adopt();
+            inbox
+        });
+        assert!(started, "a lane starts once");
+        self.on_lane(i)
+    }
+
+    fn on_lane(&self, lane: usize) -> Self {
+        Self {
+            pinned: self.pinned.clone(),
+            lane,
+        }
+    }
+
+    /// The started lanes' inboxes but lane zero's.
+    pub(crate) fn workers(&self) -> impl Iterator<Item = &Inbox> {
+        self.pinned
+            .workers
+            .iter()
+            .filter_map(|x| x.get().map(Box::as_ref))
+    }
+
+    pub(crate) fn worker_finished(&self) {
+        // Only the last worker makes the primary's join runnable.
+        if self.lane != 0 && self.workers().all(Inbox::exited) {
+            self.pinned.joined.wake(1);
+        }
+    }
+
+    pub(crate) fn join(&self) {
+        debug_assert_eq!(self.lane, 0, "only lane zero's thread joins the workers");
+        while self.workers().any(|worker| !worker.exited()) {
+            let prepared = self.pinned.joined.prepare();
+            if self.workers().any(|worker| !worker.exited()) {
+                prepared.sleep(None);
+            }
+        }
     }
 
     pub(crate) fn objects(&self) -> &Objects {
-        &self.0.objects
+        &self.pinned.objects
     }
 
     pub(crate) fn wait(&self, ring: Option<RingWait>) {
@@ -119,7 +196,7 @@ impl PinnedControlRing {
     }
 
     pub(crate) fn differs(&self, wait: RingWait) -> bool {
-        self.load_u32_acquire(wait.watched.offset()) != Ok(wait.expected)
+        self.load_u32_acquire(wait.watched.offset(self.lane)) != Ok(wait.expected)
     }
 
     fn word<T>(&self, offset: usize, permitted: bool) -> Result<*mut T, SharedMemoryError> {
@@ -131,7 +208,7 @@ impl PinnedControlRing {
         }
         // An aligned word never crosses a page.
         let (address, _) = self
-            .0
+            .pinned
             .pages
             .kernel_address(offset)
             .map_err(|_| SharedMemoryError::InvalidRange)?;
@@ -157,7 +234,7 @@ impl PinnedControlRing {
         if !CONTROL_RING_LAYOUT.permits_byte_range(offset, len) {
             return Err(SharedMemoryError::InvalidRange);
         }
-        for_each_page_part(&self.0.pages, offset, len, copy)
+        for_each_page_part(&self.pinned.pages, offset, len, copy)
     }
 }
 
@@ -243,18 +320,24 @@ impl WaitableSharedMemory for PinnedControlRing {
     }
 
     fn wait_while_equal(&self, offset: usize, expected: u32) -> Result<(), SharedMemoryError> {
-        debug_assert!(kthread::in_kthread(), "only the association's thread waits");
-        let watched = Watched::at(offset).ok_or(SharedMemoryError::InvalidRange)?;
-        self.wait(Some(RingWait { watched, expected }));
+        debug_assert!(kthread::in_kthread(), "only a lane's worker waits");
+        let (lane, watched) = Watched::at(offset).ok_or(SharedMemoryError::InvalidRange)?;
+        self.lane(lane)
+            .ok_or(SharedMemoryError::InvalidRange)?
+            .wait(Some(RingWait { watched, expected }));
         Ok(())
     }
 
     /// The runner's waits are the scheduler's, which polls them at the thread's stop.
     fn wake_one(&self, offset: usize) -> Result<(), SharedMemoryError> {
         debug_assert!(
-            matches!(CONTROL_RING_LAYOUT.waitable_word_index(offset), Some(1 | 2)),
-            "the thread wakes the runner only on the requests' consumer wake counter and the \
-             responses' producer wake counter"
+            CONTROL_RING_LAYOUT
+                .call_lane_for_wake(offset)
+                .is_some_and(|lane| {
+                    offset == CONTROL_RING_LAYOUT.requests(lane).consumer_wake_offset()
+                        || offset == CONTROL_RING_LAYOUT.responses(lane).producer_wake_offset()
+                }),
+            "only request capacity and response availability wake the runner"
         );
         Ok(())
     }

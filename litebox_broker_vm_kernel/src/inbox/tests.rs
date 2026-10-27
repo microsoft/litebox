@@ -8,6 +8,24 @@ use litebox_common_vm_abi::{Status, WireFrame};
 
 const STATUS: ProcessExitStatus = ProcessExitStatus::Exited { code: 0 };
 
+#[test]
+fn only_a_lanes_request_and_capacity_wakes_target_its_worker() {
+    let layout = crate::CONTROL_RING_LAYOUT;
+    let mut matched = 0;
+    for offset in (0..layout.memory_size()).step_by(4) {
+        if let Some((lane, kind)) = Watched::at(offset) {
+            assert!(lane < layout.lane_count());
+            let expected = match kind {
+                Watched::Requests => layout.requests(lane).producer_wake_offset(),
+                Watched::Capacity => layout.responses(lane).consumer_wake_offset(),
+            };
+            assert_eq!(offset, expected);
+            matched += 1;
+        }
+    }
+    assert_eq!(matched, 2 * layout.lane_count());
+}
+
 fn requests(expected: u32) -> RingWait {
     RingWait {
         watched: Watched::Requests,

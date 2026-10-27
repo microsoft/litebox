@@ -1,21 +1,22 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! An association's inbox: where its thread waits for what the kernel posts
-//! (the handshake, END, or, once its process ended, USAGE: the CPU time the
-//! process used, to complete its exit with) or for a runner's Wake of a ring
-//! word.
+//! A lane's inbox: where the lane's worker waits for what the kernel posts
+//! (END, and on lane zero the handshake or, once its process ended, USAGE: the
+//! CPU time the process used, to complete its exit with) or for a runner's
+//! Wake of a ring word. Lane zero's inbox also holds the association's flags:
+//! whether it is ending, its process stopped, and its work unpolled.
 //!
-//! No wakeup is lost, and the parked thread's handle has one owner. The thread
+//! No wakeup is lost, and the parked worker's handle has one owner. The worker
 //! looks for a post and reads its word, then parks; its runner, off its stack,
 //! commits the park under the slot's lock: it bounces (the thread runs on) if
 //! a post is pending or the word no longer equals the value the thread read,
 //! else installs the handle. A runner Wakes after it publishes: a Wake that
 //! takes the lock before the commit makes the commit's re-read see the
 //! publication, and one after finds the handle. Posts likewise, so nothing is
-//! banked. Only what unparks the thread takes the handle.
+//! banked. Only what unparks the worker takes the handle.
 //!
-//! A handoff (the run of the thread in the call that unparked it) advances the
+//! A handoff (the run of the worker in the call that unparked it) advances the
 //! handoff count as its stop is published, before anything can take the thread
 //! again: a runner's Wake ends once the count differs from its ticket.
 
@@ -39,17 +40,19 @@ pub(crate) enum Watched {
 }
 
 impl Watched {
-    pub(crate) const fn offset(self) -> usize {
+    pub(crate) const fn offset(self, lane: usize) -> usize {
         match self {
-            Self::Requests => CONTROL_RING_LAYOUT.requests(0).producer_wake_offset(),
-            Self::Capacity => CONTROL_RING_LAYOUT.responses(0).consumer_wake_offset(),
+            Self::Requests => CONTROL_RING_LAYOUT.requests(lane).producer_wake_offset(),
+            Self::Capacity => CONTROL_RING_LAYOUT.responses(lane).consumer_wake_offset(),
         }
     }
 
-    pub(crate) fn at(offset: usize) -> Option<Self> {
+    pub(crate) fn at(offset: usize) -> Option<(usize, Self)> {
+        let lane = CONTROL_RING_LAYOUT.call_lane_for_wake(offset)?;
         [Self::Requests, Self::Capacity]
             .into_iter()
-            .find(|watched| watched.offset() == offset)
+            .find(|watched| watched.offset(lane) == offset)
+            .map(|word| (lane, word))
     }
 
     const fn bit(self) -> u64 {
@@ -332,7 +335,7 @@ impl Inbox {
     pub(crate) fn wait_for_usage(&self) -> CpuTime {
         debug_assert!(
             kthread::in_kthread(),
-            "only an association's thread waits on its inbox"
+            "only a lane's worker waits on its inbox"
         );
         loop {
             let posted = self.locked(|slot| {
@@ -354,7 +357,7 @@ impl Inbox {
     pub(crate) fn wait(&self, ring: Option<RingWait>, differs: impl FnOnce(RingWait) -> bool) {
         debug_assert!(
             kthread::in_kthread(),
-            "only an association's thread waits on its inbox"
+            "only a lane's worker waits on its inbox"
         );
         if self.state().has(HANDSHAKE | ENDING) {
             return;
@@ -370,9 +373,11 @@ impl Inbox {
     }
 
     /// Once parked, `epoch`, then the thread is retired from `busy`: what reads
-    /// the thread parked, then the epoch, sees what it wrote.
+    /// the thread parked, then the epoch, sees what it wrote. `primary` is lane
+    /// zero's inbox, which holds the association's flags.
     pub(crate) fn commit(
         &self,
+        primary: &Self,
         thread: Kthread,
         handoff: bool,
         differs: impl FnOnce(RingWait) -> bool,
@@ -391,7 +396,7 @@ impl Inbox {
         // must poll what it ended (e.g., the call). After the park, which a
         // step that cleared the flag before may miss.
         if !handoff {
-            self.set_unpolled(true);
+            primary.set_unpolled(true);
         }
         epoch();
         // The boot CPU sets the flag, then reads `busy`; this writes `busy`, then
@@ -399,7 +404,7 @@ impl Inbox {
         // woken.
         let last = self.runtime.busy.fetch_sub(1, Ordering::SeqCst) == 1;
         if (last && self.runtime.idle_waiter.load(Ordering::SeqCst))
-            || self.stopped.load(Ordering::SeqCst)
+            || primary.stopped.load(Ordering::SeqCst)
         {
             cpu::wake(cpu::CpuId::BOOT);
         }
@@ -496,13 +501,17 @@ impl Inbox {
     pub(crate) fn is_idle(&self) -> bool {
         self.state().is_idle()
     }
+
+    pub(crate) fn exited(&self) -> bool {
+        self.state().has(EXITED)
+    }
 }
 
 impl Drop for Inbox {
     fn drop(&mut self) {
         debug_assert!(
             self.state().has(EXITED),
-            "an inbox drops once its association's thread exited"
+            "an inbox drops once its lane's worker exited"
         );
     }
 }
