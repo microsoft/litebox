@@ -995,6 +995,15 @@ impl VirtioVsock {
                 // Safety: the device returned the buffer; `len` bytes are in
                 // it, and in `scratch`, which is a buffer long.
                 unsafe { core::ptr::copy_nonoverlapping(source, scratch.as_mut_ptr(), len) };
+                // As Linux does: a buffer the device returns without writing
+                // it (as vhost-device-vsock can) must hold no packet, not
+                // this one again.
+                // Safety: the device returned the buffer, which holds a header.
+                unsafe {
+                    buffers
+                        .ptr(buffer, 0, HEADER_SIZE)
+                        .write_bytes(0, HEADER_SIZE);
+                }
                 stream.receive(&scratch[..len]);
             },
         );
@@ -2222,6 +2231,24 @@ mod tests {
             assert_eq!(device.bring_up().err(), Some(Error::BadStructure("device")));
             assert_ne!(device.status() & FAILED, 0);
         }
+    }
+
+    #[test]
+    fn a_receive_buffer_returned_unwritten_replays_nothing() {
+        let mut device = Device::new(GUEST);
+        let mut driver = device.bring_up().unwrap();
+        device.deliver(&driver, &packet(from_host(op::REQUEST), &[]));
+        assert_eq!(driver.take_request(), Some(ID));
+        driver.refuse(ID);
+        assert_eq!(device.sent_ops(&driver), [op::RST]);
+        // The request's buffer, lent back last, after one RST per other buffer.
+        for _ in 1..RX_BUFFERS {
+            device.deliver(&driver, &packet(from_host(op::RST), &[]));
+        }
+        let (head, _, _) = device.take(&driver.rx).unwrap();
+        device.give_back(&driver.rx, head, HEADER_SIZE);
+        assert_eq!(driver.take_request(), None);
+        assert_eq!(device.sent_ops(&driver), []);
     }
 
     #[test]
