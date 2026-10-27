@@ -477,7 +477,10 @@ impl Stack {
             self.ingress_pending = self.receive(at) == MAX_FRAMES_PER_RUN;
             self.egress(at);
         }
-        self.reap(now);
+        if self.reap(now) {
+            // Freeing buffer space won't trigger another poll.
+            self.sift();
+        }
         let mut heard = self
             .ethernet
             .as_mut()
@@ -608,11 +611,12 @@ impl Stack {
         earliest(external.map(instant), earliest(closing, pending))
     }
 
-    /// Removes retired sockets whose connections ended. Beyond
-    /// [`MAX_CLOSING`], resets the oldest, as Linux beyond
+    /// Returns whether any retired sockets were removed.
+    /// Beyond [`MAX_CLOSING`], resets the oldest, as Linux beyond
     /// `tcp_max_orphans`, and removes them as the next run has sent that.
-    fn reap(&mut self, now: Duration) {
+    fn reap(&mut self, now: Duration) -> bool {
         use smoltcp::socket::tcp::State;
+        let before = self.closing.len();
         let sockets = &mut self.sockets;
         self.closing.retain(|closing| {
             let socket = sockets.tcp(closing.handle);
@@ -652,6 +656,7 @@ impl Stack {
             socket.abort();
             true
         });
+        self.closing.len() != before
     }
 
     /// Hands a retired TCP socket over to finish its connection: with a

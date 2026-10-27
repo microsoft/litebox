@@ -2630,6 +2630,43 @@ fn sockets_beyond_the_memory_budget_fail_instead_of_panicking() {
 }
 
 #[test]
+fn reaping_wakes_waiting_datagram_readers() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let (process, connection) = echo_connection(&test, &mut host);
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    // Only reaping the TCP connection can free room.
+    {
+        let mut stack = test.provider.0.stack.lock();
+        let room = stack.sockets.room();
+        stack.sockets.queued += room;
+    }
+    host.sockets
+        .get_mut::<smoltcp::socket::udp::Socket>(host_socket)
+        .send_slice(b"late", (GUEST_IPV4_ADDRESS, port))
+        .unwrap();
+    host.poll(&test.clock);
+    test.provider.poll();
+    assert!(
+        !test
+            .published(socket)
+            .unwrap()
+            .contains(ReadinessFlags::READ)
+    );
+    process.close_object_reference(connection).unwrap();
+    test.clock.advance(CLOSE_TIMEOUT);
+    test.provider.poll();
+    assert!(
+        test.published(socket)
+            .unwrap()
+            .contains(ReadinessFlags::READ)
+    );
+}
+
+#[test]
 fn a_run_sends_more_than_one_segment_per_connection() {
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
