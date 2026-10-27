@@ -100,7 +100,7 @@ mod tlb;
 /// Inputs to the boot CPU's kernel handoff. The runner owns device setup and
 /// must keep the clock and allocator alive until reset.
 pub struct BootConfig<'a> {
-    /// Until [`VmKernel::boot`]'s `entry` runs, it must hand out only frames
+    /// Until [`VmKernel::boot`]'s `seed` runs, it must hand out only frames
     /// below 4 GiB: the CPU trampoline's top-level page table is allocated
     /// then, and 32-bit code loads it ([`VmKernel::start_cpus`]).
     pub page_allocator: &'static dyn mm::PageAllocator,
@@ -171,6 +171,8 @@ impl AddressSpaceId {
 //                                                   kernel image, at
 //                                                   PA + KERNEL_OFFSET
 //   0xFFFF_E280_0000_0000 .. 0xFFFF_E300_0000_0000  ioremap: device memory
+//   0xFFFF_E300_0000_0000 .. 0xFFFF_E300_2000_0000  share counts, by frame
+//                                                   number, where RAM is
 //   0xFFFF_FFFF_8000_0000 .. 0xFFFF_FFFF_FFFF_FFFF  kernel image, at
 //                                                   PA + KERNEL_IMAGE_OFFSET
 
@@ -190,6 +192,10 @@ pub const DIRECT_MAP_LIMIT: u64 = 512 << 30;
 /// after the direct map.
 const IOREMAP: core::ops::Range<u64> =
     KERNEL_OFFSET + DIRECT_MAP_LIMIT..KERNEL_OFFSET + 2 * DIRECT_MAP_LIMIT;
+
+/// The frames' share counts ([`mm::set_up_share_counts`]), the slot after
+/// [`IOREMAP`], as Linux's `vmemmap`.
+const SHARE_COUNTS: u64 = KERNEL_OFFSET + 2 * DIRECT_MAP_LIMIT;
 
 /// Exclusive; the last page of the low canonical half is a guard page.
 const USER_ADDR_MAX: usize = 0x0000_7FFF_FFFF_F000;
@@ -526,7 +532,7 @@ impl VmKernel {
         read_only: &core::ops::Range<PhysAddr>,
         clock: &'static dyn clock::ClockSource,
     ) -> &'static Self {
-        let ram_frame_ranges: alloc::vec::Vec<PhysFrameRange<Size4KiB>> = ram
+        let mut ram_frame_ranges: alloc::vec::Vec<PhysFrameRange<Size4KiB>> = ram
             .iter()
             .filter_map(|r| {
                 let start = PhysFrame::containing_address(r.start.align_up(Size4KiB::SIZE));
@@ -534,6 +540,7 @@ impl VmKernel {
                 (start < end).then(|| PhysFrame::range(start, end))
             })
             .collect();
+        ram_frame_ranges.sort_unstable_by_key(|range| range.start);
         assert!(!text.is_empty(), "kernel text is empty");
         for region in [image, text, read_only] {
             assert!(region.start <= region.end, "reversed kernel image range");
@@ -567,7 +574,6 @@ impl VmKernel {
                 .all(|r| r.end.start_address().as_u64() <= DIRECT_MAP_LIMIT),
             "guest RAM extends past the direct map"
         );
-        arch::mm::paging::set_up_shared_frames();
         let base_pt =
             mm::PageTable::new_top_level().expect("Failed to allocate a new page table frame");
         let trampoline_table =
@@ -582,12 +588,19 @@ impl VmKernel {
             let below = PhysFrame::range(range.start, range.end.min(image_frames.start));
             let above = PhysFrame::range(range.start.max(image_frames.end), range.end);
             for part in [below, above].into_iter().filter(|part| !part.is_empty()) {
-                if let Err(e) = base_pt.map_kernel(part, KERNEL_OFFSET, &none, &none) {
+                // Safety: RAM stays the kernel's, at the direct map's addresses,
+                // which the boot mapping uses too, so no reference changes
+                // meaning.
+                if let Err(e) = unsafe { base_pt.map_kernel(part, KERNEL_OFFSET, &none, &none) } {
                     panic!("failed to map guest RAM {part:?}: {e:?}");
                 }
             }
         }
-        if let Err(e) = base_pt.map_kernel(image_frames, KERNEL_IMAGE_OFFSET, text, read_only) {
+        // Safety: the image's frames stay, and only these addresses, which it
+        // runs at, reach them: the direct map leaves them out.
+        let mapped =
+            unsafe { base_pt.map_kernel(image_frames, KERNEL_IMAGE_OFFSET, text, read_only) };
+        if let Err(e) = mapped {
             panic!("failed to map the kernel image: {e:?}");
         }
         per_cpu::with_per_cpu_variables(|pcv| pcv.unmap_stack_guards(&base_pt));
@@ -788,7 +801,7 @@ impl VmKernel {
     ///
     /// `EINVAL` for [`AddressSpaceId::KERNEL`], `ENOENT` for an unknown ID,
     /// and `ENOMEM` if frames run out (for the new address space's page
-    /// tables), or the kernel heap does (to count the shared frames).
+    /// tables).
     pub fn clone_address_space(&self, source: AddressSpaceId) -> Result<AddressSpaceId, Errno> {
         self.page_table_manager.clone_task_page_table(source)
     }
@@ -800,9 +813,32 @@ impl VmKernel {
     }
 
     /// How many frames address spaces share copy-on-write (see
-    /// [`Self::clone_address_space`]).
+    /// [`Self::clone_address_space`]): exact only while no mapping changes
+    /// (e.g., at quiescence), as it reads their counts one by one.
     pub fn shared_frame_count(&self) -> usize {
-        crate::arch::mm::paging::shared_frames().len()
+        let shared = |frame| {
+            // Safety: RAM's, whose counts boot set up; only read.
+            unsafe { <Self as mm::MemoryProvider>::share_count(frame) }.load(Ordering::Relaxed) != 0
+        };
+        self.ram_frame_ranges
+            .iter()
+            .flat_map(|&range| range)
+            .filter(|&frame| shared(frame))
+            .count()
+    }
+
+    /// Maps the frames' share counts (see [`mm::set_up_share_counts`]), from
+    /// frames of all of [`BootConfig::ram`], once all of it is in the page
+    /// allocator, and before `boot`'s `entry` exposes the platform.
+    ///
+    /// # Panics
+    ///
+    /// On a second call, or if no frame is left for them.
+    pub(crate) fn map_share_counts(&self) {
+        mm::set_up_share_counts(
+            &self.page_table_manager.base_page_table,
+            &self.ram_frame_ranges,
+        );
     }
 }
 

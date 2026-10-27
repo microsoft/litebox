@@ -9,6 +9,7 @@
 extern crate std;
 
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicU32, Ordering};
 use litebox::mm::page::PageRange;
 use litebox_common_linux::{
     PAGE_SIZE,
@@ -31,7 +32,7 @@ use super::{
     MemoryProvider,
     pgtable::{COW, PageTableImpl, SHARED},
 };
-use crate::arch::mm::paging::{UnmapOptions, X64PageTable, shared_frames, vmflags_to_pteflags};
+use crate::arch::mm::paging::{UnmapOptions, X64PageTable, vmflags_to_pteflags};
 use crate::boot::TrampolineTable;
 
 #[derive(Default)]
@@ -49,6 +50,8 @@ struct HostState {
     flushes: Vec<(PhysFrame, Pages, usize)>,
     /// See [`at_next_flush`].
     at_flush: Option<std::boxed::Box<dyn FnOnce()>>,
+    /// [`MemoryProvider::share_count`]'s, by frame address, once asked for.
+    share_counts: HashMap<u64, &'static AtomicU32>,
 }
 
 std::thread_local! {
@@ -172,6 +175,28 @@ impl MemoryProvider for HostMemory {
         let live = live_frames();
         HOST.with(|host| host.borrow_mut().flushes.push((root, pages, live)));
     }
+
+    unsafe fn share_count(frame: PhysFrame) -> &'static AtomicU32 {
+        HOST.with(|host| {
+            *host
+                .borrow_mut()
+                .share_counts
+                .entry(frame.start_address().as_u64())
+                .or_insert_with(|| std::boxed::Box::leak(std::boxed::Box::default()))
+        })
+    }
+}
+
+/// How many frames more than one leaf maps (see
+/// [`MemoryProvider::share_count`]).
+fn shared_frames() -> usize {
+    HOST.with(|host| {
+        host.borrow()
+            .share_counts
+            .values()
+            .filter(|count| count.load(Ordering::Relaxed) != 0)
+            .count()
+    })
 }
 
 /// Makes `change` at the next TLB flush, before it is recorded, as another
@@ -432,8 +457,9 @@ fn kernel_image_permissions() {
         PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE | PageTableFlags::WRITABLE,
     ];
     for (frame, flags) in frames.into_iter().zip(expected) {
-        pgtable
-            .map_kernel(PhysFrame::range(frame, frame + 1), 0, &text, &read_only)
+        // Safety: the frames are this test's until the table drops, and
+        // nothing else accesses them.
+        unsafe { pgtable.map_kernel(PhysFrame::range(frame, frame + 1), 0, &text, &read_only) }
             .unwrap();
         check_mapped(
             &pgtable,
@@ -548,20 +574,8 @@ fn clone(pgtable: &TestPageTable) -> TestPageTable {
     clone
 }
 
-/// Taken by the tests that share frames, as [`shared_frames`] is global,
-/// unlike [`HOST`]: each leaves no frame shared, and so no block of counts.
-static SHARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// [`SHARING`], locked, even after a test failed holding it.
-fn sharing() -> std::sync::MutexGuard<'static, ()> {
-    SHARING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 #[test]
 fn clones_share_frames_until_written() {
-    let _sharing = sharing();
     let before = live_frames();
     let start = 0x1_0000;
     let parent = populated_table(start, 2);
@@ -594,14 +608,13 @@ fn clones_share_frames_until_written() {
     assert_eq!(read(mapped_frame(&child, start + PAGE_SIZE)), 1);
     drop(child);
     assert_eq!(live_frames(), before);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 }
 
 #[test]
 fn shared_frames_outlive_all_but_their_last_leaf() {
     // A table mapping one page has a P4, P3, P2, and P1.
     const TABLE_FRAMES: usize = 4;
-    let _sharing = sharing();
     let before = live_frames();
     let start = 0x1_0000;
     let parent = populated_table(start, 1);
@@ -616,7 +629,7 @@ fn shared_frames_outlive_all_but_their_last_leaf() {
     drop(child);
     assert_eq!(live_frames(), allocated - TABLE_FRAMES);
     assert_eq!(read(shared), 0);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 
     // The last leaf takes the frame over, and frees it.
     write_fault(&grandchild, start, RW);
@@ -629,7 +642,6 @@ fn shared_frames_outlive_all_but_their_last_leaf() {
 
 #[test]
 fn clones_share_shared_memory_writable_and_free_it_with_its_last_leaf() {
-    let _sharing = sharing();
     let before = live_frames();
     let start = 0x1_0000;
     let shared_rw = RW | VmFlags::VM_SHARED;
@@ -665,7 +677,7 @@ fn clones_share_shared_memory_writable_and_free_it_with_its_last_leaf() {
     unsafe { parent.unmap_pages(range(start, 1), UnmapOptions::RELEASE) }.unwrap();
     drop(child);
     assert_eq!(read(mapped_frame(&grandchild, start)), 7);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
     drop(grandchild);
     drop(parent);
     assert_eq!(live_frames(), before);
@@ -673,7 +685,6 @@ fn clones_share_shared_memory_writable_and_free_it_with_its_last_leaf() {
 
 #[test]
 fn cow_leaves_stay_read_only_across_mprotect() {
-    let _sharing = sharing();
     let start = 0x1_0000;
     let parent = populated_table(start, 1);
     let child = clone(&parent);
@@ -691,12 +702,11 @@ fn cow_leaves_stay_read_only_across_mprotect() {
     write_fault(&child, start, RW);
     check_mapped(&child, start, vmflags_to_pteflags(RW));
     assert_eq!(read(mapped_frame(&child, start)), 0);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 }
 
 #[test]
 fn pinned_pages_are_not_cloned() {
-    let _sharing = sharing();
     let before = live_frames();
     let start = 0x1_0000;
     let parent = populated_table(start, 2);
@@ -716,12 +726,11 @@ fn pinned_pages_are_not_cloned() {
     assert_eq!(mapped_frame(&grandchild, start), pinned[0]);
     drop((parent, child, grandchild));
     assert_eq!(live_frames(), before);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 }
 
 #[test]
 fn clone_failure_leaves_both_tables_consistent() {
-    let _sharing = sharing();
     let start = 0x1_0000;
     // Leaves in two P1 tables, so the clone needs a second one partway.
     let far = start + 512 * PAGE_SIZE;
@@ -743,66 +752,11 @@ fn clone_failure_leaves_both_tables_consistent() {
     check_unmapped(&child, far);
     drop(child);
     assert_eq!(live_frames(), before);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
     // The parent's leaves still work, and copy nothing.
     write_fault(&parent, start, RW);
     write_fault(&parent, far, RW);
     assert_eq!(read(mapped_frame(&parent, far)), 9);
-    assert_eq!(live_frames(), before);
-}
-
-#[test]
-fn clone_failure_for_the_heap_shares_only_counted_frames() {
-    // The heap has two allocations left: a block of counts and room for it in
-    // the map, or two blocks, but these frames span at least four blocks. So
-    // the clone shares some, then fails.
-    const PAGES: usize = 4096;
-    let _sharing = sharing();
-    let start = 0x1_0000;
-    let address = |page: usize| start + page * PAGE_SIZE;
-    let parent = populated_table(start, PAGES);
-    let before = live_frames();
-    let child = new_table();
-    set_heap_budget(Some(2));
-    let result = parent.clone_user_mappings(&child);
-    set_heap_budget(None);
-    assert!(matches!(
-        result,
-        Err(litebox::platform::page_mgmt::AllocationError::OutOfMemory)
-    ));
-    // The child shares the first pages, each counted; the parent keeps the
-    // others to itself, as they were.
-    let shared = (0..PAGES)
-        .take_while(|&page| {
-            !matches!(
-                child.translate(VirtAddr::new(address(page) as u64)),
-                TranslateResult::NotMapped
-            )
-        })
-        .count();
-    assert!(shared > 0, "the clone shared nothing");
-    let cow_pte = (vmflags_to_pteflags(RW) | COW) - PageTableFlags::WRITABLE;
-    for page in 0..PAGES {
-        if page < shared {
-            check_mapped(&child, address(page), cow_pte);
-            check_mapped(&parent, address(page), cow_pte);
-            assert_eq!(
-                mapped_frame(&child, address(page)),
-                mapped_frame(&parent, address(page))
-            );
-        } else {
-            check_unmapped(&child, address(page));
-            check_mapped(&parent, address(page), vmflags_to_pteflags(RW));
-        }
-    }
-    drop(child);
-    assert_eq!(live_frames(), before);
-    assert!(shared_frames().is_empty());
-    // The parent's shared leaves take their frames back, copying nothing.
-    for page in 0..shared {
-        write_fault(&parent, address(page), RW);
-        assert_eq!(read(mapped_frame(&parent, address(page))), page as u64);
-    }
     assert_eq!(live_frames(), before);
 }
 
@@ -1017,7 +971,6 @@ fn upgrades_and_spurious_write_faults_flush_nothing() {
 
 #[test]
 fn cow_copies_flush_their_page_and_take_overs_none() {
-    let _sharing = sharing();
     let start = 0x1_0000;
     let parent = populated_table(start, 1);
     let shared = mapped_frame(&parent, start);
@@ -1034,7 +987,7 @@ fn cow_copies_flush_their_page_and_take_overs_none() {
     at_next_flush(move || {
         check_mapped(&at_flush, start, revoked);
         assert_eq!(mapped_frame(&at_flush, start), shared);
-        assert_eq!(shared_frames().len(), 1, "released before the flush");
+        assert_eq!(shared_frames(), 1, "released before the flush");
     });
     write_fault(&child, start, RW);
     assert_eq!(
@@ -1049,14 +1002,13 @@ fn cow_copies_flush_their_page_and_take_overs_none() {
     write_fault(&parent, start, RW);
     assert_eq!(take_flushes(), []);
     drop((parent, child));
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 }
 
 #[test]
 fn cow_copies_free_the_shared_frame_only_once_flushed() {
     // A table mapping one page has a P4, P3, P2, and P1.
     const TABLE_FRAMES: usize = 4;
-    let _sharing = sharing();
     let start = 0x1_0000;
     let parent = populated_table(start, 1);
     let child = clone(&parent);
@@ -1077,12 +1029,11 @@ fn cow_copies_free_the_shared_frame_only_once_flushed() {
     );
     assert_eq!(live_frames(), allocated - TABLE_FRAMES);
     drop(child);
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 }
 
 #[test]
 fn clones_flush_only_the_leaves_they_make_read_only() {
-    let _sharing = sharing();
     let start = 0x1_0000;
     // Read-only at 0, writable at 1 and 2, PROT_NONE at 3, and shared memory,
     // writable, at 4.
@@ -1109,12 +1060,11 @@ fn clones_flush_only_the_leaves_they_make_read_only() {
     let grandchild = clone(&parent);
     assert_eq!(take_flushes(), []);
     drop((parent, child, grandchild));
-    assert!(shared_frames().is_empty());
+    assert_eq!(shared_frames(), 0);
 }
 
 #[test]
 fn lazily_pinned_pages_are_populated_as_found() {
-    let _sharing = sharing();
     let start = 0x1_0000;
     let pgtable = new_table();
     let pages = range(start, 2);

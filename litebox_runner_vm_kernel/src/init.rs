@@ -136,9 +136,14 @@ fn check_released(scheduler: &Scheduler, platform: &VmKernel) {
     const TIMEOUT: Duration = Duration::from_secs(5);
     /// Between looks, which take the locks that releases take.
     const BACKOFF: Duration = Duration::from_micros(100);
+    // The shared frames' count, which reads every frame's, only after the
+    // cheap checks: a table may still be dropping once it is unregistered, or
+    // once the association thread's stack that held its last pins is freed.
     let released = || {
         scheduler.reap();
-        platform.address_space_count() == 0 && platform.shared_frame_count() == 0
+        platform.address_space_count() == 0
+            && litebox_platform_vm_kernel::kthread::stacks() == 1
+            && platform.shared_frame_count() == 0
     };
     let after = |duration| {
         platform
