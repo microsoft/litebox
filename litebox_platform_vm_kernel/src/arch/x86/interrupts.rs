@@ -185,6 +185,7 @@ extern "C" fn external_interrupt_handler_impl(vector: u64, rip: u64, cs: u64) ->
         (Handled::Event, Interrupted::User) => Then::EnterShim,
         (Handled::Doorbell, Interrupted::User) => Then::Return,
         (_, Interrupted::Kernel) => {
+            crate::cpu::interrupted();
             crate::kthread::interrupted();
             Then::Return
         }

@@ -140,6 +140,7 @@ impl Devices {
     /// Brings up the devices and enables their interrupts. Call once.
     pub fn init(platform: &'static VmKernel, clock: Clock) -> &'static Self {
         let apic = LocalApic::init(platform, TIMER_VECTOR, clock);
+        apic.enable_pv_eoi(cpu::current().index());
         let console = match ConsoleDevice::probe(platform, apic.target(DEVICE_VECTOR)) {
             Ok(Some(device)) => device,
             Ok(None) => ConsoleDevice::serial(),
@@ -338,12 +339,12 @@ impl Devices {
             }
             WAKE_VECTOR => {}
             FLUSH_VECTOR => {
-                self.apic.end_of_interrupt();
+                self.apic.end_of_interrupt(cpu.index());
                 return Handled::Doorbell;
             }
             _ => return Handled::Unexpected,
         }
-        self.apic.end_of_interrupt();
+        self.apic.end_of_interrupt(cpu.index());
         Handled::Event
     }
 
@@ -392,6 +393,7 @@ impl Devices {
 unsafe impl InterruptController for Devices {
     fn init_cpu(&self) {
         self.apic.init_cpu();
+        self.apic.enable_pv_eoi(cpu::current().index());
     }
 
     unsafe fn send_ipi(&self, apic_id: u32, ipi: Ipi) -> bool {

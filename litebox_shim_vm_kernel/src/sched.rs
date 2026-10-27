@@ -233,7 +233,8 @@ impl Scheduler {
     /// Runs the processes until `done`, checked between steps, or until
     /// nothing runs, without checking `done`
     /// after that last step. On the boot CPU, which a process that stops
-    /// wakes, as does the end of broker work: so `done` must change only so (e.g.,
+    /// wakes, as does the end of broker work in [`Self::run_until_idle`] and
+    /// [`Self::shut_down_broker`]: so `done` must change only so (e.g.,
     /// [`crate::Process::is_stopped`]).
     pub fn run_until(&self, mut done: impl FnMut() -> bool) {
         debug_assert_eq!(cpu::current(), CpuId::BOOT, "services run on the boot CPU");
@@ -248,7 +249,7 @@ impl Scheduler {
 
     pub fn run_until_idle(&self) {
         let shared = &self.0;
-        self.run_until(|| shared.is_idle());
+        shared.waiting_for_broker(|| self.run_until(|| shared.is_idle()));
     }
 
     /// Runs the processes on a CPU other than the boot CPU, forever.
@@ -337,7 +338,7 @@ impl Scheduler {
     /// If a process is alive, or broker state is left.
     pub fn shut_down_broker(&self, broker: Broker) {
         let shared = &self.0;
-        self.run_until(|| shared.broker_drained());
+        shared.waiting_for_broker(|| self.run_until(|| shared.broker_drained()));
         assert!(
             shared
                 .queue
@@ -600,6 +601,7 @@ impl Shared {
                 continue;
             };
             claimed += 1;
+            claim.begin_poll();
             finish_parked(&claim);
             claim.shut_down_if_requested();
             claim.spawn_launched(&mut spawned);
@@ -663,6 +665,7 @@ impl Shared {
         found.brokers |= queue.running_associations != 0
             || self.broker.get().is_some_and(|broker| !broker.is_idle());
         let mut best: Option<(Key, usize)> = None;
+        let mut runnable = 0;
         for (at, broker) in queue.brokers.iter_mut().enumerate() {
             let role = broker.run.role();
             found.brokers |= role == Role::Association;
@@ -674,6 +677,7 @@ impl Shared {
                 found.wake = earliest(found.wake, wake);
                 continue;
             }
+            runnable += 1;
             let overdue = overdue && role == Role::Source;
             let key = (
                 credited(broker.account.counted(floor), overdue),
@@ -691,13 +695,23 @@ impl Shared {
             }
         }
         let (key, at) = best?;
-        if found.best.as_ref().is_some_and(|best| best.key <= key) {
+        let taken = found.best.as_ref().is_none_or(|best| key < best.key);
+        let broker = if taken {
+            let broker = queue.brokers.swap_remove(at);
+            queue.start_run(broker.run.role());
+            Some(broker)
+        } else {
             found.other(key.0);
-            return None;
+            None
+        };
+        // Not held across the wake's IPI, a VM exit that the CPU woken would
+        // wait out on this lock.
+        drop(queue);
+        // Another CPU, for those it leaves (see `cpu`).
+        if runnable > usize::from(taken) {
+            cpu::wake_idle(cpu::current());
         }
-        let broker = queue.brokers.swap_remove(at);
-        queue.start_run(broker.run.role());
-        Some(broker)
+        broker
     }
 
     /// Outside a step, which looks at no process: so it keeps the floor.
@@ -808,6 +822,19 @@ impl Shared {
         GRACE
     }
 
+    /// Runs `wait`, the boot CPU's wait for broker work to end (among other
+    /// things), with that end waking it (see [`BrokerHandle::set_idle_waiter`]).
+    fn waiting_for_broker(&self, wait: impl FnOnce()) {
+        let broker = self.broker.get();
+        if let Some(broker) = broker {
+            broker.set_idle_waiter(true);
+        }
+        wait();
+        if let Some(broker) = broker {
+            broker.set_idle_waiter(false);
+        }
+    }
+
     fn put_back(&self, broker: BrokerThread) {
         {
             let mut queue = self.queue.lock();
@@ -816,6 +843,12 @@ impl Shared {
         }
         // CPUs halted without it, and this one may step no more.
         cpu::wake_idle(cpu::current());
+        // For `Scheduler::run_until_idle`'s claim counts, which its run's end
+        // (`ended`) settles: counted before this reads the flag, which that
+        // wait sets before it reads them.
+        if self.broker.get().is_some_and(BrokerHandle::has_idle_waiter) {
+            cpu::wake(CpuId::BOOT);
+        }
     }
 
     fn run_best(&self, cpu: CpuId, best: Best<'_>, found: &Found<'_>) {
@@ -894,7 +927,10 @@ impl Shared {
                     claim.share();
                 }
             }
-            Slice::Parked { .. } | Slice::Released { .. } => cpu::wake_idle(cpu),
+            Slice::Parked { .. } | Slice::Released { .. } => {
+                process.publish();
+                cpu::wake_idle(cpu);
+            }
         }
     }
 
@@ -980,7 +1016,7 @@ impl Shared {
         };
         // Its park or exit may end another thread's wait.
         if parked_or_exited && others(&claim) {
-            cpu::wake_idle(cpu);
+            claim.share();
         }
         // Another CPU may have ended the call and run the thread on meanwhile.
         let resumed = thread.running.get().is_none() && thread.suspended.get() == call;

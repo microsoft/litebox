@@ -17,9 +17,11 @@
 //! other's claims; meanwhile, they take interrupts.
 //!
 //! Each release leaves lock-free mirrors of the process's state (e.g.,
-//! [`Owned::is_stopped`]), and wakes the CPUs that may now have work: the
-//! other idle ones if the process has work another may take; those that found
-//! it claimed; and the boot CPU if it stopped, or is quiescent.
+//! [`Owned::is_stopped`]), and wakes the CPUs that may now have work: an idle
+//! one if the process has work another may take; those that found it claimed,
+//! or, if none of them is idle, an idle one for work shared, or published
+//! without the claim (e.g., a thread parked), that no step has polled since;
+//! and the boot CPU if it stopped, or is quiescent.
 
 use crate::Inner;
 use crate::sched::{CpuCounts, bit};
@@ -206,6 +208,12 @@ impl Owned {
         (self.holder.load(Ordering::Relaxed) == index(cpu::current())).then_some(&self.inner)
     }
 
+    /// After work of the process published without its claim (e.g., a thread
+    /// parked), which only a step that claims it may take.
+    pub(crate) fn publish(&self) {
+        self.inner.broker.set_unpolled(true);
+    }
+
     /// Whether the process waits for a request, or is dead.
     pub(crate) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -275,6 +283,13 @@ impl<'a> Claim<'a> {
             .store(cpu_time.unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
+    /// A step begins to poll the process: before it finishes the parked runs,
+    /// so that what is published meanwhile is unpolled again (see
+    /// `Association::set_unpolled`).
+    pub(crate) fn begin_poll(&self) {
+        self.broker.set_unpolled(false);
+    }
+
     /// Records the CPU `thread` runs on, or that it no longer runs (see
     /// [`Thread::running`] and [`Owned::is_running`]).
     pub(crate) fn set_running(&self, thread: &Thread, cpu: Option<CpuId>) {
@@ -323,15 +338,24 @@ impl Drop for Claim<'_> {
         // For its association's thread, whose park then wakes the boot CPU.
         inner.broker.set_stopped(stopped);
         let share = inner.shared.take();
+        if share {
+            inner.broker.set_unpolled(true);
+        }
         owned.holder.store(NO_CPU, Ordering::SeqCst);
+        // Before the wake: the CPU it wakes may contend with the next holder,
+        // whose release must see it.
+        let contended = owned.contended.swap(0, Ordering::SeqCst);
         if share {
             cpu::wake_idle(cpu::current());
         }
-        let contended = owned.contended.swap(0, Ordering::SeqCst);
         if contended != 0 {
-            cpu::online()
+            let woken = cpu::online()
                 .filter(|&cpu| contended & bit(cpu) != 0)
-                .for_each(cpu::wake);
+                .fold(false, |woken, cpu| cpu::wake(cpu) | woken);
+            // Busy, they may not look again for a slice.
+            if !(woken || share) && inner.broker.is_unpolled() {
+                cpu::wake_idle(cpu::current());
+            }
         }
         if (stopped && !was_stopped) || owned.is_quiescent() {
             // For what its services wait for (see `Scheduler::run_until`).
