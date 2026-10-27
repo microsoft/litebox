@@ -8,7 +8,8 @@
 // - "sleep": the signal ends a longer timed wait (nanosleep) early;
 // - "stress": timers expiring at varied points around (reflected) syscalls,
 //   e.g., while the runner takes a reflected syscall's upcall, are never
-//   lost and never kill the program.
+//   lost and never kill the program (the shim also looks for them itself; for
+//   signals from other processes, see upcall.c).
 // See alarm.json.
 
 #include <errno.h>
