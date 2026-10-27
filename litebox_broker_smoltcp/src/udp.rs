@@ -34,7 +34,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp::{self, PacketBuffer, PacketMetadata, UdpMetadata};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::{Kind, Sockets, Stack, is_broadcast, socket_address, zeroed};
+use super::{Kind, Run, Sockets, Stack, is_broadcast, socket_address, zeroed};
 
 pub(super) const PACKETS: usize = 32;
 
@@ -48,7 +48,7 @@ const _: () = assert!(EXTERNAL_PAYLOAD >= MAX_UDP_DATAGRAM_SIZE as usize);
 /// as Linux drops what waits for a neighbor after its three solicitations,
 /// a second apart (`mcast_solicit`, `retrans_time`). smoltcp would keep
 /// them, and the socket, waiting for good.
-const UNSENT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const UNSENT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The socket's receive queue's bounds, as the userland broker's: in all,
 /// and from any one guest process.
@@ -76,9 +76,8 @@ pub(super) struct Udp {
     /// A send found no room in smoltcp's queue for a datagram of this size:
     /// not writable until there is (see [`fits`]).
     blocked: Option<usize>,
-    /// Since when nothing in smoltcp's queue went out, and how much it held
-    /// then (see [`UNSENT_TIMEOUT`]).
-    unsent: Option<(Duration, usize)>,
+    /// Start of the current wait without transmission progress.
+    unsent: Option<Duration>,
     /// Datagrams to receive, oldest first, and their total size.
     received: VecDeque<Datagram>,
     received_bytes: usize,
@@ -411,7 +410,7 @@ impl Udp {
     /// Drops what waited in smoltcp's queue for [`UNSENT_TIMEOUT`] without
     /// any of it going out. (Received datagrams still in smoltcp's queue,
     /// which the socket's had no room for, go too.)
-    fn drop_unsent(&mut self, sockets: &mut Sockets, now: Duration) {
+    fn drop_unsent(&mut self, sockets: &mut Sockets, run: &Run) {
         let Some(handle) = self.external else {
             return;
         };
@@ -419,16 +418,17 @@ impl Udp {
         // Empty datagrams take a packet slot each, but no payload: smoltcp
         // shows them only once they fill the queue. Fewer wait unseen, but
         // a datagram behind them, with a payload, is seen.
-        let queued = socket.send_queue();
-        let waiting = queued != 0 || !socket.can_send();
-        self.unsent = match self.unsent {
-            _ if !waiting => None,
-            Some((since, before)) if queued >= before => Some((since, queued)),
-            _ => Some((now, queued)),
-        };
+        let waiting = socket.send_queue() != 0 || !socket.can_send();
+        if !waiting {
+            self.unsent = None;
+        } else if self.unsent.is_none()
+            || run.sent_udp.binary_search(&socket.endpoint().port).is_ok()
+        {
+            self.unsent = Some(run.now);
+        }
         if self
-            .unsent
-            .is_some_and(|(since, _)| now >= since.saturating_add(UNSENT_TIMEOUT))
+            .unsent_deadline()
+            .is_some_and(|deadline| run.now >= deadline)
         {
             // Taken out of the set and put back, without reallocating: smoltcp
             // keeps a socket's wait for its neighbor until it next sends,
@@ -445,8 +445,14 @@ impl Udp {
         }
     }
 
-    pub(super) fn readiness(&mut self, sockets: &mut Sockets, now: Duration) -> ReadinessFlags {
-        self.drop_unsent(sockets, now);
+    /// When the queue expires if no datagram goes out.
+    pub(super) fn unsent_deadline(&self) -> Option<Duration> {
+        self.unsent
+            .map(|since| since.saturating_add(UNSENT_TIMEOUT))
+    }
+
+    pub(super) fn readiness(&mut self, sockets: &mut Sockets, run: &Run) -> ReadinessFlags {
+        self.drop_unsent(sockets, run);
         let mut flags = ReadinessFlags::default();
         // The stack sifted what arrived. Anything still in smoltcp waits for
         // room: in the socket's queue (then not empty), or in the stack's

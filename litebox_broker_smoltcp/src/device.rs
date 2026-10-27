@@ -10,7 +10,7 @@ use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
     ETHERNET_HEADER_LEN, EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpProtocol,
-    Ipv4Packet, TcpPacket,
+    Ipv4Packet, TcpPacket, UdpPacket,
 };
 
 use super::Network;
@@ -81,6 +81,7 @@ struct Output {
     last_ident: u16,
     /// The time smoltcp last gave.
     now: Instant,
+    sent_udp: Vec<u16>,
 }
 
 impl Ethernet {
@@ -105,6 +106,7 @@ impl Ethernet {
                 now: Instant::ZERO,
                 random,
                 last_ident: 0,
+                sent_udp: Vec::new(),
             },
         }
     }
@@ -118,6 +120,11 @@ impl Ethernet {
     /// Whether a UDP or ICMP packet reached smoltcp since last asked.
     pub(super) fn take_datagram(&mut self) -> bool {
         core::mem::take(&mut self.datagram)
+    }
+
+    /// UDP source ports transmitted since the last call.
+    pub(super) fn take_sent_udp(&mut self) -> Vec<u16> {
+        core::mem::take(&mut self.output.sent_udp)
     }
 
     /// Whether part of a packet is held.
@@ -229,6 +236,9 @@ impl Output {
         {
             clamp_mss(ethernet.payload_mut(), false);
             fragmented = len - ETHERNET_HEADER_LEN > IP_MTU;
+            if let Some(port) = udp_source_port(ethernet.payload_mut()) {
+                self.sent_udp.push(port);
+            }
         }
         if !fragmented {
             // Only a reply can find no room.
@@ -393,6 +403,14 @@ fn tcp_connection(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4)> {
         SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
         SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
     ))
+}
+
+fn udp_source_port(packet: &[u8]) -> Option<u16> {
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.next_header() != IpProtocol::Udp {
+        return None;
+    }
+    Some(UdpPacket::new_checked(ip.payload()).ok()?.src_port())
 }
 
 pub(super) struct RxToken<'a>(&'a [u8]);

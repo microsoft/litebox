@@ -3424,6 +3424,117 @@ fn datagrams_to_a_neighbor_that_never_answers_are_dropped() {
 }
 
 #[test]
+fn udp_timeout_precedes_the_next_arp_retry() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let unanswered = address([10, 0, 2, 77], 9);
+    let send = |data: &[u8]| {
+        core_socket::send_to(&process, socket, &data, SendFlags::NONE, Some(unanswered))
+    };
+    // Start ARP half a second before the payload starts the timeout.
+    assert_eq!(send(b""), Ok(SocketOutcome::Completed(0)));
+    run_for(
+        &test,
+        &mut host,
+        Duration::from_millis(500),
+        Duration::from_millis(100),
+    );
+    assert_eq!(send(b"lost"), Ok(SocketOutcome::Completed(4)));
+    let queued = test.clock.now();
+    // The next ARP retry is now later than the timeout.
+    run_for(
+        &test,
+        &mut host,
+        Duration::from_millis(2600),
+        Duration::from_millis(100),
+    );
+    let deadline = test.provider.next_deadline().unwrap();
+    assert!(
+        deadline <= queued + super::udp::UNSENT_TIMEOUT,
+        "{deadline:?}"
+    );
+}
+
+#[test]
+fn sending_an_empty_datagram_restarts_the_timeout() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    // Only the second destination still needs ARP.
+    let neighbor = address([10, 0, 2, 2], 53);
+    host.interface.update_ip_addrs(|addresses| {
+        addresses
+            .push(IpCidr::new((*neighbor.ip()).into(), 24))
+            .unwrap();
+    });
+    *wire.budget.lock() = Some(0);
+    send_to_host(&process, socket, 53, b"");
+    assert_eq!(
+        core_socket::send_to(&process, socket, b"B", SendFlags::NONE, Some(neighbor)),
+        Ok(SocketOutcome::Completed(1))
+    );
+    test.clock.advance(Duration::from_millis(2900));
+    *wire.budget.lock() = None;
+    test.provider.poll();
+    // Poll at the original timeout, then let the neighbor answer at 3.1 s.
+    test.clock.advance(Duration::from_millis(100));
+    test.provider.poll();
+    test.clock.advance(Duration::from_millis(100));
+    host.poll(&test.clock);
+    test.provider.poll();
+    host.poll(&test.clock);
+    assert_eq!(
+        host_received(&mut host, host_socket),
+        [(port, vec![]), (port, vec![b'B'])]
+    );
+}
+
+#[test]
+fn queue_padding_does_not_hide_udp_progress() {
+    const FRAME: usize = ETHERNET_MTU - ETHERNET_HEADER_LEN - IPV4_HEADER_LEN - UDP_HEADER_LEN;
+    // The rest of the queue's slots, filling it to just short of its end.
+    const LONG: usize = (udp::EXTERNAL_PAYLOAD - FRAME) / (udp::PACKETS - 2);
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    let gateway = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    let send = |data: &[u8], destination| {
+        core_socket::send_to(&process, socket, &data, SendFlags::NONE, Some(destination))
+    };
+    *wire.budget.lock() = Some(0);
+    send_to_host(&process, socket, 53, &[0; FRAME]);
+    send_to_host(&process, socket, 53, &[1]);
+    let unanswered = address([10, 0, 2, 77], 53);
+    for _ in 2..udp::PACKETS {
+        assert_eq!(
+            send(&[0; LONG], unanswered),
+            Ok(SocketOutcome::Completed(LONG))
+        );
+    }
+    *wire.budget.lock() = Some(1);
+    test.provider.poll();
+    test.clock.advance(Duration::from_millis(2900));
+    *wire.budget.lock() = None;
+    // Padding at wraparound outweighs the one byte sent in this run.
+    assert_eq!(send(&[0; FRAME], gateway), Err(BrokerError::WouldBlock));
+    assert_eq!(
+        test.provider.0.stack.lock().udp_deadline,
+        Some(test.clock.now() + udp::UNSENT_TIMEOUT)
+    );
+}
+
+#[test]
 fn a_reset_after_both_sides_closed_is_reported_while_data_was_unacknowledged() {
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
