@@ -129,6 +129,12 @@ pub trait ProcessTimer: Sync {
     fn arm(&self, deadline: Option<Instant>);
 
     fn arm_if_earlier(&self, deadline: Instant);
+
+    /// Whether a deadline that has passed may be left to software, unarmed:
+    /// the shim then takes its interrupt itself, and rechecks a retried
+    /// upcall's deadlines at once. Otherwise every deadline is armed, for the
+    /// timer to interrupt, and a retry waits for its own interrupt.
+    fn may_leave_passed_to_software(&self) -> bool;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1244,8 +1250,9 @@ impl Inner {
     /// Arms the platform's timer for `deadline` or the end of `thread`'s time
     /// slice, whichever is first. Only as ring 3 resumes, in the process's
     /// address space (e.g., not after [`Self::die`]). One that has passed would
-    /// fire as ring 3 resumes: the thread takes that interrupt at once instead
-    /// ([`Thread::timer_due`]).
+    /// fire as ring 3 resumes: if the timer allows
+    /// ([`ProcessTimer::may_leave_passed_to_software`]), the thread takes that
+    /// interrupt at once instead ([`Thread::timer_due`]).
     fn arm_timer(&self, thread: &Thread, deadline: Option<Instant>) {
         debug_assert_eq!(
             self.platform.current_address_space(),
@@ -1256,7 +1263,9 @@ impl Inner {
             (Some(deadline), Some(slice_end)) => Some(deadline.min(slice_end)),
             (deadline, slice_end) => deadline.or(slice_end),
         };
-        if first.is_some_and(|first| first <= self.platform.now()) {
+        if self.timer.may_leave_passed_to_software()
+            && first.is_some_and(|first| first <= self.platform.now())
+        {
             thread.timer_due.set(true);
             return;
         }
@@ -1493,6 +1502,33 @@ impl InterruptAction {
             Some(_) => Self::Deliver,
         }
     }
+
+    /// When [`Self::Retry`] fires again: shortly, or at the slice end if
+    /// earlier, and with `every_deadline`, at the broker's or the process's
+    /// deadline (one still to come) if earlier still; `None` to preempt, once
+    /// the slice end or the broker's deadline is due.
+    fn retry_at(
+        slice_end: Option<Instant>,
+        broker: Option<Instant>,
+        process: Option<Instant>,
+        now: Instant,
+        every_deadline: bool,
+    ) -> Option<Instant> {
+        let due = |deadline: Option<Instant>| deadline.is_some_and(|deadline| now >= deadline);
+        if due(slice_end) || due(broker) {
+            return None;
+        }
+        let retry = now.saturating_add(Self::UPCALL_STACK_RETRY);
+        let mut at = slice_end.map_or(retry, |slice_end| slice_end.min(retry));
+        if every_deadline {
+            let process = process.filter(|&deadline| deadline > now);
+            at = [broker, process]
+                .into_iter()
+                .flatten()
+                .fold(at, Instant::min);
+        }
+        Some(at)
+    }
 }
 
 /// Escapes control characters so a process cannot forge or garble log lines.
@@ -1610,12 +1646,10 @@ impl Inner {
             }
             InterruptAction::Retry => {
                 // Takes the pending interrupts (e.g., the last retry's
-                // timer, or a device's, whose events this polls). Otherwise,
-                // if handling outlasts a retry, the thread never runs.
+                // timer). Otherwise, if handling outlasts a retry,
+                // the thread never runs. The retry polls for them.
                 cpu::relax();
-                self.broker.poll_events();
-                self.take_notified(thread);
-                self.retry_upcall(thread)
+                self.retry_upcall(thread, broker, now)
             }
             // Kept until there is an upcall entry to deliver it to.
             InterruptAction::Deliver if self.upcall_entry().is_none() => {
@@ -1634,27 +1668,32 @@ impl Inner {
     }
 
     /// Retries [`UpcallKind::Interrupt`] shortly, the runner being on its
-    /// upcall stack: only the upcall waits. The slice end and the broker's
-    /// deadline, which may have passed meanwhile, preempt; they and the
-    /// process's deadline, unless that is due (the upcall's), are armed too.
-    fn retry_upcall(&self, thread: &Thread) -> ContinueOperation {
-        let broker = self.broker_deadline(thread);
-        let now = self.platform.now();
-        let due = |deadline: Option<Instant>| deadline.is_some_and(|deadline| now >= deadline);
+    /// upcall stack: only the upcall waits ([`InterruptAction::retry_at`]).
+    /// `broker` and `now` are the interrupt's samples, taken again after a
+    /// poll if passed deadlines are left to software.
+    fn retry_upcall(
+        &self,
+        thread: &Thread,
+        mut broker: Option<Instant>,
+        mut now: Instant,
+    ) -> ContinueOperation {
+        let every = self.timer.may_leave_passed_to_software();
+        if every {
+            // What the relax took (e.g., a device's interrupt), at once.
+            self.broker.poll_events();
+            self.take_notified(thread);
+            broker = self.broker_deadline(thread);
+            now = self.platform.now();
+            // The other threads' wakes do not wait for this one's upcall.
+            self.expire_deadline();
+        }
         let slice_end = thread.slice_end.get();
-        if due(slice_end) || due(broker) {
+        let process = self.armed_deadline.get();
+        let Some(at) = InterruptAction::retry_at(slice_end, broker, process, now, every) else {
             thread.suspended.set(Suspended::Preempted);
             return ContinueOperation::Terminate;
-        }
-        let process = self.armed_deadline.get().filter(|&deadline| deadline > now);
-        let retry = now.saturating_add(InterruptAction::UPCALL_STACK_RETRY);
-        let first = [slice_end, broker, process]
-            .into_iter()
-            .flatten()
-            .fold(retry, Instant::min);
-        // Not `arm_if_earlier`: in one-shot mode, the count armed may end
-        // after its recorded deadline (e.g., written late); `arm` rewrites it.
-        self.timer.arm(Some(first));
+        };
+        self.arm_timer(thread, Some(at));
         ContinueOperation::Resume
     }
 }
@@ -2015,6 +2054,23 @@ mod tests {
             InterruptAction::decide(Some(at(100)), at(100), false),
             InterruptAction::Deliver
         );
+        // A retry comes shortly, capped by the slice end and, with every
+        // deadline, by the broker's and the process's still to come; a due
+        // slice end or broker deadline preempts.
+        let retry_at = InterruptAction::retry_at;
+        let retry = Some(at(150 + 100_000));
+        let (slice_end, broker, process) = (Some(at(300)), Some(at(250)), Some(at(200)));
+        assert_eq!(retry_at(None, broker, process, at(150), false), retry);
+        assert_eq!(
+            retry_at(slice_end, broker, process, at(150), false),
+            slice_end
+        );
+        assert_eq!(retry_at(None, None, Some(at(100)), at(150), true), retry);
+        assert_eq!(retry_at(slice_end, broker, process, at(150), true), process);
+        for every in [false, true] {
+            assert_eq!(retry_at(Some(at(150)), None, None, at(150), every), None);
+            assert_eq!(retry_at(None, Some(at(100)), None, at(150), every), None);
+        }
     }
 
     #[test]

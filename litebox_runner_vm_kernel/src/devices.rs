@@ -364,10 +364,9 @@ impl Devices {
     /// ([`cpu::relax`]), without arming the timer (a VM exit under KVM), as
     /// the caller polls meanwhile: until the scheduler acknowledges it, a
     /// driver's waits (e.g., a FUSE round trip's) busy-poll, which costs only
-    /// CPU time. So too once `deadline` has passed, whose interrupt would end
-    /// the halt at once.
+    /// CPU time.
     fn halt(&self, deadline: Option<Instant>) {
-        if cpu::marked() || deadline.is_some_and(|deadline| deadline <= self.platform.now()) {
+        if cpu::marked() {
             cpu::relax();
             return;
         }
@@ -479,6 +478,10 @@ impl ProcessTimer for Devices {
         self.armed().store(armed(Some(deadline)), Ordering::Relaxed);
         self.apic
             .arm_timer(self.clock.ticks_at(deadline.as_nanos()));
+    }
+
+    fn may_leave_passed_to_software(&self) -> bool {
+        self.apic.has_tsc_deadline()
     }
 }
 
