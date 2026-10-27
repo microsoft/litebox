@@ -78,13 +78,13 @@ pub(crate) struct Owned {
 // Safety: `inner`, whose `Cell`s, `RefCell`s and threads are not
 // thread-safe, is reached only through a `Claim` (or `claimed`, under one),
 // so by one CPU at a time: taking a claim acquires what its last holder did
-// before releasing it. The exception is a running thread's `ctx` and
-// `user_state`, which only its CPU touches, without the claim, from the claim
-// that hands it the thread until its run ends (see `Thread::ctx_mut`); a run
-// that ends without the claim leaves the rest to the claim's next holder
-// through `Thread::parked`, a lock, which orders the two. References to its
-// threads held past a claim (in `sched`) only count references, and add to
-// their `broker_time`, atomically.
+// before releasing it. The exception is a running thread's `ctx`,
+// `user_state` and `timer_due`, which only its CPU touches, without the claim,
+// from the claim that hands it the thread until its run ends (see
+// `Thread::ctx_mut`); a run that ends without the claim leaves the rest to the
+// claim's next holder through `Thread::parked`, a lock, which orders the two.
+// References to its threads held past a claim (in `sched`) only count
+// references, and add to their `broker_time`, atomically.
 // What other CPUs reach otherwise is thread-safe itself: the parts of
 // `inner` it shares with the broker (e.g., its readiness) and the platform,
 // and its `platform`, which never changes (e.g., for a claim wait's clock);

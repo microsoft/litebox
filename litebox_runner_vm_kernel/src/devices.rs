@@ -364,9 +364,10 @@ impl Devices {
     /// ([`cpu::relax`]), without arming the timer (a VM exit under KVM), as
     /// the caller polls meanwhile: until the scheduler acknowledges it, a
     /// driver's waits (e.g., a FUSE round trip's) busy-poll, which costs only
-    /// CPU time.
+    /// CPU time. So too once `deadline` has passed, whose interrupt would end
+    /// the halt at once.
     fn halt(&self, deadline: Option<Instant>) {
-        if cpu::marked() {
+        if cpu::marked() || deadline.is_some_and(|deadline| deadline <= self.platform.now()) {
             cpu::relax();
             return;
         }

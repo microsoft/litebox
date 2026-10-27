@@ -62,6 +62,10 @@ pub(crate) struct Thread {
     /// [`CallId::InterruptThread`](litebox_common_vm_abi::CallId::InterruptThread):
     /// deliver an interrupt once it runs.
     pub(crate) kicked: Cell<bool>,
+    /// The deadline its timer was to be armed for as it resumed ring 3 had
+    /// passed (see `Inner::arm_timer`): its run takes that interrupt at once.
+    /// Set under the claim, then, like `ctx`, touched only by its CPU.
+    pub(crate) timer_due: Cell<bool>,
     /// [`CallId::ExitThread`](litebox_common_vm_abi::CallId::ExitThread);
     /// never runs again.
     pub(crate) exited: Cell<bool>,
@@ -119,6 +123,7 @@ impl Thread {
             upcall_stack: thread.upcall_stack,
             suspended: Cell::new(Suspended::No),
             kicked: Cell::new(false),
+            timer_due: Cell::new(false),
             exited: Cell::new(false),
             cpu_time: Cell::new(0),
             broker_time: Arc::default(),
