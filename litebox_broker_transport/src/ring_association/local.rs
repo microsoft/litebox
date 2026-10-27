@@ -12,17 +12,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use litebox_broker_protocol::message::{BrokerNotification, BrokerRequest, BrokerResponse};
-use litebox_broker_protocol::wire::{decode_notification, decode_response, encode_request};
+use litebox_broker_protocol::wire::decode_notification;
 
 use super::{AssociationStream, read_ready_token, ring_error, single_lane_layout, wire_error};
-use crate::call_lane_pool::{LaneClaim, LocalCallLanePool, copy_error};
+use crate::call_lane_pool::{CallFrameError, LocalCallLanePool, copy_error};
 use crate::channel::{LocalCallChannel, LocalNotificationChannel};
 use crate::control_ring::{
     ControlRing, ControlRingConsumer, ControlRingReadError, ControlRingReadStatus,
-    ControlRingWakeHandle, ControlRingWriteStatus, LocalControlRingEndpoints, LocalControlRingLane,
-    LocalLaneDemand, WaitableSharedMemory,
+    ControlRingWakeHandle, LocalControlRingEndpoints, LocalControlRingLane, LocalLaneDemand,
+    WaitableSharedMemory,
 };
 use crate::shared_memory::ControlRingMemory;
+
+impl From<CallFrameError> for Error {
+    fn from(error: CallFrameError) -> Self {
+        match error {
+            CallFrameError::Ring(error) => ring_error(error),
+            CallFrameError::Wire(error) => wire_error(error),
+            CallFrameError::UnexpectedResponse => Self::new(
+                ErrorKind::InvalidData,
+                "broker answered a different request",
+            ),
+        }
+    }
+}
 
 /// Call-issuing endpoint of an active local control-ring association.
 ///
@@ -156,21 +169,11 @@ impl<Memory: WaitableSharedMemory<Error = Error>> LocalCallChannel
 
     fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, Error> {
         let association = &self.association;
-        let mut lane = match association
+        association
             .lanes
-            .claim(|lanes| association.demand_lanes(lanes))
-        {
-            Ok(lane) => lane,
-            Err(error) => return Err(association.fail_and_report(error)),
-        };
-        let result = association.call_on_lane(&mut lane, request);
-        // A failed call can leave its lane mid-exchange: fail the association
-        // before freeing the lane, so no other call uses it.
-        if let Err(error) = &result {
-            let _ = association.fail(copy_error(error));
-        }
-        drop(lane);
-        result
+            .call(request, &association.lane_demand, |error| {
+                let _ = association.fail(error);
+            })
     }
 }
 
@@ -250,65 +253,6 @@ impl<Memory: WaitableSharedMemory<Error = Error>> LocalAssociation<Memory> {
                     .and_then(|()| consumer.wake_producer())
             })
             .map_err(|error| self.fail_and_report(error))
-    }
-
-    /// Raises the lane demand to `lanes` and wakes the broker to serve them.
-    fn demand_lanes(&self, lanes: usize) -> Result<(), Error> {
-        self.lane_demand.request(lanes).map_err(ring_error)?;
-        self.lane_demand.wake_host()
-    }
-
-    /// Writes `request` to `lane` and reads the broker's response from it,
-    /// releasing the lane once the call succeeds.
-    fn call_on_lane(
-        &self,
-        lane: &mut LaneClaim<'_, LocalControlRingLane<Memory>>,
-        request: BrokerRequest,
-    ) -> Result<BrokerResponse, Error> {
-        let request_id = request.request_id;
-        let request_frame = encode_request(&request);
-        let producer = &mut lane.request_producer;
-        loop {
-            let write_status = self
-                .lanes
-                .run_if_live(|| producer.try_write(&request_frame).map_err(ring_error))?;
-            match write_status {
-                ControlRingWriteStatus::Written => break,
-                ControlRingWriteStatus::Full { wake_count } => {
-                    producer.wait_for_capacity(wake_count)?;
-                }
-            }
-        }
-        producer.wake_consumer()?;
-
-        let consumer = &mut lane.response_consumer;
-        let response = loop {
-            match consumer.try_read(decode_response) {
-                Ok(ControlRingReadStatus::Message(response)) => break response,
-                Ok(ControlRingReadStatus::Empty { wake_count }) => {
-                    if let Some(error) = self.lanes.current_failure() {
-                        return Err(error);
-                    }
-                    consumer.wait_for_message(wake_count)?;
-                }
-                Err(ControlRingReadError::Ring(error)) => return Err(ring_error(error)),
-                Err(ControlRingReadError::Decode(error)) => return Err(wire_error(error)),
-            }
-        };
-        if response.request_id != request_id {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                "broker answered a different request",
-            ));
-        }
-        // Accepting the response with the lane's release excludes failure
-        // recording, so no call succeeds once the association has failed.
-        lane.release_if_live(|lane| {
-            let consumer = &mut lane.response_consumer;
-            consumer.publish_head().map_err(ring_error)?;
-            consumer.wake_producer()
-        })?;
-        Ok(response)
     }
 
     fn fail(&self, error: Error) -> Result<(), Error> {

@@ -10,8 +10,8 @@
 //! machines.
 //!
 //! Nothing here is tied to an operating system or to hosted userland, except
-//! the local call-lane pool and the active control-ring associations over a
-//! retained setup stream, both behind the opt-in `std` feature. The crate is
+//! the hosted lane synchronization and the active control-ring associations
+//! over a retained setup stream, both behind the opt-in `std` feature. The crate is
 //! `no_std` without it, so a kernel deployment can use the same interfaces and
 //! control rings. Concrete association bindings, such as the
 //! Unix-domain-socket and memfd endpoints in
@@ -30,7 +30,6 @@ extern crate alloc;
 #[cfg(any(test, feature = "std"))]
 extern crate std;
 
-#[cfg(feature = "std")]
 pub mod call_lane_pool;
 pub mod channel;
 pub mod control_ring;

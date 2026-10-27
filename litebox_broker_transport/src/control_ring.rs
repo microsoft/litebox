@@ -55,6 +55,8 @@ const CONSUMER_WAITING_OFFSET: usize = 16;
 const PRODUCER_WAITING_OFFSET: usize = 20;
 /// Size of the synchronization words of one direction.
 const SYNC_WORDS_SIZE: usize = 24;
+/// Each call lane has a request direction followed by a response direction.
+const DIRECTIONS_PER_LANE: usize = 2;
 /// Cache-line size assumed when separating words that different threads poll.
 const CACHE_LINE_SIZE: usize = 64;
 /// Number of lanes the local peer asks the broker to serve.
@@ -137,7 +139,7 @@ impl ControlRingLayout {
     /// Panics if `lane` is not less than [`Self::lane_count`].
     pub const fn requests(self, lane: usize) -> ControlRingDirection {
         assert!(lane < self.lane_count, "control-ring lane out of range");
-        self.direction(2 * lane)
+        self.direction(DIRECTIONS_PER_LANE * lane)
     }
 
     /// Returns the broker-to-local response direction of `lane`.
@@ -147,12 +149,29 @@ impl ControlRingLayout {
     /// Panics if `lane` is not less than [`Self::lane_count`].
     pub const fn responses(self, lane: usize) -> ControlRingDirection {
         assert!(lane < self.lane_count, "control-ring lane out of range");
-        self.direction(2 * lane + 1)
+        self.direction(DIRECTIONS_PER_LANE * lane + 1)
     }
 
     /// Returns the broker-to-local notification direction.
     pub const fn notifications(self) -> ControlRingDirection {
-        self.direction(2 * self.lane_count)
+        self.direction(DIRECTIONS_PER_LANE * self.lane_count)
+    }
+
+    /// The lane-demand wake counter, absent from single-lane mappings.
+    pub const fn demand_wake_offset(self) -> Option<usize> {
+        if self.lane_count > 1 {
+            Some(self.demand_offset() + DEMAND_WAKE_OFFSET)
+        } else {
+            None
+        }
+    }
+
+    /// The call lane owning this wake counter. Notification and demand
+    /// counters belong to the association, not to a lane.
+    pub fn call_lane_for_wake(self, offset: usize) -> Option<usize> {
+        let relative = offset.checked_sub(self.data_size())?;
+        let lane = relative / (DIRECTIONS_PER_LANE * self.sync_stride);
+        (lane < self.lane_count && self.waitable_word_index(offset).is_some()).then_some(lane)
     }
 
     /// Returns whether this layout permits a byte-copy range.
@@ -230,7 +249,9 @@ impl ControlRingLayout {
                 _ => None,
             };
         }
-        if self.lane_count > 1 && relative - self.sync_size() == DEMAND_WAKE_OFFSET {
+        if let Some(wake) = self.demand_wake_offset()
+            && offset == wake
+        {
             Some(2 * self.direction_count())
         } else {
             None
@@ -238,7 +259,7 @@ impl ControlRingLayout {
     }
 
     const fn direction_count(self) -> usize {
-        2 * self.lane_count + 1
+        DIRECTIONS_PER_LANE * self.lane_count + 1
     }
 
     // Layout slot counts are small constants representable by `usize`.
@@ -248,7 +269,8 @@ impl ControlRingLayout {
     }
 
     const fn data_size(self) -> usize {
-        2 * self.lane_count * self.call_direction_size() + CONTROL_RING_NOTIFICATION_DIRECTION_SIZE
+        DIRECTIONS_PER_LANE * self.lane_count * self.call_direction_size()
+            + CONTROL_RING_NOTIFICATION_DIRECTION_SIZE
     }
 
     const fn sync_size(self) -> usize {
@@ -264,7 +286,7 @@ impl ControlRingLayout {
     const fn direction(self, index: usize) -> ControlRingDirection {
         ControlRingDirection {
             data_offset: index * self.call_direction_size(),
-            slot_count: if index == 2 * self.lane_count {
+            slot_count: if index == DIRECTIONS_PER_LANE * self.lane_count {
                 CONTROL_RING_NOTIFICATION_SLOT_COUNT
             } else {
                 self.call_slots
@@ -1402,15 +1424,34 @@ mod tests {
                     ]
                 })
                 .collect();
-            if layout.lane_count() > 1 {
-                wait_offsets.push(layout.demand_offset() + DEMAND_WAKE_OFFSET);
-            }
+            wait_offsets.extend(layout.demand_wake_offset());
             assert_eq!(wait_offsets.len(), layout.waitable_word_count());
             for offset in wait_offsets {
                 assert!(layout.waitable_word_index(offset).is_some());
             }
         }
         assert_eq!(ControlRingLayout::SINGLE_LANE.waitable_word_count(), 6);
+    }
+
+    #[test]
+    fn only_request_and_response_wakes_have_a_call_lane() {
+        for layout in LAYOUTS {
+            for offset in 0..=layout.memory_size() {
+                let expected = (0..layout.lane_count()).find(|&lane| {
+                    [layout.requests(lane), layout.responses(lane)]
+                        .iter()
+                        .any(|direction| {
+                            offset == direction.producer_wake_offset()
+                                || offset == direction.consumer_wake_offset()
+                        })
+                });
+                assert_eq!(
+                    layout.call_lane_for_wake(offset),
+                    expected,
+                    "offset {offset}"
+                );
+            }
+        }
     }
 
     #[test]
