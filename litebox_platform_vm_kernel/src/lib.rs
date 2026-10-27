@@ -104,7 +104,7 @@ pub struct BootConfig<'a> {
     /// Until [`VmKernel::boot`]'s `seed` runs, it must hand out only frames
     /// below 4 GiB: the CPU trampoline's top-level page table is allocated
     /// then, and 32-bit code loads it ([`VmKernel::start_cpus`]).
-    pub page_allocator: &'static dyn mm::PageAllocator,
+    pub page_allocator: &'static mm::frames::Frames,
     /// The kernel clock; see [`clock::ClockSource`] for what it must be.
     pub clock: &'static dyn clock::ClockSource,
     /// Physical RAM to map, below [`DIRECT_MAP_LIMIT`]; ranges are rounded
