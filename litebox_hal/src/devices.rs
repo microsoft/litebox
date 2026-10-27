@@ -193,6 +193,13 @@ impl fmt::Display for NetworkDevice {
     }
 }
 
+#[derive(Debug)]
+pub enum Polled<W> {
+    Received(usize),
+    /// Only a device that [interrupts](FuseDevice::interrupts) interrupts.
+    Waiting(W),
+}
+
 /// A host directory served over FUSE, one request at a time (see
 /// [`crate::virtio::fs`]), through bytes shared with the device ([`Shared`]).
 /// Not internally synchronized.
@@ -245,7 +252,38 @@ impl FuseDevice {
 
     /// See [`VirtioFs::transmit`].
     pub fn transmit(&mut self, request: usize, payload: usize, room: usize) -> bool {
-        self.0.transmit(request, payload, room)
+        self.0.transmit(request, payload, room, true)
+    }
+
+    /// `prepare` runs before the interrupt is turned on and the last look, so
+    /// a reply that look misses interrupts after `prepare`.
+    pub fn transmit_polled<W>(
+        &mut self,
+        request: usize,
+        payload: usize,
+        room: usize,
+        mut poll: impl FnMut() -> bool,
+        prepare: impl FnOnce() -> W,
+    ) -> Option<Polled<W>> {
+        if !self.0.transmit(request, payload, room, false) {
+            return None;
+        }
+        while poll() {
+            if let Some(len) = self.0.receive() {
+                return Some(Polled::Received(len));
+            }
+            core::hint::spin_loop();
+        }
+        let waiting = prepare();
+        Some(
+            if self.0.enable_interrupts()
+                && let Some(len) = self.0.receive()
+            {
+                Polled::Received(len)
+            } else {
+                Polled::Waiting(waiting)
+            },
+        )
     }
 
     /// See [`VirtioFs::receive`].
@@ -437,5 +475,60 @@ impl fmt::Display for VsockDevice {
             self.interrupts(),
             self.0.guest_cid()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::{FuseDevice, Polled};
+    use crate::virtio::fs::{OUT_HEADER_SIZE, VirtioFs};
+    use crate::virtio::queue::testing::{Registers, device_returns};
+    use alloc::boxed::Box;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn a_polled_requests_reply_is_never_missed() {
+        let len = u32::try_from(OUT_HEADER_SIZE).unwrap();
+        let received = |polled: Option<Polled<()>>| matches!(polled, Some(Polled::Received(received)) if received == len as usize);
+        for event_index in [false, true] {
+            let registers = Registers::new();
+            let mut fuse = FuseDevice(Box::new(VirtioFs::in_memory(&registers, event_index)));
+
+            device_returns(fuse.0.requests(), 0, 0, len);
+            let polled = fuse.transmit_polled(4, 0, 0, || true, || ());
+            assert!(received(polled));
+            assert!(!fuse.0.requests().asks_to_interrupt(), "during the poll");
+
+            device_returns(fuse.0.requests(), 1, 0, len);
+            assert!(received(fuse.transmit_polled(4, 0, 0, || false, || ())));
+
+            let mut polls = 0;
+            let polled = fuse.transmit_polled(
+                4,
+                0,
+                0,
+                || {
+                    polls += 1;
+                    polls <= 3
+                },
+                || (),
+            );
+            assert!(matches!(polled, Some(Polled::Waiting(()))));
+            assert!(fuse.0.requests().asks_to_interrupt(), "waiting");
+            device_returns(fuse.0.requests(), 2, 0, len);
+            assert_eq!(fuse.receive(), Some(len as usize));
+
+            device_returns(fuse.0.requests(), 3, 0, len);
+            let stopped = catch_unwind(AssertUnwindSafe(|| {
+                fuse.transmit_polled(4, 0, 0, || false, || panic!("prepare"))
+            }));
+            assert!(stopped.is_err());
+            assert!(
+                !fuse.0.requests().asks_to_interrupt(),
+                "armed only after prepare"
+            );
+        }
     }
 }

@@ -17,6 +17,7 @@ const DESC_F_WRITE: u16 = 2;
 const DESC_SIZE: usize = 16;
 /// `VIRTQ_AVAIL_F_NO_INTERRUPT`, in the available ring's flags.
 const AVAIL_F_NO_INTERRUPT: u16 = 1;
+pub(super) const F_RING_EVENT_IDX: u64 = 1 << 29;
 
 /// One buffer of a chain, in DMA memory.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +49,7 @@ pub struct VirtQueue {
     /// Whether the available ring asks the device to interrupt (see
     /// [`Self::set_interrupts`]).
     interrupts: bool,
+    event_index: bool,
 }
 
 // Safety: the queue exclusively owns its ring.
@@ -81,6 +83,7 @@ impl VirtQueue {
             next_avail: 0,
             last_used: 0,
             interrupts: true,
+            event_index: false,
         })
     }
 
@@ -107,7 +110,8 @@ impl VirtQueue {
     #[must_use]
     pub fn enable_interrupts(&mut self) -> bool {
         self.set_interrupts(true);
-        // Pairs with the device's barrier before it reads the flags.
+        // Pairs with the device's barrier before it reads the flags or
+        // `used_event`.
         fence(Ordering::SeqCst);
         self.has_used()
     }
@@ -117,16 +121,39 @@ impl VirtQueue {
         self.set_interrupts(false);
     }
 
-    /// Whether the device is to interrupt as it returns chains: a hint
-    /// (`VIRTQ_AVAIL_F_NO_INTERRUPT` when not), which it reads after it wrote
-    /// the used ring, so one returned before a change may or may not
-    /// interrupt. Written only when it changes.
+    pub(super) fn use_event_index(&mut self) {
+        self.write(self.avail, 0_u16);
+        self.event_index = true;
+        self.set_interrupts(self.interrupts);
+    }
+
     fn set_interrupts(&mut self, enabled: bool) {
+        if self.event_index {
+            debug_assert_eq!(
+                self.read::<u16>(self.avail),
+                0,
+                "with an event index, the available ring's flags stay 0"
+            );
+            self.interrupts = enabled;
+            // Off is two behind: the device may still check the chain it last
+            // returned against `used_event`.
+            let event = if enabled {
+                self.last_used
+            } else {
+                self.last_used.wrapping_sub(2)
+            };
+            self.write(self.used_event(), event);
+            return;
+        }
         if self.interrupts != enabled {
             self.interrupts = enabled;
             let flags = if enabled { 0 } else { AVAIL_F_NO_INTERRUPT };
             self.write(self.avail, flags);
         }
+    }
+
+    fn used_event(&self) -> usize {
+        self.avail + 4 + 2 * usize::from(self.size)
     }
 
     fn write<T>(&self, offset: usize, value: T) {
@@ -203,9 +230,18 @@ impl VirtQueue {
     /// past that budget does not mean the ring is empty, and the next call
     /// goes on.
     pub fn pop_used(&mut self) -> Option<(u16, u32)> {
+        let mut armed = self.last_used;
         for _ in 0..=self.size {
             let used_idx: u16 = self.read(self.used + 2);
             if used_idx == self.last_used {
+                // An event index armed at a skipped entry would let the next
+                // chain returned pass without an interrupt.
+                if self.event_index && self.interrupts && armed != self.last_used {
+                    armed = self.last_used;
+                    self.set_interrupts(true);
+                    fence(Ordering::SeqCst);
+                    continue;
+                }
                 return None;
             }
             fence(Ordering::Acquire);
@@ -241,7 +277,7 @@ impl VirtQueue {
 
 /// Host tests' stand-ins for the kernel and a device.
 #[cfg(test)]
-pub(in crate::virtio) mod testing {
+pub(crate) mod testing {
     use super::{AVAIL_F_NO_INTERRUPT, Buffer, DESC_F_NEXT, DESC_F_WRITE, DESC_SIZE, VirtQueue};
     use crate::dma::{Hal, Mmio};
     use crate::virtio::pci::PciTransport;
@@ -283,10 +319,10 @@ pub(in crate::virtio) mod testing {
     /// A transport's registers, in heap memory, which no device plays. A
     /// driver started on [`Self::transport`] must be dropped first (declared
     /// after them).
-    pub(in crate::virtio) struct Registers(NonNull<[u64; REGISTER_WORDS]>);
+    pub(crate) struct Registers(NonNull<[u64; REGISTER_WORDS]>);
 
     impl Registers {
-        pub(in crate::virtio) fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(NonNull::from(Box::leak(Box::new([0; REGISTER_WORDS]))))
         }
 
@@ -370,15 +406,19 @@ pub(in crate::virtio) mod testing {
             }
         }
 
-        /// Plays the device: whether the available ring asks it to interrupt
-        /// as it returns chains.
-        pub(in crate::virtio) fn asks_to_interrupt(&self) -> bool {
-            self.read::<u16>(self.avail) & AVAIL_F_NO_INTERRUPT == 0
+        pub(crate) fn asks_to_interrupt(&self) -> bool {
+            if !self.event_index {
+                return self.read::<u16>(self.avail) & AVAIL_F_NO_INTERRUPT == 0;
+            }
+            let event: u16 = self.read(self.used_event());
+            let old: u16 = self.read(self.used + 2);
+            let new = old.wrapping_add(1);
+            new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
         }
     }
 
     /// Plays the device: returns `id` with `len` in the used ring.
-    pub(in crate::virtio) fn device_returns(queue: &VirtQueue, slot: u16, id: u32, len: u32) {
+    pub(crate) fn device_returns(queue: &VirtQueue, slot: u16, id: u32, len: u32) {
         let elem = queue.used + 4 + 8 * usize::from(slot % queue.size);
         queue.write(elem, id);
         queue.write(elem + 4, len);
@@ -454,6 +494,53 @@ mod tests {
             assert_eq!(q.last_used, call * 5);
         }
         device_returns(&q, 1000, u32::from(head), 1);
+        assert_eq!(q.pop_used(), Some((head, 1)));
+    }
+
+    #[test]
+    fn an_event_index_keeps_the_flags_zero_and_arms_the_chain_in_flight() {
+        let mut q = queue(4);
+        q.disable_interrupts();
+        assert_ne!(q.read::<u16>(q.avail), 0);
+        q.use_event_index();
+        assert_eq!(q.read::<u16>(q.avail), 0);
+        assert!(!q.asks_to_interrupt(), "still off");
+        // Safety: as above.
+        let head = unsafe { q.add(&[buffer(true)]) }.unwrap();
+        assert!(!q.enable_interrupts());
+        assert!(q.asks_to_interrupt());
+        q.disable_interrupts();
+        assert!(!q.asks_to_interrupt());
+        assert_eq!(q.read::<u16>(q.avail), 0);
+        device_returns(&q, 0, u32::from(head), 1);
+        assert!(q.enable_interrupts(), "returned while they were off");
+        assert_eq!(q.pop_used(), Some((head, 1)));
+        assert!(!q.asks_to_interrupt(), "armed for that chain, not the next");
+    }
+
+    #[test]
+    fn an_event_index_off_leaves_the_chain_last_returned_alone() {
+        let mut q = queue(4);
+        q.use_event_index();
+        // Safety: as above.
+        let head = unsafe { q.add(&[buffer(true)]) }.unwrap();
+        device_returns(&q, 0, u32::from(head), 1);
+        assert_eq!(q.pop_used(), Some((head, 1)));
+        q.disable_interrupts();
+        assert_ne!(q.read::<u16>(q.used_event()), 0);
+    }
+
+    #[test]
+    fn an_event_index_rearms_past_skipped_entries() {
+        let mut q = queue(4);
+        q.use_event_index();
+        // Safety: as above.
+        let head = unsafe { q.add(&[buffer(true)]) }.unwrap();
+        assert!(!q.enable_interrupts());
+        device_returns(&q, 0, 1000, 1);
+        assert_eq!(q.pop_used(), None);
+        assert!(q.asks_to_interrupt());
+        device_returns(&q, 1, u32::from(head), 1);
         assert_eq!(q.pop_used(), Some((head, 1)));
     }
 
