@@ -24,6 +24,7 @@ use litebox::platform::page_mgmt::{
     AllocationOptions, FixedAddressBehavior, MemoryRegionPermissions,
 };
 use litebox::platform::{PageManagementProvider, RawConstPointer as _, RawMutPointer as _};
+use litebox::user_pointers::UserPtr;
 use litebox_common_linux::{
     PAGE_SIZE,
     vmem::{VmFlags, VmemPageFaultHandler},
@@ -697,6 +698,18 @@ pub(crate) fn copy_from_user(addr: u64, len: usize) -> Result<Box<[u8]>, Status>
     let addr = usize::try_from(addr).map_err(|_| Status::Fault)?;
     UserConstPtr::<u8>::from_usize(addr)
         .to_owned_slice(len)
+        .ok_or(Status::Fault)
+}
+
+/// Fills `bytes` from user memory at `addr`.
+///
+/// # Errors
+///
+/// [`Status::Fault`] if any byte is inaccessible.
+pub(crate) fn copy_from_user_into(addr: u64, bytes: &mut [u8]) -> Result<(), Status> {
+    let addr = usize::try_from(addr).map_err(|_| Status::Fault)?;
+    UserPtr::<u8>::from_usize(addr)
+        .copy_to_slice::<VmKernel>(0, bytes)
         .ok_or(Status::Fault)
 }
 

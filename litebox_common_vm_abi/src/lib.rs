@@ -401,6 +401,17 @@ macro_rules! kernel_calls {
             }
         }
 
+        /// Largest [`CallId::request_size`].
+        pub const MAX_REQUEST_SIZE: usize = {
+            let mut max = 0;
+            $( if size_of::<$request>() > max { max = size_of::<$request>(); } )*
+            max
+        };
+
+        const _: () = {
+            $( assert!(CallId::$name.request_size() <= MAX_REQUEST_SIZE); )*
+        };
+
         #[derive(Debug)]
         pub enum Request {
             $( $(#[$meta])* $name($request), )*
