@@ -204,6 +204,26 @@ pub fn enable_smep_smap() {
     }
 }
 
+/// Enable global pages (`CR4.PGE`): kernel translations then survive CR3
+/// loads.
+///
+/// # Panics
+///
+/// Panics if the CPU does not support global pages.
+pub(crate) fn enable_global_pages() {
+    assert!(
+        cpuid_count(1, 0).edx & (1 << 13) != 0,
+        "CPU does not support global pages"
+    );
+    // Safety: supported (checked above); setting PGE flushes the TLB. Only
+    // the kernel slots' leaves are global, the same in every table. Of them,
+    // only stack guards are unmapped at run time: each keeps its frame, and is
+    // flushed (`invlpg`) on each CPU before it runs on that stack
+    // (`Kthread::run`, `start_cpu`); elsewhere, a stale entry maps that same,
+    // allocated frame.
+    unsafe { Cr4::update(|cr4| cr4.insert(Cr4Flags::PAGE_GLOBAL)) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::guest_xcr0_for;

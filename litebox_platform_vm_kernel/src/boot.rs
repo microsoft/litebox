@@ -118,9 +118,10 @@ unsafe extern "C" fn finish_boot(state: *mut BootState) -> ! {
     entry(platform)
 }
 
-/// The calling CPU's descriptor tables, system-call MSRs, and SMEP/SMAP.
-/// Needs its per-CPU variables, its kernel stack, and the base page table.
-/// The boot CPU builds the IDT, which all share, with its `ignored_vectors`.
+/// The calling CPU's descriptor tables, system-call MSRs, SMEP/SMAP, and
+/// global pages. Needs its per-CPU variables, its kernel stack, and the base
+/// page table. The boot CPU builds the IDT, which all share, with its
+/// `ignored_vectors`.
 fn init_cpu(ignored_vectors: Option<&[u8]>) {
     arch::gdt::init();
     // After the GDT: its handlers take the current code segment.
@@ -130,6 +131,7 @@ fn init_cpu(ignored_vectors: Option<&[u8]>) {
     arch::interrupts::load_idt();
     syscall_entry::init();
     arch::enable_smep_smap();
+    arch::enable_global_pages();
 }
 
 /// How long a CPU may take from its first startup IPI to coming online.
