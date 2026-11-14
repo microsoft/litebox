@@ -422,6 +422,11 @@ fn request_codec_round_trips_all_variants() {
             user: FileUser { user: 2, group: 3 },
             mode: FileMode::from_bits(0o755).unwrap(),
         })),
+        BrokerOperation::File(FileRequest::ChmodHandle(crate::fs::ChmodHandleRequest {
+            handle,
+            user: FileUser { user: 2, group: 3 },
+            mode: FileMode::from_bits(0o640).unwrap(),
+        })),
         BrokerOperation::File(FileRequest::Chown(ChownFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(7, 9),
@@ -1509,6 +1514,7 @@ fn response_codec_round_trips_all_variants() {
             )
         )),
         BrokerResult::File(FileResponse::Chmod),
+        BrokerResult::File(FileResponse::ChmodHandle),
         BrokerResult::File(FileResponse::Chown),
         BrokerResult::File(FileResponse::Unlink),
         BrokerResult::File(FileResponse::Mkdir),

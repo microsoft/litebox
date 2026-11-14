@@ -51,6 +51,86 @@ fn backend(root: &Path) -> LocalFs {
     LocalFs::new(root, InodeAllocators::new().next()).unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn descriptor_chmod_survives_rename_and_unlink() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    fs::write(temp.path().join("original"), b"data").unwrap();
+    let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
+    let open = resolver
+        .open(USER, None, "/original", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let path_only = resolver
+        .open(USER, None, "/original", OFlags::PATH, Mode::empty())
+        .unwrap();
+    assert!(matches!(
+        resolver.chmod_handle(USER, &path_only, Mode::RUSR),
+        Err(ChmodError::BadDescriptor)
+    ));
+    fs::rename(temp.path().join("original"), temp.path().join("renamed")).unwrap();
+    fs::write(temp.path().join("original"), b"replacement").unwrap();
+    fs::set_permissions(
+        temp.path().join("original"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    resolver
+        .chmod_handle(USER, &open, Mode::RUSR | Mode::XUSR)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(temp.path().join("renamed")).unwrap().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        fs::metadata(temp.path().join("original")).unwrap().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(temp.path().join("renamed")).unwrap();
+    resolver.chmod_handle(USER, &open, Mode::WUSR).unwrap();
+    assert_eq!(
+        resolver
+            .handle_status(Caller::default(), &open)
+            .unwrap()
+            .mode,
+        Mode::WUSR
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn descriptor_chmod_directory_and_read_only_mount() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    fs::create_dir(temp.path().join("directory")).unwrap();
+    let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
+    let open = resolver
+        .open(USER, None, "/directory", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs::rename(temp.path().join("directory"), temp.path().join("renamed")).unwrap();
+    fs::remove_dir(temp.path().join("renamed")).unwrap();
+    resolver
+        .chmod_handle(USER, &open, Mode::RUSR | Mode::XUSR)
+        .unwrap();
+    assert_eq!(
+        resolver
+            .handle_status(Caller::default(), &open)
+            .unwrap()
+            .mode,
+        Mode::RUSR | Mode::XUSR
+    );
+
+    fs::write(temp.path().join("file"), b"data").unwrap();
+    let read_only = Resolver::<TestPlatform, _>::new(ReadOnly::new(
+        LocalFs::new(temp.path(), InodeAllocators::new().next()).unwrap(),
+    ));
+    let open = read_only
+        .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    assert!(matches!(
+        read_only.chmod_handle(USER, &open, Mode::WUSR),
+        Err(ChmodError::ReadOnlyFileSystem)
+    ));
+}
+
 fn resolved_file<'a>(local: &'a LocalFs, name: &str) -> ResolvedFile<'a> {
     match local
         .resolve(

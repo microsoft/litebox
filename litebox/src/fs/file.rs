@@ -662,6 +662,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         Ok((response.first_index, entries))
     }
 
+    /// Change permissions on this open object.
+    ///
+    /// A backend that can reach the object only through the path it was opened by, such as an
+    /// overlay whose file is still in a lower layer, reports [`ChmodError::NotSupported`] once
+    /// that path no longer names it.
+    pub fn chmod(&self, context: &Context, mode: Mode) -> Result<(), ChmodError> {
+        self.broker
+            .chmod_handle(self.handle, context.acting_user(), mode & Mode::SUPPORTED)
+            .map_err(|_| ChmodError::Io)?
+            .map_err(ChmodError::from)
+    }
+
     /// Equivalent to [`LiteBox::path_file_status`], but on this open file.
     pub fn status(&self) -> Result<FileStatus, FileStatusError> {
         self.broker
@@ -1088,6 +1100,8 @@ impl From<FileError> for ChmodError {
             return error.into();
         }
         match error {
+            FileError::PathOnly => Self::PathOnly,
+            FileError::NotSupported => Self::NotSupported,
             FileError::NotOwner => Self::NotTheOwner,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,

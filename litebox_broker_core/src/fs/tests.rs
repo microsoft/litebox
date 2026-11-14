@@ -3,9 +3,9 @@
 
 //! Filesystem semantics for the broker-core resolver and its backends.
 //!
-//! These tests drive the resolver and the backends directly. There is deliberately no broker
-//! process, transport, or guest descriptor table involved: the semantics under test are owned by
-//! broker core.
+//! These tests drive the resolver and the backends directly, with no transport or guest
+//! descriptor table involved: the semantics under test are owned by broker core. The descriptor
+//! mutation policy tests add a broker process on purpose, to check its object rights.
 
 use alloc::borrow::Cow;
 
@@ -16,6 +16,7 @@ use super::overlay::Overlay;
 use super::resolver::{Resolver, ResolverEntry};
 use super::tar_ro::TarRo;
 use super::{FileType, Mode, OFlags, SeekWhence, UserInfo};
+use crate::object::ObjectRights;
 use crate::test_platform::TestPlatform;
 
 const TEST_TAR_FILE: &[u8] = include_bytes!("./test.tar");
@@ -449,6 +450,196 @@ fn build_tar(
     }
     archive.resize(archive.len() + 1024, 0);
     archive.into()
+}
+
+fn check_descriptor_chmod<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
+    use super::errors::ChmodError;
+
+    fs.chmod(ROOT, None, "/", Mode::SUPPORTED).unwrap();
+    let created = fs
+        .open(
+            USER,
+            None,
+            "/original",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    let read_only = fs
+        .open(USER, None, "/original", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let path_only = fs
+        .open(USER, None, "/original", OFlags::PATH, Mode::empty())
+        .unwrap();
+    assert!(matches!(
+        fs.chmod_handle(USER, &path_only, Mode::RUSR),
+        Err(ChmodError::BadDescriptor)
+    ));
+    assert!(matches!(
+        fs.chmod_handle(
+            UserInfo {
+                user: 1001,
+                group: USER.group
+            },
+            &read_only,
+            Mode::RUSR
+        ),
+        Err(ChmodError::NotTheOwner)
+    ));
+    fs.rename(USER, None, "/original", None, "/renamed")
+        .unwrap();
+    let replacement = fs
+        .open(
+            USER,
+            None,
+            "/original",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    fs.chmod_handle(USER, &read_only, Mode::RUSR).unwrap();
+    assert_eq!(
+        fs.handle_status(Caller::default(), &created).unwrap().mode,
+        Mode::RUSR
+    );
+    assert_eq!(
+        fs.file_status(USER, None, "/renamed", true).unwrap().mode,
+        Mode::RUSR
+    );
+    assert_eq!(
+        fs.handle_status(Caller::default(), &replacement)
+            .unwrap()
+            .mode,
+        Mode::RWXU
+    );
+    fs.unlink(USER, None, "/renamed").unwrap();
+    fs.chmod_handle(ROOT, &read_only, Mode::WUSR).unwrap();
+    assert_eq!(
+        fs.handle_status(Caller::default(), &created).unwrap().mode,
+        Mode::WUSR
+    );
+    assert_eq!(
+        fs.handle_status(Caller::default(), &replacement)
+            .unwrap()
+            .mode,
+        Mode::RWXU
+    );
+    fs.chmod_handle(USER, &created, Mode::empty()).unwrap();
+    assert_eq!(
+        fs.handle_status(Caller::default(), &read_only)
+            .unwrap()
+            .mode,
+        Mode::empty()
+    );
+
+    fs.mkdir(USER, None, "/directory", Mode::RWXU).unwrap();
+    let directory = fs
+        .open(USER, None, "/directory", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.rename(USER, None, "/directory", None, "/moved_directory")
+        .unwrap();
+    fs.rmdir(USER, None, "/moved_directory").unwrap();
+    fs.chmod_handle(USER, &directory, Mode::RUSR | Mode::XUSR)
+        .unwrap();
+    assert_eq!(
+        fs.handle_status(Caller::default(), &directory)
+            .unwrap()
+            .mode,
+        Mode::RUSR | Mode::XUSR
+    );
+}
+
+#[test]
+fn in_mem_descriptor_chmod() {
+    check_descriptor_chmod(in_mem_fs());
+}
+
+#[test]
+fn composed_descriptor_chmod() {
+    let backend = super::composer::Composer::<TestPlatform>::builder()
+        .mount("/", InMem::<TestPlatform>::new)
+        .build()
+        .unwrap();
+    check_descriptor_chmod(Resolver::new(backend));
+}
+
+#[test]
+fn read_only_descriptor_chmod() {
+    let fs = tar_ro_fs(Cow::Borrowed(TEST_TAR_FILE));
+    let directory = fs
+        .open(ROOT, None, "/", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    assert!(matches!(
+        fs.chmod_handle(ROOT, &directory, Mode::RUSR),
+        Err(super::errors::ChmodError::ReadOnlyFileSystem)
+    ));
+    let file = fs
+        .open(ROOT, None, "/foo", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    assert!(matches!(
+        fs.chmod_handle(ROOT, &file, Mode::RUSR),
+        Err(super::errors::ChmodError::ReadOnlyFileSystem)
+    ));
+}
+
+fn check_descriptor_mutation_policy(rights: ObjectRights, allowed: bool) {
+    use crate::fs;
+    use crate::readiness::{ReadinessSink, tests::TestReadinessSink};
+    use crate::test_support::TestBrokerBuilder;
+    use crate::{CallerCredential, PolicyEngine};
+    use alloc::sync::Arc;
+    use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags};
+
+    let resolver = in_mem_fs();
+    resolver
+        .open(
+            ROOT,
+            None,
+            "/file",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
+        .with_file_service(Arc::new(resolver))
+        .build()
+        .unwrap();
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+    let handle = fs::open(
+        &process,
+        None,
+        "/file",
+        ROOT,
+        FileAccessMode::ReadOnly,
+        FileOpenFlags::NONE,
+        Mode::empty(),
+        &sink,
+    )
+    .unwrap()
+    .unwrap();
+    let chmod = fs::chmod_handle(&process, handle, ROOT, Mode::RUSR);
+    if allowed {
+        assert_eq!(chmod, Ok(Ok(())));
+    } else {
+        assert_eq!(chmod, Err(crate::BrokerError::PolicyDenied));
+        assert_eq!(
+            fs::handle_status(&process, handle).unwrap().unwrap().mode,
+            Mode::RWXU
+        );
+    }
+}
+
+#[test]
+fn descriptor_mutations_require_process_write_authority() {
+    check_descriptor_mutation_policy(ObjectRights::WAIT, false);
+}
+
+#[test]
+fn authorized_process_may_mutate_a_read_only_reference() {
+    check_descriptor_mutation_policy(ObjectRights::all(), true);
 }
 
 /// An overlay of `upper` over a tar-backed lower layer.
@@ -2955,6 +3146,55 @@ mod overlay {
             .expect("Failed to handle stat");
         assert_eq!(stat.file_type, FileType::RegularFile);
         assert_eq!(stat.mode, Mode::from_bits(0o644).unwrap());
+    }
+
+    /// Changing an open lower file's mode copies it up, as changing it by name does, rather than
+    /// changing the lower layer.
+    #[test]
+    fn descriptor_chmod_copies_lower_files_up() {
+        let fs = overlay_fs(upper([]));
+        let fd = fs
+            .open(USER, None, "bar/baz", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        let other = fs
+            .open(USER, None, "bar/baz", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        fs.chmod_handle(super::ROOT, &fd, Mode::RUSR).unwrap();
+        assert_eq!(
+            fs.handle_status(Caller::default(), &fd).unwrap().mode,
+            Mode::RUSR
+        );
+        assert_eq!(
+            fs.handle_status(Caller::default(), &other).unwrap().mode,
+            Mode::RUSR
+        );
+        assert_eq!(
+            fs.file_status(USER, None, "bar/baz", true).unwrap().mode,
+            Mode::RUSR
+        );
+        // Now in the upper layer, the file changes in place.
+        fs.chmod_handle(super::ROOT, &other, Mode::RUSR | Mode::WUSR)
+            .unwrap();
+        assert_eq!(
+            fs.file_status(USER, None, "bar/baz", true).unwrap().mode,
+            Mode::RUSR | Mode::WUSR
+        );
+
+        // Whatever becomes of an unlinked lower file's mode, its path's new file must not change.
+        let unlinked = fs
+            .open(USER, None, "foo", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        fs.unlink(USER, None, "foo").unwrap();
+        let replacement = fs
+            .open(USER, None, "foo", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
+            .unwrap();
+        let _ = fs.chmod_handle(super::ROOT, &unlinked, Mode::RUSR);
+        assert_eq!(
+            fs.handle_status(Caller::default(), &replacement)
+                .unwrap()
+                .mode,
+            Mode::RWXU
+        );
     }
 
     /// Check that for the same file, even though it started as a lower file, writing to it copies

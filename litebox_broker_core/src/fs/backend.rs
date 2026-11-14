@@ -349,6 +349,17 @@ pub trait Backend: Send + Sync + Any {
     /// Update a resolved target's permissions.
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError>;
 
+    /// Change permissions on the open object, even after rename or unlink.
+    ///
+    /// The resolver has already checked ownership of objects whose permissions it checks;
+    /// self-enforcing backends use their native descriptor authorization instead. This must never
+    /// reopen the object's remembered pathname. A backend that cannot change an open object itself
+    /// returns [`ChmodError::Unsupported`], which enables the resolver's fallback through
+    /// [`Self::chmod`] on a target walked to by identity.
+    fn chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<(), ChmodError> {
+        Err(ChmodError::Unsupported)
+    }
+
     /// Update a resolved target's owner/group.
     fn chown(
         &self,

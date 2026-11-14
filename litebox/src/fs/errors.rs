@@ -166,10 +166,14 @@ impl From<crate::platform::page_mgmt::SharedObjectReceiveError> for SharedObject
     }
 }
 
-/// Possible errors from [`crate::LiteBox::chmod_file`].
+/// Possible errors from [`crate::LiteBox::chmod_file`] and [`super::File::chmod`].
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChmodError {
+    #[error("the descriptor is path-only")]
+    PathOnly,
+    #[error("descriptor permission changes are unsupported")]
+    NotSupported,
     #[error(
         "the effective UID does not match the owner of the file, \
          and the process is not privileged"

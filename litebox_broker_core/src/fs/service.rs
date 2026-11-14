@@ -132,6 +132,7 @@ trait OpenFile: Send + Sync {
     fn get_status_flags(&self) -> FileStatusFlags;
     fn set_status_flags(&self, mask: FileOpenFlags, flags: FileOpenFlags) -> Result<()>;
     fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()>;
+    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()>;
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -856,6 +857,18 @@ where
             .map_err(file_set_times_error))
     }
 
+    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()> {
+        let view = caller_view(context.caller())?;
+        let entry = self.entry.read();
+        Ok(self
+            .resolver_for(view.as_deref(), |view| {
+                view.shares_object(&self.resolver, &entry)
+                    && view.shares_anchor(&self.resolver, &entry)
+            })
+            .chmod_handle(context, &entry, mode & FileMode::SUPPORTED)
+            .map_err(file_chmod_error))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1369,6 +1382,19 @@ pub fn chmod(
     })
 }
 
+/// Changes mode bits on an open file or directory, including read-only opens.
+pub fn chmod_handle(
+    process: &BrokerProcess,
+    handle: ObjectHandle,
+    user: FileUser,
+    mode: FileMode,
+) -> Result<FileResult<()>> {
+    process.require_object_rights(ObjectRights::WRITE)?;
+    let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+    file.state
+        .chmod_handle(Context::new(user, Caller::new(process)), mode)
+}
+
 /// Changes ownership, resolving a relative `path` from `directory`.
 /// `directory` must be given exactly when `path` is relative.
 pub fn chown(
@@ -1700,6 +1726,8 @@ fn file_map_shared_error(error: MapSharedError) -> FileError {
 
 fn file_chmod_error(error: ChmodError) -> FileError {
     match error {
+        ChmodError::BadDescriptor => FileError::PathOnly,
+        ChmodError::Unsupported => FileError::NotSupported,
         ChmodError::NotTheOwner => FileError::NotOwner,
         ChmodError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChmodError::PathError(error) => file_path_error(error),

@@ -181,6 +181,29 @@ fn test_cwd_rename_through_broker_mount() {
     );
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn test_fchmod_updates_open_inode() {
+    let target = common::compile("./tests/fchmod.c", "fchmod", true, false);
+    let output = Runner::new(&target, "fchmod").output();
+    assert!(String::from_utf8_lossy(&output).contains("fchmod: OK"));
+
+    let host = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let output = Runner::new(&target, "fchmod_local")
+        .mount(host.path(), "/registry")
+        .arg("local")
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("fchmod: OK"));
+
+    std::fs::write(host.path().join("read-only"), b"immutable").unwrap();
+    let output = Runner::new(&target, "fchmod_read_only")
+        .broker_arg("--mount-ro")
+        .broker_arg(format!("{}::/fchmod-read-only", host.path().display()))
+        .args(["read-only", "/fchmod-read-only/read-only"])
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("fchmod: EROFS OK"));
+}
+
 /// A held directory from the read-only lower layer, once its entry and then itself are removed,
 /// must not bring back the entry the lower layer still holds.
 #[test]

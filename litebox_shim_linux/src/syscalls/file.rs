@@ -725,6 +725,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .map_err(Errno::from)
     }
 
+    /// Changes permissions through the file descriptor.
+    pub(crate) fn sys_fchmod(&self, fd: i32, mode: u32) -> Result<(), Errno> {
+        let files = self.files.borrow();
+        let fd = files.typed_fd(fd)?;
+        let file = fd.file_only(Errno::EOPNOTSUPP)?;
+        let fs = self.fs.borrow();
+        let context = fs.context.read();
+        self.global.with_file(file, |file| {
+            file.file()
+                .chmod(&context, Mode::from_u32_bits_truncate(mode))
+                .map_err(Errno::from)
+        })
+    }
+
     /// Handle path-based `chmod` and `fchmodat`.
     pub(crate) fn sys_fchmodat(&self, dirfd: i32, pathname: &str, mode: u32) -> Result<(), Errno> {
         let path = self.lookup_path_at(dirfd, pathname)?;

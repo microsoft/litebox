@@ -524,9 +524,11 @@ fn open_for_io(path: &Location, readable: bool, writable: bool) -> std::io::Resu
     options.open(path)
 }
 
-#[cfg(windows)]
 fn set_permissions_file(file: &File, mode: Mode) -> std::io::Result<()> {
     let mut permissions = file.metadata()?.permissions();
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, host_mode(mode));
+    #[cfg(windows)]
     permissions.set_readonly(readonly_for_mode(mode));
     file.set_permissions(permissions)
 }
@@ -1436,6 +1438,28 @@ impl Backend for LocalFs {
             let _ = (path, times);
             Err(SetTimesError::NotSupported)
         }
+    }
+
+    /// Changes an open regular file through its host descriptor. Directories and `O_PATH`
+    /// handles hold no I/O descriptor, so they are [`ChmodError::Unsupported`] here and the
+    /// resolver changes them through [`Self::walking_dir_at`] or a checked rewalk instead.
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
+        let HandleRef::File(file) = h else {
+            return Err(ChmodError::Unsupported);
+        };
+        let file = file.get_typed::<Self>();
+        if !self.valid_file(file) {
+            return Err(ChmodError::Io);
+        }
+        let Some(open) = &file.file else {
+            return Err(ChmodError::Unsupported);
+        };
+        #[cfg(windows)]
+        litebox_util_log::debug!(
+            mode:? = mode;
+            "Windows chmod keeps only whether any write bit is set (the readonly attribute)"
+        );
+        set_permissions_file(open, mode).map_err(chmod_error)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {

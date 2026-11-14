@@ -6,12 +6,12 @@ use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryReadMode,
-    DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileLockOperation,
-    FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence, FileStatus, FileUser,
-    HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest, LockFileRequest,
-    MAX_FILE_TRANSFER_SIZE, MapFileRequest, MapFileResponse, MkdirFileRequest, MountFileRequest,
-    OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
+    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, DirectoryPayloadError,
+    DirectoryReadMode, DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError,
+    FileLockOperation, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence, FileStatus,
+    FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
+    LockFileRequest, MAX_FILE_TRANSFER_SIZE, MapFileRequest, MapFileResponse, MkdirFileRequest,
+    MountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
     RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
     TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
@@ -407,6 +407,28 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             FileResponse::Chmod => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected file chmod response: {response:?}"),
+        }
+    }
+
+    /// Changes mode bits on an open object.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a response for another operation.
+    pub fn chmod_handle(
+        &self,
+        handle: ObjectHandle,
+        user: FileUser,
+        mode: FileMode,
+    ) -> Result<FileOperationResult<()>, Channel::Error> {
+        match self.request_file(FileRequest::ChmodHandle(ChmodHandleRequest {
+            handle,
+            user,
+            mode,
+        }))? {
+            FileResponse::ChmodHandle => Ok(Ok(())),
+            FileResponse::Failed(error) => Ok(Err(error)),
+            response => panic!("broker returned unexpected handle chmod response: {response:?}"),
         }
     }
 

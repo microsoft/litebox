@@ -104,6 +104,15 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 }
 
+/// Whether an object with `permissions` checks its own permissions, and whether it is on a
+/// read-only filesystem.
+fn permission_origin(permissions: &PermissionCheck) -> (bool, bool) {
+    match permissions {
+        PermissionCheck::ByBackend => (true, false),
+        PermissionCheck::ByResolver(permissions) => (false, permissions.on_read_only_fs),
+    }
+}
+
 /// Credentials and caller identity for a pathname operation. Standalone resolvers may use
 /// [`UserInfo`] alone when there is no broker process.
 #[derive(Clone, Copy)]
@@ -786,7 +795,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let write_allowed = access_mode == OFlags::WRONLY || access_mode == OFlags::RDWR;
         let append_mode = flags.contains(OFlags::APPEND);
         let nonblocking = flags.contains(OFlags::NONBLOCK);
-        let entry = |handle, seek_behavior, path: ResolvedPath| ResolverEntry {
+        let entry = |handle,
+                     (permissions_by_backend, read_only_fs),
+                     seek_behavior,
+                     path: ResolvedPath| ResolverEntry {
             handle,
             _backend: core::marker::PhantomData,
             read_allowed,
@@ -796,6 +808,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             append_mode,
             nonblocking,
             path_only,
+            permissions_by_backend,
+            read_only_fs,
             seek_behavior,
             name: path,
             controlling_terminal: None,
@@ -809,6 +823,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 Err(OpenError::AlreadyExists)
             }
             Resolution::Found(ResolvedTarget::Dir(dir)) => {
+                let origin = permission_origin(&dir.permissions);
                 // XXX(jayb): non-read, non-PATH dir opens check search instead of read (#884/#888
                 // workaround); Linux returns EISDIR for write opens.
                 if !path_only
@@ -823,6 +838,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 }
                 Ok(entry(
                     Handle::Dir(self.backend.open_dir(dir, flags)?),
+                    origin,
                     SeekBehavior::NonSeekable,
                     path,
                 ))
@@ -853,9 +869,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         return Err(OpenError::AccessNotAllowed);
                     }
                 }
+                let origin = permission_origin(&file.permissions);
                 let file = self.backend.open_file(file, flags)?;
                 let seek_behavior = self.backend.seek_behavior(&file);
-                Ok(entry(Handle::File(file), seek_behavior, path))
+                Ok(entry(Handle::File(file), origin, seek_behavior, path))
             }
             Resolution::MissingFinal { parent } if flags.contains(OFlags::CREAT) => {
                 let Some(name) = path.components.last() else {
@@ -872,6 +889,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     OpenError::ReadOnlyFileSystem,
                     OpenError::NoWritePerms,
                 )?;
+                let origin = permission_origin(&parent.permissions);
                 let file = self.backend.create_file_at(
                     parent,
                     name,
@@ -881,7 +899,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     },
                 )?;
                 let seek_behavior = self.backend.seek_behavior(&file);
-                Ok(entry(Handle::File(file), seek_behavior, path))
+                Ok(entry(Handle::File(file), origin, seek_behavior, path))
             }
             Resolution::MissingFinal { .. } => Err(PathError::NoSuchFileOrDirectory.into()),
         }
@@ -1122,6 +1140,69 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Ok(())
     }
 
+    /// Change permissions on the object held by an open descriptor.
+    ///
+    /// Read-only descriptors are accepted; path-only descriptors are not.
+    pub fn chmod_handle<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        entry: &ResolverEntry<Backend>,
+        mode: Mode,
+    ) -> Result<(), ChmodError> {
+        let context = context.into();
+        if entry.path_only {
+            return Err(ChmodError::BadDescriptor);
+        }
+        // Like Linux, which checks the mount before ownership.
+        if entry.read_only_fs {
+            return Err(ChmodError::ReadOnlyFileSystem);
+        }
+        if !entry.permissions_by_backend {
+            let owner = self
+                .backend
+                .status(context.caller, entry.handle.as_ref())
+                .map_err(|_| ChmodError::Io)?
+                .owner;
+            let acting = context.acting_user();
+            if acting.user != UserInfo::ROOT.user && acting.user != owner.user {
+                return Err(ChmodError::NotTheOwner);
+            }
+        }
+        match self.backend.chmod_handle(entry.handle.as_ref(), mode) {
+            Err(ChmodError::Unsupported) => self.chmod_by_walk(&context, entry, mode),
+            result => result,
+        }
+    }
+
+    /// Fallback for backends that cannot change an open object directly: walk to it, a
+    /// directory by its identity and a file by the name it was opened by while that name still
+    /// leads to it.
+    fn chmod_by_walk(
+        &self,
+        context: &Context,
+        entry: &ResolverEntry<Backend>,
+        mode: Mode,
+    ) -> Result<(), ChmodError> {
+        // Failing to reach the object by its name does not make it nonexistent.
+        let unreachable = |error| match error {
+            WalkError::Io => ChmodError::Io,
+            WalkError::PathError(_) => ChmodError::Unsupported,
+        };
+        let target = match &entry.handle {
+            Handle::Dir(dir) => {
+                ResolvedTarget::Dir(self.backend.walking_dir_at(dir).map_err(unreachable)?)
+            }
+            Handle::File(_) => self
+                .rewalk_open_file(context, entry)
+                .map_err(unreachable)?
+                .ok_or(ChmodError::Unsupported)?,
+        };
+        if !Self::may_change_metadata(context, &target) {
+            return Err(ChmodError::NotTheOwner);
+        }
+        self.backend.chmod(target, mode)
+    }
+
     fn may_change_metadata(context: &Context, target: &ResolvedTarget<'_>) -> bool {
         let permissions = match target {
             ResolvedTarget::Dir(dir) => &dir.permissions,
@@ -1189,7 +1270,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     .walking_dir_at(dir)
                     .map_err(set_times_walk_error)?,
             ),
-            Handle::File(_) => self.rewalk_open_file(&context, entry)?,
+            Handle::File(_) => self
+                .rewalk_open_file(&context, entry)
+                .map_err(set_times_walk_error)?
+                .ok_or(SetTimesError::Io)?,
         };
         Self::authorize_set_times(&context, &target, times)?;
         if matches!(
@@ -1202,34 +1286,29 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// The backend accepts a resolved target rather than an open handle, so rewalk a file from
-    /// its original resolution base and verify its identity before updating anything.
+    /// its original resolution base and verify its identity before updating anything. Returns
+    /// `None` when that name now leads to a different object.
     ///
-    /// XXX: a renamed, unlinked, or replaced open file therefore fails with EIO, and losing
-    /// search permission on the walk fails with EACCES, where Linux updates the open inode.
+    /// XXX: callers therefore fail on a renamed, unlinked, or replaced open file, and on losing
+    /// search permission on the walk, where Linux updates the open inode.
     fn rewalk_open_file(
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
-    ) -> Result<ResolvedTarget<'_>, SetTimesError> {
+    ) -> Result<Option<ResolvedTarget<'_>>, WalkError> {
         // Before resolving: the resolved target can hold a backend lock (e.g. the overlay's
         // namespace) that querying the open handle would take again.
         let opened = self
             .backend
             .status(context.caller, entry.handle.as_ref())
-            .map_err(|_| SetTimesError::Io)?;
-        let target = self
-            .resolve_target(context, &entry.name, None)
-            .map_err(set_times_walk_error)?;
+            .map_err(|_| WalkError::Io)?;
+        let target = self.resolve_target(context, &entry.name, None)?;
         let resolved = self
             .backend
             .resolved_status(context.caller, &target)
-            .map_err(|_| SetTimesError::Io)?;
-        if (opened.node_info.dev, opened.node_info.ino)
-            != (resolved.node_info.dev, resolved.node_info.ino)
-        {
-            return Err(SetTimesError::Io);
-        }
-        Ok(target)
+            .map_err(|_| WalkError::Io)?;
+        let identity = |info: super::NodeInfo| (info.dev, info.ino);
+        Ok((identity(opened.node_info) == identity(resolved.node_info)).then_some(target))
     }
 
     /// Change the permissions of a file.
@@ -1825,6 +1904,9 @@ pub struct ResolverEntry<Backend: super::backend::Backend> {
     /// Whether reads and writes that would block fail instead of waiting.
     nonblocking: bool,
     path_only: bool,
+    permissions_by_backend: bool,
+    /// Whether the object is on a read-only filesystem.
+    read_only_fs: bool,
     seek_behavior: SeekBehavior,
     /// Symlink-expanded location of the opened object, relative to the directory it was opened
     /// from (or to the root), as resolved when it was opened. Backend operations that need a

@@ -785,6 +785,19 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// Changes mode bits on an open object.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ChmodHandleRequest {
+        /// Broker-owned file or directory handle.
+        pub handle: ObjectHandle,
+        /// Caller identity for permission checks.
+        pub user: FileUser,
+        /// New mode bits.
+        pub mode: FileMode,
+    }
+}
+
+wire_struct! {
     /// Changes ownership by path.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ChownFileRequest {

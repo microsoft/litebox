@@ -4,14 +4,15 @@
 use crate::error::ErrorCode;
 use crate::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
-    FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
-    LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest, MountFileRequest,
-    OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetFileTimes,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest,
-    TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
+    FileStatus, FileStatusFlags, FileUser, HandleFilePathRequest, HandleFileStatusRequest,
+    IsTerminalFileRequest, LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest,
+    MountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use crate::pipe::{
     CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
@@ -261,6 +262,7 @@ impl BrokerOperation {
                 FileRequest::Seek(_)
                 | FileRequest::Truncate(_)
                 | FileRequest::Lock(_)
+                | FileRequest::ChmodHandle(_)
                 | FileRequest::HandleStatus(_)
                 | FileRequest::SetTimes(_)
                 | FileRequest::IsTerminal(_)
@@ -1092,6 +1094,8 @@ wire_enum! {
         TerminalControl(TerminalControlFileRequest),
         /// Change mode bits by path.
         Chmod(ChmodFileRequest),
+        /// Change mode bits on an open object.
+        ChmodHandle(ChmodHandleRequest),
         /// Change ownership by path.
         Chown(ChownFileRequest),
         /// Remove a file by path.
@@ -1188,6 +1192,8 @@ wire_enum! {
         TerminalControl(TerminalResponse),
         /// Mode change completed.
         Chmod,
+        /// Open-object mode change completed.
+        ChmodHandle,
         /// Ownership change completed.
         Chown,
         /// File removal completed.
