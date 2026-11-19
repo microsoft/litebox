@@ -3443,6 +3443,24 @@ fn host_reports_a_connect_pending_only_while_it_is() {
     assert_eq!(refused.connect_pending(), Ok(false));
 }
 
+/// A disconnect that stops a host socket's pending connect leaves no error pending.
+///
+/// Linux would otherwise leave the stopped connect's error pending. A later connect clears it, but
+/// a listen does not, so a listener would report it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_disconnect_that_stops_a_connect_leaves_no_error() {
+    let (_listener, address) = unresponsive_listener();
+    let socket = Socket::tcp().unwrap();
+    socket
+        .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .unwrap();
+    assert_eq!(socket.connect(address), Err(Errno::INPROGRESS));
+    assert_eq!(socket.disconnect(), Ok(()));
+    assert_eq!(socket.connect_pending(), Ok(false));
+    assert_eq!(socket.error_pending(), Ok(false));
+}
+
 /// A reset that follows the peer's end of stream is reported once as a
 /// reset, after which sends and shutdowns fail as not connected and receives
 /// end the stream.

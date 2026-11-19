@@ -5,15 +5,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Error, Result as IoResult};
-use std::net::{Shutdown, SocketAddrV4};
-use std::sync::Arc;
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use litebox_broker_core::socket::GUEST_IPV4_ADDRESS;
 use litebox_broker_core::socket::stream::{StreamEnd, StreamError, stream_pair};
 use litebox_broker_core::socket::{
     GuestSocketBinding, GuestSourceLease, PlatformConnectError, PlatformSocketStatus,
-    host_socket_destination, is_internal_socket_address, normalize_socket_destination,
+    SocketAddressing, SocketEgressVerdict, host_socket_destination, is_internal_socket_address,
+    normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::ObjectHandle;
@@ -33,7 +34,7 @@ use super::host::{
 };
 use super::{
     HookPoint, SocketEntry, SocketInbox, SocketKind, SocketState, SocketTransportState, Topology,
-    UserlandSocket, admits, broker_error_from_errno, guest_visible_client, lock,
+    UserlandSocket, broker_error_from_errno, host_addressed_error_from_errno, lock,
     republish_own_readiness, reserve_published, set_own_readiness, socket_error_from_errno,
     socket_operation_error_from_errno, zeroed_vec,
 };
@@ -76,8 +77,21 @@ pub(super) const PEEK_WAITALL_INTEREST: Duration = Duration::from_secs(1);
 /// rest of the token is the rule's index. Socket IDs stay below it.
 pub(super) const PUBLISHED_EVENT_TOKEN_FLAG: u64 = 1 << 62;
 
+/// The bit that marks the event token of a host-addressed listener's host socket. The rest of the
+/// token is the socket's ID, which is always below this bit.
+///
+/// The host socket is watched before it listens, so that a failed watch leaves no listener to
+/// undo. As a result, the poller can report events from before the listen, such as a hang-up. If
+/// the listen fails, it can even deliver them after the socket has gone on to connect. The marked
+/// token lets event handling recognize these stale events and ignore them.
+pub(super) const LISTENER_EVENT_TOKEN_FLAG: u64 = 1 << 61;
+
 /// Most clients that one accept or one event of an idle host socket resets.
 const MAX_RESETS_AT_ONCE: usize = 64;
+
+/// How many times a host-addressed bind at port 0 retries with a new port that the host chooses.
+/// It retries when another socket takes the chosen port before the bind does.
+const MAX_PORT_CHOICES: usize = 8;
 
 /// The data that waiting `MSG_PEEK | MSG_WAITALL` peeks need.
 #[derive(Clone, Copy)]
@@ -148,6 +162,10 @@ impl TcpPendingErrors {
 }
 
 /// TCP descriptor and transport-specific state guarded by the socket's `state`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "socket lifecycle latches are independent"
+)]
 pub(super) struct TcpSocketState {
     pub(super) descriptor: TcpDescriptor,
     /// The socket is a listener; its queue lives in [`TcpTopology`].
@@ -168,23 +186,221 @@ pub(super) struct TcpSocketState {
     /// whatever the host socket still reports.
     pub(super) connection_failed: bool,
     options: TcpOptions,
+    /// Whether a host-addressed socket is bound at a port the guest named, rather than one the
+    /// host chose.
+    ///
+    /// As with a native socket, a named port stays bound when the socket stops listening or
+    /// connecting.
+    named_port: bool,
+    /// A host-addressed socket's share of the [`HostPortReservation`] of the port that its
+    /// in-memory connections use. For a connector, this is its own port. For a listener and the
+    /// connections it accepts, this is the listener's port.
+    port_share: Option<PortShare>,
+    /// Keeps a host-addressed socket's connection through the host recorded in
+    /// [`HostAddressedTcpPairs`]. Dropping it ends this socket's record of the connection.
+    host_connection: Option<Arc<HostConnection>>,
+}
+
+/// Reserves the host port that a host-addressed socket's in-memory connections use as their local
+/// port.
+///
+/// An in-memory connection has no host socket of its own, so the host would not see its port in
+/// use. The reservation keeps a host socket bound at the port instead, neither listening nor
+/// connected, until the last guest socket that uses the port closes. A connector's port is also
+/// kept until the connector's peer closes. The host instead keeps a connection's port until TCP
+/// finishes closing the connection, so the reservation can release the port sooner or later than
+/// the host would. As with a host connection's port, another host socket can take a reserved port
+/// only by sharing it, with `SO_REUSEADDR`.
+///
+/// The reservation takes a connector's host socket when it connects in memory, and a listener's
+/// when it stops listening. As a result, a stopped listener at the wildcard address keeps its port
+/// bound at every host address for the connections it accepted in memory. Native connections
+/// would each keep the port bound only at their own local address.
+///
+/// Each guest socket that uses the port, other than a connection the host accepted, holds a
+/// [`PortShare`]. The lease that names a connector to its peer holds the reservation directly,
+/// without a share, and so does a listener's [`TcpListener`] entry while it listens. The
+/// reservation closes its host socket once its last holder drops it.
+///
+/// `state` is a leaf lock. Dropping a [`HostPortReservation`] takes no lock, so its last holder
+/// may drop it under any lock.
+struct HostPortReservation {
+    state: Mutex<HostPortReservationState>,
+}
+
+struct HostPortReservationState {
+    /// The host socket that keeps the port bound, once the reservation owns it.
+    ///
+    /// A connector's reservation owns the connector's host socket from the start, as an in-memory
+    /// connect leaves the guest socket no use for it. A listener's reservation starts empty,
+    /// because the listener's own listening host socket keeps the port bound. It takes that host
+    /// socket once the listener stops listening, so that the port stays bound for the connections
+    /// the listener accepted in memory.
+    socket: Option<Socket>,
+    /// How many of the guest sockets that hold a [`PortShare`] have `SO_REUSEADDR` off.
+    ///
+    /// On the host, each of these guest sockets would have its own host socket bound at the port,
+    /// and another socket could bind the port only if all of them had `SO_REUSEADDR` on. The
+    /// reservation's one host socket stands in for all of them, so it has `SO_REUSEADDR` on only
+    /// while this count is 0.
+    ///
+    /// A guest socket stops counting when it closes, and a listener at a port the host chose stops
+    /// once it stops listening. A connector counts until the reservation is released. On the host,
+    /// a connector's connection keeps the port bound after the connector closes, with the
+    /// `SO_REUSEADDR` its socket last set, until TCP finishes closing the connection. The
+    /// reservation instead keeps the port until the peer closes, which can be sooner or later than
+    /// the host would release it.
+    exclusive: usize,
+}
+
+impl HostPortReservation {
+    /// Takes a stopped listener's host socket and keeps it bound at the port.
+    ///
+    /// Here the host socket's `SO_REUSEADDR` is set on only if `exclusive` is 0. The host socket
+    /// then stops listening, which resets the host clients it did not accept. If either step
+    /// fails, the host socket is closed instead. That releases the port early, rather than leaving
+    /// a listener that no guest serves.
+    fn hold_listener(&self, listener: Socket) {
+        let mut state = lock(&self.state);
+        let stopped = listener
+            .set_reuse_address(state.exclusive == 0)
+            .and_then(|()| listener.disconnect());
+        if stopped.is_ok() {
+            state.socket = Some(listener);
+        }
+    }
+
+    /// Creates a reservation that already counts one guest socket's [`PortShare`], whose
+    /// `SO_REUSEADDR` is `reuse_address`. `socket`, if any, keeps the port bound, and its
+    /// `SO_REUSEADDR` must already be `reuse_address`.
+    fn new(socket: Option<Socket>, reuse_address: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HostPortReservationState {
+                socket,
+                exclusive: usize::from(!reuse_address),
+            }),
+        })
+    }
+}
+
+/// A guest socket's share of a [`HostPortReservation`]. While the socket's `SO_REUSEADDR` is off,
+/// the share counts toward the reservation's `exclusive` count. It counts until it is dropped. A
+/// share that `lingers` counts until the reservation is released.
+///
+/// Dropping a share takes the reservation's leaf lock, so it must not happen under another leaf
+/// lock.
+struct PortShare {
+    port: Arc<HostPortReservation>,
+    reuse_address: bool,
+    lingers: bool,
+}
+
+impl PortShare {
+    /// Creates a new [`HostPortReservation`] for a listener, and the listener's share of it.
+    /// `reuse_address` is the listener's `SO_REUSEADDR`.
+    fn first(reuse_address: bool) -> Self {
+        Self {
+            port: HostPortReservation::new(None, reuse_address),
+            reuse_address,
+            lingers: false,
+        }
+    }
+
+    /// Creates a connector's lingering share of its new `port`. [`HostPortReservation::new`]
+    /// already counted this share, with `reuse_address` as the connector's `SO_REUSEADDR`.
+    fn connector(port: Arc<HostPortReservation>, reuse_address: bool) -> Self {
+        Self {
+            port,
+            reuse_address,
+            lingers: true,
+        }
+    }
+
+    /// Shares `port` with a socket whose `SO_REUSEADDR` is `reuse_address`.
+    fn new(port: &Arc<HostPortReservation>, reuse_address: bool) -> BrokerResult<Self> {
+        let mut state = lock(&port.state);
+        let exclusive = state.exclusive + usize::from(!reuse_address);
+        if let Some(socket) = &state.socket {
+            socket
+                .set_reuse_address(exclusive == 0)
+                .map_err(broker_error_from_errno)?;
+        }
+        state.exclusive = exclusive;
+        drop(state);
+        Ok(Self {
+            port: Arc::clone(port),
+            reuse_address,
+            lingers: false,
+        })
+    }
+
+    /// Changes the socket's `SO_REUSEADDR` to `reuse_address`.
+    fn set_reuse_address(&mut self, reuse_address: bool) -> BrokerResult<()> {
+        if reuse_address == self.reuse_address {
+            return Ok(());
+        }
+        let mut state = lock(&self.port.state);
+        let exclusive = if reuse_address {
+            state.exclusive - 1
+        } else {
+            state.exclusive + 1
+        };
+        if let Some(socket) = &state.socket {
+            socket
+                .set_reuse_address(exclusive == 0)
+                .map_err(broker_error_from_errno)?;
+        }
+        state.exclusive = exclusive;
+        drop(state);
+        self.reuse_address = reuse_address;
+        Ok(())
+    }
+}
+
+impl Drop for PortShare {
+    /// Removes the share from the `exclusive` count, if it counts and does not linger. Once the
+    /// count reaches 0, the reservation's host socket turns `SO_REUSEADDR` on. If that fails, the
+    /// port stays exclusive.
+    fn drop(&mut self) {
+        if self.reuse_address || self.lingers {
+            return;
+        }
+        let mut state = lock(&self.port.state);
+        state.exclusive -= 1;
+        if state.exclusive == 0
+            && let Some(socket) = &state.socket
+        {
+            let _ = socket.set_reuse_address(true);
+        }
+    }
 }
 
 /// Socket options the broker applies to a TCP socket's host descriptor.
 #[derive(Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "socket options are independent"
+)]
 struct TcpOptions {
     no_delay: bool,
     keep_alive: bool,
+    /// A host-addressed socket's `SO_REUSEADDR`. The provider keeps it, rather than core, so that a
+    /// change and a bind reach the socket's host sockets in the order the guest made them.
+    reuse_address: bool,
     /// The host socket refused the options, so it gets them if it connects.
     deferred: bool,
 }
 
 pub(super) enum TcpDescriptor {
     Unrealized,
+    /// A host-addressed socket's host socket, bound but neither listening nor connected. After a
+    /// rejected connect, it can briefly hold an unbound host socket, until the connect drops it.
+    Bound(Socket),
     ExternalInet(Socket),
     /// This socket's end of an internal connection.
     Internal(StreamEnd),
-    /// A published port's host socket, listening while the socket listens.
+    /// A host socket, listening while the socket listens. With [`SocketAddressing::Host`], it is
+    /// the socket's own. Otherwise, it is a published or mirrored port's.
     Listener(Socket),
 }
 
@@ -193,7 +409,9 @@ impl TcpDescriptor {
     pub(super) fn socket(&self) -> BrokerResult<&Socket> {
         match self {
             Self::ExternalInet(socket) => Ok(socket),
-            Self::Internal(_) | Self::Unrealized | Self::Listener(_) => Err(BrokerError::Internal),
+            Self::Internal(_) | Self::Unrealized | Self::Bound(_) | Self::Listener(_) => {
+                Err(BrokerError::Internal)
+            }
         }
     }
 
@@ -201,7 +419,9 @@ impl TcpDescriptor {
     fn socket_mut(&mut self) -> BrokerResult<&mut Socket> {
         match self {
             Self::ExternalInet(socket) => Ok(socket),
-            Self::Internal(_) | Self::Unrealized | Self::Listener(_) => Err(BrokerError::Internal),
+            Self::Internal(_) | Self::Unrealized | Self::Bound(_) | Self::Listener(_) => {
+                Err(BrokerError::Internal)
+            }
         }
     }
 
@@ -218,7 +438,7 @@ impl TcpDescriptor {
         match self {
             Self::ExternalInet(socket) => socket.queued_bytes().map_err(broker_error_from_errno),
             Self::Internal(end) => Ok(end.available()),
-            Self::Unrealized | Self::Listener(_) => Err(BrokerError::Internal),
+            Self::Unrealized | Self::Bound(_) | Self::Listener(_) => Err(BrokerError::Internal),
         }
     }
 
@@ -228,7 +448,7 @@ impl TcpDescriptor {
         match self {
             Self::ExternalInet(socket) => socket.stream_readable().map_err(broker_error_from_errno),
             Self::Internal(end) => Ok(end.readiness().readable),
-            Self::Unrealized | Self::Listener(_) => Err(BrokerError::Internal),
+            Self::Unrealized | Self::Bound(_) | Self::Listener(_) => Err(BrokerError::Internal),
         }
     }
 
@@ -240,7 +460,7 @@ impl TcpDescriptor {
         match self {
             Self::ExternalInet(socket) => Ok(socket.send(data, None)),
             Self::Internal(end) => errno_from_stream(end.write(data.parts())),
-            Self::Unrealized | Self::Listener(_) => Err(BrokerError::Internal),
+            Self::Unrealized | Self::Bound(_) | Self::Listener(_) => Err(BrokerError::Internal),
         }
     }
 
@@ -255,7 +475,7 @@ impl TcpDescriptor {
             Self::ExternalInet(socket) => Ok(socket.receive(output, mode)),
             Self::Internal(end) if mode.is_peek() => errno_from_stream(end.peek(output.parts())),
             Self::Internal(end) => errno_from_stream(end.read(output.parts())),
-            Self::Unrealized | Self::Listener(_) => Err(BrokerError::Internal),
+            Self::Unrealized | Self::Bound(_) | Self::Listener(_) => Err(BrokerError::Internal),
         }
     }
 }
@@ -263,6 +483,30 @@ impl TcpDescriptor {
 /// The event token of the idle host socket of the rule at `index`.
 fn idle_token(index: usize) -> u64 {
     PUBLISHED_EVENT_TOKEN_FLAG | index as u64
+}
+
+/// The event token of the host socket of the host-addressed listener `id`.
+fn listener_token(id: u64) -> u64 {
+    LISTENER_EVENT_TOKEN_FLAG | id
+}
+
+/// Binds a new TCP socket at `address`, whose port is 0, so that the host chooses the port. The
+/// socket's `SO_REUSEADDR` is `reuse_address`. Returns the bound address and the socket, or the
+/// host's error from creating or binding the socket. Fails if the host then cannot report the
+/// bound address.
+fn host_chosen_port(
+    address: SocketAddrV4,
+    reuse_address: bool,
+) -> BrokerResult<Result<(SocketAddrV4, Socket), Errno>> {
+    let probe = match Socket::tcp() {
+        Ok(probe) => probe,
+        Err(error) => return Ok(Err(error)),
+    };
+    if let Err(error) = probe.bind_as_guest(address, reuse_address) {
+        return Ok(Err(error));
+    }
+    let address = probe.local_address().map_err(broker_error_from_errno)?;
+    Ok(Ok((address, probe)))
 }
 
 /// Opens each rule's host socket; a TCP one listening, watched under its idle token.
@@ -395,6 +639,21 @@ struct TcpListener {
     inbox: Arc<SocketInbox>,
     backlog: usize,
     queue: VecDeque<QueuedGuestTcpConnection>,
+    /// A host-addressed listener's port. Each in-memory connection takes a share of it when it is
+    /// queued.
+    port: Option<ListenerPort>,
+}
+
+/// A host-addressed listener's [`HostPortReservation`], with the `SO_REUSEADDR` the listener last
+/// set.
+///
+/// Each connection queued on the listener takes this `SO_REUSEADDR` when it is queued, and keeps
+/// it. A later change to the listener's option does not reach it, even before the guest accepts
+/// it. On the host, too, a connection takes its listener's `SO_REUSEADDR` when the host connects
+/// it.
+struct ListenerPort {
+    port: Arc<HostPortReservation>,
+    reuse_address: bool,
 }
 
 struct QueuedGuestTcpConnection {
@@ -403,6 +662,9 @@ struct QueuedGuestTcpConnection {
     connector_process_key: ProcessKey,
     local_address: SocketAddrV4,
     guest_source_lease: GuestSourceLease,
+    /// The connection's share of its host-addressed listener's port, with the `SO_REUSEADDR` it
+    /// took when it was queued.
+    port_share: Option<PortShare>,
 }
 
 /// One end of an internal connection, identified by its connector's socket ID.
@@ -423,6 +685,158 @@ enum GuestTcpResetState {
 struct TcpLink {
     connector: Arc<SocketInbox>,
     peer: TcpLinkPeer,
+    /// The connection's pair of addresses.
+    pair: TcpPair,
+}
+
+/// The pairs of addresses of the host-addressed sockets' live connections, in memory or through
+/// the host.
+///
+/// The host keeps its connections' pairs distinct, and the broker does the same for these sockets.
+/// While one of their connections lives, no other uses its pair, in either direction.
+///
+/// A socket's connection through the host is recorded once its connect starts or the host accepts
+/// it. The record is keyed by the pair as seen from the socket's end. It lasts until the
+/// connection fails or closes both ways, or until its socket aborts or closes. The broker leaves
+/// it to the host to keep two connections through the host from sharing a pair.
+///
+/// Ended pairs are swept only once their map is full, so that sweeping costs constant time per
+/// connection on average.
+#[derive(Default)]
+struct HostAddressedTcpPairs {
+    /// Each in-memory connection's pair. An entry lives as long as the connector's
+    /// [`HostPortReservation`]. The connector holds the reservation, and so does the lease that
+    /// names the connector to its peer. So the entry ends once both drop it, and no close needs
+    /// `topology` to end it. A reset ends it earlier, through [`Self::end_memory_pair`]. Once both
+    /// ends shut down writing, the host's TCP can finish closing a connection and free its pair,
+    /// but the entry keeps the pair until both ends close.
+    memory: HashMap<TcpPair, Weak<HostPortReservation>>,
+    /// Each socket's connection through the host, keyed by the socket's address and then its
+    /// peer's. An entry lives as long as the socket's [`TcpSocketState::host_connection`].
+    ///
+    /// It ends earlier if the host gives another socket a connection at the same addresses, which
+    /// shows that the first one ended. An entry for a connection that a listener accepted also
+    /// ends once a listener accepts another connection there.
+    host: HashMap<(SocketAddrV4, SocketAddrV4), Weak<HostConnection>>,
+}
+
+/// The two ends of a connection, sorted, so that a connection has the same pair whichever end
+/// connected.
+type TcpPair = (SocketAddrV4, SocketAddrV4);
+
+fn tcp_pair(one: SocketAddrV4, other: SocketAddrV4) -> TcpPair {
+    (one.min(other), one.max(other))
+}
+
+/// Keeps a host-addressed socket's connection through the host recorded in
+/// [`HostAddressedTcpPairs`] while the socket holds it.
+struct HostConnection {
+    /// Whether a listener accepted the connection, rather than the socket connecting it.
+    accepted: bool,
+}
+
+impl HostAddressedTcpPairs {
+    /// Whether a live in-memory connection connects `one` and `other`.
+    fn memory_pair_in_use(&self, one: SocketAddrV4, other: SocketAddrV4) -> bool {
+        self.memory
+            .get(&tcp_pair(one, other))
+            .is_some_and(|reservation| reservation.strong_count() > 0)
+    }
+
+    /// Whether a socket's live connection through the host connects `one` and `other`. Both ends
+    /// may be the provider's own sockets, each with its own record, so both directions are checked.
+    fn host_pair_in_use(&self, one: SocketAddrV4, other: SocketAddrV4) -> bool {
+        let live = |ends| {
+            self.host
+                .get(&ends)
+                .is_some_and(|connection| connection.strong_count() > 0)
+        };
+        live((one, other)) || live((other, one))
+    }
+
+    /// Makes room for one more in-memory pair, so that inserting it next cannot fail.
+    ///
+    /// If the map is full, this first sweeps the pairs whose connections ended. It then reserves
+    /// room for as many new pairs as remain, so that the next sweep is at least that many inserts
+    /// away.
+    fn try_reserve_memory_pair(&mut self) -> BrokerResult<()> {
+        if self.memory.len() < self.memory.capacity() {
+            return Ok(());
+        }
+        self.memory.retain(|_, port| port.strong_count() > 0);
+        self.memory
+            .try_reserve(self.memory.len().max(1))
+            .map_err(|_| BrokerError::OutOfMemory)
+    }
+
+    /// Makes room for one more host pair, as [`Self::try_reserve_memory_pair`] does.
+    fn try_reserve_host_pair(&mut self) -> BrokerResult<()> {
+        if self.host.len() < self.host.capacity() {
+            return Ok(());
+        }
+        self.host
+            .retain(|_, connection| connection.strong_count() > 0);
+        self.host
+            .try_reserve(self.host.len().max(1))
+            .map_err(|_| BrokerError::OutOfMemory)
+    }
+
+    /// Records an in-memory connection from `source` to `destination`. The record lasts until
+    /// `reservation` drops or [`Self::end_memory_pair`] ends it.
+    ///
+    /// Call this only after [`Self::try_reserve_memory_pair`] made room for it, and neither
+    /// [`Self::memory_pair_in_use`] nor [`Self::host_pair_in_use`] found its pair in use.
+    fn insert_memory_pair(
+        &mut self,
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        reservation: &Arc<HostPortReservation>,
+    ) {
+        self.memory
+            .insert(tcp_pair(source, destination), Arc::downgrade(reservation));
+    }
+
+    /// Ends the record of the in-memory connection at `pair`, after a reset ended the connection.
+    /// A reset host connection no longer holds its pair either. Ending the record releases neither
+    /// end's port.
+    fn end_memory_pair(&mut self, pair: TcpPair) {
+        self.memory.remove(&pair);
+    }
+
+    /// Records a socket's connection through the host from `local` to `peer`, and returns the
+    /// handle that keeps it recorded. Call this only after [`Self::try_reserve_host_pair`] made
+    /// room for it.
+    ///
+    /// The record replaces another socket's at the same addresses. The host reused the pair, which
+    /// shows that the other connection ended, even if its socket has yet to see that.
+    fn insert_host_pair(
+        &mut self,
+        local: SocketAddrV4,
+        peer: SocketAddrV4,
+        accepted: bool,
+    ) -> Arc<HostConnection> {
+        let connection = Arc::new(HostConnection { accepted });
+        self.host.insert((local, peer), Arc::downgrade(&connection));
+        connection
+    }
+
+    /// Ends the record of a connection that a listener accepted at `local` from `peer`, if any.
+    /// Call this once a listener accepts another connection there that has already ended.
+    ///
+    /// The host queues a listener's connections in order. It gives a pair to a new connection only
+    /// once the previous one at that pair has ended. So the recorded accepted connection has ended
+    /// too. A record of a connection that a socket connected at that pair stays. The host may have
+    /// given that connection the pair since.
+    fn end_accepted_host_pair(&mut self, local: SocketAddrV4, peer: SocketAddrV4) {
+        if self
+            .host
+            .get(&(local, peer))
+            .and_then(Weak::upgrade)
+            .is_some_and(|connection| connection.accepted)
+        {
+            self.host.remove(&(local, peer));
+        }
+    }
 }
 
 enum TcpLinkPeer {
@@ -465,6 +879,9 @@ fn tcp_socket_state(
         abortive_close: false,
         connection_failed: false,
         options,
+        named_port: false,
+        port_share: None,
+        host_connection: None,
     }
 }
 
@@ -482,6 +899,7 @@ pub(super) struct TcpTopology {
     bindings: TcpBindings,
     listeners: HashMap<u64, TcpListener>,
     links: HashMap<u64, TcpLink>,
+    host_addressed_pairs: HostAddressedTcpPairs,
     pub(super) queued_guest_connection_count: usize,
 }
 
@@ -590,7 +1008,48 @@ fn consume_synchronous_error(socket: &mut SocketEntry<'_>) -> BrokerResult<()> {
 #[derive(Clone)]
 struct TcpBinding {
     socket_id: u64,
-    guest_binding: GuestSocketBinding,
+    address: TcpBindingAddress,
+}
+
+/// Where a [`TcpBinding`] binds.
+#[derive(Clone)]
+enum TcpBindingAddress {
+    /// The guest address that core reserved for an isolated socket.
+    Guest(GuestSocketBinding),
+    /// The host address at which a host-addressed socket listens. Only listeners are recorded. The
+    /// host lets sockets that do not listen share an address, and only a listener serves one.
+    Host(SocketAddrV4),
+}
+
+impl TcpBinding {
+    fn local_address(&self) -> SocketAddrV4 {
+        match &self.address {
+            TcpBindingAddress::Guest(binding) => binding.local_address(),
+            TcpBindingAddress::Host(address) => *address,
+        }
+    }
+
+    fn is_wildcard(&self) -> bool {
+        match &self.address {
+            TcpBindingAddress::Guest(binding) => binding.is_wildcard(),
+            TcpBindingAddress::Host(address) => address.ip().is_unspecified(),
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match &self.address {
+            TcpBindingAddress::Guest(binding) => binding.is_valid(),
+            TcpBindingAddress::Host(address) => address.port() != 0,
+        }
+    }
+
+    /// Returns an isolated socket's guest binding.
+    fn guest(&self) -> Option<&GuestSocketBinding> {
+        match &self.address {
+            TcpBindingAddress::Guest(binding) => Some(binding),
+            TcpBindingAddress::Host(_) => None,
+        }
+    }
 }
 
 enum ResolvedTcpDestination {
@@ -603,36 +1062,50 @@ enum ResolvedTcpDestination {
 
 impl TcpTopology {
     fn insert_binding(&mut self, binding: TcpBinding) -> BrokerResult<()> {
-        let local_address = binding.guest_binding.local_address();
-        if !binding.guest_binding.is_valid()
-            || if binding.guest_binding.is_wildcard() {
-                self.bindings.wildcard.contains_key(&local_address.port())
-                    || self
+        if !self.admits_binding(&binding) {
+            return Err(BrokerError::Internal);
+        }
+        self.reserve_binding(&binding)?;
+        self.insert_reserved_binding(binding);
+        Ok(())
+    }
+
+    /// Whether `binding` is valid and overlaps no other.
+    fn admits_binding(&self, binding: &TcpBinding) -> bool {
+        let local_address = binding.local_address();
+        binding.is_valid()
+            && if binding.is_wildcard() {
+                !self.bindings.wildcard.contains_key(&local_address.port())
+                    && !self
                         .bindings
                         .exact
                         .keys()
                         .any(|address| address.port() == local_address.port())
             } else {
-                self.bindings.wildcard.contains_key(&local_address.port())
-                    || self.bindings.exact.contains_key(&local_address)
+                !self.bindings.wildcard.contains_key(&local_address.port())
+                    && !self.bindings.exact.contains_key(&local_address)
             }
-        {
-            return Err(BrokerError::Internal);
+    }
+
+    /// Makes room for `binding`, so that inserting it next cannot fail.
+    fn reserve_binding(&mut self, binding: &TcpBinding) -> BrokerResult<()> {
+        if binding.is_wildcard() {
+            self.bindings.wildcard.try_reserve(1)
+        } else {
+            self.bindings.exact.try_reserve(1)
         }
-        if binding.guest_binding.is_wildcard() {
-            self.bindings
-                .wildcard
-                .try_reserve(1)
-                .map_err(|_| BrokerError::OutOfMemory)?;
+        .map_err(|_| BrokerError::OutOfMemory)
+    }
+
+    /// Inserts `binding`. Call this only after [`Self::admits_binding`] admitted it and
+    /// [`Self::reserve_binding`] made room for it.
+    fn insert_reserved_binding(&mut self, binding: TcpBinding) {
+        let local_address = binding.local_address();
+        if binding.is_wildcard() {
             self.bindings.wildcard.insert(local_address.port(), binding);
         } else {
-            self.bindings
-                .exact
-                .try_reserve(1)
-                .map_err(|_| BrokerError::OutOfMemory)?;
             self.bindings.exact.insert(local_address, binding);
         }
-        Ok(())
     }
 
     fn remove_binding(&mut self, port: u16, socket_id: u64) {
@@ -657,7 +1130,7 @@ impl TcpTopology {
             .exact
             .get(&address)
             .or_else(|| self.bindings.wildcard.get(&address.port()))
-            .filter(|binding| binding.guest_binding.covers(address))
+            .filter(|binding| binding.guest().is_some_and(|guest| guest.covers(address)))
             .cloned()
     }
 
@@ -690,6 +1163,78 @@ impl TcpTopology {
             concrete_address: destination,
         })
     }
+
+    /// Decides where a host-addressed socket's connect to `destination` goes.
+    ///
+    /// `owns_destination` says whether `destination` is one of the host's own addresses, if known.
+    /// Only such a destination reaches one of the provider's own listeners in memory. A listener at
+    /// the wildcard address serves each of the host's addresses at its port. A listener at an exact
+    /// address serves only that address. If the host has since dropped that address, the connect
+    /// follows the host's routes instead.
+    ///
+    /// A destination that no listener serves goes to the host if `egress` permits it. Otherwise, a
+    /// connect to one of the host's own addresses is refused, as if nothing listened there, even
+    /// if a host program does. Policy denies a connect to any other address.
+    ///
+    /// Returns `None` if the answer depends on whether `destination` is the host's own, and
+    /// `owns_destination` does not say.
+    fn resolve_host_addressed(
+        &self,
+        destination: SocketAddrV4,
+        egress: SocketEgressVerdict,
+        owns_destination: Option<bool>,
+    ) -> Option<HostAddressedTcpDestination> {
+        let listening = |binding: &TcpBinding| {
+            self.listeners
+                .contains_key(&binding.socket_id)
+                .then_some(binding.socket_id)
+        };
+        if let Some(listener_id) = self
+            .bindings
+            .exact
+            .get(&destination)
+            .and_then(listening)
+            .or_else(|| {
+                self.bindings
+                    .wildcard
+                    .get(&destination.port())
+                    .and_then(listening)
+            })
+            && owns_destination != Some(false)
+        {
+            return owns_destination.map(|_| HostAddressedTcpDestination::Internal(listener_id));
+        }
+        Some(match egress {
+            SocketEgressVerdict::Permitted => HostAddressedTcpDestination::External,
+            SocketEgressVerdict::ServedOnly if owns_destination? => {
+                HostAddressedTcpDestination::Refused
+            }
+            SocketEgressVerdict::ServedOnly => HostAddressedTcpDestination::Denied,
+        })
+    }
+}
+
+/// Where a host-addressed socket's connect goes.
+enum HostAddressedTcpDestination {
+    /// In memory, to the provider's own listener with this ID.
+    Internal(u64),
+    /// To the host, from the socket's host socket.
+    External,
+    /// Nowhere: the connect is refused, as if nothing listened at the local destination.
+    Refused,
+    /// Nowhere: policy denies it.
+    Denied,
+}
+
+/// A lookup of host state that [`SocketEntry::start_host_addressed_connect`] may need. Each lookup
+/// is named after the host call that answers it.
+enum HostLookup {
+    /// Whether the destination is one of the host's own addresses.
+    OwnsDestination,
+    /// Which source address the host's route to the destination selects.
+    PreferredSource,
+    /// Whether the exact address the socket is bound to is one of the host's own.
+    OwnsSource,
 }
 
 impl Topology {
@@ -798,6 +1343,7 @@ impl Topology {
             self.release_queued_connections(connection.connector_process_key, 1);
             if let Some(link) = self.tcp.links.remove(&connection.connector_socket_id) {
                 post_guest_reset(&link.connector);
+                self.tcp.host_addressed_pairs.end_memory_pair(link.pair);
             }
             // Dropping `connection` closes the connector's peer end only
             // after its reset is posted.
@@ -869,8 +1415,11 @@ fn apply_deferred_tcp_options(socket: &mut SocketEntry<'_>) {
     }
 }
 
-/// Gives the socket's host socket the guest's `options`, and reports whether
-/// it took them. A host may refuse them only while a connect is pending or
+/// Gives the guest's `TCP_NODELAY` and `SO_KEEPALIVE` from `options` to the
+/// host socket of a connection through the host, and reports whether it took
+/// them. Any other socket reports that it took them: its host socket, if any,
+/// gets them once it connects, and a listener's connections get them as they
+/// are accepted. A host may refuse them only while a connect is pending or
 /// after a connection failed; any other failure is an error. A connect counts
 /// as pending until the provider sees it complete, which gives the options
 /// again, even if the host completed it since it refused them.
@@ -902,10 +1451,27 @@ fn give_host_tcp_options(socket: &SocketEntry<'_>, options: TcpOptions) -> Broke
 /// connect fails with `error`, and an established external connection is
 /// marked failed, as [`TcpSocketState::connection_failed`] describes, and
 /// can neither receive nor send, whatever events its host raises.
+///
+/// A host-addressed socket whose connect fails closes its host socket if the guest did not name
+/// its port. This releases the port, as the host releases a port it chose for a native socket.
+/// The socket still reports its local address.
 fn fail_connection(socket: &mut SocketEntry<'_>, error: SocketError) {
     match socket.connection_status {
         SocketConnectionStatus::Connecting => {
             socket.connection_status = SocketConnectionStatus::Failed(error);
+            let core = socket.core();
+            if let Ok(tcp) = socket.tcp_state_mut() {
+                // A failed connect no longer holds its pair of addresses.
+                tcp.host_connection = None;
+                if core.host_addressed()
+                    && !tcp.named_port
+                    && tcp.descriptor.is_external()
+                    && let TcpDescriptor::ExternalInet(mut host) =
+                        core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+                {
+                    core.unwatch_host_socket(&mut host);
+                }
+            }
             let readiness = socket.own() | ReadinessFlags::ERROR;
             set_own_readiness(socket, readiness);
         }
@@ -917,6 +1483,8 @@ fn fail_connection(socket: &mut SocketEntry<'_>, error: SocketError) {
                 return;
             }
             tcp.connection_failed = true;
+            // As on the host, a connection that failed no longer holds its pair of addresses.
+            tcp.host_connection = None;
             let readiness = readiness_from_events(socket, SocketEvents::HANGUP);
             set_own_readiness(socket, readiness);
         }
@@ -966,22 +1534,40 @@ fn fail_with_taken_error(socket: &mut SocketEntry<'_>, error: Errno) -> BrokerRe
     Ok(())
 }
 
-/// Aborts a pending external connect, as shutting it down does: closes its
-/// host socket, which resets the connection should the host complete it
-/// first, and fails the connect with a reset.
+/// Aborts a pending connect through the host, when the guest shuts the socket down. The connect
+/// fails with a reset.
+///
+/// The host socket is closed abortively, so the peer gets a reset if the host completed the
+/// connection first. A host-addressed socket bound at a port the guest named keeps its host socket
+/// instead, disconnected, so the port stays bound until the socket closes. If the host cannot
+/// disconnect it, it is closed after all.
 fn abort_pending_connect(socket: &mut SocketEntry<'_>) -> BrokerResult<()> {
-    socket
-        .tcp_state()?
-        .descriptor
-        .socket()?
-        .set_linger_zero()
-        .map_err(broker_error_from_errno)?;
-    if let TcpDescriptor::ExternalInet(mut host_socket) = core::mem::replace(
-        &mut socket.tcp_state_mut()?.descriptor,
-        TcpDescriptor::Unrealized,
-    ) {
-        socket.core().unwatch_host_socket(&mut host_socket);
+    let core = socket.core();
+    let tcp = socket.tcp_state_mut()?;
+    // Like a native socket, a host-addressed socket keeps a port the guest named until it closes.
+    let keep_port = core.host_addressed() && tcp.named_port;
+    if !keep_port {
+        tcp.descriptor
+            .socket()?
+            .set_linger_zero()
+            .map_err(broker_error_from_errno)?;
     }
+    if let TcpDescriptor::ExternalInet(mut host_socket) =
+        core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+    {
+        core.unwatch_host_socket(&mut host_socket);
+        if keep_port {
+            // If the host cannot stop the connect, the host socket closes, releasing the port.
+            match host_socket.disconnect() {
+                Ok(()) => tcp.descriptor = TcpDescriptor::Bound(host_socket),
+                Err(_) => {
+                    let _ = host_socket.set_linger_zero();
+                }
+            }
+        }
+    }
+    // The aborted connect no longer holds its pair of addresses.
+    tcp.host_connection = None;
     socket.connection_status = SocketConnectionStatus::Failed(SocketError::ConnectionReset);
     set_own_readiness(socket, ReadinessFlags::ERROR);
     Ok(())
@@ -1169,6 +1755,8 @@ fn receive_socket(
     if exhausted {
         socket.tcp_state_mut()?.peek_cache = None;
         return if receive_closed(socket) {
+            // The stream ended earlier, and the whole connection may have ended since.
+            release_ended_host_connection(socket, SocketEvents::HANGUP)?;
             Ok(ReceiveOutcome::EndOfStream)
         } else {
             Err(BrokerError::WouldBlock)
@@ -1218,6 +1806,8 @@ fn receive_socket_once(
                 return Ok(ReceiveOutcome::Failed(SocketError::ConnectionReset));
             }
             confirm_tcp_connected(socket);
+            // The stream can end before the host's event that the connection closed arrives.
+            release_ended_host_connection(socket, SocketEvents::HANGUP)?;
             let readiness = if socket.read_shutdown {
                 ReadinessFlags::READ
             } else {
@@ -1261,8 +1851,10 @@ fn shutdown_tcp_stream(
         return Ok(SocketOutcome::Failed(SocketError::NotConnected));
     }
     // A failed socket has no connection to shut down.
-    if matches!(socket.tcp_state()?.descriptor, TcpDescriptor::Unrealized)
-        || matches!(socket.connection_status, SocketConnectionStatus::Failed(_))
+    if matches!(
+        socket.tcp_state()?.descriptor,
+        TcpDescriptor::Unrealized | TcpDescriptor::Bound(_) | TcpDescriptor::Listener(_)
+    ) || matches!(socket.connection_status, SocketConnectionStatus::Failed(_))
     {
         return Ok(SocketOutcome::Failed(SocketError::NotConnected));
     }
@@ -1300,16 +1892,17 @@ fn shutdown_tcp_stream(
     } else {
         if socket.connection_status == SocketConnectionStatus::Connecting {
             let host = socket.tcp_state()?.descriptor.socket()?;
-            if let Some(error) = host.take_error().map_err(broker_error_from_errno)? {
-                // The connect already failed, or completed and then its
-                // connection failed, so there is nothing to abort or shut
-                // down.
-                fail_with_taken_error(socket, error)?;
-                return Ok(SocketOutcome::Failed(SocketError::NotConnected));
-            }
             if host.connect_pending().map_err(broker_error_from_errno)? {
                 abort_pending_connect(socket)?;
                 return Ok(SocketOutcome::Completed(()));
+            }
+            // The connect has ended. If it failed, or completed and then its
+            // connection failed, its error is pending, and there is nothing
+            // to shut down. Checking only now catches a connect that fails
+            // just before the check above.
+            if let Some(error) = host.take_error().map_err(broker_error_from_errno)? {
+                fail_with_taken_error(socket, error)?;
+                return Ok(SocketOutcome::Failed(SocketError::NotConnected));
             }
         }
         // A failed connection has nothing to shut down, and an error not yet
@@ -1322,6 +1915,7 @@ fn shutdown_tcp_stream(
                 .error_pending()
                 .map_err(broker_error_from_errno)?
         {
+            release_ended_host_connection(socket, SocketEvents::HANGUP)?;
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
         }
         let host_shutdown = match (shuts_down_read, shuts_down_write) {
@@ -1343,10 +1937,14 @@ fn shutdown_tcp_stream(
                 // fails with.
                 Err(error) => {
                     socket_operation_error_from_errno(error)?;
+                    release_ended_host_connection(socket, SocketEvents::HANGUP)?;
                     return Ok(SocketOutcome::Failed(SocketError::NotConnected));
                 }
             }
         }
+        // If the peer already closed its end, it may acknowledge the socket's shutdown at once.
+        // That ends the connection before any event shows that it closed.
+        release_ended_host_connection(socket, SocketEvents::HANGUP)?;
     }
     socket.read_shutdown |= shuts_down_read;
     socket.write_shutdown |= shuts_down_write;
@@ -1362,31 +1960,39 @@ fn shutdown_tcp_stream(
     Ok(SocketOutcome::Completed(()))
 }
 
-/// Applies host `events` to the socket.
+/// Applies host `events`, raised under `token`, to the socket.
 ///
 /// Returns whether the event thread should apply an empty event soon,
 /// because a peek waits for more data than the socket holds and its host
 /// does not report each arrival.
 pub(super) fn handle_socket_event(
     socket: &mut SocketEntry<'_>,
+    token: u64,
     events: SocketEvents,
 ) -> BrokerResult<bool> {
+    let listener_event = token & LISTENER_EVENT_TOKEN_FLAG != 0;
     // An internal endpoint's wakeups carry no events; its stream's state is
     // the source of truth.
     let (mut events, polled) = match &socket.tcp_state()?.descriptor {
-        TcpDescriptor::Internal(end) => (stream_events(end), false),
-        TcpDescriptor::ExternalInet(_) => (events, !Poller::REPORTS_EVERY_ARRIVAL),
-        TcpDescriptor::Unrealized => (events, false),
         // A host listener's event may mean a connection to accept, or an error the accept reports.
         // An accept may have taken the connection since, so an edge counts only while one waits.
+        // A host-addressed listener's host socket was watched before it listened, and polled as
+        // hung up then. So a hang-up under its listener token means nothing.
         TcpDescriptor::Listener(listener) => {
-            let failed = events.intersects(SocketEvents::ERROR | SocketEvents::HANGUP);
+            let failed = events.contains(SocketEvents::ERROR)
+                || (!listener_event && events.contains(SocketEvents::HANGUP));
             let readable = events.contains(SocketEvents::READABLE);
             if failed || (readable && listener.stream_readable() != Ok(false)) {
                 add_readiness(socket, ReadinessFlags::READ);
             }
             return Ok(false);
         }
+        // A stale event from when the host socket was watched as a listener, such as before a
+        // listen that failed.
+        _ if listener_event => return Ok(false),
+        TcpDescriptor::Internal(end) => (stream_events(end), false),
+        TcpDescriptor::ExternalInet(_) => (events, !Poller::REPORTS_EVERY_ARRIVAL),
+        TcpDescriptor::Unrealized | TcpDescriptor::Bound(_) => (events, false),
     };
     // A connection's failure, once reported, raises no more errors.
     if socket.tcp_state()?.connection_failed {
@@ -1413,6 +2019,7 @@ pub(super) fn handle_socket_event(
             complete_connect(socket, events)?;
         }
         SocketConnectionStatus::Connected => {
+            release_ended_host_connection(socket, events)?;
             set_own_readiness(socket, readiness_from_events(socket, events));
         }
         SocketConnectionStatus::Failed(SocketError::NotConnected) if socket.read_shutdown => {
@@ -1446,6 +2053,36 @@ fn receive_closed(socket: &SocketEntry<'_>) -> bool {
         || socket.tcp_state().is_ok_and(|tcp| tcp.connection_failed)
 }
 
+/// Releases a connected socket's pair of addresses once its host connection has ended, either with
+/// an error or by closing both ways. The host reports an error only once the connection has ended.
+///
+/// The pair must be free by the time the guest can see that the connection ended. Recording a
+/// failure that the host reported frees it through [`fail_connection`]. This runs on every other
+/// path that can show the guest the end:
+/// - the readiness that `events` bring;
+/// - a receive that finds the end of the stream, even in data it peeked at;
+/// - a shutdown, which may end the connection or find it ended.
+fn release_ended_host_connection(
+    socket: &mut SocketEntry<'_>,
+    events: SocketEvents,
+) -> BrokerResult<()> {
+    let tcp = socket.tcp_state_mut()?;
+    // `readiness_from_events` shows the guest a hang-up for either `READ_CLOSED` or `HANGUP`. An
+    // event polled before the connection closed both ways may report only its read side closed,
+    // so ask the host whether the connection ended.
+    if events.contains(SocketEvents::ERROR)
+        || (events.intersects(SocketEvents::READ_CLOSED | SocketEvents::HANGUP)
+            && tcp.host_connection.is_some()
+            && tcp
+                .descriptor
+                .socket()
+                .is_ok_and(|host| matches!(host.connection_ended(), Ok(true))))
+    {
+        tcp.host_connection = None;
+    }
+    Ok(())
+}
+
 fn complete_connect(socket: &mut SocketEntry<'_>, events: SocketEvents) -> BrokerResult<()> {
     if !socket.tcp_state()?.descriptor.is_external() {
         return Err(BrokerError::Internal);
@@ -1462,6 +2099,9 @@ fn complete_connect(socket: &mut SocketEntry<'_>, events: SocketEvents) -> Broke
         }
         Ok(None) if events.contains(SocketEvents::WRITABLE) => {
             confirm_tcp_connected(socket);
+            // The connection may have ended already, if the guest shut it down before the
+            // provider saw it complete.
+            release_ended_host_connection(socket, events)?;
             set_own_readiness(socket, readiness_from_events(socket, events));
             Ok(())
         }
@@ -1582,6 +2222,9 @@ impl SocketEntry<'_> {
         if self.kind() != SocketKind::Tcp {
             return Err(BrokerError::UnsupportedOperation);
         }
+        if let SocketOptionValue::ReuseAddress(value) = value {
+            return self.set_host_addressed_reuse_address(value);
+        }
         let mut options = self.tcp_state()?.options;
         match value {
             SocketOptionValue::NoDelay(value) => options.no_delay = value,
@@ -1601,15 +2244,67 @@ impl SocketEntry<'_> {
         if self.kind() != SocketKind::Tcp {
             return Err(BrokerError::UnsupportedOperation);
         }
-        // The host socket gets these options when it is created, on each set,
-        // and when a connect completes after it refused them, so they are
-        // answered here, where a host that refused them still has them.
+        // A connection's host socket gets `TCP_NODELAY` and `SO_KEEPALIVE` when
+        // it connects or is accepted, on each later set, and once a connect
+        // completes after it refused them. So these options are answered from
+        // the guest's settings, which a host socket may not have yet.
         let options = self.tcp_state()?.options;
         match name {
             SocketOptionName::NoDelay => Ok(SocketOptionValue::NoDelay(options.no_delay)),
             SocketOptionName::KeepAlive => Ok(SocketOptionValue::KeepAlive(options.keep_alive)),
+            SocketOptionName::ReuseAddress if self.core().host_addressed() => {
+                Ok(SocketOptionValue::ReuseAddress(options.reuse_address))
+            }
             _ => Err(BrokerError::UnsupportedOperation),
         }
+    }
+
+    /// Sets a host-addressed socket's `SO_REUSEADDR`.
+    ///
+    /// The value goes to the socket's host socket, if any, for its later binds and listens and for
+    /// the connections it accepts. It also goes to the socket's share of a [`HostPortReservation`],
+    /// if any. For a listener, the connections queued on it from now on take it too.
+    fn set_host_addressed_reuse_address(&mut self, value: bool) -> BrokerResult<()> {
+        if !self.core().host_addressed() {
+            return Err(BrokerError::UnsupportedOperation);
+        }
+        // Hold `topology`, so that a listener's host socket and its in-memory connects take the
+        // change together. Then no in-memory connect misses a change that a connection the host
+        // accepted already took.
+        let mut topology = self.topology();
+        let id = self.id();
+        let tcp = self.tcp_state_mut()?;
+        let host = match &tcp.descriptor {
+            TcpDescriptor::Bound(host)
+            | TcpDescriptor::ExternalInet(host)
+            | TcpDescriptor::Listener(host) => Some(host),
+            TcpDescriptor::Unrealized | TcpDescriptor::Internal(_) => None,
+        };
+        if let Some(host) = host {
+            host.set_reuse_address(value)
+                .map_err(broker_error_from_errno)?;
+        }
+        if let Some(share) = &mut tcp.port_share
+            && let Err(error) = share.set_reuse_address(value)
+        {
+            if let Some(host) = host {
+                // Best effort: restore the host socket's previous value.
+                let _ = host.set_reuse_address(tcp.options.reuse_address);
+            }
+            return Err(error);
+        }
+        tcp.options.reuse_address = value;
+        if tcp.listening
+            && let Some(port) = topology
+                .tcp
+                .listeners
+                .get_mut(&id)
+                .and_then(|listener| listener.port.as_mut())
+        {
+            // The connections queued on the listener from now on take the option.
+            port.reuse_address = value;
+        }
+        Ok(())
     }
 
     pub(super) fn shutdown_tcp_socket(
@@ -1632,6 +2327,14 @@ impl SocketEntry<'_> {
             .listeners
             .remove(&self.id())
             .ok_or(BrokerError::Internal)?;
+        if self.core().host_addressed()
+            && let Some(address) = self.guest_local_address
+        {
+            topology.tcp.remove_binding(address.port(), self.id());
+            // The socket keeps a port the guest named until it closes, as a native socket does.
+            let named_port = self.tcp_state()?.named_port;
+            self.stop_host_addressed_listener(named_port);
+        }
         let tcp = self.tcp_state_mut()?;
         tcp.listening = false;
         tcp.peek_waitall = None;
@@ -1646,6 +2349,34 @@ impl SocketEntry<'_> {
         drop(topology);
         self.close_host_listener();
         Ok(SocketOutcome::Completed(()))
+    }
+
+    /// Stops a host-addressed listener's host socket. Runs under `topology`, once the listener's
+    /// binding is removed from it, so no guest socket's connect reaches the listener from then on,
+    /// in memory or through the host.
+    ///
+    /// The host socket stops listening, which resets the host clients it did not accept. It stays
+    /// bound, kept in the listener's [`HostPortReservation`], for the connections the listener
+    /// accepted in memory. If the host fails to stop it, it is closed instead, as
+    /// [`HostPortReservation::hold_listener`] describes. If `keep_port`, the listener also keeps
+    /// its share of the port, so the port stays bound for the listener too.
+    fn stop_host_addressed_listener(&mut self, keep_port: bool) {
+        let core = self.core();
+        let Ok(tcp) = self.tcp_state_mut() else {
+            return;
+        };
+        if let TcpDescriptor::Listener(_) = tcp.descriptor
+            && let TcpDescriptor::Listener(mut host) =
+                core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+        {
+            core.unwatch_host_socket(&mut host);
+            if let Some(share) = &tcp.port_share {
+                share.port.hold_listener(host);
+            }
+        }
+        if !keep_port {
+            tcp.port_share = None;
+        }
     }
 
     /// Hands back a listener's host socket, if any: a rule's resets its clients until a guest
@@ -1673,17 +2404,122 @@ impl SocketEntry<'_> {
         let guest_address = binding.local_address();
         self.topology().tcp.insert_binding(TcpBinding {
             socket_id: self.id(),
-            guest_binding: binding,
+            address: TcpBindingAddress::Guest(binding),
         })?;
         self.guest_local_address = Some(guest_address);
         Ok(SocketOutcome::Completed(guest_address))
+    }
+
+    /// Binds a host-addressed socket's host socket at `requested`, with the socket's
+    /// `SO_REUSEADDR`. Returns the address the host bound. A failed bind leaves the socket as it
+    /// was.
+    ///
+    /// For port 0, the host chooses the port, as it would for its own socket with the same
+    /// `SO_REUSEADDR`. The host socket then binds that port explicitly, as if the guest had named
+    /// it. The host keeps an explicitly bound port bound when the socket stops listening, but
+    /// releases a port it chose. The connections that the socket accepted in memory need the port
+    /// kept. So once the socket stops listening, its host socket keeps the port bound only for
+    /// them, as [`Self::stop_host_addressed_listener`] describes. Wherever else the host would
+    /// release a port it chose, the broker closes the host socket instead. That happens when the
+    /// guest aborts a connect, and when a connect fails other than by a rejection that allows
+    /// another attempt. After a connection through the host ends, though, the port stays bound
+    /// until the socket closes, while the host would release it on a reset. Closing the host
+    /// socket then would discard data the guest has yet to read.
+    ///
+    /// To choose the port, the broker binds a probe socket at port 0, and the host picks its port.
+    /// With `SO_REUSEADDR`, the probe keeps the port until the host socket has bound it too, as two
+    /// sockets that do not listen can share it. Meanwhile, another bind at port 0 can choose the
+    /// port only where it could once the socket holds it. Without `SO_REUSEADDR`, the probe closes
+    /// before the host socket binds. If another socket takes the port in between, the bind fails
+    /// and the host chooses again, up to `MAX_PORT_CHOICES` times.
+    pub(super) fn bind_host_addressed_tcp(
+        &mut self,
+        requested: SocketAddrV4,
+    ) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
+        if self.guest_local_address.is_some()
+            || !matches!(self.tcp_state()?.descriptor, TcpDescriptor::Unrealized)
+        {
+            return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
+        }
+        // Read under the socket's `state`, where a change of the option is made too, so that the
+        // bind uses the latest value.
+        let reuse_address = self.tcp_state()?.options.reuse_address;
+        let named_port = requested.port() != 0;
+        let mut choices = 0;
+        let bound = loop {
+            let (address, chooser) = if named_port {
+                (requested, None)
+            } else {
+                match host_chosen_port(requested, reuse_address)? {
+                    Ok((address, chooser)) => (address, reuse_address.then_some(chooser)),
+                    Err(error) => break Err(error),
+                }
+            };
+            let host = match Socket::tcp() {
+                Ok(host) => host,
+                Err(error) => break Err(error),
+            };
+            // Bind with the socket's `SO_REUSEADDR` even at a port the host chose, so that later
+            // binds find the port shared as the host's own socket would share it.
+            let result = host.bind_as_guest(address, reuse_address);
+            drop(chooser);
+            match result {
+                Ok(()) => break Ok(host),
+                Err(Errno::ADDRINUSE) if !named_port && choices < MAX_PORT_CHOICES => choices += 1,
+                Err(error) => break Err(error),
+            }
+        };
+        let host = match bound {
+            Ok(host) => host,
+            Err(error) => {
+                return host_addressed_error_from_errno(error).map(SocketOutcome::Failed);
+            }
+        };
+        let local_address = host.local_address().map_err(broker_error_from_errno)?;
+        let tcp = self.tcp_state_mut()?;
+        tcp.descriptor = TcpDescriptor::Bound(host);
+        tcp.named_port = named_port;
+        self.guest_local_address = Some(local_address);
+        Ok(SocketOutcome::Completed(local_address))
+    }
+
+    /// Undoes the bind that a [`Self::connect_host_addressed_tcp`] made for a socket that was
+    /// unbound, after the connect started no connection. The socket is unbound again. This
+    /// matches the host, which releases a port it chose for a connect that fails.
+    fn undo_implicit_bind(&mut self) -> BrokerResult<()> {
+        let core = self.core();
+        let tcp = self.tcp_state_mut()?;
+        if tcp.named_port {
+            return Err(BrokerError::Internal);
+        }
+        // A bound non-listener has no topology entry, and only a host socket that tried to
+        // connect has a poller watch.
+        match core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized) {
+            TcpDescriptor::Bound(host) => drop(host),
+            TcpDescriptor::ExternalInet(mut host) => core.unwatch_host_socket(&mut host),
+            TcpDescriptor::Unrealized => {}
+            descriptor => {
+                tcp.descriptor = descriptor;
+                return Err(BrokerError::Internal);
+            }
+        }
+        self.guest_local_address = None;
+        Ok(())
     }
 
     pub(super) fn connect_tcp_destination(
         &mut self,
         requested_destination: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
+        egress: SocketEgressVerdict,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        if self.core().host_addressed() {
+            // The provider chooses a host-addressed socket's port itself, so core's lease is not
+            // needed.
+            drop(guest_source_lease);
+            return self.connect_host_addressed_tcp(requested_destination, egress);
+        }
+        debug_assert_eq!(egress, SocketEgressVerdict::Permitted);
         if self.guest_local_address.is_none() {
             return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
         }
@@ -1709,8 +2545,8 @@ impl SocketEntry<'_> {
                 concrete_address,
             } => {
                 let source_address = binding
-                    .guest_binding
-                    .source_address_for_destination(concrete_address)
+                    .guest()
+                    .and_then(|guest| guest.source_address_for_destination(concrete_address))
                     .ok_or(PlatformConnectError::PeerUnchanged(BrokerError::Internal))?;
                 let guest_source_lease = guest_source_lease
                     .filter(|lease| lease.source_address() == source_address)
@@ -1726,73 +2562,526 @@ impl SocketEntry<'_> {
                 drop(topology);
                 drop(guest_source_lease);
                 let guest_local_address = binding
-                    .guest_binding
-                    .source_address_for_destination(external_destination)
+                    .guest()
+                    .and_then(|guest| guest.source_address_for_destination(external_destination))
                     .ok_or(PlatformConnectError::PeerUnchanged(BrokerError::Internal))?;
                 self.connect_external_tcp_socket(
                     host_socket_destination(external_destination),
                     guest_local_address,
+                    None,
                 )
             }
         }
     }
 
+    /// Connects a host-addressed socket to `requested_destination` through
+    /// [`Self::start_host_addressed_connect`].
+    ///
+    /// If the connect starts no connection, a socket that was unbound before it is unbound again.
+    /// The host releases a port it chose for a failed connect the same way. A socket that was
+    /// already bound at a port the host chose keeps the port if the connect is only rejected, so
+    /// that it can try again. If the connect fails, that socket closes its host socket, but like a
+    /// native socket it still reports its address.
+    fn connect_host_addressed_tcp(
+        &mut self,
+        requested_destination: SocketAddrV4,
+        egress: SocketEgressVerdict,
+    ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        let binds_implicitly = self.guest_local_address.is_none();
+        let result = self.start_host_addressed_connect(requested_destination, egress);
+        match result {
+            Ok(SocketConnectionStatus::Connecting | SocketConnectionStatus::Connected)
+            | Err(PlatformConnectError::PeerIndeterminate(_)) => result,
+            _ if binds_implicitly => match self.undo_implicit_bind() {
+                Ok(()) => result,
+                Err(error) => Err(PlatformConnectError::PeerIndeterminate(error)),
+            },
+            Ok(SocketConnectionStatus::Failed(_)) => {
+                if let Ok(tcp) = self.tcp_state_mut()
+                    && !tcp.named_port
+                    && matches!(tcp.descriptor, TcpDescriptor::Bound(_))
+                {
+                    tcp.descriptor = TcpDescriptor::Unrealized;
+                }
+                result
+            }
+            _ => result,
+        }
+    }
+
+    /// Starts a host-addressed socket's connect to `requested_destination`. The connect goes in
+    /// memory if one of the provider's own listeners serves the destination. Otherwise it goes
+    /// through the socket's host socket, if `egress` permits.
+    ///
+    /// A self-connect, to the socket's own local address, goes through the host socket even if a
+    /// listener serves the destination, as long as `egress` permits it. A native socket's connect
+    /// does the same. For a socket bound at the wildcard address, the source that the host's route
+    /// reports decides whether the connect is a self-connect, though the host's TCP may choose
+    /// another source.
+    ///
+    /// An unbound socket that connects in memory first binds a host socket at its source address
+    /// and a port the host chooses. That host socket holds the port the connection uses. An
+    /// unbound socket that connects through the host uses a new host socket, which the host binds
+    /// as it connects.
+    ///
+    /// The socket stays as it was, apart from that bind, if policy denies the connect, if another
+    /// connection uses its pair of addresses, or if the provider cannot learn what it needs from
+    /// the host. The guest can then try again. But if the host started the connect and cannot stop
+    /// it, the socket's connect fails instead.
+    fn start_host_addressed_connect(
+        &mut self,
+        requested_destination: SocketAddrV4,
+        egress: SocketEgressVerdict,
+    ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        let local_address = self.guest_local_address;
+        let descriptor = &self
+            .tcp_state()
+            .map_err(PlatformConnectError::PeerUnchanged)?
+            .descriptor;
+        let ready = match local_address {
+            Some(_) => matches!(descriptor, TcpDescriptor::Bound(_)),
+            None => matches!(descriptor, TcpDescriptor::Unrealized),
+        };
+        if self.connection_status != SocketConnectionStatus::Unconnected || !ready {
+            return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
+        }
+        let destination = match SocketAddressing::Host.normalize_destination(requested_destination)
+        {
+            Ok(destination) => destination,
+            // Fail as the host fails a connect it cannot start, leaving the socket unchanged.
+            Err(error) => return Err(PlatformConnectError::Rejected(error)),
+        };
+        // The connect may need these lookups of host state:
+        // - whether the destination is one of the host's own addresses;
+        // - for a socket that is unbound or bound to the wildcard address, which source address
+        //   the host's route to the destination selects;
+        // - for a socket bound to an exact address, whether that address is still the host's
+        //   own. The host has no route from an address it has since dropped.
+        // A lookup takes system calls, so it happens outside `topology`, and only once its answer
+        // matters. The answers do not depend on the provider's sockets. Whether a listener serves
+        // the destination, and which pairs of addresses their connections hold, do depend on
+        // them. So those are decided under `topology`, which stays held through the bind and
+        // connect that follow. Meanwhile no listener starts or stops serving the destination, and
+        // no other connection takes a pair. The last two lookups apply to different sockets, so a
+        // socket makes at most two. Each pass but the last makes one lookup, so there are at most
+        // three passes.
+        let bound_ip = local_address.map_or(Ipv4Addr::UNSPECIFIED, |address| *address.ip());
+        let mut owns_destination = None;
+        // The source address that the host's route selects, once asked. `Some(None)` if the host
+        // could not tell.
+        let mut preferred_source = None;
+        let mut owns_source = None;
+        let (mut topology, resolved) = loop {
+            let topology = self.topology();
+            let tcp = &topology.tcp;
+            let resolved = tcp.resolve_host_addressed(destination, egress, owns_destination);
+            let source_unknown = bound_ip.is_unspecified() && preferred_source.is_none();
+            // Whether the socket connects to its own local address, judged by the source that the
+            // host says it sends from.
+            let self_connect = local_address.is_some_and(|address| {
+                let source_ip = match preferred_source {
+                    Some(source) => source,
+                    None => (!bound_ip.is_unspecified()).then_some(bound_ip),
+                };
+                source_ip.is_some_and(|ip| SocketAddrV4::new(ip, address.port()) == destination)
+            });
+            let lookup = match resolved {
+                None => HostLookup::OwnsDestination,
+                Some(HostAddressedTcpDestination::Internal(_)) if source_unknown => {
+                    HostLookup::PreferredSource
+                }
+                // On the host, a socket that connects to its own local address reaches itself
+                // before any listener. So if policy permits the destination, the host socket
+                // connects, as a native socket would. For a socket bound at the wildcard address,
+                // this relies on the source that the route reports. If TCP then chooses another
+                // source, the connect still goes only to a destination that policy permits. A
+                // self-connect needs that permission too, because the host's packet filter may
+                // send even it elsewhere.
+                Some(HostAddressedTcpDestination::Internal(_))
+                    if self_connect && egress == SocketEgressVerdict::Permitted =>
+                {
+                    break (topology, HostAddressedTcpDestination::External);
+                }
+                Some(HostAddressedTcpDestination::Internal(_))
+                    if !bound_ip.is_unspecified() && owns_source.is_none() =>
+                {
+                    HostLookup::OwnsSource
+                }
+                Some(resolved) => break (topology, resolved),
+            };
+            drop(topology);
+            match lookup {
+                HostLookup::OwnsDestination => {
+                    let owned = Socket::owns_address(*destination.ip());
+                    owns_destination = Some(owned.map_err(rejected_from_errno)?);
+                }
+                HostLookup::PreferredSource => {
+                    preferred_source = Some(
+                        Socket::preferred_source_for(destination).map_err(rejected_from_errno)?,
+                    );
+                }
+                HostLookup::OwnsSource => {
+                    owns_source = Some(match owns_destination {
+                        Some(owned) if bound_ip == *destination.ip() => owned,
+                        _ => Socket::owns_address(bound_ip).map_err(rejected_from_errno)?,
+                    });
+                }
+            }
+        };
+        match resolved {
+            HostAddressedTcpDestination::Internal(listener_id) => {
+                // Fail as the host fails a connect from a bound address it no longer owns, leaving
+                // the socket unchanged.
+                if owns_source == Some(false) {
+                    return Err(PlatformConnectError::Rejected(
+                        SocketError::NetworkUnreachable,
+                    ));
+                }
+                // If the probe can't tell the route's source, use the destination's IP, which is
+                // one of the host's own. That IP is a valid source, as the connection never
+                // leaves the provider's memory. A route without a source address of its own
+                // gives the unspecified address, which is kept, as the host's own connect does.
+                let source_ip = match preferred_source {
+                    Some(source) => source.unwrap_or(*destination.ip()),
+                    None => bound_ip,
+                };
+                let source = match local_address {
+                    Some(address) => SocketAddrV4::new(source_ip, address.port()),
+                    // Bind a host socket at the source IP and a port the host chooses. It holds the
+                    // local address of the connection. The host's own connect can reuse a port for
+                    // connections to different destinations, which a bind usually does not. So
+                    // these connections can run out of ports sooner.
+                    None => match self.bind_host_addressed_tcp(SocketAddrV4::new(source_ip, 0)) {
+                        Ok(SocketOutcome::Completed(address)) => address,
+                        // Fail as the host fails a connect when it finds no free port.
+                        Ok(SocketOutcome::Failed(SocketError::AddressInUse)) => {
+                            return Err(PlatformConnectError::Rejected(
+                                SocketError::AddressNotAvailable,
+                            ));
+                        }
+                        Ok(SocketOutcome::Failed(error)) => {
+                            return Err(PlatformConnectError::Rejected(error));
+                        }
+                        Err(error) => return Err(PlatformConnectError::PeerUnchanged(error)),
+                    },
+                };
+                self.connect_host_addressed_internal(
+                    &mut topology,
+                    listener_id,
+                    source,
+                    destination,
+                )
+            }
+            // The connect starts under `topology`. So meanwhile, none of the provider's own
+            // listeners can start listening at the destination and take the connect as a host
+            // client. Nor can an in-memory connection take its pair. If an in-memory connection
+            // already holds the pair, the connect fails, as it would on the host. The host itself
+            // checks the pairs of connections through the host.
+            HostAddressedTcpDestination::External => {
+                let pairs = &mut topology.tcp.host_addressed_pairs;
+                // Only an exact bind fixes the source address before TCP connects. For a wildcard
+                // bind, or none, `connect_external_tcp_socket` checks the actual pair once the
+                // host chooses it, still under `topology`.
+                if let Some(local_address) = local_address
+                    && !bound_ip.is_unspecified()
+                    && pairs.memory_pair_in_use(local_address, destination)
+                {
+                    return Err(PlatformConnectError::Rejected(
+                        SocketError::AddressNotAvailable,
+                    ));
+                }
+                pairs
+                    .try_reserve_host_pair()
+                    .map_err(PlatformConnectError::PeerUnchanged)?;
+                // An unbound socket's new host socket is bound by the host as it connects, as a
+                // native socket's is.
+                let local_address =
+                    local_address.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+                let status =
+                    self.connect_external_tcp_socket(destination, local_address, Some(topology))?;
+                adopt_host_local_address(self);
+                Ok(status)
+            }
+            HostAddressedTcpDestination::Refused => {
+                drop(topology);
+                Ok(self.fail_host_addressed_connect(SocketError::ConnectionRefused))
+            }
+            // A denial leaves the socket as it was, for another attempt.
+            HostAddressedTcpDestination::Denied => {
+                Err(PlatformConnectError::Rejected(SocketError::PolicyDenied))
+            }
+        }
+    }
+
+    /// Fails a host-addressed socket's connect with `error`.
+    fn fail_host_addressed_connect(&mut self, error: SocketError) -> SocketConnectionStatus {
+        let status = SocketConnectionStatus::Failed(error);
+        self.connection_status = status;
+        set_own_readiness(self, ReadinessFlags::ERROR);
+        status
+    }
+
+    /// Rejects a host-addressed socket's connect through its host socket, as the host rejects a
+    /// connect it cannot start. The socket stays unconnected, for another attempt.
+    ///
+    /// `error` is the socket error to report, or a broker error to return instead.
+    ///
+    /// If the host `started` the connect, it is stopped first. A host socket that the provider
+    /// bound before the connect keeps its port, because the provider binds at an explicit port. A
+    /// new host socket, which the host bound only as it connected, keeps no port. It is held as
+    /// [`TcpDescriptor::Bound`] only until [`Self::connect_host_addressed_tcp`] drops it, which
+    /// unbinds the socket. If the host cannot stop the connect, the host socket is closed and the
+    /// socket's connect fails.
+    fn reject_host_addressed_connect(
+        &mut self,
+        started: bool,
+        error: BrokerResult<SocketError>,
+    ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        let tcp = self
+            .tcp_state_mut()
+            .map_err(PlatformConnectError::PeerIndeterminate)?;
+        let TcpDescriptor::ExternalInet(host) =
+            core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+        else {
+            return Err(PlatformConnectError::PeerIndeterminate(
+                BrokerError::Internal,
+            ));
+        };
+        if !started || host.disconnect().is_ok() {
+            tcp.descriptor = TcpDescriptor::Bound(host);
+            self.connection_status = SocketConnectionStatus::Unconnected;
+            return Err(match error {
+                Ok(error) => PlatformConnectError::Rejected(error),
+                Err(error) => PlatformConnectError::PeerUnchanged(error),
+            });
+        }
+        let _ = host.set_linger_zero();
+        drop(host);
+        match error {
+            Ok(error) => Ok(self.fail_host_addressed_connect(error)),
+            Err(error) => {
+                self.fail_host_addressed_connect(SocketError::Other);
+                Err(PlatformConnectError::PeerIndeterminate(error))
+            }
+        }
+    }
+
+    /// Connects a host-addressed socket in memory to `destination`, where the provider's own
+    /// listener `listener_id` listens. The connection's local address is `source_address`, which
+    /// is the socket's bound port at the source IP that the connect chose.
+    ///
+    /// The socket's bound host socket moves into a [`HostPortReservation`], which keeps the port
+    /// until both ends of the connection close. So another host socket can take the connector's
+    /// port only where it could share the port of a host connection. A socket bound at the
+    /// wildcard address keeps the port bound at every address, though. The host would narrow a
+    /// connected socket's bind to its source address. The provider cannot rebind the host socket
+    /// there without a window in which another socket could take the port.
+    fn connect_host_addressed_internal(
+        &mut self,
+        topology: &mut Topology,
+        listener_id: u64,
+        source_address: SocketAddrV4,
+        destination: SocketAddrV4,
+    ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        // Sockets that share a port by `SO_REUSEADDR` could otherwise connect the same pair of
+        // addresses, in either direction. As on the host, the later connect finds the pair taken.
+        let pairs = &mut topology.tcp.host_addressed_pairs;
+        if pairs.memory_pair_in_use(source_address, destination)
+            || pairs.host_pair_in_use(source_address, destination)
+        {
+            return Err(PlatformConnectError::Rejected(
+                SocketError::AddressNotAvailable,
+            ));
+        }
+        pairs
+            .try_reserve_memory_pair()
+            .map_err(PlatformConnectError::PeerUnchanged)?;
+        let tcp = self
+            .tcp_state_mut()
+            .map_err(PlatformConnectError::PeerUnchanged)?;
+        let reuse_address = tcp.options.reuse_address;
+        let TcpDescriptor::Bound(host) =
+            core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+        else {
+            return Err(PlatformConnectError::PeerIndeterminate(
+                BrokerError::Internal,
+            ));
+        };
+        let port = HostPortReservation::new(Some(host), reuse_address);
+        let guest_source_lease =
+            GuestSourceLease::with_port_owner(source_address, Arc::clone(&port) as _);
+        let result =
+            self.connect_internal_tcp(topology, listener_id, destination, guest_source_lease);
+        let tcp = self
+            .tcp_state_mut()
+            .map_err(PlatformConnectError::PeerIndeterminate)?;
+        if matches!(result, Ok(SocketConnectionStatus::Connected)) {
+            topology.tcp.host_addressed_pairs.insert_memory_pair(
+                source_address,
+                destination,
+                &port,
+            );
+            tcp.port_share = Some(PortShare::connector(port, reuse_address));
+        } else if let Ok(port) = Arc::try_unwrap(port)
+            && let Ok(HostPortReservationState {
+                socket: Some(host), ..
+            }) = port.state.into_inner()
+            && matches!(tcp.descriptor, TcpDescriptor::Unrealized)
+        {
+            // The connect failed and dropped its lease, so the socket takes back its host socket
+            // and stays bound.
+            tcp.descriptor = TcpDescriptor::Bound(host);
+        }
+        result
+    }
+
+    /// Connects the socket to `address` from its bound host socket, or else from a new one. If the
+    /// connect starts, the socket's local address becomes `guest_local_address`.
+    ///
+    /// `topology`, if given, marks a host-addressed connect. It is held until the connect has
+    /// started and its pair of addresses is recorded, or until the provider has stopped the
+    /// connect. So no in-memory connect can take the pair meanwhile.
     fn connect_external_tcp_socket(
         &mut self,
         address: SocketAddrV4,
         guest_local_address: SocketAddrV4,
+        topology: Option<MutexGuard<'_, Topology>>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         if self.connection_status != SocketConnectionStatus::Unconnected {
             return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
         }
-        let (options, unrealized) = {
+        let (options, bound) = {
             let tcp = self
                 .tcp_state()
                 .map_err(PlatformConnectError::PeerUnchanged)?;
-            (
-                tcp.options,
-                matches!(tcp.descriptor, TcpDescriptor::Unrealized),
-            )
+            let bound = match tcp.descriptor {
+                TcpDescriptor::Unrealized => false,
+                TcpDescriptor::Bound(_) => true,
+                _ => return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal)),
+            };
+            (tcp.options, bound)
         };
-        if !unrealized {
-            return Err(PlatformConnectError::PeerUnchanged(BrokerError::Internal));
+        // A socket connects from the host socket it bound, if any, and otherwise from a new one,
+        // which the host binds as it connects.
+        let external_socket = if bound {
+            let tcp = self
+                .tcp_state_mut()
+                .map_err(PlatformConnectError::PeerUnchanged)?;
+            let TcpDescriptor::Bound(socket) =
+                core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+            else {
+                return Err(PlatformConnectError::PeerIndeterminate(
+                    BrokerError::Internal,
+                ));
+            };
+            socket
+        } else {
+            let socket = Socket::tcp().map_err(|error| {
+                if topology.is_some() {
+                    rejected_from_errno(error)
+                } else {
+                    PlatformConnectError::PeerUnchanged(broker_error_from_errno(error))
+                }
+            })?;
+            // Set a host-addressed socket's `SO_REUSEADDR` on the new host socket, so that it
+            // applies to the port the host binds during the connect.
+            if options.reuse_address && self.core().host_addressed() {
+                socket.set_reuse_address(true).map_err(|error| {
+                    PlatformConnectError::PeerUnchanged(broker_error_from_errno(error))
+                })?;
+            }
+            socket
+        };
+        if let Err(error) = apply_tcp_options(&external_socket, options) {
+            if bound {
+                self.tcp_state_mut()
+                    .map_err(PlatformConnectError::PeerIndeterminate)?
+                    .descriptor = TcpDescriptor::Bound(external_socket);
+            }
+            return Err(PlatformConnectError::PeerUnchanged(
+                broker_error_from_errno(error),
+            ));
         }
-        let external_socket = Socket::tcp()
-            .map_err(|error| PlatformConnectError::PeerUnchanged(broker_error_from_errno(error)))?;
-        apply_tcp_options(&external_socket, options)
-            .map_err(|error| PlatformConnectError::PeerUnchanged(broker_error_from_errno(error)))?;
         self.tcp_state_mut()
             .map_err(PlatformConnectError::PeerUnchanged)?
             .descriptor = TcpDescriptor::ExternalInet(external_socket);
         self.connection_status = SocketConnectionStatus::Connecting;
+        let host = self
+            .tcp_state()
+            .and_then(|tcp| tcp.descriptor.socket())
+            .map_err(PlatformConnectError::PeerIndeterminate)?;
         let status = loop {
-            match self
-                .tcp_state()
-                .map_err(PlatformConnectError::PeerIndeterminate)?
-                .descriptor
-                .socket()
-                .map_err(PlatformConnectError::PeerIndeterminate)?
-                .connect(address)
-            {
-                Ok(()) | Err(Errno::ISCONN) => break SocketConnectionStatus::Connected,
+            match host.connect(address) {
+                Ok(()) | Err(Errno::ISCONN) => break Ok(SocketConnectionStatus::Connected),
                 Err(Errno::INTR) => {}
                 Err(Errno::INPROGRESS | Errno::ALREADY) => {
-                    break SocketConnectionStatus::Connecting;
+                    break Ok(SocketConnectionStatus::Connecting);
                 }
                 Err(error) => {
-                    let error = match socket_operation_error_from_errno(error) {
-                        Ok(error) => error,
-                        Err(error) => {
-                            self.connection_status =
-                                SocketConnectionStatus::Failed(SocketError::Other);
-                            set_own_readiness(self, ReadinessFlags::ERROR);
-                            return Err(PlatformConnectError::PeerIndeterminate(error));
-                        }
+                    let reported = if topology.is_some() {
+                        host_addressed_error_from_errno(error)
+                    } else {
+                        socket_operation_error_from_errno(error)
                     };
-                    break SocketConnectionStatus::Failed(error);
+                    // The host fails a connect it cannot start, for lack of a route, a free port, a
+                    // free pair of addresses, or another resource. The host lets a native socket
+                    // try again after such a failure, so a host-addressed socket may too.
+                    if topology.is_some() {
+                        drop(topology);
+                        return self.reject_host_addressed_connect(false, reported);
+                    }
+                    break reported.map(SocketConnectionStatus::Failed);
                 }
             }
         };
+        // Record a host-addressed connection's pair of addresses, as the host chose them, before
+        // any in-memory connect can take the pair. A socket that is unbound or bound to the
+        // wildcard address learns its concrete source only here. If a live in-memory connection
+        // holds the pair, stop the connect instead of recording the pair.
+        let mut host_connection = None;
+        let status = match (status, topology) {
+            (
+                Ok(
+                    status @ (SocketConnectionStatus::Connected
+                    | SocketConnectionStatus::Connecting),
+                ),
+                Some(mut topology),
+            ) => match host.local_address() {
+                Ok(local_address) => {
+                    let pairs = &mut topology.tcp.host_addressed_pairs;
+                    if pairs.memory_pair_in_use(local_address, address) {
+                        let rejected = self.reject_host_addressed_connect(
+                            true,
+                            Ok(SocketError::AddressNotAvailable),
+                        );
+                        drop(topology);
+                        return rejected;
+                    }
+                    host_connection = Some(pairs.insert_host_pair(local_address, address, false));
+                    Ok(status)
+                }
+                Err(error) => {
+                    let error = Err(broker_error_from_errno(error));
+                    let rejected = self.reject_host_addressed_connect(true, error);
+                    drop(topology);
+                    return rejected;
+                }
+            },
+            (status, _) => status,
+        };
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                self.connection_status = SocketConnectionStatus::Failed(SocketError::Other);
+                set_own_readiness(self, ReadinessFlags::ERROR);
+                return Err(PlatformConnectError::PeerIndeterminate(error));
+            }
+        };
+        if host_connection.is_some() {
+            self.tcp_state_mut()
+                .map_err(PlatformConnectError::PeerIndeterminate)?
+                .host_connection = host_connection;
+        }
         self.connection_status = status;
         let readiness = match status {
             SocketConnectionStatus::Connected => ReadinessFlags::WRITE,
@@ -1870,6 +3159,14 @@ impl SocketEntry<'_> {
             .queue
             .try_reserve(1)
             .map_err(|_| PlatformConnectError::PeerUnchanged(BrokerError::OutOfMemory))?;
+        // A connection to a host-addressed listener shares the listener's
+        // `HostPortReservation`, with the listener's current `SO_REUSEADDR`.
+        let port_share = listener
+            .port
+            .as_ref()
+            .map(|port| PortShare::new(&port.port, port.reuse_address))
+            .transpose()
+            .map_err(PlatformConnectError::PeerUnchanged)?;
         topology
             .tcp
             .links
@@ -1902,6 +3199,7 @@ impl SocketEntry<'_> {
             connector_process_key: self.process_key(),
             local_address,
             guest_source_lease,
+            port_share,
         });
         publish_listener_queue(listener);
         topology.charge_queued_connection(self.process_key());
@@ -1910,6 +3208,7 @@ impl SocketEntry<'_> {
             TcpLink {
                 connector: Arc::clone(&self.socket.inbox),
                 peer: TcpLinkPeer::Queued { listener_id },
+                pair: tcp_pair(source_address, local_address),
             },
         );
         core.watch_internal(connector_socket_id);
@@ -1924,18 +3223,27 @@ impl SocketEntry<'_> {
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         }
         let guest_address = self.guest_local_address.ok_or(BrokerError::Internal)?;
+        if self.core().host_addressed() && !self.tcp_state()?.listening {
+            return self.listen_host_addressed(guest_address, backlog);
+        }
+        let mut topology = self.topology();
         // A listen again passes the new backlog to the host listener, which Linux applies and
-        // Winsock ignores.
+        // Winsock ignores. It runs under `topology`, so the in-memory queue takes the new backlog
+        // at the same time.
         if let TcpDescriptor::Listener(host) = &self.tcp_state()?.descriptor
             && let Err(error) = host.listen(backlog)
         {
-            return socket_operation_error_from_errno(error).map(SocketOutcome::Failed);
+            let reported = if self.core().host_addressed() {
+                host_addressed_error_from_errno(error)
+            } else {
+                socket_operation_error_from_errno(error)
+            };
+            return reported.map(SocketOutcome::Failed);
         }
-        let mut topology = self.topology();
         let binding = topology
             .tcp
             .binding_for_socket(self.id())
-            .filter(|binding| binding.guest_binding.local_address() == guest_address)
+            .filter(|binding| binding.local_address() == guest_address)
             .ok_or(BrokerError::Internal)?;
         let host_backlog = backlog;
         let backlog = usize::try_from(backlog)
@@ -1954,8 +3262,8 @@ impl SocketEntry<'_> {
             let core = self.core();
             let port = guest_address.port();
             if binding
-                .guest_binding
-                .covers(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port))
+                .guest()
+                .is_some_and(|guest| guest.covers(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port)))
             {
                 // Host calls run outside `topology`; a failure fails the listen.
                 drop(topology);
@@ -1985,11 +3293,91 @@ impl SocketEntry<'_> {
                     inbox: Arc::clone(&self.socket.inbox),
                     backlog,
                     queue: VecDeque::new(),
+                    port: None,
                 },
             );
         }
         self.tcp_state_mut()?.listening = true;
         Ok(SocketOutcome::Completed(guest_address))
+    }
+
+    /// Makes a host-addressed socket's bound host socket, at `local_address`, listen. Both host
+    /// clients and the provider's own sockets can then reach it.
+    ///
+    /// Once the host socket listens, it admits host clients, and undoing the listen would reset
+    /// them. So it listens last, after every other step that can fail. A listen that fails leaves
+    /// the socket bound and unwatched.
+    ///
+    /// Because the listen comes last, the poller watches the host socket before it listens, while
+    /// it still polls as writable and hung up. So the watch uses its own token, from
+    /// [`listener_token`]. The token tells [`handle_socket_event`] which events came from the
+    /// listener's watch, so that they do not complete a later connect early.
+    fn listen_host_addressed(
+        &mut self,
+        local_address: SocketAddrV4,
+        backlog: u32,
+    ) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
+        let queue_backlog = usize::try_from(backlog)
+            .map_err(|_| BrokerError::UnsupportedOperation)?
+            .max(1);
+        if self.connection_status != SocketConnectionStatus::Unconnected
+            || !matches!(self.tcp_state()?.descriptor, TcpDescriptor::Bound(_))
+        {
+            return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
+        }
+        let (core, id) = (self.core(), self.id());
+        let inbox = Arc::clone(&self.socket.inbox);
+        let binding = TcpBinding {
+            socket_id: id,
+            address: TcpBindingAddress::Host(local_address),
+        };
+        // Neither the watch nor `listen` blocks, so both run under `topology`. The provider's own
+        // sockets then find the listener as soon as host clients can.
+        let mut topology = self.topology();
+        if !topology.tcp.admits_binding(&binding) {
+            // Another of the provider's listeners listens at an overlapping address, so the host
+            // would refuse this one.
+            return Ok(SocketOutcome::Failed(SocketError::AddressInUse));
+        }
+        topology
+            .tcp
+            .listeners
+            .try_reserve(1)
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        topology.tcp.reserve_binding(&binding)?;
+        let tcp = self.tcp_state_mut()?;
+        let TcpDescriptor::Bound(host) = &mut tcp.descriptor else {
+            return Err(BrokerError::Internal);
+        };
+        core.watch_host_socket(host, listener_token(id), Interest::Stream)?;
+        if let Err(error) = host.listen(backlog) {
+            core.unwatch_host_socket(host);
+            return host_addressed_error_from_errno(error).map(SocketOutcome::Failed);
+        }
+        topology.tcp.insert_reserved_binding(binding);
+        // A new reservation of the listener's port, shared with its in-memory connections.
+        let port_share = PortShare::first(tcp.options.reuse_address);
+        topology.tcp.listeners.insert(
+            id,
+            TcpListener {
+                inbox,
+                backlog: queue_backlog,
+                queue: VecDeque::new(),
+                port: Some(ListenerPort {
+                    port: Arc::clone(&port_share.port),
+                    reuse_address: port_share.reuse_address,
+                }),
+            },
+        );
+        drop(topology);
+        if let TcpDescriptor::Bound(host) =
+            core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
+        {
+            tcp.descriptor = TcpDescriptor::Listener(host);
+        }
+        tcp.listening = true;
+        tcp.port_share = Some(port_share);
+        Ok(SocketOutcome::Completed(local_address))
     }
 
     /// Accepts the first queued connection into `accepted`, a new closed
@@ -2041,6 +3429,7 @@ impl SocketEntry<'_> {
             connector_socket_id,
             local_address,
             guest_source_lease,
+            port_share,
             ..
         } = listener.queue.pop_front().ok_or(BrokerError::Internal)?;
         publish_listener_queue(listener);
@@ -2049,16 +3438,25 @@ impl SocketEntry<'_> {
         }
         drop(topology);
         socket.set_waker(Some(core.stream_waker(accepted.id)));
+        // A host-addressed connection keeps the `SO_REUSEADDR` value it took when it was queued.
+        let reuse_address = port_share
+            .as_ref()
+            .map_or(options.reuse_address, |share| share.reuse_address);
+        let mut tcp = tcp_socket_state(
+            TcpDescriptor::Internal(socket),
+            Some(GuestTcpEndpoint {
+                connector_socket_id,
+                reset_state: GuestTcpResetState::None,
+            }),
+            TcpOptions {
+                reuse_address,
+                ..options
+            },
+        );
+        tcp.port_share = port_share;
         *state = SocketState {
             closed: false,
-            transport: SocketTransportState::Tcp(tcp_socket_state(
-                TcpDescriptor::Internal(socket),
-                Some(GuestTcpEndpoint {
-                    connector_socket_id,
-                    reset_state: GuestTcpResetState::None,
-                }),
-                options,
-            )),
+            transport: SocketTransportState::Tcp(tcp),
             connection_status: SocketConnectionStatus::Connected,
             read_shutdown: false,
             write_shutdown: false,
@@ -2078,7 +3476,8 @@ impl SocketEntry<'_> {
         }))
     }
 
-    /// Accepts a published listener's host connection into `accepted`, charged to its process.
+    /// Accepts a host connection from a published, mirrored or host-addressed listener into
+    /// `accepted`. The new socket is charged to the listener's process.
     fn accept_host_connection(
         &mut self,
         accepted: &Arc<UserlandSocket>,
@@ -2089,28 +3488,92 @@ impl SocketEntry<'_> {
             return Err(BrokerError::WouldBlock);
         };
         let (core, process_key) = (self.core(), self.process_key());
+        let port = self.guest_local_address.map_or(0, |address| address.port());
+        // A host-addressed connection's local address and `SO_REUSEADDR` are its host socket's,
+        // which took `SO_REUSEADDR` from the listener when the host connected it. So later
+        // changes to the listener's option do not reach it. A published connection's local
+        // address is the guest's own.
+        let local_address_of = |host: &Socket| {
+            if core.host_addressed() {
+                host.local_address()
+            } else {
+                Ok(SocketAddrV4::new(GUEST_IPV4_ADDRESS, port))
+            }
+        };
+        let reuse_address_of = |host: &Socket| {
+            if core.host_addressed() {
+                host.reuse_address()
+            } else {
+                Ok(options.reuse_address)
+            }
+        };
         core.charge_socket(process_key)?;
+        // Resets a client without showing it to the guest, and returns whether the accept may go
+        // on to the next client. An accept that stops early announces READ again for the clients
+        // it left.
         let mut refused = 0;
-        let (host, peer) = loop {
+        let mut refuse = |host: &Socket| {
+            let _ = host.set_linger_zero();
+            refused += 1;
+            refused < MAX_RESETS_AT_ONCE
+        };
+        let admitted = loop {
             let error = match listener.accept() {
-                // A client from outside the allowed sources is reset unseen. An accept that stops
-                // early announces READ again for the clients it left.
-                Ok((host, peer)) if !admits(&core.tcp_sources, peer) => {
-                    let _ = host.set_linger_zero();
-                    refused += 1;
-                    if refused < MAX_RESETS_AT_ONCE {
+                // A client from outside the allowed sources is refused.
+                Ok((host, peer)) if !core.admits(&core.tcp_sources, peer) => {
+                    if refuse(&host) {
                         continue;
                     }
-                    core.release_socket_charge(process_key);
-                    super::republish_own_readiness(self, self.own() | ReadinessFlags::READ);
-                    return Err(BrokerError::WouldBlock);
+                    break None;
                 }
-                Ok((host, peer)) => match apply_tcp_options(&host, options) {
-                    Ok(()) => break (host, peer),
-                    // The client reset since the accept (Windows reports it here).
-                    Err(Errno::NOTCONN | Errno::CONNRESET | Errno::CONNABORTED) => continue,
-                    Err(error) => error,
-                },
+                Ok((host, peer)) => {
+                    let accepted = apply_tcp_options(&host, options)
+                        .and_then(|()| local_address_of(&host))
+                        .and_then(|local_address| Ok((local_address, reuse_address_of(&host)?)));
+                    match accepted {
+                        Ok((local_address, reuse_address)) if !core.host_addressed() => {
+                            break Some((host, peer, local_address, reuse_address, None));
+                        }
+                        // Record a host-addressed connection's pair of addresses before the guest
+                        // can use it. If an in-memory connection already holds the pair, refuse
+                        // the client. The host knows nothing of in-memory connections, so a client
+                        // whose host socket shares the port of one end can connect the same pair
+                        // again. The client is refused even if it connected first: until this
+                        // accept records its pair, an in-memory connect can take the pair.
+                        //
+                        // If the connection has already ended, do not record it. The host may
+                        // since have given its pair to a connect, which recorded the pair first.
+                        // Still, a new connection at this pair shows that any connection accepted
+                        // earlier at the same pair has ended.
+                        Ok((local_address, reuse_address)) => {
+                            let mut topology = self.topology();
+                            let pairs = &mut topology.tcp.host_addressed_pairs;
+                            if pairs.memory_pair_in_use(local_address, peer) {
+                                drop(topology);
+                                if refuse(&host) {
+                                    continue;
+                                }
+                                break None;
+                            }
+                            let connection = if matches!(host.connection_ended(), Ok(true)) {
+                                pairs.end_accepted_host_pair(local_address, peer);
+                                None
+                            } else if let Err(error) = pairs.try_reserve_host_pair() {
+                                drop(topology);
+                                let _ = host.set_linger_zero();
+                                core.release_socket_charge(process_key);
+                                return Err(error);
+                            } else {
+                                Some(pairs.insert_host_pair(local_address, peer, true))
+                            };
+                            drop(topology);
+                            break Some((host, peer, local_address, reuse_address, connection));
+                        }
+                        // The client reset since the accept (Windows reports it here).
+                        Err(Errno::NOTCONN | Errno::CONNRESET | Errno::CONNABORTED) => continue,
+                        Err(error) => error,
+                    }
+                }
                 // Windows reports a client that reset before the accept to it.
                 Err(Errno::INTR | Errno::CONNABORTED | Errno::CONNRESET) => continue,
                 Err(error) => error,
@@ -2120,25 +3583,44 @@ impl SocketEntry<'_> {
                 clear_readiness(self, ReadinessFlags::READ);
                 return Err(BrokerError::WouldBlock);
             }
-            return socket_operation_error_from_errno(error).map(SocketOutcome::Failed);
+            let reported = if core.host_addressed() {
+                host_addressed_error_from_errno(error)
+            } else {
+                socket_operation_error_from_errno(error)
+            };
+            return reported.map(SocketOutcome::Failed);
+        };
+        let Some((host, peer, local_address, reuse_address, host_connection)) = admitted else {
+            core.release_socket_charge(process_key);
+            super::republish_own_readiness(self, self.own() | ReadinessFlags::READ);
+            return Err(BrokerError::WouldBlock);
         };
         // With the last waiting connection taken, READ goes. Windows reports the next one only once
         // the listener is watched again, as an accept that would block does.
-        let id = self.id();
+        let token = if core.host_addressed() {
+            listener_token(self.id())
+        } else {
+            self.id()
+        };
         if let TcpDescriptor::Listener(listener) = &mut self.tcp_state_mut()?.descriptor
             && listener.stream_readable() == Ok(false)
-            && core.poller.modify(listener, id, Interest::Stream).is_ok()
+            && core
+                .poller
+                .modify(listener, token, Interest::Stream)
+                .is_ok()
         {
             clear_readiness(self, ReadinessFlags::READ);
         }
-        let port = self.guest_local_address.map_or(0, |address| address.port());
-        let local_address = SocketAddrV4::new(GUEST_IPV4_ADDRESS, port);
         state.closed = false;
         state.connection_status = SocketConnectionStatus::Connected;
         state.guest_local_address = Some(local_address);
         let tcp = state.tcp_state_mut()?;
         tcp.descriptor = TcpDescriptor::ExternalInet(host);
-        tcp.options = options;
+        tcp.options = TcpOptions {
+            reuse_address,
+            ..options
+        };
+        tcp.host_connection = host_connection;
         core.register(accepted)?;
         accepted.inbox.lock().set_own(ReadinessFlags::WRITE);
         // Adding the socket to the poller reports the data that arrived before.
@@ -2146,7 +3628,7 @@ impl SocketEntry<'_> {
         core.watch_host_socket(host, accepted.id, Interest::Stream)?;
         Ok(SocketOutcome::Completed(AcceptedEndpoints {
             local_address,
-            guest_source_lease: GuestSourceLease::external(guest_visible_client(peer)),
+            guest_source_lease: GuestSourceLease::external(core.guest_client(peer)),
         }))
     }
 
@@ -2158,7 +3640,13 @@ impl SocketEntry<'_> {
             if let Some(address) = self.guest_local_address {
                 topology.tcp.remove_binding(address.port(), id);
             }
-            if let Some(listener) = topology.tcp.listeners.remove(&id) {
+            let listener = topology.tcp.listeners.remove(&id);
+            // Like a native listener, a host-addressed listener stops accepting host clients before
+            // its queued connectors see their resets. So no new client reaches it after them.
+            if self.core().host_addressed() {
+                self.stop_host_addressed_listener(false);
+            }
+            if let Some(listener) = listener {
                 topology.discard_listener_queue(listener.queue);
             }
             self.unlink_guest_endpoint(&mut topology);
@@ -2187,12 +3675,17 @@ impl SocketEntry<'_> {
                 drop(end);
                 core.hook(HookPoint::EndpointClosed(id));
             }
+            TcpDescriptor::Bound(socket) => drop(socket),
             TcpDescriptor::Unrealized => {}
         }
+        // The socket's `HostPortReservation` stays while other shares or leases hold it.
+        tcp.port_share = None;
+        tcp.host_connection = None;
     }
 
     /// Detaches a retiring internal endpoint from its connection, posting a
-    /// reset to the other end if this close loses data.
+    /// reset to the other end if this close loses data. A reset also removes
+    /// the record of the connection's pair of addresses.
     ///
     /// A gracefully closed connector that is still queued stays queued, so
     /// its listener can accept the data it sent; an abortive one is removed.
@@ -2210,6 +3703,7 @@ impl SocketEntry<'_> {
         let Some(link) = topology.tcp.links.remove(&connector_socket_id) else {
             return;
         };
+        let pair = link.pair;
         let peer = if connector_socket_id == self.id() {
             match link.peer {
                 TcpLinkPeer::Queued { listener_id } => {
@@ -2238,6 +3732,7 @@ impl SocketEntry<'_> {
         if tcp.abortive_close || unread {
             inbox.reset_posted = true;
             inbox.republish();
+            topology.tcp.host_addressed_pairs.end_memory_pair(pair);
         }
     }
 }
@@ -2255,6 +3750,7 @@ pub(super) fn status_tcp_socket(
     if query_socket_error && let Some(error) = take_socket_error(socket)? {
         fail_with_taken_error(socket, error)?;
     }
+    adopt_host_local_address(socket);
     let pending_guest_reset = guest_reset_pending(socket)?;
     let status = socket.connection_status;
     let local_address = socket.guest_local_address;
@@ -2288,6 +3784,39 @@ pub(super) fn status_tcp_socket(
         socket.inbox().publish();
     }
     Ok(response)
+}
+
+/// Updates the local address of a host-addressed socket that connected while unbound or bound to
+/// the wildcard address. The new address is the one its host socket connected from.
+///
+/// The update waits until the host reports a port. If the reported IP is still unspecified, as on
+/// a host with no source address for the route, later calls check again.
+fn adopt_host_local_address(socket: &mut SocketEntry<'_>) {
+    if !socket.core().host_addressed()
+        || !socket
+            .guest_local_address
+            .is_some_and(|address| address.ip().is_unspecified())
+    {
+        return;
+    }
+    let observed = socket
+        .tcp_state()
+        .and_then(|tcp| tcp.descriptor.socket())
+        .map(Socket::local_address);
+    if let Ok(Ok(address)) = observed
+        && address.port() != 0
+    {
+        socket.guest_local_address = Some(address);
+    }
+}
+
+/// Converts the error of a host call that fails before a host-addressed connect starts into the
+/// connect's failure. Such a failure leaves the socket as it was.
+fn rejected_from_errno(error: Errno) -> PlatformConnectError {
+    match host_addressed_error_from_errno(error) {
+        Ok(error) => PlatformConnectError::Rejected(error),
+        Err(error) => PlatformConnectError::PeerUnchanged(error),
+    }
 }
 
 fn take_socket_error(socket: &SocketEntry<'_>) -> BrokerResult<Option<Errno>> {
@@ -2370,7 +3899,9 @@ impl super::ProviderCore {
             let descriptor = socket.call(|socket| {
                 Ok(match socket.tcp_state()?.descriptor {
                     TcpDescriptor::Unrealized => &mut counts.0,
-                    TcpDescriptor::ExternalInet(_) | TcpDescriptor::Listener(_) => &mut counts.1,
+                    TcpDescriptor::Bound(_)
+                    | TcpDescriptor::ExternalInet(_)
+                    | TcpDescriptor::Listener(_) => &mut counts.1,
                     TcpDescriptor::Internal(_) => &mut counts.2,
                 })
             });
@@ -2381,7 +3912,8 @@ impl super::ProviderCore {
         counts
     }
 
-    /// Applies host `events` to a TCP socket, as the event thread does.
+    /// Applies host `events` to a TCP socket that is not a host-addressed listener, as the event
+    /// thread does. Unlike the event thread, it does not drop an `ERROR` that is stale.
     pub(super) fn apply_tcp_events(&self, id: u64, events: SocketEvents) {
         let socket = super::read_lock(&self.registry)
             .sockets
@@ -2389,7 +3921,7 @@ impl super::ProviderCore {
             .and_then(std::sync::Weak::upgrade)
             .unwrap();
         socket
-            .call(|socket| handle_socket_event(socket, events))
+            .call(|socket| handle_socket_event(socket, id, events))
             .unwrap();
     }
 

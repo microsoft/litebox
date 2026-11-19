@@ -33,6 +33,8 @@ use super::udp::{
     MAX_UDP_NATIVE_RECEIVE_BUFFER, MAX_UDP_QUEUE_DATAGRAMS_PER_SOURCE,
 };
 
+#[cfg(target_os = "linux")]
+mod host_addressing;
 mod publish;
 mod tcp;
 mod udp;
@@ -167,6 +169,96 @@ fn run_on_thread(operation: impl FnOnce() + Send + 'static) {
         Ok(()) | Err(RecvTimeoutError::Disconnected) => worker.join().unwrap(),
         Err(RecvTimeoutError::Timeout) => panic!("the operation did not finish"),
     }
+}
+
+/// Runs `child` in a network namespace of its own, where it may change the network's addresses,
+/// routes, and settings.
+///
+/// The test runs itself again: a new process under `unshare` runs the test at `path`, under
+/// `socket::tests`, and that process runs `child`. Where unprivileged network namespaces are
+/// unavailable, the test is skipped, except on CI runners, which must provide them.
+#[cfg(target_os = "linux")]
+fn in_network_namespace(path: &str, child: impl FnOnce()) {
+    const CHILD_ENV: &str = "LITEBOX_TEST_NETWORK_NAMESPACE";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        child();
+        return;
+    }
+    let unshare = || {
+        let mut command = std::process::Command::new("unshare");
+        command.args(["--map-root-user", "--net"]);
+        command
+    };
+    if !unshare()
+        .arg("true")
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runner must provide unprivileged network namespaces \
+             (see kernel.apparmor_restrict_unprivileged_userns)"
+        );
+        eprintln!("skipped: no unprivileged network namespace");
+        return;
+    }
+    let output = unshare()
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("socket::tests::{path}"), "--nocapture"])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+/// Whether a new host TCP socket without `SO_REUSEADDR` can bind `address`. It can only if no host
+/// socket holds the port at an overlapping address.
+///
+/// A `TcpListener` would not do: it sets `SO_REUSEADDR`, so it could share the port with a socket
+/// that also sets it and is not listening.
+#[cfg(target_os = "linux")]
+fn host_can_bind(address: SocketAddrV4) -> bool {
+    rustix::net::bind(host_tcp_socket(), &address).is_ok()
+}
+
+/// Whether `/proc/self/net/tcp` lists a TCP connection from `local` to `peer`. A connection that
+/// the host has reset is no longer listed.
+#[cfg(target_os = "linux")]
+fn host_has_tcp_connection(local: SocketAddrV4, peer: SocketAddrV4) -> bool {
+    let entry = |address: SocketAddrV4| {
+        let ip = u32::from_ne_bytes(address.ip().octets());
+        format!("{ip:08X}:{:04X}", address.port())
+    };
+    let wanted = format!(" {} {} ", entry(local), entry(peer));
+    std::fs::read_to_string("/proc/self/net/tcp")
+        .unwrap()
+        .lines()
+        .any(|line| line.contains(&wanted))
+}
+
+/// A new host TCP socket, closed on exec, so that no command a test runs inherits it.
+#[cfg(target_os = "linux")]
+fn host_tcp_socket() -> std::os::fd::OwnedFd {
+    rustix::net::socket_with(
+        rustix::net::AddressFamily::INET,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .unwrap()
+}
+
+/// Runs `ip` with the space-separated `args`.
+#[cfg(target_os = "linux")]
+fn ip(args: &str) {
+    let status = std::process::Command::new("ip")
+        .args(args.split(' '))
+        .status()
+        .unwrap();
+    assert!(status.success(), "ip {args}: {status}");
 }
 
 /// Waits until `condition` holds, failing after [`TEST_TIMEOUT`].

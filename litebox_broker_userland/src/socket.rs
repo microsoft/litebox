@@ -17,14 +17,15 @@
 //! socket's `inbox`.
 //!
 //! Locks are taken in this order: a socket's `state`, then `topology`, then
-//! one leaf (`registry`, `udp_ports`, `published`, `unmirrored`, or any
-//! socket's `inbox`). A thread holds at most one socket's `state`, except that
-//! accept also holds the new socket's. It never takes a `state` while holding
-//! `topology` or a leaf, and never holds two leaves at once. On Windows, a host
-//! accept takes `INHERITABLE` under any of these, so it is innermost: nothing
-//! is taken while holding it. Every readiness publication goes through the
-//! socket's `inbox`, so the published value always combines the socket's own
-//! readiness with what other sockets posted.
+//! one leaf (`registry`, `udp_ports`, `published`, `unmirrored`, a host port
+//! reservation's `state`, or any socket's `inbox`). A thread holds at most
+//! one socket's `state`, except that accept also holds the new socket's. It
+//! never takes a `state` while holding `topology` or a leaf, and never holds
+//! two leaves at once. On Windows, a host accept takes `INHERITABLE` under any
+//! of these, so it is innermost: nothing is taken while holding it. Every
+//! readiness publication goes through the socket's `inbox`, so the published
+//! value always combines the socket's own readiness with what other sockets
+//! posted.
 //!
 //! An internal connection between guest sockets is an in-memory
 //! [`stream`](litebox_broker_core::socket::stream) rather than a host
@@ -33,6 +34,26 @@
 //! lock are innermost: a thread may take them under any other lock, but takes
 //! nothing while holding them, and wakers run only after the stream's lock is
 //! released.
+//!
+//! With [`SocketAddressing::Host`], each guest TCP socket that binds, listens,
+//! or connects has a host socket of its own. The host socket is bound at the
+//! address the guest names, or at a port the host chooses. A guest listener
+//! listens on its host socket, so host clients reach it there.
+//!
+//! A connect to an address where one of these guest listeners listens makes
+//! an in-memory stream, not a host connection. The one exception is a socket
+//! that connects to its own address where policy permits that destination.
+//! That connect, like any permitted connect to an address that no guest
+//! listener serves, goes out through the socket's host socket, as a native
+//! socket's would.
+//!
+//! The ports that in-memory streams name stay bound on the host, as host
+//! connections' ports would. A connector's host socket stays bound at its
+//! port while either end of its stream is open. A listener that stops
+//! listening keeps its host socket bound while any connection it accepted in
+//! memory is open; for a wildcard listener, that holds the port at every host
+//! address. A socket bound at a port the guest named keeps that port until it
+//! closes, as a native socket does.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -50,9 +71,9 @@ use std::time::Duration;
 use litebox_broker_core::readiness::ReadinessRegistration;
 use litebox_broker_core::socket::stream::StreamWaker;
 use litebox_broker_core::socket::{
-    AcceptedPlatformSocket, GuestSocketBinding, GuestSourceLease, HOST_GATEWAY_IPV4_ADDRESS,
-    PlatformConnectError, PlatformDatagramReceive, PlatformSocket, PlatformSocketStatus,
-    PlatformStreamReceive, SocketBindRequest, SocketEgressVerdict, SocketProvider,
+    AcceptedPlatformSocket, GuestSourceLease, HOST_GATEWAY_IPV4_ADDRESS, PlatformConnectError,
+    PlatformDatagramReceive, PlatformSocket, PlatformSocketStatus, PlatformStreamReceive,
+    SocketAddressing, SocketBindRequest, SocketEgressVerdict, SocketProvider,
     is_internal_socket_address,
 };
 use litebox_broker_core::{BrokerError, Ipv4Cidr, ProcessKey, Result as BrokerResult};
@@ -78,9 +99,9 @@ use host::{
     HostWaiter as _, Interest, Poller, Socket, SocketEvents, WAKE_TOKEN, Waiter,
 };
 use tcp::{
-    AcceptedEndpoints, PUBLISHED_EVENT_TOKEN_FLAG, ReceiveOutcome, TcpSocketState, TcpTopology,
-    create_tcp_transport, handle_socket_event, listen_published, status_tcp_socket,
-    tcp_peek_buffer,
+    AcceptedEndpoints, LISTENER_EVENT_TOKEN_FLAG, PUBLISHED_EVENT_TOKEN_FLAG, ReceiveOutcome,
+    TcpSocketState, TcpTopology, create_tcp_transport, handle_socket_event, listen_published,
+    status_tcp_socket, tcp_peek_buffer,
 };
 use udp::{
     ProcessCounters, QueueCounter, UDP_EVENT_TOKEN_FLAG, UdpInbox, UdpPeer, UdpPorts,
@@ -129,12 +150,65 @@ impl UserlandSocketProvider {
         max_sockets_per_process: usize,
         publishing: Publishing,
     ) -> IoResult<Self> {
+        Self::with_addressing(
+            max_sockets,
+            max_sockets_per_process,
+            SocketAddressing::Isolated,
+            publishing,
+        )
+    }
+
+    /// Starts a provider that addresses guest sockets as `addressing` says. Otherwise, it starts as
+    /// [`Self::with_publishing`] does.
+    ///
+    /// With [`SocketAddressing::Host`], guest TCP sockets bind, listen, and connect through host
+    /// sockets, at the host's own addresses and ports. The guest sees the network as if the broker
+    /// ran in a network namespace of the guest's own: the host's addresses, loopback included, are
+    /// the guest's. This mode needs a host that can disconnect a socket in place, and fails on any
+    /// other. `publishing` may then set only `tcp_sources`: the networks whose host clients the
+    /// guest's TCP listeners admit, by the clients' own addresses.
+    ///
+    /// Connections to guest listeners at one of the host's own addresses stay in memory, even if
+    /// the host's routing would send a native connection elsewhere. Their ports stay taken on the
+    /// host while they are open, more conservatively than native connections' ports. A listener
+    /// that stops listening keeps its host socket bound, but not listening, at least until the last
+    /// socket it accepted in memory closes. A wildcard listener thus holds its port on every host
+    /// address while its accepted sockets drain. Meanwhile, another socket can bind the port only
+    /// if it and every socket still sharing the port set `SO_REUSEADDR`.
+    pub fn with_addressing(
+        max_sockets: usize,
+        max_sockets_per_process: usize,
+        addressing: SocketAddressing,
+        publishing: Publishing,
+    ) -> IoResult<Self> {
         if let Some(twice) = crate::publish::duplicate(&publishing.rules) {
             let error = format!("a host endpoint or guest port overlaps an earlier one: {twice}");
             return Err(Error::new(ErrorKind::InvalidInput, error));
         }
+        if addressing == SocketAddressing::Host {
+            if !Socket::SUPPORTS_HOST_ADDRESSING {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "this host does not support host addressing",
+                ));
+            }
+            if !publishing.rules.is_empty()
+                || publishing.listener_ip.is_some()
+                || !publishing.udp_sources.is_empty()
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "host addressing publishes no ports and admits no UDP senders",
+                ));
+            }
+        }
         Ok(Self {
-            core: ProviderCore::start(max_sockets, max_sockets_per_process, publishing)?,
+            core: ProviderCore::start(
+                max_sockets,
+                max_sockets_per_process,
+                addressing,
+                publishing,
+            )?,
         })
     }
 }
@@ -165,6 +239,10 @@ impl SocketProvider for UserlandSocketProvider {
     fn close_process(&self, process_key: ProcessKey) {
         self.core.close_process(process_key);
     }
+
+    fn addressing(&self) -> SocketAddressing {
+        self.core.addressing
+    }
 }
 
 /// Provider-wide state shared by every socket and the event thread.
@@ -177,11 +255,15 @@ struct ProviderCore {
     next_udp_event_token: AtomicU64,
     max_sockets: usize,
     max_sockets_per_process: usize,
+    /// How guest sockets are addressed.
+    addressing: SocketAddressing,
     /// Each published port's rule, and its host socket while no guest socket holds it.
     published: Mutex<Vec<(Publish, Option<Socket>)>>,
     /// Where other guest servers are mirrored, at their own ports, while they serve them.
     published_listener_ip: Option<Ipv4Addr>,
     /// The networks whose clients published and mirrored TCP ports admit, as the guest sees them.
+    /// With [`SocketAddressing::Host`], the networks whose clients the guest's TCP listeners admit,
+    /// by the clients' own addresses.
     tcp_sources: Vec<Ipv4Cidr>,
     /// The networks whose senders published and mirrored UDP ports admit, as the guest sees them.
     udp_sources: Vec<Ipv4Cidr>,
@@ -369,9 +451,36 @@ fn token_set(capacity: usize) -> IoResult<HashSet<u64>> {
 }
 
 impl ProviderCore {
+    /// Whether guest TCP sockets bind, listen, and connect through host sockets, at the host's own
+    /// addresses and ports ([`SocketAddressing::Host`]).
+    fn host_addressed(&self) -> bool {
+        self.addressing == SocketAddressing::Host
+    }
+
+    /// A host client's address as the guest sees it. With host-addressed sockets, that is the
+    /// client's own address; otherwise, [`guest_visible_client`] translates it.
+    fn guest_client(&self, client: SocketAddrV4) -> SocketAddrV4 {
+        if self.host_addressed() {
+            client
+        } else {
+            guest_visible_client(client)
+        }
+    }
+
+    /// Whether one of `sources` contains a host client, at the address that
+    /// [`Self::guest_client`] shows the guest.
+    fn admits(&self, sources: &[Ipv4Cidr], client: SocketAddrV4) -> bool {
+        let client = u32::from(*self.guest_client(client).ip());
+        sources.iter().any(|source| {
+            let host_bits = u32::MAX.checked_shr(source.prefix_length().into());
+            client & !host_bits.unwrap_or(0) == u32::from_be_bytes(source.network().0)
+        })
+    }
+
     fn start(
         max_sockets: usize,
         max_sockets_per_process: usize,
+        addressing: SocketAddressing,
         publishing: Publishing,
     ) -> IoResult<Arc<Self>> {
         let (poller, waiter) = Poller::new()?;
@@ -398,6 +507,7 @@ impl ProviderCore {
             next_udp_event_token: AtomicU64::new(1),
             max_sockets,
             max_sockets_per_process,
+            addressing,
             published: Mutex::new(published),
             published_listener_ip: publishing.listener_ip,
             tcp_sources: publishing.tcp_sources,
@@ -465,7 +575,7 @@ impl ProviderCore {
     fn allocate_socket_id(&self) -> BrokerResult<u64> {
         self.next_socket_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < PUBLISHED_EVENT_TOKEN_FLAG - 1).then_some(id + 1)
+                (id < LISTENER_EVENT_TOKEN_FLAG - 1).then_some(id + 1)
             })
             .map_err(|_| BrokerError::ResourceExhausted)
     }
@@ -479,7 +589,7 @@ impl ProviderCore {
     ) -> BrokerResult<()> {
         self.poller
             .add(socket, token, interest)
-            .map_err(broker_error_from_errno)?;
+            .map_err(poller_error_from_errno)?;
         self.hook(HookPoint::Watched(token));
         Ok(())
     }
@@ -637,7 +747,7 @@ impl ProviderCore {
         let socket = {
             let registry = read_lock(&self.registry);
             let id = if token & UDP_EVENT_TOKEN_FLAG == 0 {
-                Some(token)
+                Some(token & !LISTENER_EVENT_TOKEN_FLAG)
             } else {
                 registry.udp_tokens.get(&token).copied()
             };
@@ -879,7 +989,7 @@ impl UserlandSocket {
             flags.remove(SocketEvents::ERROR);
         }
         if token & UDP_EVENT_TOKEN_FLAG == 0 {
-            if handle_socket_event(&mut socket, flags)? {
+            if handle_socket_event(&mut socket, token, flags)? {
                 return Ok(Dispatch::Polled);
             }
         } else {
@@ -904,10 +1014,11 @@ impl UserlandSocket {
 
 impl PlatformSocket for UserlandSocket {
     fn bind(&self, request: SocketBindRequest) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
-        let SocketBindRequest::Isolated(binding) = request else {
-            return Err(BrokerError::Internal);
-        };
-        self.call(|socket| socket.bind_socket(binding))
+        self.call(|socket| socket.bind_socket(request))
+    }
+
+    fn local_address(&self) -> BrokerResult<Option<SocketAddrV4>> {
+        self.call(|socket| Ok(socket.guest_local_address))
     }
 
     fn listen(&self, backlog: u32) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
@@ -938,12 +1049,14 @@ impl PlatformSocket for UserlandSocket {
         &self,
         address: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
-        _egress: SocketEgressVerdict,
+        egress: SocketEgressVerdict,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         self.call(|socket| {
             Ok(match socket.kind() {
                 SocketKind::Udp => socket.connect_udp_socket(address),
-                SocketKind::Tcp => socket.connect_tcp_destination(address, guest_source_lease),
+                SocketKind::Tcp => {
+                    socket.connect_tcp_destination(address, guest_source_lease, egress)
+                }
             })
         })
         .map_err(PlatformConnectError::PeerIndeterminate)?
@@ -1198,7 +1311,14 @@ impl<'a> SocketEntry<'a> {
     /// The host socket an event `token` of this socket refers to.
     fn event_descriptor(&self, token: u64) -> Option<&Socket> {
         match &self.transport {
-            SocketTransportState::Tcp(tcp) => tcp.descriptor.socket().ok(),
+            // A listener's token never names a connection's host socket. After a failed listen,
+            // the socket may have connected its host socket, which a stale listener event must not
+            // be checked against.
+            SocketTransportState::Tcp(tcp) => tcp
+                .descriptor
+                .socket()
+                .ok()
+                .filter(|_| token & LISTENER_EVENT_TOKEN_FLAG == 0),
             SocketTransportState::Udp(udp) => udp
                 .native_endpoint
                 .as_ref()
@@ -1220,12 +1340,23 @@ impl<'a> SocketEntry<'a> {
         }
     }
 
+    /// Binds the socket as `request` asks: at the address core reserved for it, or, for a
+    /// host-addressed TCP socket, through a host socket of its own at the requested address.
     fn bind_socket(
         &mut self,
-        binding: GuestSocketBinding,
+        request: SocketBindRequest,
     ) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
         let kind = self.kind();
         let already_bound = self.guest_local_address.is_some();
+        let binding = match request {
+            SocketBindRequest::Isolated(binding) if !self.core().host_addressed() => binding,
+            SocketBindRequest::Host(request)
+                if self.core().host_addressed() && kind == SocketKind::Tcp =>
+            {
+                return self.bind_host_addressed_tcp(request.address());
+            }
+            _ => return Err(BrokerError::Internal),
+        };
         let binding_kind = if binding.is_tcp() {
             SocketKind::Tcp
         } else {
@@ -1501,16 +1632,6 @@ fn guest_visible_client(client: SocketAddrV4) -> SocketAddrV4 {
     }
 }
 
-/// Whether a published port admits `client`: whether one of `sources` contains it, as the guest
-/// sees it.
-fn admits(sources: &[Ipv4Cidr], client: SocketAddrV4) -> bool {
-    let client = u32::from(*guest_visible_client(client).ip());
-    sources.iter().any(|source| {
-        let host_bits = u32::MAX.checked_shr(source.prefix_length().into());
-        client & !host_bits.unwrap_or(0) == u32::from_be_bytes(source.network().0)
-    })
-}
-
 fn zeroed_vec(length: usize) -> BrokerResult<Vec<u8>> {
     let mut data = Vec::new();
     data.try_reserve_exact(length)
@@ -1581,7 +1702,32 @@ fn socket_operation_error_from_errno(error: Errno) -> BrokerResult<SocketError> 
     }
 }
 
+/// Maps the error of a host call that a host-addressed socket makes for one of the guest's own
+/// socket operations. A host denial ([`host::HostErrno::is_denial`]) denies the guest's operation,
+/// so it maps to `SocketError::PolicyDenied`, the only socket error that reports a denial.
+fn host_addressed_error_from_errno(error: Errno) -> BrokerResult<SocketError> {
+    if error.is_denial() {
+        Ok(SocketError::PolicyDenied)
+    } else {
+        socket_operation_error_from_errno(error)
+    }
+}
+
+/// Maps the error of a host socket call that no socket error reports. A host denial
+/// ([`host::HostErrno::is_denial`]) maps to [`BrokerError::PolicyDenied`]: it reflects the host's
+/// policy, not an internal error of the broker.
 fn broker_error_from_errno(error: Errno) -> BrokerError {
+    if error.is_denial() {
+        return BrokerError::PolicyDenied;
+    }
+    error
+        .broker_resource_error()
+        .unwrap_or(BrokerError::Internal)
+}
+
+/// Maps the error of a poller call. Unlike [`broker_error_from_errno`], it never reports a denial:
+/// the poller only watches the broker's own sockets, so its errors do not come from host policy.
+fn poller_error_from_errno(error: Errno) -> BrokerError {
     error
         .broker_resource_error()
         .unwrap_or(BrokerError::Internal)

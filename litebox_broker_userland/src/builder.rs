@@ -15,7 +15,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use litebox_broker_core::socket::SocketProvider;
+use litebox_broker_core::socket::{SocketAddressing, SocketProvider};
 use litebox_broker_core::vsock_socket::VsockProvider;
 use litebox_broker_core::{BrokerCore, BrokerCoreLimits, BrokerError, PolicyEngine};
 
@@ -80,6 +80,7 @@ pub struct BrokerCoreBuilder {
     policy: PolicyEngine,
     limits: BrokerCoreLimits,
     vsock: Option<Arc<dyn VsockProvider>>,
+    addressing: SocketAddressing,
     publishing: Publishing,
 }
 
@@ -92,6 +93,7 @@ impl BrokerCoreBuilder {
             policy,
             limits: BrokerCoreLimits::DEFAULT,
             vsock: None,
+            addressing: SocketAddressing::Isolated,
             publishing: Publishing::default(),
         }
     }
@@ -100,6 +102,15 @@ impl BrokerCoreBuilder {
     #[must_use]
     pub fn with_publishing(mut self, publishing: Publishing) -> Self {
         self.publishing = publishing;
+        self
+    }
+
+    /// Sets how guest sockets are addressed, as
+    /// [`UserlandSocketProvider::with_addressing`](crate::socket::UserlandSocketProvider::with_addressing)
+    /// describes.
+    #[must_use]
+    pub fn with_addressing(mut self, addressing: SocketAddressing) -> Self {
+        self.addressing = addressing;
         self
     }
 
@@ -132,7 +143,8 @@ impl BrokerCoreBuilder {
             litebox_platform::sync::init_lock_tracing(&LOCK_TRACING_PLATFORM);
         }
 
-        let socket_provider = platform_socket_provider(&self.limits, self.publishing)?;
+        let socket_provider =
+            platform_socket_provider(&self.limits, self.addressing, self.publishing)?;
         Ok(BrokerCore::new(
             self.policy,
             self.limits,
@@ -148,25 +160,31 @@ impl BrokerCoreBuilder {
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 fn platform_socket_provider(
     limits: &BrokerCoreLimits,
+    addressing: SocketAddressing,
     publishing: Publishing,
 ) -> Result<Arc<dyn SocketProvider>, BrokerBuildError> {
-    let provider = crate::socket::UserlandSocketProvider::with_publishing(
+    let provider = crate::socket::UserlandSocketProvider::with_addressing(
         limits.max_sockets,
         limits.max_sockets_per_process,
+        addressing,
         publishing,
     )?;
     Ok(Arc::new(provider))
 }
 
-// The `Result` return type is infallible on this cfg branch, but it must
-// match the fallible branch above since callers are not cfg-gated
-// themselves.
 #[cfg(not(any(target_os = "linux", all(windows, target_arch = "x86_64"))))]
-#[allow(clippy::unnecessary_wraps)]
 fn platform_socket_provider(
     _limits: &BrokerCoreLimits,
+    addressing: SocketAddressing,
     _publishing: Publishing,
 ) -> Result<Arc<dyn SocketProvider>, BrokerBuildError> {
+    if addressing == SocketAddressing::Host {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this host does not support host addressing",
+        )
+        .into());
+    }
     Ok(Arc::new(
         litebox_broker_core::socket::UnsupportedSocketProvider,
     ))

@@ -34,9 +34,9 @@ use super::host::{
 };
 use super::{
     PlatformSocketStatus, ProviderCore, ReceiveFromOutcome, SocketEntry, SocketInbox, Topology,
-    admits, broker_error_from_errno, guest_visible_client, local_socket_address, lock, read_lock,
-    republish_own_readiness, set_own_readiness, socket_error_from_errno,
-    socket_operation_error_from_errno, write_lock, zeroed_vec,
+    broker_error_from_errno, guest_visible_client, local_socket_address, lock,
+    poller_error_from_errno, read_lock, republish_own_readiness, set_own_readiness,
+    socket_error_from_errno, socket_operation_error_from_errno, write_lock, zeroed_vec,
 };
 use crate::publish::Protocol;
 
@@ -1166,9 +1166,10 @@ impl SocketEntry<'_> {
         authorize_reply: bool,
     ) -> BrokerResult<SocketOutcome<usize>> {
         // A published endpoint accepts its admitted senders, and needs reply peers only for others.
+        let core = self.core();
         let added_peer = authorize_reply
             && (self.udp_state()?.inbound().is_none()
-                || !admits(&self.core().udp_sources, external_destination))
+                || !core.admits(&core.udp_sources, external_destination))
             && match self.reserve_udp_external_peer(external_destination)? {
                 SocketOutcome::Completed(added) => added,
                 SocketOutcome::Failed(error) => return Ok(SocketOutcome::Failed(error)),
@@ -1553,7 +1554,7 @@ impl SocketEntry<'_> {
         let interest = udp_rearm_interest(read_shutdown, endpoint.readable, endpoint.write_blocked);
         core.poller
             .modify(&mut endpoint.socket, endpoint.event_token, interest)
-            .map_err(broker_error_from_errno)
+            .map_err(poller_error_from_errno)
     }
 
     pub(super) fn rearm_udp_endpoint_if_needed(&mut self) -> BrokerResult<()> {
@@ -1608,7 +1609,7 @@ impl SocketEntry<'_> {
             let source = guest_visible_client(host_source);
             let accepted = host_socket_destination(source) == host_source
                 && normalize_socket_destination(source) == Ok(source)
-                && admits(&self.core().udp_sources, host_source);
+                && self.core().admits(&self.core().udp_sources, host_source);
             return Ok(accepted.then_some(source));
         }
         Ok(match udp.peer {

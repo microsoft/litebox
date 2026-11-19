@@ -1926,6 +1926,27 @@ fn test_runner_broker_udp_namespace_delivers_after_sender_close() {
     broker.join();
 }
 
+/// Runs `tcp_broker_host_network.c` on a userland broker with `--network host`, where the guest's
+/// TCP sockets use real host ports. The test passes a port that a host listener holds, which the
+/// guest must fail to bind.
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_sockets_are_bound_by_the_host_on_a_host_network_broker() {
+    let name = "tcp_broker_host_network";
+    let target = common::compile("./tests/tcp_broker_host_network.c", name, true, false);
+    let taken = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let output = Runner::new(&target, name)
+        .arg(taken.local_addr().unwrap().port().to_string())
+        .broker_arg("--network")
+        .broker_arg("host")
+        // Permit every loopback port, so that the connect after the guest listener closes is
+        // refused by the host, not denied by policy.
+        .broker_arg("--allow-tcp-destination")
+        .broker_arg("127.0.0.1/32:1-65535")
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("tcp broker host network ok"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn test_runner_broker_tcp_server_with_rewriter() {
@@ -2830,6 +2851,28 @@ fn test_broker_with_curl() {
     ignore = "x18-virtualized libcrypto.so.3 fails to load (failed to map segment)"
 )]
 fn test_managed_egress_proxy_with_curl() {
+    managed_egress_proxy_with_curl("managed_egress_proxy_curl", &[]);
+}
+
+/// Like [`test_managed_egress_proxy_with_curl`], but on a broker with `--network host`. The guest
+/// shares the host's loopback, so it reaches the proxy there.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(
+    all(target_arch = "aarch64", feature = "aarch64_virtualize_x18"),
+    ignore = "x18-virtualized libcrypto.so.3 fails to load (failed to map segment)"
+)]
+fn test_managed_egress_proxy_with_curl_on_a_host_network_broker() {
+    managed_egress_proxy_with_curl(
+        "managed_egress_proxy_curl_host_network",
+        &["--network", "host"],
+    );
+}
+
+/// Runs curl through the managed egress proxy of a broker started with `broker_args`. `name` is the
+/// run's unique name.
+#[cfg(target_os = "linux")]
+fn managed_egress_proxy_with_curl(name: &str, broker_args: &[&str]) {
     const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
     let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
@@ -2848,7 +2891,10 @@ fn test_managed_egress_proxy_with_curl() {
     );
 
     let curl_path = run_which("curl");
-    let mut runner = Runner::new(&curl_path, "managed_egress_proxy_curl");
+    let mut runner = Runner::new(&curl_path, name);
+    for arg in broker_args {
+        runner.broker_arg(arg);
+    }
     runner
         .allow_proxy_host("bing.com:443")
         .env("HTTPS_PROXY=http://wrong.example:8080")
