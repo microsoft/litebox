@@ -36,13 +36,19 @@ use tar_core::builder::EntryBuilder;
 
 use super::super::{StateDir, program};
 use super::guardian::LISTENER_FD;
-use crate::rootfs::{append, finish};
+use crate::rootfs::{GUEST_ID, append, finish};
 use crate::spec::{Bind, Egress, Plan};
 use crate::{Result, Vmm, internal, invalid, unsupported};
 
 /// The kernel's line once its vsock device runs, which connections wait for (see
 /// `litebox_runner_vm_kernel`'s `devices::VSOCK_STARTED`).
 pub const VSOCK_STARTED: &str = "[litebox] vsock device started";
+
+/// The VM kernel's command line: the guest service runs as guest root, which may create the
+/// containers' PID namespaces.
+fn kernel_command_line() -> String {
+    format!("litebox.log=info litebox.guest_uid={GUEST_ID} litebox.guest_gid={GUEST_ID}")
+}
 
 /// The installed names of the VM's kernel, its Linux runner and the virtio-fs daemon.
 const KERNEL: &str = "litebox_runner_vm_kernel";

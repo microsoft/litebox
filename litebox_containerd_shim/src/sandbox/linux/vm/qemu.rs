@@ -50,7 +50,8 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         .arg(&vm.kernel)
         .arg("-initrd")
         .arg(vm.state.payload())
-        .args(["-append", "litebox.log=info"])
+        .arg("-append")
+        .arg(super::kernel_command_line())
         .args(["-serial", "stdio", "-display", "none", "-no-reboot"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         // The console, on QEMU's stderr.

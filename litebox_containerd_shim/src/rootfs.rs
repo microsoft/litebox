@@ -25,8 +25,10 @@ use self::directory::Directory;
 use crate::spec::{Bind, SERVED_PATHS};
 use crate::{Result, internal, invalid, unsupported};
 
-/// The guest user and group, which own everything in the archive.
-pub const GUEST_ID: u32 = 1000;
+/// The guest user and group, guest root, which own everything in the archive. The guest service
+/// runs as guest root to create the containers' PID namespaces, and so, until it can switch to the
+/// OCI user, does every container process (see [`crate::spec::process`]).
+pub const GUEST_ID: u16 = 0;
 /// Where the archive holds the guest service, the broker's root process.
 pub const GUEST_SERVICE_PATH: &str = "/.litebox/guest-service";
 /// A directory the shim creates, with the mode runc's `MkdirAll` gives it.
@@ -178,7 +180,8 @@ fn add(
         String::from_utf8(name).ok()
     };
     let node = match header.entry_type() {
-        // The unprivileged guest user needs to traverse directories owned by root in the image.
+        // LiteBox holds the guest user to the owner bits, even as root: it traverses every
+        // directory.
         tar::EntryType::Directory => Ok(Node::Directory { mode: mode | 0o700 }),
         tar::EntryType::Regular | tar::EntryType::Continuous => {
             let (offset, size) = (entry.raw_file_position(), entry.size());
@@ -759,7 +762,7 @@ mod tests {
     fn entries(data: &[u8]) -> Vec<Entry> {
         let (mut parser, mut offset, mut entries) = (Parser::new(Limits::default()), 0, Vec::new());
         while let ParseEvent::Entry { consumed, entry } = parser.parse(&data[offset..]).unwrap() {
-            assert_eq!((entry.uid, entry.gid), (1000, 1000));
+            assert_eq!((entry.uid, entry.gid), (0, 0));
             let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
             let target = entry.link_target.as_deref().map(text);
             let content = &data[offset + consumed..][..usize::try_from(entry.size).unwrap()];
@@ -778,7 +781,7 @@ mod tests {
         let passwd = b"root:x:0:0::/root:/bin/sh\n";
         let image_entries = [
             entry("./", Directory, 0o755, b""),
-            // The guest user stands in for root (see `add`).
+            // The guest user traverses every directory (see `add`).
             entry("./usr/", Directory, 0o500, b""),
             entry("./usr/bin/tool", Regular, 0o755, b"tool"),
             link("bin", Symlink, "usr/bin"),

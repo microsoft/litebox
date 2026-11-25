@@ -287,10 +287,17 @@ impl RunnerCompletion {
         self.result
     }
 
+    /// The guest's exit status as the runner's host exit gives it, if the guest didn't report one.
     pub(crate) fn process_exit_status(&self) -> ProcessExitStatus {
         if let Some(signal) = self.runner_signal {
             ProcessExitStatus::Signaled {
                 signal: signal.cast_unsigned(),
+            }
+        } else if self.broker_termination {
+            // As Linux kills the rest of an ended PID namespace, whatever the exit code that the
+            // host gives a terminated runner (Windows's `TerminateProcess` gives 1).
+            ProcessExitStatus::Signaled {
+                signal: LINUX_SIGKILL.cast_unsigned(),
             }
         } else if let Some(code) = self.runner_exit_code {
             ProcessExitStatus::Exited {
@@ -601,7 +608,7 @@ fn runner_exit_signal(_status: ExitStatus) -> Option<i32> {
     None
 }
 
-#[cfg(target_os = "linux")]
+/// The guest's `SIGKILL`, and the host's on Linux.
 const LINUX_SIGKILL: i32 = 9;
 
 #[cfg(target_os = "linux")]
@@ -695,10 +702,36 @@ fn wait_for_runner_exit(runner: &Arc<Mutex<RunnerProcess>>) -> IoResult<RunnerEx
 
 #[cfg(test)]
 mod tests {
+    use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
+
+    use super::{LINUX_SIGKILL, RunnerCompletion};
+
     #[cfg(target_os = "linux")]
     use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool, mpsc};
     #[cfg(target_os = "linux")]
     use std::time::Duration;
+
+    /// A runner that ended with `exit_code`, terminated by the broker or not.
+    fn completion(exit_code: i32, broker_termination: bool) -> RunnerCompletion {
+        RunnerCompletion {
+            result: Err(std::io::Error::other("unused")),
+            abnormal: false,
+            runner_signal: None,
+            runner_exit_code: Some(exit_code),
+            cpu_time: CpuTime::default(),
+            broker_termination,
+        }
+    }
+
+    #[test]
+    fn a_runner_the_broker_terminates_ends_its_guest_with_sigkill() {
+        let killed = ProcessExitStatus::Signaled {
+            signal: LINUX_SIGKILL.cast_unsigned(),
+        };
+        assert_eq!(completion(1, true).process_exit_status(), killed);
+        let exited = ProcessExitStatus::Exited { code: 1 };
+        assert_eq!(completion(1, false).process_exit_status(), exited);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

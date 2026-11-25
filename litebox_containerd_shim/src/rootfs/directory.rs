@@ -86,9 +86,9 @@ fn scan_at(nodes: &mut BTreeMap<String, Node>, path: &str, directory: &OwnedFd) 
         };
         match FileType::from_raw_mode(status.st_mode) {
             FileType::Directory => {
-                // The guest user owns everything and stands in for the image's root, which runc
-                // does not hold to the owner bits: RHEL-family images ship `/root` 0550 and
-                // `/usr/bin` 0555.
+                // The guest user owns everything, and LiteBox holds it to the owner bits, even as
+                // root, which Linux does not: RHEL-family images ship `/root` 0550 and `/usr/bin`
+                // 0555.
                 let mode = (status.st_mode & 0o777) | 0o700;
                 nodes.insert(child, Node::Directory { mode });
                 subdirectories.push(name.to_owned());
@@ -196,7 +196,7 @@ mod tests {
         let data = std::fs::read(&archive).unwrap();
         let (mut parser, mut offset, mut entries) = (Parser::new(Limits::default()), 0, Vec::new());
         while let ParseEvent::Entry { consumed, entry } = parser.parse(&data[offset..]).unwrap() {
-            assert_eq!((entry.uid, entry.gid), (1000, 1000));
+            assert_eq!((entry.uid, entry.gid), (0, 0));
             let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
             let target = entry.link_target.as_deref().map(text);
             let content = &data[offset + consumed..][..usize::try_from(entry.size).unwrap()];

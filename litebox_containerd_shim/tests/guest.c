@@ -53,9 +53,10 @@ static void on_resize(int signal) {
     if (write(1, message, (size_t)length)) {}
 }
 
-// Reports SIGINT, SIGWINCH and SIGTERM (then exits 7), and describes its terminal, if any.
+// Reports SIGHUP, SIGINT, SIGWINCH and SIGTERM (then exits 7), and describes its terminal, if any.
 static int signals(void) {
     struct sigaction action = {.sa_handler = on_signal, .sa_flags = SA_RESTART};
+    sigaction(SIGHUP, &action, NULL);
     sigaction(SIGINT, &action, NULL);
     sigaction(SIGTERM, &action, NULL);
     action.sa_handler = on_resize;
@@ -76,7 +77,8 @@ int main(int argc, char **argv) {
         return argc > 2 ? atoi(argv[2]) : 0;
     }
     if (strcmp(mode, "cat") == 0) return cat();
-    // Tries to kill the guest service, then waits for signals.
+    // Tries to kill process 1 (the container's init in its PID namespace, which drops signals it
+    // has no handler for, or else the guest service), then waits for signals.
     if (strcmp(mode, "kill-service") == 0) {
         int sent = kill(1, SIGTERM) == 0 && kill(1, SIGINT) == 0 && kill(1, SIGHUP) == 0 &&
                    kill(1, SIGKILL) == 0;
@@ -85,6 +87,16 @@ int main(int argc, char **argv) {
         for (;;) pause();
     }
     if (strcmp(mode, "signals") == 0) return signals();
+    // Sends the signal argv[3] to the process argv[2], as its PID namespace numbers it.
+    if (strcmp(mode, "kill") == 0 && argc > 3) return kill(atoi(argv[2]), atoi(argv[3])) != 0;
+    // Prints its PID and its parent's, as its PID namespace numbers them; then exits with
+    // argv[2], or waits for signals.
+    if (strcmp(mode, "pid") == 0) {
+        printf("pid=%d ppid=%d\n", (int)getpid(), (int)getppid());
+        fflush(stdout);
+        if (argc > 2) return atoi(argv[2]);
+        for (;;) pause();
+    }
     // Forks a child that outlives this process, then waits for signals.
     if (strcmp(mode, "family") == 0) {
         if (fork() == 0) {

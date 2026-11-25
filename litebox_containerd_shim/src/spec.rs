@@ -44,7 +44,7 @@ pub struct Plan {
     /// Relative to the bundle unless absolute.
     pub root: PathBuf,
     pub process: Process,
-    /// The user, which selects only `HOME` for now: every guest process runs as the guest user.
+    /// The user, which selects only `HOME` for now: every guest process runs as guest root.
     pub uid: u32,
     pub binds: Vec<Bind>,
     pub egress: Egress,
@@ -427,7 +427,8 @@ pub fn process(process: &oci_spec::runtime::Process, terminal: bool) -> Result<(
         columns: size.map_or(0, |size| u32::try_from(size.width()).unwrap_or(u32::MAX)),
         ..Default::default()
     };
-    // TODO: run processes as this user once LiteBox supports `setuid`.
+    // TODO: run processes as this user rather than as guest root (see `GUEST_ID`), once the broker
+    // enforces guest credentials and the Linux shim's `setuid` changes them.
     Ok((guest, process.user().uid()))
 }
 

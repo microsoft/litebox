@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use tokio::sync::{oneshot, watch};
 use ttrpc::Code;
 use ttrpc::r#async::TtrpcContext;
 
-use crate::process::{self, ChildStdio, ExitStatus, Streams, status};
+use crate::process::{self, ChildStdio, ExitStatus, PidNamespace, Spawned, Streams, status};
 
 /// How long the end of the container may take to kill and reap every other guest process.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,6 +68,8 @@ impl Exit {
 /// A process of the container, by its exec ID.
 struct Entry {
     pid: Option<libc::pid_t>,
+    /// Names the process, once spawned, even once its pid names another.
+    pidfd: Option<OwnedFd>,
     /// The init process and its stdio, until it starts.
     pending: Option<(Process, ChildStdio)>,
     terminal: bool,
@@ -87,6 +90,7 @@ impl Entry {
         };
         Ok(Self {
             pid: None,
+            pidfd: None,
             pending: None,
             terminal,
             stdin: streams.stdin.map(watch).transpose()?,
@@ -167,9 +171,10 @@ pub struct Service {
 
 type Launch = Box<dyn FnOnce(&Shared) + Send>;
 
-#[derive(Default)]
 struct Shared {
     table: Mutex<Table>,
+    /// The PID namespace of a container's init process.
+    container_namespace: PidNamespace<'static>,
     /// Held by a launch from its checks to its pid's registration, and by the reaper from its
     /// lookup of a pid to the exit's record: the reaper finds every launched process, and the end
     /// of the container kills none before its `execve`, which would pass for started. Taken
@@ -178,8 +183,16 @@ struct Shared {
 }
 
 impl Service {
-    pub fn new(runtime: tokio::runtime::Handle) -> io::Result<Self> {
-        let shared = Arc::<Shared>::default();
+    /// Gives each container's init process `container_namespace`.
+    pub fn new(
+        runtime: tokio::runtime::Handle,
+        container_namespace: PidNamespace<'static>,
+    ) -> io::Result<Self> {
+        let shared = Arc::new(Shared {
+            table: Mutex::default(),
+            container_namespace,
+            launching: Mutex::default(),
+        });
         let (launches, queue) = mpsc::channel::<Launch>();
         let state = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -310,7 +323,7 @@ impl Shared {
 
     /// Kills and reaps every other guest process, as the container `container_id` ends with its
     /// init process. Kills again after each reap, since a kill may miss a child forked meanwhile.
-    // TODO: kill only the container's processes once it has a PID namespace.
+    // TODO: rely on the end of the container's PID namespace once containers run together.
     fn end_container(&self, container_id: &str) {
         if let Ok(container) = self.lock().container(container_id) {
             container.ended = true;
@@ -345,12 +358,15 @@ impl Shared {
         child: &ChildStdio,
     ) -> ttrpc::Result<()> {
         let _launching = self.launching();
-        let spawned = process::spawn(process, child);
+        let spawned = process::spawn(process, child, self.container_namespace);
         let mut table = self.lock();
         let container = table.container(container_id)?;
         let init = container.get("")?;
         match spawned {
-            Ok(pid) => init.pid = Some(pid),
+            Ok(Spawned { pid, pidfd }) => {
+                init.pid = Some(pid);
+                init.pidfd = Some(pidfd);
+            }
             Err(error) => {
                 init.exit.set(ExitStatus::Exited { code: 127 });
                 // No process opened the terminal, so its manager would never report the end.
@@ -376,9 +392,26 @@ impl Shared {
         let (streams, child) = Streams::new(process)?;
         let mut entry = Entry::new(streams, process.terminal)?;
         let _launching = self.launching();
-        // The container may have ended since the request's check.
-        self.lock().container(container_id)?.check_exec(&exec_id)?;
-        entry.pid = Some(process::spawn(process, &child)?);
+        let init = {
+            let mut table = self.lock();
+            let container = table.container(container_id)?;
+            // The container may have ended since the request's check.
+            container.check_exec(&exec_id)?;
+            // Into the init's PID namespace, if it has one of its own.
+            match self.container_namespace {
+                PidNamespace::New => (container.get("")?.pidfd.as_ref())
+                    .map(OwnedFd::try_clone)
+                    .transpose()
+                    .map_err(|error| status(Code::INTERNAL, format!("dup: {error}")))?,
+                _ => None,
+            }
+        };
+        let namespace = init
+            .as_ref()
+            .map_or(PidNamespace::Shared, |init| PidNamespace::Of(init.as_fd()));
+        let Spawned { pid, pidfd } = process::spawn(process, &child, namespace)?;
+        entry.pid = Some(pid);
+        entry.pidfd = Some(pidfd);
         let mut table = self.lock();
         table
             .container(container_id)?
@@ -489,12 +522,16 @@ impl GuestService for Service {
             .map_err(|_| status(Code::INVALID_ARGUMENT, "bad signal"))?;
         let mut table = self.lock();
         let entry = table.get(&request.container_id, &request.exec_id)?;
-        let (Some(pid), None) = (entry.pid, entry.exit.get()) else {
+        let (Some(pidfd), None) = (&entry.pidfd, entry.exit.get()) else {
             return Err(status(Code::NOT_FOUND, "the process is not running"));
         };
-        // TODO: only the container's processes once it has a PID namespace.
-        let pid = if request.all { -1 } else { pid };
-        match process::kill(pid, signal) {
+        // TODO: only the container's processes once containers run together.
+        let sent = if request.all {
+            process::kill(-1, signal)
+        } else {
+            process::signal(pidfd, signal)
+        };
+        match sent {
             Err(error) if error.raw_os_error() != Some(libc::ESRCH) => {
                 Err(status(Code::INTERNAL, format!("kill: {error}")))
             }
@@ -657,6 +694,7 @@ mod tests {
 
     use super::Service;
     use crate::process::ExitStatus;
+    use crate::process::PidNamespace;
 
     const CONTAINER: &str = "c";
 
@@ -776,7 +814,9 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let service = Service::new(tokio::runtime::Handle::current()).unwrap();
+            // Not root: the containers share the guest service's PID namespace.
+            let namespace = PidNamespace::Shared;
+            let service = Service::new(tokio::runtime::Handle::current(), namespace).unwrap();
             let mut server = Server::new()
                 .bind(&address)
                 .unwrap()
