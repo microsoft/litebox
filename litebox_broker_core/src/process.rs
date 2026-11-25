@@ -3387,18 +3387,16 @@ impl BrokerProcess {
     /// Destruction happens after releasing the process-wide reference-table
     /// lock, so an object may safely release platform resources.
     pub fn close_object_reference(&self, handle: ObjectHandle) -> Result<()> {
-        let reference = self.remove_object_reference(handle, false)?;
-        drop(reference);
-        Ok(())
+        self.remove_object_reference(handle, false)
     }
 
     /// Infallible because the caller has already freed the descriptor number, as Linux close does.
     /// The handle may already be gone if the process is concurrently releasing its references.
     pub(crate) fn close_fd_handle(&self, handle: ObjectHandle) {
-        drop(self.remove_object_reference(handle, true));
+        let _ = self.remove_object_reference(handle, true);
     }
 
-    fn remove_object_reference(&self, handle: ObjectHandle, fd: bool) -> Result<ObjectReference> {
+    fn remove_object_reference(&self, handle: ObjectHandle, fd: bool) -> Result<()> {
         let mut process_references = self.references.lock();
         let reference_handles = &mut process_references.handles;
         let mut references = self.core.references.write();
@@ -3447,7 +3445,15 @@ impl BrokerProcess {
             }
             return Err(error);
         }
-        Ok(reference)
+        drop(references);
+        drop(process_references);
+        let unix_socket = matches!(&*reference.object.read(), ObjectEntry::UnixSocket(_));
+        if unix_socket {
+            let object = Arc::clone(&reference.object);
+            drop(reference);
+            self.core.unix_sockets.release_reference(object);
+        }
+        Ok(())
     }
 
     /// Cleans up this process, optionally releasing its numeric IDs for reuse.
@@ -3576,6 +3582,8 @@ impl BrokerProcess {
         // never used it) or joined another process's: either stays charged to its creator.
         let children_namespace = self.children_namespace.lock().take();
         drop(children_namespace);
+        // Messages may now be all that reach Unix sockets this process held.
+        self.core.unix_sockets.collect_all_garbage();
         invariant_fault
     }
 
