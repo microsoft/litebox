@@ -68,7 +68,9 @@ impl Drop for FdReference {
     fn drop(&mut self) {
         if let Some(core) = self.core.upgrade() {
             let reference = core.references.write().remove(&self.handle);
-            drop(reference);
+            if let Some(reference) = reference {
+                core.unix_sockets.release_reference(reference.object);
+            }
         }
         self.charged.fetch_sub(1, Ordering::Relaxed);
     }
@@ -107,6 +109,8 @@ pub(crate) struct OpenFile {
     pub(crate) unix_send: Option<crate::unix_socket::Carrying>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
+    // Declared after `object`, so it sees the object's reference released.
+    pub(crate) unix_release: Option<crate::unix_socket::ReleaseCheck>,
 }
 
 impl OpenFile {
@@ -653,6 +657,7 @@ impl BrokerTask<'_> {
             pipe_write_remaining: None,
             unix_send: None,
             _readiness: readiness.or_else(|| reference.readiness.clone()),
+            unix_release: None,
         })
     }
 

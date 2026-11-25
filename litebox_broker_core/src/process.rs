@@ -3804,7 +3804,7 @@ impl BrokerProcess {
         if let Some(open) = pending {
             open.cancel();
         }
-        drop(reference);
+        self.core.unix_sockets.release_reference(reference.object);
         Ok(())
     }
 
@@ -3991,6 +3991,8 @@ impl BrokerProcess {
         // never used it) or joined another process's: either stays charged to its creator.
         let children_namespace = self.children_namespace.lock().take();
         drop(children_namespace);
+        // Messages may now be all that reach Unix sockets this process held.
+        self.core.unix_sockets.collect_all_garbage();
         invariant_fault
     }
 
