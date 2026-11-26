@@ -3554,13 +3554,13 @@ pub enum SyscallRequest {
     Readlink {
         pathname: UserPtr<c_char>,
         buf: UserPtrMut<u8>,
-        bufsiz: usize,
+        bufsiz: i32,
     },
     Readlinkat {
         dirfd: i32,
         pathname: UserPtr<c_char>,
         buf: UserPtrMut<u8>,
-        bufsiz: usize,
+        bufsiz: i32,
     },
     Openat {
         dirfd: i32,

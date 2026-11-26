@@ -500,6 +500,26 @@ fn interactive_shell_runs_commands_in_foreground_groups() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_self_exe_survives_fork_and_exec() {
+    for (name, is_static) in [
+        ("proc_self_exe_static", true),
+        ("proc_self_exe_dynamic", false),
+    ] {
+        let parent = common::compile("./tests/proc_self_exe.c", name, is_static, false);
+        // The checks encode Linux's behavior, so they pass natively too.
+        if let Some(mut native) = Native::new(&parent) {
+            let native = native.output();
+            assert!(native.contains("proc-self-exe: OK"), "{native}");
+        }
+        let mut runner = Runner::new(&parent, name);
+        runner.allow_process_duplication();
+        let output = String::from_utf8(runner.output()).unwrap();
+        assert!(output.contains("proc-self-exe: OK"), "{output}");
+    }
+}
+
 /// Checks vector state and pointer authentication across `fork` and `vfork`.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 #[test]
@@ -2250,7 +2270,6 @@ fn run_python(args: &[&str]) -> String {
 fn python_runner() -> Runner {
     const ROOTFS_NAME: &str = "python_rewriter";
     let python_path = run_which("python3");
-    let python_guest_dir = python_path.parent().unwrap().to_str().unwrap().to_string();
 
     let is_optional_package_path = |path: &Path| {
         path.components().any(|component| {
@@ -2346,9 +2365,6 @@ fn python_runner() -> Runner {
     runner.envs([
         &format!("PYTHONHOME={python_home}"),
         &format!("PYTHONPATH={python_lib_paths_str}"),
-        // LiteBox does not provide /proc/self/exe yet; give glibc a fallback
-        // origin for DT_NEEDED entries like $ORIGIN/../lib/libpython*.so.
-        &format!("LD_ORIGIN_PATH={python_guest_dir}"),
         // LiteBox does not support timestamp yet, so pre-compiled .pyc files are not usable.
         // Avoid creating .pyc files as tar filesystem is read-only.
         "PYTHONDONTWRITEBYTECODE=1",

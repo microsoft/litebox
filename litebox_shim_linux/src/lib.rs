@@ -901,6 +901,28 @@ impl ToSyscallResult for Result<u32, Errno> {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
+    /// Handle syscalls `readlink` and `readlinkat`, copying the target into the guest's `buf`.
+    fn readlink_to_user(
+        &self,
+        dirfd: i32,
+        pathname: UserPtr<core::ffi::c_char>,
+        buf: UserPtrMut<u8>,
+        bufsiz: i32,
+    ) -> Result<usize, Errno> {
+        // Like Linux, which checks the size before the path.
+        let bufsiz = usize::try_from(bufsiz)
+            .ok()
+            .filter(|&size| size > 0)
+            .ok_or(Errno::EINVAL)?;
+        let path = pathname.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+        let path = path.to_str().map_err(|_| Errno::EINVAL)?;
+        let mut kernel_buf = vec![0u8; bufsiz.min(MAX_KERNEL_BUF_SIZE)];
+        let size = self.sys_readlinkat(dirfd, path, &mut kernel_buf)?;
+        buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
+            .ok_or(Errno::EFAULT)?;
+        Ok(size)
+    }
+
     /// Handle Linux syscalls and dispatch them to LiteBox implementations.
     ///
     /// # Panics
@@ -1429,17 +1451,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 pathname,
                 buf,
                 bufsiz,
-            } => pathname
-                .to_cstring::<Platform>()
-                .map_or(Err(Errno::EFAULT), |path| {
-                    let mut kernel_buf = vec![0u8; bufsiz.min(MAX_KERNEL_BUF_SIZE)];
-                    let path = path.to_str().map_err(|_| Errno::EINVAL)?;
-                    self.sys_readlink(path, &mut kernel_buf).and_then(|size| {
-                        buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
-                            .map(|()| size)
-                            .ok_or(Errno::EFAULT)
-                    })
-                }),
+            } => self.readlink_to_user(litebox_common_linux::AT_FDCWD, pathname, buf, bufsiz),
             SyscallRequest::Poll { fds, nfds, timeout } => self.sys_poll(fds, nfds, timeout),
             SyscallRequest::Ppoll {
                 fds,
@@ -1461,18 +1473,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 pathname,
                 buf,
                 bufsiz,
-            } => pathname
-                .to_cstring::<Platform>()
-                .map_or(Err(Errno::EFAULT), |path| {
-                    let mut kernel_buf = vec![0u8; bufsiz.min(MAX_KERNEL_BUF_SIZE)];
-                    let path = path.to_str().map_err(|_| Errno::EINVAL)?;
-                    self.sys_readlinkat(dirfd, path, &mut kernel_buf)
-                        .and_then(|size| {
-                            buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
-                                .map(|()| size)
-                                .ok_or(Errno::EFAULT)
-                        })
-                }),
+            } => self.readlink_to_user(dirfd, pathname, buf, bufsiz),
             SyscallRequest::Gettimeofday { tv, tz } => syscall!(sys_gettimeofday(tv, tz)),
             SyscallRequest::ClockGettime { clockid, tp } => {
                 litebox_common_linux::ClockId::try_from(clockid)

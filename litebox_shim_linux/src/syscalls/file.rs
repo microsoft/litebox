@@ -1864,6 +1864,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Handle syscall `readlink`
+    #[cfg(test)]
     pub fn sys_readlink(&self, pathname: &str, buf: &mut [u8]) -> Result<usize, Errno> {
         self.sys_readlinkat(litebox_common_linux::AT_FDCWD, pathname, buf)
     }

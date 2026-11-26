@@ -382,6 +382,11 @@ impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
     pub fn comm(&self) -> &[u8] {
         self.path.rsplit('/').next().unwrap_or("unknown").as_bytes()
     }
+
+    /// The main ELF file, which outlives the loader's descriptor.
+    pub(crate) fn executable_file(&self) -> &alloc::sync::Arc<litebox::fs::File<Platform>> {
+        self.main.file.file_fd.file()
+    }
 }
 
 #[derive(Error, Debug)]

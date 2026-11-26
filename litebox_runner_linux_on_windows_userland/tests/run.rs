@@ -158,8 +158,6 @@ fn test_runner_with_python() {
                 "--env",
                 "LD_LIBRARY_PATH=/usr/local/lib:/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
                 "--env",
-                "LD_ORIGIN_PATH=/usr/local/bin",
-                "--env",
                 "PYTHONHOME=/usr/local",
                 "--env",
                 "PYTHONDONTWRITEBYTECODE=1",
@@ -193,8 +191,6 @@ fn test_node_with_rewriter() {
             .args([
                 "--env",
                 "LD_LIBRARY_PATH=/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
-                "--env",
-                "LD_ORIGIN_PATH=/usr/local/bin",
                 "--env",
                 "HOME=/",
             ])

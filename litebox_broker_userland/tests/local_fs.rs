@@ -1084,6 +1084,19 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
     symlink("cycle_a", root.join("cycle_b")).unwrap();
     symlink("target", root.join("chain_a")).unwrap();
     symlink("chain_a", root.join("chain_b")).unwrap();
+    let alternative = temp.path().join("alternative");
+    symlink(root.join("target"), &alternative).unwrap();
+    symlink(&alternative, root.join("tool")).unwrap();
+    symlink(&alternative, root.join("sub/tool")).unwrap();
+    let chained_alternative = temp.path().join("chained_alternative");
+    symlink(root.join("chain_a"), &chained_alternative).unwrap();
+    symlink(&chained_alternative, root.join("chained_tool")).unwrap();
+    let missing_alternative = temp.path().join("missing_alternative");
+    symlink(root.join("missing"), &missing_alternative).unwrap();
+    symlink(&missing_alternative, root.join("missing_tool")).unwrap();
+    let outside_alternative = temp.path().join("outside_alternative");
+    symlink(&outside, &outside_alternative).unwrap();
+    symlink(&outside_alternative, root.join("tool_escape")).unwrap();
     let socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
     let local: Resolver<TestPlatform, _> = Resolver::new(backend(&root));
     let listed = local
@@ -1104,6 +1117,19 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
         );
     }
     assert_eq!(local.read_link(USER, None, "/absolute").unwrap(), "target");
+    assert_eq!(local.read_link(USER, None, "/tool").unwrap(), "target");
+    assert_eq!(
+        local.read_link(USER, None, "/sub/tool").unwrap(),
+        "../target"
+    );
+    assert_eq!(
+        local.read_link(USER, None, "/chained_tool").unwrap(),
+        "chain_a"
+    );
+    assert_eq!(
+        local.read_link(USER, None, "/missing_tool").unwrap(),
+        "missing"
+    );
     assert_eq!(
         local.read_link(USER, None, "/sub/relative").unwrap(),
         "../target"
@@ -1120,6 +1146,9 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
         "/chain_b",
         "/sub/relative",
         "/dir_link/relative",
+        "/tool",
+        "/sub/tool",
+        "/chained_tool",
     ] {
         let mut file = local
             .open(USER, None, name, OFlags::RDONLY, Mode::empty())
@@ -1132,7 +1161,13 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
         );
         assert_eq!(&buf, b"inside");
     }
-    for name in ["/escape", "/sub/climb", "/cycle_a", "/socket"] {
+    for name in [
+        "/escape",
+        "/sub/climb",
+        "/cycle_a",
+        "/socket",
+        "/tool_escape",
+    ] {
         assert!(
             local
                 .open(USER, None, name, OFlags::RDONLY, Mode::empty())
@@ -1156,6 +1191,32 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
     assert!(root.join("socket").exists());
     assert_eq!(fs::read(&outside).unwrap(), b"outside");
     drop(socket);
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_host_symlinks_out_of_the_root_have_uniform_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("present"), b"outside").unwrap();
+    symlink(outside.join("present"), root.join("present")).unwrap();
+    symlink(outside.join("missing"), root.join("missing")).unwrap();
+    symlink(outside.join("present/below"), root.join("not_directory")).unwrap();
+    symlink(outside.join("present"), outside.join("alternative")).unwrap();
+    symlink(outside.join("alternative"), root.join("indirect")).unwrap();
+    let local: Resolver<TestPlatform, _> = Resolver::new(backend(&root));
+    let errors = ["/present", "/missing", "/not_directory", "/indirect"].map(|name| {
+        std::format!(
+            "{:?}",
+            local
+                .file_status(USER, None, name, true)
+                .expect_err("links out of the root are rejected")
+        )
+    });
+    assert!(errors.iter().all(|error| *error == errors[0]), "{errors:?}");
 }
 
 #[cfg(unix)]
@@ -1495,17 +1556,20 @@ fn symlinks_are_bounded_when_windows_allows_test_symlink_creation() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("target"), b"inside").unwrap();
     fs::write(temp.path().join("outside"), b"outside").unwrap();
+    let alternative = temp.path().join("alternative");
 
     if symlink_file("target", root.join("inside_link")).is_err()
         || symlink_file(root.join("target"), root.join("absolute_link")).is_err()
         || symlink_file("..\\outside", root.join("escape_link")).is_err()
         || symlink_dir(".", root.join("dir_link")).is_err()
+        || symlink_file(root.join("target"), &alternative).is_err()
+        || symlink_file(&alternative, root.join("indirect_link")).is_err()
     {
         return;
     }
 
     let local: Resolver<TestPlatform, _> = Resolver::new(backend(&root));
-    for name in ["/inside_link", "/absolute_link"] {
+    for name in ["/inside_link", "/absolute_link", "/indirect_link"] {
         let mut inside = local
             .open(USER, None, name, OFlags::RDONLY, Mode::empty())
             .unwrap();
@@ -1515,6 +1579,10 @@ fn symlinks_are_bounded_when_windows_allows_test_symlink_creation() {
     }
     assert_eq!(
         local.read_link(USER, None, "/absolute_link").unwrap(),
+        "target"
+    );
+    assert_eq!(
+        local.read_link(USER, None, "/indirect_link").unwrap(),
         "target"
     );
     assert!(
