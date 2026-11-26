@@ -371,6 +371,15 @@ impl Fixture {
         (write, read)
     }
 
+    /// Returns the number of references in flight.
+    fn references(&self) -> usize {
+        self.process
+            .core
+            .unix_sockets
+            .references
+            .load(Ordering::Relaxed)
+    }
+
     fn receive(&self, fd: GuestFd, capacity: u32) -> Result<UnixSocketResult<Message>> {
         receive_message(&self.process, fd, capacity, false, true, false)
     }
@@ -1455,7 +1464,7 @@ fn messages_carry_references_to_other_processes() {
         Fixture::send_objects(&fixture.process, server, b"hi", &[carried]),
         Ok(2)
     );
-    // The receiver's reference keeps the socket open.
+    // The carried reference keeps the socket open.
     fixture.close(carried);
     let (data, received) = fixture.receive_objects(&fixture.other, client, 8, 4, false);
     assert_eq!(data, b"hi");
@@ -1670,6 +1679,7 @@ fn failed_sends_release_their_objects() {
         Err(UnixSocketError::BrokenPipe)
     );
     assert_eq!(fixture.in_flight(), 0);
+    assert_eq!(fixture.references(), 0);
 }
 
 #[test]
@@ -1935,6 +1945,104 @@ fn the_collector_reclaims_listeners_their_backlogs_carry() {
     assert!(fixture.readiness(client).contains(ReadinessFlags::HANGUP));
     fixture.close(client);
     assert_eq!(fixture.queued(), (0, 0));
+}
+
+#[test]
+fn closing_a_listener_releases_the_objects_queued_for_its_backlog() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let address = abstract_name(b"listener");
+    let listener = fixture.listener(&address, 1);
+    let client = fixture.create(SocketType::Stream);
+    assert_eq!(fixture.connect(client, &address).unwrap(), Ok(()));
+    let (carried, carried_peer) = fixture.pair(SocketType::Stream);
+    assert_eq!(
+        Fixture::send_objects(process, client, b"x", &[carried]),
+        Ok(1)
+    );
+    fixture.close(carried);
+    fixture.close(listener);
+    assert!(
+        fixture
+            .readiness(carried_peer)
+            .contains(ReadinessFlags::HANGUP)
+    );
+    assert_eq!(fixture.in_flight(), 0);
+    assert_eq!(fixture.references(), 0);
+    fixture.close(client);
+    assert_eq!(fixture.queued(), (0, 0));
+}
+
+/// Sends `reader`, a datagram socket connected to `sender`, over itself and
+/// over the datagram socket `channel`, then closes it.
+fn queue_cycle_reached_from(fixture: &Fixture, sender: GuestFd, reader: GuestFd, channel: GuestFd) {
+    let process = &fixture.process;
+    assert_eq!(
+        Fixture::send_objects(process, sender, b"self", &[reader]),
+        Ok(4)
+    );
+    assert_eq!(
+        Fixture::send_objects(process, channel, b"held", &[reader]),
+        Ok(4)
+    );
+    fixture.close(reader);
+}
+
+#[test]
+fn the_collector_keeps_cycles_other_sockets_reach() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
+    queue_cycle_reached_from(&fixture, sender, reader, channel);
+    assert_eq!(fixture.in_flight(), 1);
+    let (data, received) = fixture.receive_objects(process, channel_reader, 8, 1, false);
+    assert_eq!(data, b"held");
+    let [reader] = received.objects[..] else {
+        panic!("expected one object, got {:?}", received.objects);
+    };
+    let (data, received) = fixture.receive_objects(process, reader.number, 8, 1, false);
+    assert_eq!(data, b"self");
+    assert_eq!(received.objects.len(), 1);
+    assert_eq!(fixture.in_flight(), 0);
+}
+
+#[test]
+fn receives_that_discard_objects_collect_the_garbage_left() {
+    let fixture = Fixture::new();
+    let process = &fixture.process;
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    let (channel, channel_reader) = fixture.pair(SocketType::Datagram);
+    queue_cycle_reached_from(&fixture, sender, reader, channel);
+    let (_, received) = fixture.receive_objects(process, channel_reader, 8, 0, false);
+    assert!(received.objects_truncated);
+    assert_eq!(fixture.in_flight(), 0);
+    assert_eq!(fixture.references(), 0);
+}
+
+#[test]
+fn sends_out_of_references_collect_garbage_first() {
+    let fixture =
+        Fixture::with_limits(BrokerCoreLimits::DEFAULT.with_process_quotas(8, usize::MAX));
+    let process = &fixture.process;
+    // A socket sent over itself, whose close a transient reference hides
+    // from the collector.
+    let (sender, reader) = fixture.pair(SocketType::Datagram);
+    assert_eq!(
+        Fixture::send_objects(process, sender, b"x", &[reader]),
+        Ok(1)
+    );
+    let (transient, _) = process.fd_object(reader).unwrap();
+    fixture.close(reader);
+    drop(transient);
+    assert_eq!(fixture.references(), 1);
+    let (_, read_end) = fixture.pipe();
+    let (channel, _channel_reader) = fixture.pair(SocketType::Datagram);
+    assert_eq!(
+        Fixture::send_objects(process, channel, b"x", &[read_end; 8]),
+        Ok(1)
+    );
+    assert_eq!(fixture.in_flight(), 0);
 }
 
 #[test]
