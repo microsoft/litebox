@@ -263,6 +263,9 @@ pub struct BrokerProcess {
     children_namespace: Mutex<Option<Arc<PidNamespace>>>,
     // XXX: Share this state between processes created with CLONE_FS.
     pub(crate) fs_state: Arc<FsState>,
+    /// The file of the program image this process runs, if it has loaded one: its creator's until
+    /// it loads its own.
+    pub(crate) executable: Mutex<Option<crate::fs::File>>,
     /// The job that accounts for it: its parent's, for a child.
     pub(crate) job: Arc<Job>,
     /// This process's IDs in its own namespace, [`Self::pid_namespace`], which
@@ -671,6 +674,7 @@ impl BrokerProcess {
             fs_state: Arc::new(FsState {
                 cwd: Mutex::new(creator.and_then(|creator| creator.fs_state.cwd.lock().clone())),
             }),
+            executable: Mutex::new(creator.and_then(|creator| creator.executable.lock().clone())),
             job,
             ids,
             key,
@@ -3138,6 +3142,19 @@ impl BrokerProcess {
         Ok(())
     }
 
+    pub(crate) fn replace_executable(&self, file: crate::fs::File) -> Result<()> {
+        let old = {
+            let state = self.state.lock();
+            // A process loads its first program before it completes its startup.
+            if !(self.awaits_startup(&state) || self.accepts_operations(&state)) {
+                return Err(BrokerError::PeerClosed);
+            }
+            self.executable.lock().replace(file)
+        };
+        drop(old);
+        Ok(())
+    }
+
     /// Closes one object reference owned by this process.
     ///
     /// The underlying object is released when this was the last live reference.
@@ -3265,6 +3282,8 @@ impl BrokerProcess {
     fn release_references(&self) -> bool {
         let cwd = self.fs_state.cwd.lock().take();
         drop(cwd);
+        let executable = self.executable.lock().take();
+        drop(executable);
         self.segments.lock().close();
         self.revoke_pending_fd_access();
         self.retire_fds();

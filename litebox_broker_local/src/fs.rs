@@ -769,6 +769,21 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
+    /// Records the regular file `handle` opens as the caller's executable.
+    ///
+    /// # Panics
+    /// Panics if the broker returns an unrelated response.
+    pub fn set_executable(
+        &self,
+        handle: ObjectHandle,
+    ) -> Result<FileOperationResult<()>, Channel::Error> {
+        match self.request_file(FileRequest::SetExecutable(handle))? {
+            FileResponse::SetExecutable => Ok(Ok(())),
+            FileResponse::Failed(error) => Ok(Err(error)),
+            response => panic!("broker returned unexpected set-executable response: {response:?}"),
+        }
+    }
+
     fn write_path_query_buffer(
         &self,
         buffer: SharedBufferSequence,

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Read-only process directories with `self` and per-process `cwd` symlinks.
+//! Read-only process directories with `self` and per-process `cwd` and `exe` symlinks.
 
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -43,7 +43,31 @@ pub struct ProcFs {
 #[derive(Clone, Copy)]
 struct ProcessInodes {
     dir: NodeInfo,
-    cwd: NodeInfo,
+    links: [NodeInfo; ProcessLink::ALL.len()],
+}
+
+/// A symlink in a process directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLink {
+    /// `cwd`, the process's working directory.
+    Cwd,
+    /// `exe`, the file of the program image the process runs.
+    Exe,
+}
+
+impl ProcessLink {
+    const ALL: [Self; 2] = [Self::Cwd, Self::Exe];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cwd => "cwd",
+            Self::Exe => "exe",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|link| link.name() == name)
+    }
 }
 
 /// Identity of a procfs symlink.
@@ -51,8 +75,8 @@ struct ProcessInodes {
 pub enum Symlink {
     /// A link to the caller's PID directory.
     SelfLink,
-    /// A process's working directory.
-    Cwd(Weak<BrokerProcess>),
+    /// A link in a process's directory.
+    Process(Weak<BrokerProcess>, ProcessLink),
 }
 
 /// Identity of a procfs directory, including the process's lifetime rather than just its PID.
@@ -142,7 +166,7 @@ impl ProcFs {
         inodes.retain(|_, (process, _)| process.strong_count() != 0);
         let nodes = ProcessInodes {
             dir: self.allocator.next(),
-            cwd: self.allocator.next(),
+            links: ProcessLink::ALL.map(|_| self.allocator.next()),
         };
         inodes.insert(key, (Arc::downgrade(process), nodes));
         nodes
@@ -177,8 +201,9 @@ impl ProcFs {
                 self.self_link,
                 requester(caller)?.id().0.to_string().len() as u64,
             ),
-            Symlink::Cwd(process) => (
-                self.process_inodes(&Directory::live_process(process)?).cwd,
+            Symlink::Process(process, link) => (
+                self.process_inodes(&Directory::live_process(process)?)
+                    .links[*link as usize],
                 0,
             ),
         };
@@ -243,7 +268,7 @@ impl Backend for ProcFs {
                     Directory::visible_process(target, caller)
                         .map_err(|error| fail(error.into()))?;
                     // XXX: Add fd/ and other process entries when the broker can supply their data.
-                    (name == "cwd").then(|| Symlink::Cwd(target.clone()))
+                    ProcessLink::from_name(name).map(|link| Symlink::Process(target.clone(), link))
                 }
             };
             if let Some(link) = link {
@@ -276,20 +301,25 @@ impl Backend for ProcFs {
         dir: &ResolvedDir<'_>,
         name: &str,
     ) -> Result<String, WalkError> {
-        match (dir.get_typed::<Self>(), name) {
-            (Directory::Root, "self") => Ok(requester(caller)?.id().0.to_string()),
-            (Directory::Process(target), "cwd") => {
+        let dir = dir.get_typed::<Self>();
+        match (dir, ProcessLink::from_name(name)) {
+            (Directory::Root, _) if name == "self" => Ok(requester(caller)?.id().0.to_string()),
+            (Directory::Process(target), Some(link)) => {
                 let (target, _) = Directory::visible_process(target, caller)?;
                 let process = requester(caller)?;
-                // XXX: Use a ptrace-style access check for another process's cwd.
+                // XXX: Use a ptrace-style access check for another process's links.
                 if target.key() != process.key() {
                     return Err(PathError::NoSearchPerms.into());
                 }
-                // XXX: Following this link should jump to the held directory (as for fd/N),
-                // not re-walk the path text.
-                match super::service::cwd_path(&target, caller) {
+                // XXX: Following these links should jump to the held file (as for fd/N), not
+                // re-walk the path text.
+                let path = match link {
+                    ProcessLink::Cwd => super::service::cwd_path(&target, caller),
+                    ProcessLink::Exe => super::service::executable_path(&target, caller),
+                };
+                match path {
                     Ok(Ok(path)) => Ok(path),
-                    // XXX: Linux shows "<path> (deleted)" for a removed cwd.
+                    // XXX: Linux shows "<path> (deleted)" for a removed cwd or executable.
                     Ok(Err(FileError::NoSuchFileOrDirectory)) => {
                         Err(PathError::NoSuchFileOrDirectory.into())
                     }
@@ -363,11 +393,15 @@ impl Backend for ProcFs {
         if let Directory::Process(p) = handle.get_typed::<Self>() {
             let (process, _) =
                 Directory::visible_process(p, caller).map_err(|_| ReadDirError::Removed)?;
-            return Ok(vec![DirEntry {
-                name: String::from("cwd"),
-                file_type: FileType::SymbolicLink,
-                ino_info: Some(self.process_inodes(&process).cwd),
-            }]);
+            let inodes = self.process_inodes(&process);
+            return Ok(ProcessLink::ALL
+                .into_iter()
+                .map(|link| DirEntry {
+                    name: String::from(link.name()),
+                    file_type: FileType::SymbolicLink,
+                    ino_info: Some(inodes.links[link as usize]),
+                })
+                .collect());
         }
         let Some(process) = caller.process() else {
             return Ok(Vec::new());

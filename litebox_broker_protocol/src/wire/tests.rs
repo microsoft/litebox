@@ -476,6 +476,7 @@ fn request_codec_round_trips_all_variants() {
                 modify: FileTimeUpdate::Now
             },
         }),
+        BrokerOperation::File(FileRequest::SetExecutable(handle)),
         BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
             address_family: AddressFamily::Ipv4,
             socket_type: SocketType::Stream,
