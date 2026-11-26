@@ -296,40 +296,28 @@ pub(super) enum RestartBlock<Instant> {
     },
 }
 
-/// The UTS and IPC namespace flags, which need the permission check. A new UTS namespace gets a
-/// copy of its creator's host names (see `ChildRelation::new_host_names`). LiteBox has no IPC
-/// objects, so a new IPC namespace has nothing to scope and is indistinguishable from its
-/// creator's; IPC objects, if added, must be kept per namespace.
+/// The UTS and IPC namespace flags, which need the permission check.
 const UTS_AND_IPC_NAMESPACE_FLAGS: CloneFlags = CloneFlags::NEWUTS.union(CloneFlags::NEWIPC);
 
 /// How a new child process relates to the process creating it.
 #[derive(Clone, Copy)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each clone flag chooses independently"
-)]
 struct ChildRelation {
     /// Whether the child is the first process of a new PID namespace, with
     /// `PidNamespaceOptions::INIT`.
     new_pid_namespace: bool,
     /// Whether the child's parent is the creating process's parent.
     sibling: bool,
-    /// Whether the child is in a new UTS namespace, with its own copy of the creating process's
-    /// host names rather than sharing them.
-    new_host_names: bool,
-    /// Whether the child is in a new mount namespace, with its own copy of the creating process's
-    /// mount view rather than sharing it.
-    new_mount_view: bool,
+    /// Which of its creator's UTS, IPC, and mount namespaces the child does not share.
+    new_namespaces: CloneFlags,
 }
 
 impl ChildRelation {
-    /// A plain child, in the PID namespace for the creating process's children, sharing its host
-    /// names and mount view.
+    /// A plain child, in the PID namespace for the creating process's children, sharing its UTS,
+    /// IPC, and mount namespaces.
     const CHILD: Self = Self {
         new_pid_namespace: false,
         sibling: false,
-        new_host_names: false,
-        new_mount_view: false,
+        new_namespaces: CloneFlags::empty(),
     };
 }
 
@@ -1062,15 +1050,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 error => error.into(),
             })?;
         // On failure, dropping the child cancels it.
-        if relation.new_host_names || relation.new_mount_view {
+        if !relation.new_namespaces.is_empty() {
             self.global
                 .litebox
                 .create_namespaces(CreateNamespacesRequest {
                     process_id: child.identity().process_id,
                     children_pid_namespace: None,
-                    new_segment_namespace: false,
-                    copy_host_names: relation.new_host_names,
-                    copy_mount_view: relation.new_mount_view,
+                    new_segment_namespace: relation.new_namespaces.contains(CloneFlags::NEWIPC),
+                    copy_host_names: relation.new_namespaces.contains(CloneFlags::NEWUTS),
+                    copy_mount_view: relation.new_namespaces.contains(CloneFlags::NEWNS),
                 })?;
         }
         Ok(child)
@@ -1126,8 +1114,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Unlike Linux, `CLONE_NEWNS` and `CLONE_NEWPID` fail in a `vfork` child, whose requests are
     /// made as its parent's, and in a process with more than one thread, since LiteBox keeps a
     /// process's mount view and its children's PID namespace per process rather than per thread.
-    /// Likewise, since LiteBox keeps host names per process, `CLONE_NEWUTS` moves the whole
-    /// process, with all its threads, to the new UTS namespace, not just the calling thread.
+    /// UTS and IPC namespace changes likewise move all threads in the process, not just the
+    /// calling thread.
     pub(crate) fn sys_unshare(&self, flags: CloneFlags) -> Result<usize, Errno> {
         if flags.is_empty() {
             return Ok(0);
@@ -1144,7 +1132,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
         self.check_admin()?;
         let new_pid = flags.contains(CloneFlags::NEWPID);
-        let copy_host_names = flags.contains(CloneFlags::NEWUTS);
         let copy_mount_view = flags.contains(CloneFlags::NEWNS);
         if new_pid || copy_mount_view {
             // A `vfork` child makes its requests as its parent, so its lookups and mounts would
@@ -1163,9 +1150,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::EINVAL);
             }
         }
-        if !new_pid && !copy_host_names && !copy_mount_view {
-            return Ok(0);
-        }
         // One request, so that a failure leaves every namespace unchanged.
         match self
             .global
@@ -1173,13 +1157,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .create_namespaces(CreateNamespacesRequest {
                 process_id: ProcessId(self.own_pid_for_requests().cast_unsigned()),
                 children_pid_namespace: new_pid.then_some(PidNamespaceOptions::INIT),
-                new_segment_namespace: false,
-                copy_host_names,
+                new_segment_namespace: flags.contains(CloneFlags::NEWIPC),
+                copy_host_names: flags.contains(CloneFlags::NEWUTS),
                 copy_mount_view,
             }) {
             Ok(()) => {}
-            // If LiteBox can't change host names, they are fixed, so there is nothing to copy.
-            Err(ProcessError::Unavailable) if !new_pid && !copy_mount_view => return Ok(0),
             // The namespace limits, like Linux's nesting and count limits.
             Err(ProcessError::ResourceExhausted) => return Err(Errno::ENOSPC),
             Err(error) => return Err(error.into()),
@@ -2343,8 +2325,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let relation = ChildRelation {
                 new_pid_namespace: self.clone_creates_pid_namespace(flags)?,
                 sibling,
-                new_host_names: flags.contains(CloneFlags::NEWUTS),
-                new_mount_view: flags.contains(CloneFlags::NEWNS),
+                new_namespaces: flags & (UTS_AND_IPC_NAMESPACE_FLAGS | CloneFlags::NEWNS),
             };
             let child_tid: usize = child_tid.trunc();
             let tid_if = |flag| if flags.contains(flag) { child_tid } else { 0 };
@@ -2387,8 +2368,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let relation = ChildRelation {
                 new_pid_namespace: self.clone_creates_pid_namespace(flags)?,
                 sibling: false,
-                new_host_names: flags.contains(CloneFlags::NEWUTS),
-                new_mount_view: false,
+                new_namespaces: flags & UTS_AND_IPC_NAMESPACE_FLAGS,
             };
             return self.begin_vfork(
                 ctx,
