@@ -333,8 +333,8 @@ impl LinuxUserland {
             // Terminal and broker I/O
             (libc::SYS_read, vec![]),
             (libc::SYS_write, vec![]),
-            // The asm-generic syscall table of AArch64 and RV64 has no `poll`;
-            // glibc implements `poll(3)` there via `ppoll`.
+            // AArch64 and RV64 use the asm-generic syscall table, which has no
+            // `poll`; glibc implements `poll(3)` there with `ppoll`.
             #[cfg(target_arch = "x86_64")]
             (libc::SYS_poll, vec![]),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -1482,7 +1482,7 @@ unsafe extern "C-unwind" fn syscall_handler(thread_ctx: &mut ThreadContext) {
 
 /// Handles a host exception signal raised by guest code, which `exception_signal_handler`
 /// forwards with the host `signal` number and, on x86-64, the hardware trap number and error
-/// code.
+/// code, or, on RV64, the exception code recovered from the signal.
 extern "C-unwind" fn exception_handler(
     thread_ctx: &mut ThreadContext,
     trapno: usize,
@@ -1528,7 +1528,8 @@ extern "C-unwind" fn exception_handler(
     };
     // On RV64 `exception_signal_handler` recovers the `scause` exception code
     // from the signal; see `arch::exception_from_signal`. A misaligned access
-    // also raises SIGBUS, but its memory could service it.
+    // the kernel does not emulate, such as an AMO, also raises SIGBUS, but it
+    // is not a bus error: its memory could service it.
     #[cfg(target_arch = "riscv64")]
     let info = {
         use litebox::shim::Exception;
@@ -1675,9 +1676,10 @@ fn register_exception_handlers() {
                 let mut sa: libc::sigaction = core::mem::zeroed();
                 // Keep signal frames off gate scratch storage below guest SP.
                 sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-                // `SA_NODEFER`: the gate classifier probes memory around a guest
-                // PC that may be unmapped, and reaching the exception-table
-                // fixup for that probe needs this handler to be re-entrant.
+                // `SA_NODEFER`: the gate classifier, and on RV64 the exception
+                // classifier, probe memory around a guest PC that may be
+                // unmapped, and reaching the exception-table fixup for such a
+                // probe needs this handler to be re-entrant.
                 // Without it the kernel force-kills on the nested fault, so a
                 // guest jumping to a bad pointer would take the host with it.
                 // Nothing on the x86-64 path probes guest memory, so leaving
@@ -2140,10 +2142,11 @@ unsafe fn exception_signal_handler(
     );
     // RV64 exposes no `scause` to userspace either, so the exception code is
     // recovered from the signal, using the faulting instruction itself, not a
-    // canonicalized pc. Only kernel-generated memory faults carry an address:
-    // for a sent signal (`si_code <= 0`) the union holds the sender's pid and
-    // uid instead. For a misaligned access, Linux reports the pc rather than
-    // the data address, so no fault address is available.
+    // canonicalized pc. Only memory faults the kernel generates carry a fault
+    // address: SIGILL and SIGTRAP carry the pc, and a sent signal
+    // (`si_code <= 0`) the sender's pid and uid. For a misaligned access,
+    // Linux reports the pc rather than the data address, so no fault address
+    // is available.
     #[cfg(target_arch = "riscv64")]
     let (trapno, err, cr2) = {
         let si_addr = if matches!(signum, libc::SIGSEGV | libc::SIGBUS) && info.si_code > 0 {
@@ -2417,7 +2420,8 @@ unsafe fn interrupt_signal_handler(
         } else {
             // Unknown signals are dropped, but an interrupted guest must exit through
             // `interrupt_callback`: aarch64 has already cleared `in_guest`, and on riscv64
-            // a nested signal may have left its interrupt to this handler.
+            // a nested SIGINT or SIGALRM may have set `interrupt` and left the guest to this
+            // handler.
             #[cfg(target_arch = "x86_64")]
             return;
             #[cfg(target_arch = "aarch64")]
@@ -2433,9 +2437,9 @@ unsafe fn interrupt_signal_handler(
 
     // Note that the interrupt signal can't arrive while in an exception signal
     // handler since we mask it while handling exceptions, but SIGINT and
-    // SIGALRM can. On riscv64, `signal_handler_exit_guest` recognizes such a
-    // nested signal from its context and leaves the guest, and the interrupt,
-    // to the outer handler.
+    // SIGALRM can, as they can in each other's handlers. On riscv64,
+    // `signal_handler_exit_guest` recognizes such a nested signal from its
+    // context: it sets `interrupt` but leaves the guest to the outer handler.
 
     #[cfg(target_arch = "x86_64")]
     let ip = context.uc_mcontext.gregs[libc::REG_RIP as usize]
@@ -3322,8 +3326,8 @@ mod tests {
 
     /// Fallible copies recover from the faults the kernel raises for them, including for an
     /// address past the end of the address space: a general-protection fault, reported with
-    /// `SI_KERNEL`, on x86-64, and a translation fault, reported with `SEGV_MAPERR`, on AArch64
-    /// and RV64.
+    /// `SI_KERNEL`, on x86-64, and a translation fault on AArch64 and a page fault on RV64, both
+    /// reported with `SEGV_MAPERR`.
     #[test]
     fn fallible_copies_recover_from_faults() {
         let _platform = LinuxUserland::new();

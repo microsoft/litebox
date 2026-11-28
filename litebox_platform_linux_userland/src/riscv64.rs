@@ -965,10 +965,10 @@ pub(super) fn sync_instruction_stream(range: core::ops::Range<usize>) {
 /// `in_guest` alone does not identify the guest: it stays set while a
 /// handler that interrupted the guest runs up to this call, where another
 /// signal (SIGINT and SIGALRM are not masked in exception handlers, nor in
-/// each other's) may interrupt it. Such a nested signal leaves the guest to the outer handler
-/// (see [`interrupted_host_code`]), so a handler that interrupted the guest
-/// must leave through the runtime, not return to the guest directly, for the
-/// shim to see an interrupt the nested signal set.
+/// each other's) may interrupt it. Such a nested signal leaves the guest to
+/// the outer handler (see [`interrupted_host_code`]), so a handler that
+/// interrupted the guest must leave through the runtime, not return to the
+/// guest directly, for the shim to see an interrupt the nested signal set.
 pub(super) fn signal_handler_exit_guest(
     context: &libc::ucontext_t,
     set_interrupt: bool,
