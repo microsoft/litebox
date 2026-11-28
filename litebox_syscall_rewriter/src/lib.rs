@@ -22,21 +22,16 @@
 //! AArch64 Mach-O syscall and thread-pointer rewriting is supported; see
 //! [`mod@macho`] for loader requirements.
 //!
-//! The rewriter builds for x86-64 and AArch64. On either architecture it can
-//! rewrite RV64 Linux guests ahead of time: the backend supports a subset of
-//! integer and compressed instructions in static ET_EXEC files with ELF mapping symbols.
-//! It redirects ECALL and virtualizes gp using [`litebox_trampoline::riscv64::GateTls`].
-//! The RV64 Linux userland platform runs such guests; there is not yet an RV64 runner.
+//! The rewriter builds for x86-64, AArch64 and RV64 hosts. Runtime patching
+//! (`patch_code_segment` and `trap_all_syscalls_in_code`) rewrites code for
+//! the host and exists only on x86-64 and AArch64 hosts. On any host the
+//! rewriter can rewrite RV64GC Linux guests ahead of time, in static ET_EXEC
+//! files with ELF mapping symbols. It redirects ECALL and virtualizes gp using
+//! [`litebox_trampoline::riscv64::GateTls`]. The RV64 Linux userland platform
+//! runs such guests; there is not yet an RV64 runner.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
-
-// Runtime patching requires a supported host. Ahead-of-time patching selects
-// the guest architecture from the input object instead.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-compile_error!(
-    "litebox_syscall_rewriter's runtime patching entry points support only x86-64 and AArch64 hosts"
-);
 
 pub mod aarch64;
 pub mod macho;
@@ -493,9 +488,9 @@ fn hook_syscalls_in_elf_inner(
             if is_already_hooked(buf) {
                 return Ok(input_binary.to_vec());
             }
-            let ranges = riscv64::code_ranges(&file)?;
+            let code = riscv64::code(&file)?;
             let base = find_addr_for_trampoline_code(&file, options.target_host())?.addr();
-            return riscv64::rewrite_elf(input_binary, buf, &ranges, base);
+            return riscv64::rewrite_elf(input_binary, buf, &code, base);
         }
 
         let arch = match file {
@@ -1856,8 +1851,9 @@ fn rel32_bytes(target: u64, base: u64, context: &'static str) -> Result<[u8; 4]>
 /// already-mapped code region. The caller makes the region writable before
 /// calling and restores permissions afterwards.
 ///
-/// The region is rewritten for the architecture this crate is running on.
-/// `syscall_entry_addr` means:
+/// The region is rewritten for the architecture this crate is running on,
+/// which must be x86-64 or AArch64; ahead-of-time rewriting instead selects
+/// the guest architecture from the input object. `syscall_entry_addr` means:
 /// * x86-64: the address of the shared [`litebox_trampoline::TRAMPOLINE_ENTRY_POINT_BYTES`]-sized
 ///   slot the caller placed at the trampoline base, which holds the callback.
 /// * AArch64: the callback address itself; the emitter writes its callback slot.
@@ -1880,6 +1876,7 @@ fn rel32_bytes(target: u64, base: u64, context: &'static str) -> Result<[u8; 4]>
 /// synchronize the instruction stream over the patched `code` and the written
 /// stubs before either is fetched, and must pass the emitted gates through
 /// [`litebox_trampoline::aarch64::finalize_trampoline_gates`]. Neither omission fails cleanly.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn patch_code_segment(
     code: &mut [u8],
     code_vaddr: u64,
@@ -1896,6 +1893,7 @@ pub fn patch_code_segment(
 }
 
 /// Runtime code-segment rewriting with explicit architecture-specific options.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn patch_code_segment_with_options(
     code: &mut [u8],
     code_vaddr: u64,
@@ -2048,11 +2046,13 @@ fn scan_sections(
 ///
 /// On AArch64 the caller must synchronize the instruction stream over `code`
 /// before it is fetched again; see [`patch_code_segment`].
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn trap_all_syscalls_in_code(code: &mut [u8], code_vaddr: u64) -> Result<usize> {
     trap_all_syscalls_in_code_with_options(code, code_vaddr, RewriteOptions::default())
 }
 
 /// Trap every architecture-specific patch site selected by `options`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub fn trap_all_syscalls_in_code_with_options(
     code: &mut [u8],
     code_vaddr: u64,

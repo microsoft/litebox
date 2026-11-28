@@ -4,6 +4,18 @@
 .text
 .global _start
 _start:
+    # Out of C.J reach of the gates, each compressed gp site is widened over
+    # the instruction before it, or else the one after it.
+    c.li a5, 2
+    c.mv gp, a5
+    c.mv t2, gp
+    c.addi t2, 1
+    li t1, 3
+    bne t2, t1, failed
+    j main
+    # Within C.J reach of the gates, which follow this page.
+.org 0xe00
+main:
     .option push
     .option norelax
     la gp, __global_pointer$
@@ -12,7 +24,29 @@ _start:
     ld t0, -8(gp)
     c.mv gp, a4
     sd t0, 0(gp)
+    # Floating-point accesses and moves through gp.
+    fld ft0, 0(gp)
+    fsd ft0, 8(gp)
+    fmv.d.x ft1, gp
+    fmv.x.d gp, ft0
+    c.mv t2, gp
+    bne t2, t0, failed
+    fmv.x.d t2, ft1
+    bne t2, a4, failed
+    feq.d gp, ft1, ft1
+    c.mv t2, gp
+    li t1, 1
+    bne t2, t1, failed
     c.mv gp, a3
+    # Atomics and CSR accesses run natively.
+    addi t1, a4, 8
+    amoadd.d zero, t2, (t1)
+1:  lr.d t2, (t1)
+    addi t2, t2, 1
+    sc.d t3, t2, (t1)
+    bnez t3, 1b
+    frcsr t2
+    bnez t2, failed
     li a7, 172      # getpid
     ecall
     li t1, -0x1234  # Neither a PID nor a Linux error.
@@ -31,4 +65,4 @@ __global_pointer$:
 
     # Non-allocated executable sections are not guest instructions.
 .section .offline,"x",@progbits
-    lr.d t0, (t1)
+    wfi

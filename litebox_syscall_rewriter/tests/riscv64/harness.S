@@ -21,6 +21,9 @@ _start:
     ld t1, GUEST_GP(gp)
     bne t1, a3, fail
     la t1, output
+    ld t2, 8(t1)
+    li t3, 0x0000007300000075
+    bne t2, t3, fail
     ld t1, 0(t1)
     li t2, 0x0000007300000073
     bne t1, t2, fail
@@ -41,7 +44,7 @@ exit:
 .balign 8
 block:     .zero BLOCK_SIZE
 guest_tls: .dword 0x5678
-output:    .dword 0
+output:    .dword 0, 0
 
 .section .guest,"ax"
 guest: .incbin "text.bin"

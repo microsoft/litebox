@@ -41,11 +41,11 @@ fn executes_rewritten_gp_tls_and_ecall() {
     let link = "riscv64-linux-gnu-ld";
     fs::write(dir.join("guest.s"), include_bytes!("riscv64/guest.S")).unwrap();
     run(dir, asm, &["-march=rv64gc", "guest.s", "-o", "guest.o"]);
-    // Keep the text near the end of the page, within C.J reach of the gates.
+    // The gates follow the text's page.
     run(
         dir,
         link,
-        &["-Ttext=0x20000e00", "guest.o", "-o", "guest.elf"],
+        &["-Ttext=0x20000000", "guest.o", "-o", "guest.elf"],
     );
     let original = fs::read(dir.join("guest.elf")).unwrap();
     let hooked = hook_syscalls_in_elf(&original, None).unwrap();
@@ -96,4 +96,24 @@ fn executes_rewritten_gp_tls_and_ecall() {
         &std::env::var("QEMU_RISCV64").unwrap_or_else(|_| "qemu-riscv64".into()),
         &["./harness"],
     );
+}
+
+#[test]
+#[ignore = "requires a GNU RISC-V C toolchain with static glibc; run in RV64 CI"]
+fn rewrites_a_static_glibc_program() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("glibc.c"), include_bytes!("riscv64/glibc.c")).unwrap();
+    run(
+        dir,
+        "riscv64-linux-gnu-gcc",
+        &[
+            "-static", "-O2", "-pthread", "glibc.c", "-o", "glibc", "-lm",
+        ],
+    );
+    let hooked = hook_syscalls_in_elf(&fs::read(dir.join("glibc")).unwrap(), None).unwrap();
+    let footer = decode_trampoline_header(&hooked[hooked.len() - TRAMPOLINE_HEADER_SIZE..])
+        .unwrap()
+        .unwrap();
+    assert_ne!(footer.trampoline_size.get(), 0);
 }
