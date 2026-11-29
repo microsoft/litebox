@@ -23,10 +23,11 @@
 //! [`mod@macho`] for loader requirements.
 //!
 //! The rewriter builds for x86-64, AArch64 and RV64 hosts. Runtime patching
-//! (`patch_code_segment` and `trap_all_syscalls_in_code`) rewrites code for
-//! the host and exists only on x86-64 and AArch64 hosts. On any host the
-//! rewriter can rewrite RV64GC Linux guests ahead of time, in static ET_EXEC
-//! files with ELF mapping symbols. It redirects ECALL and virtualizes gp using
+//! (`patch_code_segment`, `trap_all_syscalls_in_code` and their
+//! `_with_options` variants) rewrites code for the host and exists only on
+//! x86-64 and AArch64 hosts. On any host the rewriter can rewrite RV64GC Linux
+//! guests ahead of time, in static ET_EXEC files with ELF mapping symbols. It
+//! redirects ECALL and virtualizes gp using
 //! [`litebox_trampoline::riscv64::GateTls`]. The RV64 Linux userland platform
 //! runs such guests; there is not yet an RV64 runner.
 

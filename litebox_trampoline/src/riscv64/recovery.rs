@@ -681,8 +681,8 @@ mod tests {
     const FAR: usize = CODE + 0x1000;
 
     /// Widens every compressed case with a neighbor on either side and checks
-    /// the context at every instruction it runs: in the gate it canonicalizes,
-    /// restarting at the gate's first instruction, and elsewhere, including
+    /// the context at every instruction it runs: in the gate it canonicalizes
+    /// to the gate's first instruction or to `next`, and elsewhere, including
     /// the neighbor and the jump back in the trampoline, it is guest code.
     /// Resuming it must reach the same guest context as the original pair.
     #[test]

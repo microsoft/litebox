@@ -158,12 +158,12 @@ pub enum GateKind {
     /// result, so running `word` again must have the same effect: besides
     /// writing the scratch register it may only accrue floating-point
     /// exception flags, as for a load, an integer computation or a move,
-    /// conversion or comparison from FP registers. Any other `word` is
-    /// followed directly by the reload, which completes the gate. The rewriter
-    /// relocates only integer and FP loads and stores, integer computations,
-    /// `lui`, and moves, conversions and comparisons between FP and integer
-    /// registers. It rejects control transfers, AMOs and CSR accesses that use
-    /// gp.
+    /// conversion, comparison or classification from FP registers. Any other
+    /// `word` is followed directly by the reload, which completes the gate.
+    /// The rewriter relocates only integer and FP loads and stores, integer
+    /// computations, `lui`, and moves, conversions, comparisons and
+    /// classifications between FP and integer registers. It rejects control
+    /// transfers, AMOs and CSR accesses that use gp.
     Gp { word: u32, fields: &'static [u32] },
 }
 
@@ -223,7 +223,7 @@ pub enum Neighbor {
 /// `c.nop`, which pads an absorbed neighbor to a word.
 const C_NOP: u16 = 0x0001;
 
-/// Appends the gate for a compressed [`GateKind::Gp`] site that a `c.j`
+/// Appends the gate for a compressed [`GateKind::Gp`] site whose gate a `c.j`
 /// cannot reach, with its compressed `neighbor`, to `gates`, which will be
 /// loaded at `base`. `window` is the four bytes at `pc` that hold both
 /// instructions; it is overwritten with a `jal` to the trampoline, which runs
@@ -231,9 +231,9 @@ const C_NOP: u16 = 0x0001;
 /// [`Neighbor::Before`]) or after it (for [`Neighbor::After`]) and then
 /// returns to `pc + 4`.
 ///
-/// The neighbor runs at a trampoline pc, which a signal it raises or
-/// interrupts reports, so it must not depend on its pc, as a control transfer
-/// does. Nothing may jump to the second half of `window`.
+/// A signal the neighbor raises, or one that interrupts it, reports its
+/// trampoline pc, so the neighbor must not depend on its pc, as a control
+/// transfer does. Nothing may jump to the second half of `window`.
 ///
 /// # Errors
 /// Fails, before appending anything, if the gate would not be 4-byte aligned,

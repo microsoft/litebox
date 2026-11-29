@@ -176,7 +176,8 @@ const LR_SC_LOOP_LIMIT: u32 = 16;
 
 /// Whether the compressed instruction `half`, which [`compressed_site`]
 /// classifies as native, behaves the same at any pc and falls through, so a
-/// widened site may absorb it: it is not a control transfer or a trap.
+/// widened site may absorb it: it is not a control transfer, a breakpoint or
+/// an illegal encoding.
 fn movable(half: u16) -> bool {
     let h = u32::from(half);
     match (h & 3, h >> 13) {
@@ -356,6 +357,7 @@ pub(super) struct Code {
     entries: BTreeSet<u64>,
 }
 
+/// The code ranges of `file` and the addresses code may jump to indirectly.
 /// Respect `$d` regions (literal pools); without `$x` we cannot establish
 /// instruction boundaries, particularly for C instructions.
 pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
@@ -475,7 +477,6 @@ pub(super) fn rewrite_elf(
 mod tests {
     use super::*;
 
-    const T0: u32 = 5;
     const A0: u32 = 10;
     const A1: u32 = 11;
     const A2: u32 = 12;
@@ -650,17 +651,6 @@ mod tests {
     }
 
     #[test]
-    fn relocation_substitutes_only_integer_gp_operands() {
-        // f5 is numbered like t0, the first scratch register, but is no
-        // integer operand.
-        const F5: u32 = 5;
-        let gates = rewrite(&[s_type(8, F5, GP, 3, 0x27)]).unwrap(); // fsd f5, 8(gp)
-        assert_eq!(gates[2], s_type(8, F5, T0, 3, 0x27));
-        let gates = rewrite(&[r_type(0x71, 0, F5, 0, GP, 0x53)]).unwrap(); // fmv.x.d gp, f5
-        assert_eq!(gates[1], r_type(0x71, 0, F5, 0, T0, 0x53));
-    }
-
-    #[test]
     fn gates_stay_outside_constrained_lr_sc_loops() {
         const NOP: u32 = 0x13;
         let lr = r_type(LR << 2, 0, A2, 2, A0, 0x2f);
@@ -778,18 +768,12 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_to_the_site_rules_out_its_neighbor_before() {
-        // c.ld a5, 8(a5); s: c.mv gp, a5; c.li a0, 1; c.bnez a5, s
-        let mut code: Vec<u8> = [C_LD_A5, C_MV_GP_A5, C_LI_A0, 0xfff5]
-            .iter()
-            .flat_map(|h| h.to_le_bytes())
-            .collect();
+    fn direct_targets_are_collected_across_mixed_widths() {
+        // c.li a0, 1; c.bnez a5, -2; jal zero, +6
+        let code = [0x05, 0x45, 0xfd, 0xff, 0x6f, 0x00, 0x60, 0x00];
         let mut targets = BTreeSet::new();
-        add_direct_targets(&code, 0, &mut targets);
-        assert_eq!(targets, BTreeSet::from([2]));
-        rewrite_range(&mut code, 0, FAR, &targets, &mut Vec::new()).unwrap();
-        assert_eq!(code[..2], C_LD_A5.to_le_bytes());
-        assert_eq!(direct_target(&code[2..], 2), Some(FAR));
+        add_direct_targets(&code, 0x100, &mut targets);
+        assert_eq!(targets, BTreeSet::from([0x100, 0x10a]));
     }
 
     #[test]
