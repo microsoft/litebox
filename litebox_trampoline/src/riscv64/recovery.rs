@@ -33,8 +33,9 @@
 //!
 //! A widened site's neighbor runs in the trampoline in a word that starts
 //! with a compressed instruction, so it never starts a gate: a context
-//! interrupted there, or at the `jal` back to the guest, is guest code and
-//! stays unchanged. A widened gate always restarts at its first instruction.
+//! interrupted there, or at the `jal` that follows it after a gate, is guest
+//! code and stays unchanged. A widened gate always restarts at its first
+//! instruction.
 //! If the neighbor precedes it, `next - 4` is the guest's `jal` to the
 //! neighbor, not to the gate, and the gate is out of reach of a `c.j` at
 //! `next - 2`; if the neighbor follows it, `next - 4` is the gate's own
@@ -680,7 +681,8 @@ mod tests {
     /// A trampoline out of `c.j` reach of [`CODE`].
     const FAR: usize = CODE + 0x1000;
 
-    /// Widens every compressed case with a neighbor on either side and checks
+    /// Widens every compressed case with a neighbor on either side, and with a
+    /// following neighbor also within `c.j` reach of its gate, and checks
     /// the context at every instruction it runs: in the gate it canonicalizes
     /// to the gate's first instruction or to `next`, and elsewhere, including
     /// the neighbor and the jump back in the trampoline, it is guest code.
@@ -689,9 +691,13 @@ mod tests {
     fn widened_sites_resume_equivalently_at_every_instruction() {
         let compressed = cases().into_iter().filter(|case| case.bytes.len() == 2);
         for case in compressed {
-            for neighbor in [Neighbor::Before, Neighbor::After] {
+            for (neighbor, trampoline) in [
+                (Neighbor::Before, FAR),
+                (Neighbor::After, FAR),
+                (Neighbor::After, BASE),
+            ] {
                 for execute_only in [false, true] {
-                    let name = (case.name, neighbor, execute_only);
+                    let name = (case.name, neighbor, trampoline, execute_only);
                     let (pair, order) = match neighbor {
                         Neighbor::Before => (
                             [C_ADDI_A1, [case.bytes[0], case.bytes[1]]],
@@ -709,19 +715,19 @@ mod tests {
                         CODE as u64,
                         case.kind,
                         neighbor,
-                        FAR as u64,
+                        trampoline as u64,
                         &mut gates,
                     )
                     .unwrap();
                     let end = CODE + 4;
-                    let tail = FAR + gates.len();
+                    let tail = trampoline + gates.len();
                     // The gate's start and `next`, and the guest code the
                     // trampoline runs.
                     let (start, next, outside) = match neighbor {
-                        Neighbor::Before => (FAR + 4, end, FAR..FAR + 4),
-                        Neighbor::After => (FAR, tail - 8, tail - 8..tail),
+                        Neighbor::Before => (trampoline + 4, end, trampoline..trampoline + 4),
+                        Neighbor::After => (trampoline, tail - 8, tail - 8..tail),
                     };
-                    let mut m = machine(&window, FAR, &gates);
+                    let mut m = machine(&window, trampoline, &gates);
                     m.execute_only = execute_only;
                     m.pc = CODE;
                     let mut expected = m.guest();
@@ -737,7 +743,7 @@ mod tests {
                     let mut visited = 0;
                     while m.pc != end {
                         let (result, canonical) = m.canonicalize(GateInterruption::Asynchronous);
-                        if m.pc < FAR || outside.contains(&m.pc) {
+                        if m.pc < trampoline || outside.contains(&m.pc) {
                             assert_eq!(
                                 result,
                                 GateSignalResult::NotGate,

@@ -50,6 +50,24 @@ fn executes_rewritten_gp_tls_and_ecall() {
     let original = fs::read(dir.join("guest.elf")).unwrap();
     let hooked = hook_syscalls_in_elf(&original, None).unwrap();
     assert_eq!(hook_syscalls_in_elf(&hooked, None).unwrap(), hooked);
+    // An absolute symbol may name the first site, even with bit 0 set, which
+    // then cannot be widened over the instruction before it, and the gp site
+    // after it is no neighbor either.
+    run(
+        dir,
+        link,
+        &[
+            "-Ttext=0x20000000",
+            "--defsym=inside=0x20000003",
+            "guest.o",
+            "-o",
+            "inside.elf",
+        ],
+    );
+    assert!(matches!(
+        hook_syscalls_in_elf(&fs::read(dir.join("inside.elf")).unwrap(), None),
+        Err(Error::UnsupportedExecutable(reason)) if reason.contains("RV64 at 0x20000002")
+    ));
     let footer_start = hooked.len() - TRAMPOLINE_HEADER_SIZE;
     let footer = decode_trampoline_header(&hooked[footer_start..])
         .unwrap()

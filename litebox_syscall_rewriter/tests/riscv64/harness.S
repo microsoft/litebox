@@ -22,7 +22,7 @@ _start:
     bne t1, a3, fail
     la t1, output
     ld t2, 8(t1)
-    li t3, 0x0000007300000075
+    li t3, 0x0000007300000094
     bne t2, t3, fail
     ld t1, 0(t1)
     li t2, 0x0000007300000073

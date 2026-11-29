@@ -5,8 +5,10 @@
 .global _start
 _start:
     # Out of C.J reach of the gates, each compressed gp site is widened over
-    # the instruction before it, or else the one after it.
+    # the instruction before it, or else the one after it. The architecture
+    # change puts a mapping symbol between the first site and its neighbor.
     c.li a5, 2
+    .option arch, +zba
     c.mv gp, a5
     c.mv t2, gp
     c.addi t2, 1
@@ -24,6 +26,14 @@ main:
     ld t0, -8(gp)
     c.mv gp, a4
     sd t0, 0(gp)
+    # Compressed stack accesses through gp.
+    addi sp, sp, -16
+    c.sdsp gp, 8(sp)
+    c.mv gp, a3
+    c.ldsp gp, 8(sp)
+    addi sp, sp, 16
+    c.mv t2, gp
+    bne t2, a4, failed
     # Floating-point accesses and moves through gp.
     fld ft0, 0(gp)
     fsd ft0, 8(gp)
@@ -33,9 +43,10 @@ main:
     bne t2, t0, failed
     fmv.x.d t2, ft1
     bne t2, a4, failed
-    feq.d gp, ft1, ft1
+    # ft1 holds a pointer's bits: a positive subnormal.
+    fclass.d gp, ft1
     c.mv t2, gp
-    li t1, 1
+    li t1, 1 << 5
     bne t2, t1, failed
     c.mv gp, a3
     # Atomics and CSR accesses run natively.

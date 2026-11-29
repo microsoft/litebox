@@ -3,17 +3,25 @@
 
 //! Ahead-of-time RV64 Linux rewriting for static, symbolized ELFs. Only scan
 //! instruction ranges identified by RISC-V ELF mapping symbols. Decode the
-//! integer register operands of RV64GC exactly, and refuse any other
-//! instruction or an unreachable gate rather than leaving a native syscall or
-//! a physical-gp access behind. Only integer register fields can name gp; `f3`
-//! is not gp. Floating-point instructions without integer operands stay
-//! native whatever their other fields hold.
-//! Register-selector hints stay in place. A cache-locality hint immediately
-//! before a relocated access may therefore be ineffective, as on hardware
-//! that implements the hint as a no-op.
+//! integer register operands of RV64GC exactly, as well as of extensions such
+//! as Zba and Zbb that share its integer opcodes and operand layouts, and
+//! refuse any other instruction, a jump into an instruction or an unreachable
+//! gate rather than leaving a native syscall or a physical-gp access behind.
+//! Only integer register fields can name gp; `f3` is not gp. Single- and
+//! double-precision floating-point arithmetic, such as fused multiply-add,
+//! sign injection or conversion between FP formats, has no integer operands
+//! and stays native whatever its other fields hold. Register-selector hints
+//! stay native, though a widened site may move one. A cache-locality hint
+//! separated from its access, by moving either, may therefore be ineffective,
+//! as on hardware that implements the hint as a no-op.
 
 use super::{Error, Result, TextSectionInfo, append_trampoline_footer, checked_add_u64};
-use alloc::{collections::BTreeSet, format, vec::Vec};
+use alloc::{
+    collections::{BTreeSet, VecDeque},
+    format,
+    vec::Vec,
+};
+use core::ops::Range;
 use litebox_trampoline::riscv64::gate::{self, GP, GateKind, Neighbor, RD, RS1, RS2, reg};
 use object::{Object, ObjectSection, ObjectSymbol};
 
@@ -46,8 +54,10 @@ fn native_without_gp(word: u32, fields: &[u32], pc: u64, what: &str) -> Result<S
 
 /// `funct5` of `lr`, which loads and acquires a reservation.
 const LR: u32 = 0x02;
-/// `funct5` of `sc`, which ends a reservation.
+/// `funct5` of `sc`.
 const SC: u32 = 0x03;
+/// The stack pointer, the base of compressed stack accesses.
+const SP: u32 = 2;
 
 /// Whether the AMO `word` is an RV64A instruction.
 const fn is_rv64a(word: u32) -> bool {
@@ -65,10 +75,11 @@ const fn is_f_or_d(word: u32) -> bool {
     word >> 25 & 3 <= 1
 }
 
-/// The integer register fields of the F or D OP-FP instruction `word`, or
-/// `None` for any other encoding. Zfa reuses some `funct5` values with an
-/// immediate in rs1 (`fli`) or an integer result (`fmvh.x.d`); the exact
-/// `funct3` and rs2 checks reject those.
+/// The integer register fields of the single- or double-precision OP-FP
+/// instruction `word`, or `None` if its operand layout is unknown. Zfa reuses
+/// some `funct5` values: those with FP operands only (`fminm`, `fround`) join
+/// the arithmetic, while the exact `funct3` and rs2 checks reject those with
+/// an immediate in rs1 (`fli`) or an integer result (`fmvh.x.d`).
 fn op_fp_integer_fields(word: u32) -> Option<&'static [u32]> {
     if !is_f_or_d(word) {
         return None;
@@ -108,6 +119,14 @@ fn word_site(word: u32, pc: u64) -> Result<Site> {
         0x17 => Site::Native,
         // Fused multiply-add: FP operands only.
         0x43 | 0x47 | 0x4b | 0x4f if is_f_or_d(word) => Site::Native,
+        // Comparisons and conversions to integers also accrue FP exception
+        // flags.
+        0x53 if matches!(word >> 27, 0x14 | 0x18) => native_without_gp(
+            word,
+            op_fp_integer_fields(word).ok_or_else(unknown)?,
+            pc,
+            "FP comparison or conversion",
+        )?,
         0x53 => operands(word, op_fp_integer_fields(word).ok_or_else(unknown)?),
         0x2f if is_rv64a(word) => native_without_gp(word, &[RD, RS1, RS2], pc, "AMO")?,
         // Zicsr: CSRRW, CSRRS and CSRRC read rs1; the immediate forms hold a
@@ -154,6 +173,25 @@ fn compressed_site(half: u16, pc: u64) -> Result<Site> {
         // c.lui: sign-extend the six-bit upper immediate. Zero is reserved.
         (1, 3) if imm6 != 0 => ((imm12 << 20).cast_signed() >> 8).cast_unsigned() | rd << RD | 0x37,
         (2, 0) => imm6 << 20 | rd << RS1 | 1 << 12 | rd << RD | 0x13, // c.slli
+        // c.lwsp and c.ldsp; rd = x0 is reserved.
+        (2, 2) if rd != 0 => {
+            let offset = (h >> 12 & 1) << 5 | (h >> 4 & 7) << 2 | (h >> 2 & 3) << 6;
+            offset << 20 | SP << RS1 | 2 << 12 | rd << RD | 0x03
+        }
+        (2, 3) if rd != 0 => {
+            let offset = (h >> 12 & 1) << 5 | (h >> 5 & 3) << 3 | (h >> 2 & 7) << 6;
+            offset << 20 | SP << RS1 | 3 << 12 | rd << RD | 0x03
+        }
+        // c.swsp and c.sdsp
+        (2, 6 | 7) => {
+            let offset = if group.1 == 6 {
+                (h >> 9 & 15) << 2 | (h >> 7 & 3) << 6
+            } else {
+                (h >> 10 & 7) << 3 | (h >> 7 & 7) << 6
+            };
+            let funct3 = group.1 - 4;
+            (offset >> 5) << 25 | rs << RS2 | SP << RS1 | funct3 << 12 | (offset & 31) << RD | 0x23
+        }
         (2, 4) if rs != 0 => {
             // c.mv / c.add
             let lhs = if h & (1 << 12) == 0 { 0 } else { rd };
@@ -170,21 +208,26 @@ fn compressed_site(half: u16, pc: u64) -> Result<Site> {
 }
 
 /// The most instructions a constrained LR/SC loop, whose forward progress the
-/// ISA guarantees, spans. A gate's stores and jumps between its LR and SC
-/// would void that guarantee.
+/// ISA guarantees, spans. A gate's stores and jumps anywhere in it would void
+/// that guarantee.
 const LR_SC_LOOP_LIMIT: u32 = 16;
 
 /// Whether the compressed instruction `half`, which [`compressed_site`]
 /// classifies as native, behaves the same at any pc and falls through, so a
 /// widened site may absorb it: it is not a control transfer, a breakpoint or
-/// an illegal encoding.
+/// a reserved encoding.
 fn movable(half: u16) -> bool {
     let h = u32::from(half);
     match (h & 3, h >> 13) {
         (1, 5..=7) => false,      // c.j, c.beqz, c.bnez
         (2, 4) => reg(h, 2) != 0, // c.jr, c.jalr, c.ebreak
-        // c.addi4spn with a zero immediate is reserved, as is c.unimp (0).
+        // Reserved: c.addi4spn with a zero immediate, as c.unimp (0) is;
+        // c.addiw, c.lwsp and c.ldsp with rd = x0; c.lui and c.addi16sp with
+        // a zero immediate; and two RV64 C.MISC-ALU forms.
         (0, 0) => h & 0x1fe0 != 0,
+        (1, 1) | (2, 2 | 3) => reg(h, RD) != 0,
+        (1, 3) => h & 0x107c != 0,
+        (1, 4) => h & 0x1c40 != 0x1c40,
         _ => true,
     }
 }
@@ -255,43 +298,138 @@ fn add_direct_targets(mut bytes: &[u8], mut pc: u64, targets: &mut BTreeSet<u64>
     }
 }
 
-/// Rewrites the code `bytes` at `start`. `targets` holds every address code
-/// is known to jump to; a widened site's second instruction must not be one.
+/// What an instruction does in an LR/SC loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Lr,
+    Sc,
+    Gate,
+    /// A direct jump or branch back to the given pc.
+    Back(u64),
+    Other,
+}
+
+/// Finds gates in constrained LR/SC loops from the latest
+/// [`LR_SC_LOOP_LIMIT`] instructions of a code stream. Such a loop is an LR,
+/// its SC and the code that retries it, all within the limit. A gate may share
+/// one with an LR if it lies between the LR and an SC, or if jumps or branches
+/// back, each covering the instructions from its target up to itself, cover
+/// both within the limit, as they must for a loop through both.
+#[derive(Default)]
+struct LrSc {
+    /// The latest instructions' pcs and roles, oldest first.
+    recent: VecDeque<(u64, Role)>,
+}
+
+impl LrSc {
+    /// Adds the instruction at `pc`, which has `role`, checking the loops it
+    /// may end.
+    fn push(&mut self, pc: u64, role: Role) -> Result<()> {
+        if self.recent.len() == LR_SC_LOOP_LIMIT as usize {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((pc, role));
+        let end = self.recent.len() - 1;
+        let gate = match role {
+            Role::Sc => self
+                .recent
+                .iter()
+                .position(|&(_, role)| role == Role::Lr)
+                .and_then(|lr| self.gate(&(lr + 1..end))),
+            Role::Back(_) => self.closed(end),
+            _ => None,
+        };
+        match gate {
+            Some(gate) => Err(unsupported(gate, "gate inside an LR/SC loop")),
+            None => Ok(()),
+        }
+    }
+
+    /// The first gate that a loop through the jump or branch back at `end`,
+    /// and perhaps another recent one, may run along with an LR.
+    fn closed(&self, end: usize) -> Option<u64> {
+        let this = self.covered(end)?;
+        for other in (0..=end).filter_map(|at| self.covered(at)) {
+            for (gates, lrs) in [(&this, &other), (&other, &this)] {
+                if self
+                    .recent
+                    .range(lrs.clone())
+                    .any(|&(_, role)| role == Role::Lr)
+                    && let Some(gate) = self.gate(gates)
+                {
+                    return Some(gate);
+                }
+            }
+        }
+        None
+    }
+
+    /// The recent instructions that the jump or branch back at `at` covers,
+    /// from the one holding its target up to itself, if all are recent.
+    fn covered(&self, at: usize) -> Option<Range<usize>> {
+        let Role::Back(target) = self.recent[at].1 else {
+            return None;
+        };
+        let after = self.recent.partition_point(|&(pc, _)| pc <= target);
+        Some(after.checked_sub(1)?..at)
+    }
+
+    /// The pc of the first gate among the recent instructions in `range`.
+    fn gate(&self, range: &Range<usize>) -> Option<u64> {
+        self.recent
+            .range(range.clone())
+            .find(|&&(_, role)| role == Role::Gate)
+            .map(|&(pc, _)| pc)
+    }
+}
+
+/// Rewrites the code `bytes` at `start`, continuing the code stream whose
+/// latest instructions `lr_sc` holds. `targets` holds every address code is
+/// known to jump to. None may lie inside an instruction, where it would start
+/// a stream this decoding misses, nor at a widened site's second instruction.
 fn rewrite_range(
     bytes: &mut [u8],
     start: u64,
     base: u64,
     targets: &BTreeSet<u64>,
+    lr_sc: &mut LrSc,
     gates: &mut Vec<u8>,
 ) -> Result<()> {
     if start & 1 != 0 {
         return Err(unsupported(start, "unaligned code range"));
     }
-    // Instructions since an LR whose SC may still follow.
-    let mut since_lr: Option<u32> = None;
     // The offset of the previous instruction, if a widened site may absorb it.
     let mut neighbor: Option<usize> = None;
     let mut offset = 0;
     while offset < bytes.len() {
         let pc = checked_add_u64(start, offset as u64, "RV64 code PC")?;
-        since_lr = since_lr.map(|n| n + 1).filter(|&n| n < LR_SC_LOOP_LIMIT);
         let truncated = || unsupported(pc, "truncated instruction");
         let rest = &bytes[offset..];
         let half = u16::from_le_bytes(*rest.first_chunk().ok_or_else(truncated)?);
-        let (width, site, amo) = if half & 3 == 3 {
+        let target = direct_target(rest, pc);
+        let (width, site, reservation) = if half & 3 == 3 {
             let word = u32::from_le_bytes(*rest.first_chunk().ok_or_else(truncated)?);
-            let amo = (word & 0x7f == 0x2f).then_some(word >> 27);
-            (4, word_site(word, pc)?, amo)
+            if targets.contains(&(pc + 2)) {
+                return Err(unsupported(pc, "jump target inside an instruction"));
+            }
+            let reservation = (word & 0x7f == 0x2f).then_some(word >> 27);
+            (4, word_site(word, pc)?, reservation)
         } else {
             (2, compressed_site(half, pc)?, None)
         };
+        let role = match (&site, reservation) {
+            (Site::Gate(_), _) => Role::Gate,
+            (_, Some(LR)) => Role::Lr,
+            (_, Some(SC)) => Role::Sc,
+            _ => target
+                .filter(|&target| target <= pc)
+                .map_or(Role::Other, Role::Back),
+        };
+        lr_sc.push(pc, role)?;
         let mut end = offset + width;
         let previous = neighbor.take();
         match site {
             Site::Gate(kind) => {
-                if since_lr.is_some() {
-                    return Err(unsupported(pc, "gate inside an LR/SC sequence"));
-                }
                 let gate = checked_add_u64(base, gates.len() as u64, "RV64 gate")?;
                 if width == 4 || gate::compressed_jump_reaches(pc, gate) {
                     gate::emit(&mut bytes[offset..end], pc, kind, base, gates)?;
@@ -311,10 +449,9 @@ fn rewrite_range(
             Site::Native if width == 2 && movable(half) => neighbor = Some(offset),
             Site::Native => (),
         }
-        match amo {
-            Some(LR) => since_lr = Some(0),
-            Some(SC) => since_lr = None,
-            _ => (),
+        if end > offset + width {
+            // The site's window absorbed the next instruction.
+            lr_sc.push(pc + 2, Role::Other)?;
         }
         offset = end;
     }
@@ -352,9 +489,29 @@ fn widening(
 pub(super) struct Code {
     /// The instruction ranges.
     ranges: Vec<TextSectionInfo>,
-    /// The entry point and the symbols in executable sections: addresses
-    /// code may jump to indirectly.
+    /// The entry point and the symbols that may name code, with bit 0 clear:
+    /// addresses code may jump to indirectly.
     entries: BTreeSet<u64>,
+}
+
+/// Whether the ELF `symbol` is a mapping symbol, and if so, whether code
+/// rather than data follows it. Mapping symbols are local and untyped, named
+/// `$d`, `$x` or `$x<ISA>` and optionally a `.` and any suffix; names are
+/// compared as bytes, so one that is not UTF-8 is classified all the same.
+fn mapping(symbol: &object::read::elf::ElfSymbol64<'_, '_>) -> Option<bool> {
+    let elf_symbol = symbol.elf_symbol();
+    if elf_symbol.st_bind() != object::elf::STB_LOCAL
+        || elf_symbol.st_type() != object::elf::STT_NOTYPE
+    {
+        return None;
+    }
+    let name = symbol.name_bytes().unwrap_or_default();
+    match name.split(|&b| b == b'.').next().unwrap_or(name) {
+        b"$d" => Some(false),
+        b"$x" => Some(true),
+        stem if stem.starts_with(b"$xrv64") => Some(true),
+        _ => None,
+    }
 }
 
 /// The code ranges of `file` and the addresses code may jump to indirectly.
@@ -377,7 +534,20 @@ pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
         ));
     }
     let mut ranges = Vec::new();
-    let mut entries = BTreeSet::from([file.entry()]);
+    // Any defined symbol but a mapping symbol, a file or a TLS offset may name
+    // code, whatever section defines it, and a jump to it clears bit 0.
+    let entries = elf
+        .symbols()
+        .chain(elf.dynamic_symbols())
+        .filter(|s| {
+            !s.is_undefined()
+                && !matches!(s.kind(), object::SymbolKind::File | object::SymbolKind::Tls)
+                && mapping(s).is_none()
+        })
+        .map(|s| s.address())
+        .chain([file.entry()])
+        .map(|address| address & !1)
+        .collect();
     for section in file.sections() {
         let object::SectionFlags::Elf { sh_flags } = section.flags() else {
             continue;
@@ -390,24 +560,11 @@ pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
             .file_range()
             .ok_or_else(|| unsupported(section.address(), "missing section bytes"))?;
         let end = checked_add_u64(section.address(), size, "RV64 section end")?;
-        let mut marks = Vec::new();
-        for symbol in file
+        let mut marks: Vec<_> = elf
             .symbols()
             .filter(|s| s.section_index() == Some(section.index()))
-        {
-            let Ok(name) = symbol.name() else { continue };
-            let stem = name.split('.').next().unwrap_or(name);
-            let code = match stem {
-                "$d" => false,
-                "$x" => true,
-                x if x.starts_with("$xrv64") => true,
-                _ => {
-                    entries.insert(symbol.address());
-                    continue;
-                }
-            };
-            marks.push((symbol.address(), code));
-        }
+            .filter_map(|s| Some((s.address(), mapping(&s)?)))
+            .collect();
         marks.sort_unstable();
         marks.dedup();
         if marks.first().map(|m| m.0) != Some(section.address()) {
@@ -442,6 +599,18 @@ pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
             "missing RV64 code sections".into(),
         ));
     }
+    // Sorted, so that rewriting carries an LR/SC loop into virtually adjacent
+    // code. Contiguous code is one instruction stream, so a widened site may
+    // absorb a neighbor across a mapping symbol.
+    ranges.sort_unstable_by_key(|range| range.vaddr);
+    ranges.dedup_by(|next, previous| {
+        let contiguous = previous.vaddr.checked_add(previous.size) == Some(next.vaddr)
+            && previous.file_offset.checked_add(previous.size) == Some(next.file_offset);
+        if contiguous {
+            previous.size += next.size;
+        }
+        contiguous
+    });
     Ok(Code { ranges, entries })
 }
 
@@ -456,12 +625,20 @@ pub(super) fn rewrite_elf(
         add_direct_targets(super::section_slice(buf, range)?, range.vaddr, &mut targets);
     }
     let mut gates = Vec::new();
+    let mut lr_sc = LrSc::default();
+    let mut previous_end = None;
     for range in &code.ranges {
+        // An LR/SC loop may continue into virtually adjacent code.
+        if previous_end != Some(range.vaddr) {
+            lr_sc = LrSc::default();
+        }
+        previous_end = range.vaddr.checked_add(range.size);
         rewrite_range(
             super::section_slice_mut(buf, range)?,
             range.vaddr,
             base,
             &targets,
+            &mut lr_sc,
             &mut gates,
         )?;
     }
@@ -515,7 +692,14 @@ mod tests {
     fn rewrite(words: &[u32]) -> Result<Vec<u32>> {
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut gates = Vec::new();
-        rewrite_range(&mut code, 0, 0x1000, &BTreeSet::new(), &mut gates)?;
+        rewrite_range(
+            &mut code,
+            0,
+            0x1000,
+            &BTreeSet::new(),
+            &mut LrSc::default(),
+            &mut gates,
+        )?;
         Ok(gates
             .as_chunks()
             .0
@@ -553,13 +737,14 @@ mod tests {
             (
                 "feq.d gp, f3, f3",
                 r_type(0x51, F3, F3, 2, GP, 0x53),
-                Gate(&[RD]),
+                Rejected,
             ),
             (
                 "fcvt.l.d gp, f3",
                 r_type(0x61, 2, F3, 1, GP, 0x53),
-                Gate(&[RD]),
+                Rejected,
             ),
+            ("fcvt.l.d a0, f3", r_type(0x61, 2, F3, 1, A0, 0x53), Native),
             (
                 "fcvt.d.l f3, gp",
                 r_type(0x69, 2, GP, 7, F3, 0x53),
@@ -571,6 +756,11 @@ mod tests {
                 Gate(&[RD]),
             ),
             ("fclass.d a0, f3", r_type(0x71, 0, F3, 1, A0, 0x53), Native),
+            (
+                "fclass.d gp, f3",
+                r_type(0x71, 0, F3, 1, GP, 0x53),
+                Gate(&[RD]),
+            ),
             (
                 "fmv.d.x f3, gp",
                 r_type(0x79, 0, GP, 0, F3, 0x53),
@@ -650,21 +840,104 @@ mod tests {
         }
     }
 
+    const NOP: u32 = 0x13;
+    const LR_W: u32 = r_type(LR << 2, 0, A2, 2, A0, 0x2f);
+    const SC_W: u32 = r_type(SC << 2, A1, A2, 2, A0, 0x2f);
+
+    const fn bnez_a0(offset: i32) -> u32 {
+        let imm = offset.cast_unsigned();
+        (imm >> 12 & 1) << 31
+            | (imm >> 5 & 0x3f) << 25
+            | A0 << RS1
+            | 1 << 12
+            | (imm >> 1 & 15) << 8
+            | (imm >> 11 & 1) << 7
+            | 0x63
+    }
+
     #[test]
     fn gates_stay_outside_constrained_lr_sc_loops() {
-        const NOP: u32 = 0x13;
-        let lr = r_type(LR << 2, 0, A2, 2, A0, 0x2f);
-        let sc = r_type(SC << 2, A1, A2, 2, A0, 0x2f);
+        let (lr, sc) = (LR_W, SC_W);
+        // A gate between an LR and an SC runs in the sequence, even if a
+        // branch over an earlier SC reaches that one.
         assert!(rewrite(&[lr, ADDI_A0_GP, sc]).is_err());
-        assert!(rewrite(&[ADDI_A0_GP, lr, sc, ADDI_A0_GP]).is_ok());
-        // A constrained loop spans at most 16 instructions, its LR included.
+        assert!(rewrite(&[lr, sc, ADDI_A0_GP, sc]).is_err());
+        assert!(rewrite(&[lr, sc, ADDI_A0_GP]).is_ok());
+        // One a jump or branch back to the LR or before it covers may run in
+        // a retry, whether before the LR or after the SC.
+        assert!(rewrite(&[lr, sc, ADDI_A0_GP, bnez_a0(-12)]).is_err());
+        assert!(rewrite(&[ADDI_A0_GP, lr, sc, bnez_a0(-12)]).is_err());
+        assert!(rewrite(&[ADDI_A0_GP, lr, sc, bnez_a0(-8), ADDI_A0_GP]).is_ok());
+        assert!(rewrite(&[NOP, lr, sc, bnez_a0(-8), ADDI_A0_GP, bnez_a0(-20)]).is_err());
+        // So may one that jumps or branches back chain to.
+        let chained = [lr, bnez_a0(8), bnez_a0(-8), sc, ADDI_A0_GP, bnez_a0(-12)];
+        assert!(rewrite(&chained).is_err());
+        let chained = [NOP, ADDI_A0_GP, bnez_a0(-8), lr, sc, bnez_a0(-12)];
+        assert!(rewrite(&chained).is_err());
+        // Loops that never reach the LR don't retry it.
+        assert!(rewrite(&[lr, sc, ADDI_A0_GP, bnez_a0(-4)]).is_ok());
+        assert!(rewrite(&[lr, sc, NOP, ADDI_A0_GP, bnez_a0(-8)]).is_ok());
+        // A constrained loop spans at most 16 instructions.
+        let mut words = [NOP; 17];
+        words[12..].copy_from_slice(&[lr, sc, ADDI_A0_GP, bnez_a0(-60), NOP]);
+        assert!(rewrite(&words[..16]).is_err());
+        words[12..].copy_from_slice(&[NOP, lr, sc, ADDI_A0_GP, bnez_a0(-64)]);
+        assert!(rewrite(&words).is_ok());
         let mut words = [NOP; 17];
         words[0] = lr;
-        words[15] = ADDI_A0_GP;
+        words[14..16].copy_from_slice(&[ADDI_A0_GP, sc]);
         assert!(rewrite(&words[..16]).is_err());
-        words[15] = NOP;
-        words[16] = ADDI_A0_GP;
+        words[14..].copy_from_slice(&[NOP, ADDI_A0_GP, sc]);
         assert!(rewrite(&words).is_ok());
+        // So does an instruction a widened site absorbs.
+        let site = u32::from(C_MV_GP_A5) | u32::from(C_LI_A0) << 16;
+        let mut words = [NOP; 16];
+        words[..4].copy_from_slice(&[lr, sc, bnez_a0(-8), site]);
+        words[14] = bnez_a0(-56);
+        assert!(rewrite(&words[..15]).is_err());
+        words[14] = NOP;
+        words[15] = bnez_a0(-60);
+        assert!(rewrite(&words).is_ok());
+    }
+
+    #[test]
+    fn lr_sc_loops_continue_into_virtually_adjacent_code() {
+        // The loop's LR ends one range, and the rest of it starts another.
+        let words = [LR_W, NOP, ADDI_A0_GP, SC_W, bnez_a0(-12)];
+        let buf: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rewrite = |vaddr| {
+            let range = |file_offset, vaddr, size| TextSectionInfo {
+                vaddr,
+                file_offset,
+                size,
+            };
+            let code = Code {
+                ranges: alloc::vec![range(0, 0x1000, 4), range(8, vaddr, 12)],
+                entries: BTreeSet::new(),
+            };
+            rewrite_elf(&[], &mut buf.clone(), &code, 0x2000)
+        };
+        // Adjacent in memory, though not in the file
+        assert!(rewrite(0x1004).is_err());
+        assert!(rewrite(0x1008).is_ok());
+    }
+
+    #[test]
+    fn jumps_into_instructions_are_refused() {
+        let code = NOP.to_le_bytes();
+        let rewrite = |target| {
+            rewrite_range(
+                &mut code.clone(),
+                0,
+                0x1000,
+                &BTreeSet::from([target]),
+                &mut LrSc::default(),
+                &mut Vec::new(),
+            )
+        };
+        // The nop's upper half may start an instruction stream of its own.
+        assert!(rewrite(2).is_err());
+        assert!(rewrite(0).is_ok());
     }
 
     #[test]
@@ -674,11 +947,34 @@ mod tests {
     }
 
     #[test]
+    fn compressed_stack_accesses_through_gp_expand_exactly() {
+        for (instruction, half, expanded) in [
+            ("c.lwsp gp, 164(sp)", 0x519a, 0x0a41_2183),
+            ("c.ldsp gp, 360(sp)", 0x71b6, 0x1681_3183),
+            ("c.swsp gp, 196(sp)", 0xc38e, 0x0c31_2223),
+            ("c.sdsp gp, 328(sp)", 0xe68e, 0x1431_3423),
+        ] {
+            let Ok(Site::Gate(GateKind::Gp { word, .. })) = compressed_site(half, 0) else {
+                panic!("{instruction} is not a gp site");
+            };
+            assert_eq!(word, expanded, "{instruction}");
+        }
+    }
+
+    #[test]
     fn compressed_gate_reach_ends_at_2046_bytes() {
         let mut code = [0x0e, 0x85, 0x82, 0x80]; // c.mv a0,gp; ret
         let mut out_of_range = code;
         // Gates are 4-byte aligned, so the site is not.
-        rewrite_range(&mut code, 2, 2048, &BTreeSet::new(), &mut Vec::new()).unwrap();
+        rewrite_range(
+            &mut code,
+            2,
+            2048,
+            &BTreeSet::new(),
+            &mut LrSc::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(code[2..], [0x82, 0x80]);
         assert!(
             rewrite_range(
@@ -686,6 +982,7 @@ mod tests {
                 0,
                 2048,
                 &BTreeSet::new(),
+                &mut LrSc::default(),
                 &mut Vec::new()
             )
             .is_err()
@@ -722,7 +1019,14 @@ mod tests {
         let mut code: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
         let mut gates = Vec::new();
         let targets = targets.iter().copied().collect();
-        rewrite_range(&mut code, 0, FAR, &targets, &mut gates)?;
+        rewrite_range(
+            &mut code,
+            0,
+            FAR,
+            &targets,
+            &mut LrSc::default(),
+            &mut gates,
+        )?;
         Ok((code, gates))
     }
 
@@ -734,8 +1038,8 @@ mod tests {
         let (code, gates) = widen(&[C_LD_A5, C_MV_GP_A5], &[]).unwrap();
         assert_eq!(direct_target(&code, 0), Some(FAR));
         assert_eq!(word(&gates), padded(C_LD_A5));
-        // A jump to the site rules that out, so the neighbor after it runs
-        // after the gate, which ends with a jump back past it.
+        // A jump to the site rules that out, so the neighbor after it runs in
+        // the trampoline after the gate, then jumps back past its original.
         let (code, gates) = widen(&[C_LD_A5, C_MV_GP_A5, C_LI_A0], &[2]).unwrap();
         assert_eq!(code[..2], C_LD_A5.to_le_bytes());
         assert_eq!(direct_target(&code[2..], 2), Some(FAR));
@@ -758,10 +1062,17 @@ mod tests {
         for (case, halves) in [
             ("control transfers", &[C_J, C_MV_GP_A5, RET][..]),
             ("traps", &[C_EBREAK, C_MV_GP_A5, C_UNIMP]),
+            // c.lwsp x0, 0(sp); c.addi16sp sp, 0
+            (
+                "reserved loads and immediates",
+                &[0x4002, C_MV_GP_A5, 0x6101],
+            ),
+            // c.addiw x0, 1; the reserved C.MISC-ALU form 0x9c41
+            ("other reserved encodings", &[0x2005, C_MV_GP_A5, 0x9c41]),
             ("adjacent sites", &[C_MV_GP_A5, C_MV_GP_A5]),
-            // nop, the low half of a 32-bit instruction, and the end of the
-            // code.
-            ("no compressed neighbors", &[0x0013, 0x0000, C_MV_GP_A5]),
+            // addi a0, sp, 0, whose upper half alone would be c.nop, and the
+            // end of the code.
+            ("no compressed neighbors", &[0x0513, 0x0001, C_MV_GP_A5]),
         ] {
             assert!(widen(halves, &[]).is_err(), "{case}");
         }
@@ -784,7 +1095,15 @@ mod tests {
             ("jalr ra, 0(gp)", &mut [0xe7, 0x80, 0x01, 0x00]),
         ] {
             assert!(
-                rewrite_range(bytes, 0, 0x100, &BTreeSet::new(), &mut Vec::new()).is_err(),
+                rewrite_range(
+                    bytes,
+                    0,
+                    0x100,
+                    &BTreeSet::new(),
+                    &mut LrSc::default(),
+                    &mut Vec::new()
+                )
+                .is_err(),
                 "{instruction}"
             );
         }

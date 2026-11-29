@@ -155,15 +155,15 @@ pub enum GateKind {
     /// `word` must fall through to the next instruction. When `word` writes
     /// gp, [recovery](super::recovery) may restart the original instruction
     /// after the relocated `word` has run but before the gate stores its
-    /// result, so running `word` again must have the same effect: besides
-    /// writing the scratch register it may only accrue floating-point
-    /// exception flags, as for a load, an integer computation or a move,
-    /// conversion, comparison or classification from FP registers. Any other
-    /// `word` is followed directly by the reload, which completes the gate.
-    /// The rewriter relocates only integer and FP loads and stores, integer
-    /// computations, `lui`, and moves, conversions, comparisons and
-    /// classifications between FP and integer registers. It rejects control
-    /// transfers, AMOs and CSR accesses that use gp.
+    /// result, so writing the scratch register must then be its only effect,
+    /// as for a load, an integer computation, or a move or classification
+    /// from an FP register. Any other `word` is followed directly by the
+    /// reload, which completes the gate. The rewriter relocates only integer
+    /// and FP loads and stores, integer computations, `lui`, moves and
+    /// conversions from integer to FP registers, and moves and
+    /// classifications from FP to integer registers. It rejects control
+    /// transfers, AMOs, CSR accesses, and FP comparisons and conversions to
+    /// integers, that use gp.
     Gp { word: u32, fields: &'static [u32] },
 }
 
@@ -231,16 +231,17 @@ const C_NOP: u16 = 0x0001;
 /// [`Neighbor::Before`]) or after it (for [`Neighbor::After`]) and then
 /// returns to `pc + 4`.
 ///
-/// A signal the neighbor raises, or one that interrupts it, reports its
-/// trampoline pc, so the neighbor must not depend on its pc, as a control
+/// The neighbor must be a compressed instruction that falls through and has
+/// no gp operand. A signal it raises, or one that interrupts it, reports its
+/// trampoline pc, so it must not depend on its pc either, as a control
 /// transfer does. Nothing may jump to the second half of `window`.
 ///
 /// # Errors
 /// Fails, before appending anything, if the gate would not be 4-byte aligned,
 /// `kind` is not [`GateKind::Gp`], either half of `window` is not a compressed
-/// instruction, or a `c.j` at the site can reach its gate; recovery requires
-/// all of these. Otherwise fails if a jump is out of range or an address
-/// overflows.
+/// instruction, or, for [`Neighbor::Before`], a `c.j` at the site can reach
+/// its gate; recovery requires all of these. Otherwise fails if a jump is out
+/// of range or an address overflows.
 ///
 /// # Panics
 /// Panics if `fields` names all of t0, t1 and t2, as [`emit`] does.
@@ -266,13 +267,16 @@ pub fn emit_widened(
         return refuse("not two compressed instructions");
     }
     let next = checked_add(pc, 4, "RV64 resume PC")?;
-    let (site, gate, absorbed) = match neighbor {
-        Neighbor::Before => (next - 2, checked_add(start, 4, "RV64 gate")?, halves[0]),
-        Neighbor::After => (pc, start, halves[1]),
+    let (site, absorbed) = match neighbor {
+        Neighbor::Before => {
+            let site = next - 2;
+            if compressed_jump_reaches(site, checked_add(start, 4, "RV64 gate")?) {
+                return refuse("a c.j reaches its gate");
+            }
+            (site, halves[0])
+        }
+        Neighbor::After => (pc, halves[1]),
     };
-    if compressed_jump_reaches(site, gate) {
-        return refuse("a c.j reaches its gate");
-    }
     let jump = jal(pc, start)?;
     let padded = u32::from(absorbed) | u32::from(C_NOP) << 16;
     match neighbor {
