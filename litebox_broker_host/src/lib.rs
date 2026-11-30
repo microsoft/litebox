@@ -2190,20 +2190,15 @@ fn handle_segment_request(
         SegmentRequest::Remove(id) => {
             segment::remove(process, id)?.map(|()| SegmentResponse::Remove)
         }
-        SegmentRequest::PrepareAttach(request) => {
-            segment::prepare_attach(process, request, |_, _, _, _| {
-                Err(SegmentError::Unavailable)
-            })?
-            .map(SegmentResponse::PrepareAttach)
+        SegmentRequest::Attach(request) => segment::attach(process, request, |_, _, _, _| {
+            Err(SegmentError::Unavailable)
+        })?
+        .map(SegmentResponse::Attach),
+        SegmentRequest::Retain(areas) => {
+            segment::retain(process, areas)?.map(|()| SegmentResponse::Retain)
         }
-        SegmentRequest::ConfirmAttach(request) => {
-            segment::confirm_attach(process, request)?.map(|()| SegmentResponse::ConfirmAttach)
-        }
-        SegmentRequest::CancelAttach(attachment) => {
-            segment::cancel_attach(process, attachment)?.map(|()| SegmentResponse::CancelAttach)
-        }
-        SegmentRequest::SetAttachments(counts) => {
-            segment::set_attachments(process, counts)?.map(|()| SegmentResponse::SetAttachments)
+        SegmentRequest::Release(areas) => {
+            segment::release(process, areas)?.map(|()| SegmentResponse::Release)
         }
         SegmentRequest::Info => segment::info(process)?.map(SegmentResponse::Info),
         SegmentRequest::SlotStatus(request) => {

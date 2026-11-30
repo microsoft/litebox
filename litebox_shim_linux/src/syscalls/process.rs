@@ -1038,7 +1038,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .new_pid_namespace
                     .then_some(PidNamespaceOptions::INIT),
                 sibling: relation.sibling,
-                inherit_segment_attachments_since: None,
+                inherit_segment_attachments: false,
             })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`

@@ -22,10 +22,9 @@ use crate::{
 use litebox_broker_protocol::{
     fs::MapFileResponse,
     segment::{
-        ConfirmSegmentAttachRequest, GetSegmentRequest, PrepareSegmentAttachRequest,
-        PreparedSegmentAttach, SegmentAttachId, SegmentAttachmentCount, SegmentAttachmentCounts,
-        SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest,
-        SegmentStatus, SetSegmentRequest,
+        AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
+        SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
+        SetSegmentRequest,
     },
     shared_futex::SharedMemoryId,
 };
@@ -166,9 +165,9 @@ impl Drop for SegmentCharge {
 
 struct Segment {
     status: SegmentStatus,
-    /// Reservations, which pin the segment like attachments but are not
-    /// counted in its metadata.
-    pending_attaches: u64,
+    /// Attaches delivering the backing object, which pin the segment like
+    /// areas but are not counted in its metadata until delivered.
+    delivering: u64,
     /// Page-rounded length of `backing`.
     length: u64,
     /// Where the segment is in its namespace's slots.
@@ -183,28 +182,25 @@ struct Segment {
 
 impl Segment {
     fn ready_to_free(&self) -> bool {
-        self.status.removed && self.status.attachments == 0 && self.pending_attaches == 0
+        self.status.removed && self.status.attachments == 0 && self.delivering == 0
     }
 
-    /// Fails with `NoSpace` unless `count` more attachments or reservations fit.
+    /// Fails with `NoSpace` unless `count` more areas or delivering attaches fit.
     fn check_room(&self, count: u64) -> SegmentResult<()> {
         self.status
             .attachments
-            .checked_add(self.pending_attaches)
+            .checked_add(self.delivering)
             .and_then(|total| total.checked_add(count))
             .map(drop)
             .ok_or(SegmentError::NoSpace)
     }
 
-    /// Records the time and process of an attach, which callers count themselves.
-    fn stamp_attach(&mut self, process: &BrokerProcess) {
+    /// Counts `count` more areas mapped by `process`, recording the time and
+    /// process of the attach.
+    fn record_attach(&mut self, process: &BrokerProcess, count: u64) {
+        self.status.attachments += count;
         self.status.attach_time = process.core.timer_provider.current_time().as_secs();
         self.last_operator = Some(Arc::clone(&process.ids));
-    }
-
-    /// The most areas `attaches` attaches can map: one per page of the segment each.
-    fn max_areas(&self, attaches: u64) -> u64 {
-        attaches.saturating_mul(self.length / PAGE_SIZE)
     }
 }
 
@@ -284,8 +280,15 @@ impl SegmentRef {
         }
     }
 
-    fn cancel(&self) {
-        self.update_and_prune(|entry| entry.pending_attaches -= 1);
+    /// Ends an attach's delivery, counting it as one area mapped by `process`
+    /// if `delivered` is set.
+    fn end_delivery(&self, process: &BrokerProcess, delivered: bool) {
+        self.update_and_prune(|entry| {
+            entry.delivering -= 1;
+            if delivered {
+                entry.record_attach(process, 1);
+            }
+        });
     }
 
     fn record_detach(&self, process: &BrokerProcess, count: u64) {
@@ -300,16 +303,11 @@ impl SegmentRef {
 #[derive(Clone)]
 struct Attachment {
     segment: SegmentRef,
-    /// Mapped areas, which one attach starts with and splitting adds to.
+    /// How many areas the process maps.
     count: u64,
-    /// At most the confirmed and inherited attaches that still have an area,
-    /// which bound `count`.
-    attaches: u64,
-    /// The generation of the process's count that `count` last applied.
-    generation: u64,
 }
 
-/// A process's segment namespace, attachments and reservations.
+/// A process's segment namespace, and the areas of segments it maps.
 #[derive(Default)]
 pub(crate) struct ProcessSegments {
     // Lock order: process, namespace, segment, IDs. The registry owns all live
@@ -317,31 +315,17 @@ pub(crate) struct ProcessSegments {
     // unrelated segments in an otherwise dead namespace.
     namespace: Arc<Namespace>,
     attachments: BTreeMap<SegmentId, Attachment>,
-    pending_attaches: BTreeMap<SegmentAttachId, SegmentRef>,
-    last_attach_id: u64,
-    /// The newest generation of a count that ended an attachment. A count
-    /// no newer for a segment the process no longer holds is stale.
-    ended_generation: u64,
     closed: bool,
 }
 
 impl ProcessSegments {
-    /// Whether a count of segment `id` with `generation` is newer than the
-    /// last one applied, or than the one that ended the process's attachment.
-    fn is_newer(&self, id: SegmentId, generation: u64) -> bool {
-        match self.attachments.get(&id) {
-            Some(held) => generation > held.generation,
-            None => generation > self.ended_generation,
-        }
-    }
-
     /// Moves the process to a new, empty namespace. Its attachments live on.
     pub(crate) fn reset_namespace(&mut self) {
         self.namespace = Arc::default();
     }
 
     /// Creates segment state for a child, sharing its creator's namespace. It
-    /// holds no attachments unless it inherits them ([`inherit`]).
+    /// maps no areas unless it inherits them ([`inherit`]).
     pub(crate) fn new_for_child(&self) -> Self {
         Self {
             namespace: Arc::clone(&self.namespace),
@@ -355,14 +339,11 @@ impl ProcessSegments {
         Arc::ptr_eq(&self.namespace, &other.namespace)
     }
 
-    /// Releases every reservation and attachment of `process` and leaves its
-    /// namespace, refusing later requests.
+    /// Releases every area of `process` and leaves its namespace, refusing
+    /// later requests.
     pub(crate) fn close(&mut self, process: &BrokerProcess) {
         if !self.closed {
             self.closed = true;
-            for (_, reservation) in core::mem::take(&mut self.pending_attaches) {
-                reservation.cancel();
-            }
             for (_, a) in core::mem::take(&mut self.attachments) {
                 a.segment.record_detach(process, a.count);
             }
@@ -440,88 +421,50 @@ pub fn set(
     finish(Caller::new(process).and_then(|caller| caller.set(request)))
 }
 
-/// Unpublishes a segment's key. Existing attachments and reservations keep it
-/// alive and attachable by ID.
+/// Unpublishes a segment's key. Existing attachments keep it alive and
+/// attachable by ID.
 pub fn remove(process: &BrokerProcess, id: SegmentId) -> crate::Result<SegmentResult<()>> {
     finish(Caller::new(process).and_then(|caller| caller.remove(id)))
 }
 
-/// Reserves an attachment and lends `process` the segment's backing object.
+/// Attaches a segment, counting one more area of it mapped by `process`, and
+/// lends `process` its backing object.
 ///
 /// `deliver(object, writable, executable, length)` lends the object to this
 /// association only, attenuated to `writable`, and returns its delivery token.
-/// It runs
-/// without broker locks held. The reservation becomes an attachment only when
-/// the process confirms it ([`confirm_attach`]).
-pub fn prepare_attach(
+/// It runs without broker locks held, while the segment stays pinned. A failed
+/// delivery changes nothing.
+pub fn attach(
     process: &BrokerProcess,
-    request: PrepareSegmentAttachRequest,
+    request: AttachSegmentRequest,
     deliver: impl FnOnce(&dyn SharedFileObject, bool, bool, u64) -> SegmentResult<u64>,
-) -> crate::Result<SegmentResult<PreparedSegmentAttach>> {
-    finish(Caller::new(process).and_then(|caller| caller.prepare_attach(request, deliver)))
+) -> crate::Result<SegmentResult<AttachedSegment>> {
+    finish(Caller::new(process).and_then(|caller| caller.attach(request, deliver)))
 }
 
-/// Records a reserved attachment once the process mapped its backing object,
-/// replacing the process's count of the segment with `request.count`.
-pub fn confirm_attach(
-    process: &BrokerProcess,
-    request: ConfirmSegmentAttachRequest,
-) -> crate::Result<SegmentResult<()>> {
-    finish(Caller::new(process).and_then(|caller| caller.confirm_attach(request)))
+/// Counts `areas.count` more areas of a segment that `process` already maps,
+/// as splitting its areas adds them.
+pub fn retain(process: &BrokerProcess, areas: SegmentAreas) -> crate::Result<SegmentResult<()>> {
+    finish(Caller::new(process).and_then(|caller| caller.retain(areas)))
 }
 
-/// Releases a reservation without recording an attach or detach.
-pub fn cancel_attach(
-    process: &BrokerProcess,
-    attachment: SegmentAttachId,
-) -> crate::Result<SegmentResult<()>> {
-    finish(Caller::new(process).and_then(|caller| caller.cancel_attach(attachment)))
+/// Stops counting `areas.count` areas of a segment that `process` no longer
+/// maps, recording a detach.
+pub fn release(process: &BrokerProcess, areas: SegmentAreas) -> crate::Result<SegmentResult<()>> {
+    finish(Caller::new(process).and_then(|caller| caller.release(areas)))
 }
 
-/// Replaces how many attachments `process` holds of each segment in `counts`,
-/// as splitting or releasing its mapped areas changed them.
-///
-/// Raising a count requires a confirmed attach and records an attach;
-/// lowering it records a detach. A count no newer than the last one applied
-/// for its segment is ignored, as is a stale one for a segment the process no
-/// longer holds. Each count is applied even if another fails; this returns the
-/// first failure.
-pub fn set_attachments(
-    process: &BrokerProcess,
-    counts: SegmentAttachmentCounts,
-) -> crate::Result<SegmentResult<()>> {
-    finish(Caller::new(process).and_then(|caller| {
-        let mut first_error = None;
-        for &count in counts.as_slice() {
-            match caller.set_attachment_count(count) {
-                Ok(()) => {}
-                Err(Failure::Segment(error)) => {
-                    first_error.get_or_insert(error);
-                }
-                Err(failure) => return Err(failure),
-            }
-        }
-        first_error.map_or(Ok(()), |error| Err(error.into()))
-    }))
-}
-
-/// Copies `parent`'s attachments that it counted at or after `generation` to
-/// its new `child`, which inherits its address space, or fails and copies
-/// none. Older counts are stale: `parent`'s address space no longer maps those
-/// segments.
+/// Copies the areas of segments that `parent` maps to its new `child`, which
+/// inherits its address space, or fails and copies none.
 ///
 /// Callers hold `parent`'s state lock, which keeps `child` pending.
-pub(crate) fn inherit(
-    parent: &BrokerProcess,
-    child: &BrokerProcess,
-    generation: u64,
-) -> crate::Result<()> {
+pub(crate) fn inherit(parent: &BrokerProcess, child: &BrokerProcess) -> crate::Result<()> {
     let parent_segments = parent.segments.lock();
     let mut dest = child.segments.lock();
     if parent_segments.closed || dest.closed {
         return Err(BrokerError::PeerClosed);
     }
-    if !dest.attachments.is_empty() || !dest.pending_attaches.is_empty() {
+    if !dest.attachments.is_empty() {
         return Err(BrokerError::Internal);
     }
     // Validate every count before making the first change. Hold segment locks
@@ -530,20 +473,15 @@ pub(crate) fn inherit(
     inherited
         .try_reserve_exact(parent_segments.attachments.len())
         .map_err(|_| BrokerError::OutOfMemory)?;
-    let current = parent_segments
-        .attachments
-        .iter()
-        .filter(|(_, a)| a.generation >= generation);
-    for (id, a) in current {
+    for (id, a) in &parent_segments.attachments {
         let s = a.segment.entry.lock();
         s.check_room(a.count)
             .map_err(|_| BrokerError::ResourceExhausted)?;
         inherited.push((id, a, s));
     }
     for (id, a, mut s) in inherited {
-        s.status.attachments += a.count;
         // Fork's implicit attaches count as the forking process's.
-        s.stamp_attach(parent);
+        s.record_attach(parent, a.count);
         dest.attachments.insert(*id, a.clone());
     }
     Ok(())
@@ -674,7 +612,7 @@ impl<'a> Caller<'a> {
                     detach_time: 0,
                     removed: false,
                 },
-                pending_attaches: 0,
+                delivering: 0,
                 length,
                 slot,
                 creator: Arc::clone(&self.process.ids),
@@ -773,74 +711,58 @@ impl<'a> Caller<'a> {
         Ok(())
     }
 
-    fn prepare_attach(
+    fn attach(
         &self,
-        request: PrepareSegmentAttachRequest,
+        request: AttachSegmentRequest,
         deliver: impl FnOnce(&dyn SharedFileObject, bool, bool, u64) -> SegmentResult<u64>,
-    ) -> Outcome<PreparedSegmentAttach> {
-        let PrepareSegmentAttachRequest {
+    ) -> Outcome<AttachedSegment> {
+        let AttachSegmentRequest {
             id,
             writable,
             executable,
         } = request;
-        let max_pending = self.process.core.limits.max_threads_per_process;
-        let (namespace, attachment) = {
-            let mut local = self.segments()?;
-            if local.pending_attaches.len() >= max_pending {
-                return Err(SegmentError::NoSpace.into());
+        let namespace = self.namespace()?;
+        let (segment, backing, length, memory, size) = with_segment(&namespace, id, |entry, s| {
+            if writable {
+                self.require_write()?;
             }
-            let attachment = SegmentAttachId(
-                local
-                    .last_attach_id
-                    .checked_add(1)
-                    .ok_or(SegmentError::NoSpace)?,
-            );
-            local.last_attach_id = attachment.0;
-            (Arc::clone(&local.namespace), attachment)
-        };
-        let (reservation, backing, length, memory, size) =
-            with_segment(&namespace, id, |entry, s| {
-                if writable {
-                    self.require_write()?;
-                }
-                s.check_room(1)?;
-                s.pending_attaches += 1;
-                let reservation = SegmentRef {
-                    id,
-                    namespace: Arc::downgrade(&namespace),
-                    entry: Arc::clone(entry),
-                };
-                Ok((
-                    reservation,
-                    Arc::clone(&s.backing),
-                    s.length,
-                    s.memory,
-                    s.status.size,
-                ))
-            })?;
-        // Without broker locks: delivery calls into the host. The reservation
-        // keeps the segment alive meanwhile.
+            s.check_room(1)?;
+            s.delivering += 1;
+            let segment = SegmentRef {
+                id,
+                namespace: Arc::downgrade(&namespace),
+                entry: Arc::clone(entry),
+            };
+            Ok((
+                segment,
+                Arc::clone(&s.backing),
+                s.length,
+                s.memory,
+                s.status.size,
+            ))
+        })?;
+        // Without broker locks: delivery calls into the host.
         let token = match deliver(&*backing, writable, executable, length) {
             Ok(token) => token,
             Err(error) => {
-                reservation.cancel();
+                segment.end_delivery(self.process, false);
                 return Err(error.into());
             }
         };
         let mut local = match self.segments() {
             Ok(local) => local,
             Err(error) => {
-                reservation.cancel();
+                segment.end_delivery(self.process, false);
                 return Err(error);
             }
         };
-        if local.pending_attaches.len() >= max_pending {
-            reservation.cancel();
-            return Err(SegmentError::NoSpace.into());
-        }
-        local.pending_attaches.insert(attachment, reservation);
-        Ok(PreparedSegmentAttach {
-            attachment,
+        segment.end_delivery(self.process, true);
+        local
+            .attachments
+            .entry(id)
+            .or_insert(Attachment { segment, count: 0 })
+            .count += 1;
+        Ok(AttachedSegment {
             mapping: MapFileResponse {
                 memory,
                 token,
@@ -850,117 +772,30 @@ impl<'a> Caller<'a> {
         })
     }
 
-    fn confirm_attach(&self, request: ConfirmSegmentAttachRequest) -> Outcome<()> {
-        let ConfirmSegmentAttachRequest {
-            attachment,
-            count:
-                SegmentAttachmentCount {
-                    id,
-                    count,
-                    generation,
-                },
-        } = request;
+    fn retain(&self, areas: SegmentAreas) -> Outcome<()> {
+        let SegmentAreas { id, count } = areas;
         let mut local = self.segments()?;
-        let segment = local
-            .pending_attaches
-            .get(&attachment)
+        let held = (local.attachments.get_mut(&id))
+            .filter(|_| count != 0)
             .ok_or(SegmentError::InvalidArgument)?;
-        if segment.id != id {
-            return Err(SegmentError::InvalidArgument.into());
-        }
-        // The confirmation is the process's newest count of the segment.
-        if !local.is_newer(id, generation) {
-            return Err(SegmentError::InvalidArgument.into());
-        }
-        let (old_count, attaches) =
-            (local.attachments.get(&id)).map_or((0, 1), |held| (held.count, held.attaches + 1));
-        let now = self.now();
-        {
-            let mut s = segment.entry.lock();
-            if count == 0 || count > s.max_areas(attaches) {
-                return Err(SegmentError::InvalidArgument.into());
-            }
-            // The reservation already counts this attachment, so the others
-            // can only have lost areas since their last count.
-            let attachments = (s.status.attachments - old_count)
-                .checked_add(count)
-                .ok_or(SegmentError::NoSpace)?;
-            s.pending_attaches -= 1;
-            s.status.attachments = attachments;
-            if count <= old_count {
-                s.status.detach_time = now;
-            }
-            s.stamp_attach(self.process);
-        }
-        let segment = local
-            .pending_attaches
-            .remove(&attachment)
-            .ok_or(SegmentError::InvalidArgument)?;
-        local.attachments.insert(
-            id,
-            Attachment {
-                segment,
-                count,
-                // Each attach that keeps an area keeps at least one.
-                attaches: attaches.min(count),
-                generation,
-            },
-        );
+        let mut s = held.segment.entry.lock();
+        s.check_room(count)?;
+        s.record_attach(self.process, count);
+        held.count += count;
         Ok(())
     }
 
-    fn cancel_attach(&self, attachment: SegmentAttachId) -> Outcome<()> {
-        self.segments()?
-            .pending_attaches
-            .remove(&attachment)
-            .ok_or(SegmentError::InvalidArgument)?
-            .cancel();
-        Ok(())
-    }
-
-    fn set_attachment_count(&self, request: SegmentAttachmentCount) -> Outcome<()> {
-        let SegmentAttachmentCount {
-            id,
-            count,
-            generation,
-        } = request;
+    fn release(&self, areas: SegmentAreas) -> Outcome<()> {
+        let SegmentAreas { id, count } = areas;
         let mut local = self.segments()?;
-        if !local.is_newer(id, generation) {
-            return Ok(());
+        let held = (local.attachments.get_mut(&id))
+            .filter(|held| count != 0 && count <= held.count)
+            .ok_or(SegmentError::InvalidArgument)?;
+        held.segment.record_detach(self.process, count);
+        held.count -= count;
+        if held.count == 0 {
+            local.attachments.remove(&id);
         }
-        let Some(held) = local.attachments.get_mut(&id) else {
-            return if count == 0 {
-                Ok(())
-            } else {
-                Err(SegmentError::InvalidArgument.into())
-            };
-        };
-        match count.cmp(&held.count) {
-            core::cmp::Ordering::Equal => {}
-            core::cmp::Ordering::Greater => {
-                let mut s = held.segment.entry.lock();
-                if count > s.max_areas(held.attaches) {
-                    return Err(SegmentError::InvalidArgument.into());
-                }
-                let added = count - held.count;
-                s.check_room(added)?;
-                s.status.attachments += added;
-                s.stamp_attach(self.process);
-                held.count = count;
-            }
-            core::cmp::Ordering::Less => {
-                held.segment.record_detach(self.process, held.count - count);
-                held.count = count;
-                // Each attach that keeps an area keeps at least one.
-                held.attaches = held.attaches.min(count);
-                if count == 0 {
-                    local.attachments.remove(&id);
-                    local.ended_generation = local.ended_generation.max(generation);
-                    return Ok(());
-                }
-            }
-        }
-        held.generation = generation;
         Ok(())
     }
 }
@@ -1087,27 +922,21 @@ mod tests {
         })
     }
 
-    fn prepare_with(
+    fn attach_with(
         p: &BrokerProcess,
         id: SegmentId,
         writable: bool,
         token: SegmentResult<u64>,
-    ) -> SegmentResult<PreparedSegmentAttach> {
-        let request = PrepareSegmentAttachRequest {
+    ) -> SegmentResult<AttachedSegment> {
+        let request = AttachSegmentRequest {
             id,
             writable,
             executable: false,
         };
-        prepare_attach(p, request, |_, _, _, _| token).unwrap()
+        attach(p, request, |_, _, _, _| token).unwrap()
     }
-    fn prepare(p: &BrokerProcess, id: SegmentId, writable: bool) -> PreparedSegmentAttach {
-        prepare_with(p, id, writable, Ok(871)).unwrap()
-    }
-    /// Returns a generation newer than any of `p`'s counts so far.
-    fn next_generation(p: &BrokerProcess) -> u64 {
-        let segments = p.segments.lock();
-        let held = segments.attachments.values().map(|a| a.generation);
-        held.fold(segments.ended_generation, u64::max) + 1
+    fn attach_one(p: &BrokerProcess, id: SegmentId, writable: bool) -> AttachedSegment {
+        attach_with(p, id, writable, Ok(871)).unwrap()
     }
     fn held_count(p: &BrokerProcess, id: SegmentId) -> u64 {
         p.segments
@@ -1116,43 +945,17 @@ mod tests {
             .get(&id)
             .map_or(0, |a| a.count)
     }
-    /// Confirms `attachment`, counting it on top of `p`'s other attachments of its segment.
-    fn confirm(p: &BrokerProcess, attachment: SegmentAttachId) -> SegmentResult<()> {
-        let id =
-            (p.segments.lock().pending_attaches.get(&attachment)).map_or(SegmentId(0), |r| r.id);
-        let count = SegmentAttachmentCount {
-            id,
-            count: held_count(p, id) + 1,
-            generation: next_generation(p),
-        };
-        confirm_attach(p, ConfirmSegmentAttachRequest { attachment, count }).unwrap()
+    fn retain_areas(p: &BrokerProcess, id: SegmentId, count: u64) -> SegmentResult<()> {
+        retain(p, SegmentAreas { id, count }).unwrap()
     }
-    fn attach(p: &BrokerProcess, id: SegmentId, writable: bool) -> PreparedSegmentAttach {
-        let prepared = prepare(p, id, writable);
-        confirm(p, prepared.attachment).unwrap();
-        prepared
-    }
-    /// Publishes `counts`, each newer than the last.
-    fn set_counts(p: &BrokerProcess, counts: &[(SegmentId, u64)]) -> SegmentResult<()> {
-        let first = next_generation(p);
-        let counts: alloc::vec::Vec<_> = (first..)
-            .zip(counts)
-            .map(|(generation, &(id, count))| SegmentAttachmentCount {
-                id,
-                count,
-                generation,
-            })
-            .collect();
-        set_attachments(p, SegmentAttachmentCounts::new(&counts).unwrap()).unwrap()
-    }
-    fn set_count(p: &BrokerProcess, id: SegmentId, count: u64) -> SegmentResult<()> {
-        set_counts(p, &[(id, count)])
+    fn release_areas(p: &BrokerProcess, id: SegmentId, count: u64) -> SegmentResult<()> {
+        release(p, SegmentAreas { id, count }).unwrap()
     }
     /// Allocates a pending child that inherits `parent`'s attachments.
     fn allocate_inheriting(parent: &BrokerProcess) -> ProcessId {
         parent
             .allocate_child(AllocateChildRequest {
-                inherit_segment_attachments_since: Some(0),
+                inherit_segment_attachments: true,
                 ..AllocateChildRequest::default()
             })
             .unwrap()
@@ -1435,291 +1238,19 @@ mod tests {
     }
 
     #[test]
-    fn provisional_attachment_cancel_preserves_metadata() {
-        let Setup { root: p, clock, .. } = setup();
-        let id = create(&p, 41);
-        let before = status_of(&p, id);
-        tick(&clock);
-        assert_eq!(
-            prepare_with(&p, id, true, Err(SegmentError::Io)),
-            Err(SegmentError::Io)
-        );
-        assert_eq!(status_of(&p, id), before);
-        let first = prepare(&p, id, true).attachment;
-        let second = prepare(&p, id, true).attachment;
-        assert_ne!(first, second);
-        assert_eq!(status_of(&p, id), before);
-        cancel_attach(&p, first).unwrap().unwrap();
-        assert_eq!(status_of(&p, id), before);
-        assert_eq!(confirm(&p, first), Err(SegmentError::InvalidArgument));
-        confirm(&p, second).unwrap();
-        let after = status_of(&p, id);
-        assert_eq!(after.attachments, 1);
-        assert_eq!(after.last_pid, p.id().0);
-        assert_eq!(after.attach_time, before.change_time + 1);
-        assert_eq!(after.detach_time, 0);
-    }
-
-    #[test]
-    fn provisional_attachment_pins_removed_segment_until_cancel() {
-        let Setup { root: p, .. } = setup();
-        let id = create(&p, 51);
-        let attachment = prepare(&p, id, false).attachment;
-        remove(&p, id).unwrap().unwrap();
-        let replacement = create(&p, 51);
-        assert_ne!(id, replacement);
-        assert_eq!(status_of(&p, id).attachments, 0);
-        cancel_attach(&p, attachment).unwrap().unwrap();
-        assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
-        assert_eq!(lookup(&p, 51), Ok(replacement));
-    }
-
-    #[test]
-    fn pending_attaches_are_bounded_per_process() {
-        let limits = BrokerCoreLimits {
-            max_threads_per_process: 1,
-            ..BrokerCoreLimits::DEFAULT
-        };
-        let Setup { root: p, .. } = setup_with(limits);
-        let id = create(&p, 61);
-        let request = PrepareSegmentAttachRequest {
-            id,
-            writable: false,
-            executable: false,
-        };
-        // Another reservation taken while this one delivers fills the bound.
-        let mut inner = None;
-        let outer = prepare_attach(&p, request, |_, _, _, _| {
-            inner = Some(prepare(&p, id, false).attachment);
-            Ok(1)
-        });
-        assert_eq!(outer.unwrap(), Err(SegmentError::NoSpace));
-        assert_eq!(
-            prepare_with(&p, id, false, Ok(2)),
-            Err(SegmentError::NoSpace)
-        );
-        // Neither refused attach left a reservation pinning the removed segment.
-        remove(&p, id).unwrap().unwrap();
-        cancel_attach(&p, inner.unwrap()).unwrap().unwrap();
-        assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
-    }
-
-    #[test]
-    fn confirmations_must_count_the_reserved_segment_within_its_pages() {
-        let Setup { root: p, .. } = setup();
-        // One page, so one attach maps at most one area.
-        let id = create(&p, 62);
-        let other = create(&p, 63);
-        attach(&p, other, true);
-        let attachment = prepare(&p, id, true).attachment;
-        let confirm_as = |id, count| {
-            let count = SegmentAttachmentCount {
-                id,
-                count,
-                generation: next_generation(&p),
-            };
-            confirm_attach(&p, ConfirmSegmentAttachRequest { attachment, count }).unwrap()
-        };
-        assert_eq!(confirm_as(other, 2), Err(SegmentError::InvalidArgument));
-        assert_eq!(confirm_as(id, 0), Err(SegmentError::InvalidArgument));
-        assert_eq!(confirm_as(id, 2), Err(SegmentError::InvalidArgument));
-        assert_eq!(status_of(&p, other).attachments, 1);
-        assert_eq!(status_of(&p, id).attachments, 0);
-        // Each refusal left the reservation to cancel.
-        remove(&p, id).unwrap().unwrap();
-        cancel_attach(&p, attachment).unwrap().unwrap();
-        assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
-    }
-
-    #[test]
-    fn child_does_not_inherit_pending_attach_and_owner_exit_cancels_it() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 53);
-        let attachment = prepare(&parent, id, true).attachment;
-        let child = fork(&parent);
-        assert_eq!(
-            confirm(&child, attachment),
-            Err(SegmentError::InvalidArgument)
-        );
-        remove(&parent, id).unwrap().unwrap();
-        assert_eq!(status_of(&child, id).attachments, 0);
-        parent.cleanup(true);
-        assert_eq!(
-            status(&child, id).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-    }
-
-    #[test]
-    fn owner_death_releases_taken_failed_child_attachments() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 61);
-        attach(&parent, id, true);
-        let child_id = allocate_inheriting(&parent);
-        let child = parent.take_child_process(child_id).unwrap();
-        assert_eq!(status_of(&parent, id).attachments, 2);
-        parent.handle_owner_death();
-        assert_eq!(child.startup_result(), Some(Err(BrokerError::PeerClosed)));
-        assert_eq!(status_of(&parent, id).attachments, 1);
-    }
-
-    #[test]
-    fn replacing_attachment_counts_records_attaches_and_detaches() {
-        let Setup {
-            root: parent,
-            clock,
-            ..
-        } = setup();
-        // Two pages, so one attach can split into at most two areas.
-        let id = get(&parent, request(71, 4097, true, true))
-            .unwrap()
-            .unwrap();
-        attach(&parent, id, true);
-        let child = fork(&parent);
-        tick(&clock);
-        // Linux: a split opens a VMA as the splitting process (`shm_open`).
-        assert_eq!(set_count(&child, id, 2), Ok(()));
-        let split = status_of(&parent, id);
-        assert_eq!(split.attachments, 3);
-        assert_eq!(split.last_pid, child.id().0);
-        assert_eq!(split.attach_time, ManualTimerProvider::EPOCH_SECONDS + 1);
-        assert_eq!(split.detach_time, 0);
-        assert_eq!(set_count(&child, id, 3), Err(SegmentError::InvalidArgument));
-        assert_eq!(set_count(&child, id, 2), Ok(()));
-        assert_eq!(status_of(&parent, id), split);
-        tick(&clock);
-        assert_eq!(set_count(&parent, id, 0), Ok(()));
-        let detached = status_of(&parent, id);
-        assert_eq!(detached.attachments, 2);
-        assert_eq!(detached.last_pid, parent.id().0);
-        assert_eq!(detached.detach_time, ManualTimerProvider::EPOCH_SECONDS + 2);
-        assert_eq!(detached.attach_time, split.attach_time);
-        // Zero is idempotent; only an attach makes a nonzero count valid.
-        assert_eq!(set_count(&parent, id, 0), Ok(()));
-        assert_eq!(
-            set_count(&parent, id, 1),
-            Err(SegmentError::InvalidArgument)
-        );
-    }
-
-    #[test]
-    fn late_counts_never_override_newer_ones() {
-        let Setup { root: p, .. } = setup();
-        let publish = |id, count, generation| {
-            let count = SegmentAttachmentCount {
-                id,
-                count,
-                generation,
-            };
-            set_attachments(&p, SegmentAttachmentCounts::new(&[count]).unwrap()).unwrap()
-        };
-        // Two pages, so one attach can split into at most two areas.
-        let id = get(&p, request(75, 4097, true, true)).unwrap().unwrap();
-        let other = get(&p, request(76, 4097, true, true)).unwrap().unwrap();
-        attach(&p, id, true);
-        attach(&p, other, true);
-        let base = next_generation(&p);
-        // A split counted after an unmap that ended the attachment arrives
-        // first; the unmap's count, though older, still ends it.
-        assert_eq!(publish(id, 2, base + 1), Ok(()));
-        assert_eq!(publish(id, 0, base + 2), Ok(()));
-        assert_eq!(publish(id, 2, base + 1), Ok(()));
-        assert_eq!(held_count(&p, id), 0);
-        assert_eq!(status_of(&p, id).attachments, 0);
-
-        // A reattach confirms the full count, so an older count that arrives
-        // afterwards changes nothing.
-        let prepared = prepare(&p, id, true);
-        let confirmed = SegmentAttachmentCount {
-            id,
-            count: 1,
-            generation: base + 4,
-        };
-        let request = ConfirmSegmentAttachRequest {
-            attachment: prepared.attachment,
-            count: confirmed,
-        };
-        assert_eq!(confirm_attach(&p, request).unwrap(), Ok(()));
-        assert_eq!(publish(id, 2, base + 3), Ok(()));
-        assert_eq!(status_of(&p, id).attachments, 1);
-
-        // A count of `other` older than a fork's snapshot was superseded, so
-        // the child does not inherit it.
-        assert_eq!(publish(other, 0, base + 5), Ok(()));
-        let prepared = prepare(&p, other, true);
-        let request = ConfirmSegmentAttachRequest {
-            attachment: prepared.attachment,
-            count: SegmentAttachmentCount {
-                id: other,
-                count: 1,
-                generation: base + 6,
-            },
-        };
-        confirm_attach(&p, request).unwrap().unwrap();
-        assert_eq!(publish(id, 1, base + 7), Ok(()));
-        let child_id = p
-            .allocate_child(AllocateChildRequest {
-                inherit_segment_attachments_since: Some(base + 7),
-                ..AllocateChildRequest::default()
-            })
-            .unwrap()
-            .process_id;
-        let child = p.take_child_process(child_id).unwrap();
-        assert_eq!((held_count(&child, id), held_count(&child, other)), (1, 0));
-        assert_eq!(status_of(&p, other).attachments, 1);
-    }
-
-    #[test]
-    fn detaching_tightens_how_far_splits_can_raise_counts() {
-        let Setup { root: p, .. } = setup();
-        // Two pages, so each attach can split into at most two areas.
-        let id = get(&p, request(73, 4097, true, true)).unwrap().unwrap();
-        attach(&p, id, true);
-        attach(&p, id, true);
-        assert_eq!(set_count(&p, id, 4), Ok(()));
-        // One area left means at most one attach remains, which splits into two.
-        assert_eq!(set_count(&p, id, 1), Ok(()));
-        assert_eq!(set_count(&p, id, 3), Err(SegmentError::InvalidArgument));
-        assert_eq!(set_count(&p, id, 2), Ok(()));
-        assert_eq!(status_of(&p, id).attachments, 2);
-    }
-
-    #[test]
-    fn batched_counts_apply_each_and_report_the_first_failure() {
-        let Setup { root: p, .. } = setup();
-        let first = create(&p, 75);
-        let second = create(&p, 76);
-        attach(&p, first, true);
-        attach(&p, second, true);
-        let unheld = create(&p, 77);
-        assert_eq!(
-            set_counts(&p, &[(unheld, 1), (first, 0), (second, 5), (second, 0)]),
-            Err(SegmentError::InvalidArgument)
-        );
-        assert_eq!(status_of(&p, first).attachments, 0);
-        assert_eq!(status_of(&p, second).attachments, 0);
-        assert_eq!(status_of(&p, unheld).attachments, 0);
-    }
-
-    #[test]
     fn attachments_outlive_namespace_moves_and_fork() {
         let Setup { root: parent, .. } = setup();
         let id = create(&parent, 91);
-        assert_eq!(
-            prepare_with(&parent, id, true, Err(SegmentError::NoSpace)),
-            Err(SegmentError::NoSpace)
-        );
-        assert_eq!(status_of(&parent, id).attachments, 0);
-        let prepared = attach(&parent, id, true);
-        assert_eq!(prepared.size, 123);
-        assert!(prepared.mapping.writable);
+        let attached = attach_one(&parent, id, true);
+        assert_eq!(attached.size, 123);
+        assert!(attached.mapping.writable);
         let child = fork(&parent);
         let inherited = status_of(&parent, id);
         assert_eq!(inherited.attachments, 2);
         // Linux: fork's implicit attach runs as the parent (ipc/shm.c `shm_open`).
         assert_eq!(inherited.last_pid, parent.id().0);
-        let ro = attach(&child, id, false);
-        assert_eq!(prepared.mapping.memory, ro.mapping.memory);
+        let ro = attach_one(&child, id, false);
+        assert_eq!(attached.mapping.memory, ro.mapping.memory);
         assert!(!ro.mapping.writable);
         new_namespace(&child, child.id()).unwrap();
         assert_eq!(
@@ -1731,16 +1262,12 @@ mod tests {
         assert_eq!(lookup(&parent, 91), Err(SegmentError::Missing));
         let replacement = create(&parent, 91);
         assert_ne!(id, replacement);
-        // The child's attachments outlive its move to another namespace.
-        assert_eq!(set_count(&child, id, 1), Ok(()));
+        // The child's areas outlive its move to another namespace.
+        assert_eq!(release_areas(&child, id, 1), Ok(()));
         assert_eq!(status_of(&parent, id).attachments, 2);
         child.cleanup(true);
         assert_eq!(status_of(&parent, id).attachments, 1);
-        assert_eq!(set_count(&parent, id, 0), Ok(()));
-        assert_eq!(
-            set_count(&parent, id, 1),
-            Err(SegmentError::InvalidArgument)
-        );
+        assert_eq!(release_areas(&parent, id, 1), Ok(()));
         assert_eq!(
             status(&parent, id).unwrap(),
             Err(SegmentError::InvalidArgument)
@@ -1753,13 +1280,13 @@ mod tests {
         let Setup { root: p, .. } = setup();
         let id = create(&p, 11);
         let delivered_access = |writable, executable| {
-            let request = PrepareSegmentAttachRequest {
+            let request = AttachSegmentRequest {
                 id,
                 writable,
                 executable,
             };
             let mut delivered = None;
-            prepare_attach(&p, request, |_, writable, executable, _| {
+            attach(&p, request, |_, writable, executable, _| {
                 delivered = Some((writable, executable));
                 Ok(1)
             })
@@ -1772,6 +1299,126 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_delivery_changes_nothing() {
+        let Setup { root: p, clock, .. } = setup();
+        let id = create(&p, 41);
+        let before = status_of(&p, id);
+        tick(&clock);
+        assert_eq!(
+            attach_with(&p, id, true, Err(SegmentError::Io)),
+            Err(SegmentError::Io)
+        );
+        assert_eq!(status_of(&p, id), before);
+        assert_eq!(held_count(&p, id), 0);
+        attach_one(&p, id, true);
+        let after = status_of(&p, id);
+        assert_eq!(after.attachments, 1);
+        assert_eq!(after.last_pid, p.id().0);
+        assert_eq!(after.attach_time, before.change_time + 1);
+        assert_eq!(after.detach_time, 0);
+    }
+
+    #[test]
+    fn delivery_keeps_a_removed_segment_alive() {
+        let Setup { root: p, .. } = setup();
+        for delivered in [true, false] {
+            let id = create(&p, 51);
+            let request = AttachSegmentRequest {
+                id,
+                writable: false,
+                executable: false,
+            };
+            let result = attach(&p, request, |_, _, _, _| {
+                remove(&p, id).unwrap().unwrap();
+                assert!(status_of(&p, id).removed);
+                if delivered {
+                    Ok(1)
+                } else {
+                    Err(SegmentError::Io)
+                }
+            })
+            .unwrap();
+            assert_eq!(result.is_ok(), delivered);
+            if delivered {
+                assert_eq!(status_of(&p, id).attachments, 1);
+                assert_eq!(release_areas(&p, id, 1), Ok(()));
+            }
+            assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn only_held_areas_are_retained_or_released() {
+        let Setup { root: p, .. } = setup();
+        let id = create(&p, 61);
+        assert_eq!(retain_areas(&p, id, 1), Err(SegmentError::InvalidArgument));
+        assert_eq!(release_areas(&p, id, 1), Err(SegmentError::InvalidArgument));
+        attach_one(&p, id, true);
+        assert_eq!(retain_areas(&p, id, 0), Err(SegmentError::InvalidArgument));
+        assert_eq!(release_areas(&p, id, 0), Err(SegmentError::InvalidArgument));
+        assert_eq!(release_areas(&p, id, 2), Err(SegmentError::InvalidArgument));
+        assert_eq!(retain_areas(&p, id, u64::MAX), Err(SegmentError::NoSpace));
+        assert_eq!(status_of(&p, id).attachments, 1);
+        assert_eq!(release_areas(&p, id, 1), Ok(()));
+        assert_eq!(held_count(&p, id), 0);
+        assert_eq!(retain_areas(&p, id, 1), Err(SegmentError::InvalidArgument));
+    }
+
+    #[test]
+    fn areas_record_attaches_and_detaches() {
+        let Setup {
+            root: parent,
+            clock,
+            ..
+        } = setup();
+        let id = create(&parent, 71);
+        attach_one(&parent, id, true);
+        let child = fork(&parent);
+        tick(&clock);
+        // Linux: a split opens a VMA as the splitting process (`shm_open`).
+        assert_eq!(retain_areas(&child, id, 1), Ok(()));
+        let split = status_of(&parent, id);
+        assert_eq!(split.attachments, 3);
+        assert_eq!(split.last_pid, child.id().0);
+        assert_eq!(split.attach_time, ManualTimerProvider::EPOCH_SECONDS + 1);
+        assert_eq!(split.detach_time, 0);
+        tick(&clock);
+        assert_eq!(release_areas(&parent, id, 1), Ok(()));
+        let detached = status_of(&parent, id);
+        assert_eq!(detached.attachments, 2);
+        assert_eq!(detached.last_pid, parent.id().0);
+        assert_eq!(detached.detach_time, ManualTimerProvider::EPOCH_SECONDS + 2);
+        assert_eq!(detached.attach_time, split.attach_time);
+        assert_eq!(held_count(&child, id), 2);
+    }
+
+    #[test]
+    fn only_inheriting_children_start_with_areas() {
+        let Setup { root: parent, .. } = setup();
+        let id = create(&parent, 72);
+        attach_one(&parent, id, true);
+        retain_areas(&parent, id, 2).unwrap();
+        let plain = new_child(&parent);
+        assert_eq!(held_count(&plain, id), 0);
+        let forked = fork(&parent);
+        assert_eq!(held_count(&forked, id), 3);
+        assert_eq!(status_of(&parent, id).attachments, 6);
+    }
+
+    #[test]
+    fn owner_death_releases_taken_failed_child_attachments() {
+        let Setup { root: parent, .. } = setup();
+        let id = create(&parent, 61);
+        attach_one(&parent, id, true);
+        let child_id = allocate_inheriting(&parent);
+        let child = parent.take_child_process(child_id).unwrap();
+        assert_eq!(status_of(&parent, id).attachments, 2);
+        parent.handle_owner_death();
+        assert_eq!(child.startup_result(), Some(Err(BrokerError::PeerClosed)));
+        assert_eq!(status_of(&parent, id).attachments, 1);
+    }
+
+    #[test]
     fn a_removed_segment_keeps_its_slot_while_attached() {
         let Setup { root: p, .. } = setup();
         let at_slot = |slot| {
@@ -1780,10 +1427,10 @@ mod tests {
                 .map(|found| found.id)
         };
         let id = create(&p, 0);
-        attach(&p, id, true);
+        attach_one(&p, id, true);
         remove(&p, id).unwrap().unwrap();
         assert_eq!(at_slot(0), Ok(id));
-        assert_eq!(set_count(&p, id, 0), Ok(()));
+        assert_eq!(release_areas(&p, id, 1), Ok(()));
         assert_eq!(at_slot(0), Err(SegmentError::InvalidArgument));
     }
 
@@ -1794,7 +1441,7 @@ mod tests {
         let Setup { root, .. } = setup_with(limits);
         let attached = create(&root, 1);
         create(&root, 2);
-        attach(&root, attached, true);
+        attach_one(&root, attached, true);
         // Leaving its only namespace frees the unattached segment but not the attached one.
         new_namespace(&root, root.id()).unwrap();
         let fresh = create(&root, 1);
@@ -1802,7 +1449,7 @@ mod tests {
             get(&root, request(2, 123, true, true)).unwrap(),
             Err(SegmentError::NoSpace)
         );
-        assert_eq!(set_count(&root, attached, 0), Ok(()));
+        assert_eq!(release_areas(&root, attached, 1), Ok(()));
         assert_ne!(create(&root, 2), fresh);
     }
 
@@ -1825,7 +1472,7 @@ mod tests {
             .process_id;
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
-        attach(&child, id, false);
+        attach_one(&child, id, false);
         assert_eq!(status_of(&child, id).last_pid, child.id().0);
         assert_eq!(status_of(&parent, id).last_pid, child_id.0);
         assert_ne!(child_id, child.id());
