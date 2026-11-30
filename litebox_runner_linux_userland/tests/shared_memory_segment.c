@@ -1,9 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Checks System V shared memory segments without attaching them: keys, metadata, removal, and the
-// summaries and enumeration that `ipcs` uses.
-
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>

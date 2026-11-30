@@ -953,7 +953,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Setsid
                     | SyscallRequest::Getsid { .. }
                     | SyscallRequest::Unshare { .. }
-                    // The segment handlers reject these without touching parent state.
                     | SyscallRequest::Shmget { .. }
                     | SyscallRequest::Shmctl { .. }
                     | SyscallRequest::Uname { .. }
