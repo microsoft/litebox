@@ -58,7 +58,8 @@ use windows_sys::Win32::System::HostComputeNetwork::{
     HcnCloseEndpoint, HcnCloseNamespace, HcnCloseNetwork, HcnCreateEndpoint, HcnCreateNamespace,
     HcnCreateNetwork, HcnDeleteEndpoint, HcnDeleteNamespace, HcnDeleteNetwork,
     HcnEnumerateEndpoints, HcnEnumerateNamespaces, HcnEnumerateNetworks, HcnModifyNamespace,
-    HcnOpenNamespace, HcnQueryEndpointProperties, HcnQueryNamespaceProperties,
+    HcnOpenNamespace, HcnOpenNetwork, HcnQueryEndpointProperties, HcnQueryNamespaceProperties,
+    HcnQueryNetworkProperties,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -669,28 +670,44 @@ impl TestNetwork {
         .delete();
         let mut created = Created(Vec::new());
         let schema = serde_json::json!({"Major": 2, "Minor": 0});
+        // HNS refuses a NAT network whose subnet overlaps another network's, and WSL's and
+        // Hyper-V's Default Switch's are picked at random on each boot.
+        let existing = host_networks();
+        let used: Vec<_> = (existing.iter().flat_map(|(_, prefixes)| prefixes))
+            .filter_map(|prefix| parse_prefix(prefix))
+            .collect();
+        let subnet = (0..=u8::MAX)
+            .map(|offset| Ipv4Addr::new(192, 168, 252u8.wrapping_add(offset), 0))
+            .find(|&subnet| {
+                (used.iter()).all(|&(address, length)| !overlaps(subnet, 24, address, length))
+            })
+            .unwrap_or_else(|| panic!("no 192.168.x.0/24 is free beside {existing:?}"));
+        let [a, b, c, _] = subnet.octets();
         let network = serde_json::json!({
             "SchemaVersion": schema,
             "Name": "litebox-shim-test",
             "Type": "NAT",
             "Ipams": [{"Type": "Static", "Subnets": [{
-                "IpAddressPrefix": "192.168.252.0/24",
-                "Routes": [{"NextHop": "192.168.252.1", "DestinationPrefix": "0.0.0.0/0"}],
+                "IpAddressPrefix": format!("{subnet}/24"),
+                "Routes": [{"NextHop": format!("{a}.{b}.{c}.1"), "DestinationPrefix": "0.0.0.0/0"}],
             }]}],
         });
         let settings = wide(&network.to_string());
         let mut raw = null_mut();
-        hcn("create the network", |record| {
-            // SAFETY: the ID, the NUL-terminated settings, `raw` and `record` outlive the call.
-            unsafe {
-                HcnCreateNetwork(
-                    &GUID::from_u128(Self::NETWORK),
-                    settings.as_ptr(),
-                    &raw mut raw,
-                    record,
-                )
-            }
-        });
+        hcn(
+            &format!("create the network on {subnet}/24 beside {existing:?}"),
+            |record| {
+                // SAFETY: the ID, the NUL-terminated settings, `raw` and `record` outlive the call.
+                unsafe {
+                    HcnCreateNetwork(
+                        &GUID::from_u128(Self::NETWORK),
+                        settings.as_ptr(),
+                        &raw mut raw,
+                        record,
+                    )
+                }
+            },
+        );
         created.0.push((Self::NETWORK, Kind::Network));
         let network = HcnHandle(raw, HcnCloseNetwork);
         let endpoint = serde_json::json!({
@@ -786,6 +803,12 @@ impl Kind {
     }
 
     fn exists(self, id: u128) -> bool {
+        let id = hyphenated(id);
+        (self.list().iter()).any(|listed| listed.eq_ignore_ascii_case(&id))
+    }
+
+    /// The hyphenated IDs of all the host's objects of this kind.
+    fn list(self) -> Vec<String> {
         let (name, enumerate, _) = self.calls();
         let query = wide(HCN_QUERY);
         let mut ids = null_mut();
@@ -797,10 +820,63 @@ impl Kind {
         let ids = unsafe { take(ids) };
         let listed: Option<Vec<String>> = serde_json::from_str(&ids)
             .unwrap_or_else(|error| panic!("HCN's {name} list {ids:?} is not JSON: {error}"));
-        let id = hyphenated(id);
         (listed.into_iter().flatten())
-            .any(|listed| listed.trim_matches(['{', '}']).eq_ignore_ascii_case(&id))
+            .map(|listed| listed.trim_matches(['{', '}']).to_owned())
+            .collect()
     }
+}
+
+/// The name and the subnets' prefixes of each of the host's networks.
+fn host_networks() -> Vec<(String, Vec<String>)> {
+    let query = wide(HCN_QUERY);
+    let mut networks = Vec::new();
+    for id in Kind::Network.list() {
+        let Ok(guid) = u128::from_str_radix(&id.replace('-', ""), 16) else {
+            panic!("HCN listed the network ID {id:?}");
+        };
+        let mut raw = null_mut();
+        hcn(&format!("open the network {id}"), |record| {
+            // SAFETY: the ID, `raw` and `record` outlive the call.
+            unsafe { HcnOpenNetwork(&GUID::from_u128(guid), &raw mut raw, record) }
+        });
+        let network = HcnHandle(raw, HcnCloseNetwork);
+        let mut properties = null_mut();
+        hcn(&format!("query the network {id}"), |record| {
+            // SAFETY: the network is open, and the NUL-terminated query, `properties` and `record`
+            // outlive the call.
+            unsafe {
+                HcnQueryNetworkProperties(network.0, query.as_ptr(), &raw mut properties, record)
+            }
+        });
+        // SAFETY: HCN gives the caller its document on success.
+        let properties: serde_json::Value = serde_json::from_str(&unsafe { take(properties) })
+            .expect("HCN's network document is JSON");
+        let prefixes = (field(&properties, "Ipams").as_array().into_iter().flatten())
+            .flat_map(|ipam| field(ipam, "Subnets").as_array().into_iter().flatten())
+            .filter_map(|subnet| field(subnet, "IpAddressPrefix").as_str())
+            .map(str::to_owned)
+            .collect();
+        let name = field(&properties, "Name")
+            .as_str()
+            .unwrap_or(&id)
+            .to_owned();
+        networks.push((name, prefixes));
+    }
+    networks
+}
+
+/// An IPv4 prefix such as `172.20.0.0/20`; `None` for IPv6 ones.
+fn parse_prefix(prefix: &str) -> Option<(Ipv4Addr, u8)> {
+    let (address, length) = prefix.split_once('/')?;
+    let length = length.parse().ok().filter(|&length| length <= 32)?;
+    Some((address.parse().ok()?, length))
+}
+
+fn overlaps(a: Ipv4Addr, a_length: u8, b: Ipv4Addr, b_length: u8) -> bool {
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(a_length.min(b_length)))
+        .unwrap_or(0);
+    u32::from(a) & mask == u32::from(b) & mask
 }
 
 /// HCN objects, oldest first, which are deleted newest first, as each may use those before it.
