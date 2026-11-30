@@ -38,9 +38,9 @@ use litebox_broker_protocol::readiness_queue::{
     ReadyEvent,
 };
 use litebox_broker_protocol::segment::{
-    ConfirmSegmentAttachRequest, GetSegmentRequest, PrepareSegmentAttachRequest,
-    PreparedSegmentAttach, SegmentAttachId, SegmentAttachmentCounts, SegmentError, SegmentId,
-    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
+    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
+    SetSegmentRequest,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
@@ -92,19 +92,14 @@ pub(crate) trait SegmentControl: Send + Sync {
 
     fn remove_segment(&self, id: SegmentId) -> SegmentControlResult<()>;
 
-    fn prepare_segment_attach(
+    fn attach_segment(
         &self,
-        request: PrepareSegmentAttachRequest,
-    ) -> SegmentControlResult<PreparedSegmentAttach>;
+        request: AttachSegmentRequest,
+    ) -> SegmentControlResult<AttachedSegment>;
 
-    fn confirm_segment_attach(
-        &self,
-        request: ConfirmSegmentAttachRequest,
-    ) -> SegmentControlResult<()>;
+    fn retain_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()>;
 
-    fn cancel_segment_attach(&self, attachment: SegmentAttachId) -> SegmentControlResult<()>;
-
-    fn set_segment_attachments(&self, counts: SegmentAttachmentCounts) -> SegmentControlResult<()>;
+    fn release_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()>;
 }
 
 /// Local-core access to the negotiated broker control channel.
@@ -1188,26 +1183,19 @@ where
         self.request(|local| local.remove_segment(id))
     }
 
-    fn prepare_segment_attach(
+    fn attach_segment(
         &self,
-        request: PrepareSegmentAttachRequest,
-    ) -> SegmentControlResult<PreparedSegmentAttach> {
-        self.request(|local| local.prepare_segment_attach(request))
+        request: AttachSegmentRequest,
+    ) -> SegmentControlResult<AttachedSegment> {
+        self.request(|local| local.attach_segment(request))
     }
 
-    fn confirm_segment_attach(
-        &self,
-        request: ConfirmSegmentAttachRequest,
-    ) -> SegmentControlResult<()> {
-        self.request(|local| local.confirm_segment_attach(request))
+    fn retain_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()> {
+        self.request(|local| local.retain_segment(areas))
     }
 
-    fn cancel_segment_attach(&self, attachment: SegmentAttachId) -> SegmentControlResult<()> {
-        self.request(|local| local.cancel_segment_attach(attachment))
-    }
-
-    fn set_segment_attachments(&self, counts: SegmentAttachmentCounts) -> SegmentControlResult<()> {
-        self.request(|local| local.set_segment_attachments(counts))
+    fn release_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()> {
+        self.request(|local| local.release_segment(areas))
     }
 }
 

@@ -55,10 +55,9 @@ use crate::readiness_queue::{
     RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    ConfirmSegmentAttachRequest, GetSegmentRequest, PrepareSegmentAttachRequest,
-    PreparedSegmentAttach, SegmentAttachId, SegmentAttachmentCount, SegmentAttachmentCounts,
-    SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest,
-    SegmentStatus, SetSegmentRequest,
+    AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
+    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
+    SetSegmentRequest,
 };
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -100,25 +99,6 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::num::NonZeroU64;
 
 const TEST_REQUEST_ID: RequestId = RequestId(0x0102_0304_0506_0708);
-
-#[test]
-fn segment_attachment_counts_reject_more_than_their_capacity() {
-    use super::{Wire, decode_padded, encode_padded};
-    const SIZE: usize = <SegmentAttachmentCounts as Wire>::MAX_SIZE;
-
-    let full = SegmentAttachmentCounts::new(
-        &[SegmentAttachmentCount::default(); SegmentAttachmentCounts::CAPACITY],
-    )
-    .unwrap();
-    let mut encoded: [u8; SIZE] = encode_padded(&full);
-    assert_eq!(decode_padded::<SegmentAttachmentCounts>(&encoded), Ok(full));
-    // The leading byte is the count.
-    encoded[0] = u8::try_from(SegmentAttachmentCounts::CAPACITY + 1).unwrap();
-    assert_eq!(
-        decode_padded::<SegmentAttachmentCounts>(&encoded),
-        Err(WireError::InvalidTag)
-    );
-}
 
 fn process_id(id: u32) -> ProcessId {
     ProcessId(id)
@@ -178,42 +158,23 @@ fn request_codec_round_trips_all_variants() {
             mode: 0o114
         })),
         BrokerOperation::Segment(SegmentRequest::Remove(SegmentId(63))),
-        BrokerOperation::Segment(SegmentRequest::PrepareAttach(PrepareSegmentAttachRequest {
-            id: SegmentId(12),
-            writable: true,
-            executable: true
-        })),
         BrokerOperation::Segment(SegmentRequest::Info),
         BrokerOperation::Segment(SegmentRequest::SlotStatus(SegmentSlotStatusRequest {
             slot: u32::MAX
         })),
-        BrokerOperation::Segment(SegmentRequest::ConfirmAttach(ConfirmSegmentAttachRequest {
-            attachment: SegmentAttachId(u64::MAX),
-            count: SegmentAttachmentCount {
-                id: SegmentId(u32::MAX),
-                count: u64::MAX,
-                generation: u64::MAX,
-            },
+        BrokerOperation::Segment(SegmentRequest::Attach(AttachSegmentRequest {
+            id: SegmentId(12),
+            writable: true,
+            executable: true
         })),
-        BrokerOperation::Segment(SegmentRequest::CancelAttach(SegmentAttachId(17))),
-        BrokerOperation::Segment(SegmentRequest::SetAttachments(
-            SegmentAttachmentCounts::new(&[SegmentAttachmentCount {
-                id: SegmentId(76),
-                count: u64::MAX,
-                generation: 1,
-            }])
-            .unwrap()
-        )),
-        BrokerOperation::Segment(SegmentRequest::SetAttachments(
-            SegmentAttachmentCounts::new(
-                &[SegmentAttachmentCount {
-                    id: SegmentId(u32::MAX),
-                    count: u64::MAX,
-                    generation: u64::MAX,
-                }; SegmentAttachmentCounts::CAPACITY]
-            )
-            .unwrap()
-        )),
+        BrokerOperation::Segment(SegmentRequest::Retain(SegmentAreas {
+            id: SegmentId(u32::MAX),
+            count: u64::MAX
+        })),
+        BrokerOperation::Segment(SegmentRequest::Release(SegmentAreas {
+            id: SegmentId(76),
+            count: 1
+        })),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(17))),
         BrokerOperation::CloseObject(handle),
         BrokerOperation::CheckReadiness(handle),
@@ -689,17 +650,17 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: None,
             sibling: false,
-            inherit_segment_attachments_since: Some(u64::MAX),
+            inherit_segment_attachments: true,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
             sibling: true,
-            inherit_segment_attachments_since: None,
+            inherit_segment_attachments: false,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(false, true)),
             sibling: false,
-            inherit_segment_attachments_since: None,
+            inherit_segment_attachments: false,
         })),
         BrokerOperation::Process(ProcessRequest::CreateNamespaces(CreateNamespacesRequest {
             process_id: process_id(7),
@@ -1194,8 +1155,7 @@ fn response_codec_round_trips_all_variants() {
         })),
         BrokerResult::Segment(SegmentResponse::Set),
         BrokerResult::Segment(SegmentResponse::Remove),
-        BrokerResult::Segment(SegmentResponse::PrepareAttach(PreparedSegmentAttach {
-            attachment: SegmentAttachId(13),
+        BrokerResult::Segment(SegmentResponse::Attach(AttachedSegment {
             mapping: MapFileResponse {
                 memory: SharedMemoryId(1234),
                 token: 56,
@@ -1203,9 +1163,8 @@ fn response_codec_round_trips_all_variants() {
             },
             size: 751
         })),
-        BrokerResult::Segment(SegmentResponse::ConfirmAttach),
-        BrokerResult::Segment(SegmentResponse::CancelAttach),
-        BrokerResult::Segment(SegmentResponse::SetAttachments),
+        BrokerResult::Segment(SegmentResponse::Retain),
+        BrokerResult::Segment(SegmentResponse::Release),
         BrokerResult::Segment(SegmentResponse::Failed(SegmentError::AccessDenied)),
         BrokerResult::Segment(SegmentResponse::Failed(SegmentError::Io)),
         BrokerResult::Segment(SegmentResponse::Info(SegmentInfo {
@@ -2097,19 +2056,16 @@ fn decode_rejects_malformed_request_frames() {
         decode_request(&invalid_orphan_adoption),
         Err(WireError::InvalidTag)
     );
-    // Both option tags and all three bool fields reject non-boolean values.
+    // The option tag and all four bool fields reject non-boolean values.
     let allocate_child = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, true)),
             sibling: true,
-            inherit_segment_attachments_since: Some(7),
+            inherit_segment_attachments: true,
         })),
     });
-    assert_eq!(
-        allocate_child[10..],
-        [0, 1, 1, 1, 1, 1, 7, 0, 0, 0, 0, 0, 0, 0]
-    );
+    assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1]);
     for (index, value) in [(11, 2), (12, 0b100), (12, 0x80), (13, 2), (14, 2), (15, 2)] {
         let mut invalid_allocate_child = allocate_child.clone();
         invalid_allocate_child[index] = value;
