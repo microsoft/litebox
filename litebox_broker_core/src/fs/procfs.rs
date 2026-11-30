@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Read-only process directories with `self` and per-process `cwd` and `exe` symlinks.
+//! Read-only process directories with `self` and per-process `cwd`, `exe`, and `root` symlinks.
 
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -43,7 +43,19 @@ pub struct ProcFs {
 #[derive(Clone, Copy)]
 struct ProcessInodes {
     dir: NodeInfo,
-    links: [NodeInfo; ProcessLink::ALL.len()],
+    cwd: NodeInfo,
+    exe: NodeInfo,
+    root: NodeInfo,
+}
+
+impl ProcessInodes {
+    fn link(&self, link: ProcessLink) -> NodeInfo {
+        match link {
+            ProcessLink::Cwd => self.cwd,
+            ProcessLink::Exe => self.exe,
+            ProcessLink::Root => self.root,
+        }
+    }
 }
 
 /// A symlink in a process directory.
@@ -53,15 +65,18 @@ pub enum ProcessLink {
     Cwd,
     /// `exe`, the file of the program image the process runs.
     Exe,
+    /// `root`, the process's root directory.
+    Root,
 }
 
 impl ProcessLink {
-    const ALL: [Self; 2] = [Self::Cwd, Self::Exe];
+    const ALL: [Self; 3] = [Self::Cwd, Self::Exe, Self::Root];
 
     fn name(self) -> &'static str {
         match self {
             Self::Cwd => "cwd",
             Self::Exe => "exe",
+            Self::Root => "root",
         }
     }
 
@@ -166,7 +181,9 @@ impl ProcFs {
         inodes.retain(|_, (process, _)| process.strong_count() != 0);
         let nodes = ProcessInodes {
             dir: self.allocator.next(),
-            links: ProcessLink::ALL.map(|_| self.allocator.next()),
+            cwd: self.allocator.next(),
+            exe: self.allocator.next(),
+            root: self.allocator.next(),
         };
         inodes.insert(key, (Arc::downgrade(process), nodes));
         nodes
@@ -203,7 +220,7 @@ impl ProcFs {
             ),
             Symlink::Process(process, link) => (
                 self.process_inodes(&Directory::live_process(process)?)
-                    .links[*link as usize],
+                    .link(*link),
                 0,
             ),
         };
@@ -316,6 +333,8 @@ impl Backend for ProcFs {
                 let path = match link {
                     ProcessLink::Cwd => super::service::cwd_path(&target, caller),
                     ProcessLink::Exe => super::service::executable_path(&target, caller),
+                    // XXX: Report the process's own root once the broker supports chroot.
+                    ProcessLink::Root => Ok(Ok(String::from("/"))),
                 };
                 match path {
                     Ok(Ok(path)) => Ok(path),
@@ -399,7 +418,7 @@ impl Backend for ProcFs {
                 .map(|link| DirEntry {
                     name: String::from(link.name()),
                     file_type: FileType::SymbolicLink,
-                    ino_info: Some(inodes.links[link as usize]),
+                    ino_info: Some(inodes.link(link)),
                 })
                 .collect());
         }

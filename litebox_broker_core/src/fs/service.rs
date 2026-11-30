@@ -2087,10 +2087,15 @@ mod tests {
         assert!(entries.iter().any(|entry| entry.name == "exe"
             && entry.file_type == FileType::SymbolicLink
             && entry.ino_info == Some(link.node_info)));
-        assert!(
-            entries.iter().any(|entry| entry.name == "cwd"
-                && entry.ino_info.is_some_and(|ino| ino != link.node_info))
-        );
+        let [cwd, exe, root_link] = ["cwd", "exe", "root"].map(|name| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .and_then(|entry| entry.ino_info)
+                .unwrap()
+        });
+        assert!(cwd != exe && exe != root_link && cwd != root_link);
+        assert_eq!(read_exe(&owner, "/proc/self/root"), Ok(Ok("/".into())));
 
         owner
             .complete_exit(ProcessExitStatus::Exited { code: 0 }, CpuTime::default())
