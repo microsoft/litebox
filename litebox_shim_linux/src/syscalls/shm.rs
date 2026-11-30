@@ -2,22 +2,13 @@
 // Licensed under the MIT license.
 
 //! System V shared memory.
-//!
-//! Supports keyed and private segments and the `IPC_STAT`, `IPC_SET`, `IPC_RMID`, `IPC_INFO`,
-//! `SHM_INFO`, `SHM_STAT` and `SHM_STAT_ANY` control operations; attaching segments is not
-//! supported yet. `SHM_HUGETLB` is ignored: segments use ordinary pages. Segments are scoped to
-//! the guest IPC namespace; none are published in the host's System V IPC namespace.
-//!
-//! Segments have no owner yet: every caller may use and control every segment in its namespace,
-//! and each sees itself as a segment's owner and creator.
 
 use crate::{ShimPlatform, Task, UserPtrMut};
 use litebox_broker_protocol::segment::{
     GetSegmentRequest, SEGMENT_PAGE_SIZE, SegmentId, SegmentInfo, SegmentStatus, SetSegmentRequest,
 };
 use litebox_common_linux::{
-    IpcPerm, PAGE_SIZE, SHM_DEST, ShmLimits, ShmUsage, ShmctlCmd, ShmgetFlags, ShmidDs,
-    errno::Errno,
+    IpcPerm, PAGE_SIZE, ShmLimits, ShmMode, ShmUsage, ShmctlCmd, ShmgetFlags, ShmidDs, errno::Errno,
 };
 
 // Segment byte totals count broker pages, which `IPC_INFO` and `SHM_INFO` report as guest pages.
@@ -25,6 +16,8 @@ const _: () = assert!(SEGMENT_PAGE_SIZE == PAGE_SIZE as u64);
 
 /// `status` as a `shmid_ds`, owned and created by `uid` and `gid`.
 fn shmid_ds(status: &SegmentStatus, uid: u32, gid: u32) -> ShmidDs {
+    let mut mode = ShmMode::from_bits_retain(u32::from(status.mode));
+    mode.set(ShmMode::SHM_DEST, status.removed);
     ShmidDs {
         shm_perm: IpcPerm {
             key: status.key,
@@ -32,7 +25,7 @@ fn shmid_ds(status: &SegmentStatus, uid: u32, gid: u32) -> ShmidDs {
             gid,
             cuid: uid,
             cgid: gid,
-            mode: u32::from(status.mode) | if status.removed { SHM_DEST } else { 0 },
+            mode: mode.bits(),
             ..IpcPerm::default()
         },
         shm_segsz: status.size,

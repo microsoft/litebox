@@ -67,10 +67,16 @@ pub const STDIN_FILENO: i32 = 0;
 pub const STDOUT_FILENO: i32 = 1;
 pub const STDERR_FILENO: i32 = 2;
 
-// linux/ipc.h and linux/shm.h (SysV shared memory)
-pub const IPC_PRIVATE: i32 = 0;
-/// `shm_perm.mode` bit of a segment marked for removal.
-pub const SHM_DEST: u32 = 0o1000;
+bitflags::bitflags! {
+    /// `shm_perm.mode` of a shared memory segment. Its low nine bits are the segment's mode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShmMode: u32 {
+        /// The segment is marked for removal.
+        const SHM_DEST = 0o1000;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
 
 bitflags::bitflags! {
     /// `shmflg` argument to `shmget(2)`. Its low nine bits are the new segment's mode.
