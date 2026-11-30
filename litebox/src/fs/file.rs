@@ -48,6 +48,30 @@ pub struct SharedFileObject<Object> {
     pub may_write: bool,
 }
 
+impl<Object> SharedFileObject<Object> {
+    /// Takes the host shared object that the broker delivered as `delivery` from `platform`.
+    ///
+    /// # Safety
+    ///
+    /// The broker must have delivered `delivery.token` to this process, and nothing else may take
+    /// it.
+    pub(crate) unsafe fn take<Provider, const ALIGN: usize>(
+        platform: &Provider,
+        delivery: litebox_broker_protocol::fs::MapFileResponse,
+    ) -> Result<Self, crate::platform::page_mgmt::SharedObjectReceiveError>
+    where
+        Provider: crate::platform::SharedObjectProvider<ALIGN, SharedObject = Object>,
+    {
+        // SAFETY: The caller guarantees the token was delivered to this process, untaken.
+        let object = unsafe { platform.take_shared_object(delivery.token) }?;
+        Ok(Self {
+            memory: delivery.memory,
+            object,
+            may_write: delivery.writable,
+        })
+    }
+}
+
 /// The explicit directory from which to resolve a relative path.
 pub enum DirectoryAnchor<'a, Platform: sync::RawSyncPrimitivesProvider + TimeProvider> {
     /// No directory; the path must be absolute.
@@ -599,12 +623,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         let response = self.broker.map_file(self.handle, end)??;
         // SAFETY: The broker delivered the object under this token before answering, and the
         // token goes nowhere else.
-        let object = unsafe { platform.take_shared_object(response.token) }?;
-        Ok(SharedFileObject {
-            memory: response.memory,
-            object,
-            may_write: response.writable,
-        })
+        Ok(unsafe { SharedFileObject::take(platform, response) }?)
     }
 
     /// Lists the entries of the directory this file opens without changing its position.

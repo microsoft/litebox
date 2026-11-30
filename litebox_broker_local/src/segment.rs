@@ -5,8 +5,9 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, SegmentRequest, SegmentResponse,
 };
 use litebox_broker_protocol::segment::{
-    GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    ConfirmSegmentAttachRequest, GetSegmentRequest, PrepareSegmentAttachRequest,
+    PreparedSegmentAttach, SegmentAttachId, SegmentAttachmentCounts, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 
@@ -86,6 +87,54 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         expect_segment_response!(
             self.request_segment(SegmentRequest::Remove(id))?,
             SegmentResponse::Remove => ()
+        )
+    }
+
+    /// Reserves an attachment, whose backing object the broker delivers out
+    /// of band under the returned token.
+    pub fn prepare_segment_attach(
+        &self,
+        request: PrepareSegmentAttachRequest,
+    ) -> Result<SegmentResult<PreparedSegmentAttach>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::PrepareAttach(request))?,
+            SegmentResponse::PrepareAttach(prepared) => prepared
+        )
+    }
+
+    /// Records a reserved attachment once its backing object is mapped,
+    /// replacing this process's count of the segment.
+    pub fn confirm_segment_attach(
+        &self,
+        request: ConfirmSegmentAttachRequest,
+    ) -> Result<SegmentResult<()>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::ConfirmAttach(request))?,
+            SegmentResponse::ConfirmAttach => ()
+        )
+    }
+
+    /// Releases an unused reservation.
+    pub fn cancel_segment_attach(
+        &self,
+        attachment: SegmentAttachId,
+    ) -> Result<SegmentResult<()>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::CancelAttach(attachment))?,
+            SegmentResponse::CancelAttach => ()
+        )
+    }
+
+    /// Replaces this process's attachment counts of up to
+    /// [`SegmentAttachmentCounts::CAPACITY`] segments, applying each even if
+    /// another fails.
+    pub fn set_segment_attachments(
+        &self,
+        counts: SegmentAttachmentCounts,
+    ) -> Result<SegmentResult<()>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::SetAttachments(counts))?,
+            SegmentResponse::SetAttachments => ()
         )
     }
 
