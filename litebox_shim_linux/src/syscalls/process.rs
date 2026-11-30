@@ -32,8 +32,8 @@ use litebox::sync::{Mutex, RwLock};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
 use litebox_broker_protocol::process::{
-    ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions, ProcessExitStatus,
-    ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions,
+    ProcessExitStatus, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::ProcessGroupMembership;
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -1033,12 +1033,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let child = self
             .global
             .litebox
-            .allocate_child_process(
-                relation
+            .allocate_child_process(AllocateChildRequest {
+                new_pid_namespace: relation
                     .new_pid_namespace
                     .then_some(PidNamespaceOptions::INIT),
-                relation.sibling,
-            )
+                sibling: relation.sibling,
+                inherit_segment_attachments_since: None,
+            })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`
                 // fails in a namespace whose init exited. The error also stands for refusals
@@ -4820,7 +4821,7 @@ mod tests {
 
     #[test]
     fn wait4_echild_drains_unnotified_ignored_child_exit() {
-        use litebox_broker_protocol::process::ProcessExitStatus;
+        use litebox_broker_protocol::process::{AllocateChildRequest, ProcessExitStatus};
         use litebox_common_linux::{
             errno::Errno,
             signal::{SIG_IGN, SigSet, SigmaskHow, Signal},
@@ -4832,7 +4833,7 @@ mod tests {
             let child = task
                 .global
                 .litebox
-                .allocate_child_process(None, false)
+                .allocate_child_process(AllocateChildRequest::default())
                 .unwrap();
             child.exit(ProcessExitStatus::Exited { code: 11 }).unwrap();
             forget_signal_notification(task);
@@ -4879,11 +4880,13 @@ mod tests {
         use litebox::event::{Events, IOPollable as _};
         use litebox::process::ProcessError;
         use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::process::ProcessExitStatus;
+        use litebox_broker_protocol::process::{AllocateChildRequest, ProcessExitStatus};
 
         let platform = crate::syscalls::tests::test_platform();
         let (litebox, _) = crate::syscalls::test_broker::litebox(platform);
-        let child = litebox.allocate_child_process(None, false).unwrap();
+        let child = litebox
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let child_id = child.identity().process_id;
         let process = litebox.open_process(child_id, FileOpenFlags::NONE).unwrap();
         let observer = Arc::new(RecordedEvents::new());
@@ -4946,12 +4949,16 @@ mod tests {
         };
         use litebox::event::{Events, wait::WaitState};
         use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::process::{ChildSelector, ProcessExitStatus};
+        use litebox_broker_protocol::process::{
+            AllocateChildRequest, ChildSelector, ProcessExitStatus,
+        };
         use litebox_broker_protocol::readiness_queue::ReadinessQueueEntryFlags;
 
         let platform = crate::syscalls::tests::test_platform();
         let (litebox, _) = crate::syscalls::test_broker::litebox(platform);
-        let child = litebox.allocate_child_process(None, false).unwrap();
+        let child = litebox
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let child_id = child.identity().process_id;
         let process = litebox.open_process(child_id, FileOpenFlags::NONE).unwrap();
         let queue = ReadinessQueue::new(&litebox).unwrap();
@@ -6777,7 +6784,9 @@ mod fork_tests {
         );
         let (litebox, _) =
             crate::syscalls::test_broker::litebox_with_channel(platform, limits, StartChannel);
-        let child = litebox.allocate_child_process(None, false).unwrap();
+        let child = litebox
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let launcher = launcher();
         // SAFETY: No native child is created and no guest threads or guest startup state exist.
         let result = unsafe { launcher.start(&child, b"startup") };

@@ -6,7 +6,9 @@
 
 use thiserror::Error;
 
-/// The page size that segment lengths and byte totals are in.
+use crate::fs::MapFileResponse;
+
+/// The page size that segment lengths, byte totals and attachment counts are in.
 pub const SEGMENT_PAGE_SIZE: u64 = 4096;
 
 /// Names one segment, unique across namespaces while it lives.
@@ -25,7 +27,7 @@ wire_enum! {
         Exists,
         #[error("the key has no segment")]
         Missing,
-        #[error("invalid segment ID or size")]
+        #[error("invalid segment ID, size, attachment or count")]
         InvalidArgument,
         #[error("insufficient access rights")]
         AccessDenied,
@@ -59,10 +61,18 @@ wire_struct! {
         pub attach_time: u64,
         /// Most recent detach.
         pub detach_time: u64,
-        /// Whether the segment was removed and waits for its last attachment to end.
+        /// Whether removal waits for the last attachment or provisional attachment to end.
         pub removed: bool,
     }
 }
+
+/// One provisional attachment, scoped to the requesting process.
+///
+/// This is distinct from the host handle delivery token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SegmentAttachId(pub u64);
+
+wire_newtype!(SegmentAttachId: u64);
 
 wire_struct! {
     /// Looks up a key in the caller's namespace, optionally creating a segment.
@@ -128,5 +138,90 @@ wire_struct! {
         pub id: SegmentId,
         /// Its metadata.
         pub status: SegmentStatus,
+    }
+}
+
+wire_struct! {
+    /// Reserves an attachment and delivers the segment's backing object.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PrepareSegmentAttachRequest {
+        /// The segment.
+        pub id: SegmentId,
+        /// Whether the attachment may write.
+        pub writable: bool,
+        /// Whether the attachment may execute.
+        pub executable: bool,
+    }
+}
+
+wire_struct! {
+    /// A reserved attachment, with the delivered backing object.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PreparedSegmentAttach {
+        /// Names the reservation to confirm or cancel.
+        pub attachment: SegmentAttachId,
+        /// The delivered backing object, covering the page-rounded segment.
+        pub mapping: MapFileResponse,
+        /// The segment's byte length, before rounding to pages.
+        pub size: u64,
+    }
+}
+
+wire_struct! {
+    /// How many attachments the caller holds of one segment.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SegmentAttachmentCount {
+        /// The segment.
+        pub id: SegmentId,
+        /// The caller's new total, which only confirmed attaches and their splits
+        /// can raise above zero.
+        pub count: u64,
+        /// When the caller counted, in its own increasing order. Counts may
+        /// arrive out of order; the broker ignores one no newer than the last it
+        /// applied for the segment.
+        pub generation: u64,
+    }
+}
+
+wire_struct! {
+    /// Records a reserved attachment once the caller mapped its backing object.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ConfirmSegmentAttachRequest {
+        /// The reservation.
+        pub attachment: SegmentAttachId,
+        /// The caller's total for the reserved segment, including this
+        /// attachment, which replaces the broker's. It must be newer than any
+        /// count the caller sent before for the segment.
+        pub count: SegmentAttachmentCount,
+    }
+}
+
+/// Up to [`Self::CAPACITY`] attachment counts, replaced together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SegmentAttachmentCounts {
+    len: u8,
+    entries: [SegmentAttachmentCount; Self::CAPACITY],
+}
+
+impl SegmentAttachmentCounts {
+    /// How many counts one request carries; more take further requests.
+    pub const CAPACITY: usize = 5;
+
+    /// Collects `counts`, or returns `None` if there are more than
+    /// [`Self::CAPACITY`].
+    #[must_use]
+    pub fn new(counts: &[SegmentAttachmentCount]) -> Option<Self> {
+        let mut entries = [SegmentAttachmentCount::default(); Self::CAPACITY];
+        entries.get_mut(..counts.len())?.copy_from_slice(counts);
+        Some(Self {
+            len: u8::try_from(counts.len()).ok()?,
+            entries,
+        })
+    }
+
+    /// The counts, in the order given.
+    #[must_use]
+    pub fn as_slice(&self) -> &[SegmentAttachmentCount] {
+        &self.entries[..usize::from(self.len)]
     }
 }

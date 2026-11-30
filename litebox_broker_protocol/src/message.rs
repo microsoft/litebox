@@ -39,8 +39,9 @@ use crate::readiness_queue::{
     ReadinessQueueError, RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    ConfirmSegmentAttachRequest, GetSegmentRequest, PrepareSegmentAttachRequest,
+    PreparedSegmentAttach, SegmentAttachId, SegmentAttachmentCounts, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::SharedBufferSequence;
 use crate::shared_futex::{
@@ -398,7 +399,8 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Request about keyed shared segments in the caller's namespace.
+    /// Request about keyed shared segments in the caller's namespace, or about
+    /// the caller's attachments, which outlive a move to another namespace.
     ///
     /// Ordinary guest-visible failures are [`SegmentResponse::Failed`].
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -409,12 +411,23 @@ wire_enum! {
         Status(SegmentId),
         /// Change a segment's permission bits.
         Set(SetSegmentRequest),
-        /// Unpublish a segment's key; it is freed once no attachments remain.
+        /// Unpublish a segment's key; it is freed once no attachments or
+        /// reservations remain.
         Remove(SegmentId),
         /// Summarize the caller's namespace and the limits that apply to it.
         Info,
         /// Read the metadata of the segment in a slot.
         SlotStatus(SegmentSlotStatusRequest),
+        /// Reserve an attachment and deliver the backing object, without
+        /// changing metadata.
+        PrepareAttach(PrepareSegmentAttachRequest),
+        /// Record a reserved attachment after the caller mapped the backing object.
+        ConfirmAttach(ConfirmSegmentAttachRequest),
+        /// Release an unused reservation without recording an attach or detach.
+        CancelAttach(SegmentAttachId),
+        /// Replace the caller's attachment counts after splitting or releasing
+        /// mapped regions.
+        SetAttachments(SegmentAttachmentCounts),
     }
 }
 
@@ -807,6 +820,14 @@ wire_enum! {
         Info(SegmentInfo),
         /// The segment in the slot, and its metadata.
         SlotStatus(SegmentSlotStatus),
+        /// The attachment was reserved and its backing object delivered.
+        PrepareAttach(PreparedSegmentAttach),
+        /// The attachment was recorded.
+        ConfirmAttach,
+        /// The reservation was released.
+        CancelAttach,
+        /// The attachment counts were replaced.
+        SetAttachments,
     }
 }
 
