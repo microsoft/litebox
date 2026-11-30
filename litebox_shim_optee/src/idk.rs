@@ -19,16 +19,14 @@ use litebox_common_linux::errno::Errno;
 use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{TaFlags, TeeParamType, TeeResult, TeeUuid, UteeParams};
 use num_enum::TryFromPrimitive;
-use p384::{
-    NistP384, NonZeroScalar, PublicKey, ecdsa::Signature, elliptic_curve::sec1::ToEncodedPoint,
-};
+use p384::{NistP384, NonZeroScalar, PublicKey, ecdsa::Signature, pkcs8::EncodePublicKey};
 use sha2::{Digest, Sha384};
 use spin::Once;
 use zeroize::{Zeroize, Zeroizing};
 
 const IDENTITY_SIGNING_KEY_LABEL: &[u8] = b"litebox-optee-idks-v1";
 const IDENTITY_SIGNING_PRIVATE_KEY_LEN: usize = 48;
-const IDENTITY_SIGNING_PUBLIC_KEY_LEN: usize = 97;
+pub const IDENTITY_SIGNING_PUBLIC_KEY_LEN: usize = 120; // 23-byte SPKI prefix + 97-byte public key
 const SHA384_DIGEST_LEN: usize = 48;
 const KEY_ALGORITHM_MASK: u64 = 0xff00;
 const KEY_VARIANT_MASK: u64 = 0xff;
@@ -355,13 +353,11 @@ pub fn generate_identity_signing_key<Platform: crate::OpteeShimPlatform>(
 /// This function returns the public portion of the identity signing key (IDK_S),
 /// deriving it on first use.
 ///
-/// - `public_key_pa`: VTL0/Normal-world physical address where an uncompressed SEC1 P-384
-///   public key will be written. The private key is derived from the platform's per-boot root
+/// - `public_key_pa`: VTL0/Normal-world physical address where a DER-encoded
+///   SubjectPublicKeyInfo containing the P-384 public key will be written.
+///   The private key is derived from the platform's per-boot root
 ///   key inside `compute_with_derived_key` and never leaves the platform.
 /// - `key_alg`: Key algorithm namespace and variant. Only ECDSA P-384 is supported.
-///
-/// We intentially uses the raw format. Any DER/SPKI wrapping or TCG event‑log construction
-/// is the VTL0's responsibility, allowing VTL1 ABI to be independent of verifier's format.
 ///
 /// This function assumes that the caller prepares a buffer at the given physical
 /// address (in a single or contiguous physical memory page(s)) whose length is equal to
@@ -453,17 +449,18 @@ fn identity_signing_key_kdf(root_key: &[u8], params: KDFParams<'_>) -> Result<()
     Err(Errno::EIO)
 }
 
-/// `key`: IDK_S. `output`: uncompressed SEC1 public key.
+/// `key`: IDK_S. `output`: DER SubjectPublicKeyInfo containing the P-384 public key.
 fn identity_signing_public_key_op(key: &[u8], params: ComputeParams<'_>) -> Result<(), Errno> {
     if params.output.len() != IDENTITY_SIGNING_PUBLIC_KEY_LEN {
         return Err(Errno::EINVAL);
     }
     let secret = identity_signing_key(key)?;
-    params.output.copy_from_slice(
-        PublicKey::from_secret_scalar(&secret)
-            .to_encoded_point(false)
-            .as_bytes(),
-    );
+    let public_key = PublicKey::from_secret_scalar(&secret);
+    let spki = public_key.to_public_key_der().map_err(|_| Errno::EIO)?;
+    if spki.as_bytes().len() != params.output.len() {
+        return Err(Errno::EIO);
+    }
+    params.output.copy_from_slice(spki.as_bytes());
     Ok(())
 }
 
@@ -491,6 +488,7 @@ fn identity_signing_key(key: &[u8]) -> Result<Zeroizing<NonZeroScalar>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p384::pkcs8::DecodePublicKey;
 
     // Opaque fixture; certificate validation is the verifier's responsibility.
     const TEST_CERT: &[u8] = &[0x30, 0x03, 0x02, 0x01, 0x01];
@@ -648,7 +646,7 @@ mod tests {
                     assert_eq!(&output[..expected.len()], expected);
                     assert_eq!(output[required_size], 0xcc);
                     let public_key = get_identity_signing_public_key(task.global.platform).unwrap();
-                    let verifying_key = VerifyingKey::from_sec1_bytes(public_key).unwrap();
+                    let verifying_key = VerifyingKey::from_public_key_der(public_key).unwrap();
                     let signature =
                         Signature::from_slice(&output[expected.len()..required_size]).unwrap();
                     verifying_key.verify(&expected, &signature).unwrap();
@@ -774,7 +772,7 @@ mod tests {
         let signing_key = SigningKey::from(*identity_signing_key(&key).unwrap());
         let expected: Signature = signing_key.sign_prehash(&digest).unwrap();
         assert_eq!(signature[..], expected.to_bytes()[..]);
-        let verifying_key = VerifyingKey::from_sec1_bytes(&public_key).unwrap();
+        let verifying_key = VerifyingKey::from_public_key_der(&public_key).unwrap();
         assert_eq!(&verifying_key, signing_key.verifying_key());
         let signature = Signature::from_slice(&signature).unwrap();
         verifying_key.verify(&endorsement, &signature).unwrap();
