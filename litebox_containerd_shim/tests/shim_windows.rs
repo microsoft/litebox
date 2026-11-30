@@ -670,8 +670,8 @@ impl TestNetwork {
         .delete();
         let mut created = Created(Vec::new());
         let schema = serde_json::json!({"Major": 2, "Minor": 0});
-        // HNS refuses a NAT network whose subnet overlaps another network's, and WSL's and
-        // Hyper-V's Default Switch's are picked at random on each boot.
+        // HNS refuses a NAT network whose subnet overlaps another network's ("The object already
+        // exists"), and WSL's and Hyper-V's Default Switch's are picked at random on each boot.
         let existing = host_networks();
         let used: Vec<_> = (existing.iter().flat_map(|(_, prefixes)| prefixes))
             .filter_map(|prefix| parse_prefix(prefix))
@@ -694,20 +694,35 @@ impl TestNetwork {
         });
         let settings = wide(&network.to_string());
         let mut raw = null_mut();
-        hcn(
-            &format!("create the network on {subnet}/24 beside {existing:?}"),
-            |record| {
-                // SAFETY: the ID, the NUL-terminated settings, `raw` and `record` outlive the call.
-                unsafe {
-                    HcnCreateNetwork(
-                        &GUID::from_u128(Self::NETWORK),
-                        settings.as_ptr(),
-                        &raw mut raw,
-                        record,
-                    )
-                }
-            },
-        );
+        // CI's runners have failed this with ERROR_DUP_NAME for about a second, which neither an
+        // overlap nor a duplicate name gives; so it is retried, and its context kept if it lasts.
+        let retry_until = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut record = null_mut();
+            // SAFETY: the ID, the NUL-terminated settings, `raw` and `record` outlive the call.
+            let code = unsafe {
+                HcnCreateNetwork(
+                    &GUID::from_u128(Self::NETWORK),
+                    settings.as_ptr(),
+                    &raw mut raw,
+                    &raw mut record,
+                )
+            };
+            // SAFETY: HCN gives the caller its error record, if any.
+            let record = unsafe { take(record) };
+            if code >= 0 && record.is_empty() {
+                break;
+            }
+            if code == HRESULT_DUP_NAME && Instant::now() < retry_until {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            panic!(
+                "cannot create the network on {subnet}/24 beside {existing:?}: {} {record}\n{}",
+                io::Error::from_raw_os_error(code),
+                host_network_state()
+            );
+        }
         created.0.push((Self::NETWORK, Kind::Network));
         let network = HcnHandle(raw, HcnCloseNetwork);
         let endpoint = serde_json::json!({
@@ -782,6 +797,27 @@ impl TestNetwork {
 
 /// Schema 2.0 documents, as hcsshim's `hcn` package asks for them.
 const HCN_QUERY: &str = r#"{"SchemaVersion":{"Major":2,"Minor":0},"Flags":0}"#;
+
+/// `HRESULT_FROM_WIN32(ERROR_DUP_NAME)`.
+const HRESULT_DUP_NAME: HRESULT = 0x8007_0034_u32.cast_signed();
+
+/// The host's adapters, NATs and switches, for a network that HNS will not create.
+fn host_network_state() -> String {
+    let script = "Get-NetAdapter -IncludeHidden | Format-Table -AutoSize Name, InterfaceDescription, Status; \
+                  Get-NetNat | Format-Table -AutoSize Name, InternalIPInterfaceAddressPrefix; \
+                  Get-VMSwitch | Format-Table -AutoSize Name, SwitchType";
+    match Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+    {
+        Ok(output) => format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        Err(error) => format!("cannot run PowerShell: {error}"),
+    }
+}
 
 type Enumerate = unsafe extern "system" fn(PCWSTR, *mut PWSTR, *mut PWSTR) -> HRESULT;
 type Delete = unsafe extern "system" fn(*const GUID, *mut PWSTR) -> HRESULT;
