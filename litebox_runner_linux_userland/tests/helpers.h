@@ -48,12 +48,15 @@ static inline const char *test_dir(void) {
     return directory != NULL && directory[0] != 0 ? directory : "/tmp";
 }
 
-// Returns `name` in `test_dir()`, in a new, writable buffer, which may be a `mkstemp` template.
-static inline char *test_path(const char *name) {
+// Returns `name` in `directory`, in a new, writable buffer.
+static inline char *join_path(const char *directory, const char *name) {
     char *path = NULL;
-    TEST_ASSERT(asprintf(&path, "%s/%s", test_dir(), name) >= 0, "asprintf failed");
+    TEST_ASSERT(asprintf(&path, "%s/%s", directory, name) >= 0, "asprintf failed");
     return path;
 }
+
+// Returns `name` in `test_dir()`, in a new, writable buffer, which may be a `mkstemp` template.
+static inline char *test_path(const char *name) { return join_path(test_dir(), name); }
 
 // For tests taking `[base-directory [no-symlinks]]`: creates a directory named from `prefix` under
 // `base-directory` (default `test_dir()`) into `dir`, enters it, and returns whether the test may

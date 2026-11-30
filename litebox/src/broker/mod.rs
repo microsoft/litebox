@@ -622,7 +622,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         times: &SetFileTimes,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
-    fn set_executable(
+    fn set_process_executable(
         &self,
         handle: ObjectHandle,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
@@ -1974,11 +1974,11 @@ where
         self.request(|local| local.set_cwd_times(pending_child, user, times))
     }
 
-    fn set_executable(
+    fn set_process_executable(
         &self,
         handle: ObjectHandle,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.set_executable(handle))
+        self.request(|local| local.set_process_executable(handle))
     }
 
     fn is_terminal_file(

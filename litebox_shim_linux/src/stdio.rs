@@ -119,11 +119,17 @@ mod tests {
         assert_eq!(task.sys_stat("/proc/self/fd/2").unwrap(), stderr_stat);
 
         let mut buf: [u8; 128] = [0; 128];
-        let size = task.sys_readlink("/proc/self/fd/0", &mut buf).unwrap();
+        let size = task
+            .sys_readlinkat(litebox_common_linux::AT_FDCWD, "/proc/self/fd/0", &mut buf)
+            .unwrap();
         assert_eq!("/dev/stdin", core::str::from_utf8(&buf[..size]).unwrap());
-        let size = task.sys_readlink("/proc/self/fd/1", &mut buf).unwrap();
+        let size = task
+            .sys_readlinkat(litebox_common_linux::AT_FDCWD, "/proc/self/fd/1", &mut buf)
+            .unwrap();
         assert_eq!("/dev/stdout", core::str::from_utf8(&buf[..size]).unwrap());
-        let size = task.sys_readlink("/proc/self/fd/2", &mut buf).unwrap();
+        let size = task
+            .sys_readlinkat(litebox_common_linux::AT_FDCWD, "/proc/self/fd/2", &mut buf)
+            .unwrap();
         assert_eq!("/dev/stderr", core::str::from_utf8(&buf[..size]).unwrap());
     }
 
@@ -138,8 +144,12 @@ mod tests {
         assert_eq!(flags, task.sys_fcntl(stdin2, FcntlArg::GETFL).unwrap());
 
         let mut stdio_path: [u8; 32] = [0; 32];
-        task.sys_readlink("/proc/self/fd/0", &mut stdio_path)
-            .expect("Failed to read link");
+        task.sys_readlinkat(
+            litebox_common_linux::AT_FDCWD,
+            "/proc/self/fd/0",
+            &mut stdio_path,
+        )
+        .expect("Failed to read link");
         let path =
             CStr::from_bytes_until_nul(stdio_path.as_slice()).expect("Failed to convert to CStr");
         let stdin3 = i32::try_from(

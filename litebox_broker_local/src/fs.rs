@@ -773,12 +773,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ///
     /// # Panics
     /// Panics if the broker returns an unrelated response.
-    pub fn set_executable(
+    pub fn set_process_executable(
         &self,
         handle: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::SetExecutable(handle))? {
-            FileResponse::SetExecutable => Ok(Ok(())),
+        match self.request_file(FileRequest::SetProcessExecutable(handle))? {
+            FileResponse::SetProcessExecutable => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected set-executable response: {response:?}"),
         }

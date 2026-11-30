@@ -1158,7 +1158,7 @@ pub fn getcwd(process: &BrokerProcess, pending_child: Option<ProcessId>) -> Serv
 }
 
 /// Records the regular file a reference owned by the caller opens as the caller's executable.
-pub fn set_executable(process: &BrokerProcess, handle: ObjectHandle) -> ServiceResult<()> {
+pub fn set_process_executable(process: &BrokerProcess, handle: ObjectHandle) -> ServiceResult<()> {
     let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
     process.file_service()?.check_anchor(&file)?;
     match file.state.handle_status(Caller::new(process))? {
@@ -1176,19 +1176,19 @@ pub(super) fn executable_path(
     process: &BrokerProcess,
     caller: Caller<'_>,
 ) -> ServiceResult<String> {
-    let file = process.executable.lock().clone();
-    match file {
-        Some(file) => file.state.handle_path(caller),
-        None => Ok(Err(FileError::NoSuchFileOrDirectory)),
-    }
+    held_file_path(&process.executable, caller).unwrap_or(Ok(Err(FileError::NoSuchFileOrDirectory)))
 }
 
 pub(super) fn cwd_path(process: &BrokerProcess, caller: Caller<'_>) -> ServiceResult<String> {
-    let dir = process.fs_state.cwd.lock().clone();
-    match dir {
-        Some(dir) => dir.state.handle_path(caller),
-        None => Ok(Ok(String::from("/"))),
-    }
+    held_file_path(&process.fs_state.cwd, caller).unwrap_or_else(|| Ok(Ok(String::from("/"))))
+}
+
+fn held_file_path(
+    slot: &spin::Mutex<Option<File>>,
+    caller: Caller<'_>,
+) -> Option<ServiceResult<String>> {
+    let file = slot.lock().clone();
+    file.map(|file| file.state.handle_path(caller))
 }
 
 /// Reads status of the working directory itself (including a removed directory).
@@ -2033,12 +2033,15 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(set_executable(&owner, root), Ok(Err(FileError::NotFile)));
         assert_eq!(
-            set_executable(&other, program),
+            set_process_executable(&owner, root),
+            Ok(Err(FileError::NotFile))
+        );
+        assert_eq!(
+            set_process_executable(&other, program),
             Err(BrokerError::UnknownObject)
         );
-        set_executable(&owner, program).unwrap().unwrap();
+        set_process_executable(&owner, program).unwrap().unwrap();
         owner.close_object_reference(program).unwrap();
         assert_eq!(read_exe(&owner, self_exe), Ok(Ok("/bin/program".into())));
         assert_eq!(read_exe(&owner, &pid_exe), Ok(Ok("/bin/program".into())));
@@ -2047,11 +2050,13 @@ mod tests {
             Ok(Err(FileError::NoSearchPermissions))
         );
 
-        // The link survives the file's removal, and a child inherits it until it loads its own.
-        unlink(&owner, None, "/bin/program", user).unwrap().unwrap();
+        // A child inherits the link until it loads its own, and the link survives the file's
+        // removal.
         let child = owner.create_child(owner.pid_namespace(), false).unwrap();
         child.complete_start().unwrap();
         assert_eq!(read_exe(&child, self_exe), Ok(Ok("/bin/program".into())));
+        unlink(&owner, None, "/bin/program", user).unwrap().unwrap();
+        assert!(matches!(read_exe(&child, self_exe), Ok(Ok(_))));
 
         let link = path_status(&owner, None, self_exe, user, false)
             .unwrap()

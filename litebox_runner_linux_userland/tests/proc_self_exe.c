@@ -10,17 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include "helpers.h"
 
 static char original[PATH_MAX];
-
-static char *join(const char *directory, const char *name) {
-    char *path = NULL;
-    TEST_ASSERT(asprintf(&path, "%s/%s", directory, name) >= 0, "asprintf failed");
-    return path;
-}
 
 static void check_executable(const char *expected) {
     char path[PATH_MAX];
@@ -43,6 +38,16 @@ static void check_executable(const char *expected) {
     errno = 0;
     TEST_ASSERT(readlink("/missing-link", path, 0) == -1 && errno == EINVAL,
                 "empty readlink of a missing path");
+    // The size is an `int`, so negative sizes and those whose low 32 bits are zero are invalid.
+    // The raw syscall bypasses glibc's checks of the size.
+    const unsigned long invalid_sizes[] = {(unsigned long)-1, (unsigned long)INT_MIN, 1UL << 32};
+    for (size_t i = 0; i < sizeof invalid_sizes / sizeof invalid_sizes[0]; i++) {
+        errno = 0;
+        TEST_ASSERT(syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", path, invalid_sizes[i]) ==
+                            -1 &&
+                        errno == EINVAL,
+                    "readlinkat with an invalid size");
+    }
 }
 
 static void *check_thread(void *unused) {
@@ -51,8 +56,7 @@ static void *check_thread(void *unused) {
     return NULL;
 }
 
-// Forks a child that checks the executable, enters `directory`, and runs `path` with the arguments
-// `mode`, `first` and `second`.
+// Forks a child that checks the executable, enters `directory`, and runs `path`.
 static void fork_exec(const char *directory, const char *path, const char *mode,
                       const char *first, const char *second) {
     pid_t child = fork();
@@ -68,13 +72,15 @@ static void fork_exec(const char *directory, const char *path, const char *mode,
 }
 
 int main(int argc, char **argv) {
+    // Bounds a hung fork, exec or wait; a pending alarm survives exec.
+    alarm(30);
     if (argc == 3 && strcmp(argv[1], "after-exec") == 0) {
         check_executable(argv[2]);
         return 0;
     }
     if (argc == 4 && strcmp(argv[1], "rename-directory") == 0) {
         TEST_ASSERT(rename(argv[2], argv[3]) == 0, "rename");
-        char *renamed = join(argv[3], "program");
+        char *renamed = join_path(argv[3], "program");
         check_executable(renamed);
         pid_t child = fork();
         TEST_ASSERT(child >= 0, "fork");
@@ -102,18 +108,18 @@ int main(int argc, char **argv) {
                 "exec of a missing file");
     check_executable(original);
 
-    char *link = join(directory, "exe-link");
+    char *link = join_path(directory, "exe-link");
     TEST_ASSERT(symlink(original, link) == 0, "symlink");
     fork_exec(directory, link, "after-exec", original, NULL);
 
-    char *copy = join(directory, "exe-copy");
+    char *copy = join_path(directory, "exe-copy");
     copy_to_new_file(original, copy, 0755);
     fork_exec(directory, "./exe-copy", "after-exec", copy, NULL);
 
-    char *from = join(directory, "exe-dir");
-    char *to = join(directory, "exe-renamed");
+    char *from = join_path(directory, "exe-dir");
+    char *to = join_path(directory, "exe-renamed");
     TEST_ASSERT(mkdir(from, 0755) == 0, "mkdir");
-    char *program = join(from, "program");
+    char *program = join_path(from, "program");
     copy_to_new_file(original, program, 0755);
     fork_exec(from, "./program", "rename-directory", from, to);
     puts("proc-self-exe: OK");

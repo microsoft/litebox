@@ -3131,25 +3131,26 @@ impl BrokerProcess {
     }
 
     pub(crate) fn replace_cwd(&self, dir: crate::fs::File, pending: bool) -> Result<()> {
+        self.replace_held_file(&self.fs_state.cwd, dir, pending)
+    }
+
+    pub(crate) fn replace_executable(&self, file: crate::fs::File) -> Result<()> {
+        // A process loads its first program before it completes its startup.
+        self.replace_held_file(&self.executable, file, false)
+    }
+
+    fn replace_held_file(
+        &self,
+        slot: &Mutex<Option<crate::fs::File>>,
+        file: crate::fs::File,
+        pending: bool,
+    ) -> Result<()> {
         let old = {
             let state = self.state.lock();
             if !(self.awaits_startup(&state) || !pending && self.accepts_operations(&state)) {
                 return Err(BrokerError::PeerClosed);
             }
-            self.fs_state.cwd.lock().replace(dir)
-        };
-        drop(old);
-        Ok(())
-    }
-
-    pub(crate) fn replace_executable(&self, file: crate::fs::File) -> Result<()> {
-        let old = {
-            let state = self.state.lock();
-            // A process loads its first program before it completes its startup.
-            if !(self.awaits_startup(&state) || self.accepts_operations(&state)) {
-                return Err(BrokerError::PeerClosed);
-            }
-            self.executable.lock().replace(file)
+            slot.lock().replace(file)
         };
         drop(old);
         Ok(())

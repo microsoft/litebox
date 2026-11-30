@@ -943,9 +943,9 @@ fn handle_file_request<Memory: SharedMemory>(
                 Err(error) => FileResponse::Failed(error),
             },
         ),
-        FileRequest::SetExecutable(handle) => Ok(
-            match litebox_broker_core::fs::set_executable(process, handle)? {
-                Ok(()) => FileResponse::SetExecutable,
+        FileRequest::SetProcessExecutable(handle) => Ok(
+            match litebox_broker_core::fs::set_process_executable(process, handle)? {
+                Ok(()) => FileResponse::SetProcessExecutable,
                 Err(error) => FileResponse::Failed(error),
             },
         ),

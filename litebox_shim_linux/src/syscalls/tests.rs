@@ -1123,7 +1123,7 @@ fn proc_self_fd_names_open_descriptions() {
     let task = init_platform();
     let readlink = |path: &str| {
         let mut buffer = [0; 128];
-        task.sys_readlink(path, &mut buffer)
+        task.sys_readlinkat(litebox_common_linux::AT_FDCWD, path, &mut buffer)
             .map(|length| std::string::String::from_utf8(buffer[..length].to_vec()).unwrap())
     };
     let link = |fd: u32| readlink(&std::format!("/proc/self/fd/{fd}"));

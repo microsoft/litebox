@@ -520,6 +520,56 @@ fn proc_self_exe_survives_fork_and_exec() {
     }
 }
 
+/// The dynamic loader finds a library through a `$ORIGIN` RUNPATH, which it resolves through
+/// `/proc/self/exe`; the library's directory is not on the guest's `LD_LIBRARY_PATH`.
+#[cfg(target_os = "linux")]
+#[test]
+fn origin_runpath_resolves_through_proc_self_exe() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("origin_runpath");
+    std::fs::create_dir_all(&dir).unwrap();
+    let library_source = dir.join("origin_library.c");
+    let program_source = dir.join("origin_program.c");
+    std::fs::write(&library_source, "int origin_value(void) { return 42; }\n").unwrap();
+    std::fs::write(
+        &program_source,
+        "#include <stdio.h>\nint origin_value(void);\n\
+         int main(void) { printf(\"origin: %d\\n\", origin_value()); return 0; }\n",
+    )
+    .unwrap();
+    let library = dir.join("liborigin_runpath.so");
+    let program = dir.join("origin_program");
+    let gcc = |args: &[&std::ffi::OsStr]| {
+        let status = std::process::Command::new("gcc")
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "gcc {args:?} failed");
+    };
+    gcc(&[
+        "-shared".as_ref(),
+        "-fPIC".as_ref(),
+        "-o".as_ref(),
+        library.as_os_str(),
+        library_source.as_os_str(),
+    ]);
+    gcc(&[
+        "-o".as_ref(),
+        program.as_os_str(),
+        program_source.as_os_str(),
+        "-L".as_ref(),
+        dir.as_os_str(),
+        "-lorigin_runpath".as_ref(),
+        "-Wl,--enable-new-dtags,-rpath,$ORIGIN".as_ref(),
+    ]);
+
+    if let Some(mut native) = Native::new(&program) {
+        let native = native.output();
+        assert!(native.contains("origin: 42"), "{native}");
+    }
+    let output = String::from_utf8(Runner::new(&program, "origin_runpath").output()).unwrap();
+    assert!(output.contains("origin: 42"), "{output}");
+}
+
 /// Checks vector state and pointer authentication across `fork` and `vfork`.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 #[test]

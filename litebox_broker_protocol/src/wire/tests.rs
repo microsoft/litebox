@@ -476,7 +476,7 @@ fn request_codec_round_trips_all_variants() {
                 modify: FileTimeUpdate::Now
             },
         }),
-        BrokerOperation::File(FileRequest::SetExecutable(handle)),
+        BrokerOperation::File(FileRequest::SetProcessExecutable(handle)),
         BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
             address_family: AddressFamily::Ipv4,
             socket_type: SocketType::Stream,
@@ -1441,6 +1441,19 @@ fn response_codec_round_trips_all_variants() {
             blksize: u64::MAX,
             times: None,
         })),
+        BrokerResult::File(FileResponse::CwdStatus(FileStatus {
+            file_type: FileType::Directory,
+            mode: FileMode::from_bits(0o755).unwrap(),
+            size: 4096,
+            owner: FileUser { user: 7, group: 9 },
+            node_info: FileNodeInfo {
+                dev: 3,
+                ino: 5,
+                rdev: None
+            },
+            blksize: 512,
+            times: None,
+        })),
         BrokerResult::File(FileResponse::SetTimes),
         BrokerResult::File(FileResponse::IsTerminal(false)),
         BrokerResult::File(FileResponse::IsTerminal(true)),
@@ -1459,6 +1472,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::Rmdir),
         BrokerResult::File(FileResponse::ReadLink(FilePathResponse { length: 31 })),
         BrokerResult::File(FileResponse::HandlePath(FilePathResponse { length: 41 })),
+        BrokerResult::File(FileResponse::SetProcessExecutable),
         BrokerResult::File(FileResponse::Map(MapFileResponse {
             memory: SharedMemoryId((7 << 64) | 9),
             token: 11,

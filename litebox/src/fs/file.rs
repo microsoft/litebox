@@ -681,10 +681,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
 
     /// Records this open regular file as the file of the program image the calling process runs,
     /// which its procfs `exe` link then names. Processes it creates later inherit it.
-    pub fn set_as_executable(&self) -> Result<(), OpenError> {
+    pub fn set_process_executable(&self) -> Result<(), OpenError> {
         Ok(self
             .broker
-            .set_executable(self.handle)
+            .set_process_executable(self.handle)
             .map_err(|_| OpenError::Io)??)
     }
 

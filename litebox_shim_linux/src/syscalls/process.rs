@@ -4126,7 +4126,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         loader
             .executable_file()
-            .set_as_executable()
+            .set_process_executable()
             .map_err(Errno::from)?;
         self.set_task_comm(loader.comm());
 

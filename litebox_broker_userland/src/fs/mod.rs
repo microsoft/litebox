@@ -785,8 +785,8 @@ impl Backend for LocalFs {
         let target = dir.location.read_link_at(name).map_err(walk_error)?;
         // The guest root is wherever this backend is mounted, so an absolute target below the host
         // root becomes the equivalent path relative to the link's directory. Any other rooted
-        // target (including Windows drive- or root-relative forms) names a host location outside
-        // the root and is rejected.
+        // target (including Windows drive- or root-relative forms) is rejected unless its host
+        // link chain reaches a name below the root.
         if matches!(
             target.components().next(),
             Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
