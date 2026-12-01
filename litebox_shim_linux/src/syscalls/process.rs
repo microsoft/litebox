@@ -4124,6 +4124,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<(), crate::loader::elf::ElfLoaderError> {
         let load_info = loader.load(argv, envp, self.init_auxv())?;
 
+        loader
+            .executable_file()
+            .set_process_executable()
+            .map_err(Errno::from)?;
         self.set_task_comm(loader.comm());
 
         self.thread

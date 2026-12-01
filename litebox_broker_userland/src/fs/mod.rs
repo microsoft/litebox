@@ -7,8 +7,9 @@
 //! each resolved object with a non-following descriptor. Regular files, directories, and symlinks are exposed live and host
 //! access checks use the broker process's own credentials. Walks stop at host symlinks so the
 //! resolver follows their targets inside the guest namespace; an absolute target below the root is
-//! reported as an equivalent relative target so it stays correct wherever the backend is mounted,
-//! and any other absolute target is rejected.
+//! reported as an equivalent relative target so it stays correct wherever the backend is mounted.
+//! An indirect absolute target, such as a tool alternative, is reported as the first target below
+//! the root that its host link chain reaches; any other absolute target is rejected.
 //!
 //! External host namespace changes may occur between broker operations, but must not race
 //! an operation's checks and subsequent filesystem access. Windows pins directory path
@@ -22,9 +23,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 mod io_errors;
@@ -245,6 +244,35 @@ fn components_under(root: &Path, name: &Path) -> Result<Vec<String>, WalkError> 
         .iter()
         .map(|part| part.to_str().map(String::from).ok_or(WalkError::Io))
         .collect()
+}
+
+/// The name below `root` that the absolute host link target `target` first reaches. Host links
+/// outside the root are followed one hop at a time, so links inside it are left to the resolver.
+fn first_target_under_root(root: &Path, target: &Path) -> Option<PathBuf> {
+    // Like Linux's MAXSYMLINKS.
+    const MAX_HOPS: usize = 40;
+    let mut target = target.to_path_buf();
+    for _ in 0..MAX_HOPS {
+        if let Ok(inside) = target.strip_prefix(root) {
+            return Some(inside.to_path_buf());
+        }
+        // The root is canonical, but targets may spell it differently (Windows verbatim or 8.3
+        // short prefixes, case, host symlinks in ancestors). Canonicalize the parent only, so
+        // the final component stays a name the resolver will itself follow.
+        let Some((parent, name)) = target.parent().zip(target.file_name()) else {
+            let target = fs::canonicalize(&target).ok()?;
+            return target.strip_prefix(root).ok().map(Path::to_path_buf);
+        };
+        let host_name = fs::canonicalize(parent).ok()?.join(name);
+        if let Ok(inside) = host_name.strip_prefix(root) {
+            return Some(inside.to_path_buf());
+        }
+        // A final component outside the root may be a host link leading back inside, such as a
+        // tool alternative; anything else receives the same rejection.
+        let next = fs::read_link(&host_name).ok()?;
+        target = host_name.parent()?.join(next);
+    }
+    None
 }
 
 fn check_flags(flags: OFlags) -> Result<(), OpenError> {
@@ -757,8 +785,8 @@ impl Backend for LocalFs {
         let target = dir.location.read_link_at(name).map_err(walk_error)?;
         // The guest root is wherever this backend is mounted, so an absolute target below the host
         // root becomes the equivalent path relative to the link's directory. Any other rooted
-        // target (including Windows drive- or root-relative forms) names a host location outside
-        // the root and is rejected.
+        // target (including Windows drive- or root-relative forms) is rejected unless its host
+        // link chain reaches a name below the root.
         if matches!(
             target.components().next(),
             Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
@@ -767,25 +795,10 @@ impl Backend for LocalFs {
                 .location
                 .checked_names_under(&self.root)
                 .map_err(walk_error)?;
-            let inside = target.strip_prefix(&root);
-            // The root is canonical, but targets may spell it differently (Windows verbatim or 8.3
-            // short prefixes, case, host symlinks in ancestors). Canonicalize the parent only, so
-            // the final component stays a name the resolver will itself follow.
-            let canonical_target =
-                target
-                    .parent()
-                    .zip(target.file_name())
-                    .and_then(|(parent, name)| {
-                        fs::canonicalize(parent)
-                            .ok()
-                            .map(|parent| parent.join(name))
-                    });
-            let inside = inside.or_else(|error| {
-                canonical_target
-                    .as_deref()
-                    .map_or(Err(error), |target| target.strip_prefix(&root))
-            });
-            let (Ok(inside), Ok(depth)) = (inside, dir_name.strip_prefix(&root)) else {
+            let (Some(inside), Ok(depth)) = (
+                first_target_under_root(&root, &target),
+                dir_name.strip_prefix(&root),
+            ) else {
                 litebox_util_log::debug!(
                     target:? = target;
                     "rejecting host symlink with an absolute target outside the root"

@@ -1157,12 +1157,38 @@ pub fn getcwd(process: &BrokerProcess, pending_child: Option<ProcessId>) -> Serv
     })?
 }
 
-pub(super) fn cwd_path(process: &BrokerProcess, caller: Caller<'_>) -> ServiceResult<String> {
-    let dir = process.fs_state.cwd.lock().clone();
-    match dir {
-        Some(dir) => dir.state.handle_path(caller),
-        None => Ok(Ok(String::from("/"))),
+/// Records the regular file a reference owned by the caller opens as the caller's executable.
+pub fn set_process_executable(process: &BrokerProcess, handle: ObjectHandle) -> ServiceResult<()> {
+    let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+    process.file_service()?.check_anchor(&file)?;
+    match file.state.handle_status(Caller::new(process))? {
+        Ok(status) if status.file_type == super::FileType::RegularFile => {}
+        Ok(_) => return Ok(Err(FileError::NotFile)),
+        Err(error) => return Ok(Err(error)),
     }
+    process.replace_executable(file)?;
+    Ok(Ok(()))
+}
+
+/// The name of `process`'s executable, which fails with
+/// [`FileError::NoSuchFileOrDirectory`] if it has not loaded one.
+pub(super) fn executable_path(
+    process: &BrokerProcess,
+    caller: Caller<'_>,
+) -> ServiceResult<String> {
+    held_file_path(&process.executable, caller).unwrap_or(Ok(Err(FileError::NoSuchFileOrDirectory)))
+}
+
+pub(super) fn cwd_path(process: &BrokerProcess, caller: Caller<'_>) -> ServiceResult<String> {
+    held_file_path(&process.fs_state.cwd, caller).unwrap_or_else(|| Ok(Ok(String::from("/"))))
+}
+
+fn held_file_path(
+    slot: &spin::Mutex<Option<File>>,
+    caller: Caller<'_>,
+) -> Option<ServiceResult<String>> {
+    let file = slot.lock().clone();
+    file.map(|file| file.state.handle_path(caller))
 }
 
 /// Reads status of the working directory itself (including a removed directory).
@@ -1963,6 +1989,107 @@ mod tests {
             .complete_exit(ProcessExitStatus::Exited { code: 0 }, CpuTime::default())
             .unwrap();
         assert!(owner.fs_state.cwd.lock().is_none());
+    }
+
+    #[test]
+    fn procfs_reports_broker_owned_executable() {
+        use crate::fs::{composer::Composer, procfs::ProcFs};
+        use litebox_broker_protocol::fs::decode_directory_entries;
+        use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
+
+        let fs = Composer::<TestPlatform>::builder()
+            .mount("/", InMem::<TestPlatform>::new)
+            .mount("/proc", ProcFs::new)
+            .build()
+            .unwrap();
+        let (broker, owner, root, sink) =
+            broker_with_root_anchor(Arc::new(Resolver::<TestPlatform, _>::new(fs)));
+        owner.complete_start().unwrap();
+        let other = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let user = FileUser::ROOT;
+        let self_exe = "/proc/self/exe";
+        let pid = alloc::format!("/proc/{}", owner.id().0);
+        let pid_exe = alloc::format!("{pid}/exe");
+        let read_exe = |process, path| read_link(process, None, path, user);
+        assert_eq!(
+            read_exe(&owner, self_exe),
+            Ok(Err(FileError::NoSuchFileOrDirectory))
+        );
+
+        mkdir(&owner, None, "/bin", user, FileMode::RWXU)
+            .unwrap()
+            .unwrap();
+        let program = open(
+            &owner,
+            None,
+            "/bin/program",
+            user,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::CREATE,
+            FileMode::RWXU,
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            set_process_executable(&owner, root),
+            Ok(Err(FileError::NotFile))
+        );
+        assert_eq!(
+            set_process_executable(&other, program),
+            Err(BrokerError::UnknownObject)
+        );
+        set_process_executable(&owner, program).unwrap().unwrap();
+        owner.close_object_reference(program).unwrap();
+        assert_eq!(read_exe(&owner, self_exe), Ok(Ok("/bin/program".into())));
+        assert_eq!(read_exe(&owner, &pid_exe), Ok(Ok("/bin/program".into())));
+
+        // A child inherits the link until it loads its own, and the link survives the file's
+        // removal.
+        let child = owner.create_child(owner.pid_namespace(), false).unwrap();
+        child.complete_start().unwrap();
+        assert_eq!(read_exe(&child, self_exe), Ok(Ok("/bin/program".into())));
+        unlink(&owner, None, "/bin/program", user).unwrap().unwrap();
+        assert!(matches!(read_exe(&child, self_exe), Ok(Ok(_))));
+
+        let mut bytes = [0; 128];
+        let dir = open(
+            &owner,
+            None,
+            &pid,
+            user,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::DIRECTORY,
+            FileMode::empty(),
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        let page = read_directory(
+            &owner,
+            dir,
+            &mut bytes.as_mut_slice(),
+            DirectoryReadMode::List(0),
+        )
+        .unwrap()
+        .unwrap();
+        let entries = decode_directory_entries(&bytes[..page.length as usize]).unwrap();
+        let [cwd, exe, root_link] = ["cwd", "exe", "root"].map(|name| {
+            entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .and_then(|entry| entry.ino_info)
+                .unwrap()
+        });
+        assert!(cwd != exe && exe != root_link && cwd != root_link);
+        assert_eq!(read_exe(&owner, "/proc/self/root"), Ok(Ok("/".into())));
+
+        owner
+            .complete_exit(ProcessExitStatus::Exited { code: 0 }, CpuTime::default())
+            .unwrap();
+        assert!(owner.executable.lock().is_none());
     }
 
     #[test]

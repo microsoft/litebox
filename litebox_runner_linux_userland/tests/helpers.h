@@ -48,12 +48,15 @@ static inline const char *test_dir(void) {
     return directory != NULL && directory[0] != 0 ? directory : "/tmp";
 }
 
-// Returns `name` in `test_dir()`, in a new, writable buffer, which may be a `mkstemp` template.
-static inline char *test_path(const char *name) {
+// Returns `name` in `directory`, in a new, writable buffer.
+static inline char *join_path(const char *directory, const char *name) {
     char *path = NULL;
-    TEST_ASSERT(asprintf(&path, "%s/%s", test_dir(), name) >= 0, "asprintf failed");
+    TEST_ASSERT(asprintf(&path, "%s/%s", directory, name) >= 0, "asprintf failed");
     return path;
 }
+
+// Returns `name` in `test_dir()`, in a new, writable buffer, which may be a `mkstemp` template.
+static inline char *test_path(const char *name) { return join_path(test_dir(), name); }
 
 // For tests taking `[base-directory [no-symlinks]]`: creates a directory named from `prefix` under
 // `base-directory` (default `test_dir()`) into `dir`, enters it, and returns whether the test may
@@ -348,6 +351,24 @@ static inline int value_reached(void *arg) {
 static inline void wait_for_value(const atomic_int *value, int expected, const char *message) {
     struct value_wait wait = {value, expected};
     wait_until(value_reached, &wait, message);
+}
+
+static inline void copy_to_new_file(const char *source, const char *destination, mode_t mode) {
+    int input = open(source, O_RDONLY);
+    TEST_ASSERT(input >= 0, "open copy source failed");
+    int output = open(destination, O_WRONLY | O_CREAT | O_EXCL, mode);
+    TEST_ASSERT(output >= 0, "create copy destination failed");
+    char buffer[8192];
+    ssize_t length;
+    while ((length = read(input, buffer, sizeof(buffer))) > 0) {
+        for (ssize_t written = 0; written < length;) {
+            ssize_t count = write(output, buffer + written, length - written);
+            TEST_ASSERT(count > 0, "copy write failed");
+            written += count;
+        }
+    }
+    TEST_ASSERT(length == 0, "copy read failed");
+    TEST_ASSERT(close(input) == 0 && close(output) == 0, "close copy failed");
 }
 
 #endif // LITEBOX_TESTS_HELPERS_H

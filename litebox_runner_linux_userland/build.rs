@@ -53,6 +53,7 @@ const DUPLICATING_C_TESTS: &[&str] = &[
     "parent_death_signal.c",
     "pidfd_parent.c",
     "prctl_flags.c",
+    "proc_self_exe.c",
     "process_cwd.c",
     "process_group_parent.c",
     "process_tree_parent.c",

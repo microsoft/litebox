@@ -275,7 +275,8 @@ impl BrokerOperation {
                 | FileRequest::Map(_)
                 | FileRequest::Fchdir { .. }
                 | FileRequest::CwdStatus(_)
-                | FileRequest::SetCwdTimes { .. },
+                | FileRequest::SetCwdTimes { .. }
+                | FileRequest::SetProcessExecutable(_),
             )
             | Self::UnixSocket(
                 UnixSocketRequest::Create(_)
@@ -1199,6 +1200,9 @@ wire_enum! {
             /// Timestamp updates.
             times: SetFileTimes,
         },
+        /// Record the regular file a caller-owned handle opens as the file of the program image
+        /// the caller runs.
+        SetProcessExecutable(ObjectHandle),
     }
 }
 
@@ -1260,6 +1264,8 @@ wire_enum! {
         GetCwd(FilePathResponse),
         /// Working directory status.
         CwdStatus(FileStatus),
+        /// Executable recorded.
+        SetProcessExecutable,
     }
 }
 

@@ -679,6 +679,15 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .map_err(|_| OpenError::Io)??)
     }
 
+    /// Records this open regular file as the file of the program image the calling process runs,
+    /// which its procfs `exe` link then names. Processes it creates later inherit it.
+    pub fn set_process_executable(&self) -> Result<(), OpenError> {
+        Ok(self
+            .broker
+            .set_process_executable(self.handle)
+            .map_err(|_| OpenError::Io)??)
+    }
+
     /// Determines whether the file is connected to a terminal.
     pub fn is_terminal(&self) -> Result<bool, IsTerminalError> {
         self.broker
