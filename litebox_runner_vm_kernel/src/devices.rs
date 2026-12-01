@@ -13,8 +13,8 @@
 //!   deadlines.
 //! - [`ProcessTimer`]: the same timer, while a process runs, for its
 //!   `SetTimer` deadline and time slice.
-//! - [`Devices::shares`]: the VM's virtio-fs devices, each a host directory
-//!   mounted at its tag.
+//! - [`Devices::shares`]: the VM's virtio-fs devices, host directories whose
+//!   directories the payload's `binds` mount, by the devices' tags.
 //! - [`InterruptController`]: the local APICs, to start and wake the other
 //!   CPUs, and to have them flush their TLBs.
 //!
@@ -43,7 +43,6 @@ use litebox_broker_core::vsock_socket::transport::{
 use litebox_broker_protocol::vsock_socket::VsockPort;
 use litebox_broker_smoltcp::Network;
 use litebox_broker_vm_kernel::Events;
-use litebox_broker_vm_kernel::share::Share;
 use litebox_broker_vm_kernel::stdio::Console;
 use litebox_hal::clock::Clock;
 use litebox_hal::devices::{
@@ -230,12 +229,12 @@ impl Devices {
             .lock()
     }
 
-    /// The VM's virtio-fs devices, brought up, as shares mounted at their
-    /// tags (see [`mount_path`]). Devices that cannot be driven, or whose tag
-    /// is not such a path or repeats another's, are skipped. Call once.
-    pub fn shares(&'static self) -> Vec<Share> {
+    /// The VM's virtio-fs devices, brought up, as shares' transports, by tag.
+    /// Devices that cannot be driven, or whose tag is not UTF-8 or repeats
+    /// another's, are skipped. Call once.
+    pub fn shares(&'static self) -> Vec<(String, Box<dyn fuse::Transport>)> {
         let target = self.apic.target(DEVICE_VECTOR);
-        let mut shares: Vec<Share> = Vec::new();
+        let mut shares: Vec<(String, Box<dyn fuse::Transport>)> = Vec::new();
         for probed in FuseDevice::probe_all(self.platform, target) {
             let device = match probed {
                 Ok(device) => device,
@@ -244,29 +243,29 @@ impl Devices {
                     continue;
                 }
             };
-            let Some(path) = mount_path(device.tag()) else {
+            let Ok(tag) = String::from_utf8(device.tag().to_vec()) else {
                 litebox_util_log::warn!(
                     device:% = device,
                     tag:? = String::from_utf8_lossy(device.tag());
-                    "virtio-fs device's tag is not a path to mount at"
+                    "virtio-fs device's tag is not UTF-8"
                 );
                 continue;
             };
-            if shares.iter().any(|share| share.path == path) {
+            if shares.iter().any(|(other, _)| *other == tag) {
                 litebox_util_log::warn!(
                     device:% = device,
-                    path:% = path;
+                    tag:? = tag;
                     "virtio-fs device's tag repeats another's"
                 );
                 continue;
             }
-            litebox_util_log::info!(device:% = device, path:% = path; "share");
+            litebox_util_log::info!(device:% = device, tag:? = tag; "share");
             let transport = Box::new(FuseShare {
                 devices: self,
                 device,
                 failed: false,
             });
-            shares.push(Share { path, transport });
+            shares.push((tag, transport));
         }
         shares
     }
@@ -741,17 +740,4 @@ impl fuse::Transport for FuseShare {
         }
         Ok(())
     }
-}
-
-/// A mount tag as the path to mount its share at, if the broker can: its
-/// `Composer` panics on paths that are not absolute and normalized, and `/`
-/// and `/dev` (with what is under it) are reserved. Tags come from the host.
-fn mount_path(tag: &[u8]) -> Option<String> {
-    let path = core::str::from_utf8(tag).ok()?;
-    let mut components = path.strip_prefix('/')?.split('/');
-    let valid = components
-        .clone()
-        .all(|component| !matches!(component, "" | "." | ".."))
-        && components.next() != Some("dev");
-    valid.then(|| String::from(path))
 }

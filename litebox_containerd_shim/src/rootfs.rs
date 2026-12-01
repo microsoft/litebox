@@ -426,6 +426,14 @@ impl RootFs {
             ))
         })?;
         let resolved = self.resolve(at, metadata.is_dir())?;
+        // Through the image's symlinks, whose targets a PAX header can give NULs, which no path
+        // holds (and the VM's `binds` ends its fields with).
+        if resolved.contains('\0') {
+            return Err(invalid(format!(
+                "the bind at {at} resolves to {:?}, which holds a NUL",
+                format!("/{resolved}")
+            )));
+        }
         let reserved = resolved.is_empty()
             || is_at_or_below(&resolved, ".litebox")
             || SERVED_PATHS
@@ -895,6 +903,28 @@ mod tests {
             let built = RootFs::build(&image, &file, &[bind], "/", &Network::Daemon);
             assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED, "{at}");
         }
+    }
+
+    #[test]
+    fn binds_cannot_resolve_to_paths_with_nuls() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        let mut pax = tar_core::builder::PaxBuilder::new();
+        pax.linkpath(b"a\0b");
+        let image_entries = [
+            entry("pax", EntryType::XHeader, 0o644, &pax.finish()),
+            link("d", EntryType::Symlink, "x"),
+        ];
+        std::fs::write(&image, archive(&image_entries)).unwrap();
+        let guest = dir.path().join("guest");
+        std::fs::write(&guest, "guest").unwrap();
+        let bind = Bind {
+            source: dir.path().to_owned(),
+            destination: "/d".to_owned(),
+            read_only: true,
+        };
+        let built = RootFs::build(&image, &guest, &[bind], "/", &Network::Daemon);
+        assert_eq!(code(built), crate::ttrpc::Code::INVALID_ARGUMENT);
     }
 
     /// A network's DNS settings, or a lookup that must not happen.

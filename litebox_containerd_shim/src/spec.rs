@@ -628,13 +628,13 @@ fn sysctl(spec: &Spec, network: &Network) -> Result<Vec<(String, String)>> {
 fn normalize(path: &Path) -> Result<String> {
     let refuse = || {
         invalid(format!(
-            "mount destination {} must be below / without ..",
+            "mount destination {} must be below / without .. or NULs",
             path.display()
         ))
     };
     let text = path
         .to_str()
-        .filter(|text| text.starts_with('/'))
+        .filter(|text| text.starts_with('/') && !text.contains('\0'))
         .ok_or_else(refuse)?;
     let mut normalized = String::new();
     for name in text.split('/') {
@@ -753,6 +753,7 @@ mod tests {
         }
         for bad in [
             serde_json::json!([{"destination": "/a/../b", "type": "bind", "source": source}]),
+            serde_json::json!([{"destination": "/a\0b", "type": "bind", "source": source}]),
             serde_json::json!([{"destination": "/a", "type": "bind", "source": "x"}]),
             serde_json::json!([{"destination": "/a", "type": "overlay", "source": source}]),
         ] {

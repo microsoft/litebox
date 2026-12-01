@@ -69,9 +69,10 @@
 # 10.0.2.100:7. The guest is 10.0.2.15, and its gateway (the host) 10.0.2.1.
 #
 # The boots of the virtiofs test and of the init tests named GROUP.virtiofs
-# each mount a fresh host directory (see start_share) read-only at /mnt/host
-# (its tag), over virtio-fs, served by an unprivileged virtiofsd ($VIRTIOFSD)
-# of the boot's own, which shares the guest's RAM.
+# each mount a fresh host directory (see start_share) read-only, as their
+# payload's binds say (see pack_payload), over virtio-fs, served by an
+# unprivileged virtiofsd ($VIRTIOFSD) of the boot's own, which shares the
+# guest's RAM.
 #
 # Under Cloud Hypervisor, the VMs run in a network namespace of the run's own,
 # made with (passwordless) sudo, where a TAP device has the guest's gateway
@@ -480,7 +481,7 @@ if [[ $hosted -ne 0 ]]; then
 fi
 
 # Packs test $1's payload, with the root $2, as $WORK/$1.tar: the userland
-# runner, the root, and the test's policy, if any.
+# runner, the root, the test's policy, if any, and, with a share, its binds.
 pack_payload() {
     mkdir -p "$WORK/$1"
     cp "$USERLAND" "$WORK/$1/linux-runner.elf"
@@ -489,6 +490,12 @@ pack_payload() {
     if [[ -f "$TESTS_DIR/$1.policy.txt" ]]; then
         cp "$TESTS_DIR/$1.policy.txt" "$WORK/$1/policy"
         payload+=(policy)
+    fi
+    if [[ $1 == virtiofs || $1 == *.virtiofs ]]; then
+        # All of the share at /mnt/host, and its dir/sub at /mnt/sub: a tag, a
+        # directory and a path each, each ended by a NUL.
+        printf 'share\0/\0/mnt/host\0share\0/dir/sub\0/mnt/sub\0' >"$WORK/$1/binds"
+        payload+=(binds)
     fi
     tar --format=ustar -cf "$WORK/$1.tar" -C "$WORK/$1" "${payload[@]}"
 }
@@ -582,9 +589,9 @@ share_args() {
                 echo -object "memory-backend-memfd,id=mem,size=${VM_MIB}M,share=on" \
                     -machine memory-backend=mem
             echo -chardev "socket,id=vfs0,path=$WORK/$1.virtiofs" \
-                -device vhost-user-fs-pci,chardev=vfs0,tag=/mnt/host
+                -device vhost-user-fs-pci,chardev=vfs0,tag=share
             ;;
-        cloud-hypervisor) echo --fs "tag=/mnt/host,socket=$WORK/$1.virtiofs" ;;
+        cloud-hypervisor) echo --fs "tag=share,socket=$WORK/$1.virtiofs" ;;
     esac
 }
 

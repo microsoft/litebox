@@ -3,10 +3,10 @@
 
 //! The broker core's providers: hardware randomness, timers, `/dev` (standard
 //! streams from the runner's [`StdioProvider`], `null`, `urandom`),
-//! optionally, a root over a tar, read-only host directories ([`Share`]s)
-//! over FUSE, and sockets.
+//! optionally, a root over a tar, read-only host directories ([`Share`]s'
+//! binds) over FUSE, and sockets.
 
-use crate::share::{self, Share};
+use crate::share::{self, Bind, Share};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use litebox_broker_core::{
@@ -42,7 +42,7 @@ impl RandomProvider for HardwareRandom {
 
 /// # Panics
 ///
-/// If a share cannot be mounted, as `--mount` fails userland's broker.
+/// If a bind cannot be mounted, as `--mount` fails userland's broker.
 fn file_service(
     root: Option<&'static [u8]>,
     shares: Vec<Share>,
@@ -66,10 +66,26 @@ fn file_service(
     composer = composer
         .mount("/proc", ProcFs::new)
         .mount("/dev", |allocator| Devices::new(allocator, stdio, random));
-    for Share { path, transport } in shares {
-        composer = composer
-            .try_mount(&path, |allocator| share::connect(transport, allocator))
-            .unwrap_or_else(|error| panic!("mounting a share at {path}: FUSE: {error}"));
+    for Share {
+        tag,
+        transport,
+        binds,
+    } in shares.into_iter().filter(|share| !share.binds.is_empty())
+    {
+        let connection = share::connect(transport)
+            .unwrap_or_else(|error| panic!("connecting to the share {tag}: FUSE: {error}"));
+        for Bind {
+            directory, path, ..
+        } in binds
+        {
+            composer = composer
+                .try_mount(&path, |allocator| {
+                    share::open(&connection, &directory, allocator)
+                })
+                .unwrap_or_else(|error| {
+                    panic!("mounting {tag}'s {directory} at {path}: FUSE: {error}")
+                });
+        }
     }
     let devices = composer
         .build()
@@ -97,13 +113,13 @@ pub(crate) fn seed() -> u64 {
 /// the processes the kernel starts.
 ///
 /// Runner processes, which the kernel vouches for, may open and use files: the
-/// devices, `root`'s, if any, and the shares' (read-only); sockets, to
+/// devices, `root`'s, if any, and the shares' binds (read-only); sockets, to
 /// `socket_policy`'s destinations; with a `vsock` provider, vsock sockets, to
 /// and on any port; and, if `allow_process_duplication`, start child processes.
 ///
 /// # Panics
 ///
-/// Without a hardware CSPRNG, on a second call, or if a share cannot be
+/// Without a hardware CSPRNG, on a second call, or if a bind cannot be
 /// mounted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn core(

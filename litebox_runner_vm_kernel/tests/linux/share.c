@@ -1,13 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// The host directory read-only at /mnt/host, over virtio-fs (the virtiofs
-// test). Reads files, through symlinks too (abs.txt's absolute target
+// The host directory read-only at /mnt/host, and its dir/sub at /mnt/sub, over
+// one virtio-fs device (the virtiofs test). Reads files, through symlinks too (abs.txt's absolute target
 // resolves from the guest's root, not the share's) and from a directory's
 // descriptor (dir/sub's `../marker` is dir's), and big.bin, larger than a
 // request carries;
 // lists many/, more than a FUSE_READDIR reply (64 KiB) holds, and stats 200 of
-// its files, more than a batch of FUSE forgets. Also checks a modification
+// its files, more than a batch of FUSE forgets. /mnt/sub has a device of its
+// own, and its `..` is the guest's /mnt, but its files' `flock`s contend with
+// those through /mnt/host. Also checks a modification
 // time and that the FIFO is hidden, as special files are.
 // Writing, creating, and removing fail with EROFS, but, as on a Linux
 // read-only mount, creating an existing name fails with EEXIST first, and
@@ -19,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -144,6 +147,28 @@ int main(void) {
         cat("/mnt/host/dir/sub/deep.txt") != 0 || cat_at(sub, "../marker") != 0 ||
         read_big() != 0)
         return 1;
+
+    struct stat bound, whole;
+    if (cat("/mnt/sub/deep.txt") != 0 || cat("/mnt/sub/../host/greeting.txt") != 0) return 1;
+    if (stat("/mnt/sub", &bound) != 0 || stat("/mnt/host/dir/sub", &whole) != 0)
+        return fail("stat /mnt/sub");
+    if (bound.st_ino != whole.st_ino || bound.st_dev == whole.st_dev) {
+        fprintf(stderr, "/mnt/sub: dev %llu ino %llu; dir/sub: dev %llu ino %llu\n",
+                (unsigned long long)bound.st_dev, (unsigned long long)bound.st_ino,
+                (unsigned long long)whole.st_dev, (unsigned long long)whole.st_ino);
+        return 1;
+    }
+    printf("/mnt/sub apart\n");
+    int held = open("/mnt/sub/deep.txt", O_RDONLY);
+    int other = open("/mnt/host/dir/sub/deep.txt", O_RDONLY);
+    if (held < 0 || other < 0) return fail("open deep.txt");
+    if (flock(held, LOCK_EX | LOCK_NB) != 0) return fail("flock /mnt/sub/deep.txt");
+    if (!fails_with(flock(other, LOCK_EX | LOCK_NB), EWOULDBLOCK, "flock dir/sub/deep.txt"))
+        return 1;
+    close(held);
+    if (flock(other, LOCK_EX | LOCK_NB) != 0) return fail("flock dir/sub/deep.txt");
+    close(other);
+    printf("locks contend\n");
 
     struct stat st;
     if (stat("/mnt/host/dir/sub", &st) != 0) return fail("stat dir/sub");
