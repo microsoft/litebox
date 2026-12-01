@@ -316,14 +316,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Forgets the patching of the file mappings that a replacing mapping of `len` bytes at
     /// `start` replaced, or, if it failed (`!replaced`), unmapped.
-    pub(crate) fn clear_replaced_file_mappings(&self, start: usize, len: usize, replaced: bool) {
-        if replaced
-            || self
-                .global
-                .mm
-                .overlapping(start..start.saturating_add(len))
-                .is_empty()
-        {
+    pub(super) fn clear_replaced_file_mappings(&self, start: usize, len: usize, replaced: bool) {
+        if replaced || self.global.mm.is_unmapped(start, len) {
             self.clear_file_mappings_for_range(start, len);
         }
     }

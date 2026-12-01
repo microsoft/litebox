@@ -205,7 +205,8 @@ static void clone_makes_a_first_process(void) {
     close(proc);
 }
 
-// A process in a namespace that doesn't number a segment's creator sees its ID as 0.
+// A process in a namespace that doesn't number a segment's creator sees its ID as 0, and each
+// process sees the last to attach or detach by its ID in the observer's namespace.
 static void a_segment_creator_outside_the_namespace_is_0(void) {
     int id = shmget(IPC_PRIVATE, 1, 0600);
     CHECK(id >= 0);
@@ -215,11 +216,15 @@ static void a_segment_creator_outside_the_namespace_is_0(void) {
     pid_t child = clone_child(CLONE_NEWPID);
     if (child == 0) {
         struct shmid_ds ds;
-        _exit(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_cpid == 0 ? 0 : 1);
+        if (shmctl(id, IPC_STAT, &ds) != 0 || ds.shm_cpid != 0 || shmat(id, NULL, 0) == (void *)-1 ||
+            shmctl(id, IPC_STAT, &ds) != 0 || ds.shm_lpid != getpid()) {
+            _exit(1);
+        }
+        _exit(0); // exit detaches
     }
     CHECK(child > 1 && exited_with(child, 0));
     struct shmid_ds ds;
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_cpid == getpid());
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_cpid == getpid() && ds.shm_lpid == child);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
 }
 

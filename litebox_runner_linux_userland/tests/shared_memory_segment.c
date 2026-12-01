@@ -17,6 +17,12 @@
     return 1; \
 } } while (0)
 
+// Returns how many attachments segment `id` has, or -1 if its status can't be read.
+static long nattch(int id) {
+    struct shmid_ds ds;
+    return shmctl(id, IPC_STAT, &ds) == 0 ? (long)ds.shm_nattch : -1;
+}
+
 // A split attachment stays in use while any piece of it is mapped, and shmdt removes every piece.
 static int split_attachment(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
@@ -53,13 +59,12 @@ static int detach_after_unmapping(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     int id = shmget(IPC_PRIVATE, 2 * page, 0600);
     CHECK(id >= 0);
-    struct shmid_ds ds;
     char *data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
     CHECK(munmap(data, page) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+    CHECK(nattch(id) == 1);
     CHECK(shmdt(data) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(nattch(id) == 0);
     CHECK(munmap(data, 2 * page) == 0);
 
     data = shmat(id, NULL, 0);
@@ -67,7 +72,7 @@ static int detach_after_unmapping(void) {
     CHECK(mremap(data, 2 * page, page, 0) == data);
     CHECK(mmap(data, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == data);
     CHECK(shmdt(data) == -1 && errno == EINVAL);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(nattch(id) == 0);
     CHECK(munmap(data, page) == 0);
 
     // An attachment that munmap removed entirely is not counted once another takes its place.
@@ -75,10 +80,41 @@ static int detach_after_unmapping(void) {
     CHECK(data != (void *)-1);
     CHECK(munmap(data, 2 * page) == 0);
     CHECK(shmat(id, data, 0) == data);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+    CHECK(nattch(id) == 1);
     CHECK(shmdt(data) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(nattch(id) == 0);
     CHECK(shmdt(data) == -1 && errno == EINVAL);
+
+    // Two attachments can start at one address: shmdt detaches the newer while it has pages
+    // there, else the older one, whose remaining pages it finds by their offset.
+    int other = shmget(IPC_PRIVATE, page, 0600);
+    CHECK(other >= 0);
+    for (int newer_unmapped = 0; newer_unmapped <= 1; newer_unmapped++) {
+        data = shmat(id, NULL, 0);
+        CHECK(data != (void *)-1);
+        CHECK(munmap(data, page) == 0);
+        CHECK(shmat(other, data, 0) == data);
+        CHECK(nattch(id) == 1 && nattch(other) == 1);
+        if (newer_unmapped) {
+            CHECK(munmap(data, page) == 0);
+        } else {
+            CHECK(shmdt(data) == 0);
+            CHECK(nattch(id) == 1 && nattch(other) == 0);
+        }
+        CHECK(shmdt(data) == 0);
+        CHECK(nattch(id) == 0 && nattch(other) == 0);
+    }
+
+    // Replacing part of an attachment leaves the rest attached.
+    data = shmat(id, NULL, 0);
+    CHECK(data != (void *)-1);
+    CHECK(shmat(other, data + page, SHM_REMAP) == data + page);
+    CHECK(nattch(id) == 1 && nattch(other) == 1);
+    CHECK(shmdt(data) == 0);
+    CHECK(nattch(id) == 0 && nattch(other) == 1);
+    CHECK(shmdt(data + page) == 0);
+    CHECK(nattch(other) == 0);
+    CHECK(shmctl(other, IPC_RMID, NULL) == 0);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     return 0;
 }
@@ -151,12 +187,12 @@ static int exec_and_remap(void) {
     CHECK(shmat(id, (void *)1, SHM_RND | SHM_REMAP) == (void *)-1 && errno == EINVAL);
     CHECK((unsigned char *)shmat(id, area + page, SHM_REMAP) == area + page);
     CHECK(area[page] == ret[0] && area[0] == 'a' && area[2 * page] == 'c');
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 3);
+    CHECK(nattch(id) == 3);
     // Replacing an attachment detaches it.
     CHECK((unsigned char *)shmat(id, data, SHM_REMAP | SHM_RDONLY) == data);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 3);
+    CHECK(nattch(id) == 3);
     CHECK(shmdt(area + page) == 0 && shmdt(data) == 0 && shmdt(code) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(nattch(id) == 0);
     CHECK(area[0] == 'a' && area[2 * page] == 'c');
     CHECK(munmap(area, 3 * page) == 0);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
@@ -169,11 +205,14 @@ static int unmappable_address(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     int id = shmget(IPC_PRIVATE, page, 0600);
     CHECK(id >= 0);
+    struct shmid_ds before, ds;
+    CHECK(shmctl(id, IPC_STAT, &before) == 0);
     void *far = (void *)((uintptr_t)1 << 62);
     CHECK(shmat(id, far, 0) == (void *)-1 && errno == ENOMEM);
     CHECK(shmat(id, far, SHM_REMAP) == (void *)-1 && errno == ENOMEM);
-    struct shmid_ds ds;
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0);
+    CHECK(ds.shm_nattch == before.shm_nattch && ds.shm_atime == before.shm_atime &&
+          ds.shm_dtime == before.shm_dtime && ds.shm_lpid == before.shm_lpid);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     return 0;
 }
@@ -212,7 +251,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "lookup")) {
         int id = shmget((key_t)atoi(argv[2]), 0, 0);
         CHECK(id >= 0);
-        CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2);
+        CHECK(nattch(id) == 2);
         char *data = shmat(id, NULL, 0);
         CHECK(data != (void *)-1 && data[0] == 'a');
         data[1] = 'b';
@@ -241,6 +280,7 @@ int main(int argc, char **argv) {
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && (ds.shm_perm.mode & 0777) == 0640);
     char *rw = shmat(id, NULL, 0);
     CHECK(rw != (void *)-1 && rw[0] == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_atime != 0 && ds.shm_dtime == 0);
     char *ro = shmat(id, NULL, SHM_RDONLY);
     CHECK(ro != (void *)-1 && ro != rw);
     pid_t pid = fork();
@@ -280,12 +320,20 @@ int main(int argc, char **argv) {
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2 && ds.shm_lpid == pid);
     // SHM_RND rounds a free address down to the page.
     CHECK(shmdt(rw) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_dtime != 0);
     CHECK((char *)shmat(id, rw + 1, SHM_RND) == rw && rw[0] == 'a');
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     CHECK(shmget(key, 0, 0) == -1 && errno == ENOENT);
-    // Linux: a removed segment stays attachable by ID until its last detach.
+    // Linux: a removed segment stays attachable by ID, and listed, until its last detach.
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && (ds.shm_perm.mode & SHM_DEST) &&
           ds.shm_perm.__key == IPC_PRIVATE);
+    struct shminfo limits;
+    int highest = shmctl(0, IPC_INFO, (struct shmid_ds *)&limits);
+    int listed = 0;
+    for (int i = 0; i <= highest && !listed; i++) {
+        listed = shmctl(i, SHM_STAT_ANY, &ds) == id;
+    }
+    CHECK(listed);
     char *again = shmat(id, NULL, SHM_RDONLY);
     CHECK(again != (void *)-1 && again[0] == 'a');
     CHECK(shmdt(again) == 0);

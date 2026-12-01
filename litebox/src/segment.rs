@@ -82,14 +82,6 @@ fn segment_result<T>(result: SegmentControlResult<T>) -> Result<T, SegmentError>
     Ok(result??)
 }
 
-/// An attached segment's backing object.
-pub struct SegmentAttachment<Object> {
-    /// The backing object, covering the page-rounded segment.
-    pub object: SharedFileObject<Object>,
-    /// The segment's byte length, before rounding to pages.
-    pub size: u64,
-}
-
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     fn segment_broker(&self) -> Result<Arc<dyn SegmentControl>, SegmentError> {
         let broker = self.broker_control().ok_or(SegmentError::Unavailable)?;
@@ -132,13 +124,14 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     }
 
     /// Attaches segment `id`, which counts one more attachment of it by this
-    /// process, takes its backing object from `platform`, and maps it
-    /// with `map`.
+    /// process, takes its backing object from `platform`, and maps it with
+    /// `map(object, size)`: the object covers the page-rounded segment, whose
+    /// byte length is `size`.
     pub fn attach_segment<Provider, const ALIGN: usize, T, E>(
         &self,
         platform: &Provider,
         id: SegmentId,
-        map: impl FnOnce(SegmentAttachment<Provider::SharedObject>) -> Result<T, E>,
+        map: impl FnOnce(SharedFileObject<Provider::SharedObject>, u64) -> Result<T, E>,
     ) -> Result<Result<T, E>, SegmentError>
     where
         Provider: SharedObjectProvider<ALIGN>,
@@ -148,14 +141,9 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         // SAFETY: The broker delivered this handle to this process before answering; it is
         // taken only here.
         let taken = unsafe { SharedFileObject::take(platform, attached.mapping) };
-        let mapped = taken.map(|object| {
-            map(SegmentAttachment {
-                object,
-                size: attached.size,
-            })
-        });
+        let mapped = taken.map(|object| map(object, attached.size));
         if !matches!(mapped, Ok(Ok(_)))
-            && let Err(error) = segment_result(broker.release_segment(id))
+            && let Err(error) = self.release_segment(id)
         {
             // The broker releases the attachment when this process ends.
             litebox_util_log::warn!(error:?; "failed to release an unmapped segment attachment");

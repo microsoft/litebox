@@ -272,7 +272,7 @@ impl Registry {
         self.slots.remove(&slot);
     }
 
-    /// Frees segment `id` if it is removed and nothing maps or pins it.
+    /// Frees segment `id` if it is removed and no attachment or delivery pins it.
     fn prune(&mut self, id: SegmentId, segment: &Segment) {
         if segment.ready_to_free() {
             self.remove(id, segment.slot);
@@ -325,7 +325,7 @@ struct Attachment {
 #[derive(Default)]
 pub(crate) struct ProcessSegments {
     // Lock order: process, namespace, segment, IDs. The registry owns all live
-    // segments in it; mappings can outlive that namespace, but must not pin
+    // segments in it; attachments can outlive that namespace, but must not pin
     // unrelated segments in an otherwise dead namespace.
     namespace: Arc<Namespace>,
     attachments: BTreeMap<SegmentId, Attachment>,
@@ -892,7 +892,6 @@ mod tests {
         root
     }
 
-    /// Allocates a pending child, inheriting `parent`'s attachments if `inherit` is set.
     fn allocate_child(parent: &BrokerProcess, inherit: bool) -> ProcessId {
         parent
             .allocate_child_process(AllocateChildRequest {
@@ -1329,8 +1328,18 @@ mod tests {
             ..BrokerCoreLimits::DEFAULT
         });
         let id = create(&p, 62);
+        // A failed attach leaves no attachment counted against the limit.
+        assert_eq!(
+            attach_with(&p, id, Err(SegmentError::Io)),
+            Err(SegmentError::Io)
+        );
         attach_one(&p, id);
-        attach_one(&p, id);
+        // An attach still delivering counts against the limit.
+        let nested = attach(&p, id, |_, _, _| {
+            assert_eq!(attach_with(&p, id, Ok(1)), Err(SegmentError::NoSpace));
+            Ok(1)
+        });
+        assert!(nested.unwrap().is_ok());
         assert_eq!(attach_with(&p, id, Ok(1)), Err(SegmentError::NoSpace));
         // The limit is per process.
         let other = new_child(&p, false);

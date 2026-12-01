@@ -1892,10 +1892,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let pause = self.pause_other_threads()?;
         // Copying would silently unshare shared memory, and turn a read-only copy of a file into
         // private memory that `mprotect` could make writable, so only a native child may inherit
-        // shared mappings.
+        // shared mappings. A copy would also lose the SysV attachments the broker counts for the
+        // child, even those whose areas are gone, so only a native child may inherit them.
         let has_shared_mappings = self.global.mm.has_shared_mappings();
+        let inherit_segments = self.global.mm.has_sysv_attachments();
+        let native_only = has_shared_mappings || inherit_segments;
         if !self.global.elf_patch_cache.lock().is_empty()
-            || (has_shared_mappings && self.global.fork_launcher.is_none())
+            || (native_only && self.global.fork_launcher.is_none())
         {
             return Err(Errno::EAGAIN);
         }
@@ -1948,12 +1951,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         startup.encode().map_err(|_| Errno::ENOMEM)?;
 
         // Dropping the pending child on failure discards it, releasing any attachments it
-        // inherited. Only a native child inherits SysV attachments, and copy-based fork refuses
-        // shared mappings, so a child with attachments always starts natively or not at all.
+        // inherited, so a child with attachments starts natively or not at all.
         //
         // The broker counts the attachments this address space has: `shmat` and `shmdt` change
         // them before they return, and the other threads paused only where none is in a call.
-        let inherit_segments = self.global.mm.has_sysv_attachments();
         let child = self.allocate_child_process(relation, inherit_segments)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
@@ -1963,7 +1964,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let pidfd = pidfd
             .map(|dest| self.install_child_pidfd(&child, dest))
             .transpose()?;
-        let started = self.start_forked_child(&child, startup, has_shared_mappings);
+        let started = self.start_forked_child(&child, startup, native_only);
         if started.is_err()
             && let Some(pidfd) = pidfd
         {
@@ -1979,7 +1980,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         &self,
         child: &PendingChild,
         mut startup: LinuxForkStartup,
-        has_shared_mappings: bool,
+        native_only: bool,
     ) -> Result<(), Errno> {
         if let Some(launcher) = &self.global.fork_launcher {
             let payload = startup
@@ -1989,7 +1990,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // calling thread and the stable process state.
             match unsafe { launcher.start(child, &payload) } {
                 Ok(()) => return Ok(()),
-                Err(litebox::platform::ForkError::Unsupported) if has_shared_mappings => {
+                Err(litebox::platform::ForkError::Unsupported) if native_only => {
                     return Err(Errno::EAGAIN);
                 }
                 Err(litebox::platform::ForkError::Unsupported) => {}

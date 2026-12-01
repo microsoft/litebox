@@ -300,7 +300,6 @@ impl VmArea {
         }
     }
 
-    /// Returns the SysV attachment this area maps, if any.
     fn sysv_attachment(&self) -> Option<SysvAttachmentId> {
         self.shared_memory()?.attachment
     }
@@ -941,8 +940,7 @@ pub(super) struct Vmem<Platform: PageManagementProvider<ALIGN> + 'static, const 
     shared_anonymous_mappings: u64,
     /// The last ID issued to a SysV attachment.
     sysv_attachment_ids: u64,
-    /// The attachments the broker counts for this address space. One whose areas were all
-    /// unmapped by other means than `shmdt` stays until `shmat`, `shmdt` or exec ends it.
+    /// The attachments the broker counts for this address space.
     sysv_attachments: BTreeMap<SysvAttachmentKey, SysvAttachment>,
 }
 
@@ -982,7 +980,6 @@ where
         !self.sysv_attachments.is_empty()
     }
 
-    /// Issues the ID of a new SysV attachment.
     fn next_sysv_attachment_id(&mut self) -> SysvAttachmentId {
         self.sysv_attachment_ids = self
             .sysv_attachment_ids
@@ -1013,46 +1010,30 @@ where
     /// segments, one per attachment.
     pub(super) fn end_vacated_sysv(&mut self, range: Range<usize>) -> Vec<SegmentId> {
         // An attachment's areas stay within its mapped range.
-        let vacated: Vec<(SysvAttachmentKey, SegmentId)> = (self.sysv_attachments)
+        let keys: Vec<SysvAttachmentKey> = (self.sysv_attachments)
             .range(..(range.end, SysvAttachmentId::MIN))
-            .filter(|&(&key, a)| {
-                a.end > range.start && self.sysv_areas(key, a.end).next().is_none()
-            })
-            .map(|(&key, a)| (key, a.segment))
+            .filter(|(_, a)| a.end > range.start)
+            .map(|(&key, _)| key)
             .collect();
-        for (key, _) in &vacated {
-            self.sysv_attachments.remove(key);
-        }
-        vacated.into_iter().map(|(_, segment)| segment).collect()
+        keys.into_iter()
+            .filter_map(|key| self.end_sysv_if_vacated(key))
+            .collect()
     }
 
-    /// Marks a just-created, offset-zero shared object mapping as one `shmat`, which the broker
-    /// already counts. Only this mapping's pages get its ID, even when mmap coalesced it with
-    /// adjacent areas.
-    fn register_sysv(&mut self, range: Range<usize>, segment: SegmentId, readonly: bool) {
-        let id = self.next_sysv_attachment_id();
-        let mut vma = *self.vmas.get(&range.start).unwrap();
-        let Sharing::Named(ref mut view) = vma.sharing else {
-            unreachable!("shmat must map a shared object");
-        };
-        debug_assert_eq!(view.base, range.start);
-        view.attachment = Some(id);
-        if readonly {
-            vma.flags.remove(VmFlags::VM_MAYWRITE);
+    /// Ends the SysV attachment at `key` if it has no areas left, returning its segment.
+    fn end_sysv_if_vacated(&mut self, key: SysvAttachmentKey) -> Option<SegmentId> {
+        let end = self.sysv_attachments.get(&key)?.end;
+        if self.sysv_areas(key, end).next().is_some() {
+            return None;
         }
-        self.vmas.insert(range.clone(), vma);
-        self.sysv_attachments.insert(
-            (range.start, id),
-            SysvAttachment {
-                segment,
-                end: range.end,
-            },
-        );
+        self.sysv_attachments.remove(&key).map(|a| a.segment)
     }
 
-    /// Removes the surviving areas of the attachment placed at `base`, never replacement pages,
-    /// and ends it unless an area remains. Returns the segment of an ended attachment, and
-    /// fails with `EINVAL` if no attachment is placed at `base` or none of its areas remain.
+    /// Removes the surviving areas of the newest attachment placed at `base` that has any,
+    /// never replacement pages, and ends it unless an area remains. Also ends the attachments
+    /// placed at `base` that have no areas left. Fails with `EINVAL` if no attachment placed at
+    /// `base` has any areas. Returns the segments of the ended attachments, one per attachment,
+    /// even on failure.
     ///
     /// # Safety
     ///
@@ -1061,49 +1042,48 @@ where
     pub(super) unsafe fn detach_sysv(
         &mut self,
         base: usize,
-    ) -> (Option<SegmentId>, Result<(), crate::errno::Errno>)
+    ) -> (Result<(), crate::errno::Errno>, Vec<SegmentId>)
     where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        let Some((&key, a)) = self
-            .sysv_attachments
-            .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
-            .next_back()
-        else {
-            return (None, Err(crate::errno::Errno::EINVAL));
-        };
-        let (segment, end) = (a.segment, a.end);
-        let pieces: Vec<_> = self
-            .sysv_areas(key, end)
-            .map(|range| PageRange::new(range.start, range.end).unwrap())
-            .collect();
         // TODO: Linux ends an attachment once `munmap`, `mremap` or a replacing `mmap` removes
         // its last area, so `shm_nattch` drops then, and a removed segment is freed. Only `shmat`,
         // `shmdt` and exec end attachments here, so such an attachment stays counted until
-        // `shmat` maps over it, `shmdt` at its address fails, or the process execs or exits.
-        let mut result = if pieces.is_empty() {
-            Err(crate::errno::Errno::EINVAL)
-        } else {
-            Ok(())
-        };
-        // Like Linux, detach as many pieces as possible rather than stopping at a failure.
-        for piece in pieces {
-            // SAFETY: The caller excludes host users of every selected fragment.
-            if let Err(error) = unsafe { self.remove_mapping(piece) }
-                && result.is_ok()
-            {
-                result = Err(error.into());
+        // `shmat` maps over it, `shmdt` at its address ends it, or the process execs or exits.
+        let at_base: Vec<SysvAttachmentKey> = (self.sysv_attachments)
+            .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        let mut ended = Vec::new();
+        // Like Linux's, this detaches the newest attachment whose areas remain at `base`.
+        for key in at_base.into_iter().rev() {
+            if let Some(segment) = self.end_sysv_if_vacated(key) {
+                ended.push(segment);
+                continue;
             }
+            let end = self.sysv_attachments[&key].end;
+            let pieces: Vec<_> = self
+                .sysv_areas(key, end)
+                .map(|range| PageRange::new(range.start, range.end).unwrap())
+                .collect();
+            // Like Linux, detach as many pieces as possible rather than stopping at a failure.
+            let mut result = Ok(());
+            for piece in pieces {
+                // SAFETY: The caller excludes host users of every selected fragment.
+                if let Err(error) = unsafe { self.remove_mapping(piece) }
+                    && result.is_ok()
+                {
+                    result = Err(error.into());
+                }
+            }
+            ended.extend(self.end_sysv_if_vacated(key));
+            return (result, ended);
         }
-        if self.sysv_areas(key, end).next().is_some() {
-            return (None, result);
-        }
-        self.sysv_attachments.remove(&key);
-        (Some(segment), result)
+        (Err(crate::errno::Errno::EINVAL), ended)
     }
 
-    /// Maps `mapping` as one new SysV attachment of `segment`, `length` bytes at `address` as
-    /// `flags` request, which the broker already counts.
+    /// Maps `mapping` as one new SysV attachment of `segment`, which the broker already counts,
+    /// `length` bytes at `address` as `flags` request.
     ///
     /// # Safety
     ///
@@ -1121,13 +1101,15 @@ where
         Platform: SharedObjectProvider<ALIGN>,
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
+        let id = self.next_sysv_attachment_id();
         // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
         let ptr = unsafe {
-            self.create_shared_object_mapping(address, length, flags, permissions, None, mapping)
+            self.map_shared_object(address, length, flags, permissions, None, mapping, Some(id))
         }?;
-        let range = ptr.as_usize()..ptr.as_usize() + length.as_usize();
-        let readonly = !permissions.contains(MemoryRegionPermissions::WRITE);
-        self.register_sysv(range, segment, readonly);
+        let start = ptr.as_usize();
+        let end = start + length.as_usize();
+        self.sysv_attachments
+            .insert((start, id), SysvAttachment { segment, end });
         Ok(ptr)
     }
 
@@ -1903,8 +1885,44 @@ where
         Platform: SharedObjectProvider<ALIGN>,
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
+        // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
+        unsafe {
+            self.map_shared_object(
+                suggested_address,
+                length,
+                flags,
+                permissions,
+                allowed_range,
+                mapping,
+                None,
+            )
+        }
+    }
+
+    /// Maps `mapping` as [`Self::create_shared_object_mapping`] does, as the areas of SysV
+    /// `attachment` if given, which may write only if mapped writable.
+    ///
+    /// # Safety
+    ///
+    /// For replacement, the caller must ensure overlapping mappings are not in use.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of a shared mmap")]
+    unsafe fn map_shared_object(
+        &mut self,
+        suggested_address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        flags: CreatePagesFlags,
+        permissions: MemoryRegionPermissions,
+        allowed_range: Option<Range<usize>>,
+        mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
+        attachment: Option<SysvAttachmentId>,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
         let SharedObjectMapping { file, offset } = mapping;
-        if permissions.contains(MemoryRegionPermissions::WRITE) && !file.may_write {
+        let writable = permissions.contains(MemoryRegionPermissions::WRITE);
+        if writable && !file.may_write {
             return Err(AllocationError::PermissionDenied);
         }
         let behavior = FixedAddressBehavior::from(flags);
@@ -1913,7 +1931,8 @@ where
             FixedAddressBehavior::Hint(_) => FixedAddressBehavior::NoReplace,
             behavior => behavior,
         };
-        let may = VmFlags::may_flags_for_mapping(true, file.may_write);
+        let may_write = file.may_write && (writable || attachment.is_none());
+        let may = VmFlags::may_flags_for_mapping(true, may_write);
         self.place_and_map(
             suggested_address,
             length,
@@ -1925,7 +1944,7 @@ where
                 vma.sharing = Sharing::Named(SharedMemoryView {
                     memory: file.memory,
                     base: range.start().wrapping_sub(offset),
-                    attachment: None,
+                    attachment,
                 });
                 // SAFETY: The caller authorizes replacement, and other requests target the VMA
                 // gaps that `place_and_map` finds.
@@ -2874,20 +2893,25 @@ mod tests {
 
     #[test]
     fn sysv_detach_removes_only_the_attachments_areas() {
+        use crate::errno::Errno;
         let backend = dummy_backend::<true>(None);
         let mut vm = Vmem::<_, PAGE_SIZE>::new(backend);
         let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
         let page = |i| start + i * PAGE_SIZE;
-        let detach = |vm: &mut Vmem<_, PAGE_SIZE>, addr| {
+        let detach = |vm: &mut Vmem<_, PAGE_SIZE>, i| {
             // SAFETY: the test owns all simulated fragments and has no live users.
-            unsafe { vm.detach_sysv(addr) }
+            unsafe { vm.detach_sysv(page(i)) }
         };
-        let map = |vm: &mut Vmem<_, PAGE_SIZE>, i, n, offset| {
+        let unmap = |vm: &mut Vmem<_, PAGE_SIZE>, i| {
+            // SAFETY: there are no users of these mock pages.
+            unsafe { vm.remove_mapping(PageRange::new(page(i), page(i + 1)).unwrap()) }.unwrap();
+        };
+        let map = |vm: &mut Vmem<_, PAGE_SIZE>, i, offset| {
             // SAFETY: the test owns this whole mock address space.
             unsafe {
                 vm.create_shared_object_mapping(
                     NonZeroAddress::new(page(i)),
-                    NonZeroPageSize::new(n * PAGE_SIZE).unwrap(),
+                    NonZeroPageSize::new(PAGE_SIZE).unwrap(),
                     CreatePagesFlags::FIXED_ADDR,
                     MemoryRegionPermissions::READ,
                     None,
@@ -2896,8 +2920,21 @@ mod tests {
             }
             .unwrap();
         };
-        map(&mut vm, 0, 5, 0);
-        vm.register_sysv(page(0)..page(5), SegmentId(1), true);
+        let attach = |vm: &mut Vmem<_, PAGE_SIZE>, i, n, segment| {
+            // SAFETY: the test owns this whole mock address space, and nothing is replaced.
+            unsafe {
+                vm.attach_sysv(
+                    NonZeroAddress::new(page(i)),
+                    NonZeroPageSize::new(n * PAGE_SIZE).unwrap(),
+                    CreatePagesFlags::FIXED_ADDR | CreatePagesFlags::NOREPLACE,
+                    MemoryRegionPermissions::READ,
+                    shared_object_mapping(1, 0, true),
+                    SegmentId(segment),
+                )
+            }
+            .unwrap();
+        };
+        attach(&mut vm, 0, 5, 1);
         // Split the attachment into several areas.
         // SAFETY: the test owns these mock pages.
         unsafe {
@@ -2909,20 +2946,15 @@ mod tests {
         .unwrap();
         // Replace the middle page with the *same* shared object at the *same* offset.
         // Futex keys still match, but shmdt must not remove this ordinary shared mapping.
-        map(&mut vm, 2, 1, 2 * PAGE_SIZE);
+        map(&mut vm, 2, 2 * PAGE_SIZE);
         // A second independent attach after munmapping the first page reuses the old base.
-        // SAFETY: there are no users of these mock pages.
-        unsafe { vm.remove_mapping(PageRange::new(page(0), page(1)).unwrap()) }.unwrap();
-        map(&mut vm, 0, 1, 0);
-        vm.register_sysv(page(0)..page(1), SegmentId(2), false);
+        unmap(&mut vm, 0);
+        attach(&mut vm, 0, 1, 2);
         // shmdt ends the newest attachment at the address, then the older one.
-        assert_eq!(detach(&mut vm, page(0)), (Some(SegmentId(2)), Ok(())));
+        assert_eq!(detach(&mut vm, 0), (Ok(()), vec![SegmentId(2)]));
         assert!(vm.vmas.get(&page(1)).is_some());
-        assert_eq!(detach(&mut vm, page(0)), (Some(SegmentId(1)), Ok(())));
-        assert_eq!(
-            detach(&mut vm, page(0)),
-            (None, Err(crate::errno::Errno::EINVAL))
-        );
+        assert_eq!(detach(&mut vm, 0), (Ok(()), vec![SegmentId(1)]));
+        assert_eq!(detach(&mut vm, 0), (Err(Errno::EINVAL), vec![]));
         assert!(
             vm.iter()
                 .map(|(r, _)| r.clone())
@@ -2930,25 +2962,28 @@ mod tests {
         );
         assert!(!vm.has_sysv_attachments());
 
-        // An attachment that lost all its areas ends when shmdt fails at its address.
-        map(&mut vm, 4, 1, 0);
-        vm.register_sysv(page(4)..page(5), SegmentId(3), true);
-        map(&mut vm, 4, 1, 0);
+        // Like Linux's, shmdt passes over a newer attachment with no areas left for an older one
+        // with areas, and ends both.
+        attach(&mut vm, 4, 2, 3);
+        unmap(&mut vm, 4);
+        attach(&mut vm, 4, 1, 4);
+        unmap(&mut vm, 4);
         assert_eq!(
-            detach(&mut vm, page(4)),
-            (Some(SegmentId(3)), Err(crate::errno::Errno::EINVAL))
+            detach(&mut vm, 4),
+            (Ok(()), vec![SegmentId(4), SegmentId(3)])
         );
-        assert!(vm.vmas.get(&page(4)).is_some());
-        // Exec ends the remaining attachments, even those left with no areas.
-        map(&mut vm, 5, 1, 0);
-        vm.register_sysv(page(5)..page(6), SegmentId(4), true);
-        map(&mut vm, 6, 1, 0);
-        vm.register_sysv(page(6)..page(7), SegmentId(5), true);
-        // SAFETY: there are no users of these mock pages.
-        unsafe { vm.remove_mapping(PageRange::new(page(6), page(7)).unwrap()) }.unwrap();
+        assert!(vm.vmas.get(&page(5)).is_none());
+        // An attachment that lost all its areas ends when shmdt fails at its address.
+        attach(&mut vm, 7, 1, 5);
+        map(&mut vm, 7, 0);
+        assert_eq!(detach(&mut vm, 7), (Err(Errno::EINVAL), vec![SegmentId(5)]));
+        assert!(vm.vmas.get(&page(7)).is_some());
+        // Exec ends the remaining attachments.
+        attach(&mut vm, 8, 1, 6);
+        attach(&mut vm, 9, 1, 7);
         // SAFETY: the test is done using all mock mappings.
         unsafe { vm.release_all() }.unwrap();
-        assert_eq!(vm.take_sysv_attachments(), [SegmentId(4), SegmentId(5)]);
+        assert_eq!(vm.take_sysv_attachments(), [SegmentId(6), SegmentId(7)]);
         assert!(!vm.has_sysv_attachments());
     }
 
@@ -2996,7 +3031,7 @@ mod tests {
         ));
         assert_eq!(vm.end_vacated_sysv(page(0)..page(2)), [SegmentId(7)]);
         // SAFETY: The test owns the mock pages.
-        unsafe { vm.detach_sysv(page(2)) }.1.unwrap();
+        unsafe { vm.detach_sysv(page(2)) }.0.unwrap();
         assert_eq!(vm.take_sysv_attachments(), [SegmentId(9), SegmentId(9)]);
     }
 

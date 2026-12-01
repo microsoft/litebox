@@ -24,8 +24,7 @@ pub trait SharedObjectDelivery: Send + Sync {
     /// the token the runner takes it with. The runner maps it up to `end`, a byte offset that
     /// may lie past the end of the file.
     ///
-    /// Fails with [`ErrorKind::Unsupported`] if this deployment cannot deliver `object` at all,
-    /// which the runner sees as a file it cannot share.
+    /// Fails with [`ErrorKind::Unsupported`] if this deployment cannot deliver `object` at all.
     fn deliver(&self, object: &dyn SharedFileObject, writable: bool, end: u64) -> IoResult<u64>;
 }
 
@@ -132,7 +131,6 @@ impl DeliveryFailure {
     }
 }
 
-/// Logs a failure to deliver a shared object to the runner and classifies it.
 fn report_delivery_failure(error: IoError) -> DeliveryFailure {
     litebox_util_log::warn!(error:% = error; "failed to deliver a shared object");
     match error.kind() {

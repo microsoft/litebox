@@ -87,6 +87,26 @@ where
         self.vmem.read().has_sysv_attachments()
     }
 
+    /// Checks, as Linux `shmat` does before it attaches, that a segment of `len` bytes can be
+    /// attached at `addr`: fails with `EINVAL` if `free` is requested but a mapping overlaps the
+    /// range, with `ENOMEM` if the range ends past the address space, and with `EPERM` if it
+    /// starts below it.
+    pub fn check_sysv_placement(&self, addr: usize, len: usize, free: bool) -> Result<(), Errno> {
+        if free && !self.is_unmapped(addr, len) {
+            return Err(Errno::EINVAL);
+        }
+        let end = addr
+            .checked_add(len)
+            .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE));
+        if end.is_none_or(|end| end > Platform::TASK_ADDR_MAX) {
+            return Err(Errno::ENOMEM);
+        }
+        if addr < Platform::TASK_ADDR_MIN {
+            return Err(Errno::EPERM);
+        }
+        Ok(())
+    }
+
     /// Whether no mapping overlaps the `len` bytes at `addr`, rounded out to pages.
     pub fn is_unmapped(&self, addr: usize, len: usize) -> bool {
         let start = addr & !(PAGE_SIZE - 1);
@@ -1087,25 +1107,21 @@ where
         })
     }
 
-    /// Maps one SysV attachment of segment `id`, which the broker already counts, as a
-    /// `MAP_SHARED` mapping of `len` bytes rounded up to pages, placed as `suggested_addr` and
-    /// `flags` request with Linux `mmap` semantics, except that a `MAP_FIXED_NOREPLACE`
-    /// collision fails with `EINVAL`, as `shmat` does.
+    /// Maps `object` as one SysV attachment of segment `id`, which the broker already counts,
+    /// as a shared mapping of `len` bytes, a multiple of the page size, placed as
+    /// `suggested_addr` and `flags` request with Linux `mmap` semantics, except that a
+    /// `MAP_FIXED_NOREPLACE` collision fails with `EINVAL`, as `shmat` does.
     ///
     /// Also ends, and returns the segments of, the attachments left with no areas where it maps,
     /// one per attachment: those it replaced, even if it failed, and those whose areas other
     /// mappings had removed.
-    ///
-    /// # Safety
-    ///
-    /// With `MAP_FIXED`, the caller must ensure the replaced mappings are not in use.
-    pub unsafe fn attach_sysv(
+    pub fn attach_sysv(
         &self,
         suggested_addr: Option<usize>,
         len: usize,
         prot: ProtFlags,
         flags: MapFlags,
-        mapping: SharedObjectMapping<
+        object: litebox::fs::SharedFileObject<
             litebox::platform::page_mgmt::SharedObjectOf<Platform, PAGE_SIZE>,
         >,
         id: SegmentId,
@@ -1113,12 +1129,6 @@ where
     where
         Platform: litebox::platform::SharedObjectProvider<PAGE_SIZE>,
     {
-        let Some(len) = len
-            .checked_next_multiple_of(PAGE_SIZE)
-            .filter(|_| mapping.offset == 0)
-        else {
-            return (Err(Errno::EINVAL), Vec::new());
-        };
         let no_replace = flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
         let replace = flags.contains(MapFlags::MAP_FIXED) && !no_replace;
         let shared = flags | MapFlags::MAP_SHARED;
@@ -1127,8 +1137,13 @@ where
                 Ok(arguments) => arguments,
                 Err(error) => return (Err(error.into()), Vec::new()),
             };
+        let mapping = SharedObjectMapping {
+            file: object,
+            offset: 0,
+        };
         let mut vmem = self.vmem.write();
-        // SAFETY: The caller excludes users of replaced mappings.
+        // SAFETY: The caller authorizes replacements through mmap flags; vmem tracks the
+        // mapping.
         let attached =
             unsafe { vmem.attach_sysv(address_arg, length, flags, permissions, mapping, id) }
                 .map(UserPtrMut::from_platform_ptr::<Platform>)
@@ -1151,17 +1166,12 @@ where
         (attached, vacated)
     }
 
-    /// Detaches the remaining pages of a SysV attachment originally placed at `base`. Returns
-    /// the segment of the attachment, unless it was not found or not all of it detached, and
-    /// fails with `EINVAL` if none of it remains.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure no surviving fragment of the selected attachment is in use
-    /// by a Rust borrow or other host operation that requires the mapping to remain valid.
-    /// Guest permission to detach and the mapping write lock do not establish this.
-    pub unsafe fn detach_sysv(&self, base: usize) -> (Option<SegmentId>, Result<(), Errno>) {
-        // SAFETY: The caller excludes host users of every selected fragment.
+    /// Detaches the remaining pages of the newest SysV attachment placed at `base` that has any,
+    /// as `shmdt` does, and fails with `EINVAL` if none has. Returns, even on failure, the
+    /// segments of the attachments it ended, one per attachment.
+    pub fn detach_sysv(&self, base: usize) -> (Result<(), Errno>, Vec<SegmentId>) {
+        // SAFETY: As for `munmap`, host code reaches guest pages only through fault-aware copies
+        // and holds no borrow of them.
         unsafe { self.vmem.write().detach_sysv(base) }
     }
 
