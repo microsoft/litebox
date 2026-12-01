@@ -27,7 +27,7 @@ wire_enum! {
         Exists,
         #[error("the key has no segment")]
         Missing,
-        #[error("invalid segment ID, size or area count")]
+        #[error("invalid segment ID or size, or no such attachment")]
         InvalidArgument,
         #[error("insufficient access rights")]
         AccessDenied,
@@ -53,7 +53,7 @@ wire_struct! {
         pub creator_pid: u32,
         /// Last attaching/detaching PID, or zero when unknown or not visible.
         pub last_pid: u32,
-        /// Areas that map the segment, in all processes.
+        /// Attachments of the segment, in all processes.
         pub attachments: u64,
         /// Creation or most recent metadata change.
         pub change_time: u64,
@@ -134,18 +134,6 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Attaches a segment, counting one more area of it mapped by the caller,
-    /// and delivers its backing object.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct AttachSegmentRequest {
-        /// The segment.
-        pub id: SegmentId,
-        /// Whether the attachment may write.
-        pub writable: bool,
-    }
-}
-
-wire_struct! {
     /// An attached segment's delivered backing object.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AttachedSegment {
@@ -153,16 +141,5 @@ wire_struct! {
         pub mapping: MapFileResponse,
         /// The segment's byte length, before rounding to pages.
         pub size: u64,
-    }
-}
-
-wire_struct! {
-    /// A number of areas of one segment that the caller maps.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SegmentAreas {
-        /// The segment.
-        pub id: SegmentId,
-        /// How many areas.
-        pub count: u64,
     }
 }

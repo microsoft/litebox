@@ -39,9 +39,8 @@ use crate::readiness_queue::{
     ReadinessQueueError, RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
-    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
-    SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
+    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::SharedBufferSequence;
 use crate::shared_futex::{
@@ -400,7 +399,7 @@ wire_enum! {
 
 wire_enum! {
     /// Request about keyed shared segments in the caller's namespace, or about
-    /// the areas of segments the caller maps, which outlive a move to another
+    /// the caller's attachments of segments, which outlive a move to another
     /// namespace.
     ///
     /// Ordinary guest-visible failures are [`SegmentResponse::Failed`].
@@ -418,13 +417,11 @@ wire_enum! {
         Info,
         /// Read the metadata of the segment in a slot.
         SlotStatus(SegmentSlotStatusRequest),
-        /// Attach a segment, counting one more area of it, and deliver its
-        /// backing object.
-        Attach(AttachSegmentRequest),
-        /// Count more areas of a segment the caller already maps.
-        Retain(SegmentAreas),
-        /// Stop counting areas of a segment the caller no longer maps.
-        Release(SegmentAreas),
+        /// Attach a segment, counting one more attachment of it, and deliver
+        /// its backing object.
+        Attach(SegmentId),
+        /// Stop counting one attachment of a segment the caller has ended.
+        Release(SegmentId),
     }
 }
 
@@ -819,9 +816,7 @@ wire_enum! {
         SlotStatus(SegmentSlotStatus),
         /// The segment was attached and its backing object delivered.
         Attach(AttachedSegment),
-        /// The areas were counted.
-        Retain,
-        /// The areas were no longer counted.
+        /// The attachment was no longer counted.
         Release,
     }
 }

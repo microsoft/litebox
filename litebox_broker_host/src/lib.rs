@@ -2180,8 +2180,7 @@ fn handle_event_request(
     }
 }
 
-/// Handles a keyed shared segment request. Without a deployment that delivers
-/// shared objects, a segment cannot be attached.
+/// Handles a keyed shared segment request.
 fn handle_segment_request(
     process: &BrokerProcess,
     request: SegmentRequest,
@@ -2202,15 +2201,12 @@ fn handle_segment_request(
         SegmentRequest::SlotStatus(request) => {
             segment::slot_status(process, request)?.map(SegmentResponse::SlotStatus)
         }
-        SegmentRequest::Attach(request) => {
-            segment::attach(process, request, |_, _, _| Err(SegmentError::Unavailable))?
+        SegmentRequest::Attach(id) => {
+            segment::attach(process, id, |_, _, _| Err(SegmentError::Unavailable))?
                 .map(SegmentResponse::Attach)
         }
-        SegmentRequest::Retain(areas) => {
-            segment::retain(process, areas)?.map(|()| SegmentResponse::Retain)
-        }
-        SegmentRequest::Release(areas) => {
-            segment::release(process, areas)?.map(|()| SegmentResponse::Release)
+        SegmentRequest::Release(id) => {
+            segment::release(process, id)?.map(|()| SegmentResponse::Release)
         }
     };
     Ok(response.unwrap_or_else(SegmentResponse::Failed))

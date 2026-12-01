@@ -65,9 +65,9 @@ pub fn handle_shared_object_request<Delivery: SharedObjectDelivery>(
     operation: &BrokerOperation,
 ) -> Option<Result<BrokerResult, RequestFailure>> {
     match *operation {
-        BrokerOperation::Segment(SegmentRequest::Attach(request)) => {
+        BrokerOperation::Segment(SegmentRequest::Attach(id)) => {
             let result =
-                litebox_broker_core::segment::attach(process, request, |object, writable, end| {
+                litebox_broker_core::segment::attach(process, id, |object, writable, end| {
                     delivery
                         .deliver(object, writable, end)
                         .map_err(|error| report_delivery_failure(error).segment_error())

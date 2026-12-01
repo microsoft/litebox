@@ -38,9 +38,8 @@ use litebox_broker_protocol::readiness_queue::{
     ReadyEvent,
 };
 use litebox_broker_protocol::segment::{
-    AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
-    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
-    SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
+    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
@@ -92,14 +91,9 @@ pub(crate) trait SegmentControl: Send + Sync {
 
     fn remove_segment(&self, id: SegmentId) -> SegmentControlResult<()>;
 
-    fn attach_segment(
-        &self,
-        request: AttachSegmentRequest,
-    ) -> SegmentControlResult<AttachedSegment>;
+    fn attach_segment(&self, id: SegmentId) -> SegmentControlResult<AttachedSegment>;
 
-    fn retain_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()>;
-
-    fn release_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()>;
+    fn release_segment(&self, id: SegmentId) -> SegmentControlResult<()>;
 }
 
 /// Local-core access to the negotiated broker control channel.
@@ -1183,19 +1177,12 @@ where
         self.request(|local| local.remove_segment(id))
     }
 
-    fn attach_segment(
-        &self,
-        request: AttachSegmentRequest,
-    ) -> SegmentControlResult<AttachedSegment> {
-        self.request(|local| local.attach_segment(request))
+    fn attach_segment(&self, id: SegmentId) -> SegmentControlResult<AttachedSegment> {
+        self.request(|local| local.attach_segment(id))
     }
 
-    fn retain_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()> {
-        self.request(|local| local.retain_segment(areas))
-    }
-
-    fn release_segment(&self, areas: SegmentAreas) -> SegmentControlResult<()> {
-        self.request(|local| local.release_segment(areas))
+    fn release_segment(&self, id: SegmentId) -> SegmentControlResult<()> {
+        self.request(|local| local.release_segment(id))
     }
 }
 

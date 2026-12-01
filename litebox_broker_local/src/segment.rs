@@ -5,9 +5,8 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, SegmentRequest, SegmentResponse,
 };
 use litebox_broker_protocol::segment::{
-    AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
-    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
-    SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
+    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 
@@ -90,33 +89,22 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         )
     }
 
-    /// Attaches a segment, counting one more area of it, whose backing object
+    /// Attaches a segment, counting one more attachment of it, whose backing object
     /// the broker delivers out of band under the returned token.
     pub fn attach_segment(
         &self,
-        request: AttachSegmentRequest,
+        id: SegmentId,
     ) -> Result<SegmentResult<AttachedSegment>, Channel::Error> {
         expect_segment_response!(
-            self.request_segment(SegmentRequest::Attach(request))?,
+            self.request_segment(SegmentRequest::Attach(id))?,
             SegmentResponse::Attach(attached) => attached
         )
     }
 
-    /// Counts more areas of a segment this process already maps.
-    pub fn retain_segment(&self, areas: SegmentAreas) -> Result<SegmentResult<()>, Channel::Error> {
+    /// Stops counting one attachment of a segment this process ended.
+    pub fn release_segment(&self, id: SegmentId) -> Result<SegmentResult<()>, Channel::Error> {
         expect_segment_response!(
-            self.request_segment(SegmentRequest::Retain(areas))?,
-            SegmentResponse::Retain => ()
-        )
-    }
-
-    /// Stops counting areas of a segment this process no longer maps.
-    pub fn release_segment(
-        &self,
-        areas: SegmentAreas,
-    ) -> Result<SegmentResult<()>, Channel::Error> {
-        expect_segment_response!(
-            self.request_segment(SegmentRequest::Release(areas))?,
+            self.request_segment(SegmentRequest::Release(id))?,
             SegmentResponse::Release => ()
         )
     }

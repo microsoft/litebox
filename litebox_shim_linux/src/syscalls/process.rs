@@ -1951,9 +1951,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // inherited. Only a native child inherits SysV attachments, and copy-based fork refuses
         // shared mappings, so a child with attachments always starts natively or not at all.
         //
-        // The broker counts the areas this address space maps: every thread reports the areas it
-        // adds or removes before its call returns, and the other threads paused only where none
-        // is in a call.
+        // The broker counts the attachments this address space has: `shmat` and `shmdt` change
+        // them before they return, and the other threads paused only where none is in a call.
         let inherit_segments = self.global.mm.has_sysv_attachments();
         let child = self.allocate_child_process(relation, inherit_segments)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
@@ -4102,6 +4101,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         unsafe { self.global.mm.release_memory() }.expect("failed to release memory mappings");
+        self.release_sysv_attachments(self.global.mm.take_sysv_attachments());
 
         // AArch64 patch state contains addresses from the discarded image.
         // TODO: clear x86-64 patch state here too; it also contains addresses

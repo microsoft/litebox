@@ -13,9 +13,8 @@ use crate::sync::RawSyncPrimitivesProvider;
 use alloc::sync::Arc;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::segment::{
-    AttachSegmentRequest, GetSegmentRequest, SegmentAreas, SegmentError as BrokerSegmentError,
-    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
-    SetSegmentRequest,
+    GetSegmentRequest, SegmentError as BrokerSegmentError, SegmentId, SegmentInfo,
+    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_platform::time::TimeProvider;
 
@@ -132,23 +131,20 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         segment_result(self.segment_broker()?.remove_segment(id))
     }
 
-    /// Attaches segment `request.id`, which counts one more area of it mapped
-    /// by this process, takes its backing object from `platform`, and maps it
-    /// with `map`. Unless `map` succeeds, the area is released again.
-    ///
-    /// Fails if the segment cannot be attached or its object taken; otherwise
-    /// returns what `map` returns.
+    /// Attaches segment `id`, which counts one more attachment of it by this
+    /// process, takes its backing object from `platform`, and maps it
+    /// with `map`.
     pub fn attach_segment<Provider, const ALIGN: usize, T, E>(
         &self,
         platform: &Provider,
-        request: AttachSegmentRequest,
+        id: SegmentId,
         map: impl FnOnce(SegmentAttachment<Provider::SharedObject>) -> Result<T, E>,
     ) -> Result<Result<T, E>, SegmentError>
     where
         Provider: SharedObjectProvider<ALIGN>,
     {
         let broker = self.segment_broker()?;
-        let attached = segment_result(broker.attach_segment(request))?;
+        let attached = segment_result(broker.attach_segment(id))?;
         // SAFETY: The broker delivered this handle to this process before answering; it is
         // taken only here.
         let taken = unsafe { SharedFileObject::take(platform, attached.mapping) };
@@ -158,28 +154,17 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
                 size: attached.size,
             })
         });
-        if !matches!(mapped, Ok(Ok(_))) {
-            let areas = SegmentAreas {
-                id: request.id,
-                count: 1,
-            };
-            if let Err(error) = segment_result(broker.release_segment(areas)) {
-                // The broker releases the area when this process ends.
-                litebox_util_log::warn!(error:?; "failed to release an unmapped segment area");
-            }
+        if !matches!(mapped, Ok(Ok(_)))
+            && let Err(error) = segment_result(broker.release_segment(id))
+        {
+            // The broker releases the attachment when this process ends.
+            litebox_util_log::warn!(error:?; "failed to release an unmapped segment attachment");
         }
         Ok(mapped?)
     }
 
-    /// Counts `areas.count` more areas of a segment this process already
-    /// maps.
-    pub fn retain_segment(&self, areas: SegmentAreas) -> Result<(), SegmentError> {
-        segment_result(self.segment_broker()?.retain_segment(areas))
-    }
-
-    /// Stops counting `areas.count` areas of a segment this process no longer
-    /// maps.
-    pub fn release_segment(&self, areas: SegmentAreas) -> Result<(), SegmentError> {
-        segment_result(self.segment_broker()?.release_segment(areas))
+    /// Stops counting one attachment of segment `id` that this process ended.
+    pub fn release_segment(&self, id: SegmentId) -> Result<(), SegmentError> {
+        segment_result(self.segment_broker()?.release_segment(id))
     }
 }

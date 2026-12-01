@@ -17,6 +17,7 @@
     return 1; \
 } } while (0)
 
+// A split attachment stays in use while any piece of it is mapped, and shmdt removes every piece.
 static int split_attachment(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     int id = shmget(IPC_PRIVATE, 4 * page, 0600);
@@ -24,31 +25,25 @@ static int split_attachment(void) {
     char *data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
     struct shmid_ds ds;
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_dtime == 0);
     CHECK(munmap(data + page, page) == 0);
-    // Linux counts both surviving VMAs, even though shmdt removes them as one attachment, and
-    // records unmapping the hole as a detach.
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2 && ds.shm_dtime != 0);
+    CHECK(mprotect(data + 3 * page, page, PROT_READ) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch > 0);
     // Only the address an attachment was mapped at detaches it.
     CHECK(shmdt(data + 2 * page) == -1 && errno == EINVAL);
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
-        CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 4);
-        // Linux: splitting a VMA opens the new one as the splitting process (`shm_open`).
-        CHECK(mprotect(data + 3 * page, page, PROT_READ) == 0);
-        CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 5 && ds.shm_lpid == getpid());
-        // Restoring the permissions does not merge the split VMAs back.
-        CHECK(mprotect(data + 3 * page, page, PROT_READ | PROT_WRITE) == 0);
-        CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 5);
+        CHECK(shmdt(data) == 0);
         _exit(0);
     }
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2);
+    // The parent's pieces keep the removed segment alive.
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch > 0 && data[2 * page] == 0);
     CHECK(shmdt(data) == 0);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
-    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == -1 && errno == EINVAL);
+    CHECK(munmap(data, 4 * page) == 0);
     return 0;
 }
 
@@ -71,8 +66,8 @@ static int detach_after_unmapping(void) {
     CHECK(data != (void *)-1);
     CHECK(mremap(data, 2 * page, page, 0) == data);
     CHECK(mmap(data, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == data);
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
     CHECK(shmdt(data) == -1 && errno == EINVAL);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
     CHECK(munmap(data, page) == 0);
     CHECK(shmctl(id, 99, &ds) == -1 && errno == EINVAL);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);

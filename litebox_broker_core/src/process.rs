@@ -1041,9 +1041,7 @@ impl BrokerProcess {
     /// is this process, or with `sibling` this process's parent, and this
     /// returns `PolicyDenied` if it has none. Its job, file service,
     /// credential, group, session, limits and host names are this process's
-    /// either way. With `inherit_segment_attachments`, it starts with the
-    /// areas of segments this process maps, and this returns
-    /// `ResourceExhausted` if a segment cannot count them.
+    /// either way.
     /// The returned IDs are in this process's namespace, plus the child's
     /// process ID in its own namespace.
     pub fn allocate_child_process(&self, request: AllocateChildRequest) -> Result<ProcessIdentity> {

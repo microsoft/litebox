@@ -6,8 +6,7 @@
 use crate::{ShimPlatform, Task, UserPtrMut};
 use litebox::segment::{SegmentAttachment, SegmentError};
 use litebox_broker_protocol::segment::{
-    AttachSegmentRequest, GetSegmentRequest, SEGMENT_PAGE_SIZE, SegmentId, SegmentInfo,
-    SegmentStatus, SetSegmentRequest,
+    GetSegmentRequest, SEGMENT_PAGE_SIZE, SegmentId, SegmentInfo, SegmentStatus, SetSegmentRequest,
 };
 use litebox_common_linux::{
     IpcPerm, PAGE_SIZE, ProtFlags, ShmLimits, ShmMode, ShmUsage, ShmatFlags, ShmctlCmd,
@@ -132,7 +131,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             if let SysvAddress::Free(addr) = address {
                 // Linux fails an attach over a mapping without recording it, so check before the
-                // broker counts the area. Should another thread map the range meanwhile, the
+                // broker counts the attachment. Should another thread map the range meanwhile, the
                 // attach fails after, and the segment shows it attached and detached.
                 let len = usize::try_from(status.size).map_err(|_| Errno::EINVAL)?;
                 if !self.global.mm.is_unmapped(addr, len) {
@@ -140,11 +139,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
             }
         }
-        let request = AttachSegmentRequest { id, writable };
         litebox
             .attach_segment::<_, PAGE_SIZE, _, _>(
                 self.global.platform,
-                request,
+                id,
                 |SegmentAttachment { object, size }| {
                     let len = usize::try_from(size)
                         .ok()
@@ -154,7 +152,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     // `SHM_REMAP`, replaces guest VMAs as `MAP_FIXED` does. Host code does not
                     // borrow from guest VMAs: guest pointer access uses fault-aware copies. Other
                     // views of the backing object are independent mappings.
-                    let mapped = unsafe {
+                    let (mapped, replaced) = unsafe {
                         self.global.mm.attach_sysv(
                             address,
                             len,
@@ -169,6 +167,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     if let SysvAddress::Replace(start) = address {
                         self.clear_replaced_file_mappings(start, len, mapped.is_ok());
                     }
+                    self.release_sysv_attachments(replaced);
                     mapped
                 },
             )
@@ -184,7 +183,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // SAFETY: As for `munmap`, the host reaches guest pages only through fault-aware copies
         // and holds no borrow of them, so sibling threads that still use the detached pages fault
         // as on Linux.
-        unsafe { self.global.mm.detach_sysv(addr) }
+        let (ended, result) = unsafe { self.global.mm.detach_sysv(addr) };
+        self.release_sysv_attachments(ended);
+        result
+    }
+
+    /// Stops the broker counting the ended attachments of `segments`, one per attachment.
+    pub(crate) fn release_sysv_attachments(&self, segments: impl IntoIterator<Item = SegmentId>) {
+        for segment in segments {
+            if let Err(error) = self.global.litebox.release_segment(segment) {
+                // The broker then counts the attachment until this process ends.
+                litebox_util_log::warn!(segment:?, error:?; "failed to release a shared segment attachment");
+            }
+        }
     }
 
     pub(crate) fn sys_shmctl(

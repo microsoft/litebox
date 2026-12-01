@@ -18,9 +18,9 @@ use litebox::{
             RemapError,
         },
     },
-    sync::{RawSyncPrimitivesProvider, RwLock, RwLockWriteGuard},
+    sync::{RawSyncPrimitivesProvider, RwLock},
 };
-use litebox_broker_protocol::segment::{SegmentAreas, SegmentId};
+use litebox_broker_protocol::segment::SegmentId;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 
 use crate::PAGE_SIZE;
@@ -30,8 +30,8 @@ use crate::{
     errno::Errno,
     vmem::{
         self, CreatePagesFlags, LinuxReservationStore, MappingError, PageFaultError,
-        SharedObjectMapping, SysvAreaChange, SysvPublish, VmFlags, Vmem, VmemPageFaultHandler,
-        VmemProtectError, VmemResetError, VmemUnmapError,
+        SharedObjectMapping, VmFlags, Vmem, VmemPageFaultHandler, VmemProtectError, VmemResetError,
+        VmemUnmapError,
     },
 };
 
@@ -71,89 +71,6 @@ where
     vmem: RwLock<Platform, Vmem<Platform, ALIGN>>,
 }
 
-/// Exclusive access to an address space, which reports the areas of SysV segments the change added
-/// or removed.
-struct VmemUpdateGuard<'a, Platform, const ALIGN: usize>
-where
-    Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
-{
-    // Dropped before `removed`, so that removed areas are reported unlocked.
-    vmem: RwLockWriteGuard<'a, Platform, Vmem<Platform, ALIGN>>,
-    removed: RemovedSysvAreas,
-}
-
-/// Areas of SysV segments to report as removed when dropped.
-#[derive(Default)]
-struct RemovedSysvAreas {
-    publish: Option<SysvPublish>,
-    areas: Vec<SegmentAreas>,
-}
-
-impl Drop for RemovedSysvAreas {
-    fn drop(&mut self) {
-        if let Some(publish) = &self.publish {
-            for &areas in &self.areas {
-                publish(SysvAreaChange::Removed(areas));
-            }
-        }
-    }
-}
-
-impl<Platform, const ALIGN: usize> Drop for VmemUpdateGuard<'_, Platform, ALIGN>
-where
-    Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
-{
-    fn drop(&mut self) {
-        let (added, removed) = self.vmem.take_sysv_changes();
-        let Some(publish) = self.vmem.sysv_publish.clone() else {
-            return;
-        };
-        // Added areas are reported while no other thread can see them, so that none can remove
-        // them, and report them removed, first.
-        for areas in added {
-            publish(SysvAreaChange::Added(areas));
-        }
-        self.removed = RemovedSysvAreas {
-            publish: Some(publish),
-            areas: removed,
-        };
-    }
-}
-
-impl<Platform, const ALIGN: usize> core::ops::Deref for VmemUpdateGuard<'_, Platform, ALIGN>
-where
-    Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
-{
-    type Target = Vmem<Platform, ALIGN>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.vmem
-    }
-}
-
-impl<Platform, const ALIGN: usize> core::ops::DerefMut for VmemUpdateGuard<'_, Platform, ALIGN>
-where
-    Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
-{
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.vmem
-    }
-}
-
-impl<Platform, const ALIGN: usize> VmemManager<Platform, ALIGN>
-where
-    Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
-{
-    /// Locks the address space for a change. Use this rather than `self.vmem.write()`, which
-    /// would not report the SysV segment areas the change adds or removes.
-    fn lock_for_update(&self) -> VmemUpdateGuard<'_, Platform, ALIGN> {
-        VmemUpdateGuard {
-            vmem: self.vmem.write(),
-            removed: RemovedSysvAreas::default(),
-        }
-    }
-}
-
 impl<Platform, const ALIGN: usize> VmemManager<Platform, ALIGN>
 where
     Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
@@ -173,19 +90,7 @@ where
     /// `platform` must be able to manage every inherited mapping and reservation. The copied
     /// parent runtime must never use this manager again.
     pub unsafe fn rebind_platform_after_clone(&self, platform: &'static Platform) {
-        // Not `lock_for_update`: the copied parent's publisher must not run in the child.
         self.vmem.write().platform = platform;
-    }
-
-    /// Sets how this address space reports `publish(change)`: the areas of a SysV segment one
-    /// update added or removed. A native clone must set its own process's before changing
-    /// inherited mappings.
-    ///
-    /// Added areas are reported before the update unlocks this manager, so before any other
-    /// thread can remove them; removed ones after, before the updating call returns. Every report
-    /// is made before the call returns, so a thread paused outside such a call has none pending.
-    pub fn set_sysv_publisher(&self, publish: impl Fn(SysvAreaChange) + Send + Sync + 'static) {
-        self.lock_for_update().sysv_publish = Some(alloc::sync::Arc::new(publish));
     }
 
     /// Whether this address space has any live SysV attachments.
@@ -242,7 +147,7 @@ where
         let (before_perms, after_perms) = permissions;
         // SAFETY: The caller authorizes any replacements.
         let addr = unsafe {
-            self.lock_for_update().create_pages(
+            self.vmem.write().create_pages(
                 suggested_address,
                 length,
                 flags,
@@ -256,12 +161,12 @@ where
         // Note `op` may trigger page fault handler which requires write lock to `vmem`.
         if let Err(e) = op(addr) {
             // remove the mapping if the user function fails
-            let mut vmem = self.lock_for_update();
+            let mut vmem = self.vmem.write();
             unsafe { vmem.remove_mapping(range) }.unwrap();
             return Err(e);
         }
         if before_perms != after_perms {
-            let mut vmem = self.lock_for_update();
+            let mut vmem = self.vmem.write();
             if let Err(error) = unsafe { vmem.protect_mapping(range, after_perms) } {
                 unsafe { vmem.remove_mapping(range) }
                     .expect("failed to remove mapping after permission update failure");
@@ -502,7 +407,12 @@ where
     /// The caller must ensure that the released memory regions are no longer used.
     pub unsafe fn release_memory(&self) -> Result<(), VmemUnmapError> {
         // SAFETY: The caller guarantees that no released memory is still in use.
-        unsafe { self.lock_for_update().release_all() }.map_err(VmemUnmapError::UnmapError)
+        unsafe { self.vmem.write().release_all() }.map_err(VmemUnmapError::UnmapError)
+    }
+
+    /// Ends every SysV attachment, as exec does, returning their segments, one per attachment.
+    pub fn take_sysv_attachments(&self) -> Vec<SegmentId> {
+        self.vmem.write().take_sysv_attachments()
     }
 
     /// Expands (or shrinks) an existing memory mapping
@@ -532,7 +442,7 @@ where
         new_size: usize,
         may_move: bool,
     ) -> Result<Platform::RawMutPointer<u8>, RemapError> {
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         let old_end = old_addr
             .as_usize()
             .checked_add(old_size)
@@ -583,7 +493,7 @@ where
         ptr: Platform::RawMutPointer<u8>,
         len: usize,
     ) -> Result<(), VmemUnmapError> {
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         let start = ptr.as_usize();
         let range = PageRange::new(start, start + len).ok_or(VmemUnmapError::UnAligned)?;
         unsafe { vmem.remove_mapping(range) }
@@ -609,7 +519,7 @@ where
         len: usize,
         anonymous_only: bool,
     ) -> Result<(), VmemResetError> {
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         let start = ptr.as_usize();
         let range = PageRange::new(start, start + len).ok_or(VmemResetError::UnAligned)?;
         unsafe { vmem.reset_pages(range, anonymous_only) }
@@ -627,7 +537,7 @@ where
         len: usize,
         new_permissions: MemoryRegionPermissions,
     ) -> Result<(), VmemProtectError> {
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         let start = ptr.as_usize();
         let end = start.saturating_add(len);
         let range = PageRange::new(start, end).ok_or(VmemProtectError::InvalidRange(start..end))?;
@@ -787,7 +697,7 @@ where
         let Some(memory) = issue()? else {
             return Ok(None);
         };
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         if let Some(mapping) = area(&vmem).and_then(|vma| vma.unnamed_shared_mapping()) {
             vmem.name_shared_mapping(mapping, memory);
         }
@@ -815,7 +725,7 @@ where
             let Some(memory) = issue()? else {
                 return Ok(());
             };
-            self.lock_for_update().name_shared_mapping(mapping, memory);
+            self.vmem.write().name_shared_mapping(mapping, memory);
         }
         Ok(())
     }
@@ -950,7 +860,7 @@ where
             return Err(PageFaultError::AccessError("Invalid address"));
         }
 
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         // Find the range closest to the fault address
         let (start, vma) = {
             let (r, vma) = vmem
@@ -1166,7 +1076,7 @@ where
     {
         let (flags, suggested_addr, length, permissions) =
             Self::mmap_arguments(suggested_addr, len, prot, flags, &placement)?;
-        let mut vmem = self.lock_for_update();
+        let mut vmem = self.vmem.write();
         // SAFETY: The caller authorizes replacements through mmap flags; vmem tracks the
         // mapping.
         unsafe {
@@ -1188,8 +1098,11 @@ where
         })
     }
 
-    /// Maps one SysV attachment of segment `id`, which the broker already counts as one area,
+    /// Maps one SysV attachment of segment `id`, which the broker already counts,
     /// `len` bytes rounded up to pages, with `prot`, placed at `address`.
+    ///
+    /// With [`SysvAddress::Replace`], also returns, even on failure, the segments of the
+    /// attachments it replaced, one per attachment.
     ///
     /// # Safety
     ///
@@ -1204,16 +1117,16 @@ where
             litebox::platform::page_mgmt::SharedObjectOf<Platform, PAGE_SIZE>,
         >,
         id: SegmentId,
-    ) -> Result<UserPtrMut<u8>, Errno>
+    ) -> (Result<UserPtrMut<u8>, Errno>, Vec<SegmentId>)
     where
         Platform: litebox::platform::SharedObjectProvider<PAGE_SIZE>,
     {
-        if mapping.offset != 0 {
-            return Err(Errno::EINVAL);
-        }
-        let len = len
+        let Some(len) = len
             .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(Errno::EINVAL)?;
+            .filter(|_| mapping.offset == 0)
+        else {
+            return (Err(Errno::EINVAL), Vec::new());
+        };
         let (addr, flags) = match address {
             SysvAddress::Any => (None, MapFlags::MAP_SHARED),
             SysvAddress::Free(addr) => (
@@ -1223,35 +1136,43 @@ where
             SysvAddress::Replace(addr) => (Some(addr), MapFlags::MAP_SHARED | MapFlags::MAP_FIXED),
         };
         let (flags, address_arg, length, permissions) =
-            Self::mmap_arguments(addr, len, prot, flags, &MmapPlacement::GUEST)?;
-        let mut vmem = self.lock_for_update();
-        if vmem.sysv_publish.is_none() {
-            return Err(Errno::ENOSYS);
-        }
+            match Self::mmap_arguments(addr, len, prot, flags, &MmapPlacement::GUEST) {
+                Ok(arguments) => arguments,
+                Err(error) => return (Err(error.into()), Vec::new()),
+            };
+        let mut vmem = self.vmem.write();
         // SAFETY: The caller excludes users of replaced mappings.
-        unsafe { vmem.attach_sysv(address_arg, length, flags, permissions, mapping, id) }
-            .map(UserPtrMut::from_platform_ptr::<Platform>)
-            .map_err(|error| match error {
-                AllocationError::AddressInUse | AllocationError::AddressInUseByPlatform
-                    if matches!(address, SysvAddress::Free(_)) =>
-                {
-                    Errno::EINVAL
-                }
-                AllocationError::UnsupportedByPlatform => Errno::ENOSYS,
-                error => error.into(),
-            })
+        let attached =
+            unsafe { vmem.attach_sysv(address_arg, length, flags, permissions, mapping, id) }
+                .map(UserPtrMut::from_platform_ptr::<Platform>)
+                .map_err(|error| match error {
+                    AllocationError::AddressInUse | AllocationError::AddressInUseByPlatform
+                        if matches!(address, SysvAddress::Free(_)) =>
+                    {
+                        Errno::EINVAL
+                    }
+                    AllocationError::UnsupportedByPlatform => Errno::ENOSYS,
+                    error => error.into(),
+                });
+        let replaced = match address {
+            SysvAddress::Replace(addr) => vmem.end_vacated_sysv(addr..addr.saturating_add(len)),
+            SysvAddress::Any | SysvAddress::Free(_) => Vec::new(),
+        };
+        (attached, replaced)
     }
 
-    /// Detaches the remaining pages of a SysV attachment originally placed at `base`.
+    /// Detaches the remaining pages of a SysV attachment originally placed at `base`. Returns
+    /// the segment of the attachment, unless it was not found or not all of it detached, and
+    /// fails with `EINVAL` if none of it remains.
     ///
     /// # Safety
     ///
     /// The caller must ensure no surviving fragment of the selected attachment is in use
     /// by a Rust borrow or other host operation that requires the mapping to remain valid.
     /// Guest permission to detach and the mapping write lock do not establish this.
-    pub unsafe fn detach_sysv(&self, base: usize) -> Result<(), Errno> {
+    pub unsafe fn detach_sysv(&self, base: usize) -> (Option<SegmentId>, Result<(), Errno>) {
         // SAFETY: The caller excludes host users of every selected fragment.
-        unsafe { self.lock_for_update().detach_sysv(base) }
+        unsafe { self.vmem.write().detach_sysv(base) }
     }
 
     /// Handle syscall `msync`.

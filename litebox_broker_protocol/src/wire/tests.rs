@@ -55,9 +55,8 @@ use crate::readiness_queue::{
     RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    AttachSegmentRequest, AttachedSegment, GetSegmentRequest, SegmentAreas, SegmentError,
-    SegmentId, SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus,
-    SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
+    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -162,18 +161,8 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Segment(SegmentRequest::SlotStatus(SegmentSlotStatusRequest {
             slot: u32::MAX
         })),
-        BrokerOperation::Segment(SegmentRequest::Attach(AttachSegmentRequest {
-            id: SegmentId(12),
-            writable: true
-        })),
-        BrokerOperation::Segment(SegmentRequest::Retain(SegmentAreas {
-            id: SegmentId(u32::MAX),
-            count: u64::MAX
-        })),
-        BrokerOperation::Segment(SegmentRequest::Release(SegmentAreas {
-            id: SegmentId(76),
-            count: 1
-        })),
+        BrokerOperation::Segment(SegmentRequest::Attach(SegmentId(12))),
+        BrokerOperation::Segment(SegmentRequest::Release(SegmentId(u32::MAX))),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(17))),
         BrokerOperation::CloseObject(handle),
         BrokerOperation::CheckReadiness(handle),
@@ -1162,7 +1151,6 @@ fn response_codec_round_trips_all_variants() {
             },
             size: 751
         })),
-        BrokerResult::Segment(SegmentResponse::Retain),
         BrokerResult::Segment(SegmentResponse::Release),
         BrokerResult::Segment(SegmentResponse::Failed(SegmentError::AccessDenied)),
         BrokerResult::Segment(SegmentResponse::Failed(SegmentError::Io)),
