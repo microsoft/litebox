@@ -8,11 +8,7 @@
 use core::num::NonZeroU64;
 use core::ops::Range;
 
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use rangemap::RangeMap;
 use thiserror::Error;
 
@@ -221,24 +217,20 @@ type SysvAttachmentKey = (usize, NonZeroU64);
 /// A change in how many areas of this address space map a SysV segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysvAreaChange {
-    /// Splitting the segment's areas added these.
+    /// These areas were added.
     Added(SegmentAreas),
     /// These areas were removed.
     Removed(SegmentAreas),
 }
 
 /// Reports a change in how many areas of this address space map a segment.
-pub(super) type SysvPublish =
-    Arc<dyn Fn(SysvAreaChange) -> Result<(), litebox::segment::SegmentError> + Send + Sync>;
+pub(super) type SysvPublish = Arc<dyn Fn(SysvAreaChange) + Send + Sync>;
 
-/// How [`Vmem::attach_sysv`] places one new SysV attachment.
-pub(super) struct SysvPlacement<const ALIGN: usize> {
-    /// The exact address to map at, or `None` for a free range.
-    pub(super) address: Option<NonZeroAddress<ALIGN>>,
-    pub(super) length: NonZeroPageSize<ALIGN>,
-    pub(super) flags: CreatePagesFlags,
-    /// The attachment's access: read, write unless it is read-only, and execute with `SHM_EXEC`.
-    pub(super) permissions: MemoryRegionPermissions,
+/// How many areas of one SysV segment were added and removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SysvCounts {
+    added: u64,
+    removed: u64,
 }
 
 /// What a [`VmArea`]'s pages are to other mappings.
@@ -967,11 +959,9 @@ pub(super) struct Vmem<Platform: PageManagementProvider<ALIGN> + 'static, const 
     /// The last tag issued to a SysV attachment or piece.
     sysv_tags: u64,
     sysv_attachments: BTreeMap<SysvAttachmentKey, SysvAttachment>,
-    /// How many areas of each segment the broker counts for this address space.
-    sysv_counts: BTreeMap<SegmentId, u64>,
     pub(super) sysv_publish: Option<SysvPublish>,
-    /// Segments whose areas may have changed since the broker last counted them.
-    sysv_changed: BTreeSet<SegmentId>,
+    /// Areas of each segment added and removed since they were last reported.
+    sysv_changes: BTreeMap<SegmentId, SysvCounts>,
 }
 
 struct SysvAttachment {
@@ -997,9 +987,8 @@ where
             shared_anonymous_mappings: 0,
             sysv_tags: 0,
             sysv_attachments: BTreeMap::new(),
-            sysv_counts: BTreeMap::new(),
             sysv_publish: None,
-            sysv_changed: BTreeSet::new(),
+            sysv_changes: BTreeMap::new(),
         }
     }
 
@@ -1022,11 +1011,6 @@ where
         NonZeroU64::new(self.sysv_tags).unwrap()
     }
 
-    /// Returns how many areas map the attachment at `key`, which ends at `end`.
-    fn sysv_pieces(&self, key: SysvAttachmentKey, end: usize) -> u64 {
-        self.sysv_areas(key, end).count() as u64
-    }
-
     /// Returns the areas that map the attachment at `key`, which ends at `end`: what `shmdt`
     /// removes, and so what its counts count.
     fn sysv_areas(
@@ -1042,44 +1026,30 @@ where
             .map(|(range, _)| range)
     }
 
-    /// Returns how many areas map `segment`.
-    fn sysv_count(&self, segment: SegmentId) -> u64 {
-        (self.sysv_attachments.iter())
-            .filter(|(_, attachment)| attachment.segment == segment)
-            .map(|(&key, attachment)| self.sysv_pieces(key, attachment.end))
-            .sum()
-    }
-
-    /// Takes how many areas of each segment were added or removed since the broker last counted
-    /// them, and records the broker as counting the areas that map them now.
-    pub(super) fn take_sysv_changes(&mut self) -> Vec<SysvAreaChange> {
-        let segments = core::mem::take(&mut self.sysv_changed);
-        let mut changes = Vec::new();
-        for id in segments {
-            let count = self.sysv_count(id);
-            let counted = if count == 0 {
-                self.sysv_counts.remove(&id)
-            } else {
-                self.sysv_counts.insert(id, count)
+    /// Takes the areas of each segment added, and those removed, since they were last taken.
+    pub(super) fn take_sysv_changes(&mut self) -> (Vec<SegmentAreas>, Vec<SegmentAreas>) {
+        let mut added = Vec::new();
+        let mut removed = Vec::new();
+        for (id, counts) in core::mem::take(&mut self.sysv_changes) {
+            if counts.added != 0 {
+                added.push(SegmentAreas {
+                    id,
+                    count: counts.added,
+                });
             }
-            .unwrap_or(0);
-            match count.cmp(&counted) {
-                core::cmp::Ordering::Greater => changes.push(SysvAreaChange::Added(SegmentAreas {
+            if counts.removed != 0 {
+                removed.push(SegmentAreas {
                     id,
-                    count: count - counted,
-                })),
-                core::cmp::Ordering::Less => changes.push(SysvAreaChange::Removed(SegmentAreas {
-                    id,
-                    count: counted - count,
-                })),
-                core::cmp::Ordering::Equal => {}
+                    count: counts.removed,
+                });
             }
         }
-        changes
+        (added, removed)
     }
 
-    /// Marks a just-created, offset-zero shared object mapping as one `shmat`. Only this
-    /// mapping's pages get the identity, even when mmap coalesced it with adjacent areas.
+    /// Marks a just-created, offset-zero shared object mapping as one `shmat`, which the broker
+    /// already counts. Only this mapping's pages get the identity, even when mmap coalesced it
+    /// with adjacent areas.
     fn register_sysv(&mut self, range: Range<usize>, segment: SegmentId, readonly: bool) {
         let identity = self.next_sysv_tag();
         let mut vma = *self.vmas.get(&range.start).unwrap();
@@ -1091,10 +1061,6 @@ where
             identity,
             piece: identity,
         });
-        // Only an attachment mapped executable may execute, even after `mprotect`.
-        if !vma.flags.contains(VmFlags::VM_EXEC) {
-            vma.flags.remove(VmFlags::VM_MAYEXEC);
-        }
         if readonly {
             vma.flags.remove(VmFlags::VM_MAYWRITE);
         }
@@ -1106,14 +1072,12 @@ where
                 end: range.end,
             },
         );
-        // The broker counted this area as it attached the segment.
-        *self.sysv_counts.entry(segment).or_default() += 1;
     }
 
-    /// Runs `change`, which may change the areas in `changed`, then marks the segments of the
-    /// SysV attachments there to recount, and forgets attachments left with no areas, even if
-    /// `change` failed: a replacement or teardown can fail after unmapping pages. The surviving
-    /// areas, not the result, are authoritative.
+    /// Runs `change`, which may change the areas in `changed`, then records the areas of the
+    /// SysV attachments there that it added and removed, and forgets attachments left with no
+    /// areas, even if `change` failed: a replacement or teardown can fail after unmapping pages.
+    /// The surviving areas, not the result, are authoritative.
     fn tracking_sysv<R>(
         &mut self,
         changed: &Range<usize>,
@@ -1123,15 +1087,38 @@ where
             return change(self);
         }
         // An attachment's areas stay within its mapped range.
-        let affected: Vec<(SysvAttachmentKey, SegmentId, usize)> = (self.sysv_attachments)
+        let affected: Vec<(SysvAttachmentKey, SegmentId, usize, Vec<Range<usize>>)> = (self
+            .sysv_attachments)
             .range(..(changed.end, NonZeroU64::MIN))
             .filter(|(_, attachment)| attachment.end > changed.start)
-            .map(|(&key, attachment)| (key, attachment.segment, attachment.end))
+            .map(|(&key, attachment)| {
+                let areas = self.sysv_areas(key, attachment.end).cloned().collect();
+                (key, attachment.segment, attachment.end, areas)
+            })
             .collect();
         let result = change(self);
-        for (key, segment, end) in affected {
-            self.sysv_changed.insert(segment);
-            if self.sysv_pieces(key, end) == 0 {
+        for (key, segment, end, before) in affected {
+            let after: Vec<Range<usize>> = self.sysv_areas(key, end).cloned().collect();
+            // Areas only split or shrink. Like Linux, count an area that lost pages as removed,
+            // and the areas left of it as split off it, so added.
+            let removed = before
+                .iter()
+                .filter(|area| {
+                    let kept: usize = (after.iter())
+                        .map(|piece| {
+                            (piece.end.min(area.end)).saturating_sub(piece.start.max(area.start))
+                        })
+                        .sum();
+                    kept < area.len()
+                })
+                .count();
+            let added = (after.len() + removed).saturating_sub(before.len());
+            if added != 0 || removed != 0 {
+                let counts = self.sysv_changes.entry(segment).or_default();
+                counts.added += added as u64;
+                counts.removed += removed as u64;
+            }
+            if after.is_empty() {
                 self.sysv_attachments.remove(&key);
             }
         }
@@ -1168,15 +1155,18 @@ where
         first_error.map_or(Ok(()), |error| Err(error.into()))
     }
 
-    /// Maps `mapping` as one new SysV attachment of `segment`, placed as `placement.flags`
-    /// request, which the broker already counts as one area of `segment`.
+    /// Maps `mapping` as one new SysV attachment of `segment`, `length` bytes at `address` as
+    /// `flags` request, which the broker already counts as one area of `segment`.
     ///
     /// # Safety
     ///
     /// For replacement, the caller must ensure overlapping mappings are not in use.
     pub(super) unsafe fn attach_sysv(
         &mut self,
-        placement: SysvPlacement<ALIGN>,
+        address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        flags: CreatePagesFlags,
+        permissions: MemoryRegionPermissions,
         mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
         segment: SegmentId,
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
@@ -1184,12 +1174,6 @@ where
         Platform: SharedObjectProvider<ALIGN>,
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        let SysvPlacement {
-            address,
-            length,
-            flags,
-            permissions,
-        } = placement;
         // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
         let ptr = unsafe {
             self.create_shared_object_mapping(address, length, flags, permissions, None, mapping)
@@ -2970,15 +2954,18 @@ mod tests {
         assert!(backend.remap_calls.lock().is_empty());
     }
 
-    /// Returns how many areas `changes` add (positive) or remove (negative), by segment.
-    fn counts(changes: Vec<SysvAreaChange>) -> BTreeMap<SegmentId, i64> {
-        changes
-            .into_iter()
-            .map(|change| match change {
-                SysvAreaChange::Added(areas) => (areas.id, areas.count.cast_signed()),
-                SysvAreaChange::Removed(areas) => (areas.id, -areas.count.cast_signed()),
-            })
-            .collect()
+    /// Returns how many areas `changes` added and removed, by segment.
+    fn counts(
+        (added, removed): (Vec<SegmentAreas>, Vec<SegmentAreas>),
+    ) -> BTreeMap<SegmentId, (u64, u64)> {
+        let mut counts = BTreeMap::<_, (u64, u64)>::new();
+        for areas in added {
+            counts.entry(areas.id).or_default().0 += areas.count;
+        }
+        for areas in removed {
+            counts.entry(areas.id).or_default().1 += areas.count;
+        }
+        counts
     }
 
     #[test]
@@ -3025,7 +3012,10 @@ mod tests {
         }
         // Splitting the middle adds two VMAs. Restoring the original permissions does
         // not close either of the split VMAs.
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), 2)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (2, 0))].into()
+        );
         // Replace the middle page with the *same* shared object at the *same* offset.
         // Futex keys still match, but shmdt must not remove this ordinary shared mapping.
         map(&mut vm, 2, 1, 2 * PAGE_SIZE);
@@ -3034,12 +3024,22 @@ mod tests {
         unsafe { vm.remove_mapping(PageRange::new(page(0), page(1)).unwrap()) }.unwrap();
         map(&mut vm, 0, 1, 0);
         vm.register_sysv(page(0)..page(1), SegmentId(1), false);
-        assert_eq!(counts(vm.take_sysv_changes()), BTreeMap::new());
+        // Unmapping or replacing an edge page removes its area and splits off the rest.
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (2, 2))].into()
+        );
         detach(&mut vm, page(0)).unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), -1)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (0, 1))].into()
+        );
         assert!(vm.vmas.get(&page(1)).is_some());
         detach(&mut vm, page(0)).unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), -3)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (0, 3))].into()
+        );
         assert_eq!(detach(&mut vm, page(0)), Err(crate::errno::Errno::EINVAL));
         assert!(
             vm.iter()
@@ -3077,7 +3077,12 @@ mod tests {
         unsafe { vm.release_all() }.unwrap();
         assert_eq!(
             counts(vm.take_sysv_changes()),
-            [(SegmentId(2), -1), (SegmentId(3), -1), (SegmentId(4), -1)].into()
+            [
+                (SegmentId(2), (0, 1)),
+                (SegmentId(3), (0, 1)),
+                (SegmentId(4), (1, 2))
+            ]
+            .into()
         );
 
         map(&mut vm, 0, 3, 0);
@@ -3085,9 +3090,16 @@ mod tests {
         vm.take_sysv_changes();
         // SAFETY: the test owns the pages; no one else uses them.
         unsafe { vm.remove_mapping(PageRange::new(page(1), page(2)).unwrap()) }.unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), 1)].into());
+        // Linux splits off both sides of the hole, then removes it.
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (2, 1))].into()
+        );
         detach(&mut vm, page(0)).unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), -2)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (0, 2))].into()
+        );
 
         map(&mut vm, 0, 4, 0);
         vm.register_sysv(page(0)..page(4), SegmentId(1), false);
@@ -3107,9 +3119,15 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), 1)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (1, 0))].into()
+        );
         detach(&mut vm, page(0)).unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(1), -2)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(1), (0, 2))].into()
+        );
     }
 
     #[test]
@@ -3117,16 +3135,19 @@ mod tests {
         let backend = dummy_backend::<true>(None);
         let mut vm = Vmem::<_, PAGE_SIZE>::new(backend);
         let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
-        let placement = |flags| SysvPlacement {
-            address: NonZeroAddress::new(start),
-            length: NonZeroPageSize::new(2 * PAGE_SIZE).unwrap(),
-            flags,
-            permissions: MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE,
-        };
         let attach = |vm: &mut Vmem<DummyVmemBackend<true>, PAGE_SIZE>, flags, object, id| {
             // SAFETY: The test owns the mock address space, and nothing uses replaced pages.
-            unsafe { vm.attach_sysv(placement(flags), shared_object_mapping(object, 0, true), id) }
-                .map(|ptr| ptr.as_usize())
+            unsafe {
+                vm.attach_sysv(
+                    NonZeroAddress::new(start),
+                    NonZeroPageSize::new(2 * PAGE_SIZE).unwrap(),
+                    flags,
+                    MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE,
+                    shared_object_mapping(object, 0, true),
+                    id,
+                )
+            }
+            .map(|ptr| ptr.as_usize())
         };
         let no_replace = CreatePagesFlags::FIXED_ADDR | CreatePagesFlags::NOREPLACE;
         assert!(
@@ -3144,7 +3165,10 @@ mod tests {
             )
         }
         .unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(7), 1)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(7), (1, 0))].into()
+        );
         // A no-replace attachment fails over a mapping.
         assert!(matches!(
             attach(&mut vm, no_replace, 1, SegmentId(7)),
@@ -3156,10 +3180,16 @@ mod tests {
             attach(&mut vm, CreatePagesFlags::FIXED_ADDR, 2, SegmentId(8)),
             Ok(address) if address == start
         ));
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(7), -2)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(7), (0, 2))].into()
+        );
         // SAFETY: The test owns the mock pages.
         unsafe { vm.detach_sysv(start) }.unwrap();
-        assert_eq!(counts(vm.take_sysv_changes()), [(SegmentId(8), -1)].into());
+        assert_eq!(
+            counts(vm.take_sysv_changes()),
+            [(SegmentId(8), (0, 1))].into()
+        );
         assert!(!vm.has_sysv_attachments());
     }
 

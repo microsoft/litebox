@@ -164,8 +164,7 @@ fn request_codec_round_trips_all_variants() {
         })),
         BrokerOperation::Segment(SegmentRequest::Attach(AttachSegmentRequest {
             id: SegmentId(12),
-            writable: true,
-            executable: true
+            writable: true
         })),
         BrokerOperation::Segment(SegmentRequest::Retain(SegmentAreas {
             id: SegmentId(u32::MAX),

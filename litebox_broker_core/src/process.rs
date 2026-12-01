@@ -1029,20 +1029,6 @@ impl BrokerProcess {
             .is_some_and(|creator| Arc::ptr_eq(creator, &process.ids))
     }
 
-    /// Allocates one pending child, like [`Self::allocate_child`], that
-    /// inherits no segment attachments.
-    pub fn allocate_child_process(
-        &self,
-        new_pid_namespace: Option<PidNamespaceOptions>,
-        sibling: bool,
-    ) -> Result<ProcessIdentity> {
-        self.allocate_child(AllocateChildRequest {
-            new_pid_namespace,
-            sibling,
-            inherit_segment_attachments: false,
-        })
-    }
-
     /// Allocates and retains one pending child process. The child is its
     /// parent's child from the start, so its exit is reported to the parent
     /// even if it exits before starting its own runner.
@@ -1060,7 +1046,7 @@ impl BrokerProcess {
     /// `ResourceExhausted` if a segment cannot count them.
     /// The returned IDs are in this process's namespace, plus the child's
     /// process ID in its own namespace.
-    pub fn allocate_child(&self, request: AllocateChildRequest) -> Result<ProcessIdentity> {
+    pub fn allocate_child_process(&self, request: AllocateChildRequest) -> Result<ProcessIdentity> {
         let AllocateChildRequest {
             new_pid_namespace,
             sibling,
@@ -3539,6 +3525,7 @@ impl Drop for BrokerProcess {
 mod tests {
     use core::any::Any;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use litebox_broker_protocol::process::AllocateChildRequest;
 
     use super::{
         BrokerProcess, PidNamespace, ProcessImage, ProcessLifecycleSink, ProcessReferences,
@@ -3713,7 +3700,9 @@ mod tests {
         let parent_sink = readiness_sink();
         let child_sink = readiness_sink();
         let (reader, writer) = crate::pipe::create(&parent, 4, 2, FileOpenFlags::NONE).unwrap();
-        let identity = parent.allocate_child_process(None, false).unwrap();
+        let identity = parent
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         // Sharing only the write end still lets the child wake the parent's reader.
         let child_writer = parent
             .duplicate_object_references_to_child(
@@ -3785,7 +3774,9 @@ mod tests {
         let parent_sink = readiness_sink();
         let child_sink = readiness_sink();
         let event = crate::event::create(&parent, 0, FileOpenFlags::NONE).unwrap();
-        let identity = parent.allocate_child_process(None, false).unwrap();
+        let identity = parent
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let child_event = parent
             .duplicate_object_references_to_child(
                 identity.process_id,
@@ -3877,7 +3868,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         parent
@@ -3938,7 +3929,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let child = parent.take_child_process(child_id).unwrap();
@@ -4358,7 +4349,10 @@ mod tests {
         let creator = child_of(&parent);
         creator.complete_start().unwrap();
         let sibling_id = creator
-            .allocate_child_process(None, true)
+            .allocate_child_process(AllocateChildRequest {
+                sibling: true,
+                ..AllocateChildRequest::default()
+            })
             .unwrap()
             .process_id;
         creator.set_parent_exit_signal(sibling_id, 10).unwrap();
@@ -4389,7 +4383,10 @@ mod tests {
             .unwrap();
         root.complete_start().unwrap();
         let first_id = root
-            .allocate_child_process(Some(PidNamespaceOptions::new(true, true)), false)
+            .allocate_child_process(AllocateChildRequest {
+                new_pid_namespace: Some(PidNamespaceOptions::new(true, true)),
+                ..AllocateChildRequest::default()
+            })
             .unwrap()
             .process_id;
         let first = root.take_child_process(first_id).unwrap();
@@ -4434,7 +4431,7 @@ mod tests {
 
         // A new process has none.
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         assert_eq!(parent.get_parent_exit_signal(child_id), Ok(0));
@@ -4699,7 +4696,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         assert_eq!(
-            parent.allocate_child_process(None, false),
+            parent.allocate_child_process(AllocateChildRequest::default()),
             Err(BrokerError::PolicyDenied)
         );
     }
@@ -4717,10 +4714,12 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         parent.complete_start().unwrap();
-        let identity = parent.allocate_child_process(None, false).unwrap();
+        let identity = parent
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let process_id = identity.process_id;
         assert_eq!(
-            parent.allocate_child_process(None, false),
+            parent.allocate_child_process(AllocateChildRequest::default()),
             Err(BrokerError::WouldBlock)
         );
         assert_eq!(parent.references.lock().handles, []);
@@ -4783,7 +4782,7 @@ mod tests {
         // A pending child starts with its creator's limits, which its creator
         // can change separately from its own.
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         assert_eq!(
@@ -4841,7 +4840,10 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         root.complete_start().unwrap();
-        let child_id = root.allocate_child_process(None, false).unwrap().process_id;
+        let child_id = root
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap()
+            .process_id;
         assert_eq!(
             root.create_namespaces(CreateNamespacesRequest {
                 process_id: root.id(),
@@ -4906,7 +4908,10 @@ mod tests {
         assert_eq!(root.get_host_names(root_id), Ok(root_names.clone()));
 
         // A pending child shares its creator's names until it takes a copy.
-        let child_id = root.allocate_child_process(None, false).unwrap().process_id;
+        let child_id = root
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap()
+            .process_id;
         assert_eq!(root.get_host_names(child_id), Ok(root_names));
         root.set_host_name(child_id, HostNameKind::Host, host_name(b"shared"))
             .unwrap();
@@ -4936,7 +4941,13 @@ mod tests {
         // A sibling shares its creator's names, not its parent's.
         let child = root.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
-        let sibling_id = child.allocate_child_process(None, true).unwrap().process_id;
+        let sibling_id = child
+            .allocate_child_process(AllocateChildRequest {
+                sibling: true,
+                ..AllocateChildRequest::default()
+            })
+            .unwrap()
+            .process_id;
         child
             .set_host_name(sibling_id, HostNameKind::Domain, host_name(b"sibling"))
             .unwrap();
@@ -4973,13 +4984,15 @@ mod tests {
         let thread = parent.create_thread().unwrap();
         assert_eq!(parent.create_thread(), Err(BrokerError::ResourceExhausted));
         assert_eq!(
-            parent.allocate_child_process(None, false).err(),
+            parent
+                .allocate_child_process(AllocateChildRequest::default())
+                .err(),
             Some(BrokerError::ResourceExhausted)
         );
 
         parent.exit_thread(thread).unwrap();
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         assert_eq!(parent.create_thread(), Err(BrokerError::ResourceExhausted));
@@ -5071,7 +5084,7 @@ mod tests {
         parent.complete_start().unwrap();
         let (signals, _) = open_signals(&parent);
         let process_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let child = parent.with_pending_child(process_id, Arc::clone).unwrap();
@@ -5108,7 +5121,9 @@ mod tests {
         drop(child);
         assert!(!broker.pid_namespace.is_registered(process_id));
         // The pending slot is free again.
-        parent.allocate_child_process(None, false).unwrap();
+        parent
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
     }
 
     #[test]
@@ -5130,7 +5145,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let process_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         parent
@@ -5179,7 +5194,7 @@ mod tests {
         parent.complete_start().unwrap();
         let (signals, sink) = open_signals(&parent);
         let process_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let changes = lifecycle.changes.load(Ordering::Relaxed);
@@ -5245,7 +5260,7 @@ mod tests {
         };
 
         let process_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         assert_eq!(
@@ -5282,7 +5297,7 @@ mod tests {
         // A child cancelled or started without its connection drops it.
         for cancel in [true, false] {
             let process_id = parent
-                .allocate_child_process(None, false)
+                .allocate_child_process(AllocateChildRequest::default())
                 .unwrap()
                 .process_id;
             connect(process_id, 4).unwrap();
@@ -5330,7 +5345,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let process_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5415,7 +5430,7 @@ mod tests {
                 .unwrap();
             parent.complete_start().unwrap();
             let child = parent
-                .allocate_child_process(None, false)
+                .allocate_child_process(AllocateChildRequest::default())
                 .unwrap()
                 .process_id;
             (parent, child)
@@ -5476,7 +5491,9 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         parent.complete_start().unwrap();
-        let identity = parent.allocate_child_process(None, false).unwrap();
+        let identity = parent
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
 
         parent.handle_owner_death();
 
@@ -5500,7 +5517,7 @@ mod tests {
             .unwrap();
         parent.complete_start().unwrap();
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let child = broker
@@ -5547,7 +5564,9 @@ mod tests {
         );
 
         // A child that fails to start also releases them while its parent still holds it.
-        let identity = parent.allocate_child_process(None, false).unwrap();
+        let identity = parent
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         parent
             .duplicate_object_references_to_child(identity.process_id, &[first], &sink)
             .unwrap();
@@ -5963,7 +5982,7 @@ mod tests {
         process.complete_start().unwrap();
         let thread_id = process.create_thread().unwrap();
         let child_id = process
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let child = process.with_pending_child(child_id, Arc::clone).unwrap();
@@ -7089,7 +7108,9 @@ mod tests {
         root.set_child_exit_retention(true).unwrap();
 
         // A pending child that its creator cancels.
-        let identity = root.allocate_child_process(None, false).unwrap();
+        let identity = root
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let cancelled = root
             .with_pending_child(identity.process_id, Arc::clone)
             .unwrap();
@@ -7124,7 +7145,10 @@ mod tests {
         let broker = process_handle_broker();
         let root = started_root(&broker);
         let identity = root
-            .allocate_child_process(Some(PidNamespaceOptions::new(true, false)), false)
+            .allocate_child_process(AllocateChildRequest {
+                new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
+                ..AllocateChildRequest::default()
+            })
             .unwrap();
         let first = root.take_child_process(identity.process_id).unwrap();
         let other = child_of(&first);
@@ -7195,7 +7219,10 @@ mod tests {
         let target = child_of(&root);
         let (handle, _) = open_process_handle(&root, &target);
         let identity = root
-            .allocate_child_process(Some(PidNamespaceOptions::default()), false)
+            .allocate_child_process(AllocateChildRequest {
+                new_pid_namespace: Some(PidNamespaceOptions::default()),
+                ..AllocateChildRequest::default()
+            })
             .unwrap();
         let inherited = root
             .duplicate_object_references_to_child(

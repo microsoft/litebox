@@ -10,7 +10,6 @@ use core::ops::Range;
 
 use alloc::vec::Vec;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize, PageRange};
-use litebox::segment::SegmentError;
 use litebox::{
     platform::{
         PageManagementProvider, RawConstPointer,
@@ -21,7 +20,7 @@ use litebox::{
     },
     sync::{RawSyncPrimitivesProvider, RwLock, RwLockWriteGuard},
 };
-use litebox_broker_protocol::segment::SegmentId;
+use litebox_broker_protocol::segment::{SegmentAreas, SegmentId};
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 
 use crate::PAGE_SIZE;
@@ -31,8 +30,8 @@ use crate::{
     errno::Errno,
     vmem::{
         self, CreatePagesFlags, LinuxReservationStore, MappingError, PageFaultError,
-        SharedObjectMapping, SysvAreaChange, SysvPlacement, SysvPublish, VmFlags, Vmem,
-        VmemPageFaultHandler, VmemProtectError, VmemResetError, VmemUnmapError,
+        SharedObjectMapping, SysvAreaChange, SysvPublish, VmFlags, Vmem, VmemPageFaultHandler,
+        VmemProtectError, VmemResetError, VmemUnmapError,
     },
 };
 
@@ -72,9 +71,8 @@ where
     vmem: RwLock<Platform, Vmem<Platform, ALIGN>>,
 }
 
-/// Exclusive access to an address space, which reports how many areas of SysV segments the change
-/// added before it unlocks the address space, and how many it removed after, before the changing
-/// call returns.
+/// Exclusive access to an address space, which reports the areas of SysV segments the change added
+/// or removed.
 struct VmemUpdateGuard<'a, Platform, const ALIGN: usize>
 where
     Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
@@ -88,16 +86,14 @@ where
 #[derive(Default)]
 struct RemovedSysvAreas {
     publish: Option<SysvPublish>,
-    changes: Vec<SysvAreaChange>,
+    areas: Vec<SegmentAreas>,
 }
 
 impl Drop for RemovedSysvAreas {
     fn drop(&mut self) {
         if let Some(publish) = &self.publish {
-            for &change in &self.changes {
-                // The publisher reports its failures; the broker then counts too many areas,
-                // which it releases when this process ends.
-                let _ = publish(change);
+            for &areas in &self.areas {
+                publish(SysvAreaChange::Removed(areas));
             }
         }
     }
@@ -108,22 +104,18 @@ where
     Platform: RawSyncPrimitivesProvider + PageManagementProvider<ALIGN>,
 {
     fn drop(&mut self) {
-        let changes = self.vmem.take_sysv_changes();
+        let (added, removed) = self.vmem.take_sysv_changes();
         let Some(publish) = self.vmem.sysv_publish.clone() else {
             return;
         };
-        let (added, removed) = changes
-            .into_iter()
-            .partition::<Vec<_>, _>(|change| matches!(change, SysvAreaChange::Added(_)));
         // Added areas are reported while no other thread can see them, so that none can remove
-        // them, and report them removed, first. The publisher reports its failures; the broker
-        // then counts too few areas.
-        for change in added {
-            let _ = publish(change);
+        // them, and report them removed, first.
+        for areas in added {
+            publish(SysvAreaChange::Added(areas));
         }
         self.removed = RemovedSysvAreas {
             publish: Some(publish),
-            changes: removed,
+            areas: removed,
         };
     }
 }
@@ -185,17 +177,14 @@ where
         self.vmem.write().platform = platform;
     }
 
-    /// Sets how this address space reports `publish(change)`: how many areas of a SysV segment
-    /// one update added or removed. A native clone must set its own process's before changing
+    /// Sets how this address space reports `publish(change)`: the areas of a SysV segment one
+    /// update added or removed. A native clone must set its own process's before changing
     /// inherited mappings.
     ///
     /// Added areas are reported before the update unlocks this manager, so before any other
     /// thread can remove them; removed ones after, before the updating call returns. Every report
     /// is made before the call returns, so a thread paused outside such a call has none pending.
-    pub fn set_sysv_publisher(
-        &self,
-        publish: impl Fn(SysvAreaChange) -> Result<(), SegmentError> + Send + Sync + 'static,
-    ) {
+    pub fn set_sysv_publisher(&self, publish: impl Fn(SysvAreaChange) + Send + Sync + 'static) {
         self.lock_for_update().sysv_publish = Some(alloc::sync::Arc::new(publish));
     }
 
@@ -1239,14 +1228,8 @@ where
         if vmem.sysv_publish.is_none() {
             return Err(Errno::ENOSYS);
         }
-        let placement = SysvPlacement {
-            address: address_arg,
-            length,
-            flags,
-            permissions,
-        };
         // SAFETY: The caller excludes users of replaced mappings.
-        unsafe { vmem.attach_sysv(placement, mapping, id) }
+        unsafe { vmem.attach_sysv(address_arg, length, flags, permissions, mapping, id) }
             .map(UserPtrMut::from_platform_ptr::<Platform>)
             .map_err(|error| match error {
                 AllocationError::AddressInUse | AllocationError::AddressInUseByPlatform

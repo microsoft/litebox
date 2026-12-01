@@ -6,8 +6,8 @@
 use crate::{ShimPlatform, Task, UserPtrMut};
 use litebox::segment::{SegmentAttachment, SegmentError};
 use litebox_broker_protocol::segment::{
-    AttachSegmentRequest, GetSegmentRequest, SEGMENT_PAGE_SIZE, SegmentAreas, SegmentId,
-    SegmentInfo, SegmentStatus, SetSegmentRequest,
+    AttachSegmentRequest, GetSegmentRequest, SEGMENT_PAGE_SIZE, SegmentId, SegmentInfo,
+    SegmentStatus, SetSegmentRequest,
 };
 use litebox_common_linux::{
     IpcPerm, PAGE_SIZE, ProtFlags, ShmLimits, ShmMode, ShmUsage, ShmatFlags, ShmctlCmd,
@@ -114,57 +114,69 @@ impl<Platform: ShimPlatform> Task<Platform> {
         prot.set(ProtFlags::PROT_WRITE, writable);
         prot.set(ProtFlags::PROT_EXEC, executable);
         let litebox = &self.global.litebox;
-        if let SysvAddress::Free(addr) = address {
-            // Linux fails an attach over a mapping without recording it, so check before the
-            // broker counts the area. Should another thread map the range meanwhile, the attach
-            // fails after, and the segment shows it attached and detached.
-            let size = litebox.segment_status(id)?.size;
-            let len = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
-            if !self.global.mm.is_unmapped(addr, len) {
-                return Err(Errno::EINVAL);
+        let privileged = self.credentials.euid == 0;
+        if !privileged || matches!(address, SysvAddress::Free(_)) {
+            let status = litebox.segment_status(id)?;
+            if !privileged {
+                // Every segment shows its caller as its owner, so the owner's bits apply.
+                let mut wanted = 0o4;
+                if writable {
+                    wanted |= 0o2;
+                }
+                if executable {
+                    wanted |= 0o1;
+                }
+                if wanted & !(status.mode >> 6) != 0 {
+                    return Err(Errno::EACCES);
+                }
+            }
+            if let SysvAddress::Free(addr) = address {
+                // Linux fails an attach over a mapping without recording it, so check before the
+                // broker counts the area. Should another thread map the range meanwhile, the
+                // attach fails after, and the segment shows it attached and detached.
+                let len = usize::try_from(status.size).map_err(|_| Errno::EINVAL)?;
+                if !self.global.mm.is_unmapped(addr, len) {
+                    return Err(Errno::EINVAL);
+                }
             }
         }
-        let request = AttachSegmentRequest {
-            id,
-            writable,
-            executable,
-        };
-        let SegmentAttachment { object, size } = litebox
-            .attach_segment::<_, PAGE_SIZE>(self.global.platform, request)
+        let request = AttachSegmentRequest { id, writable };
+        litebox
+            .attach_segment::<_, PAGE_SIZE, _, _>(
+                self.global.platform,
+                request,
+                |SegmentAttachment { object, size }| {
+                    let len = usize::try_from(size)
+                        .ok()
+                        .and_then(|size| size.checked_next_multiple_of(PAGE_SIZE))
+                        .ok_or(Errno::ENOMEM)?;
+                    // SAFETY: This creates a guest VMA at an unmapped range or, with
+                    // `SHM_REMAP`, replaces guest VMAs as `MAP_FIXED` does. Host code does not
+                    // borrow from guest VMAs: guest pointer access uses fault-aware copies. Other
+                    // views of the backing object are independent mappings.
+                    let mapped = unsafe {
+                        self.global.mm.attach_sysv(
+                            address,
+                            len,
+                            prot,
+                            SharedObjectMapping {
+                                file: object,
+                                offset: 0,
+                            },
+                            id,
+                        )
+                    };
+                    if let SysvAddress::Replace(start) = address {
+                        self.clear_replaced_file_mappings(start, len, mapped.is_ok());
+                    }
+                    mapped
+                },
+            )
             .map_err(|error| match error {
                 // `shmat` reports any lack of resources as ENOMEM; ENOSPC is `shmget`'s.
-                SegmentError::NoSpace => Errno::ENOMEM,
+                SegmentError::NoSpace | SegmentError::Io => Errno::ENOMEM,
                 error => error.into(),
-            })?;
-        let attached = usize::try_from(size)
-            .map_err(|_| Errno::ENOMEM)
-            .and_then(|len| {
-                // SAFETY: This creates a guest VMA at an unmapped range or, with `SHM_REMAP`,
-                // replaces guest VMAs as `MAP_FIXED` does. Host code does not borrow from guest
-                // VMAs: guest pointer access uses fault-aware copies. Other views of the backing
-                // object are independent mappings.
-                unsafe {
-                    self.global.mm.attach_sysv(
-                        address,
-                        len,
-                        prot,
-                        SharedObjectMapping {
-                            file: object,
-                            offset: 0,
-                        },
-                        id,
-                    )
-                }
-            });
-        if attached.is_err() {
-            // The broker counted the area that could not be mapped.
-            let _ = litebox
-                .release_segment(SegmentAreas { id, count: 1 })
-                .inspect_err(|error| {
-                    litebox_util_log::warn!(error:?; "failed to release an unmapped segment area");
-                });
-        }
-        attached
+            })?
     }
 
     pub(crate) fn sys_shmdt(&self, addr: usize) -> Result<(), Errno> {

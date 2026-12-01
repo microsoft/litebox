@@ -345,6 +345,7 @@ mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use litebox_broker_protocol::process::AllocateChildRequest;
 
     use litebox_broker_protocol::process::{
         ChildSelector, CpuTime, PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit,
@@ -885,7 +886,11 @@ mod tests {
         new_pid_namespace: Option<PidNamespaceOptions>,
         sibling: bool,
     ) -> crate::Result<Arc<BrokerProcess>> {
-        let identity = process.allocate_child_process(new_pid_namespace, sibling)?;
+        let identity = process.allocate_child_process(AllocateChildRequest {
+            new_pid_namespace,
+            sibling,
+            ..AllocateChildRequest::default()
+        })?;
         process.take_child_process(identity.process_id)
     }
 
@@ -945,7 +950,10 @@ mod tests {
         let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
         let allocate = |new_pid_namespace| {
             let identity = root
-                .allocate_child_process(new_pid_namespace, false)
+                .allocate_child_process(AllocateChildRequest {
+                    new_pid_namespace,
+                    ..AllocateChildRequest::default()
+                })
                 .unwrap();
             let child = root.take_child_process(identity.process_id).unwrap();
             assert_eq!(identity.own_process_id, child.id());

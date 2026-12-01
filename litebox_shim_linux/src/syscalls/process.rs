@@ -1951,9 +1951,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // inherited. Only a native child inherits SysV attachments, and copy-based fork refuses
         // shared mappings, so a child with attachments always starts natively or not at all.
         //
-        // The broker counts exactly the areas this address space maps: every thread reports the
-        // areas it adds or removes before its call returns, and the other threads paused only
-        // where none is in a call.
+        // The broker counts the areas this address space maps: every thread reports the areas it
+        // adds or removes before its call returns, and the other threads paused only where none
+        // is in a call.
         let inherit_segments = self.global.mm.has_sysv_attachments();
         let child = self.allocate_child_process(relation, inherit_segments)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
@@ -2167,7 +2167,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if self.vfork.borrow().is_some() || !self.thread.process.has_default_alarm_state() {
             return Err(Errno::EAGAIN);
         }
-        // A vfork child execs a fresh image, so it gets no SysV attachments.
+        // A vfork child shares this address space, so it maps no SysV attachments of its own.
         let child = self.allocate_child_process(relation, false)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");

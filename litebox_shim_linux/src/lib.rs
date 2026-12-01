@@ -471,25 +471,25 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
     /// Build the shim.
     pub fn build(self) -> LinuxShim<Platform> {
         let litebox = Arc::new(self.litebox);
-        // The child's native clone inherits the VMAs but must report to its own broker
-        // connection. The publisher must not keep this LiteBox alive with the memory manager; once
-        // it is gone, the broker has released all of this process's attachments.
+        // The publisher must not keep this LiteBox alive with the memory manager; once it is
+        // gone, the broker has released all of this process's attachments.
         let segment_client = Arc::downgrade(&litebox);
         self.memory_manager.set_sysv_publisher(move |change| {
             let Some(litebox) = segment_client.upgrade() else {
-                return Ok(());
+                return;
             };
-            match change {
+            let reported = match change {
                 litebox_common_linux::vmem::SysvAreaChange::Added(areas) => {
                     litebox.retain_segment(areas)
                 }
                 litebox_common_linux::vmem::SysvAreaChange::Removed(areas) => {
                     litebox.release_segment(areas)
                 }
-            }
-            .inspect_err(|error| {
+            };
+            // The broker then counts too few areas, or too many until this process ends.
+            if let Err(error) = reported {
                 litebox_util_log::warn!(change:?, error:?; "failed to report shared segment areas");
-            })
+            }
         });
         let global = Arc::new(GlobalState {
             platform: self.platform,

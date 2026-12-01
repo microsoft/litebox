@@ -27,20 +27,6 @@ pub trait SharedObjectDelivery: Send + Sync {
     /// Fails with [`ErrorKind::Unsupported`] if this deployment cannot deliver `object` at all,
     /// which the runner sees as a file it cannot share.
     fn deliver(&self, object: &dyn SharedFileObject, writable: bool, end: u64) -> IoResult<u64>;
-
-    /// Delivers the backing object of a keyed shared segment, as [`Self::deliver`] does a
-    /// file's, for an attach that may execute it if `_executable` is set. A deployment whose
-    /// handles can carry that ceiling withholds the right to map the segment executable from
-    /// other attaches.
-    fn deliver_segment(
-        &self,
-        object: &dyn SharedFileObject,
-        writable: bool,
-        _executable: bool,
-        end: u64,
-    ) -> IoResult<u64> {
-        self.deliver(object, writable, end)
-    }
 }
 
 /// Returns this platform's provider of host shared memory, which holds the contents of shared
@@ -80,15 +66,12 @@ pub fn handle_shared_object_request<Delivery: SharedObjectDelivery>(
 ) -> Option<Result<BrokerResult, RequestFailure>> {
     match *operation {
         BrokerOperation::Segment(SegmentRequest::Attach(request)) => {
-            let result = litebox_broker_core::segment::attach(
-                process,
-                request,
-                |object, writable, executable, end| {
+            let result =
+                litebox_broker_core::segment::attach(process, request, |object, writable, end| {
                     delivery
-                        .deliver_segment(object, writable, executable, end)
+                        .deliver(object, writable, end)
                         .map_err(|error| report_delivery_failure(error).segment_error())
-                },
-            );
+                });
             Some(
                 result
                     .map(|attached| {
@@ -140,7 +123,6 @@ impl DeliveryFailure {
         }
     }
 
-    /// Unsupported delivery fails segment attaches.
     fn segment_error(self) -> SegmentError {
         match self {
             Self::Unsupported => SegmentError::Unavailable,

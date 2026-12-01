@@ -133,38 +133,46 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     }
 
     /// Attaches segment `request.id`, which counts one more area of it mapped
-    /// by this process, and takes its backing object from `platform`. If the
-    /// object cannot be taken, the area is released again.
-    pub fn attach_segment<Provider: SharedObjectProvider<ALIGN>, const ALIGN: usize>(
+    /// by this process, takes its backing object from `platform`, and maps it
+    /// with `map`. Unless `map` succeeds, the area is released again.
+    ///
+    /// Fails if the segment cannot be attached or its object taken; otherwise
+    /// returns what `map` returns.
+    pub fn attach_segment<Provider, const ALIGN: usize, T, E>(
         &self,
         platform: &Provider,
         request: AttachSegmentRequest,
-    ) -> Result<SegmentAttachment<Provider::SharedObject>, SegmentError> {
+        map: impl FnOnce(SegmentAttachment<Provider::SharedObject>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, SegmentError>
+    where
+        Provider: SharedObjectProvider<ALIGN>,
+    {
         let broker = self.segment_broker()?;
         let attached = segment_result(broker.attach_segment(request))?;
         // SAFETY: The broker delivered this handle to this process before answering; it is
         // taken only here.
-        match unsafe { SharedFileObject::take(platform, attached.mapping) } {
-            Ok(object) => Ok(SegmentAttachment {
+        let taken = unsafe { SharedFileObject::take(platform, attached.mapping) };
+        let mapped = taken.map(|object| {
+            map(SegmentAttachment {
                 object,
                 size: attached.size,
-            }),
-            Err(error) => {
-                self.release_segment(SegmentAreas {
-                    id: request.id,
-                    count: 1,
-                })
-                .unwrap_or_else(|error| {
-                    // The broker releases the area when this process ends.
-                    litebox_util_log::warn!(error:?; "failed to release an untaken segment");
-                });
-                Err(error.into())
+            })
+        });
+        if !matches!(mapped, Ok(Ok(_))) {
+            let areas = SegmentAreas {
+                id: request.id,
+                count: 1,
+            };
+            if let Err(error) = segment_result(broker.release_segment(areas)) {
+                // The broker releases the area when this process ends.
+                litebox_util_log::warn!(error:?; "failed to release an unmapped segment area");
             }
         }
+        Ok(mapped?)
     }
 
     /// Counts `areas.count` more areas of a segment this process already
-    /// maps, as splitting its areas adds them.
+    /// maps.
     pub fn retain_segment(&self, areas: SegmentAreas) -> Result<(), SegmentError> {
         segment_result(self.segment_broker()?.retain_segment(areas))
     }

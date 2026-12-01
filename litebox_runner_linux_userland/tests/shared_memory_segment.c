@@ -3,6 +3,7 @@
 
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,9 +24,13 @@ static int split_attachment(void) {
     char *data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
     struct shmid_ds ds;
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_dtime == 0);
     CHECK(munmap(data + page, page) == 0);
-    // Linux counts both surviving VMAs, even though shmdt removes them as one attachment.
-    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2);
+    // Linux counts both surviving VMAs, even though shmdt removes them as one attachment, and
+    // records unmapping the hole as a detach.
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 2 && ds.shm_dtime != 0);
+    // Only the address an attachment was mapped at detaches it.
+    CHECK(shmdt(data + 2 * page) == -1 && errno == EINVAL);
     pid_t pid = fork();
     CHECK(pid >= 0);
     if (pid == 0) {
@@ -33,6 +38,9 @@ static int split_attachment(void) {
         // Linux: splitting a VMA opens the new one as the splitting process (`shm_open`).
         CHECK(mprotect(data + 3 * page, page, PROT_READ) == 0);
         CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 5 && ds.shm_lpid == getpid());
+        // Restoring the permissions does not merge the split VMAs back.
+        CHECK(mprotect(data + 3 * page, page, PROT_READ | PROT_WRITE) == 0);
+        CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 5);
         _exit(0);
     }
     int status;
@@ -125,6 +133,8 @@ static int exec_and_remap(void) {
     memcpy(data, ret, sizeof(ret));
     __builtin___clear_cache((char *)code, (char *)code + sizeof(ret));
     ((void (*)(void))code)();
+    // Linux lets any attachment become executable, as SHM_EXEC only maps it so at once.
+    CHECK(mprotect(data, page, PROT_READ | PROT_EXEC) == 0);
 
     unsigned char *area = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -145,6 +155,48 @@ static int exec_and_remap(void) {
     CHECK(area[0] == 'a' && area[2 * page] == 'c');
     CHECK(munmap(area, 3 * page) == 0);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    return 0;
+}
+
+// Linux counts an attach only once it maps: one that cannot map, past the address space, leaves
+// the count as it was.
+static int unmappable_address(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    int id = shmget(IPC_PRIVATE, page, 0600);
+    CHECK(id >= 0);
+    void *far = (void *)((uintptr_t)1 << 62);
+    CHECK(shmat(id, far, 0) == (void *)-1 && errno == ENOMEM);
+    CHECK(shmat(id, far, SHM_REMAP) == (void *)-1 && errno == ENOMEM);
+    struct shmid_ds ds;
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    return 0;
+}
+
+static int owner_permissions_as_user(void) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    int id = shmget(IPC_PRIVATE, page, 0400);
+    CHECK(id >= 0);
+    CHECK(shmat(id, NULL, 0) == (void *)-1 && errno == EACCES);
+    CHECK(shmat(id, NULL, SHM_RDONLY | SHM_EXEC) == (void *)-1 && errno == EACCES);
+    char *data = shmat(id, NULL, SHM_RDONLY);
+    CHECK(data != (void *)-1 && shmdt(data) == 0);
+    CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    return 0;
+}
+
+// Linux checks an unprivileged attach's access against the owner's permission bits.
+static int owner_permissions(void) {
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        if (geteuid() == 0 && setresuid(65534, 65534, 65534) != 0) {
+            _exit(0); // cannot drop privileges here
+        }
+        _exit(owner_permissions_as_user());
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     return 0;
 }
 
@@ -169,6 +221,8 @@ int main(int argc, char **argv) {
     CHECK(detach_after_unmapping() == 0);
     CHECK(listing() == 0);
     CHECK(exec_and_remap() == 0);
+    CHECK(unmappable_address() == 0);
+    CHECK(owner_permissions() == 0);
     key_t key = getpid();
     int id = shmget(key, 123, IPC_CREAT | IPC_EXCL | 0600);
     CHECK(id >= 0);

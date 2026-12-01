@@ -142,8 +142,6 @@ wire_struct! {
         pub id: SegmentId,
         /// Whether the attachment may write.
         pub writable: bool,
-        /// Whether the attachment may execute.
-        pub executable: bool,
     }
 }
 

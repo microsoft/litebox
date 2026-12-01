@@ -309,19 +309,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
         );
         if let Some(start) = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED)) {
-            // The replaced file mappings no longer need patching, nor do those a failed
-            // replacement unmapped.
-            if mapped.is_ok()
-                || self
-                    .global
-                    .mm
-                    .overlapping(start..start.saturating_add(len))
-                    .is_empty()
-            {
-                self.clear_file_mappings_for_range(start, len);
-            }
+            self.clear_replaced_file_mappings(start, len, mapped.is_ok());
         }
         Ok(mapped?)
+    }
+
+    /// Forgets the patching of the file mappings that a replacing mapping of `len` bytes at
+    /// `start` replaced, or, if it failed (`!replaced`), unmapped.
+    pub(crate) fn clear_replaced_file_mappings(&self, start: usize, len: usize, replaced: bool) {
+        if replaced
+            || self
+                .global
+                .mm
+                .overlapping(start..start.saturating_add(len))
+                .is_empty()
+        {
+            self.clear_file_mappings_for_range(start, len);
+        }
     }
 
     /// Handle syscall `munmap`

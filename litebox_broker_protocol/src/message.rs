@@ -421,8 +421,7 @@ wire_enum! {
         /// Attach a segment, counting one more area of it, and deliver its
         /// backing object.
         Attach(AttachSegmentRequest),
-        /// Count more areas of a segment the caller already maps, as splitting
-        /// its areas adds them.
+        /// Count more areas of a segment the caller already maps.
         Retain(SegmentAreas),
         /// Stop counting areas of a segment the caller no longer maps.
         Release(SegmentAreas),

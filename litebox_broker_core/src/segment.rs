@@ -120,6 +120,9 @@ impl Drop for IdLease {
 
 /// A segment's share of its creator's job's and the broker's budgets,
 /// released when the segment is freed.
+// TODO: Runners keep delivered backing objects after their segment is freed and
+// this charge refunded, so the byte limits do not bound the host memory that a
+// misbehaving runner holds; bounding it needs a way to revoke deliveries.
 struct SegmentCharge {
     job_segments: Arc<AtomicUsize>,
     job_bytes: Arc<AtomicU64>,
@@ -195,13 +198,23 @@ impl Segment {
             .ok_or(SegmentError::NoSpace)
     }
 
-    /// Counts `count` more areas mapped by `process`, recording the time and
-    /// process of the attach.
+    /// Counts `count` more areas mapped by `process`.
     fn record_attach(&mut self, process: &BrokerProcess, count: u64) {
         self.status.attachments += count;
-        self.status.attach_time = process.core.timer_provider.current_time().as_secs();
+        self.status.attach_time = now(process);
         self.last_operator = Some(Arc::clone(&process.ids));
     }
+
+    /// Stops counting `count` areas that `process` no longer maps.
+    fn record_detach(&mut self, process: &BrokerProcess, count: u64) {
+        self.status.attachments -= count;
+        self.status.detach_time = now(process);
+        self.last_operator = Some(Arc::clone(&process.ids));
+    }
+}
+
+fn now(process: &BrokerProcess) -> u64 {
+    process.core.timer_provider.current_time().as_secs()
 }
 
 type Entry = Arc<Mutex<Segment>>;
@@ -258,6 +271,13 @@ impl Registry {
         self.segments.remove(&id);
         self.slots.remove(&slot);
     }
+
+    /// Frees segment `id` if it is removed and nothing maps or pins it.
+    fn prune(&mut self, id: SegmentId, segment: &Segment) {
+        if segment.ready_to_free() {
+            self.remove(id, segment.slot);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -273,10 +293,8 @@ impl SegmentRef {
         let mut registry = namespace.as_ref().map(|ns| ns.lock());
         let mut entry = self.entry.lock();
         update(&mut entry);
-        if entry.ready_to_free()
-            && let Some(registry) = &mut registry
-        {
-            registry.remove(self.id, entry.slot);
+        if let Some(registry) = &mut registry {
+            registry.prune(self.id, &entry);
         }
     }
 
@@ -292,11 +310,7 @@ impl SegmentRef {
     }
 
     fn record_detach(&self, process: &BrokerProcess, count: u64) {
-        self.update_and_prune(|entry| {
-            entry.status.attachments -= count;
-            entry.status.detach_time = process.core.timer_provider.current_time().as_secs();
-            entry.last_operator = Some(Arc::clone(&process.ids));
-        });
+        self.update_and_prune(|entry| entry.record_detach(process, count));
     }
 }
 
@@ -315,10 +329,25 @@ pub(crate) struct ProcessSegments {
     // unrelated segments in an otherwise dead namespace.
     namespace: Arc<Namespace>,
     attachments: BTreeMap<SegmentId, Attachment>,
+    /// Attaches delivering a backing object, each about to add one area.
+    attaching: u64,
     closed: bool,
 }
 
 impl ProcessSegments {
+    /// Fails with `NoSpace` unless the process may map `count` more areas,
+    /// besides those its attaches are delivering.
+    fn check_room(&self, limits: &BrokerCoreLimits, count: u64) -> SegmentResult<()> {
+        let areas = (self.attachments.values())
+            .map(|a| a.count)
+            .fold(self.attaching, u64::saturating_add);
+        if count <= limits.max_segment_areas_per_process.saturating_sub(areas) {
+            Ok(())
+        } else {
+            Err(SegmentError::NoSpace)
+        }
+    }
+
     /// Moves the process to a new, empty namespace. Its attachments live on.
     pub(crate) fn reset_namespace(&mut self) {
         self.namespace = Arc::default();
@@ -430,20 +459,19 @@ pub fn remove(process: &BrokerProcess, id: SegmentId) -> crate::Result<SegmentRe
 /// Attaches a segment, counting one more area of it mapped by `process`, and
 /// lends `process` its backing object.
 ///
-/// `deliver(object, writable, executable, length)` lends the object to this
-/// association only, attenuated to `writable`, and returns its delivery token.
-/// It runs without broker locks held, while the segment stays pinned. A failed
+/// `deliver(object, writable, length)` lends the object to this association
+/// only, attenuated to `writable`, and returns its delivery token. It runs
+/// without broker locks held, while the segment stays pinned. A failed
 /// delivery changes nothing.
 pub fn attach(
     process: &BrokerProcess,
     request: AttachSegmentRequest,
-    deliver: impl FnOnce(&dyn SharedFileObject, bool, bool, u64) -> SegmentResult<u64>,
+    deliver: impl FnOnce(&dyn SharedFileObject, bool, u64) -> SegmentResult<u64>,
 ) -> crate::Result<SegmentResult<AttachedSegment>> {
     finish(Caller::new(process).and_then(|caller| caller.attach(request, deliver)))
 }
 
-/// Counts `areas.count` more areas of a segment that `process` already maps,
-/// as splitting its areas adds them.
+/// Counts `areas.count` more areas of a segment that `process` already maps.
 pub fn retain(process: &BrokerProcess, areas: SegmentAreas) -> crate::Result<SegmentResult<()>> {
     finish(Caller::new(process).and_then(|caller| caller.retain(areas)))
 }
@@ -521,7 +549,7 @@ impl<'a> Caller<'a> {
     }
 
     fn now(&self) -> u64 {
-        self.process.core.timer_provider.current_time().as_secs()
+        now(self.process)
     }
 
     /// Fails with `AccessDenied` if the association may not change segments.
@@ -705,24 +733,49 @@ impl<'a> Caller<'a> {
         registry.keys.remove(&s.status.key);
         s.status.removed = true;
         s.status.key = 0;
-        if s.ready_to_free() {
-            registry.remove(id, s.slot);
-        }
+        registry.prune(id, &s);
         Ok(())
     }
 
     fn attach(
         &self,
         request: AttachSegmentRequest,
-        deliver: impl FnOnce(&dyn SharedFileObject, bool, bool, u64) -> SegmentResult<u64>,
+        deliver: impl FnOnce(&dyn SharedFileObject, bool, u64) -> SegmentResult<u64>,
     ) -> Outcome<AttachedSegment> {
-        let AttachSegmentRequest {
-            id,
-            writable,
-            executable,
-        } = request;
-        let namespace = self.namespace()?;
-        let (segment, backing, length, memory, size) = with_segment(&namespace, id, |entry, s| {
+        let id = request.id;
+        let namespace = {
+            let mut local = self.segments()?;
+            local.check_room(&self.process.core.limits, 1)?;
+            local.attaching += 1;
+            Arc::clone(&local.namespace)
+        };
+        let delivered = self.pin_and_deliver(&namespace, request, deliver);
+        let mut local = self.process.segments.lock();
+        local.attaching -= 1;
+        let (segment, attached) = delivered?;
+        if local.closed {
+            segment.end_delivery(self.process, false);
+            return Err(BrokerError::PeerClosed.into());
+        }
+        segment.end_delivery(self.process, true);
+        local
+            .attachments
+            .entry(id)
+            .or_insert(Attachment { segment, count: 0 })
+            .count += 1;
+        Ok(attached)
+    }
+
+    /// Pins segment `request.id` in `namespace` and delivers its backing
+    /// object, returning the segment still pinned.
+    fn pin_and_deliver(
+        &self,
+        namespace: &Arc<Namespace>,
+        request: AttachSegmentRequest,
+        deliver: impl FnOnce(&dyn SharedFileObject, bool, u64) -> SegmentResult<u64>,
+    ) -> Outcome<(SegmentRef, AttachedSegment)> {
+        let AttachSegmentRequest { id, writable } = request;
+        let (segment, backing, length, memory, size) = with_segment(namespace, id, |entry, s| {
             if writable {
                 self.require_write()?;
             }
@@ -730,7 +783,7 @@ impl<'a> Caller<'a> {
             s.delivering += 1;
             let segment = SegmentRef {
                 id,
-                namespace: Arc::downgrade(&namespace),
+                namespace: Arc::downgrade(namespace),
                 entry: Arc::clone(entry),
             };
             Ok((
@@ -742,41 +795,35 @@ impl<'a> Caller<'a> {
             ))
         })?;
         // Without broker locks: delivery calls into the host.
-        let token = match deliver(&*backing, writable, executable, length) {
-            Ok(token) => token,
+        match deliver(&*backing, writable, length) {
+            Ok(token) => Ok((
+                segment,
+                AttachedSegment {
+                    mapping: MapFileResponse {
+                        memory,
+                        token,
+                        writable,
+                    },
+                    size,
+                },
+            )),
             Err(error) => {
                 segment.end_delivery(self.process, false);
-                return Err(error.into());
+                Err(error.into())
             }
-        };
-        let mut local = match self.segments() {
-            Ok(local) => local,
-            Err(error) => {
-                segment.end_delivery(self.process, false);
-                return Err(error);
-            }
-        };
-        segment.end_delivery(self.process, true);
-        local
-            .attachments
-            .entry(id)
-            .or_insert(Attachment { segment, count: 0 })
-            .count += 1;
-        Ok(AttachedSegment {
-            mapping: MapFileResponse {
-                memory,
-                token,
-                writable,
-            },
-            size,
-        })
+        }
     }
 
     fn retain(&self, areas: SegmentAreas) -> Outcome<()> {
         let SegmentAreas { id, count } = areas;
         let mut local = self.segments()?;
-        let held = (local.attachments.get_mut(&id))
-            .filter(|_| count != 0)
+        if count == 0 || !local.attachments.contains_key(&id) {
+            return Err(SegmentError::InvalidArgument.into());
+        }
+        local.check_room(&self.process.core.limits, count)?;
+        let held = local
+            .attachments
+            .get_mut(&id)
             .ok_or(SegmentError::InvalidArgument)?;
         let mut s = held.segment.entry.lock();
         s.check_room(count)?;
@@ -880,12 +927,21 @@ mod tests {
         root
     }
 
-    fn new_child(parent: &BrokerProcess) -> Arc<BrokerProcess> {
-        let child_id = parent
-            .allocate_child_process(None, false)
+    /// Allocates a pending child, inheriting `parent`'s attachments if `inherit` is set.
+    fn allocate_child(parent: &BrokerProcess, inherit: bool) -> ProcessId {
+        parent
+            .allocate_child_process(AllocateChildRequest {
+                inherit_segment_attachments: inherit,
+                ..AllocateChildRequest::default()
+            })
             .unwrap()
-            .process_id;
-        let child = parent.take_child_process(child_id).unwrap();
+            .process_id
+    }
+
+    fn new_child(parent: &BrokerProcess, inherit: bool) -> Arc<BrokerProcess> {
+        let child = parent
+            .take_child_process(allocate_child(parent, inherit))
+            .unwrap();
         child.complete_start().unwrap();
         child
     }
@@ -928,12 +984,7 @@ mod tests {
         writable: bool,
         token: SegmentResult<u64>,
     ) -> SegmentResult<AttachedSegment> {
-        let request = AttachSegmentRequest {
-            id,
-            writable,
-            executable: false,
-        };
-        attach(p, request, |_, _, _, _| token).unwrap()
+        attach(p, AttachSegmentRequest { id, writable }, |_, _, _| token).unwrap()
     }
     fn attach_one(p: &BrokerProcess, id: SegmentId, writable: bool) -> AttachedSegment {
         attach_with(p, id, writable, Ok(871)).unwrap()
@@ -950,22 +1001,6 @@ mod tests {
     }
     fn release_areas(p: &BrokerProcess, id: SegmentId, count: u64) -> SegmentResult<()> {
         release(p, SegmentAreas { id, count }).unwrap()
-    }
-    /// Allocates a pending child that inherits `parent`'s attachments.
-    fn allocate_inheriting(parent: &BrokerProcess) -> ProcessId {
-        parent
-            .allocate_child(AllocateChildRequest {
-                inherit_segment_attachments: true,
-                ..AllocateChildRequest::default()
-            })
-            .unwrap()
-            .process_id
-    }
-    fn fork(parent: &BrokerProcess) -> Arc<BrokerProcess> {
-        let child_id = allocate_inheriting(parent);
-        let child = parent.take_child_process(child_id).unwrap();
-        child.complete_start().unwrap();
-        child
     }
 
     #[test]
@@ -991,7 +1026,7 @@ mod tests {
             Err(SegmentError::InvalidArgument)
         );
         // A child shares its creator's namespace until it moves to a new one.
-        let child = new_child(&parent);
+        let child = new_child(&parent, false);
         assert_eq!(lookup(&child, 91), Ok(id));
         new_namespace(&child, child.id()).unwrap();
         assert_eq!(
@@ -1155,7 +1190,7 @@ mod tests {
                 copy_mount_view: false,
             })
             .unwrap();
-        let child = new_child(&parent);
+        let child = new_child(&parent, false);
         // The parent is not in the child's PID namespace.
         assert_eq!(status_of(&child, id).creator_pid, 0);
         assert_eq!(status_of(&parent, id).creator_pid, parent.id().0);
@@ -1244,7 +1279,7 @@ mod tests {
         let attached = attach_one(&parent, id, true);
         assert_eq!(attached.size, 123);
         assert!(attached.mapping.writable);
-        let child = fork(&parent);
+        let child = new_child(&parent, true);
         let inherited = status_of(&parent, id);
         assert_eq!(inherited.attachments, 2);
         // Linux: fork's implicit attach runs as the parent (ipc/shm.c `shm_open`).
@@ -1279,23 +1314,22 @@ mod tests {
     fn attaches_deliver_their_access() {
         let Setup { root: p, .. } = setup();
         let id = create(&p, 11);
-        let delivered_access = |writable, executable| {
-            let request = AttachSegmentRequest {
-                id,
-                writable,
-                executable,
-            };
+        let delivered_access = |writable| {
             let mut delivered = None;
-            attach(&p, request, |_, writable, executable, _| {
-                delivered = Some((writable, executable));
-                Ok(1)
-            })
+            attach(
+                &p,
+                AttachSegmentRequest { id, writable },
+                |_, writable, _| {
+                    delivered = Some(writable);
+                    Ok(1)
+                },
+            )
             .unwrap()
             .unwrap();
             delivered
         };
-        assert_eq!(delivered_access(false, true), Some((false, true)));
-        assert_eq!(delivered_access(true, false), Some((true, false)));
+        assert_eq!(delivered_access(false), Some(false));
+        assert_eq!(delivered_access(true), Some(true));
     }
 
     #[test]
@@ -1326,9 +1360,8 @@ mod tests {
             let request = AttachSegmentRequest {
                 id,
                 writable: false,
-                executable: false,
             };
-            let result = attach(&p, request, |_, _, _, _| {
+            let result = attach(&p, request, |_, _, _| {
                 remove(&p, id).unwrap().unwrap();
                 assert!(status_of(&p, id).removed);
                 if delivered {
@@ -1345,6 +1378,44 @@ mod tests {
             }
             assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
         }
+    }
+
+    #[test]
+    fn closing_during_delivery_unpins_the_segment() {
+        let Setup { root: p, .. } = setup();
+        let q = new_child(&p, false);
+        let id = create(&p, 52);
+        let request = AttachSegmentRequest {
+            id,
+            writable: false,
+        };
+        let result = attach(&q, request, |_, _, _| {
+            q.segments.lock().close(&q);
+            Ok(1)
+        });
+        assert!(matches!(result, Err(BrokerError::PeerClosed)));
+        remove(&p, id).unwrap().unwrap();
+        assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
+    }
+
+    #[test]
+    fn a_process_maps_at_most_its_limit_of_areas() {
+        let Setup { root: p, .. } = setup_with(BrokerCoreLimits {
+            max_segment_areas_per_process: 3,
+            ..BrokerCoreLimits::DEFAULT
+        });
+        let id = create(&p, 62);
+        attach_one(&p, id, true);
+        assert_eq!(retain_areas(&p, id, 3), Err(SegmentError::NoSpace));
+        assert_eq!(retain_areas(&p, id, 2), Ok(()));
+        assert_eq!(retain_areas(&p, id, 1), Err(SegmentError::NoSpace));
+        assert_eq!(attach_with(&p, id, true, Ok(1)), Err(SegmentError::NoSpace));
+        // The limit is per process.
+        let other = new_child(&p, false);
+        attach_one(&other, id, true);
+        assert_eq!(release_areas(&p, id, 1), Ok(()));
+        attach_one(&p, id, true);
+        assert_eq!(status_of(&p, id).attachments, 4);
     }
 
     #[test]
@@ -1373,7 +1444,7 @@ mod tests {
         } = setup();
         let id = create(&parent, 71);
         attach_one(&parent, id, true);
-        let child = fork(&parent);
+        let child = new_child(&parent, true);
         tick(&clock);
         // Linux: a split opens a VMA as the splitting process (`shm_open`).
         assert_eq!(retain_areas(&child, id, 1), Ok(()));
@@ -1398,11 +1469,32 @@ mod tests {
         let id = create(&parent, 72);
         attach_one(&parent, id, true);
         retain_areas(&parent, id, 2).unwrap();
-        let plain = new_child(&parent);
+        let plain = new_child(&parent, false);
         assert_eq!(held_count(&plain, id), 0);
-        let forked = fork(&parent);
+        let forked = new_child(&parent, true);
         assert_eq!(held_count(&forked, id), 3);
         assert_eq!(status_of(&parent, id).attachments, 6);
+    }
+
+    #[test]
+    fn a_child_inherits_all_areas_or_none() {
+        let Setup { root: parent, .. } = setup_with(BrokerCoreLimits {
+            max_segment_areas_per_process: u64::MAX,
+            ..BrokerCoreLimits::DEFAULT
+        });
+        let first = create(&parent, 73);
+        let second = create(&parent, 74);
+        attach_one(&parent, first, true);
+        attach_one(&parent, second, true);
+        // The parent maps `u64::MAX` areas, which its child could not add to the second segment.
+        retain_areas(&parent, second, u64::MAX - 2).unwrap();
+        let inherited = parent.allocate_child_process(AllocateChildRequest {
+            inherit_segment_attachments: true,
+            ..AllocateChildRequest::default()
+        });
+        assert!(matches!(inherited, Err(BrokerError::ResourceExhausted)));
+        assert_eq!(status_of(&parent, first).attachments, 1);
+        assert_eq!(status_of(&parent, second).attachments, u64::MAX - 1);
     }
 
     #[test]
@@ -1410,7 +1502,7 @@ mod tests {
         let Setup { root: parent, .. } = setup();
         let id = create(&parent, 61);
         attach_one(&parent, id, true);
-        let child_id = allocate_inheriting(&parent);
+        let child_id = allocate_child(&parent, true);
         let child = parent.take_child_process(child_id).unwrap();
         assert_eq!(status_of(&parent, id).attachments, 2);
         parent.handle_owner_death();
@@ -1467,7 +1559,7 @@ mod tests {
             })
             .unwrap();
         let child_id = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let child = parent.take_child_process(child_id).unwrap();
