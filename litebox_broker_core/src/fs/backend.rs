@@ -279,6 +279,14 @@ pub trait Backend: Send + Sync + Any {
         None
     }
 
+    /// Whom `flock`s on `h` contend with, if not the holders of its (device, inode) pair: those
+    /// of the same key, which the backend makes unique, e.g., with the address of what it shares
+    /// with backends of other devices that reach the same files.
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    fn lock_key(&self, h: HandleRef<'_>) -> Option<(usize, u64)> {
+        None
+    }
+
     /// Readiness of an open file handle whose reads or writes can fail with `WouldBlock`, or
     /// `None` if they always make progress.
     #[expect(unused_variables, reason = "default body, non-underscored param names")]

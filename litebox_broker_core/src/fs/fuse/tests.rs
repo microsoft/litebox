@@ -17,9 +17,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use litebox_platform::buffer::RawBytes;
 
 use crate::fs::backend::Caller;
+use crate::fs::composer::Composer;
 use crate::fs::errors::{
-    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RmdirError,
-    SeekError, SymlinkError, TruncateError, UnlinkError, WalkError, WriteError,
+    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
+    RmdirError, SeekError, SymlinkError, TruncateError, UnlinkError, WalkError, WriteError,
 };
 use crate::fs::inode_allocator::{InodeAllocator, InodeAllocators};
 use crate::fs::resolver::{Resolver, ResolverEntry};
@@ -29,7 +30,7 @@ use crate::test_support::FaultingBuffer;
 
 use super::abi::{self, Opcode, Reader};
 use super::transport::{OUT_HEADER_SIZE, Reply, Transport, TransportError};
-use super::{Error, Fuse};
+use super::{Connection, Error, Fuse};
 
 /// The server enforces permissions as the host user it runs as, whatever the guest's.
 const USER: crate::fs::UserInfo = crate::fs::UserInfo {
@@ -920,12 +921,15 @@ fn connect_with(
     server: &Arc<Mutex<Server>>,
     allocator: InodeAllocator,
 ) -> Result<Fuse<TestPlatform, ServerTransport>, Error> {
-    let transport = ServerTransport {
+    Fuse::new(&Connection::new(transport(server))?, "/", allocator)
+}
+
+fn transport(server: &Arc<Mutex<Server>>) -> ServerTransport {
+    ServerTransport {
         server: Arc::clone(server),
         payload: alloc::vec![0; MAX_PAYLOAD_SIZE],
         reply: Vec::new(),
-    };
-    Fuse::new(transport, allocator)
+    }
 }
 
 struct Harness {
@@ -2121,5 +2125,89 @@ fn test_fuse_overlay_authorizes_logical_targets() {
     drop(fd);
     drop(fs);
     assert_eq!(std::fs::read(&file).unwrap(), b"server-owned data");
+    server.lock().unwrap().assert_clean();
+}
+
+/// Directories of one export, each its own backend on one connection: a device each, nothing above
+/// their roots, which stay above all else, and are named only while they exist; `flock`s of a file
+/// reached through two contend.
+#[test]
+fn test_fuse_directories_share_a_connection() {
+    let server = Server::shared(Config::default());
+    let host = |path: &str| server.lock().unwrap().export_dir.path().join(path);
+    for dir in ["a", "b/c"] {
+        std::fs::create_dir_all(host(dir)).unwrap();
+    }
+    for file in ["f", "a/f", "b/c/f", "b/g"] {
+        std::fs::write(host(file), file).unwrap();
+    }
+    let connection = Connection::new(transport(&server)).unwrap();
+    let allocators = InodeAllocators::new();
+    let at = |path| Fuse::new(&connection, path, allocators.next());
+    assert_err!(at("b/g"), Error::Remote(super::ENOTDIR));
+    assert_err!(at("b/x"), Error::Remote(super::ENOENT));
+    assert_err!(at("b/c/.."), Error::InvalidPathname);
+    assert_err!(at(""), Error::InvalidPathname);
+
+    let fs: FuseFs = Resolver::new(at("/b/c").unwrap());
+    let status = fs.file_status(USER, None, "/../f", true).unwrap();
+    assert_eq!(status.node_info.ino, ino(&host("b/c/f")));
+    // `d` keeps the root as its parent while the host moves `d` out and the root into it.
+    std::fs::create_dir(host("b/c/d")).unwrap();
+    let (root, d) = (open_dir(&fs, "/"), open_dir(&fs, "/d"));
+    std::fs::rename(host("b/c/d"), host("b/d")).unwrap();
+    std::fs::rename(host("b/c"), host("b/d/c")).unwrap();
+    assert_err!(
+        fs.open(USER, Some(d.anchor()), "c", OFlags::PATH, Mode::empty()),
+        OpenError::PathError(PathError::TooManySymlinks)
+    );
+    assert_eq!(fs.handle_path(Caller::default(), &root, &fs).unwrap(), "/");
+    std::fs::remove_file(host("b/d/c/f")).unwrap();
+    std::fs::remove_dir(host("b/d/c")).unwrap();
+    assert_err!(
+        fs.handle_path(Caller::default(), &root, &fs),
+        WalkError::PathError(PathError::NoSuchFileOrDirectory)
+    );
+    drop((root, d, fs));
+    std::fs::create_dir_all(host("b/c")).unwrap();
+    std::fs::write(host("b/c/f"), "").unwrap();
+
+    let fs = Composer::<TestPlatform>::builder()
+        .try_mount("/a", |allocator| Fuse::new(&connection, "a", allocator))
+        .unwrap()
+        .try_mount("/c", |allocator| Fuse::new(&connection, "b/c", allocator))
+        .unwrap()
+        .try_mount("/all", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let status = |path| fs.file_status(USER, None, path, true).unwrap().node_info;
+    let (a, c) = (status("/a/f"), status("/c/f"));
+    assert_eq!((a.ino, c.ino), (ino(&host("a/f")), ino(&host("b/c/f"))));
+    assert_ne!(a.dev, c.dev);
+    assert_eq!(status("/a").dev, a.dev);
+    assert_err!(
+        fs.rename(USER, None, "/a/f", None, "/c/f"),
+        RenameError::CrossDevice
+    );
+    assert_ne!(status("/all/b/c/f").dev, c.dev);
+    let exclusive = litebox_broker_protocol::fs::FileLockOperation::Exclusive;
+    let open = |path| {
+        fs.open(USER, None, path, OFlags::RDONLY, Mode::empty())
+            .unwrap()
+    };
+    let (first, second) = (open("/c/f"), open("/all/b/c/f"));
+    let (holder, other): (Arc<dyn Send + Sync>, Arc<dyn Send + Sync>) =
+        (Arc::new(()), Arc::new(()));
+    fs.lock(&first, Arc::downgrade(&holder), exclusive)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        fs.lock(&second, Arc::downgrade(&other), exclusive),
+        Err(crate::BrokerError::NonBlockingWouldBlock)
+    ));
+    drop((first, second, fs));
+    drop(connection);
     server.lock().unwrap().assert_clean();
 }

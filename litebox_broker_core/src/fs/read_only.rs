@@ -208,6 +208,10 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.terminal(h)
     }
 
+    fn lock_key(&self, h: HandleRef<'_>) -> Option<(usize, u64)> {
+        self.inner.lock_key(h)
+    }
+
     fn readiness_source(&self, h: &FileHandle) -> Option<Arc<dyn ReadinessSource>> {
         self.inner.readiness_source(h)
     }

@@ -11,10 +11,19 @@ use crate::{BrokerError, Result};
 
 pub(super) struct FlockTable<Platform: RawSyncPrimitivesProvider>(Mutex<Platform, Vec<Holder>>);
 
+/// Whom a lock contends with: holders of the same key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockKey {
+    /// A (device, inode) pair.
+    Node(u64, u64),
+    /// A backend's own (see [`Backend::lock_key`](super::backend::Backend::lock_key)).
+    Backend(usize, u64),
+}
+
 struct Holder {
-    // XXX: lock identity is per-broker (dev, ino); no host flock cooperation, Windows identity,
-    // or cross-allocator uniqueness.
-    node: (u64, u64),
+    // XXX: lock identity is per-broker; no host flock cooperation, Windows identity, or
+    // cross-allocator uniqueness.
+    node: LockKey,
     // Weak: lock lives as long as the open description; dead holders are pruned lazily.
     owner: Weak<dyn Send + Sync>,
     kind: FileLockOperation,
@@ -28,7 +37,7 @@ impl<Platform: RawSyncPrimitivesProvider> FlockTable<Platform> {
     pub(super) fn set(
         &self,
         owner: Weak<dyn Send + Sync>,
-        request: Option<((u64, u64), FileLockOperation)>,
+        request: Option<(LockKey, FileLockOperation)>,
     ) -> Result<bool> {
         let mut holders = self.0.lock();
         holders.retain(|holder| holder.owner.strong_count() != 0);

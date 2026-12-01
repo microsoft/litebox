@@ -1252,6 +1252,24 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         self.backend(h.mount_index).terminal(&h.handle)
     }
 
+    fn lock_key(&self, h: HandleRef<'_>) -> Option<(usize, u64)> {
+        match h {
+            HandleRef::File(h) => {
+                let h = h.get_typed::<Self>();
+                self.backend(h.mount_index)
+                    .lock_key(HandleRef::File(&h.handle))
+            }
+            HandleRef::Dir(h) => match &h.get_typed::<Self>().inner {
+                ComposerDirHandleInner::Virtual { .. } => None,
+                ComposerDirHandleInner::Mounted {
+                    mount_index,
+                    handle,
+                    ..
+                } => self.backend(*mount_index).lock_key(HandleRef::Dir(handle)),
+            },
+        }
+    }
+
     fn readiness_source(&self, h: &FileHandle) -> Option<Arc<dyn ReadinessSource>> {
         let h = h.get_typed::<Self>();
         self.backend(h.mount_index).readiness_source(&h.handle)
