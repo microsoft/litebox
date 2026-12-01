@@ -47,7 +47,9 @@ use litebox_broker_vm_kernel::Events;
 use litebox_broker_vm_kernel::share::Share;
 use litebox_broker_vm_kernel::stdio::Console;
 use litebox_hal::clock::Clock;
-use litebox_hal::devices::{self as hal, ConsoleDevice, FuseDevice, NetworkDevice, VsockDevice};
+use litebox_hal::devices::{
+    self as hal, ConsoleDevice, FuseDevice, NetworkDevice, Polled, VsockDevice,
+};
 use litebox_hal::interrupt::{LocalApic, SPURIOUS_VECTORS, StartupIpi};
 use litebox_hal::virtio::fs::Shared as FuseShared;
 use litebox_platform::buffer::RawBytes;
@@ -63,6 +65,7 @@ const SHARE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a share waiting for its server is polled, whether or not it
 /// interrupts (see [`FuseShare`]).
 const SHARE_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const SHARE_SPIN: Duration = Duration::from_micros(250);
 
 /// The local APIC's timer.
 const TIMER_VECTOR: u8 = 0x30;
@@ -268,6 +271,15 @@ impl Devices {
             shares.push(Share { path, transport });
         }
         shares
+    }
+
+    fn share_poll(&self) -> impl FnMut() -> bool {
+        let platform = self.platform;
+        let end = platform.now().checked_add(SHARE_SPIN);
+        move || {
+            cpu::relax();
+            end.is_some_and(|end| platform.now() < end)
+        }
     }
 
     /// Polls `done` until it has a result, for at most [`SHARE_TIMEOUT`]:
@@ -661,10 +673,15 @@ impl fuse::Transport for FuseShare {
         raw_bytes(buffer)
             .subrange(0..request.len())
             .copy_from_slice(request);
-        if !self.device.transmit(request.len(), payload, room) {
-            return Err(fuse::TransportError);
-        }
-        let len = self.wait(FuseDevice::receive)?;
+        let poll = self.devices.share_poll();
+        let len = match self
+            .device
+            .transmit_polled(request.len(), payload, room, poll, || ())
+        {
+            None => return Err(fuse::TransportError),
+            Some(Polled::Received(len)) => len,
+            Some(Polled::Waiting(())) => self.wait(FuseDevice::receive)?,
+        };
         // As much of the header as the device reports; the rest reads as
         // zeros, as the client expects.
         let mut header = [0; fuse::OUT_HEADER_SIZE];
