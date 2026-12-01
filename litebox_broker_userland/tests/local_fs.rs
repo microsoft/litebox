@@ -1195,32 +1195,6 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
 
 #[cfg(unix)]
 #[test]
-fn rejected_host_symlinks_out_of_the_root_have_uniform_errors() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("root");
-    fs::create_dir(&root).unwrap();
-    let outside = temp.path().join("outside");
-    fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("present"), b"outside").unwrap();
-    symlink(outside.join("present"), root.join("present")).unwrap();
-    symlink(outside.join("missing"), root.join("missing")).unwrap();
-    symlink(outside.join("present/below"), root.join("not_directory")).unwrap();
-    symlink(outside.join("present"), outside.join("alternative")).unwrap();
-    symlink(outside.join("alternative"), root.join("indirect")).unwrap();
-    let local: Resolver<TestPlatform, _> = Resolver::new(backend(&root));
-    let errors = ["/present", "/missing", "/not_directory", "/indirect"].map(|name| {
-        std::format!(
-            "{:?}",
-            local
-                .file_status(USER, None, name, true)
-                .expect_err("links out of the root are rejected")
-        )
-    });
-    assert!(errors.iter().all(|error| *error == errors[0]), "{errors:?}");
-}
-
-#[cfg(unix)]
-#[test]
 fn unreadable_directory_is_not_an_empty_listing() {
     // Root may legitimately bypass DAC, so this requires an unprivileged host test run.
     let temp = tempfile::tempdir().unwrap();

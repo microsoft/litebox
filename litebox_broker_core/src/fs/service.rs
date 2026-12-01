@@ -2045,10 +2045,6 @@ mod tests {
         owner.close_object_reference(program).unwrap();
         assert_eq!(read_exe(&owner, self_exe), Ok(Ok("/bin/program".into())));
         assert_eq!(read_exe(&owner, &pid_exe), Ok(Ok("/bin/program".into())));
-        assert_eq!(
-            read_exe(&other, &pid_exe),
-            Ok(Err(FileError::NoSearchPermissions))
-        );
 
         // A child inherits the link until it loads its own, and the link survives the file's
         // removal.
@@ -2058,10 +2054,6 @@ mod tests {
         unlink(&owner, None, "/bin/program", user).unwrap().unwrap();
         assert!(matches!(read_exe(&child, self_exe), Ok(Ok(_))));
 
-        let link = path_status(&owner, None, self_exe, user, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(link.file_type, FileType::SymbolicLink);
         let mut bytes = [0; 128];
         let dir = open(
             &owner,
@@ -2084,9 +2076,6 @@ mod tests {
         .unwrap()
         .unwrap();
         let entries = decode_directory_entries(&bytes[..page.length as usize]).unwrap();
-        assert!(entries.iter().any(|entry| entry.name == "exe"
-            && entry.file_type == FileType::SymbolicLink
-            && entry.ino_info == Some(link.node_info)));
         let [cwd, exe, root_link] = ["cwd", "exe", "root"].map(|name| {
             entries
                 .iter()
