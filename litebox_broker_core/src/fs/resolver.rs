@@ -11,6 +11,8 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use litebox_broker_protocol::fs::FileLockOperation;
+
+use super::flock::LockKey;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
@@ -1717,11 +1719,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     ) -> crate::Result<Result<(), FileStatusError>> {
         let request = match operation {
             FileLockOperation::Shared | FileLockOperation::Exclusive => {
-                let status = match self.handle_status(Caller::default(), entry) {
-                    Ok(status) => status,
-                    Err(error) => return Ok(Err(error)),
+                let key = match self.backend.lock_key(entry.handle.as_ref()) {
+                    Some((space, id)) => LockKey::Backend(space, id),
+                    None => match self.handle_status(Caller::default(), entry) {
+                        Ok(status) => LockKey::Node(status.node_info.dev, status.node_info.ino),
+                        Err(error) => return Ok(Err(error)),
+                    },
                 };
-                Some(((status.node_info.dev, status.node_info.ino), operation))
+                Some((key, operation))
             }
             FileLockOperation::Unlock => None,
         };

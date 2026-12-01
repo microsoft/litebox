@@ -10,7 +10,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use litebox_broker_core::fs::fuse::transport::Transport;
-use litebox_broker_core::fs::fuse::{self, Fuse};
+use litebox_broker_core::fs::fuse::{self, Connection, Fuse};
 use litebox_broker_core::fs::inode_allocator::InodeAllocator;
 use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_platform_vm_kernel::VmKernel;
@@ -42,5 +42,6 @@ pub(crate) fn connect(
     transport: Box<dyn Transport>,
     allocator: InodeAllocator,
 ) -> Result<ShareFs, fuse::Error> {
-    Ok(ReadOnly::new(Fuse::new(transport, allocator)?))
+    let connection = Connection::new(transport)?;
+    Ok(ReadOnly::new(Fuse::new(&connection, "/", allocator)?))
 }

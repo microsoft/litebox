@@ -52,9 +52,10 @@ pub mod transport;
 /// ([`PermissionCheck::ByBackend`]) and creates files as whoever runs it, and the guest makes no
 /// setuid or setgid files.
 ///
-/// Every file reports this backend's one device id with the server's inode number, so an export
+/// Every file reports this backend's one device id with the server's inode number, so a directory
 /// spanning several host file systems (submounts are not negotiated) may report the same (device,
-/// inode) pair, which also keys `flock`s, for distinct files: export those as separate shares.
+/// inode) pair, which also keys `flock`s, for distinct files: mount each as its own `Fuse`, which
+/// can share a [`Connection`].
 pub struct Fuse<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> {
     client: Arc<client::Client<Platform, T>>,
     root: Arc<Node<Platform, T>>,
@@ -77,24 +78,67 @@ enum Found<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> {
     Other(abi::EntryOut),
 }
 
-impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Platform, T> {
+/// A session with a FUSE server, which [`Fuse`]s of directories of its export can share.
+pub struct Connection<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport>(
+    Arc<client::Client<Platform, T>>,
+);
+
+impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Connection<Platform, T> {
     /// Negotiates the protocol with the server (`FUSE_INIT`).
+    pub fn new(transport: T) -> Result<Self, Error> {
+        Ok(Self(Arc::new(client::Client::new(transport)?)))
+    }
+}
+
+impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Platform, T> {
+    /// The directory at `path` in `connection`'s export, all of it for `/` (none for an empty
+    /// `path`), found by lookups of its names, which follow no symlinks; its `..` is itself.
     pub fn new(
-        transport: T,
+        connection: &Connection<Platform, T>,
+        path: &str,
         inode_allocator: super::inode_allocator::InodeAllocator,
     ) -> Result<Self, Error> {
-        let client = Arc::new(client::Client::new(transport)?);
-        Ok(Self {
-            root: Arc::new(Node {
-                id: abi::ROOT_ID,
-                lookups: AtomicU64::new(0),
-                file_type: abi::S_IFDIR,
+        if path.is_empty() {
+            return Err(Error::InvalidPathname);
+        }
+        let client = &connection.0;
+        let dirs = Arc::new(Mutex::new(BTreeMap::new()));
+        let mut root = Node {
+            id: abi::ROOT_ID,
+            lookups: AtomicU64::new(0),
+            file_type: abi::S_IFDIR,
+            parent: Mutex::new(None),
+            dirs: None,
+            client: Arc::clone(client),
+        };
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            if matches!(name, "." | "..") {
+                return Err(Error::InvalidPathname);
+            }
+            let entry = client.lookup(root.id, name)?;
+            // The directory above, forgotten as it is dropped.
+            root = Node {
+                id: entry.nodeid,
+                lookups: AtomicU64::new(1),
+                file_type: entry.attr.file_type(),
                 parent: Mutex::new(None),
-                dirs: None,
-                client: Arc::clone(&client),
-            }),
+                // Found again, as the host can move it, it is the same, above all others.
+                dirs: Some(Arc::clone(&dirs)),
+                client: Arc::clone(client),
+            };
+            if !entry.attr.is_dir() {
+                return Err(Error::Remote(ENOTDIR));
+            }
+        }
+        let client = Arc::clone(client);
+        let root = Arc::new(root);
+        if root.dirs.is_some() {
+            dirs.lock().insert(root.id, Arc::downgrade(&root));
+        }
+        Ok(Self {
+            root,
             namespace: Mutex::new(()),
-            dirs: Arc::new(Mutex::new(BTreeMap::new())),
+            dirs,
             client,
             device_id: inode_allocator.device_id(),
         })
@@ -305,14 +349,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
 /// Forgotten with its last reference.
 struct Node<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> {
     id: u64,
-    /// The server's count; zero for the root, which is never forgotten.
+    /// The server's count; zero for the export's root, which is never forgotten.
     lookups: AtomicU64,
     /// `S_IFMT` bits.
     file_type: u32,
     /// A directory's `..` (see the module's docs); none for the root and non-directories. Changes
     /// under the namespace lock.
     parent: Mutex<Platform, Option<Arc<Node<Platform, T>>>>,
-    /// A directory's table, which it leaves with its last reference; none for the root.
+    /// A directory's table, which it leaves with its last reference; none for the export's root.
     dirs: Option<Arc<Dirs<Platform, T>>>,
     client: Arc<client::Client<Platform, T>>,
 }
@@ -622,7 +666,7 @@ where
         if self.getattr(node, None)?.nlink == 0 {
             return Err(PathError::NoSuchFileOrDirectory.into());
         }
-        Ok(None)
+        Ok((node.id == self.root.id).then(Vec::new))
     }
 
     fn parent_dir(
@@ -801,6 +845,12 @@ where
         } else {
             SeekBehavior::PositionBased
         }
+    }
+
+    /// The server's node, of the connection, which backends of other devices may share.
+    fn lock_key(&self, h: HandleRef<'_>) -> Option<(usize, u64)> {
+        let (node, _) = Self::handle_parts(h);
+        Some((Arc::as_ptr(&self.client).addr(), node.id))
     }
 
     fn status(
