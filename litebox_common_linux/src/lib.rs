@@ -90,6 +90,19 @@ bitflags::bitflags! {
     }
 }
 
+bitflags::bitflags! {
+    /// `shmflg` argument to `shmat(2)`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShmatFlags: core::ffi::c_int {
+        const SHM_RDONLY = 0o10000;
+        const SHM_RND = 0o20000;
+        const SHM_REMAP = 0o40000;
+        const SHM_EXEC = 0o100000;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
 /// `cmd` argument to `shmctl(2)`, limited to the supported commands.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, IntEnum)]
@@ -3244,6 +3257,14 @@ pub enum SyscallRequest {
         size: usize,
         shmflg: ShmgetFlags,
     },
+    Shmat {
+        shmid: i32,
+        shmaddr: usize,
+        shmflg: ShmatFlags,
+    },
+    Shmdt {
+        shmaddr: usize,
+    },
     Shmctl {
         shmid: i32,
         cmd: ShmctlCmd,
@@ -3949,6 +3970,12 @@ impl SyscallRequest {
             Sysno::mprotect => sys_req!(Mprotect { addr:*, length, prot }),
             Sysno::munmap => sys_req!(Munmap { addr:*, length }),
             Sysno::shmget => sys_req!(Shmget { key, size, shmflg }),
+            Sysno::shmat => sys_req!(Shmat {
+                shmid,
+                shmaddr,
+                shmflg
+            }),
+            Sysno::shmdt => sys_req!(Shmdt { shmaddr }),
             Sysno::shmctl => sys_req!(Shmctl { shmid, cmd:?, buf:* }),
             Sysno::brk => sys_req!(Brk { addr:* }),
             Sysno::mremap => sys_req!(Mremap { old_addr:*, old_size, new_size, flags, new_addr }),
@@ -5063,6 +5090,7 @@ reinterpret_truncated_from_usize_for! {
         TimerFlags,
         StatxMask,
         ShmgetFlags,
+        ShmatFlags,
     ],
 }
 

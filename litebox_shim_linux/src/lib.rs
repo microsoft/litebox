@@ -471,6 +471,26 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
     /// Build the shim.
     pub fn build(self) -> LinuxShim<Platform> {
         let litebox = Arc::new(self.litebox);
+        // The child's native clone inherits the VMAs but must report to its own broker
+        // connection. The publisher must not keep this LiteBox alive with the memory manager; once
+        // it is gone, the broker has released all of this process's attachments.
+        let segment_client = Arc::downgrade(&litebox);
+        self.memory_manager.set_sysv_publisher(move |change| {
+            let Some(litebox) = segment_client.upgrade() else {
+                return Ok(());
+            };
+            match change {
+                litebox_common_linux::vmem::SysvAreaChange::Added(areas) => {
+                    litebox.retain_segment(areas)
+                }
+                litebox_common_linux::vmem::SysvAreaChange::Removed(areas) => {
+                    litebox.release_segment(areas)
+                }
+            }
+            .inspect_err(|error| {
+                litebox_util_log::warn!(change:?, error:?; "failed to report shared segment areas");
+            })
+        });
         let global = Arc::new(GlobalState {
             platform: self.platform,
             mm: self.memory_manager,
@@ -976,6 +996,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getsid { .. }
                     | SyscallRequest::Unshare { .. }
                     | SyscallRequest::Shmget { .. }
+                    | SyscallRequest::Shmat { .. }
+                    | SyscallRequest::Shmdt { .. }
                     | SyscallRequest::Shmctl { .. }
                     | SyscallRequest::Uname { .. }
                     | SyscallRequest::Sethostname { .. }
@@ -1261,6 +1283,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .map(|ptr| ptr.as_usize()),
             SyscallRequest::Munmap { addr, length } => syscall!(sys_munmap(addr, length)),
             SyscallRequest::Shmget { key, size, shmflg } => syscall!(sys_shmget(key, size, shmflg)),
+            SyscallRequest::Shmat {
+                shmid,
+                shmaddr,
+                shmflg,
+            } => self
+                .sys_shmat(shmid, shmaddr, shmflg)
+                .map(|ptr| ptr.as_usize()),
+            SyscallRequest::Shmdt { shmaddr } => syscall!(sys_shmdt(shmaddr)),
             SyscallRequest::Shmctl { shmid, cmd, buf } => syscall!(sys_shmctl(shmid, cmd, buf)),
             SyscallRequest::Brk { addr } => self.sys_brk(addr),
             SyscallRequest::Readv { fd, iovec, iovcnt } => self.sys_readv(fd, iovec, iovcnt),

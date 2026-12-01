@@ -1028,8 +1028,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })
     }
 
-    /// Allocates a pending child of this process, as `relation` describes.
-    fn allocate_child_process(&self, relation: ChildRelation) -> Result<PendingChild, Errno> {
+    /// Allocates a pending child of this process, as `relation` describes. With
+    /// `inherit_segment_attachments`, the child, which inherits this address space, starts with
+    /// this process's SysV attachments.
+    fn allocate_child_process(
+        &self,
+        relation: ChildRelation,
+        inherit_segment_attachments: bool,
+    ) -> Result<PendingChild, Errno> {
         let child = self
             .global
             .litebox
@@ -1038,7 +1044,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .new_pid_namespace
                     .then_some(PidNamespaceOptions::INIT),
                 sibling: relation.sibling,
-                inherit_segment_attachments: false,
+                inherit_segment_attachments,
             })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`
@@ -1941,8 +1947,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         startup.encode().map_err(|_| Errno::ENOMEM)?;
 
-        // Dropping the pending child on failure discards it.
-        let child = self.allocate_child_process(relation)?;
+        // Dropping the pending child on failure discards it, releasing any attachments it
+        // inherited. Only a native child inherits SysV attachments, and copy-based fork refuses
+        // shared mappings, so a child with attachments always starts natively or not at all.
+        //
+        // The broker counts exactly the areas this address space maps: every thread reports the
+        // areas it adds or removes before its call returns, and the other threads paused only
+        // where none is in a call.
+        let inherit_segments = self.global.mm.has_sysv_attachments();
+        let child = self.allocate_child_process(relation, inherit_segments)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         // Like Linux, the pidfd is installed after the child's descriptors are copied. The other
@@ -2154,7 +2167,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if self.vfork.borrow().is_some() || !self.thread.process.has_default_alarm_state() {
             return Err(Errno::EAGAIN);
         }
-        let child = self.allocate_child_process(relation)?;
+        // A vfork child execs a fresh image, so it gets no SysV attachments.
+        let child = self.allocate_child_process(relation, false)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         let child_own_pid =
