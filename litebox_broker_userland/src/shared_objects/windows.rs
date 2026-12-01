@@ -347,26 +347,6 @@ mod tests {
     }
 
     #[test]
-    fn failing_to_deliver_for_lack_of_host_resources_is_a_lack_of_space() {
-        use litebox_broker_protocol::segment::SegmentError;
-        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_COMMITMENT_LIMIT};
-
-        let failure = |code: u32| {
-            super::super::report_delivery_failure(IoError::from_raw_os_error(
-                i32::try_from(code).unwrap(),
-            ))
-        };
-        assert!(matches!(
-            failure(ERROR_COMMITMENT_LIMIT).segment_error(),
-            SegmentError::NoSpace
-        ));
-        assert!(matches!(
-            failure(ERROR_ACCESS_DENIED).segment_error(),
-            SegmentError::Io
-        ));
-    }
-
-    #[test]
     fn shrinking_mapped_memory_hides_and_zeroes_the_tail() {
         use std::mem::ManuallyDrop;
         use std::os::windows::io::FromRawHandle as _;

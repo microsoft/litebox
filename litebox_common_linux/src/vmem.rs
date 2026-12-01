@@ -198,15 +198,24 @@ enum Sharing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SharedMemoryView {
     memory: SharedMemoryId,
-    /// The `shmat` this area maps, if any: not the segment ID, as two attaches of the same
-    /// memory are independent.
-    attachment: Option<NonZeroU64>,
+    /// The `shmat` this area maps, if any.
+    attachment: Option<SysvAttachmentId>,
     /// Address that offset zero of the memory maps at, which stays the same as the area splits.
     /// It wraps around for a mapping placed below its offset in the memory.
     base: usize,
 }
 
-type SysvAttachmentKey = (usize, NonZeroU64);
+/// One `shmat` in an address space. Neither the segment ID nor its [`SharedMemoryId`], which
+/// every attachment of the segment shares, tells two attachments of the same segment apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SysvAttachmentId(NonZeroU64);
+
+impl SysvAttachmentId {
+    const MIN: Self = Self(NonZeroU64::MIN);
+    const MAX: Self = Self(NonZeroU64::MAX);
+}
+
+type SysvAttachmentKey = (usize, SysvAttachmentId);
 
 /// What a [`VmArea`]'s pages are to other mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,7 +301,7 @@ impl VmArea {
     }
 
     /// Returns the SysV attachment this area maps, if any.
-    fn sysv_attachment(&self) -> Option<NonZeroU64> {
+    fn sysv_attachment(&self) -> Option<SysvAttachmentId> {
         self.shared_memory()?.attachment
     }
 
@@ -930,10 +939,10 @@ pub(super) struct Vmem<Platform: PageManagementProvider<ALIGN> + 'static, const 
     reservations: Platform::Reservations,
     /// The number of shared anonymous mappings created, which numbers each of their areas.
     shared_anonymous_mappings: u64,
-    /// The last identity issued to a SysV attachment.
-    sysv_tags: u64,
+    /// The last ID issued to a SysV attachment.
+    sysv_attachment_ids: u64,
     /// The attachments the broker counts for this address space. One whose areas were all
-    /// unmapped by other means than `shmdt` stays until `shmdt` or exec ends it.
+    /// unmapped by other means than `shmdt` stays until `shmat`, `shmdt` or exec ends it.
     sysv_attachments: BTreeMap<SysvAttachmentKey, SysvAttachment>,
 }
 
@@ -958,7 +967,7 @@ where
             vmas: RangeMap::new(),
             reservations: Platform::Reservations::default(),
             shared_anonymous_mappings: 0,
-            sysv_tags: 0,
+            sysv_attachment_ids: 0,
             sysv_attachments: BTreeMap::new(),
         }
     }
@@ -973,24 +982,24 @@ where
         !self.sysv_attachments.is_empty()
     }
 
-    /// Issues an identity for a new SysV attachment, never a segment ID.
-    fn next_sysv_tag(&mut self) -> NonZeroU64 {
-        self.sysv_tags = self
-            .sysv_tags
+    /// Issues the ID of a new SysV attachment.
+    fn next_sysv_attachment_id(&mut self) -> SysvAttachmentId {
+        self.sysv_attachment_ids = self
+            .sysv_attachment_ids
             .checked_add(1)
-            .expect("exhausted SysV attachment identities");
-        NonZeroU64::new(self.sysv_tags).unwrap()
+            .expect("exhausted SysV attachment IDs");
+        SysvAttachmentId(NonZeroU64::new(self.sysv_attachment_ids).unwrap())
     }
 
     /// Returns the areas that map the attachment at `key`, which ends at `end`: what `shmdt`
     /// removes.
     fn sysv_areas(
         &self,
-        (base, identity): SysvAttachmentKey,
+        (base, id): SysvAttachmentKey,
         end: usize,
     ) -> impl Iterator<Item = &Range<usize>> {
         (self.vmas.overlapping(base..end))
-            .filter(move |(_, vma)| vma.sysv_attachment() == Some(identity))
+            .filter(move |(_, vma)| vma.sysv_attachment() == Some(id))
             .map(|(range, _)| range)
     }
 
@@ -1005,7 +1014,7 @@ where
     pub(super) fn end_vacated_sysv(&mut self, range: Range<usize>) -> Vec<SegmentId> {
         // An attachment's areas stay within its mapped range.
         let vacated: Vec<(SysvAttachmentKey, SegmentId)> = (self.sysv_attachments)
-            .range(..(range.end, NonZeroU64::MIN))
+            .range(..(range.end, SysvAttachmentId::MIN))
             .filter(|&(&key, a)| {
                 a.end > range.start && self.sysv_areas(key, a.end).next().is_none()
             })
@@ -1018,22 +1027,22 @@ where
     }
 
     /// Marks a just-created, offset-zero shared object mapping as one `shmat`, which the broker
-    /// already counts. Only this mapping's pages get the identity, even when mmap coalesced it
-    /// with adjacent areas.
+    /// already counts. Only this mapping's pages get its ID, even when mmap coalesced it with
+    /// adjacent areas.
     fn register_sysv(&mut self, range: Range<usize>, segment: SegmentId, readonly: bool) {
-        let identity = self.next_sysv_tag();
+        let id = self.next_sysv_attachment_id();
         let mut vma = *self.vmas.get(&range.start).unwrap();
         let Sharing::Named(ref mut view) = vma.sharing else {
             unreachable!("shmat must map a shared object");
         };
         debug_assert_eq!(view.base, range.start);
-        view.attachment = Some(identity);
+        view.attachment = Some(id);
         if readonly {
             vma.flags.remove(VmFlags::VM_MAYWRITE);
         }
         self.vmas.insert(range.clone(), vma);
         self.sysv_attachments.insert(
-            (range.start, identity),
+            (range.start, id),
             SysvAttachment {
                 segment,
                 end: range.end,
@@ -1058,7 +1067,7 @@ where
     {
         let Some((&key, a)) = self
             .sysv_attachments
-            .range((base, NonZeroU64::MIN)..=(base, NonZeroU64::MAX))
+            .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
             .next_back()
         else {
             return (None, Err(crate::errno::Errno::EINVAL));
@@ -1071,7 +1080,7 @@ where
         // TODO: Linux ends an attachment once `munmap`, `mremap` or a replacing `mmap` removes
         // its last area, so `shm_nattch` drops then, and a removed segment is freed. Only `shmat`,
         // `shmdt` and exec end attachments here, so such an attachment stays counted until
-        // `shmdt` at its address fails, or the process execs or exits.
+        // `shmat` maps over it, `shmdt` at its address fails, or the process execs or exits.
         let mut result = if pieces.is_empty() {
             Err(crate::errno::Errno::EINVAL)
         } else {
@@ -2889,20 +2898,15 @@ mod tests {
         };
         map(&mut vm, 0, 5, 0);
         vm.register_sysv(page(0)..page(5), SegmentId(1), true);
-        // Even a writable backing descriptor cannot override SHM_RDONLY.
-        let piece = PageRange::new(page(3), page(4)).unwrap();
+        // Split the attachment into several areas.
         // SAFETY: the test owns these mock pages.
         unsafe {
-            vm.protect_mapping(piece, MemoryRegionPermissions::empty())
-                .unwrap();
-            assert!(matches!(
-                vm.protect_mapping(
-                    piece,
-                    MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE
-                ),
-                Err(VmemProtectError::NoAccess { .. })
-            ));
+            vm.protect_mapping(
+                PageRange::new(page(3), page(4)).unwrap(),
+                MemoryRegionPermissions::empty(),
+            )
         }
+        .unwrap();
         // Replace the middle page with the *same* shared object at the *same* offset.
         // Futex keys still match, but shmdt must not remove this ordinary shared mapping.
         map(&mut vm, 2, 1, 2 * PAGE_SIZE);

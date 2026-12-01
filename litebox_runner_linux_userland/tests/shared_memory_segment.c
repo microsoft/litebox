@@ -69,7 +69,16 @@ static int detach_after_unmapping(void) {
     CHECK(shmdt(data) == -1 && errno == EINVAL);
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
     CHECK(munmap(data, page) == 0);
-    CHECK(shmctl(id, 99, &ds) == -1 && errno == EINVAL);
+
+    // An attachment that munmap removed entirely is not counted once another takes its place.
+    data = shmat(id, NULL, 0);
+    CHECK(data != (void *)-1);
+    CHECK(munmap(data, 2 * page) == 0);
+    CHECK(shmat(id, data, 0) == data);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+    CHECK(shmdt(data) == 0);
+    CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_nattch == 0);
+    CHECK(shmdt(data) == -1 && errno == EINVAL);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     return 0;
 }
@@ -101,6 +110,7 @@ static int listing(void) {
     ds.shm_perm.mode = 0;
     CHECK(shmctl(id, IPC_SET, &ds) == 0);
     CHECK(shmctl(index, SHM_STAT_ANY, &ds) == id && (ds.shm_perm.mode & 0777) == 0);
+    CHECK(shmctl(id, 99, &ds) == -1 && errno == EINVAL);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
     CHECK(shmctl(index, SHM_STAT_ANY, &ds) == -1 && errno == EINVAL);
     return 0;

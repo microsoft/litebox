@@ -52,17 +52,6 @@ impl MmapPlacement {
     };
 }
 
-/// Where [`VmemManager::attach_sysv`] places a SysV attachment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SysvAddress {
-    /// Any free range.
-    Any,
-    /// Exactly this address, which must be free.
-    Free(usize),
-    /// Exactly this address, replacing whatever maps it.
-    Replace(usize),
-}
-
 /// A page manager to support `mmap`, `munmap`, and etc.
 pub struct VmemManager<Platform, const ALIGN: usize>
 where
@@ -1098,21 +1087,24 @@ where
         })
     }
 
-    /// Maps one SysV attachment of segment `id`, which the broker already counts,
-    /// `len` bytes rounded up to pages, with `prot`, placed at `address`.
+    /// Maps one SysV attachment of segment `id`, which the broker already counts, as a
+    /// `MAP_SHARED` mapping of `len` bytes rounded up to pages, placed as `suggested_addr` and
+    /// `flags` request with Linux `mmap` semantics, except that a `MAP_FIXED_NOREPLACE`
+    /// collision fails with `EINVAL`, as `shmat` does.
     ///
-    /// With [`SysvAddress::Replace`], also returns, even on failure, the segments of the
-    /// attachments it replaced, one per attachment.
+    /// Also ends, and returns the segments of, the attachments left with no areas where it maps,
+    /// one per attachment: those it replaced, even if it failed, and those whose areas other
+    /// mappings had removed.
     ///
     /// # Safety
     ///
-    /// With [`SysvAddress::Replace`], the caller must ensure the replaced mappings are not in use,
-    /// as for `MAP_FIXED`.
+    /// With `MAP_FIXED`, the caller must ensure the replaced mappings are not in use.
     pub unsafe fn attach_sysv(
         &self,
-        address: SysvAddress,
+        suggested_addr: Option<usize>,
         len: usize,
         prot: ProtFlags,
+        flags: MapFlags,
         mapping: SharedObjectMapping<
             litebox::platform::page_mgmt::SharedObjectOf<Platform, PAGE_SIZE>,
         >,
@@ -1127,16 +1119,11 @@ where
         else {
             return (Err(Errno::EINVAL), Vec::new());
         };
-        let (addr, flags) = match address {
-            SysvAddress::Any => (None, MapFlags::MAP_SHARED),
-            SysvAddress::Free(addr) => (
-                Some(addr),
-                MapFlags::MAP_SHARED | MapFlags::MAP_FIXED_NOREPLACE,
-            ),
-            SysvAddress::Replace(addr) => (Some(addr), MapFlags::MAP_SHARED | MapFlags::MAP_FIXED),
-        };
+        let no_replace = flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
+        let replace = flags.contains(MapFlags::MAP_FIXED) && !no_replace;
+        let shared = flags | MapFlags::MAP_SHARED;
         let (flags, address_arg, length, permissions) =
-            match Self::mmap_arguments(addr, len, prot, flags, &MmapPlacement::GUEST) {
+            match Self::mmap_arguments(suggested_addr, len, prot, shared, &MmapPlacement::GUEST) {
                 Ok(arguments) => arguments,
                 Err(error) => return (Err(error.into()), Vec::new()),
             };
@@ -1147,18 +1134,21 @@ where
                 .map(UserPtrMut::from_platform_ptr::<Platform>)
                 .map_err(|error| match error {
                     AllocationError::AddressInUse | AllocationError::AddressInUseByPlatform
-                        if matches!(address, SysvAddress::Free(_)) =>
+                        if no_replace =>
                     {
                         Errno::EINVAL
                     }
                     AllocationError::UnsupportedByPlatform => Errno::ENOSYS,
                     error => error.into(),
                 });
-        let replaced = match address {
-            SysvAddress::Replace(addr) => vmem.end_vacated_sysv(addr..addr.saturating_add(len)),
-            SysvAddress::Any | SysvAddress::Free(_) => Vec::new(),
+        let mapped = match &attached {
+            Ok(ptr) => Some(ptr.as_usize()),
+            Err(_) => suggested_addr.filter(|_| replace),
         };
-        (attached, replaced)
+        let vacated = mapped.map_or_else(Vec::new, |addr| {
+            vmem.end_vacated_sysv(addr..addr.saturating_add(len))
+        });
+        (attached, vacated)
     }
 
     /// Detaches the remaining pages of a SysV attachment originally placed at `base`. Returns

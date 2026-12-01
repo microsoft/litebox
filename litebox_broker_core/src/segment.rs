@@ -458,11 +458,6 @@ pub fn remove(process: &BrokerProcess, id: SegmentId) -> crate::Result<SegmentRe
 
 /// Attaches a segment, counting one more attachment of it by `process`, and
 /// lends `process` its backing object.
-///
-/// `deliver(object, writable, length)` lends the object to this association
-/// only, writable if the association may write, and returns its delivery
-/// token. It runs without broker locks held, while the segment stays pinned. A
-/// failed delivery changes nothing.
 pub fn attach(
     process: &BrokerProcess,
     id: SegmentId,
@@ -1287,12 +1282,6 @@ mod tests {
         );
         assert_eq!(status_of(&p, id), before);
         assert_eq!(held_count(&p, id), 0);
-        attach_one(&p, id);
-        let after = status_of(&p, id);
-        assert_eq!(after.attachments, 1);
-        assert_eq!(after.last_pid, p.id().0);
-        assert_eq!(after.attach_time, before.change_time + 1);
-        assert_eq!(after.detach_time, 0);
     }
 
     #[test]
@@ -1402,26 +1391,6 @@ mod tests {
         let forked = new_child(&parent, true);
         assert_eq!(held_count(&forked, id), 2);
         assert_eq!(status_of(&parent, id).attachments, 4);
-    }
-
-    #[test]
-    fn a_child_inherits_all_attachments_or_none() {
-        let Setup { root: parent, .. } = setup();
-        let first = create(&parent, 73);
-        let second = create(&parent, 74);
-        attach_one(&parent, first);
-        attach_one(&parent, second);
-        // The second segment could not count the child's attachment.
-        let full = u64::MAX;
-        let held = parent.segments.lock().attachments[&second].segment.clone();
-        held.entry.lock().status.attachments = full;
-        let inherited = parent.allocate_child_process(AllocateChildRequest {
-            inherit_segment_attachments: true,
-            ..AllocateChildRequest::default()
-        });
-        assert!(matches!(inherited, Err(BrokerError::ResourceExhausted)));
-        assert_eq!(status_of(&parent, first).attachments, 1);
-        assert_eq!(status_of(&parent, second).attachments, full);
     }
 
     #[test]

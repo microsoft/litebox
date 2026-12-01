@@ -5,12 +5,13 @@
 
 use crate::{ShimPlatform, Task, UserPtrMut};
 use litebox::segment::{SegmentAttachment, SegmentError};
+use litebox_broker_protocol::fs::FileMode;
 use litebox_broker_protocol::segment::{
     GetSegmentRequest, SEGMENT_PAGE_SIZE, SegmentId, SegmentInfo, SegmentStatus, SetSegmentRequest,
 };
 use litebox_common_linux::{
-    IpcPerm, PAGE_SIZE, ProtFlags, ShmLimits, ShmMode, ShmUsage, ShmatFlags, ShmctlCmd,
-    ShmgetFlags, ShmidDs, errno::Errno, mm::SysvAddress, vmem::SharedObjectMapping,
+    IpcPerm, MapFlags, PAGE_SIZE, ProtFlags, ShmLimits, ShmMode, ShmUsage, ShmatFlags, ShmctlCmd,
+    ShmgetFlags, ShmidDs, errno::Errno, vmem::SharedObjectMapping,
 };
 
 // Segment byte totals count broker pages, which `IPC_INFO` and `SHM_INFO` report as guest pages.
@@ -89,7 +90,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             if remap {
                 return Err(Errno::EINVAL);
             }
-            SysvAddress::Any
+            None
         } else {
             let addr = if addr.is_multiple_of(PAGE_SIZE) {
                 addr
@@ -103,9 +104,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 // there, below `mmap_min_addr`.
                 0 if remap => return Err(Errno::EINVAL),
                 0 => return Err(Errno::EPERM),
-                addr if remap => SysvAddress::Replace(addr),
-                addr => SysvAddress::Free(addr),
+                addr => Some(addr),
             }
+        };
+        let placement = match address {
+            None => MapFlags::empty(),
+            Some(_) if remap => MapFlags::MAP_FIXED,
+            Some(_) => MapFlags::MAP_FIXED_NOREPLACE,
         };
         let writable = !flags.contains(ShmatFlags::SHM_RDONLY);
         let executable = flags.contains(ShmatFlags::SHM_EXEC);
@@ -114,22 +119,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         prot.set(ProtFlags::PROT_EXEC, executable);
         let litebox = &self.global.litebox;
         let privileged = self.credentials.euid == 0;
-        if !privileged || matches!(address, SysvAddress::Free(_)) {
+        let free_address = address.filter(|_| !remap);
+        if !privileged || free_address.is_some() {
             let status = litebox.segment_status(id)?;
             if !privileged {
                 // Every segment shows its caller as its owner, so the owner's bits apply.
-                let mut wanted = 0o4;
-                if writable {
-                    wanted |= 0o2;
-                }
-                if executable {
-                    wanted |= 0o1;
-                }
-                if wanted & !(status.mode >> 6) != 0 {
+                let mut wanted = FileMode::RUSR;
+                wanted.set(FileMode::WUSR, writable);
+                wanted.set(FileMode::XUSR, executable);
+                if !FileMode::from_bits_truncate(status.mode).contains(wanted) {
                     return Err(Errno::EACCES);
                 }
             }
-            if let SysvAddress::Free(addr) = address {
+            if let Some(addr) = free_address {
                 // Linux fails an attach over a mapping without recording it, so check before the
                 // broker counts the attachment. Should another thread map the range meanwhile, the
                 // attach fails after, and the segment shows it attached and detached.
@@ -152,11 +154,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     // `SHM_REMAP`, replaces guest VMAs as `MAP_FIXED` does. Host code does not
                     // borrow from guest VMAs: guest pointer access uses fault-aware copies. Other
                     // views of the backing object are independent mappings.
-                    let (mapped, replaced) = unsafe {
+                    let (mapped, vacated) = unsafe {
                         self.global.mm.attach_sysv(
                             address,
                             len,
                             prot,
+                            placement,
                             SharedObjectMapping {
                                 file: object,
                                 offset: 0,
@@ -164,10 +167,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             id,
                         )
                     };
-                    if let SysvAddress::Replace(start) = address {
+                    if let Some(start) = address.filter(|_| remap) {
                         self.clear_replaced_file_mappings(start, len, mapped.is_ok());
                     }
-                    self.release_sysv_attachments(replaced);
+                    self.release_sysv_attachments(vacated);
                     mapped
                 },
             )
