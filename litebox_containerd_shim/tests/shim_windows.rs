@@ -1368,6 +1368,115 @@ fn a_broker_that_dies_before_start_stops_the_init() {
     );
 }
 
+/// Lets `ContainerUser` (`S-1-5-93-2-2`), which no account name maps to, read `directory` and what
+/// it holds, besides what they inherit.
+fn share_with_container_user(directory: &Path) {
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let wide = |text: &OsStr| -> Vec<u16> { text.encode_wide().chain([0]).collect() };
+    // Read and execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`), inherited.
+    let sddl = wide(OsStr::new("D:(A;OICI;0x1200a9;;;S-1-5-93-2-2)"));
+    let mut descriptor = null_mut();
+    // SAFETY: the SDDL is NUL-terminated, and `descriptor` outlives the call.
+    let parsed = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    };
+    assert_ne!(parsed, 0, "{}", io::Error::last_os_error());
+    let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
+    // SAFETY: `descriptor` is valid, and the outputs outlive the call.
+    let found = unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor,
+            &raw mut present,
+            &raw mut dacl,
+            &raw mut defaulted,
+        )
+    };
+    assert_ne!(found, 0, "{}", io::Error::last_os_error());
+    let path = wide(directory.as_os_str());
+    // SAFETY: the path is NUL-terminated, and `dacl` lives in `descriptor`.
+    let set = unsafe {
+        SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    // SAFETY: the conversion allocated `descriptor`, used no more.
+    unsafe { LocalFree(descriptor) };
+    assert_eq!(set, ERROR_SUCCESS, "{}", directory.display());
+}
+
+/// A later directory bind covers those at or below it, as a later mount does, but none nests in
+/// another: the broker's mount paths are case-sensitive, unlike Windows names.
+#[test]
+#[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
+fn directory_binds_cover_but_do_not_nest() {
+    let files = [
+        "/srv/other/file",
+        "/srv/early/replaced",
+        "/srv/early/child/n",
+    ];
+    let mut args = vec!["guest", "read", "/bin"];
+    args.extend(files);
+    let mut shim = Shim::launch(&process(&args));
+    for (path, content) in [
+        ("other/file", "other\n"),
+        ("nested/n", "nested\n"),
+        ("replacement/replaced", "replaced\n"),
+        ("replacement/child/n", "covering\n"),
+    ] {
+        let path = shim.path(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    // The broker, as `ContainerUser`, reads the sources, which the shim does not share.
+    for source in ["other", "nested", "replacement"] {
+        share_with_container_user(&shim.path(source));
+    }
+    let bind = |destination: &str, source: &str| {
+        let source = shim.path(source);
+        serde_json::json!({"destination": destination, "type": "bind", "source": source, "options": ["rbind", "ro"]})
+    };
+    let config = std::fs::read(shim.bundle.join("config.json")).unwrap();
+    let nested = [
+        bind("/srv/other", "other"),
+        bind("/srv/other/nested", "nested"),
+    ];
+    shim.configure(|spec| spec["mounts"].as_array_mut().unwrap().extend(nested));
+    assert_eq!(code(&shim.create().unwrap_err()), Code::UNIMPLEMENTED);
+    std::fs::write(shim.bundle.join("config.json"), config).unwrap();
+    let binds = [
+        bind("/srv/other", "other"),
+        // Covered by the next.
+        bind("/srv/early/child", "nested"),
+        bind("/srv/early", "replacement"),
+    ];
+    shim.configure(|spec| spec["mounts"].as_array_mut().unwrap().extend(binds));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0, "{}", shim.output("c.out"));
+    let output = shim.output("c.out");
+    let expected = "link=usr/bin\nother\nreplaced\ncovering\n";
+    assert!(output.ends_with(expected), "{output}");
+    shim.finish(pid);
+}
+
 #[test]
 #[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
 fn a_network_namespace_gives_the_guest_its_dns_and_serves_its_listeners() {

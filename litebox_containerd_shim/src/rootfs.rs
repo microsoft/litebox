@@ -98,6 +98,40 @@ fn is_at_or_below(path: &str, base: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Fails unless the guest finds a bind at `below` its directory bind of source `source` as the
+/// shim does: neither through a symlink, which the guest resolves, nor below a file.
+pub fn check_below(source: &Path, below: &str, at: &str) -> Result<()> {
+    let mut path = source.to_owned();
+    for component in components(below) {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            // The mount makes its mount point.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(invalid(format!(
+                    "cannot inspect {} for the bind at {at}: {error}",
+                    path.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_symlink() => {
+                return Err(unsupported(format!(
+                    "the bind at {at} is below the symlink {}, in a directory bind, which is not \
+                     supported yet",
+                    path.display()
+                )));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(invalid(format!(
+                    "the bind at {at} lies at or below {}, which is no directory",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
     path.split('/')
         .filter(|component| !component.is_empty() && *component != ".")
@@ -337,6 +371,17 @@ impl RootFs {
         let mut links = 0;
         while let Some(component) = pending.pop() {
             if component == ".." {
+                // Below a directory bind, the guest takes `..` from the host's names, which the shim
+                // does not resolve.
+                let current = resolved.join("/");
+                if (self.binds.iter()).any(|bound| {
+                    is_at_or_below(&current, &bound.destination) && current != bound.destination
+                }) {
+                    return Err(unsupported(format!(
+                        "{path:?} goes up from {:?}, in a directory bind, which is not supported yet",
+                        format!("/{current}")
+                    )));
+                }
                 resolved.pop();
                 continue;
             }
@@ -413,9 +458,11 @@ impl RootFs {
         Ok(())
     }
 
-    /// Applies `bind`: a directory is served by the broker over what the image has there; a
-    /// file is copied, `/etc/resolv.conf` rewritten (see [`rewrite_resolv_conf`]). A directory
-    /// bind follows a symlink at its destination, as runc does; a file bind replaces it instead,
+    /// Applies `bind`: a directory is served by the broker over what the image has there, or over
+    /// an earlier directory bind's host files; a file is copied, `/etc/resolv.conf` rewritten (see
+    /// [`rewrite_resolv_conf`]). As a later mount does, a bind covers the directory binds at or
+    /// below it. A directory bind follows a symlink at its destination, as runc does; a file bind
+    /// replaces it instead,
     /// deliberately: the image does not choose where a host file lands, and reading the old path
     /// still gives the bound content. Returns where it lands, relative to `/`.
     fn bind(&mut self, bind: &Bind) -> Result<String> {
@@ -439,23 +486,34 @@ impl RootFs {
             || SERVED_PATHS
                 .iter()
                 .any(|served| is_at_or_below(&resolved, &served[1..]));
-        let overlaps = self.binds.iter().any(|bound| {
-            is_at_or_below(&resolved, &bound.destination)
-                || is_at_or_below(&bound.destination, &resolved)
-        });
-        if reserved || overlaps {
-            // TODO: nest binds in directory binds once the broker can: it serves a directory bind
-            // over everything below it, even a later bind above it.
-            let why = if reserved {
-                "is reserved"
-            } else {
-                "overlaps a directory bind, which is not supported yet"
-            };
+        let enclosing = (self.binds.iter())
+            .filter(|bound| {
+                is_at_or_below(&resolved, &bound.destination) && bound.destination != resolved
+            })
+            .max_by_key(|bound| bound.destination.len());
+        let why = if reserved {
+            Some("is reserved")
+        } else if enclosing.is_some() && !metadata.is_dir() {
+            // The archive cannot place a file among a directory bind's host files.
+            Some("is in a directory bind, where file binds are not supported yet")
+        } else if enclosing.is_some() && cfg!(windows) {
+            // Windows names are case-insensitive, unlike the broker's mount paths.
+            Some("is in a directory bind, which Windows does not nest yet")
+        } else {
+            None
+        };
+        if let Some(why) = why {
             return Err(unsupported(format!(
                 "the bind at {at} resolves to {:?}, which {why}",
                 format!("/{resolved}")
             )));
         }
+        if let Some(enclosing) = enclosing {
+            let below = &resolved[enclosing.destination.len() + 1..];
+            check_below(&enclosing.source, below, at)?;
+        }
+        self.binds
+            .retain(|bound| !is_at_or_below(&bound.destination, &resolved));
         if metadata.is_dir() {
             // TODO: serve writable ones once the broker's `LocalFs` is confined to its root: a guest
             // that renames entries within a writable bind can make it follow a host symlink.
@@ -925,6 +983,43 @@ mod tests {
         };
         let built = RootFs::build(&image, &guest, &[bind], "/", &Network::Daemon);
         assert_eq!(code(built), crate::ttrpc::Code::INVALID_ARGUMENT);
+    }
+
+    /// Below a directory bind, the guest follows the host's names, which the shim does not resolve.
+    #[cfg(unix)]
+    #[test]
+    fn binds_nest_only_where_the_guest_finds_them() {
+        use crate::ttrpc::Code;
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        let up = link("up", EntryType::Symlink, "/data/current/../config");
+        std::fs::write(&image, archive(&[up])).unwrap();
+        let guest = dir.path().join("guest");
+        std::fs::write(&guest, "guest").unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("v2")).unwrap();
+        std::os::unix::fs::symlink("v2", data.join("current")).unwrap();
+        std::fs::write(data.join("f"), "x").unwrap();
+        let bind = |source: &Path, destination: &str| Bind {
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            read_only: true,
+        };
+        for (nested, expected) in [
+            ("/data/current/config", Some(Code::UNIMPLEMENTED)),
+            ("/up", Some(Code::UNIMPLEMENTED)),
+            ("/data/f", Some(Code::INVALID_ARGUMENT)),
+            ("/data/f/x", Some(Code::INVALID_ARGUMENT)),
+            ("/data/v2/config", None),
+            ("/data/missing/config", None),
+        ] {
+            let binds = [bind(&data, "/data"), bind(dir.path(), nested)];
+            let built = RootFs::build(&image, &guest, &binds, "/", &Network::Daemon);
+            match expected {
+                Some(expected) => assert_eq!(code(built), expected, "{nested}"),
+                None => assert!(built.is_ok(), "{nested}"),
+            }
+        }
     }
 
     /// A network's DNS settings, or a lookup that must not happen.

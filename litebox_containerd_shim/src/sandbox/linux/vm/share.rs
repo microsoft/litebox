@@ -17,6 +17,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeF
 
 use super::super::super::StateDir;
 use super::{SHARE_TAG, add_bind};
+use crate::rootfs::check_below;
 use crate::spec::Bind;
 use crate::{Result, internal};
 
@@ -57,6 +58,19 @@ pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
             .stx_mnt_id;
         staged.push(id);
     }
+    // Against what `virtiofsd` exports, which lacks the sources' unbindable mounts.
+    for bind in binds {
+        let enclosing = (binds.iter().enumerate())
+            .filter(|(_, other)| {
+                at_or_below(&bind.destination, &other.destination)
+                    && other.destination != bind.destination
+            })
+            .max_by_key(|(_, other)| other.destination.len());
+        if let Some((index, other)) = enclosing {
+            let below = &bind.destination[other.destination.len() + 1..];
+            check_below(&share.join(index.to_string()), below, &bind.destination)?;
+        }
+    }
     let mounts = std::fs::read("/proc/self/mountinfo")
         .map_err(|error| internal(format!("cannot read the host's mounts: {error}")))?;
     let is_dir = |point: &Path| std::fs::metadata(point).is_ok_and(|metadata| metadata.is_dir());
@@ -80,11 +94,20 @@ fn kernel_binds(
                 bind.destination
             ))
         })?;
+        // A bind nested in this one covers its mounts there, as a later mount would.
+        let nested: Vec<&str> = (binds.iter())
+            .map(|other| other.destination.as_str())
+            .filter(|other| at_or_below(other, &bind.destination) && *other != bind.destination)
+            .collect();
         for point in tree.visible(id) {
             let Some(relative) = point.strip_prefix(&root.point).ok().and_then(Path::to_str) else {
                 continue;
             };
             if !relative.is_empty() && !is_dir(point) {
+                continue;
+            }
+            let below = format!("{}/{relative}", bind.destination);
+            if !relative.is_empty() && nested.iter().any(|other| at_or_below(&below, other)) {
                 continue;
             }
             let (directory, destination) = if relative.is_empty() {
@@ -99,6 +122,11 @@ fn kernel_binds(
         }
     }
     Ok(kernel_binds)
+}
+
+fn at_or_below(path: &str, base: &str) -> bool {
+    path.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Private, so that no later host mount reaches the clone.
