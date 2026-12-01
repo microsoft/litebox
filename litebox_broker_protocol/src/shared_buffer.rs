@@ -12,6 +12,12 @@
 use core::ops::Range;
 
 use thiserror::Error;
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
+include!("specs/shared_buffer_inline_s.rs");
+
+verus! {
 
 /// Size of each association shared-buffer slot.
 pub const SHARED_BUFFER_SLOT_SIZE: u32 = 64 * 1024;
@@ -24,7 +30,13 @@ pub const MAX_SHARED_BUFFER_SEQUENCE_SLOTS: usize = 16;
 
 const _: () = assert!(MAX_SHARED_BUFFER_SEQUENCE_SLOTS <= SHARED_BUFFER_SLOT_COUNT as usize);
 
+} // verus!
+
 /// Fixed layout of one association shared-buffer pool.
+#[verus_spec(
+    ensures
+        SHARED_BUFFER_LAYOUT == crate::specs::shared_buffer_s::SHARED_BUFFER_LAYOUT_SPEC,
+)]
 pub const SHARED_BUFFER_LAYOUT: SharedBufferLayout =
     match SharedBufferLayout::new(SHARED_BUFFER_SLOT_SIZE, SHARED_BUFFER_SLOT_COUNT) {
         Ok(layout) => layout,
@@ -32,11 +44,17 @@ pub const SHARED_BUFFER_LAYOUT: SharedBufferLayout =
     };
 
 /// Exact shared-memory size required for one association shared-buffer pool.
+#[verus_spec(
+    ensures
+        SHARED_BUFFER_POOL_SIZE
+            == crate::specs::shared_buffer_s::SHARED_BUFFER_LAYOUT_SPEC.total_len(),
+)]
 pub const SHARED_BUFFER_POOL_SIZE: usize = SHARED_BUFFER_LAYOUT.total_len();
 
 /// Error validating a fixed-slot shared-buffer layout or one of its ranges.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
+#[verus_verify]
 pub enum SharedBufferLayoutError {
     /// The layout has no slots, has empty slots, or exceeds the addressable range.
     #[error("invalid shared-buffer layout")]
@@ -54,15 +72,28 @@ pub enum SharedBufferLayoutError {
 
 /// Immutable fixed-slot layout for an association shared-buffer pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[verus_verify]
 pub struct SharedBufferLayout {
     slot_size: u32,
     slot_count: u32,
     total_len: usize,
 }
 
+#[verus_verify]
 impl SharedBufferLayout {
     /// Creates a checked fixed-slot layout.
+    #[verus_spec(result =>
+        ensures
+            (0 < slot_size * slot_count <= isize::MAX) <==> {
+                &&& result is Ok
+                &&& result.unwrap()@ === SharedBufferLayoutView::new(slot_size, slot_count)
+            },
+    )]
     pub const fn new(slot_size: u32, slot_count: u32) -> Result<Self, SharedBufferLayoutError> {
+        proof! {
+            vstd::arithmetic::mul::lemma_mul_strictly_positive(slot_size as int, slot_count as int);
+        }
+
         if slot_size == 0 || slot_count == 0 {
             return Err(SharedBufferLayoutError::InvalidLayout);
         }
@@ -72,6 +103,7 @@ impl SharedBufferLayout {
         if total_len > isize::MAX as usize {
             return Err(SharedBufferLayoutError::InvalidLayout);
         }
+
         Ok(Self {
             slot_size,
             slot_count,
@@ -80,21 +112,40 @@ impl SharedBufferLayout {
     }
 
     /// Returns the size of each slot in bytes.
+    #[verus_verify(dual_spec)]
+    #[verus_spec(
+        returns
+            self.slot_size(),
+    )]
     pub const fn slot_size(self) -> u32 {
         self.slot_size
     }
 
     /// Returns the number of slots.
+    #[verus_verify(dual_spec)]
+    #[verus_spec(
+        returns
+            self.slot_count(),
+    )]
     pub const fn slot_count(self) -> u32 {
         self.slot_count
     }
 
     /// Returns the exact backing-memory length required by this layout.
+    #[verus_verify(dual_spec)]
+    #[verus_spec(ret =>
+        returns
+            self.total_len(),
+    )]
     pub const fn total_len(self) -> usize {
         self.total_len
     }
 
     /// Returns the shared-memory range for a prefix of one slot.
+    #[verus_spec(result =>
+        ensures
+            self.range_ens(slot, length, result),
+    )]
     pub fn range(
         self,
         slot: SharedBufferSlotIndex,
@@ -106,12 +157,14 @@ impl SharedBufferLayout {
         if length > self.slot_size as usize {
             return Err(SharedBufferLayoutError::RangeExceedsSlot);
         }
-        let offset = (slot.0 as usize)
-            .checked_mul(self.slot_size as usize)
-            .ok_or(SharedBufferLayoutError::InvalidLayout)?;
-        let end = offset
-            .checked_add(length)
-            .ok_or(SharedBufferLayoutError::RangeExceedsSlot)?;
+
+        proof! {
+            use_type_invariant(self);
+            self@.lemma_range_no_overflow(slot@, length);
+        }
+
+        let offset = slot.0 as usize * self.slot_size as usize;
+        let end = offset + length;
         Ok(offset..end)
     }
 }
@@ -119,6 +172,7 @@ impl SharedBufferLayout {
 /// Index of one fixed shared-buffer slot.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[verus_verify]
 pub struct SharedBufferSlotIndex(pub u32);
 
 /// Identifies one slot segment within an operation-scoped shared-buffer sequence.
@@ -126,6 +180,7 @@ pub struct SharedBufferSlotIndex(pub u32);
 /// The slot offset is derived from the trusted association layout and is never
 /// supplied by the peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[verus_verify]
 pub struct SharedBufferSlotDescriptor {
     /// Slot containing this segment.
     pub slot_index: SharedBufferSlotIndex,
@@ -140,14 +195,20 @@ pub struct SharedBufferSlotDescriptor {
 /// The bounded list keeps per-operation wire size independent of the total
 /// number of slots in the association pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[verus_verify]
 pub struct SharedBufferSequence {
     slot_indices: [SharedBufferSlotIndex; MAX_SHARED_BUFFER_SEQUENCE_SLOTS],
     slot_count: u8,
     length: u32,
 }
 
+#[verus_verify]
 impl SharedBufferSequence {
     /// Creates a sequence from slots in transfer order.
+    #[verus_spec(result =>
+        ensures
+            Self::new_ensures(slot_indices@, length, result),
+    )]
     pub fn new(
         slot_indices: &[SharedBufferSlotIndex],
         length: u32,
@@ -155,9 +216,20 @@ impl SharedBufferSequence {
         if slot_indices.is_empty() || slot_indices.len() > MAX_SHARED_BUFFER_SEQUENCE_SLOTS {
             return Err(SharedBufferLayoutError::InvalidSequence);
         }
+        #[cfg_attr(verus_only, verus_spec(iter =>
+            invariant
+                0 < slot_indices.len() <= MAX_SHARED_BUFFER_SEQUENCE_SLOTS,
+                0 <= iter.index@ <= slot_indices.len(),
+                forall|i: int, j: int| 0 <= i < j < iter.index@ ==>
+                    slot_indices@[i] != slot_indices@[j],
+        ))]
         for (index, slot) in slot_indices.iter().enumerate() {
             if slot_indices[..index].contains(slot) {
                 return Err(SharedBufferLayoutError::InvalidSequence);
+            }
+
+            proof! {
+                vstd::seq_lib::lemma_seq_take_contains(slot_indices@, index as int, *slot);
             }
         }
         let mut stored_indices =
@@ -174,17 +246,29 @@ impl SharedBufferSequence {
 
     /// Returns the slots in transfer order.
     #[must_use]
+    #[verus_spec(result =>
+        ensures
+            result@ == self@.slot_indices,
+    )]
     pub fn slot_indices(&self) -> &[SharedBufferSlotIndex] {
+        proof! { use_type_invariant(self); }
+
         &self.slot_indices[..usize::from(self.slot_count)]
     }
 
     /// Returns the aggregate number of bytes in the sequence.
     #[must_use]
+    #[verus_verify(dual_spec)]
+    #[verus_spec(
+        returns
+            self.length(),
+    )]
     pub const fn length(self) -> u32 {
         self.length
     }
 
     /// Validates the sequence and returns its slot descriptors in transfer order.
+    #[verus_verify(external)]
     pub fn descriptors(
         self,
         layout: SharedBufferLayout,

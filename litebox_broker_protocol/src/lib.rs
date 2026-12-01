@@ -10,6 +10,7 @@
 //! interfaces live in `litebox_broker_transport`.
 
 #![no_std]
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
 
 extern crate alloc;
 
@@ -27,6 +28,8 @@ pub mod message;
 pub mod pipe;
 pub mod process;
 pub mod process_group;
+#[cfg(verus_only)]
+pub mod proofs;
 pub mod random;
 pub mod readiness;
 pub mod readiness_queue;
@@ -35,6 +38,8 @@ pub mod shared_buffer;
 pub mod shared_futex;
 pub mod signal;
 pub mod socket;
+#[cfg(verus_only)]
+pub mod specs;
 pub mod terminal;
 pub mod timer;
 pub mod unix_socket;
