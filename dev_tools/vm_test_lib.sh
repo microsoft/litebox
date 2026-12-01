@@ -215,10 +215,11 @@ stop_vsock() {
 # function, `$client NAME` runs alongside as the host client, and a pass needs
 # it to exit 0; its end stops the VM, and the VM's end stops it after 5s. If
 # $check names a function, a guest pass also needs `$check NAME` to succeed;
-# it prints why not otherwise.
+# it prints why not otherwise. With $guest_failure_expected, $check also
+# judges a guest that reports failure.
 run_vm() {
     local name=$1 kernel=$2 payload=$3 log="$WORK/$1.log" status why vm_pid cpid
-    local client_status=0 stopped=0 panicked=0 rebooted=0 cmdline exit_line
+    local client_status=0 stopped=0 panicked=0 rebooted=0 cmdline exit_line failed_runs=
     shift 3
     cmdline="litebox.log=${LITEBOX_LOG:-info}${kernel_args:+ $kernel_args}"
     local vm=(timeout "$TIMEOUT")
@@ -290,6 +291,7 @@ run_vm() {
             "$EXIT_FAILURE") status=65 ;;
         esac
     fi
+    [[ -z ${guest_failure_expected:-} || $status -ne 65 || -z ${check:-} ]] || status=33
     # A VM the client stopped exits 0 or 143 (SIGTERM).
     if [[ $stopped -ne 0 && ($status -eq 0 || $status -eq 143) && $client_status -eq 0 ]]; then
         status=33
@@ -314,7 +316,12 @@ run_vm() {
             124) why="timed out after ${TIMEOUT}s" ;;
             *) if [[ $stopped -ne 0 ]]; then why="stopped"; else why="exit status $status"; fi ;;
         esac
-        [[ $client_status -eq 0 ]] || why="${why:+$why, }host client exit status $client_status"
+        if [[ $client_status -ne 0 ]]; then
+            why="${why:+$why, }host client exit status $client_status"
+            # The client's failed runs.
+            failed_runs=$(sed -n 's/^FAIL: failed: //p' "$WORK/$name.client" | tail -n 1)
+            why+="${failed_runs:+; failed: $failed_runs}"
+        fi
         [[ $panicked -eq 0 ]] || why="kernel panic${why:+, $why}"
         [[ $rebooted -eq 0 ]] || why="VM rebooted${why:+, $why}"
         echo "FAIL  $name  ($why)"
@@ -324,7 +331,7 @@ run_vm() {
             sed 's/^/      > /' "$WORK/$name.client" | tail -20
         fi
         fail=$((fail + 1))
-        failed+=("$name")
+        failed+=("$name${failed_runs:+ ($failed_runs)}")
     fi
 }
 
