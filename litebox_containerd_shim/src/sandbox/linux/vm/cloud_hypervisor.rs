@@ -11,7 +11,7 @@ use std::process::Command;
 
 use litebox_broker_core::socket::{GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS};
 
-use super::{GUEST_CID, Vm};
+use super::{GUEST_CID, SHARE_TAG, Vm};
 use crate::{Result, error};
 
 const CLOUD_HYPERVISOR: &str = "cloud-hypervisor";
@@ -78,8 +78,8 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         .args(["--serial", "tty", "--console", "file=/proc/self/fd/2"])
         .arg("--vsock")
         .arg(vsock);
-    for (tag, socket) in &vm.shares {
-        let mut fs = OsString::from(format!("tag={tag},socket="));
+    if let Some(socket) = &vm.share {
+        let mut fs = OsString::from(format!("tag={SHARE_TAG},socket="));
         fs.push(socket);
         command.arg("--fs").arg(fs);
     }

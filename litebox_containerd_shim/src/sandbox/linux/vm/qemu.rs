@@ -17,7 +17,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::process::Command;
 
 use super::super::guardian::DEVICE_FD;
-use super::{GUEST_CID, Vm};
+use super::{GUEST_CID, SHARE_TAG, Vm};
 use crate::sandbox::program;
 
 const QEMU: &str = "qemu-system-x86_64";
@@ -67,11 +67,10 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
             ])
             .args(["-device", "virtio-net-pci,netdev=n0,disable-legacy=on"]);
     }
-    for (index, (tag, socket)) in vm.shares.iter().enumerate() {
-        let mut chardev = OsString::from(format!("socket,id=fs{index},path="));
+    if let Some(socket) = &vm.share {
+        let mut chardev = OsString::from("socket,id=fs,path=");
         chardev.push(option_value(socket.as_os_str()));
-        let mut device = OsString::from(format!("vhost-user-fs-pci,chardev=fs{index},tag="));
-        device.push(tag);
+        let device = format!("vhost-user-fs-pci,chardev=fs,tag={SHARE_TAG}");
         command
             .arg("-chardev")
             .arg(chardev)
