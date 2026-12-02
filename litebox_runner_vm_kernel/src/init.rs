@@ -4,6 +4,7 @@
 //! Runs init, the guest's process 1, until it exits.
 
 use alloc::ffi::CString;
+use alloc::vec::Vec;
 use core::time::Duration;
 use litebox_broker_vm_kernel::BrokerHandle;
 use litebox_common_vm_abi::program::{self, ExitStatus, Program};
@@ -18,6 +19,12 @@ pub const PATH_KEY: &str = "litebox.init";
 
 /// Init's path without [`PATH_KEY`]: the guest service.
 pub const DEFAULT_PATH: &str = "/.litebox/guest-service";
+
+/// The command line's keys for the POSIX user and group IDs of a POSIX guest's init, which go
+/// together, and which the kernel passes to init's runner as `--guest-uid` and `--guest-gid`;
+/// without them, the runner chooses.
+pub const GUEST_UID_KEY: &str = "litebox.guest_uid";
+pub const GUEST_GID_KEY: &str = "litebox.guest_gid";
 
 /// The command line's key that, set to `0`, runs init as an ordinary process, which other
 /// processes can kill.
@@ -49,6 +56,7 @@ pub fn run(
     broker: &BrokerHandle,
     config: &ProcessConfig<'_>,
     path: &str,
+    runner_args: Vec<CString>,
     #[cfg(debug_assertions)] hooks: &crate::test_hooks::Boot,
 ) -> Result<ExitStatus, RunError> {
     let mut process = Process::spawn(scheduler, platform, broker, config)
@@ -56,6 +64,7 @@ pub fn run(
     let status = run_program(
         &mut process,
         path,
+        runner_args,
         #[cfg(debug_assertions)]
         hooks,
     );
@@ -94,6 +103,7 @@ fn report(status: Result<ExitStatus, RunError>) {
 fn run_program(
     process: &mut Process,
     path: &str,
+    runner_args: Vec<CString>,
     #[cfg(debug_assertions)] hooks: &crate::test_hooks::Boot,
 ) -> Result<ExitStatus, RunError> {
     let argv0 = CString::new(path).map_err(|_| RunError::BadProgram)?;
@@ -108,6 +118,7 @@ fn run_program(
         path: path.into(),
         argv,
         envp: alloc::vec![],
+        runner_args,
     })
     .filter(|request| request.len() as u64 <= MAX_MESSAGE_LEN)
     .ok_or(RunError::BadProgram)?;

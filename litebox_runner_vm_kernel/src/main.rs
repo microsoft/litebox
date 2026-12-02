@@ -37,6 +37,9 @@ mod service;
 #[cfg(debug_assertions)]
 mod test_hooks;
 
+use alloc::ffi::CString;
+use alloc::string::ToString as _;
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use litebox_bootloader::Kernel;
 use litebox_broker_protocol::process::PidNamespaceOptions;
@@ -88,6 +91,7 @@ fn kernel_main(kernel: Kernel) -> ! {
     } else {
         PidNamespaceOptions::default()
     };
+    let runner_args = guest_user_args(&kernel);
     let socket_policy = payload
         .file(init::POLICY)
         .map_or_else(litebox_broker_core::SocketPolicy::guest_network, |text| {
@@ -127,6 +131,7 @@ fn kernel_main(kernel: Kernel) -> ! {
         &broker.handle(),
         &config,
         path,
+        runner_args,
         #[cfg(debug_assertions)]
         &hooks,
     );
@@ -137,6 +142,35 @@ fn kernel_main(kernel: Kernel) -> ! {
     print_slices(scheduler);
     devices.drain_console();
     power::exit(status == Ok(ExitStatus::Exited { code: 0 }))
+}
+
+/// The arguments of init's runner for the guest user that the command line gives, if any (see
+/// [`init::GUEST_UID_KEY`]).
+///
+/// # Panics
+///
+/// If the command line gives only one of the IDs, or one that is not a 16-bit number.
+fn guest_user_args(kernel: &Kernel) -> Vec<CString> {
+    let id = |key: &str| {
+        let value = kernel.boot_info.cmdline_value(key)?;
+        let id: u16 = value
+            .parse()
+            .unwrap_or_else(|_| panic!("{key}={value}: not a 16-bit ID"));
+        Some(id)
+    };
+    match (id(init::GUEST_UID_KEY), id(init::GUEST_GID_KEY)) {
+        (Some(uid), Some(gid)) => [("--guest-uid", uid), ("--guest-gid", gid)]
+            .into_iter()
+            .flat_map(|(option, id)| [option.into(), id.to_string()])
+            .map(|arg| CString::new(arg).expect("an option or a number has no NUL"))
+            .collect(),
+        (None, None) => Vec::new(),
+        _ => panic!(
+            "{} and {} go together",
+            init::GUEST_UID_KEY,
+            init::GUEST_GID_KEY
+        ),
+    }
 }
 
 /// Runs the OP-TEE tests of `payload` (see the crate's docs), and powers off.

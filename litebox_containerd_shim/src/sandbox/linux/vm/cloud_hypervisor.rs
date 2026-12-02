@@ -81,7 +81,8 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         .arg(&vm.kernel)
         .arg("--initramfs")
         .arg(vm.state.payload())
-        .args(["--cmdline", "litebox.log=info"])
+        .arg("--cmdline")
+        .arg(super::kernel_command_line())
         .arg("--cpus")
         .arg(format!("boot={}", vm.cpus))
         // vhost-user needs the guest's memory shared with the device daemons.

@@ -1056,7 +1056,8 @@ fn write_image(path: &Path, guest: &[u8]) {
         ("etc", directory, 0o755, b""),
         ("etc/passwd", file, 0o644, passwd),
         ("first", directory, 0o755, b""),
-        ("first/sh", file, 0o641, b"#!/bin/sh\n"),
+        // Nobody may execute it, not even root: the search goes on.
+        ("first/sh", file, 0o644, b"#!/bin/sh\n"),
     ];
     let mut archive = Vec::new();
     for (name, entry_type, mode, data) in entries {
@@ -1202,7 +1203,7 @@ fn a_container_runs_and_reports_its_exit() {
     assert_eq!(shim.wait(""), 3);
     assert_eq!(
         shim.output("c.out"),
-        "ids=1000,1000 cwd=/usr/new\nargv[0]=[sh]\nargv[1]=[exit]\nargv[2]=[3]\nenv=[PATH=/first:/bin]\nenv=[HOME=/root]\n"
+        "ids=0,0 cwd=/usr/new\nargv[0]=[sh]\nargv[1]=[exit]\nargv[2]=[3]\nenv=[PATH=/first:/bin]\nenv=[HOME=/root]\n"
     );
     assert_eq!(shim.output("logs/c.err"), "stderr\n");
     assert_eq!(code(&shim.kill("", 9).unwrap_err()), Code::NOT_FOUND);
@@ -1255,6 +1256,25 @@ fn execs_take_input_from_named_pipes_and_kills_reach_their_process() {
     shim.kill("", 15).unwrap();
     assert_eq!(shim.wait(""), 7);
     assert!(shim.output("c.out").ends_with("caught 15\n"));
+    shim.finish(pid);
+}
+
+/// The init's exit ends its PID namespace, which kills a live exec process and its child with
+/// `SIGKILL`, as on Linux, though the broker terminates the exec's runner on the host.
+#[test]
+#[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
+fn the_init_s_exit_kills_a_live_exec() {
+    let mut shim = Shim::launch(&process(&["guest", "pid"]));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    shim.wait_output("c.out", "ppid=");
+    shim.exec("e1", &["guest", "family"], "").unwrap();
+    shim.start("e1").unwrap();
+    shim.wait_output("e1.out", "child\n");
+    shim.kill("", 9).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    assert_eq!(shim.wait("e1"), 137);
+    shim.delete("e1").unwrap();
     shim.finish(pid);
 }
 

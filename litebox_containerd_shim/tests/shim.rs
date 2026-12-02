@@ -207,6 +207,8 @@ on_both_backends! {
     terminals_take_input_resizes_and_interrupts,
     a_terminal_whose_input_ends_before_start_starts,
     kills_reach_their_process,
+    the_init_is_the_first_process_of_a_pid_namespace_of_its_own,
+    an_exec_process_signals_the_init_as_process_1,
     without_mount_privilege_root_file_system_mounts_fail_create,
     a_created_container_is_deleted_with_its_broker,
     hooks_run_on_the_host_with_the_state,
@@ -721,11 +723,11 @@ fn a_container_runs_and_reports_its_exit(backend: Backend) {
     init["cwd"] = "/bin/../new".into();
     init["env"] = serde_json::json!(["PATH=/first:/bin"]);
     let mut shim = Shim::launch(backend, &init);
-    // The guest user owns it, and may not execute it: the search goes on.
+    // Nobody may execute it, not even root: the search goes on.
     let first = shim.bundle.join("rootfs/first");
     std::fs::create_dir(&first).unwrap();
     std::fs::write(first.join("sh"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(first.join("sh"), std::fs::Permissions::from_mode(0o641)).unwrap();
+    std::fs::set_permissions(first.join("sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
     shim.configure(|spec| {
         spec["annotations"] = serde_json::json!({"io.litebox.egress.tcp": "10.1.0.0/16:80-81"});
     });
@@ -763,12 +765,12 @@ fn a_container_runs_and_reports_its_exit(backend: Backend) {
     }
     assert_eq!(shim.start("").unwrap(), pid);
     assert_eq!(shim.wait(""), 3);
-    // Through `/usr/bin/sh -> /bin/guest` and `/bin -> usr/bin`; as the guest user for now, though
-    // the spec's uid is 0 (until LiteBox has `setuid`); in the working directory, resolved as runc
-    // does; with `HOME` from `/etc/passwd`.
+    // Through `/usr/bin/sh -> /bin/guest` and `/bin -> usr/bin`; as root, the guest user, whatever
+    // the spec's user (until LiteBox has `setuid`); in the working directory, resolved as runc does;
+    // with `HOME` from `/etc/passwd`.
     assert_eq!(
         shim.output("c.out"),
-        "ids=1000,1000 cwd=/usr/new\nargv[0]=[sh]\nargv[1]=[exit]\nargv[2]=[3]\nenv=[PATH=/first:/bin]\nenv=[HOME=/root]\n"
+        "ids=0,0 cwd=/usr/new\nargv[0]=[sh]\nargv[1]=[exit]\nargv[2]=[3]\nenv=[PATH=/first:/bin]\nenv=[HOME=/root]\n"
     );
     assert_eq!(shim.output("logs/c.err"), "stderr\n");
     assert_eq!(code(&shim.kill("", 9, false).unwrap_err()), Code::NOT_FOUND);
@@ -992,6 +994,58 @@ fn a_terminal_whose_input_ends_before_start_starts(backend: Backend) {
     shim.start("").unwrap();
     assert_eq!(shim.wait(""), 4);
     assert!(shim.output("c.out").contains("argv[0]=[guest]"));
+    shim.finish(pid);
+}
+
+/// The `pid=… ppid=…` line of the `guest pid` output `output`.
+fn pids(output: &str) -> (u32, u32) {
+    let line = output
+        .lines()
+        .find(|line| line.starts_with("pid="))
+        .unwrap();
+    let (own, parent) = line.split_once(' ').unwrap();
+    let id = |field: &str, name| field.strip_prefix(name).unwrap().parse().unwrap();
+    (id(own, "pid="), id(parent, "ppid="))
+}
+
+/// Exec processes join it, as children of the guest service outside it; the end of the container
+/// kills them, with their children.
+fn the_init_is_the_first_process_of_a_pid_namespace_of_its_own(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "pid"]));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    shim.wait_output("c.out", "ppid=");
+    // Its parent, the guest service, is outside its namespace.
+    assert_eq!(pids(&shim.output("c.out")), (1, 0));
+    let (status, output) = shim.run("e1", &["guest", "pid", "3"]);
+    assert_eq!(status, 3);
+    let (exec, parent) = pids(&output);
+    assert_ne!(exec, 1, "{output}");
+    assert_eq!(parent, 0, "{output}");
+    // A child of its own, in its process group, that outlives it.
+    shim.exec("e2", &["guest", "family"], "", false).unwrap();
+    shim.start("e2").unwrap();
+    shim.wait_output("e2.out", "child\n");
+    // Through its pidfd, from outside its namespace, where `SIGKILL` reaches an init.
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    assert_eq!(shim.wait("e2"), 137);
+    shim.delete("e2").unwrap();
+    shim.finish(pid);
+}
+
+/// As the convention of reloading a container with `kill -HUP 1` expects.
+fn an_exec_process_signals_the_init_as_process_1(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "signals"]));
+    // Its input never ends.
+    let pid = shim.create_with(&shim.mkfifo("c.in"), false).unwrap();
+    shim.start("").unwrap();
+    // Its handlers are set.
+    shim.wait_output("c.out", "size=");
+    assert_eq!(shim.run("e1", &["guest", "kill", "1", "1"]).0, 0);
+    shim.wait_output("c.out", "caught 1\n");
+    shim.kill("", 15, false).unwrap();
+    assert_eq!(shim.wait(""), 7);
     shim.finish(pid);
 }
 
@@ -1777,12 +1831,21 @@ fn a_dead_guest_service_stops_the_broker() {
     shim.finish(pid);
 }
 
+/// Neither the init, whose PID namespace has it as process 1, nor an exec process, in the guest
+/// service's namespace for now.
 fn the_container_cannot_kill_the_guest_service(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "kill-service"]));
     let pid = shim.create().unwrap();
     shim.start("").unwrap();
     shim.wait_output("c.out", "sent 1\n");
-    assert_eq!(shim.run("e1", &["guest", "exit", "5"]).0, 5);
+    shim.exec("e1", &["guest", "kill-service"], "", false)
+        .unwrap();
+    shim.start("e1").unwrap();
+    shim.wait_output("e1.out", "sent 1\n");
+    assert_eq!(shim.run("e2", &["guest", "exit", "5"]).0, 5);
+    shim.kill("e1", 9, false).unwrap();
+    assert_eq!(shim.wait("e1"), 137);
+    shim.delete("e1").unwrap();
     shim.kill_and_finish(pid);
 }
 

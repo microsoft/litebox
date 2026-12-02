@@ -23,6 +23,10 @@ use litebox_broker_transport_windows_userland::existing_runner::{
 
 type Platform = WindowsUserland<{ litebox_common_linux::PAGE_SIZE }>;
 
+/// As other LiteBox Linux runners: a stable, non-root guest identity.
+const DEFAULT_GUEST_UID: u16 = 1000;
+const DEFAULT_GUEST_GID: u16 = 1000;
+
 #[derive(Clone)]
 struct NativeForkRunner {
     memory: Arc<litebox_shim_linux::MemoryManager<Platform>>,
@@ -163,6 +167,27 @@ pub struct CliArgs {
     /// Forward the existing environment variables
     #[arg(long = "forward-env")]
     pub forward_environment_variables: bool,
+    /// The guest user ID the program runs as, both real and effective. User 0 is guest root, with
+    /// the privileges LiteBox grants root, such as creating PID namespaces, and none on the host.
+    /// Provisional until the guest credential model is designed.
+    #[arg(
+        long = "guest-uid",
+        value_name = "UID",
+        default_value_t = DEFAULT_GUEST_UID,
+        requires = "unstable",
+        help_heading = "Unstable Options"
+    )]
+    pub guest_uid: u16,
+    /// The guest group ID the program runs as, both real and effective. Provisional until the
+    /// guest credential model is designed.
+    #[arg(
+        long = "guest-gid",
+        value_name = "GID",
+        default_value_t = DEFAULT_GUEST_GID,
+        requires = "unstable",
+        help_heading = "Unstable Options"
+    )]
+    pub guest_gid: u16,
     /// Allow using unstable options
     #[arg(short = 'Z', long = "unstable")]
     pub unstable: bool,
@@ -317,10 +342,10 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
             (
                 litebox_common_linux::TaskParams {
                     pid: process_id,
-                    uid: 1000,
-                    gid: 1000,
-                    euid: 1000,
-                    egid: 1000,
+                    uid: cli_args.guest_uid.into(),
+                    gid: cli_args.guest_gid.into(),
+                    euid: cli_args.guest_uid.into(),
+                    egid: cli_args.guest_gid.into(),
                     blocked_signals: litebox_common_linux::signal::SigSet::empty(),
                     ignored_signals: litebox_common_linux::signal::SigSet::empty(),
                     pending_signals:

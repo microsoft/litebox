@@ -253,9 +253,9 @@ pub struct CliArgs {
     /// Forward the existing environment variables
     #[arg(long = "forward-env")]
     pub forward_environment_variables: bool,
-    /// The guest user ID the program runs as, both real and effective. User 0 has the
-    /// privileges LiteBox grants root, such as creating PID namespaces. Provisional until the
-    /// guest credential model is designed.
+    /// The guest user ID the program runs as, both real and effective. User 0 is guest root, with
+    /// the privileges LiteBox grants root, such as creating PID namespaces, and none on the host.
+    /// Provisional until the guest credential model is designed.
     #[arg(
         long = "guest-uid",
         value_name = "UID",

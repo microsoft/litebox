@@ -215,6 +215,18 @@ struct CliArgs {
         conflicts_with = "in_process_runner"
     )]
     runner_user: Option<(u32, u32)>,
+    /// The POSIX user ID a POSIX guest's root process runs as, both real and effective, which
+    /// the broker passes to its runner as `--guest-uid`; without it, the runner chooses. User 0 is
+    /// guest root, with the privileges LiteBox grants root, such as creating PID namespaces, and
+    /// none on the host (see `--runner-user`). Provisional until the guest credential model is
+    /// designed.
+    #[arg(long, value_name = "UID", requires_all = ["unstable", "guest_gid"])]
+    guest_uid: Option<u16>,
+    /// The POSIX group ID a POSIX guest's root process runs as, both real and effective, which
+    /// the broker passes to its runner as `--guest-gid`. Provisional until the guest credential
+    /// model is designed.
+    #[arg(long, value_name = "GID", requires_all = ["unstable", "guest_uid"])]
+    guest_gid: Option<u16>,
     /// Tar archive to mount as the broker-owned initial file system.
     ///
     /// The archive is mapped into memory rather than copied, so it must not be modified while the
@@ -437,8 +449,21 @@ fn runner_command_arguments(
         runner_arguments.push(OsString::from("--broker-proxy-url"));
         runner_arguments.push(OsString::from(proxy_url));
     }
-    runner_arguments.extend(args.runner_arguments.iter().cloned());
+    runner_arguments.extend(root_runner_arguments(args));
     runner_arguments
+}
+
+/// The opaque arguments of the root process's runner: the guest user's, if any, then the given
+/// ones. The processes the root starts get their users from it.
+fn root_runner_arguments(args: &CliArgs) -> Vec<OsString> {
+    let mut arguments = Vec::new();
+    if let (Some(uid), Some(gid)) = (args.guest_uid, args.guest_gid) {
+        for (option, id) in [("--guest-uid", uid), ("--guest-gid", gid)] {
+            arguments.extend([OsString::from(option), OsString::from(id.to_string())]);
+        }
+    }
+    arguments.extend(args.runner_arguments.iter().cloned());
+    arguments
 }
 
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
@@ -458,7 +483,7 @@ fn run_runner_instance(
     })?;
     let mut config = litebox_broker_userland::runner::RunnerConfig::new(
         runner_path.clone(),
-        args.runner_arguments.clone(),
+        root_runner_arguments(args),
     );
     if let Some(proxy_url) = proxy_url {
         config = config.with_proxy_url(proxy_url.to_owned());

@@ -43,7 +43,7 @@ use self::windows::{
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{init_log, layer_folders, remove_leftovers, run_private_mode};
-use crate::rootfs::GUEST_SERVICE_PATH;
+use crate::rootfs::{GUEST_ID, GUEST_SERVICE_PATH};
 use crate::spec::{Bind, Plan};
 use crate::{Backend, Result, internal};
 
@@ -328,6 +328,10 @@ fn broker_arguments(
     .map(OsString::from)
     .into();
     arguments.extend([bridge.into(), "--fs-initial-files".into(), archive.into()]);
+    // Guest root, which may create the containers' PID namespaces.
+    for option in ["--guest-uid", "--guest-gid"] {
+        arguments.extend([option.into(), GUEST_ID.to_string().into()]);
+    }
     // Only read-only ones reach here (see `RootFs::bind`).
     for bind in binds {
         let mut mount = OsString::from(&bind.source);

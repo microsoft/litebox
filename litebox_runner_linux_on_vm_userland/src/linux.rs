@@ -51,6 +51,7 @@
 //!   block forever.
 
 use alloc::boxed::Box;
+use alloc::ffi::CString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use litebox::platform::ForkError;
@@ -70,7 +71,8 @@ use litebox_shim_linux::{
 
 type Platform = VmUserland;
 
-/// As other LiteBox Linux runners: a stable, non-root guest identity.
+/// Without `--guest-uid` and `--guest-gid` (see [`guest_ids`]), as other LiteBox Linux runners: a
+/// stable, non-root guest identity.
 const GUEST_UID: u32 = 1000;
 const GUEST_GID: u32 = 1000;
 
@@ -133,16 +135,22 @@ fn serve_requests(
     // Safety: mapped for the process's lifetime; the kernel writes it only
     // while the runner waits for a request.
     let window = unsafe { window(info.message_window) };
-    let Program { path, argv, envp } = window
+    let Program {
+        path,
+        argv,
+        envp,
+        runner_args,
+    } = window
         .get(..request.len.trunc())
         .and_then(program::decode_request)
         .expect("the kernel sends a well-formed program");
+    let [uid, gid] = guest_ids(&runner_args);
     let task = litebox_common_linux::TaskParams {
         pid: process_id,
-        uid: GUEST_UID,
-        euid: GUEST_UID,
-        gid: GUEST_GID,
-        egid: GUEST_GID,
+        uid,
+        euid: uid,
+        gid,
+        egid: gid,
         blocked_signals: litebox_common_linux::signal::SigSet::empty(),
         ignored_signals: litebox_common_linux::signal::SigSet::empty(),
         pending_signals: litebox_common_linux::program_startup::PendingSignalQueues::default(),
@@ -365,6 +373,32 @@ impl litebox_shim_linux::syscalls::process::ForkRunner<Platform> for VmForkRunne
             )
         }
     }
+}
+
+/// The guest user and group IDs that the runner arguments give, as the userland runner takes
+/// them: `--guest-uid UID` and `--guest-gid GID`, each [`GUEST_UID`] or [`GUEST_GID`] without.
+///
+/// # Panics
+///
+/// On any other argument, or an ID that is not a 16-bit number.
+fn guest_ids(runner_args: &[CString]) -> [u32; 2] {
+    let mut ids = [GUEST_UID, GUEST_GID];
+    let mut args = runner_args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(option) = args.next() {
+        let index = match &*option {
+            "--guest-uid" => 0,
+            "--guest-gid" => 1,
+            _ => panic!("unknown runner argument {option:?}"),
+        };
+        let value = args
+            .next()
+            .unwrap_or_else(|| panic!("{option} needs a value"));
+        let id: u16 = value
+            .parse()
+            .unwrap_or_else(|_| panic!("{option} {value}: not a 16-bit ID"));
+        ids[index] = id.into();
+    }
+    ids
 }
 
 /// A process clone's runner, on the main stack: continues the program as the
