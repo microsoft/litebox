@@ -50,7 +50,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         op: impl FnOnce(UserPtrMut<u8>) -> Result<usize, MappingError>,
     ) -> Result<UserPtrMut<u8>, MappingError> {
         let fixed_start = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED));
-        self.global.mm.do_mmap(
+        let (mapped, ended) = self.global.mm.do_mmap(
             suggested_addr,
             len,
             prot,
@@ -62,7 +62,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 op(pointer)
             },
-        )
+        );
+        self.release_sysv_attachments(ended);
+        mapped
     }
 
     /// Map a file, applying runtime ELF syscall patching to the new mapping.
@@ -297,7 +299,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Some(object) = object else {
             return self.do_mmap_resolved_file(suggested_addr, len, prot, flags, typed_fd, offset);
         };
-        let mapped = self.global.mm.do_mmap_shared_object(
+        let (mapped, ended) = self.global.mm.do_mmap_shared_object(
             suggested_addr,
             len,
             prot,
@@ -308,6 +310,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 offset,
             },
         );
+        self.release_sysv_attachments(ended);
         if let Some(start) = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED)) {
             self.clear_replaced_file_mappings(start, len, mapped.is_ok());
         }
@@ -336,7 +339,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// patching logic to avoid deadlocks (the patch path holds elf_patch_cache).
     #[inline]
     pub(crate) fn sys_munmap_raw(&self, addr: UserPtrMut<u8>, len: usize) -> Result<(), Errno> {
-        self.global.mm.sys_munmap(addr, len)
+        let (result, ended) = self.global.mm.sys_munmap(addr, len);
+        self.release_sysv_attachments(ended);
+        result
     }
 
     /// Handle syscall `mprotect`
@@ -386,10 +391,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: MRemapFlags,
         new_addr: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let result = self
+        let (result, ended) = self
             .global
             .mm
-            .sys_mremap(old_addr, old_size, new_size, flags, new_addr)?;
+            .sys_mremap(old_addr, old_size, new_size, flags, new_addr);
+        self.release_sysv_attachments(ended);
+        let result = result?;
         let old_size = old_size.next_multiple_of(PAGE_SIZE);
         let new_size = new_size.next_multiple_of(PAGE_SIZE);
         if result.as_usize() != old_addr.as_usize() {
@@ -404,14 +411,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `brk`
     #[inline]
     pub(crate) fn sys_brk(&self, addr: UserPtrMut<u8>) -> Result<usize, Errno> {
+        // SAFETY: Host code reaches guest pages only through fault-aware copies and holds no
+        // borrow of the released region.
+        let (result, ended) = unsafe { self.global.mm.brk(addr.as_usize()) };
+        self.release_sysv_attachments(ended);
         // On failure, Linux returns the current break rather than a negative errno.
-        unsafe {
-            self.global
-                .mm
-                .brk(addr.as_usize())
-                .or_else(|_| self.global.mm.brk(0))
-        }
-        .map_err(Errno::from)
+        result
+            .or_else(|_| unsafe { self.global.mm.brk(0) }.0)
+            .map_err(Errno::from)
     }
 
     /// Handle syscall `madvise`

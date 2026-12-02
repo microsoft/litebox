@@ -54,7 +54,7 @@ static int split_attachment(void) {
 }
 
 // Linux: shmdt finds an attachment by the address it was mapped at, even once munmap removed that
-// page, and an attachment whose last page another mapping replaced is gone.
+// page, and an attachment ends once munmap, mremap or another mapping removes its last page.
 static int detach_after_unmapping(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     int id = shmget(IPC_PRIVATE, 2 * page, 0600);
@@ -70,15 +70,16 @@ static int detach_after_unmapping(void) {
     data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
     CHECK(mremap(data, 2 * page, page, 0) == data);
+    CHECK(nattch(id) == 1);
     CHECK(mmap(data, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == data);
-    CHECK(shmdt(data) == -1 && errno == EINVAL);
     CHECK(nattch(id) == 0);
+    CHECK(shmdt(data) == -1 && errno == EINVAL);
     CHECK(munmap(data, page) == 0);
 
-    // An attachment that munmap removed entirely is not counted once another takes its place.
     data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
     CHECK(munmap(data, 2 * page) == 0);
+    CHECK(nattch(id) == 0);
     CHECK(shmat(id, data, 0) == data);
     CHECK(nattch(id) == 1);
     CHECK(shmdt(data) == 0);
@@ -97,6 +98,7 @@ static int detach_after_unmapping(void) {
         CHECK(nattch(id) == 1 && nattch(other) == 1);
         if (newer_unmapped) {
             CHECK(munmap(data, page) == 0);
+            CHECK(nattch(id) == 1 && nattch(other) == 0);
         } else {
             CHECK(shmdt(data) == 0);
             CHECK(nattch(id) == 1 && nattch(other) == 0);
@@ -115,7 +117,13 @@ static int detach_after_unmapping(void) {
     CHECK(shmdt(data + page) == 0);
     CHECK(nattch(other) == 0);
     CHECK(shmctl(other, IPC_RMID, NULL) == 0);
+
+    // Unmapping the last attachment of a removed segment frees it.
+    data = shmat(id, NULL, 0);
+    CHECK(data != (void *)-1);
     CHECK(shmctl(id, IPC_RMID, NULL) == 0);
+    CHECK(munmap(data, 2 * page) == 0);
+    CHECK(nattch(id) == -1 && errno == EINVAL);
     return 0;
 }
 

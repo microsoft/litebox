@@ -40,6 +40,8 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
                 },
                 op,
             )
+            // OP-TEE has no SysV attachments to end.
+            .0
             .map(UserPtrMut::to_platform_ptr::<Platform>)
     }
 
@@ -106,6 +108,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
         self.global
             .mm
             .sys_munmap(UserPtrMut::from_platform_ptr::<Platform>(addr), len)
+            .0
     }
 
     /// Handle syscall `mprotect`

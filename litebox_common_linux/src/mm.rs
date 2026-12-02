@@ -87,6 +87,26 @@ where
         self.vmem.read().has_sysv_attachments()
     }
 
+    /// Ends the SysV attachments overlapping `range` that have no areas left, as Linux does once
+    /// their last area is removed, returning their segments, one per attachment.
+    pub fn end_vacated_sysv(&self, range: Range<usize>) -> Vec<SegmentId> {
+        self.vmem.write().end_vacated_sysv(range)
+    }
+
+    /// The range that a mapping of `len` bytes at `suggested_addr` replaces, if `flags` request
+    /// replacement.
+    fn replaced_range(
+        suggested_addr: Option<usize>,
+        len: usize,
+        flags: MapFlags,
+    ) -> Option<Range<usize>> {
+        let replaces =
+            flags.contains(MapFlags::MAP_FIXED) && !flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
+        suggested_addr
+            .filter(|_| replaces)
+            .map(|addr| addr..addr.saturating_add(len))
+    }
+
     /// Checks, as Linux `shmat` does before it attaches, that a segment of `len` bytes can be
     /// attached at `addr`: fails with `EINVAL` if `free` is requested but a mapping overlaps the
     /// range, with `ENOMEM` if the range ends past the address space, and with `EPERM` if it
@@ -1023,7 +1043,25 @@ where
     /// `op` initializes the mapping while it is writable;
     /// its error removes the new mapping. A file-backed mapping is expected to be filled with the
     /// file's contents from its start, so the platform is hinted to back it with larger pages.
+    ///
+    /// Also returns the segments of the SysV attachments it ended, one per attachment, even if it
+    /// failed.
     pub fn do_mmap(
+        &self,
+        suggested_addr: Option<usize>,
+        len: usize,
+        prot: ProtFlags,
+        flags: MapFlags,
+        placement: MmapPlacement,
+        op: impl FnOnce(UserPtrMut<u8>) -> Result<usize, MappingError>,
+    ) -> (Result<UserPtrMut<u8>, MappingError>, Vec<SegmentId>) {
+        let mapped = self.map_pages(suggested_addr, len, prot, flags, placement, op);
+        let ended = Self::replaced_range(suggested_addr, len, flags)
+            .map_or_else(Vec::new, |range| self.end_vacated_sysv(range));
+        (mapped, ended)
+    }
+
+    fn map_pages(
         &self,
         suggested_addr: Option<usize>,
         len: usize,
@@ -1069,6 +1107,9 @@ where
     }
 
     /// Maps a host shared object as a `MAP_SHARED` file mapping with Linux `mmap` semantics.
+    ///
+    /// Also returns the segments of the SysV attachments it ended, one per attachment, even if it
+    /// failed.
     pub fn do_mmap_shared_object(
         &self,
         suggested_addr: Option<usize>,
@@ -1079,16 +1120,20 @@ where
         mapping: SharedObjectMapping<
             litebox::platform::page_mgmt::SharedObjectOf<Platform, PAGE_SIZE>,
         >,
-    ) -> Result<UserPtrMut<u8>, MappingError>
+    ) -> (Result<UserPtrMut<u8>, MappingError>, Vec<SegmentId>)
     where
         Platform: litebox::platform::SharedObjectProvider<PAGE_SIZE>,
     {
+        let replaced = Self::replaced_range(suggested_addr, len, flags);
         let (flags, suggested_addr, length, permissions) =
-            Self::mmap_arguments(suggested_addr, len, prot, flags, &placement)?;
+            match Self::mmap_arguments(suggested_addr, len, prot, flags, &placement) {
+                Ok(arguments) => arguments,
+                Err(error) => return (Err(error), Vec::new()),
+            };
         let mut vmem = self.vmem.write();
         // SAFETY: The caller authorizes replacements through mmap flags; vmem tracks the
         // mapping.
-        unsafe {
+        let mapped = unsafe {
             vmem.create_shared_object_mapping(
                 suggested_addr,
                 length,
@@ -1104,7 +1149,9 @@ where
             // cannot map as `ENODEV`.
             AllocationError::UnsupportedByPlatform => MappingError::NotAFile,
             error => MappingError::MapError(error),
-        })
+        });
+        let ended = replaced.map_or_else(Vec::new, |range| vmem.end_vacated_sysv(range));
+        (mapped, ended)
     }
 
     /// Maps `object` as one SysV attachment of segment `id`, which the broker already counts,
@@ -1126,7 +1173,7 @@ where
         Platform: litebox::platform::SharedObjectProvider<PAGE_SIZE>,
     {
         let no_replace = flags.contains(MapFlags::MAP_FIXED_NOREPLACE);
-        let replace = flags.contains(MapFlags::MAP_FIXED) && !no_replace;
+        let replaced = Self::replaced_range(suggested_addr, len, flags);
         let shared = flags | MapFlags::MAP_SHARED;
         let (flags, address_arg, length, permissions) =
             match Self::mmap_arguments(suggested_addr, len, prot, shared, &MmapPlacement::GUEST) {
@@ -1152,13 +1199,7 @@ where
                     AllocationError::UnsupportedByPlatform => Errno::ENOSYS,
                     error => error.into(),
                 });
-        let mapped = match &attached {
-            Ok(ptr) => Some(ptr.as_usize()),
-            Err(_) => suggested_addr.filter(|_| replace),
-        };
-        let vacated = mapped.map_or_else(Vec::new, |addr| {
-            vmem.end_vacated_sysv(addr..addr.saturating_add(len))
-        });
+        let vacated = replaced.map_or_else(Vec::new, |range| vmem.end_vacated_sysv(range));
         (attached, vacated)
     }
 
@@ -1205,25 +1246,31 @@ where
     }
 
     /// Handle syscall `munmap`.
-    pub fn sys_munmap(&self, addr: UserPtrMut<u8>, len: usize) -> Result<(), Errno> {
-        if addr.as_usize() & !PAGE_MASK != 0 {
-            return Err(Errno::EINVAL);
-        }
-        if len == 0 {
-            return Err(Errno::EINVAL);
-        }
-        let aligned_len = len
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(Errno::EINVAL)?;
-        if addr
-            .as_usize()
-            .checked_add(aligned_len)
-            .is_none_or(|end| end > Platform::TASK_ADDR_MAX)
-        {
-            return Err(Errno::EINVAL);
-        }
-
-        match unsafe { self.remove_pages(addr.to_platform_ptr::<Platform>(), aligned_len) } {
+    ///
+    /// Also returns the segments of the SysV attachments it ended, one per attachment.
+    pub fn sys_munmap(
+        &self,
+        addr: UserPtrMut<u8>,
+        len: usize,
+    ) -> (Result<(), Errno>, Vec<SegmentId>) {
+        let start = addr.as_usize();
+        let end = (len.checked_next_multiple_of(PAGE_SIZE))
+            .and_then(|aligned_len| start.checked_add(aligned_len));
+        let Some(end) = end
+            .filter(|&end| start & !PAGE_MASK == 0 && len != 0 && end <= Platform::TASK_ADDR_MAX)
+        else {
+            return (Err(Errno::EINVAL), Vec::new());
+        };
+        let mut vmem = self.vmem.write();
+        let removed = match PageRange::new(start, end) {
+            // SAFETY: Host code reaches guest pages only through fault-aware copies and holds no
+            // borrow of them.
+            Some(range) => unsafe { vmem.remove_mapping(range) },
+            None => Err(VmemUnmapError::UnAligned),
+        };
+        let ended = vmem.end_vacated_sysv(start..end);
+        drop(vmem);
+        let result = match removed {
             Err(VmemUnmapError::UnAligned | VmemUnmapError::InvalidRange(_)) => Err(Errno::EINVAL),
             Err(VmemUnmapError::UnmapError(e)) => match e {
                 // It is not an error if the indicated range does not contain any mapped pages.
@@ -1231,7 +1278,8 @@ where
                 e => Err(e.into()),
             },
             Ok(()) => Ok(()),
-        }
+        };
+        (result, ended)
     }
 
     /// Handle syscall `mprotect`.
@@ -1261,7 +1309,24 @@ where
     }
 
     /// Handle syscall `mremap`.
+    ///
+    /// Also returns the segments of the SysV attachments it ended, one per attachment.
     pub fn sys_mremap(
+        &self,
+        old_addr: UserPtrMut<u8>,
+        old_size: usize,
+        new_size: usize,
+        flags: MRemapFlags,
+        new_addr: usize,
+    ) -> (Result<UserPtrMut<u8>, Errno>, Vec<SegmentId>) {
+        let remapped = self.mremap(old_addr, old_size, new_size, flags, new_addr);
+        // SysV areas never move, so only the old range can lose them.
+        let start = old_addr.as_usize();
+        let ended = self.end_vacated_sysv(start..start.saturating_add(old_size));
+        (remapped, ended)
+    }
+
+    fn mremap(
         &self,
         old_addr: UserPtrMut<u8>,
         old_size: usize,

@@ -1042,10 +1042,6 @@ where
     where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        // TODO: Linux ends an attachment once `munmap`, `mremap` or a replacing `mmap` removes
-        // its last area, so `shm_nattch` drops then, and a removed segment is freed. Only `shmat`,
-        // `shmdt` and exec end attachments here, so such an attachment stays counted until
-        // `shmat` maps over it, `shmdt` at its address ends it, or the process execs or exits.
         let at_base: Vec<SysvAttachmentKey> = (self.sysv_attachments)
             .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
             .map(|(&key, _)| key)

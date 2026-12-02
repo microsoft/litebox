@@ -6486,7 +6486,7 @@ mod fork_tests {
             let initial_break = mapping.as_usize() + 64;
             parent.0.mm.set_initial_brk(initial_break);
             // SAFETY: The requested break remains inside the exclusively owned first page.
-            unsafe { parent.0.mm.brk(initial_break + 64) }.unwrap();
+            unsafe { parent.0.mm.brk(initial_break + 64) }.0.unwrap();
             let mappings = parent.0.mm.mappings();
             drop(task);
             drop(parent);
@@ -6518,6 +6518,7 @@ mod fork_tests {
             child
                 .memory_manager()
                 .sys_munmap(mapping, 2 * PAGE_SIZE)
+                .0
                 .unwrap();
             assert_eq!(child.0.mm.mappings(), vec![]);
         });

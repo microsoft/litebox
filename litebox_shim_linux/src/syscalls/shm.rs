@@ -169,7 +169,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Stops the broker counting the ended attachments of `segments`, one per attachment.
-    pub(super) fn release_sysv_attachments(&self, segments: impl IntoIterator<Item = SegmentId>) {
+    pub(crate) fn release_sysv_attachments(&self, segments: impl IntoIterator<Item = SegmentId>) {
         for segment in segments {
             if let Err(error) = self.global.litebox.release_segment(segment) {
                 // The broker then counts the attachment until this process ends.

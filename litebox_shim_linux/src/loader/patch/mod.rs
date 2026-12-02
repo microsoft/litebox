@@ -311,20 +311,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: MapFlags,
         allowed_range: Option<Range<usize>>,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        self.global
-            .mm
-            .do_mmap(
-                suggested_addr,
-                len,
-                prot,
-                flags,
-                MmapPlacement {
-                    direction: litebox::platform::page_mgmt::AllocationDirection::TopDown,
-                    allowed_range,
-                },
-                |_| Ok(0),
-            )
-            .map_err(Errno::from)
+        let (mapped, ended) = self.global.mm.do_mmap(
+            suggested_addr,
+            len,
+            prot,
+            flags,
+            MmapPlacement {
+                direction: litebox::platform::page_mgmt::AllocationDirection::TopDown,
+                allowed_range,
+            },
+            |_| Ok(0),
+        );
+        self.release_sysv_attachments(ended);
+        mapped.map_err(Errno::from)
     }
 
     /// Clear `file_mappings` entries for any segments that overlap the
