@@ -27,7 +27,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Attempts fd I/O and copies any data the broker staged into `bytes`.
+    /// Attempts fd I/O, staging write data or copying back any bytes read.
     pub fn fd_io(
         &self,
         pending_child: Option<ProcessId>,
@@ -36,6 +36,9 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         write: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, Channel::Error> {
+        if write && !bytes.is_empty() {
+            self.write_shared_buffer(buffer, bytes);
+        }
         let response = self.fd_request(FdRequest {
             pending_child,
             operation: FdOperation::Io {
@@ -51,7 +54,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             } => count as usize,
             _ => 0,
         };
-        if count != 0 {
+        if !write && count != 0 {
             self.read_shared_buffer(buffer, &mut bytes[..count]);
         }
         Ok(response)

@@ -3626,7 +3626,7 @@ mod tests {
     use crate::{
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
-    use litebox_broker_protocol::event::EventConsumption;
+    use litebox_broker_protocol::fd::{FdIoTarget, FdKind, FdResponse};
     use litebox_broker_protocol::fs::{
         DirectoryReadMode, FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence,
         FileStatusFlags, FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
@@ -3885,13 +3885,7 @@ mod tests {
         // Adding nothing changes nothing, so it wakes no one.
         assert_eq!(crate::event::add(&parent, event, 0), Ok(ready));
         assert_eq!(take_republished(&parent_sink), []);
-        assert_eq!(
-            crate::event::consume(&parent, event),
-            Ok(EventConsumption {
-                value: 2,
-                readiness: ReadinessFlags::WRITE,
-            })
-        );
+        assert_eq!(crate::event::consume(&parent, event), Ok(2));
         assert_eq!(
             take_republished(&parent_sink),
             [(event, ReadinessFlags::WRITE)]
@@ -6227,23 +6221,55 @@ mod tests {
             source.duplicate_object_reference_to(event, &denied_target, ObjectRights::WAIT),
             Err(BrokerError::PolicyDenied)
         );
+        let write_only_event = source
+            .duplicate_object_reference_to(event, &target, ObjectRights::WRITE)
+            .unwrap();
         assert_eq!(source.close_object_reference(event), Ok(()));
+        let readiness: Arc<dyn ReadinessSink> = readiness_sink();
+        let ([reader, writer], _) = target
+            .reserve_fds::<2>(false)
+            .unwrap()
+            .install(
+                &target,
+                &target,
+                [
+                    (duplicated_event, FdKind::Event),
+                    (write_only_event, FdKind::Event),
+                ],
+                &readiness,
+            )
+            .unwrap();
+        let read_fd = FdIoTarget::Number(reader.number);
+        let write_fd = FdIoTarget::Number(writer.number);
+        let mut bytes = 1u64.to_ne_bytes();
         assert_eq!(
-            crate::event::add(&target, duplicated_event, 1),
+            target.fd_io(read_fd, &mut bytes[..], true),
             Err(BrokerError::InvalidRights)
         );
         assert_eq!(
-            crate::event::consume(&target, duplicated_event),
-            Ok(EventConsumption {
-                value: 1,
-                readiness: ReadinessFlags::READ | ReadinessFlags::WRITE,
-            })
+            target.fd_io(write_fd, &mut bytes[..], false),
+            Err(BrokerError::InvalidRights)
+        );
+        assert_eq!(
+            target.fd_io(write_fd, &mut bytes[..], true),
+            Ok(FdResponse::Io(8))
+        );
+        bytes.fill(0);
+        assert_eq!(
+            target.fd_io(read_fd, &mut bytes[..], false),
+            Ok(FdResponse::Io(8))
+        );
+        assert_eq!(u64::from_ne_bytes(bytes), 1);
+        assert_eq!(
+            target.check_readiness(duplicated_event),
+            Ok(ReadinessFlags::READ | ReadinessFlags::WRITE)
         );
         assert_eq!(
             target.duplicate_object_reference_to(duplicated_event, &source, ObjectRights::WRITE),
             Err(BrokerError::InvalidRights)
         );
-        assert_eq!(target.close_object_reference(duplicated_event), Ok(()));
+        target.close_fd(reader.number).unwrap();
+        target.close_fd(writer.number).unwrap();
 
         let (reader, writer) = crate::pipe::create(&source, 4, 2, FileOpenFlags::NONE).unwrap();
         let duplicated_writer = source
@@ -6708,13 +6734,8 @@ mod tests {
             crate::event::add(&process, handle, 1),
             Ok(ReadinessFlags::READ | ReadinessFlags::WRITE)
         );
-        assert_eq!(
-            crate::event::consume(&process, handle),
-            Ok(EventConsumption {
-                value: 1,
-                readiness: ReadinessFlags::WRITE,
-            })
-        );
+        assert_eq!(crate::event::consume(&process, handle), Ok(1));
+        assert_eq!(process.check_readiness(handle), Ok(ReadinessFlags::WRITE));
         let second_handle = crate::event::create(&process, 0, FileOpenFlags::NONE).unwrap();
         assert_eq!(
             crate::event::create(&process, 0, FileOpenFlags::NONE),

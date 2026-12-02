@@ -20,7 +20,6 @@ extern crate std;
 mod macros;
 
 pub mod error;
-pub mod event;
 pub mod fd;
 pub mod fs;
 pub mod message;

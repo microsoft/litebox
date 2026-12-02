@@ -15,8 +15,8 @@ use litebox_common_linux::errno::Errno;
 use super::file::AnyTypedFd;
 use super::file::File;
 use super::{
-    epoll::EpollFile, eventfd::EventFile, inet::InetSocket, pidfd::PidFile, pipe::PipeEnd,
-    unix::UnixSocket, vsock::VsockSocket,
+    epoll::EpollFile, inet::InetSocket, pidfd::PidFile, pipe::PipeEnd, unix::UnixSocket,
+    vsock::VsockSocket,
 };
 use crate::{GlobalState, ShimPlatform, Task};
 
@@ -26,7 +26,6 @@ enum WeakFd<P: ShimPlatform> {
     File(Weak<File<P>>),
     Inet(Weak<InetSocket<P>>),
     Pipe(Weak<PipeEnd<P>>),
-    Eventfd(Weak<EventFile<P>>),
     Epoll(Weak<EpollFile<P>>),
     Unix(Weak<UnixSocket<P>>),
     Vsock(Weak<VsockSocket<P>>),
@@ -39,7 +38,6 @@ macro_rules! fd_variants {
             $from::File(fd) => $map(fd).map($to::File),
             $from::Inet(fd) => $map(fd).map($to::Inet),
             $from::Pipe(fd) => $map(fd).map($to::Pipe),
-            $from::Eventfd(fd) => $map(fd).map($to::Eventfd),
             $from::Epoll(fd) => $map(fd).map($to::Epoll),
             $from::Unix(fd) => $map(fd).map($to::Unix),
             $from::Vsock(fd) => $map(fd).map($to::Vsock),
@@ -187,7 +185,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         {
             return Ok(None);
         }
-        let fd = if info.kind == FdKind::Timer {
+        let fd = if matches!(info.kind, FdKind::Event | FdKind::Timer) {
             Fd::Broker(info)
         } else if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
             Fd::Typed(fd)
@@ -257,8 +255,7 @@ impl<P: ShimPlatform> GlobalState<P> {
             FdKind::Vsock => AnyTypedFd::Vsock(Arc::new(
                 self.litebox.borrow_fd_vsock_socket(handle)?.into(),
             )),
-            FdKind::Event => AnyTypedFd::Eventfd(Arc::new(self.borrow_eventfd(handle)?)),
-            FdKind::Timer => unreachable!("timerfds have no typed view"),
+            FdKind::Event | FdKind::Timer => unreachable!("counter fds have no typed view"),
             FdKind::Epoll => AnyTypedFd::Epoll(Arc::new(self.borrow_epoll(handle)?)),
             FdKind::Pidfd => AnyTypedFd::Pidfd(Arc::new(self.borrow_pidfd(handle)?)),
         })

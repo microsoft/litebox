@@ -12,8 +12,10 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static ssize_t sys_sendfile(int out_fd, int in_fd, off_t *offset, size_t count) {
@@ -202,6 +204,68 @@ static int test_blocking_write_wakeup(void) {
     return expect_close(fd) == 0 ? 0 : 7;
 }
 
+static void test_writev(void) {
+    int fd = eventfd(0, EFD_NONBLOCK);
+    TEST_ASSERT(fd >= 0, "eventfd for writev");
+    uint64_t words[] = {2, 3, 5};
+    struct iovec iovs[] = {{&words[0], 8}, {&words[1], 8}, {&words[2], 8}};
+    TEST_ASSERT(writev(fd, iovs, 3) == 24, "writev must write all three words");
+    TEST_ASSERT(read_value(fd, 10) == 0, "writev counter sum");
+
+    words[0] = UINT64_MAX - 2;
+    TEST_ASSERT(writev(fd, iovs, 3) == 8, "writev must stop at the first overflowing word");
+    TEST_ASSERT(read_value(fd, UINT64_MAX - 2) == 0, "writev must apply words in order");
+
+    words[0] = 2;
+    iovs[1].iov_len = 0;
+    TEST_ASSERT(writev(fd, iovs, 3) == 16, "writev must skip an empty iovec");
+    TEST_ASSERT(read_value(fd, 7) == 0, "writev counter after an empty iovec");
+    iovs[1].iov_len = 4;
+    TEST_ASSERT(writev(fd, iovs, 3) == 8, "writev must stop at a short iovec");
+    TEST_ASSERT(read_value(fd, 2) == 0, "short iovecs must not contribute to the counter");
+    iovs[0].iov_len = 4;
+    TEST_ASSERT(writev(fd, iovs, 2) == -1 && errno == EINVAL,
+                "short iovecs must not be joined into a word");
+    TEST_ASSERT(close(fd) == 0, "close writev eventfd");
+}
+
+struct writev_thread_args {
+    int fd;
+    ssize_t written;
+};
+
+static void *blocked_writev(void *arg) {
+    struct writev_thread_args *args = arg;
+    uint64_t words[] = {UINT64_MAX - 1, 1};
+    struct iovec iovs[] = {{&words[0], 8}, {&words[1], 8}};
+    args->written = writev(args->fd, iovs, 2);
+    return NULL;
+}
+
+static void noop_signal_handler(int signal) {
+    (void)signal;
+}
+
+static void test_interrupted_writev(void) {
+    struct sigaction action = {.sa_handler = noop_signal_handler};
+    sigemptyset(&action.sa_mask);
+    TEST_ASSERT(sigaction(SIGUSR1, &action, NULL) == 0, "install writev interrupt handler");
+
+    int fd = eventfd(0, 0);
+    TEST_ASSERT(fd >= 0, "eventfd for blocking writev");
+    struct writev_thread_args args = {.fd = fd, .written = -1};
+    pthread_t thread;
+    TEST_ASSERT(pthread_create(&thread, NULL, blocked_writev, &args) == 0, "start writev thread");
+    struct pollfd poll_fd = {.fd = fd, .events = POLLIN};
+    TEST_ASSERT(poll(&poll_fd, 1, 5000) == 1 && (poll_fd.revents & POLLIN),
+                "the first writev word must be applied before the second blocks");
+    TEST_ASSERT(pthread_kill(thread, SIGUSR1) == 0, "interrupt blocked writev");
+    TEST_ASSERT(pthread_join(thread, NULL) == 0 && args.written == 8,
+                "interrupted writev must return the bytes already written");
+    TEST_ASSERT(read_value(fd, UINT64_MAX - 1) == 0, "blocked word must not be added");
+    TEST_ASSERT(close(fd) == 0, "close blocking writev eventfd");
+}
+
 static int test_epoll_wakeup(void) {
     int fd = eventfd(0, 0);
     if (fd < 0) {
@@ -291,6 +355,12 @@ int main(void) {
     if (fd < 0) {
         return 10;
     }
+    struct stat status;
+    TEST_ASSERT(fstat(fd, &status) == 0 && status.st_mode == (S_IRUSR | S_IWUSR),
+                "eventfd fstat must report an anonymous inode with owner read/write mode");
+    uint32_t short_word = 0;
+    TEST_ASSERT(write(fd, &short_word, sizeof(short_word)) == -1 && errno == EINVAL,
+                "eventfd write shorter than one word must fail");
     if (expect_poll_events(fd, POLLOUT) != 0) {
         return 11;
     }
@@ -523,6 +593,8 @@ int main(void) {
     if (test_blocking_write_wakeup() != 0) {
         return 141;
     }
+    test_writev();
+    test_interrupted_writev();
     if (test_epoll_wakeup() != 0) {
         return 142;
     }

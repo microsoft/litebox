@@ -3,11 +3,12 @@
 
 //! Broker-owned event object operations.
 
-use crate::object::{ObjectEntry, ObjectRights, StatusFlags};
+#[cfg(test)]
+use crate::object::ObjectRights;
+use crate::object::{ObjectEntry, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessWatchers};
 use crate::{BrokerError, BrokerProcess, Result};
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::event::EventConsumption;
 use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use spin::Mutex;
@@ -45,26 +46,27 @@ pub fn create_with_mode(
     )))
 }
 
-/// Adds readiness credits to a broker-owned event object.
-///
-/// Fails with `WouldBlock` if the count would exceed its maximum, or
-/// `NonBlockingWouldBlock` if the event is also non-blocking.
-pub fn add(process: &BrokerProcess, handle: ObjectHandle, value: u64) -> Result<ReadinessFlags> {
+#[cfg(test)]
+pub(crate) fn add(
+    process: &BrokerProcess,
+    handle: ObjectHandle,
+    value: u64,
+) -> Result<ReadinessFlags> {
     let object = process.authorized_object(handle, ObjectRights::WRITE)?;
     let mut object = object.write();
-    object.as_event_mut()?.add(value)
+    let event = object.as_event_mut()?;
+    event.add(value)?;
+    Ok(event.readiness())
 }
 
-/// Consumes readiness credits from a broker-owned event object.
-///
-/// Fails with `WouldBlock` if the count is zero, or `NonBlockingWouldBlock`
-/// if the event is also non-blocking.
-pub fn consume(process: &BrokerProcess, handle: ObjectHandle) -> Result<EventConsumption> {
+#[cfg(test)]
+pub(crate) fn consume(process: &BrokerProcess, handle: ObjectHandle) -> Result<u64> {
     let object = process.authorized_object(handle, ObjectRights::WAIT)?;
     let mut object = object.write();
     object.as_event_mut()?.consume()
 }
 
+#[cfg(test)]
 impl ObjectEntry {
     fn as_event_mut(&mut self) -> Result<&mut EventObject> {
         match self {
@@ -94,20 +96,23 @@ impl EventObject {
         }
     }
 
-    fn add(&mut self, value: u64) -> Result<ReadinessFlags> {
+    pub(crate) fn add(&mut self, value: u64) -> Result<()> {
+        if value == u64::MAX {
+            return Err(BrokerError::InvalidArgument);
+        }
         self.count = self
             .count
             .checked_add(value)
             .filter(|count| *count <= MAX_EVENT_COUNT)
             .ok_or(BrokerError::would_block(self.status.nonblocking()))?;
-        let readiness = self.readiness();
         if value != 0 {
+            let readiness = self.readiness();
             self.watchers.get_mut().publish(readiness);
         }
-        Ok(readiness)
+        Ok(())
     }
 
-    fn consume(&mut self) -> Result<EventConsumption> {
+    pub(crate) fn consume(&mut self) -> Result<u64> {
         if self.count == 0 {
             return Err(BrokerError::would_block(self.status.nonblocking()));
         }
@@ -116,7 +121,7 @@ impl EventObject {
         self.count -= value;
         let readiness = self.readiness();
         self.watchers.get_mut().publish(readiness);
-        Ok(EventConsumption { value, readiness })
+        Ok(value)
     }
 
     pub(crate) fn readiness(&self) -> ReadinessFlags {

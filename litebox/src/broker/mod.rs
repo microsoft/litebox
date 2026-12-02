@@ -14,7 +14,6 @@ use core::{
 use hashbrown::HashMap;
 use litebox_broker_local::{BrokerLocal, ReceivedUnixSocket};
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::event::ConsumeEventResponse;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdRequest, FdResponse,
 };
@@ -399,13 +398,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         name: SocketOptionName,
     ) -> core::result::Result<SocketOptionValue, BrokerControlError>;
 
-    fn create_event_with_count(
-        &self,
-        initial_count: u64,
-        flags: FileOpenFlags,
-        semaphore: bool,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
     fn check_readiness(
         &self,
         handle: ObjectHandle,
@@ -422,17 +414,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         mask: FileOpenFlags,
         flags: FileOpenFlags,
     ) -> core::result::Result<(), BrokerControlError>;
-
-    fn add_event(
-        &self,
-        handle: ObjectHandle,
-        value: u64,
-    ) -> core::result::Result<ReadinessFlags, BrokerControlError>;
-
-    fn consume_event(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<ConsumeEventResponse, BrokerControlError>;
 
     fn read_clocks(
         &self,
@@ -1706,15 +1687,6 @@ where
         self.request(|local| local.get_socket_option(handle, name))
     }
 
-    fn create_event_with_count(
-        &self,
-        initial_count: u64,
-        flags: FileOpenFlags,
-        semaphore: bool,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(|local| local.create_event_with_count(initial_count, flags, semaphore))
-    }
-
     fn check_readiness(
         &self,
         handle: ObjectHandle,
@@ -1736,21 +1708,6 @@ where
         flags: FileOpenFlags,
     ) -> core::result::Result<(), BrokerControlError> {
         self.request(|local| local.set_status_flags(handle, mask, flags))
-    }
-
-    fn add_event(
-        &self,
-        handle: ObjectHandle,
-        value: u64,
-    ) -> core::result::Result<ReadinessFlags, BrokerControlError> {
-        self.request(|local| local.add_event(handle, value))
-    }
-
-    fn consume_event(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<ConsumeEventResponse, BrokerControlError> {
-        self.request(|local| local.consume_event(handle))
     }
 
     fn read_clocks(

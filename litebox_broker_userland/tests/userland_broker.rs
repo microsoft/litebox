@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use litebox_broker_local::BrokerLocal;
+use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::process::{AllocateChildRequest, ProcessStartupData};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -50,6 +51,32 @@ fn main() {
     } else {
         run_parent_test();
     }
+}
+
+fn create_eventfd<Channel: LocalCallChannel>(
+    local: &BrokerLocal<Channel>,
+    initial_count: u64,
+) -> u32
+where
+    Channel::Error: std::fmt::Debug,
+{
+    let response = local
+        .fd_request(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::Event {
+                    initial_count,
+                    flags: FileOpenFlags::NONE,
+                    semaphore: false,
+                },
+                cloexec: false,
+            },
+        })
+        .unwrap();
+    let FdResponse::Installed { first, .. } = response else {
+        panic!("unexpected eventfd response: {response:?}");
+    };
+    first.number
 }
 
 fn run_parent_test() {
@@ -246,9 +273,7 @@ fn run_fake_runner(args: &[OsString]) {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        local
-            .create_event_with_count(0, FileOpenFlags::NONE, false)
-            .unwrap();
+        create_eventfd(&local, 0);
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
             .unwrap();
         unreachable!("the runner killed itself");
@@ -380,35 +405,45 @@ fn run_fake_runner(args: &[OsString]) {
             let start = Arc::clone(&start);
             std::thread::spawn(move || {
                 start.wait();
-                local
-                    .create_event_with_count(initial_count, FileOpenFlags::NONE, false)
-                    .unwrap()
+                create_eventfd(&local, initial_count)
             })
         })
         .collect::<Vec<_>>();
     start.wait();
-    let mut concurrent_handles = callers
+    let mut concurrent_fds = callers
         .into_iter()
         .map(|caller| caller.join().unwrap())
         .collect::<Vec<_>>();
-    concurrent_handles.sort();
-    concurrent_handles.dedup();
-    assert_eq!(concurrent_handles.len(), 16);
+    concurrent_fds.sort_unstable();
+    concurrent_fds.dedup();
+    assert_eq!(concurrent_fds.len(), 16);
 
-    let handle = local
-        .create_event_with_count(0, FileOpenFlags::NONE, false)
-        .unwrap();
+    let fd = create_eventfd(&local, 0);
+    let poll = || {
+        local
+            .fd_request(FdRequest {
+                pending_child: None,
+                operation: FdOperation::Poll(fd),
+            })
+            .unwrap()
+    };
+    assert_eq!(poll(), FdResponse::Readiness(ReadinessFlags::WRITE));
+    let buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], 8).unwrap();
     assert_eq!(
-        local.check_readiness(handle).unwrap(),
-        ReadinessFlags::WRITE
+        local
+            .fd_io(
+                None,
+                FdIoTarget::Number(fd),
+                buffer,
+                true,
+                &mut 1u64.to_ne_bytes()
+            )
+            .unwrap(),
+        FdResponse::Io(8)
     );
-
-    let readiness = ReadinessFlags::READ | ReadinessFlags::WRITE;
-    assert_eq!(local.add_event(handle, 1).unwrap(), readiness);
-
     assert_eq!(
-        local.check_readiness(handle).unwrap(),
-        ReadinessFlags::READ | ReadinessFlags::WRITE
+        poll(),
+        FdResponse::Readiness(ReadinessFlags::READ | ReadinessFlags::WRITE)
     );
 
     let pipe = local.create_pipe(64, 16, FileOpenFlags::NONE).unwrap();

@@ -306,7 +306,7 @@ mod tests {
         let read = |fd| {
             let mut bytes = [0; 8];
             assert_eq!(
-                process.fd_io(FdIoTarget::Number(fd), &mut bytes.as_mut_slice(), false)?,
+                process.fd_io(FdIoTarget::Number(fd), bytes.as_mut_slice(), false)?,
                 FdResponse::Io(8)
             );
             Ok(u64::from_ne_bytes(bytes))

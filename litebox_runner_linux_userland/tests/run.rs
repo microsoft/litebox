@@ -1516,7 +1516,7 @@ console.log(content);
 
     eventfd_runner.broker_socket(&control_socket_path).run();
     // Every successful explicit close must reach the broker, even for duplicates.
-    assert_eq!(broker_thread.next_close_object_count(), 17);
+    assert_eq!(broker_thread.next_close_object_count(), 19);
 
     pipe_runner.broker_socket(&control_socket_path).run();
     // Each close of a pipe end reaches the broker, including the duplicate writer.

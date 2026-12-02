@@ -12,12 +12,12 @@ use litebox_broker_protocol::socket::{AcceptSocketRequest, SocketType};
 use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
 
 use super::{
-    Arc, BrokerOperation, BrokerProcess, BrokerResult, EventRequest, EventResponse, FileError,
-    FileRequest, FileResponse, PipeRequest, PipeResponse, ProcessRequest, ProcessResponse,
-    ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool,
-    SharedBufferSequence, SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest,
-    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse, handle_pipe_request,
-    handle_request, handle_unix_socket_request, write_shared_buffer,
+    Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
+    PipeRequest, PipeResponse, ProcessRequest, ProcessResponse, ReadinessQueueRequest,
+    ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool, SharedBufferSequence,
+    SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest, UnixSocketResponse,
+    VsockSocketRequest, VsockSocketResponse, handle_pipe_request, handle_request,
+    handle_unix_socket_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -228,10 +228,27 @@ fn create<Memory: SharedMemory>(
             })),
             FdKind::Vsock,
         ),
-        FdCreate::Event(request) => (
-            BrokerOperation::Event(EventRequest::Create(request)),
-            FdKind::Event,
-        ),
+        FdCreate::Event {
+            initial_count,
+            flags,
+            semaphore,
+        } => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = litebox_broker_core::event::create_with_mode(
+                process,
+                initial_count,
+                flags,
+                semaphore,
+            )?;
+            let ([first], revision) =
+                pending.install(process, target, [(handle, FdKind::Event)], readiness)?;
+            return Ok(FdResponse::Installed {
+                revision,
+                first,
+                second: None,
+                peer: None,
+            });
+        }
         FdCreate::Timer(request) => {
             let pending = target.reserve_fds::<1>(cloexec)?;
             let handle = litebox_broker_core::timer::create(
@@ -335,7 +352,6 @@ fn create<Memory: SharedMemory>(
             response.handle,
             Some(FdPeer::Vsock(response.remote_address)),
         ),
-        BrokerResult::Event(EventResponse::Create(response)) => (response.handle, None),
         BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(response)) => {
             (response.handle, None)
         }
