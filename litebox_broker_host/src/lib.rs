@@ -606,6 +606,9 @@ fn handle_process_request<Memory: SharedMemory>(
         ProcessRequest::CreateNamespaces(request) => process
             .create_namespaces(request)
             .map(|()| ProcessResponse::CreateNamespaces),
+        ProcessRequest::JoinNamespaces(request) => process
+            .join_namespaces(request)
+            .map(ProcessResponse::JoinNamespaces),
         ProcessRequest::DuplicateObjectsToChild(request) => {
             return duplicate_objects_to_child(process, request, shared_buffers, readiness_sink)
                 .map(|()| ProcessResponse::DuplicateObjectsToChild);

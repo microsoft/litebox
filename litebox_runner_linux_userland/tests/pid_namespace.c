@@ -1,10 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Checks PID namespaces: creating them with `clone` and `unshare`, the IDs processes see in them,
-// orphans, the first process's signal rules and exit, `CLONE_PARENT`, and the segment creator IDs
-// processes see. Runs as guest root, or, with the argument `unprivileged`, as another user, who
-// can't create namespaces.
+// Checks PID namespaces: creating them with `clone` and `unshare`, joining them with `setns`, the
+// IDs processes see in them, orphans, the first process's signal rules and exit, `CLONE_PARENT`,
+// and the segment creator IDs processes see. Runs as guest root, or, with the argument
+// `unprivileged`, as another user, who can't create or join namespaces.
 //
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -33,6 +33,17 @@ static int failures;
         if (!(condition)) {                                                                        \
             printf("failed line=%d errno=%d\n", __LINE__, errno);                                  \
             failures++;                                                                            \
+        }                                                                                          \
+    } while (0)
+
+// Like `CHECK`, but ends the test case, such as when a child it would wait for or signal wasn't
+// created: waiting for -1 waits for any child, and signaling -1 signals every process.
+#define REQUIRE(condition)                                                                         \
+    do {                                                                                           \
+        if (!(condition)) {                                                                        \
+            printf("failed line=%d errno=%d\n", __LINE__, errno);                                  \
+            failures++;                                                                            \
+            return;                                                                                \
         }                                                                                          \
     } while (0)
 
@@ -513,7 +524,190 @@ static void a_vfork_first_process_ignores_its_own_sigkill(void) {
     CHECK(exited_with(child, 0));
 }
 
-// Without root, neither `unshare` nor `clone` creates a namespace.
+static int sys_pidfd_open(pid_t pid) { return (int)syscall(SYS_pidfd_open, pid, 0); }
+
+static int sys_setns(int fd, int nstype) { return (int)syscall(SYS_setns, fd, nstype); }
+
+// Returns the errno of `setns(fd, CLONE_NEWPID)` in a child, or 0 if it succeeded.
+static int setns_errno_in_child(int fd) {
+    pid_t child = fork();
+    if (child == 0) {
+        _exit(sys_setns(fd, CLONE_NEWPID) == 0 ? 0 : errno);
+    }
+    int status = 0;
+    return child > 0 && reap(child, &status) == child && WIFEXITED(status) ? WEXITSTATUS(status)
+                                                                            : -1;
+}
+
+// A container's entrypoint: the first process of a new namespace, started as the guest service
+// does, which exits with 0 once a byte is written to `stop`. Its `pid` is -1 if it wasn't created.
+struct container {
+    pid_t pid;
+    int pidfd;
+    int stop;
+};
+
+static struct container start_container(void) {
+    int control[2];
+    CHECK(pipe(control) == 0);
+    int pidfd = -1;
+    struct clone_args args = {
+        .flags = CLONE_NEWPID | CLONE_PIDFD,
+        .pidfd = (uint64_t)(uintptr_t)&pidfd,
+        .exit_signal = SIGCHLD,
+    };
+    pid_t first = (pid_t)syscall(SYS_clone3, &args, sizeof args);
+    if (first == 0) {
+        close(control[1]);
+        char byte;
+        _exit(read(control[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    close(control[0]);
+    CHECK(first > 0);
+    return (struct container){.pid = first, .pidfd = pidfd, .stop = control[1]};
+}
+
+static int stop_container(struct container *container) {
+    int stopped = write(container->stop, "x", 1) == 1 && exited_with(container->pid, 0);
+    close(container->pidfd);
+    close(container->stop);
+    return stopped;
+}
+
+// After `setns`, the caller keeps its ID and its children join the namespace, where their parent
+// is outside it, and no thread can be created. Joining its own namespace undoes it.
+static int setns_sends_children_to_a_process_s_namespace(int pidfd) {
+    pid_t self = getpid();
+    int own = sys_pidfd_open(self);
+    if (own < 0 || sys_setns(pidfd, CLONE_NEWPID) != 0 || getpid() != self) {
+        return 10;
+    }
+    pid_t joined = fork();
+    if (joined == 0) {
+        _exit(getpid() > 1 && getppid() == 0 ? 0 : 1);
+    }
+    pthread_t thread;
+    if (!exited_with(joined, 0) || pthread_create(&thread, NULL, no_op, NULL) != EINVAL) {
+        return 11;
+    }
+    if (sys_setns(own, CLONE_NEWPID) != 0) {
+        return 12;
+    }
+    pid_t sibling = fork();
+    if (sibling == 0) {
+        _exit(getppid() == self ? 0 : 1);
+    }
+    return exited_with(sibling, 0) ? 0 : 13;
+}
+
+static void setns_joins_a_process_s_namespace(void) {
+    struct container container = start_container();
+    REQUIRE(container.pid > 0);
+    pid_t helper = fork();
+    if (helper == 0) {
+        _exit(setns_sends_children_to_a_process_s_namespace(container.pidfd));
+    }
+    REQUIRE(helper > 0);
+    int status = 0;
+    CHECK(reap(helper, &status) == helper && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(stop_container(&container));
+}
+
+static void setns_checks_its_arguments(void) {
+    int pipe_ends[2];
+    CHECK(pipe(pipe_ends) == 0);
+    int own = sys_pidfd_open(getpid());
+    int path_only = open("/", O_PATH | O_DIRECTORY);
+    CHECK(own >= 0 && path_only >= 0);
+    close(pipe_ends[1]);
+    CHECK(sys_setns(pipe_ends[1], CLONE_NEWPID) == -1 && errno == EBADF);
+    CHECK(sys_setns(path_only, CLONE_NEWPID) == -1 && errno == EBADF);
+    CHECK(sys_setns(pipe_ends[0], CLONE_NEWPID) == -1 && errno == EINVAL);
+    CHECK(sys_setns(own, 0) == -1 && errno == EINVAL);
+    // A namespace above the caller's can't be joined, even through an inherited pidfd.
+    pid_t first = clone_child(CLONE_NEWPID);
+    if (first == 0) {
+        _exit(sys_setns(own, CLONE_NEWPID) == -1 && errno == EINVAL ? 0 : 1);
+    }
+    REQUIRE(first > 0);
+    CHECK(exited_with(first, 0));
+    close(pipe_ends[0]);
+    close(path_only);
+    close(own);
+}
+
+static void setns_to_an_exited_process_fails(void) {
+    struct container container = start_container();
+    REQUIRE(container.pid > 0);
+    int pidfd = dup(container.pidfd);
+    CHECK(write(container.stop, "x", 1) == 1);
+    struct pollfd exited = {.fd = pidfd, .events = POLLIN};
+    CHECK(poll(&exited, 1, 5000) == 1);
+    CHECK(setns_errno_in_child(pidfd) == ESRCH);
+    CHECK(exited_with(container.pid, 0));
+    close(pidfd);
+    close(container.pidfd);
+    close(container.stop);
+}
+
+// Starts an exec process as the guest service does: a helper joins the entrypoint's namespace and
+// creates the exec process as its sibling, so that this process is its parent. Returns -1 on
+// failure.
+static pid_t start_exec_process(int pidfd, int (*body)(void)) {
+    int report[2];
+    CHECK(pipe(report) == 0);
+    pid_t helper = fork();
+    if (helper == 0) {
+        if (sys_setns(pidfd, CLONE_NEWPID) != 0) {
+            _exit(1);
+        }
+        pid_t exec_process = clone_child(CLONE_PARENT);
+        if (exec_process == 0) {
+            _exit(body());
+        }
+        _exit(write(report[1], &exec_process, sizeof exec_process) == sizeof exec_process ? 0 : 2);
+    }
+    pid_t exec_process = -1;
+    if (helper <= 0 || !exited_with(helper, 0) ||
+        read(report[0], &exec_process, sizeof exec_process) != sizeof exec_process) {
+        exec_process = -1;
+    }
+    close(report[0]);
+    close(report[1]);
+    return exec_process;
+}
+
+static int exec_process_sees_the_container(void) {
+    return getpid() > 1 && getppid() == 0 && kill(1, 0) == 0 ? 0 : 1;
+}
+
+static int wait_forever(void) {
+    for (;;) {
+        pause();
+    }
+    return 0;
+}
+
+// Exec processes run in the entrypoint's namespace, and are killed when it exits. As in Linux,
+// its exit is reported only once they are collected.
+static void exec_into_a_namespace_as_the_guest_service_does(void) {
+    struct container container = start_container();
+    REQUIRE(container.pid > 0);
+    pid_t exec_process = start_exec_process(container.pidfd, exec_process_sees_the_container);
+    REQUIRE(exec_process > 0);
+    CHECK(exited_with(exec_process, 0));
+    pid_t waiting = start_exec_process(container.pidfd, wait_forever);
+    REQUIRE(waiting > 0);
+    CHECK(write(container.stop, "x", 1) == 1);
+    int status = 0;
+    CHECK(reap(waiting, &status) == waiting && WIFSIGNALED(status) &&
+          WTERMSIG(status) == SIGKILL);
+    CHECK(exited_with(container.pid, 0));
+    close(container.pidfd);
+    close(container.stop);
+}
+
+// Without root, neither `unshare` nor `clone` creates a namespace, and `setns` joins none.
 static int unprivileged_creates_no_namespace(void) {
     int code = unshare(CLONE_NEWPID) == -1 && errno == EPERM ? 0 : 1;
     pid_t child = clone_child(CLONE_NEWPID);
@@ -522,6 +716,24 @@ static int unprivileged_creates_no_namespace(void) {
     }
     if (child != -1 || errno != EPERM) {
         code = 2;
+    }
+    int own = sys_pidfd_open(getpid());
+    if (own < 0 || sys_setns(own, CLONE_NEWPID) != -1 || errno != EPERM) {
+        code = 3;
+    }
+    // As in Linux, a process that exited fails before the permission check.
+    pid_t exited = fork();
+    if (exited == 0) {
+        _exit(0);
+    }
+    int exited_fd = exited > 0 ? sys_pidfd_open(exited) : -1;
+    struct pollfd readable = {.fd = exited_fd, .events = POLLIN};
+    if (exited_fd < 0 || poll(&readable, 1, 5000) != 1 ||
+        sys_setns(exited_fd, CLONE_NEWPID) != -1 || errno != ESRCH) {
+        code = 4;
+    }
+    if (exited > 0) {
+        exited_with(exited, 0);
     }
     printf("pid-namespace unprivileged code=%d\n", code);
     return code;
@@ -547,6 +759,10 @@ int main(int argc, char **argv) {
     clone_parent_makes_a_sibling();
     vfork_makes_a_first_process();
     a_vfork_first_process_ignores_its_own_sigkill();
+    setns_joins_a_process_s_namespace();
+    setns_checks_its_arguments();
+    setns_to_an_exited_process_fails();
+    exec_into_a_namespace_as_the_guest_service_does();
     printf("pid-namespace failures=%d\n", failures);
     return failures != 0;
 }

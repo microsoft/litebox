@@ -1008,6 +1008,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Shmat { .. }
                     | SyscallRequest::Shmdt { .. }
                     | SyscallRequest::Shmctl { .. }
+                    | SyscallRequest::Setns { .. }
                     | SyscallRequest::Uname { .. }
                     | SyscallRequest::Sethostname { .. }
                     | SyscallRequest::Setdomainname { .. }
@@ -1741,6 +1742,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::Getpgrp => self.sys_getpgrp(),
             SyscallRequest::Setsid => self.sys_setsid(),
             SyscallRequest::Unshare { flags } => self.sys_unshare(flags),
+            SyscallRequest::Setns { fd, nstype } => self.sys_setns(fd, nstype),
             SyscallRequest::Getsid { pid } => self.sys_getsid(pid),
             SyscallRequest::Getuid => Ok(self.sys_getuid() as usize),
             SyscallRequest::Getgid => Ok(self.sys_getgid() as usize),

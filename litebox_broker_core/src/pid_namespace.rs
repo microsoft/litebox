@@ -193,6 +193,10 @@ impl PidNamespace {
         self.first_process.call_once(|| Arc::downgrade(process));
     }
 
+    pub(crate) fn has_first_process(&self) -> bool {
+        self.first_process.get().is_some()
+    }
+
     /// Returns whether `process` is this namespace's first process.
     pub(crate) fn is_first_process(&self, process: &BrokerProcess) -> bool {
         self.first_process
@@ -347,14 +351,17 @@ mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
     use litebox_broker_protocol::process::AllocateChildRequest;
 
+    use litebox_broker_protocol::fs::FileOpenFlags;
     use litebox_broker_protocol::process::{
-        ChildSelector, CpuTime, PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit,
+        ChildSelector, CpuTime, JoinNamespacesRequest, PidNamespaceOptions, ProcessExitStatus,
+        ResourceKind, ResourceLimit,
     };
     use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
     use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ProcessId};
 
     use super::PidNamespace;
     use crate::id::IdAllocator;
+    use crate::readiness::ReadinessSink;
     use crate::readiness::tests::TestReadinessSink;
     use crate::test_support::{TestBroker, TestBrokerBuilder};
     use crate::{
@@ -1160,5 +1167,106 @@ mod tests {
 
         exit(&middle);
         assert!(orphan.is_child_of(&first));
+    }
+
+    fn open_process_handle(process: &BrokerProcess, target: &BrokerProcess) -> ObjectHandle {
+        let target = target
+            .process_id_in_namespace(process.pid_namespace())
+            .unwrap();
+        let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        process
+            .open_process_handle(target, FileOpenFlags::NONE, &sink)
+            .unwrap()
+    }
+
+    /// Joins the PID namespace of `source`'s process for `process`'s later
+    /// children, returning whether it is nested in `process`'s own.
+    fn join(process: &BrokerProcess, source: ObjectHandle) -> crate::Result<bool> {
+        process
+            .join_namespaces(JoinNamespacesRequest {
+                source,
+                children_pid_namespace: true,
+            })
+            .map(|joined| joined.children_pid_namespace_nested)
+    }
+
+    #[test]
+    fn later_children_go_to_a_joined_namespace() {
+        let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
+        let first = nested_child(&root);
+        first.complete_start().unwrap();
+        assert_eq!(join(&root, open_process_handle(&root, &first)), Ok(true));
+        let joined = allocate(&root, None, false).unwrap();
+        assert!(Arc::ptr_eq(joined.pid_namespace(), first.pid_namespace()));
+        assert!(!joined.is_first_process());
+
+        assert_eq!(join(&root, open_process_handle(&root, &root)), Ok(false));
+        let own = allocate(&root, None, false).unwrap();
+        assert!(Arc::ptr_eq(own.pid_namespace(), root.pid_namespace()));
+    }
+
+    #[test]
+    fn a_namespace_above_cannot_be_joined() {
+        let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
+        let own = open_process_handle(&root, &root);
+        let identity = root
+            .allocate_child_process(AllocateChildRequest {
+                new_pid_namespace: Some(PidNamespaceOptions::default()),
+                ..AllocateChildRequest::default()
+            })
+            .unwrap();
+        let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        let inherited = root
+            .duplicate_object_references_to_child(identity.process_id, &[own], &sink)
+            .unwrap()[0];
+        let child = root.take_child_process(identity.process_id).unwrap();
+        child.complete_start().unwrap();
+        assert_eq!(join(&child, inherited), Err(BrokerError::InvalidArgument));
+    }
+
+    #[test]
+    fn a_process_that_reported_its_exit_cannot_be_joined() {
+        let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
+        let child = nested_child(&root);
+        child.complete_start().unwrap();
+        let handle = open_process_handle(&root, &child);
+        child
+            .report_exit_status(ProcessExitStatus::Exited { code: 0 })
+            .unwrap();
+        assert!(child.is_running());
+        assert_eq!(join(&root, handle), Err(BrokerError::PeerClosed));
+    }
+
+    #[test]
+    fn a_namespace_cannot_be_joined_before_its_first_process_is_recorded() {
+        let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
+        let namespace =
+            PidNamespace::new_child(root.pid_namespace(), &root, PidNamespaceOptions::default())
+                .unwrap();
+        let first = root.create_child(&namespace, false).unwrap();
+        let handle = open_process_handle(&root, &first);
+        assert_eq!(join(&root, handle), Err(BrokerError::PeerClosed));
+        namespace.record_first_process(&first);
+        assert_eq!(join(&root, handle), Ok(true));
+    }
+
+    #[test]
+    fn an_exited_joiner_does_not_pin_the_namespace_it_joined() {
+        let mut limits = BrokerCoreLimits::DEFAULT;
+        limits.max_pid_namespaces_per_process = 1;
+        let (_broker, root) = duplicating_broker(limits);
+        let first = allocate(&root, Some(PidNamespaceOptions::default()), false).unwrap();
+        first.complete_start().unwrap();
+        let joiner = allocate(&root, None, false).unwrap();
+        joiner.complete_start().unwrap();
+        join(&joiner, open_process_handle(&joiner, &first)).unwrap();
+
+        let first_id = first.process_id_in_namespace(root.pid_namespace()).unwrap();
+        exit(&first);
+        drop(first);
+        root.collect_child_exit(ChildSelector::Process(first_id))
+            .unwrap();
+        exit(&joiner);
+        allocate(&root, Some(PidNamespaceOptions::default()), false).unwrap();
     }
 }

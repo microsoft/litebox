@@ -158,6 +158,8 @@ impl From<litebox::process::ProcessError> for Errno {
             | litebox::process::ProcessError::NoSuchProcessGroup => Errno::ESRCH,
             litebox::process::ProcessError::NotControllingTerminal => Errno::ENOTTY,
             litebox::process::ProcessError::NotInSession => Errno::EPERM,
+            litebox::process::ProcessError::InvalidNamespace => Errno::EINVAL,
+            litebox::process::ProcessError::HandleClosed => Errno::EBADF,
         }
     }
 }
@@ -1030,6 +1032,8 @@ mod tests {
             (ProcessError::NotControllingTerminal, Errno::ENOTTY),
             (ProcessError::NoSuchProcessGroup, Errno::ESRCH),
             (ProcessError::NotInSession, Errno::EPERM),
+            (ProcessError::InvalidNamespace, Errno::EINVAL),
+            (ProcessError::HandleClosed, Errno::EBADF),
         ];
 
         for (error, expected) in cases {

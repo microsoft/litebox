@@ -3,6 +3,7 @@
 
 //! Process/thread related syscalls.
 
+use crate::syscalls::file::AnyTypedFd;
 use crate::syscalls::signal::{
     PendingSignals, SignalHandlersInner, SignalState, child_termination, siginfo_child,
     siginfo_kill_from, siginfo_tkill_from,
@@ -27,7 +28,7 @@ use litebox::platform::ArchSpecificRegister;
 use litebox::platform::RawConstPointer as _;
 use litebox::platform::TimerHandle;
 use litebox::platform::{ForkError, ForkResult, ProcessHandle, ProcessProvider};
-use litebox::process::{PendingChild, Process, ProcessError};
+use litebox::process::{NamespacesToJoin, PendingChild, Process, ProcessError};
 use litebox::sync::{Mutex, RwLock};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
@@ -299,6 +300,16 @@ pub(super) enum RestartBlock<Instant> {
 /// The UTS and IPC namespace flags, which need the permission check.
 const UTS_AND_IPC_NAMESPACE_FLAGS: CloneFlags = CloneFlags::NEWUTS.union(CloneFlags::NEWIPC);
 
+/// The flags Linux's `setns` accepts with a pidfd (`check_setns_flags`).
+const SETNS_PIDFD_FLAGS: CloneFlags = CloneFlags::NEWNS
+    .union(CloneFlags::NEWUTS)
+    .union(CloneFlags::NEWIPC)
+    .union(CloneFlags::NEWNET)
+    .union(CloneFlags::NEWTIME)
+    .union(CloneFlags::NEWUSER)
+    .union(CloneFlags::NEWPID)
+    .union(CloneFlags::NEWCGROUP);
+
 /// How a new child process relates to the process creating it.
 #[derive(Clone, Copy)]
 struct ChildRelation {
@@ -531,10 +542,9 @@ pub(crate) struct ProcessState<Platform: ShimPlatform> {
     /// Whether this process is a child subreaper (`PR_SET_CHILD_SUBREAPER`). Held while the
     /// broker is updated, so concurrent changes apply in order.
     child_subreaper: Mutex<Platform, bool>,
-    /// Whether this process called `unshare(CLONE_NEWPID)`, so the children it creates go into a
-    /// PID namespace other than its own. Like Linux's `pid_ns_for_children`, this survives
-    /// `execve`.
-    pid_namespace_unshared: AtomicBool,
+    /// Whether this process's children go into a PID namespace other than its own (Linux's
+    /// `pid_ns_for_children`), which survives `execve`.
+    children_pid_namespace_nested: AtomicBool,
     /// Whether this process is an init process: the first process of a PID namespace that ends
     /// with it, as the namespaces this shim creates do. Like Linux (`SIGNAL_UNKILLABLE`), an init
     /// process is exempt from default actions: a signal it has no handler for is dropped, except
@@ -674,7 +684,7 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             fork_pause: <Platform as RawMutexProvider>::RawMutex::INIT,
             child_exits: Pollee::new(),
             child_subreaper: Mutex::new(false),
-            pid_namespace_unshared: AtomicBool::new(false),
+            children_pid_namespace_nested: AtomicBool::new(false),
             init_process: AtomicBool::new(false),
             dumpable: AtomicBool::new(true),
             signals: once_cell::race::OnceBox::new(),
@@ -1071,12 +1081,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(child)
     }
 
-    /// Returns whether this process called `unshare(CLONE_NEWPID)` (see
-    /// `ProcessState::pid_namespace_unshared`).
-    fn pid_namespace_unshared(&self) -> bool {
+    /// See `ProcessState::children_pid_namespace_nested`.
+    fn children_pid_namespace_nested(&self) -> bool {
         self.thread
             .process
-            .pid_namespace_unshared
+            .children_pid_namespace_nested
             .load(Ordering::Relaxed)
     }
 
@@ -1097,9 +1106,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     fn check_can_create_pid_namespace(&self) -> Result<(), Errno> {
         self.check_admin()?;
         // Like Linux, a new namespace nests only directly in the caller's own. After
-        // `unshare(CLONE_NEWPID)`, the caller's children already go into a namespace it isn't in,
-        // which a new one would have to nest in.
-        if self.pid_namespace_unshared() {
+        // `unshare(CLONE_NEWPID)` or `setns`, the caller's children already go into a namespace it
+        // isn't in, which a new one would have to nest in.
+        if self.children_pid_namespace_nested() {
             return Err(Errno::EINVAL);
         }
         Ok(())
@@ -1176,9 +1185,85 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if new_pid {
             self.thread
                 .process
-                .pid_namespace_unshared
+                .children_pid_namespace_nested
                 .store(true, Ordering::Relaxed);
         }
+        Ok(0)
+    }
+
+    /// Handles syscall `setns`. Only a pidfd with `CLONE_NEWPID` is supported; LiteBox has no
+    /// namespace files.
+    ///
+    /// Unlike Linux:
+    /// - As in `sys_unshare`, it fails in a `vfork` child, whose requests are made as its
+    ///   parent's, and in a process with other threads, since the broker keeps the children's PID
+    ///   namespace per process.
+    /// - There is no `ptrace_may_access` check, so a target without namespaces fails with `ESRCH`
+    ///   where Linux may first fail with `EPERM`.
+    /// - The pidfd isn't held for the whole call: if another thread closes it meanwhile, the call
+    ///   fails with `EBADF`.
+    ///
+    /// XXX: A process whose thread-group leader exited while other threads run still has
+    /// namespaces to join, where Linux fails with `ESRCH`. The broker doesn't learn of the
+    /// leader's exit, since the shim keeps its initial broker thread until the process ends.
+    pub(crate) fn sys_setns(&self, fd: i32, nstype: CloneFlags) -> Result<usize, Errno> {
+        let pidfd = match self.typed_fd(fd)? {
+            AnyTypedFd::Pidfd(pidfd) => pidfd,
+            // Linux's `setns` doesn't look up `O_PATH` descriptors.
+            AnyTypedFd::File(file)
+                if self
+                    .global
+                    .with_file(&file, super::file::File::access_mode)?
+                    .is_none() =>
+            {
+                return Err(Errno::EBADF);
+            }
+            _ => return Err(Errno::EINVAL),
+        };
+        if nstype.is_empty() || nstype.intersects(!SETNS_PIDFD_FLAGS) {
+            return Err(Errno::EINVAL);
+        }
+        if nstype.bits() != CloneFlags::NEWPID.bits() {
+            log_unsupported!("setns with flags {:?}", nstype);
+            return Err(Errno::EINVAL);
+        }
+        let source = self
+            .global
+            .with_pidfd(&pidfd, |file| Ok(Arc::clone(file.process())))?;
+        let join = |namespaces| {
+            self.global
+                .litebox
+                .join_namespaces(&source, namespaces)
+                .map_err(|error| match error {
+                    ProcessError::NoSuchProcess => Errno::ESRCH,
+                    ProcessError::InvalidNamespace => Errno::EINVAL,
+                    error => error.into(),
+                })
+        };
+        let local_check = || {
+            self.check_admin()?;
+            if self.vfork.borrow().is_some() {
+                log_unsupported!("setns in a vfork child");
+                return Err(Errno::EINVAL);
+            }
+            // As the only thread, nothing changes what was checked until this returns.
+            if self.thread.process.nr_threads() > 1 {
+                return Err(Errno::EINVAL);
+            }
+            Ok(())
+        };
+        if let Err(errno) = local_check() {
+            // Like Linux, a target without namespaces fails with `ESRCH` first.
+            join(NamespacesToJoin::default())?;
+            return Err(errno);
+        }
+        let joined = join(NamespacesToJoin {
+            children_pid_namespace: true,
+        })?;
+        self.thread
+            .process
+            .children_pid_namespace_nested
+            .store(joined.children_pid_namespace_nested, Ordering::Relaxed);
         Ok(0)
     }
 
@@ -2175,8 +2260,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let child = self.allocate_child_process(relation, false)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
-        let child_own_pid =
-            (relation.new_pid_namespace || self.pid_namespace_unshared()).then(|| {
+        let child_own_pid = (relation.new_pid_namespace || self.children_pid_namespace_nested())
+            .then(|| {
                 i32::try_from(child.identity().own_process_id.0)
                     .expect("broker process IDs must fit Linux pid_t")
             });
@@ -2398,12 +2483,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             );
         }
 
-        // Like Linux, refuse a new thread with `CLONE_NEWPID` or after `unshare(CLONE_NEWPID)`.
+        // Like Linux, refuse a new thread with `CLONE_NEWPID` or while this process's children go
+        // into another PID namespace.
         // Linux numbers every new task, threads included, in the PID namespace for the creator's
         // children, so such a thread would be in a different namespace from the rest of its
         // process.
         if flags.contains(CloneFlags::THREAD)
-            && (flags.contains(CloneFlags::NEWPID) || self.pid_namespace_unshared())
+            && (flags.contains(CloneFlags::NEWPID) || self.children_pid_namespace_nested())
         {
             return Err(Errno::EINVAL);
         }
@@ -3723,10 +3809,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Translates `id`, a process, process group or session ID as the guest sees it, where 0
     /// stands for the caller, into the ID that broker requests use.
     ///
-    /// The two differ only for a `vfork` child in a new PID namespace, whose requests go to the
-    /// broker as its parent's: the child names itself, and the group and session it leads, by its
-    /// own ID. The shim doesn't know which process has any other ID in the child's namespace, so
-    /// this fails with `ESRCH` for those.
+    /// The two differ only for a `vfork` child in a PID namespace other than its parent's, whose
+    /// requests go to the broker as its parent's: the child names itself, and the group and
+    /// session it leads, by its own ID. The shim doesn't know which process has any other ID in
+    /// the child's namespace, so this fails with `ESRCH` for those, even for processes of a
+    /// namespace joined with `setns`.
     pub(super) fn translate_id_for_requests(&self, id: i32) -> Result<i32, Errno> {
         match &*self.vfork.borrow() {
             Some(crate::VforkState {
@@ -3745,9 +3832,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Translates `id`, a process, process group or session ID from a broker reply, into the ID
-    /// the guest sees: the inverse of [`Self::translate_id_for_requests`]. For a `vfork` child in a new PID
-    /// namespace, any other ID becomes 0, as Linux shows an ID from outside the caller's
-    /// namespace.
+    /// the guest sees: the inverse of [`Self::translate_id_for_requests`]. For a `vfork` child in a
+    /// PID namespace other than its parent's, any other ID becomes 0, as Linux shows an ID from
+    /// outside the caller's namespace.
     fn translate_id_from_requests(&self, id: i32) -> i32 {
         match &*self.vfork.borrow() {
             Some(crate::VforkState {

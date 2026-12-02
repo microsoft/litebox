@@ -11,8 +11,8 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, ProcessExitStatus, ProcessIdentity,
-    ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
+    ProcessExitStatus, ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -66,6 +66,20 @@ pub enum ProcessError {
     /// The target process group is in another session than this process.
     #[error("process group is in another session")]
     NotInSession,
+    /// The namespace is out of this process's reach.
+    #[error("namespace is out of reach")]
+    InvalidNamespace,
+    /// The process handle was closed while in use.
+    #[error("process handle is closed")]
+    HandleClosed,
+}
+
+/// Which namespaces of another process to join (see
+/// [`LiteBox::join_namespaces`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NamespacesToJoin {
+    /// Its PID namespace, for this process's later children.
+    pub children_pid_namespace: bool,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
@@ -112,6 +126,36 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     pub fn create_namespaces(&self, request: CreateNamespacesRequest) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker.create_namespaces(request)?)
+    }
+
+    /// Makes this process join the `namespaces` of `source`, all of them or
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`ProcessError::NoSuchProcess`] if `source` has no namespaces to join,
+    /// [`ProcessError::HandleClosed`] if its handle was closed meanwhile, and
+    /// [`ProcessError::InvalidNamespace`] if a namespace is out of reach or
+    /// `source` isn't a process of this `LiteBox`.
+    pub fn join_namespaces(
+        &self,
+        source: &Process<Platform>,
+        namespaces: NamespacesToJoin,
+    ) -> Result<JoinedNamespaces, ProcessError> {
+        let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
+        // Handles are scoped to their broker connection.
+        if !Arc::ptr_eq(&broker, &source.broker) {
+            return Err(ProcessError::InvalidNamespace);
+        }
+        let NamespacesToJoin {
+            children_pid_namespace,
+        } = namespaces;
+        broker
+            .join_namespaces(JoinNamespacesRequest {
+                source: source.handle(),
+                children_pid_namespace,
+            })
+            .map_err(join_error)
     }
 
     /// Reports this process's final termination status, which its parent
@@ -696,6 +740,19 @@ fn signal_error(error: BrokerControlError) -> ProcessError {
     match error {
         BrokerControlError::Broker(ErrorCode::PeerClosed) => ProcessError::NoSuchProcess,
         error => no_such_process(error),
+    }
+}
+
+/// Converts an error from a namespace join. `InvalidRights` is reachable since
+/// [`LiteBox::borrow_fd_process`] doesn't check a handle's kind.
+fn join_error(error: BrokerControlError) -> ProcessError {
+    match error {
+        BrokerControlError::Broker(ErrorCode::PeerClosed) => ProcessError::NoSuchProcess,
+        BrokerControlError::Broker(ErrorCode::UnknownObject) => ProcessError::HandleClosed,
+        BrokerControlError::Broker(ErrorCode::InvalidArgument | ErrorCode::InvalidRights) => {
+            ProcessError::InvalidNamespace
+        }
+        error => error.into(),
     }
 }
 

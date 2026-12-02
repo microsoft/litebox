@@ -24,10 +24,11 @@ use crate::pipe::{
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostNameSizes, OpenProcessHandleRequest, ProcessExitStatus,
-    ProcessIdentity, ProcessInfo, ProcessStartupDescriptor, ResourceLimit, SetHostNameRequest,
-    SetParentExitSignalRequest, SetResourceLimitRequest, StartChildProcessRequest,
-    StartChildWithExistingRunnerRequest, ThreadInfo, WriteChildMemoryRequest,
+    GetResourceLimitRequest, HostNameSizes, JoinNamespacesRequest, JoinedNamespaces,
+    OpenProcessHandleRequest, ProcessExitStatus, ProcessIdentity, ProcessInfo,
+    ProcessStartupDescriptor, ResourceLimit, SetHostNameRequest, SetParentExitSignalRequest,
+    SetResourceLimitRequest, StartChildProcessRequest, StartChildWithExistingRunnerRequest,
+    ThreadInfo, WriteChildMemoryRequest,
 };
 use crate::process_group::{
     ProcessGroupError, ProcessGroupMembership, SetControllingTerminalRequest,
@@ -231,6 +232,7 @@ impl BrokerOperation {
             | Self::Process(
                 ProcessRequest::AllocateChild(_)
                 | ProcessRequest::CreateNamespaces(_)
+                | ProcessRequest::JoinNamespaces(_)
                 | ProcessRequest::ExitChild(_)
                 | ProcessRequest::CancelChild(_)
                 | ProcessRequest::ReportExitStatus(_)
@@ -542,6 +544,15 @@ wire_enum! {
         /// Apply the requested namespace changes to the caller or its pending
         /// child together, or leave all its namespaces unchanged.
         CreateNamespaces(CreateNamespacesRequest),
+        /// Make the caller join the namespaces of the process `source` refers to, which may be the
+        /// caller itself, all of them or none.
+        ///
+        /// The broker returns `UnknownObject` if the caller has no such handle, `InvalidRights` if
+        /// it isn't a process handle or lacks the wait right, `PeerClosed` if the source has no
+        /// namespaces to join (it exited or is still being created) or the caller
+        /// is exiting, and `InvalidArgument` for a PID namespace that is neither the caller's nor
+        /// nested in it.
+        JoinNamespaces(JoinNamespacesRequest),
     }
 }
 
@@ -884,6 +895,8 @@ wire_enum! {
         SetParentExitSignal,
         /// All the requested namespace changes were applied.
         CreateNamespaces,
+        /// All the requested namespaces were joined.
+        JoinNamespaces(JoinedNamespaces),
     }
 }
 
