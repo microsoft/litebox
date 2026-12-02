@@ -14,6 +14,7 @@ use litebox::{
         DirectoryAnchor,
         errors::{LockError, OpenError},
     },
+    guest_fd::FdReadError,
     process::ProcessError,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
 };
@@ -38,8 +39,15 @@ use litebox_platform::buffer::{Buffer as _, Fault, ReadBuffer, WriteBuffer};
 use litebox_platform::time::{Instant as _, TimeProvider};
 
 use super::{
-    epoll::EpollFd, eventfd::EventfdFd, inet::InetSocketFd, pidfd::PidfdFd, pipe::PipeFd,
-    process::RestartBlock, timerfd::TimerfdFd, unix::UnixSocketFd, vsock::VsockSocketFd,
+    epoll::EpollFd,
+    eventfd::EventfdFd,
+    fd_cache::{Fd, fd_errno},
+    inet::InetSocketFd,
+    pidfd::PidfdFd,
+    pipe::PipeFd,
+    process::RestartBlock,
+    unix::UnixSocketFd,
+    vsock::VsockSocketFd,
 };
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::{GlobalState, ShimPlatform, Task, UserPtr, UserPtrMut};
@@ -330,7 +338,6 @@ pub(crate) enum AnyTypedFd<Platform: ShimPlatform> {
     Eventfd(Arc<EventfdFd<Platform>>),
     Epoll(Arc<EpollFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
-    Timerfd(Arc<TimerfdFd<Platform>>),
     Vsock(Arc<VsockSocketFd<Platform>>),
     Pidfd(Arc<PidfdFd<Platform>>),
 }
@@ -344,7 +351,6 @@ impl<Platform: ShimPlatform> Clone for AnyTypedFd<Platform> {
             Self::Eventfd(fd) => Self::Eventfd(fd.clone()),
             Self::Epoll(fd) => Self::Epoll(fd.clone()),
             Self::Unix(fd) => Self::Unix(fd.clone()),
-            Self::Timerfd(fd) => Self::Timerfd(fd.clone()),
             Self::Vsock(fd) => Self::Vsock(fd.clone()),
             Self::Pidfd(fd) => Self::Pidfd(fd.clone()),
         }
@@ -361,7 +367,6 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
             Self::Eventfd(_) => "eventfd",
             Self::Epoll(_) => "epoll",
             Self::Unix(_) => "unix",
-            Self::Timerfd(_) => "timerfd",
             Self::Vsock(_) => "vsock",
             Self::Pidfd(_) => "pidfd",
         }
@@ -390,7 +395,6 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
         eventfd: impl FnOnce(&EventfdFd<Platform>) -> R,
         epoll: impl FnOnce(&EpollFd<Platform>) -> R,
         unix: impl FnOnce(&UnixSocketFd<Platform>) -> R,
-        timerfd: impl FnOnce(&TimerfdFd<Platform>) -> R,
         vsock: impl FnOnce(&VsockSocketFd<Platform>) -> R,
         pidfd: impl FnOnce(&PidfdFd<Platform>) -> R,
     ) -> R {
@@ -401,7 +405,6 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
             Self::Eventfd(fd) => eventfd(fd),
             Self::Epoll(fd) => epoll(fd),
             Self::Unix(fd) => unix(fd),
-            Self::Timerfd(fd) => timerfd(fd),
             Self::Vsock(fd) => vsock(fd),
             Self::Pidfd(fd) => pidfd(fd),
         }
@@ -534,7 +537,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// The file a dirfd refers to, which need not be a directory.
     fn file_for_dirfd(&self, fd: i32) -> Result<Arc<litebox::fs::File<Platform>>, Errno> {
-        self.global.file_for_dirfd(&self.typed_fd(fd)?)
+        let fd = self.fd(fd)?.into_typed().ok_or(Errno::ENOTDIR)?;
+        self.global.file_for_dirfd(&fd)
     }
 
     fn lookup_relative(&self, fd: i32, path: String) -> Result<LookupPath<Platform>, Errno> {
@@ -896,12 +900,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     fn set_fd_times(&self, fd: i32, times: &SetFileTimes) -> Result<(), Errno> {
         let user = self.fs_context().acting_user();
         // XXX: the NULL-path form does not reject O_PATH fds (Linux: EBADF).
-        self.with_typed_fd(fd, |fd| match fd.as_file() {
+        match self.fd(fd)?.as_file() {
             Some(fd) => self
                 .global
                 .with_file(fd, |file| Ok(file.file().set_times(user, times)?)),
             None => Ok(()),
-        })
+        }
     }
 
     /// Handle path-based `chown` and `fchownat`.
@@ -941,13 +945,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `ftruncate`
     pub(crate) fn sys_ftruncate(&self, fd: i32, length: usize) -> Result<(), Errno> {
-        let files = self.files.borrow();
-        let fd = files.typed_fd(fd)?;
+        let fd = self.fd(fd)?.into_typed().ok_or(Errno::EINVAL)?;
         fd.dispatch(
             |fd| self.global.with_file(fd, |file| file.truncate(length)),
             |_fd| todo!("net"),
             |_fd| todo!("pipes"),
-            |_fd| Err(Errno::EINVAL),
             |_fd| Err(Errno::EINVAL),
             |_fd| Err(Errno::EINVAL),
             |_fd| Err(Errno::EINVAL),
@@ -989,7 +991,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             | InodeType::BlockDevice
             | InodeType::CharDevice
             | InodeType::Dir => return Err(Errno::EPERM),
-            InodeType::SymLink => return Err(Errno::EINVAL),
+            InodeType::SymLink | InodeType::Anonymous => return Err(Errno::EINVAL),
         }
         Ok(())
     }
@@ -1062,8 +1064,33 @@ impl<Platform: ShimPlatform> Task<Platform> {
         buf: impl ReadBuffer,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let fd = self.typed_fd(fd)?;
-        self.do_read(&fd, buf, offset)
+        self.read_fd(&self.fd(fd)?, buf, offset)
+    }
+
+    fn read_fd(
+        &self,
+        fd: &Fd<Platform>,
+        buf: impl ReadBuffer,
+        offset: Option<usize>,
+    ) -> Result<usize, Errno> {
+        match fd {
+            Fd::Typed(fd) => self.do_read(fd, buf, offset),
+            Fd::Broker(info) => {
+                espipe_for_non_seekable_offset(offset)?;
+                self.global
+                    .litebox
+                    .fd_read(self.pending_fd_child(), info.number, &self.wait_cx(), buf)
+                    .map_err(|error| match error {
+                        FdReadError::Broker(
+                            litebox_broker_protocol::error::ErrorCode::ResourceExhausted,
+                        ) => Errno::ENOMEM,
+                        FdReadError::Broker(error) => fd_errno(error),
+                        FdReadError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
+                        FdReadError::Wait(WaitError::TimedOut) => Errno::ETIMEDOUT,
+                        FdReadError::Fault => Errno::EFAULT,
+                    })
+            }
+        }
     }
 
     pub(crate) fn do_read(
@@ -1132,19 +1159,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
             |fd| {
                 espipe_for_non_seekable_offset(offset)?;
-                self.global.with_timerfd(fd, |file| {
-                    let mut buf = buf.borrow_mut();
-                    if buf.len() < size_of::<u64>() {
-                        return Err(Errno::EINVAL);
-                    }
-                    let expirations = file.read(&self.wait_cx())?;
-                    buf.copy_from_slice_at(0, &expirations.to_ne_bytes())
-                        .map_err(|Fault| Errno::EFAULT)?;
-                    Ok(size_of::<u64>())
-                })
-            },
-            |fd| {
-                espipe_for_non_seekable_offset(offset)?;
                 self.global.with_vsock_socket(fd, |socket| {
                     let mut buf = buf.borrow_mut();
                     if buf.is_empty() {
@@ -1177,11 +1191,26 @@ impl<Platform: ShimPlatform> Task<Platform> {
         buf: impl WriteBuffer,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let fd = self.typed_fd(fd)?;
-        self.do_write(&fd, buf, offset)
+        self.write_fd(&self.fd(fd)?, buf, offset)
     }
 
-    pub(crate) fn do_write(
+    fn write_fd(
+        &self,
+        fd: &Fd<Platform>,
+        buf: impl WriteBuffer,
+        offset: Option<usize>,
+    ) -> Result<usize, Errno> {
+        match fd {
+            Fd::Typed(fd) => self.do_write(fd, buf, offset),
+            Fd::Broker(info) => self
+                .global
+                .litebox
+                .fd_write(self.pending_fd_child(), info.number)
+                .map_err(fd_errno),
+        }
+    }
+
+    fn do_write(
         &self,
         fd: &AnyTypedFd<Platform>,
         buf: impl WriteBuffer,
@@ -1236,7 +1265,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     )
                 })
             },
-            |_fd| Err(Errno::EINVAL),
             |fd| {
                 espipe_for_non_seekable_offset(offset)?;
                 self.global.with_vsock_socket(fd, |socket| {
@@ -1278,17 +1306,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.sys_write(fd, buf, Some(pos))
     }
 
-    fn rewind_sendfile_in_fd(
-        &self,
-        in_fd: &AnyTypedFd<Platform>,
-        unread_n: usize,
-    ) -> Result<(), Errno> {
+    fn rewind_sendfile_in_fd(&self, in_fd: &Fd<Platform>, unread_n: usize) -> Result<(), Errno> {
         if unread_n == 0 {
             return Ok(());
         }
 
         let rewind = isize::try_from(unread_n).map_err(|_| Errno::EOVERFLOW)?;
-        let fd = in_fd.file_only(Errno::EINVAL)?;
+        let fd = in_fd.as_file().ok_or(Errno::EINVAL)?;
         let file = self
             .global
             .with_file(fd, |file| Ok(Arc::clone(file.file())))?;
@@ -1304,8 +1328,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset_ptr: Option<UserPtrMut<i64>>,
         count: usize,
     ) -> Result<usize, Errno> {
-        let typed_in_fd = self.typed_fd(in_fd)?;
-        let typed_out_fd = self.typed_fd(out_fd)?;
+        let in_fd = self.fd(in_fd)?;
+        let out_fd = self.fd(out_fd)?;
 
         // TODO: Linux rejects `sendfile` with `EINVAL` when `out_fd` has `O_APPEND` set.
         let mut cur_off = offset_ptr
@@ -1330,7 +1354,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             } else {
                 Errno::EINVAL
             };
-            let read_result = match typed_in_fd.as_file() {
+            let read_result = match in_fd.as_file() {
                 Some(fd) => self.global.with_file(fd, |file| {
                     file.read(&mut kernel_buf[..to_read], cur_off, Some(&self.wait_cx()))
                 }),
@@ -1343,12 +1367,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Err(_) => break,
             };
 
-            let write_result = self.do_write(&typed_out_fd, &kernel_buf[..read_n], None);
+            let write_result = self.write_fd(&out_fd, &kernel_buf[..read_n], None);
             let write_n = match write_result {
                 Ok(n) => n,
                 Err(e) => {
                     if offset_ptr.is_none() {
-                        self.rewind_sendfile_in_fd(&typed_in_fd, read_n)?;
+                        self.rewind_sendfile_in_fd(&in_fd, read_n)?;
                     }
                     if total == 0 {
                         return Err(e);
@@ -1363,7 +1387,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             if write_n < read_n {
                 if offset_ptr.is_none() {
-                    self.rewind_sendfile_in_fd(&typed_in_fd, read_n - write_n)?;
+                    self.rewind_sendfile_in_fd(&in_fd, read_n - write_n)?;
                 }
                 break;
             }
@@ -1402,7 +1426,7 @@ pub(crate) fn try_into_whence(value: i16) -> Result<SeekWhence, i16> {
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `lseek`
     pub fn sys_lseek(&self, fd: i32, offset: isize, whence: SeekWhence) -> Result<usize, Errno> {
-        let fd = self.typed_fd(fd)?;
+        let fd = self.fd(fd)?.into_typed().ok_or(Errno::ESPIPE)?;
         self.do_seek(&fd, offset, whence)
     }
 
@@ -1565,14 +1589,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.files.borrow().typed_fd(fd)
     }
 
-    pub(crate) fn with_typed_fd<R>(
-        &self,
-        fd: i32,
-        f: impl FnOnce(&AnyTypedFd<Platform>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        f(&self.typed_fd(fd)?)
-    }
-
     /// Handle syscall `preadv`
     pub(crate) fn sys_preadv(
         &self,
@@ -1626,18 +1642,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        self.with_typed_fd(fd, |fd| {
-            check_iovcnt(iovcnt)?;
-            let iovs: &[IoReadVec] = &iovec
-                .to_owned_slice::<Platform>(iovcnt)
-                .ok_or(Errno::EFAULT)?;
-            let buf = GuestReadBuffer::<Platform>::new(iovs)?;
-            // Like Linux, an empty vector reads nothing without reaching the file.
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            self.do_read(fd, buf, offset)
-        })
+        let fd = self.fd(fd)?;
+        check_iovcnt(iovcnt)?;
+        let iovs: &[IoReadVec] = &iovec
+            .to_owned_slice::<Platform>(iovcnt)
+            .ok_or(Errno::EFAULT)?;
+        let buf = GuestReadBuffer::<Platform>::new(iovs)?;
+        // Like Linux, an empty vector reads nothing without reaching the file.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.read_fd(&fd, buf, offset)
     }
 
     /// Writes from the `iovcnt` iovecs at `iovec`, at `offset` if given.
@@ -1648,37 +1663,40 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        self.with_typed_fd(fd, |fd| {
-            check_iovcnt(iovcnt)?;
-            let iovs: &[IoWriteVec] = &iovec
-                .to_owned_slice::<Platform>(iovcnt)
-                .ok_or(Errno::EFAULT)?;
-            let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
-            // Like Linux, an empty vector writes nothing without reaching the file.
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            if !matches!(fd, AnyTypedFd::Eventfd(_)) {
-                return self.do_write(fd, buf, offset);
-            }
-            // Like Linux, an eventfd, which has no vectored write, writes each iovec separately,
-            // stopping at a short write and failing only if nothing was written.
-            let mut written = 0;
-            for iov in iovs.iter().filter(|iov| iov.iov_len != 0) {
-                let iov_offset = offset.map(|offset| offset + written);
-                match self.do_write(fd, GuestWriteBuffer::<Platform>::single(iov), iov_offset) {
-                    Ok(size) => {
-                        written += size;
-                        if size < iov.iov_len {
-                            break;
-                        }
+        let fd = self.fd(fd)?;
+        check_iovcnt(iovcnt)?;
+        let iovs: &[IoWriteVec] = &iovec
+            .to_owned_slice::<Platform>(iovcnt)
+            .ok_or(Errno::EFAULT)?;
+        let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
+        // Like Linux, an empty vector writes nothing without reaching the file.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let Fd::Typed(eventfd @ AnyTypedFd::Eventfd(_)) = &fd else {
+            return self.write_fd(&fd, buf, offset);
+        };
+        // Like Linux, an eventfd, which has no vectored write, writes each iovec separately,
+        // stopping at a short write and failing only if nothing was written.
+        let mut written = 0;
+        for iov in iovs.iter().filter(|iov| iov.iov_len != 0) {
+            let iov_offset = offset.map(|offset| offset + written);
+            match self.do_write(
+                eventfd,
+                GuestWriteBuffer::<Platform>::single(iov),
+                iov_offset,
+            ) {
+                Ok(size) => {
+                    written += size;
+                    if size < iov.iov_len {
+                        break;
                     }
-                    Err(_) if written != 0 => break,
-                    Err(error) => return Err(error),
                 }
+                Err(_) if written != 0 => break,
+                Err(error) => return Err(error),
             }
-            Ok(written)
-        })
+        }
+        Ok(written)
     }
 }
 
@@ -1800,12 +1818,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Self::do_access_mode(status.mode, status.owner.into(), caller, &mode)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let typed_fd = self.typed_fd(fd)?;
-                if let Some(file) = typed_fd.as_file() {
+                let fd = self.fd(fd)?;
+                if let Some(file) = fd.as_file() {
                     let status = self.global.with_file(file, File::status)?;
                     return Self::do_access_mode(status.mode, status.owner.into(), caller, &mode);
                 }
-                let stat: FileStat = self.do_stat(&typed_fd)?;
+                let stat: FileStat = self.do_stat(&fd)?;
                 let owner = AccessUserInfo {
                     user: stat.st_uid,
                     group: stat.st_gid,
@@ -1829,14 +1847,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ///
     /// Like Linux, a name that is not an open descriptor fails with `ENOENT`.
     // XXX(jayb): `/proc/self/fd/<fd>` should be backed by the file system rather than handled here.
-    fn proc_self_fd(&self, path: &str) -> Option<Result<AnyTypedFd<Platform>, Errno>> {
+    fn proc_self_fd(&self, path: &str) -> Option<Result<Fd<Platform>, Errno>> {
         let name = path.strip_prefix("/proc/self/fd/")?;
         Some(
             name.bytes()
                 .all(|byte| byte.is_ascii_digit())
                 .then(|| name.parse::<i32>().ok())
                 .flatten()
-                .and_then(|fd| self.typed_fd(fd).ok())
+                .and_then(|fd| self.fd(fd).ok())
                 .ok_or(Errno::ENOENT),
         )
     }
@@ -1846,14 +1864,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if let Some(fd) = self.proc_self_fd(path) {
             // Like Linux, a non-file descriptor names its kind; the inode numbers match `fstat`.
             // XXX: a removed directory fails with ENOENT; Linux names it "<path> (deleted)".
-            return fd?.dispatch(
+            let Fd::Typed(fd) = fd? else {
+                return Ok("anon_inode:[timerfd]".into());
+            };
+            return fd.dispatch(
                 |fd| self.global.with_file(fd, File::path),
                 |_fd| Ok("socket:[0]".into()),
                 |_fd| Ok("pipe:[0]".into()),
                 |_fd| Ok("anon_inode:[eventfd]".into()),
                 |_fd| Ok("anon_inode:[eventpoll]".into()),
                 |_fd| Ok("socket:[0]".into()),
-                |_fd| Ok("anon_inode:[timerfd]".into()),
                 |_fd| Ok("socket:[0]".into()),
                 |_fd| Ok("anon_inode:[pidfd]".into()),
             );
@@ -1880,10 +1900,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    pub(crate) fn do_stat<T>(&self, fd: &AnyTypedFd<Platform>) -> Result<T, Errno>
+    fn do_stat<T>(&self, fd: &Fd<Platform>) -> Result<T, Errno>
     where
         T: TryFrom<FileStatus, Error = Errno> + From<FileStat>,
     {
+        let fd = match fd {
+            Fd::Typed(fd) => fd,
+            Fd::Broker(info) => {
+                let FdResponse::Stat(status) = self.fd_request(FdOperation::Stat(info.number))?
+                else {
+                    return Err(Errno::EIO);
+                };
+                return T::try_from(status);
+            }
+        };
         // TODO: give correct values for the synthesized branches.
         let synthetic = |mode_bits: u32, blksize: usize| FileStat {
             st_dev: 0,
@@ -1918,7 +1948,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             |_fd| Ok(T::from(synthetic(rw_user_mode, 4096))),
             |_fd| Ok(T::from(synthetic(rw_user_mode, 0))),
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
-            |_fd| Ok(T::from(synthetic(rw_user_mode, 4096))),
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
             |_fd| Ok(T::from(synthetic(rw_user_mode, 4096))),
         )
@@ -1967,7 +1996,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `fstat`
     pub fn sys_fstat(&self, fd: i32) -> Result<FileStat, Errno> {
-        self.with_typed_fd(fd, |fd| self.do_stat(fd))
+        self.do_stat(&self.fd(fd)?)
     }
 
     /// Handle syscall `statfs`.
@@ -1995,9 +2024,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
                 T::try_from(self.global.litebox.cwd_status(self.pending_cwd_child())?)
             }
-            FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                self.with_typed_fd(fd, |fd| self.do_stat(fd))
-            }
+            FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => self.do_stat(&self.fd(fd)?),
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
                 let path = self.absolutize_proc_self_fd(self.lookup_relative(fd, path)?);
@@ -2073,7 +2100,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             LOCK_UN => FileLockOperation::Unlock,
             _ => return Err(Errno::EINVAL),
         };
-        let fd = self.typed_fd(fd)?;
+        let fd = self.fd(fd)?;
         let Some(file_fd) = fd.as_file() else {
             log_unsupported!("flock on a non-file descriptor ignored");
             return Ok(());
@@ -2119,7 +2146,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             _ => {}
         }
-        let fd = self.typed_fd(fd)?;
+        let setfl_mask =
+            OFlags::APPEND | OFlags::NONBLOCK | OFlags::NDELAY | OFlags::DIRECT | OFlags::NOATIME;
+        let fd = self.fd(fd)?;
+        let Fd::Typed(fd) = fd else {
+            return match arg {
+                FcntlArg::GETFL => match self.fd_request(FdOperation::GetStatus(number))? {
+                    FdResponse::Status(flags) => Ok(linux_status_flags(flags)?.bits()),
+                    _ => Err(Errno::EIO),
+                },
+                FcntlArg::SETFL(flags) => self.set_broker_status(number, setfl_mask, flags),
+                // XXX: Other file-specific fcntl commands should fail with EINVAL, not EBADF.
+                _ => Err(Errno::EBADF),
+            };
+        };
         match arg {
             FcntlArg::GETFL => Ok(fd
                 .dispatch(
@@ -2146,10 +2186,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     },
                     |fd| {
                         self.global
-                            .with_timerfd(fd, super::timerfd::TimerFile::get_status_flags)
-                    },
-                    |fd| {
-                        self.global
                             .with_vsock_socket(fd, super::vsock::VsockSocket::get_status_flags)
                     },
                     |fd| {
@@ -2159,11 +2195,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 )?
                 .bits()),
             FcntlArg::SETFL(flags) => {
-                let setfl_mask = OFlags::APPEND
-                    | OFlags::NONBLOCK
-                    | OFlags::NDELAY
-                    | OFlags::DIRECT
-                    | OFlags::NOATIME;
                 let flags = flags & setfl_mask;
                 fd.dispatch(
                     |fd| {
@@ -2214,13 +2245,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
                             log_unsupported!("unsupported flags");
                         }
-                        self.global
-                            .with_timerfd(fd, |file| file.set_status_flags(setfl_mask, flags))
-                    },
-                    |fd| {
-                        if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
-                            log_unsupported!("unsupported flags");
-                        }
                         self.global.with_vsock_socket(fd, |socket| {
                             socket.set_status_flags(setfl_mask, flags)
                         })
@@ -2259,7 +2283,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
-                    |_fd| Err(Errno::EBADF),
                 )
             }
             FcntlArg::SETLK(lock) | FcntlArg::SETLKW(lock) => {
@@ -2280,10 +2303,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
-                    |_fd| Err(Errno::EBADF),
                 )
             }
             _ => unimplemented!(),
+        }
+    }
+
+    fn set_broker_status(&self, fd: u32, mask: OFlags, flags: OFlags) -> Result<u32, Errno> {
+        let (mask, flags) = status_flags_change(mask, flags);
+        match self.fd_request(FdOperation::SetStatus { fd, mask, flags })? {
+            FdResponse::Done => Ok(0),
+            _ => Err(Errno::EIO),
         }
     }
 
@@ -2568,15 +2598,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `ioctl`
     pub fn sys_ioctl(&self, fd: i32, arg: IoctlArg) -> Result<u32, Errno> {
-        let files = self.files.borrow();
         match arg {
             IoctlArg::FIONBIO(arg) => {
                 let val = arg.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
-                let fd = files.typed_fd(fd)?;
+                let fd = self.fd(fd)?;
                 let flags = if val != 0 {
                     OFlags::NONBLOCK
                 } else {
                     OFlags::empty()
+                };
+                let fd = match fd {
+                    Fd::Typed(fd) => fd,
+                    Fd::Broker(info) => {
+                        return self.set_broker_status(info.number, OFlags::NONBLOCK, flags);
+                    }
                 };
                 fd.dispatch(
                     |fd| {
@@ -2607,10 +2642,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         })
                     },
                     |fd| {
-                        self.global
-                            .with_timerfd(fd, |file| file.set_status_flags(OFlags::NONBLOCK, flags))
-                    },
-                    |fd| {
                         self.global.with_vsock_socket(fd, |socket| {
                             socket.set_status_flags(OFlags::NONBLOCK, flags)
                         })
@@ -2623,7 +2654,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Ok(0)
             }
             IoctlArg::FIOCLEX => {
-                if let Some(file) = files.typed_fd(fd)?.as_file() {
+                if let Some(file) = self.fd(fd)?.as_file() {
                     self.reject_path_descriptor(file)?;
                 }
                 self.set_cloexec(u32::try_from(fd).map_err(|_| Errno::EBADF)?, true)
@@ -2643,8 +2674,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             | IoctlArg::TIOCGPTLCK(..)
             | IoctlArg::TIOCSPTLCK(..)
             | IoctlArg::TIOCGWINSZ(..) => {
-                let fd = files.typed_fd(fd)?;
-                let fd = fd.file_only(Errno::ENOTTY)?;
+                let fd = self.fd(fd)?;
+                let fd = fd.as_file().ok_or(Errno::ENOTTY)?;
                 self.global
                     .with_file(fd, |file| self.terminal_ioctl(file, &arg))
             }
@@ -2652,15 +2683,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
             | IoctlArg::TIOCSPGRP(..)
             | IoctlArg::TIOCGSID(..)
             | IoctlArg::TIOCSCTTY(..) => {
-                let fd = files.typed_fd(fd)?;
-                let fd = fd.file_only(Errno::ENOTTY)?;
+                let fd = self.fd(fd)?;
+                let fd = fd.as_file().ok_or(Errno::ENOTTY)?;
                 self.global
                     .with_file(fd, |file| self.job_control_ioctl(file, &arg))
             }
             _ => {
                 log_unsupported!("ioctl with arg {:?}", arg);
                 // Like Linux, an unknown request fails with `ENOTTY` on any usable descriptor.
-                let fd = files.typed_fd(fd)?;
+                let fd = self.fd(fd)?;
                 if let Some(fd) = fd.as_file() {
                     self.reject_path_descriptor(fd)?;
                 }
@@ -2716,12 +2747,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
 
-        let files = self.files.borrow();
-
-        let AnyTypedFd::Epoll(epoll) = files.typed_fd_from_raw(epfd as usize)? else {
-            return Err(Errno::EBADF);
+        let (epoll, file_descriptor) = {
+            let files = self.files.borrow();
+            let Some(AnyTypedFd::Epoll(epoll)) = files.fd(epfd)?.into_typed() else {
+                return Err(Errno::EBADF);
+            };
+            (epoll, super::epoll::EpollDescriptor::try_from(&files, fd)?)
         };
-        let file_descriptor = super::epoll::EpollDescriptor::try_from(&files, fd as usize)?;
 
         let event = if op == litebox_common_linux::EpollOp::EpollCtlDel {
             None
@@ -2772,7 +2804,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             None
         };
-        let AnyTypedFd::Epoll(epoll) = self.files.borrow().typed_fd_from_raw(epfd as usize)? else {
+        let Some(AnyTypedFd::Epoll(epoll)) = self.files.borrow().fd(epfd)?.into_typed() else {
             return Err(Errno::EBADF);
         };
         let epoll_events = epoll.wait(&self.wait_cx().with_timeout(timeout), maxevents)?;
@@ -2871,12 +2903,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
         let files = self.files.borrow().clone();
 
-        let result = match set.wait(&self.wait_cx().with_deadline(deadline), &files) {
+        let result = match set.wait(&self.wait_cx().with_deadline(deadline), &files, self) {
             Ok(()) => Ok(()),
             Err(WaitError::Interrupted) => Err(Errno::ERESTARTNOHAND),
             Err(WaitError::TimedOut) => {
                 // A timeout occurred. Scan one last time.
-                set.scan(&files);
+                set.scan(&files, self);
                 Ok(())
             }
         };
@@ -2962,13 +2994,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         let files = self.files.borrow().clone();
-        match set.wait(&self.wait_cx().with_deadline(deadline), &files) {
+        match set.wait(&self.wait_cx().with_deadline(deadline), &files, self) {
             Ok(()) => {}
             // Like Linux, the call is reissued unless a handler runs.
             Err(WaitError::Interrupted) => return Err(Errno::ERESTARTNOHAND),
             Err(WaitError::TimedOut) => {
                 // A timeout occurred. Scan one last time.
-                set.scan(&files);
+                set.scan(&files, self);
             }
         }
 
@@ -3136,10 +3168,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         dirp: UserPtrMut<u8>,
         count: usize,
     ) -> Result<usize, Errno> {
-        let fd = self.typed_fd(fd)?;
+        let fd = self.fd(fd)?;
         let file = self
             .global
-            .with_file(fd.file_only(Errno::ENOTDIR)?, |file| {
+            .with_file(fd.as_file().ok_or(Errno::ENOTDIR)?, |file| {
                 Ok(Arc::clone(file.file()))
             })?;
         let budget = DirectoryRecordBudget {

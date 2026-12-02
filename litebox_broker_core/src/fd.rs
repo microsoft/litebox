@@ -6,11 +6,19 @@
 use alloc::{sync::Arc, vec::Vec};
 
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::fd::{DupTarget, FD_LIST_STRIDE, FdInfo, FdKind, MAX_FD_ENTRIES};
+use litebox_broker_protocol::fd::{
+    DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, MAX_FD_ENTRIES,
+};
+use litebox_broker_protocol::fs::{
+    FileMode, FileNodeInfo, FileOpenFlags, FileStatus, FileType, FileUser,
+};
 use litebox_broker_protocol::process::ResourceKind;
-use spin::Mutex;
+use litebox_broker_protocol::timer::TimerSetting;
+use litebox_platform::buffer::ReadBuffer;
+use spin::{Mutex, RwLock};
 
-use crate::readiness::ReadinessSink;
+use crate::object::{self, ObjectEntry, ObjectRights};
+use crate::readiness::{ReadinessRegistration, ReadinessSink};
 use crate::{BrokerError, BrokerProcess, Result};
 
 /// One descriptor number in a process's table: either an installed file or a reservation.
@@ -55,9 +63,40 @@ struct Table {
     revision: u64,
     /// Set when the process retires; refuses new reservations and pending installs.
     closed: bool,
+    /// Last issued retry ID. Starts at 0; IDs are never reused within this table.
+    next_retry: u64,
+    /// Open files kept alive by blocked I/O, keyed by retry ID until retried or canceled.
+    blocked: Vec<(u64, OpenFile)>,
+}
+
+struct OpenFile {
+    object: Arc<RwLock<ObjectEntry>>,
+    identity: ObjectHandle,
+    rights: ObjectRights,
+    // Keep readiness live even after the last descriptor has been closed.
+    _readiness: Option<ReadinessRegistration>,
+}
+
+impl OpenFile {
+    fn require(&self, rights: ObjectRights) -> Result<()> {
+        if self.rights.intersects(rights) {
+            Ok(())
+        } else {
+            Err(BrokerError::InvalidRights)
+        }
+    }
 }
 
 impl Table {
+    fn take_retry(&mut self, retry: u64) -> Result<OpenFile> {
+        let index = self
+            .blocked
+            .iter()
+            .position(|(id, _)| *id == retry)
+            .ok_or(BrokerError::UnknownObject)?;
+        Ok(self.blocked.swap_remove(index).1)
+    }
+
     fn index(&self, number: u32) -> core::result::Result<usize, usize> {
         self.slots.binary_search_by_key(&number, |slot| slot.number)
     }
@@ -357,9 +396,8 @@ impl BrokerProcess {
     }
 
     /// Closes one descriptor.
-    // XXX: Shim views borrow the handle, so closing it here retires readiness under a thread
-    // blocked on this fd, which then never wakes. Hold an object reference for each in-flight
-    // operation instead.
+    // XXX: Typed shim views still borrow the handle, so closing it here retires readiness
+    // under their blocked operations. Move those operations to the broker too.
     pub fn close_fd(&self, number: u32) -> Result<u64> {
         let mut table = self.files.0.lock();
         let i = table.installed(number)?;
@@ -459,6 +497,154 @@ impl BrokerProcess {
         // An in-flight create retains its reservation until it sees the closed table.
         table.slots.retain(|slot| slot.file.is_none());
         table.slots.shrink_to_fit();
+        let blocked = core::mem::take(&mut table.blocked);
+        drop(table);
+        drop(blocked);
+    }
+
+    fn open_fd_locked(&self, table: &Table, fd: u32) -> Result<OpenFile> {
+        let (identity, _) = table.slots[table.installed(fd)?].file.unwrap();
+        let references = self.core.references.read();
+        let reference = references
+            .get(&identity)
+            .ok_or(BrokerError::UnknownObject)?;
+        Ok(OpenFile {
+            object: Arc::clone(&reference.object),
+            identity,
+            rights: reference.rights,
+            _readiness: reference.readiness.clone(),
+        })
+    }
+
+    /// Attempts fd I/O or resumes I/O on the retained open file.
+    pub fn fd_io(
+        &self,
+        target: FdIoTarget,
+        buffer: &mut impl ReadBuffer,
+        write: bool,
+    ) -> Result<FdResponse> {
+        let file = {
+            let mut table = self.files.0.lock();
+            match target {
+                FdIoTarget::Number(fd) => self.open_fd_locked(&table, fd)?,
+                FdIoTarget::Retry(retry) => table.take_retry(retry)?,
+            }
+        };
+        let expirations = {
+            let mut object = file.object.write();
+            let ObjectEntry::Timer(timer) = &mut *object else {
+                return Err(BrokerError::UnsupportedOperation);
+            };
+            if write || buffer.len() < size_of::<u64>() {
+                return Err(BrokerError::InvalidArgument);
+            }
+            file.require(ObjectRights::WAIT)?;
+            timer.read()
+        };
+        match expirations {
+            Err(BrokerError::WouldBlock) => {
+                let mut table = self.files.0.lock();
+                if table.closed {
+                    return Err(BrokerError::PeerClosed);
+                }
+                if table.blocked.len() >= self.core.limits.max_references_per_process {
+                    return Err(BrokerError::ResourceExhausted);
+                }
+                table
+                    .blocked
+                    .try_reserve(1)
+                    .map_err(|_| BrokerError::OutOfMemory)?;
+                // XXX: Exhausting retry ids discards any bytes transferred instead of returning them.
+                let retry = table
+                    .next_retry
+                    .checked_add(1)
+                    .ok_or(BrokerError::ResourceExhausted)?;
+                table.next_retry = retry;
+                let object = file.identity;
+                table.blocked.push((retry, file));
+                Ok(FdResponse::WouldBlock {
+                    object,
+                    retry,
+                    transferred: 0,
+                })
+            }
+            result => {
+                buffer.copy_from_slice_at(0, &result?.to_ne_bytes())?;
+                Ok(FdResponse::Io(8))
+            }
+        }
+    }
+
+    /// Releases an interrupted fd I/O operation.
+    pub fn cancel_fd_io(&self, retry: u64) -> Result<()> {
+        let file = self.files.0.lock().take_retry(retry)?;
+        drop(file);
+        Ok(())
+    }
+
+    /// Returns synthesized metadata for a timerfd.
+    pub fn fd_stat(&self, fd: u32) -> Result<FileStatus> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        if !matches!(*file.object.read(), ObjectEntry::Timer(_)) {
+            return Err(BrokerError::UnsupportedOperation);
+        }
+        // XXX: Assign a real inode identity and ownership to the timerfd.
+        Ok(FileStatus {
+            file_type: FileType::AnonymousInode,
+            mode: FileMode::RUSR | FileMode::WUSR,
+            size: 0,
+            owner: FileUser::ROOT,
+            node_info: FileNodeInfo {
+                dev: 0,
+                ino: 0,
+                rdev: None,
+            },
+            blksize: 4096,
+            times: None,
+        })
+    }
+
+    /// Queries or changes the open file's status flags.
+    pub fn fd_status(
+        &self,
+        fd: u32,
+        set: Option<(FileOpenFlags, FileOpenFlags)>,
+    ) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+        if let Some((mask, flags)) = set {
+            if !FileOpenFlags::STATUS.contains(mask) {
+                return Err(BrokerError::UnsupportedOperation);
+            }
+            object::set_status_flags(&file.object, mask, flags)?;
+            Ok(FdResponse::Done)
+        } else {
+            Ok(FdResponse::Status(object::get_status_flags(&file.object)?))
+        }
+    }
+
+    /// Samples readiness for poll/select without subscribing to notifications.
+    pub fn fd_poll(&self, fd: u32) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        file.require(ObjectRights::WAIT)?;
+        crate::socket::refresh_readiness(&file.object);
+        Ok(FdResponse::Readiness(object::readiness(&file.object)?))
+    }
+
+    /// Gets a timer schedule or replaces it and returns the previous one.
+    pub fn fd_timer(&self, fd: u32, setting: Option<TimerSetting>) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let mut object = file.object.write();
+        let ObjectEntry::Timer(timer) = &mut *object else {
+            return Err(BrokerError::InvalidArgument);
+        };
+        Ok(FdResponse::Timer(if let Some(setting) = setting {
+            file.require(ObjectRights::WRITE)?;
+            timer.set(setting)
+        } else {
+            file.require(ObjectRights::WAIT)?;
+            timer.get()
+        }))
     }
 
     /// Encodes a snapshot in the caller's shared buffer format.

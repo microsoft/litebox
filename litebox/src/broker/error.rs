@@ -7,7 +7,6 @@ use thiserror::Error;
 
 use crate::event::{
     counter::EventCounterError, polling::TryOpError, readiness_queue::ReadinessQueueError,
-    timer::TimerError,
 };
 use crate::sync::futex::FutexError;
 use crate::sync::futex::shared::SharedFutexError;
@@ -150,32 +149,6 @@ impl From<BrokerObjectError> for ReadinessQueueError {
             }
             BrokerObjectError::Control
             | BrokerObjectError::PeerClosed
-            | BrokerObjectError::Fault => Self::Io,
-        }
-    }
-}
-
-impl From<BrokerObjectError> for TryOpError<TimerError> {
-    fn from(error: BrokerObjectError) -> Self {
-        match error {
-            BrokerObjectError::WouldBlock => Self::TryAgain,
-            error => Self::Other(error.into()),
-        }
-    }
-}
-
-impl From<BrokerObjectError> for TimerError {
-    fn from(error: BrokerObjectError) -> Self {
-        match error {
-            BrokerObjectError::WouldBlock => Self::WouldBlock,
-            BrokerObjectError::ResourceExhausted | BrokerObjectError::OutOfMemory => {
-                Self::ResourceExhausted
-            }
-            BrokerObjectError::PermissionDenied => Self::PermissionDenied,
-            BrokerObjectError::Control
-            | BrokerObjectError::InvalidObject
-            | BrokerObjectError::PeerClosed
-            | BrokerObjectError::UnsupportedOperation
             | BrokerObjectError::Fault => Self::Io,
         }
     }

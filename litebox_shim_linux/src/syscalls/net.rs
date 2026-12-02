@@ -171,7 +171,10 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
 
 impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
     pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<AnyTypedFd<Platform>, Errno> {
-        let fd = self.typed_fd(sockfd)?;
+        let fd = self
+            .fd(u32::try_from(sockfd).map_err(|_| Errno::EBADF)?)?
+            .into_typed()
+            .ok_or(Errno::ENOTSOCK)?;
         match fd {
             AnyTypedFd::Inet(_) | AnyTypedFd::Unix(_) | AnyTypedFd::Vsock(_) => Ok(fd),
             _ => Err(Errno::ENOTSOCK),

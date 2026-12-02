@@ -16,7 +16,7 @@ use super::file::AnyTypedFd;
 use super::file::File;
 use super::{
     epoll::EpollFile, eventfd::EventFile, inet::InetSocket, pidfd::PidFile, pipe::PipeEnd,
-    timerfd::TimerFile, unix::UnixSocket, vsock::VsockSocket,
+    unix::UnixSocket, vsock::VsockSocket,
 };
 use crate::{GlobalState, ShimPlatform, Task};
 
@@ -29,7 +29,6 @@ enum WeakFd<P: ShimPlatform> {
     Eventfd(Weak<EventFile<P>>),
     Epoll(Weak<EpollFile<P>>),
     Unix(Weak<UnixSocket<P>>),
-    Timerfd(Weak<TimerFile<P>>),
     Vsock(Weak<VsockSocket<P>>),
     Pidfd(Weak<PidFile<P>>),
 }
@@ -43,7 +42,6 @@ macro_rules! fd_variants {
             $from::Eventfd(fd) => $map(fd).map($to::Eventfd),
             $from::Epoll(fd) => $map(fd).map($to::Epoll),
             $from::Unix(fd) => $map(fd).map($to::Unix),
-            $from::Timerfd(fd) => $map(fd).map($to::Timerfd),
             $from::Vsock(fd) => $map(fd).map($to::Vsock),
             $from::Pidfd(fd) => $map(fd).map($to::Pidfd),
         }
@@ -64,8 +62,29 @@ pub(crate) struct FilesState<P: ShimPlatform> {
     cache: litebox::sync::RwLock<P, Cache<P>>,
 }
 
+pub(super) enum Fd<P: ShimPlatform> {
+    Typed(AnyTypedFd<P>),
+    Broker(FdInfo),
+}
+
+impl<P: ShimPlatform> Fd<P> {
+    pub(super) fn as_file(&self) -> Option<&File<P>> {
+        match self {
+            Self::Typed(fd) => fd.as_file(),
+            Self::Broker(_) => None,
+        }
+    }
+
+    pub(super) fn into_typed(self) -> Option<AnyTypedFd<P>> {
+        match self {
+            Self::Typed(fd) => Some(fd),
+            Self::Broker(_) => None,
+        }
+    }
+}
+
 struct Cache<P: ShimPlatform> {
-    slots: BTreeMap<u32, (u64, ObjectHandle, AnyTypedFd<P>)>,
+    slots: BTreeMap<u32, (u64, ObjectHandle, Fd<P>)>,
     objects: BTreeMap<ObjectHandle, WeakFd<P>>,
     // Broker replies may apply out of order; retain invalidations until all overlapping
     // in-flight requests have applied theirs.
@@ -88,24 +107,25 @@ impl<P: ShimPlatform> FilesState<P> {
     }
 
     pub(crate) fn typed_fd(&self, raw: i32) -> Result<AnyTypedFd<P>, Errno> {
-        self.typed_fd_from_raw(usize::try_from(raw).map_err(|_| Errno::EBADF)?)
+        self.fd(u32::try_from(raw).map_err(|_| Errno::EBADF)?)?
+            .into_typed()
+            .ok_or(Errno::EBADF)
     }
 
-    pub(crate) fn typed_fd_from_raw(&self, raw: usize) -> Result<AnyTypedFd<P>, Errno> {
-        let number = u32::try_from(raw).map_err(|_| Errno::EBADF)?;
-        self.cache
-            .read()
-            .slots
-            .get(&number)
-            .map(|(_, _, fd)| fd.clone())
-            .ok_or(Errno::EBADF)
+    pub(super) fn fd(&self, number: u32) -> Result<Fd<P>, Errno> {
+        let cache = self.cache.read();
+        let (_, _, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
+        Ok(match fd {
+            Fd::Typed(fd) => Fd::Typed(fd.clone()),
+            Fd::Broker(info) => Fd::Broker(*info),
+        })
     }
 
     pub(super) fn transferable_handle(&self, raw: i32) -> Result<ObjectHandle, Errno> {
         let number = u32::try_from(raw).map_err(|_| Errno::EBADF)?;
         let cache = self.cache.read();
         let (_, handle, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
-        if matches!(fd, AnyTypedFd::Unix(_)) {
+        if matches!(fd, Fd::Typed(AnyTypedFd::Unix(_))) {
             return Err(Errno::EOPNOTSUPP);
         }
         Ok(*handle)
@@ -167,12 +187,14 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         {
             return Ok(None);
         }
-        let fd = if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
-            fd
+        let fd = if info.kind == FdKind::Timer {
+            Fd::Broker(info)
+        } else if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
+            Fd::Typed(fd)
         } else {
             let fd = global.borrow_fd(info)?;
             cache.objects.insert(info.handle, WeakFd::new(&fd));
-            fd
+            Fd::Typed(fd)
         };
         let replaced = cache.slots.insert(info.number, (revision, info.handle, fd));
         Ok(replaced
@@ -182,7 +204,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
                     .values()
                     .any(|(_, current, _)| current == handle)
             })
-            .map(|(_, _, fd)| fd))
+            .and_then(|(_, _, fd)| fd.into_typed()))
     }
 
     pub(crate) fn remove(&self, first: u32, last: u32, revision: u64) -> Vec<AnyTypedFd<P>> {
@@ -195,7 +217,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
             .collect();
         numbers
             .into_iter()
-            .filter_map(|number| cache.slots.remove(&number).map(|(_, _, fd)| fd))
+            .filter_map(|number| cache.slots.remove(&number)?.2.into_typed())
             .collect()
     }
 
@@ -213,7 +235,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
             .collect();
         numbers
             .into_iter()
-            .filter_map(|number| cache.slots.remove(&number).map(|(_, _, fd)| fd))
+            .filter_map(|number| cache.slots.remove(&number)?.2.into_typed())
             .collect()
     }
 }
@@ -236,7 +258,7 @@ impl<P: ShimPlatform> GlobalState<P> {
                 self.litebox.borrow_fd_vsock_socket(handle)?.into(),
             )),
             FdKind::Event => AnyTypedFd::Eventfd(Arc::new(self.borrow_eventfd(handle)?)),
-            FdKind::Timer => AnyTypedFd::Timerfd(Arc::new(self.borrow_timerfd(handle)?)),
+            FdKind::Timer => unreachable!("timerfds have no typed view"),
             FdKind::Epoll => AnyTypedFd::Epoll(Arc::new(self.borrow_epoll(handle)?)),
             FdKind::Pidfd => AnyTypedFd::Pidfd(Arc::new(self.borrow_pidfd(handle)?)),
         })
@@ -244,6 +266,12 @@ impl<P: ShimPlatform> GlobalState<P> {
 }
 
 impl<P: ShimPlatform> Task<P> {
+    pub(super) fn fd(&self, raw: i32) -> Result<Fd<P>, Errno> {
+        self.files
+            .borrow()
+            .fd(u32::try_from(raw).map_err(|_| Errno::EBADF)?)
+    }
+
     pub(super) fn pending_fd_child(&self) -> Option<ProcessId> {
         self.vfork
             .borrow()

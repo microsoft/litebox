@@ -54,6 +54,8 @@ wire_enum! {
         CharacterDevice,
         /// Symbolic link.
         SymbolicLink,
+        /// Anonymous inode with no file-type mode bits.
+        AnonymousInode,
     }
 }
 
@@ -1013,6 +1015,7 @@ pub(crate) const fn file_type_raw(file_type: FileType) -> u8 {
         FileType::Directory => 1,
         FileType::CharacterDevice => 2,
         FileType::SymbolicLink => 3,
+        FileType::AnonymousInode => 4,
     }
 }
 
@@ -1022,6 +1025,7 @@ pub(crate) const fn file_type_from_raw(raw: u8) -> Option<FileType> {
         1 => Some(FileType::Directory),
         2 => Some(FileType::CharacterDevice),
         3 => Some(FileType::SymbolicLink),
+        4 => Some(FileType::AnonymousInode),
         _ => None,
     }
 }

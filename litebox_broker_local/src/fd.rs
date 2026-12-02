@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use litebox_broker_protocol::ProcessId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FD_LIST_STRIDE, FdCreate, FdInfo, FdOperation, FdRequest, FdResponse,
+    FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
@@ -25,6 +25,36 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             BrokerResult::Fd(response) => Ok(response),
             response => panic!("unexpected broker fd response: {response:?}"),
         }
+    }
+
+    /// Attempts fd I/O and copies any data the broker staged into `bytes`.
+    pub fn fd_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        file: FdIoTarget,
+        buffer: SharedBufferSequence,
+        write: bool,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, Channel::Error> {
+        let response = self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::Io {
+                file,
+                buffer,
+                write,
+            },
+        })?;
+        let count = match response {
+            FdResponse::Io(count)
+            | FdResponse::WouldBlock {
+                transferred: count, ..
+            } => count as usize,
+            _ => 0,
+        };
+        if count != 0 {
+            self.read_shared_buffer(buffer, &mut bytes[..count]);
+        }
+        Ok(response)
     }
 
     /// Stages an open path and asks the broker to open and install it.

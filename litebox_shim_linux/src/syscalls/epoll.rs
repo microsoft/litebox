@@ -15,26 +15,28 @@ use litebox::{
         readiness_queue::{ReadinessInterest, ReadinessQueue, ReadinessTarget},
         wait::{WaitContext, WaitError, Waker},
     },
+    guest_fd::{FdPollable, readiness_events},
     process::ProcessError,
     utils::ReinterpretUnsignedExt,
 };
 use litebox_broker_protocol::{
     ObjectHandle,
+    fd::{FdInfo, FdOperation, FdResponse},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadinessQueueEntryFlags},
 };
 use litebox_common_linux::{EpollEvent, EpollOp, OFlags, errno::Errno};
 
 use super::{
     eventfd::EventfdFd,
+    fd_cache::Fd,
     file::{FileFd, FilesState, linux_status_flags, status_flags_change},
     inet::InetSocketFd,
     pidfd::PidfdFd,
     pipe::PipeFd,
-    timerfd::TimerfdFd,
     unix::UnixSocketFd,
     vsock::VsockSocketFd,
 };
-use crate::{GlobalState, ShimPlatform};
+use crate::{GlobalState, ShimPlatform, Task};
 
 pub(crate) type EpollFd<Platform> = EpollFile<Platform>;
 
@@ -56,22 +58,25 @@ pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
     Inet(Arc<InetSocketFd<Platform>>),
     Pipe(Arc<PipeFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
-    Timerfd(Arc<TimerfdFd<Platform>>),
+    Broker(FdInfo),
     Vsock(Arc<VsockSocketFd<Platform>>),
     Pidfd(Arc<PidfdFd<Platform>>),
 }
 
 impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
-    pub fn try_from(files: &FilesState<Platform>, raw_fd: usize) -> Result<Self, Errno> {
+    pub fn try_from(files: &FilesState<Platform>, raw_fd: u32) -> Result<Self, Errno> {
         use super::file::AnyTypedFd;
-        Ok(match files.typed_fd_from_raw(raw_fd)? {
+        let fd = match files.fd(raw_fd)? {
+            Fd::Broker(info) => return Ok(Self::Broker(info)),
+            Fd::Typed(fd) => fd,
+        };
+        Ok(match fd {
             AnyTypedFd::File(fd) => Self::File(fd),
             AnyTypedFd::Inet(fd) => Self::Inet(fd),
             AnyTypedFd::Pipe(fd) => Self::Pipe(fd),
             AnyTypedFd::Eventfd(fd) => Self::Eventfd(fd),
             AnyTypedFd::Epoll(fd) => Self::Epoll(fd),
             AnyTypedFd::Unix(fd) => Self::Unix(fd),
-            AnyTypedFd::Timerfd(fd) => Self::Timerfd(fd),
             AnyTypedFd::Vsock(fd) => Self::Vsock(fd),
             AnyTypedFd::Pidfd(fd) => Self::Pidfd(fd),
         })
@@ -79,23 +84,44 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
 
     /// Returns the interesting events now and monitors their occurrence in the future if the
     /// observer is provided.
-    fn poll(&self, mask: Events, observer: Option<Weak<dyn Observer<Events>>>) -> Events {
-        let poll = |iop: &dyn IOPollable| {
+    fn poll(
+        &self,
+        task: &Task<Platform>,
+        mask: Events,
+        observer: Option<Weak<dyn Observer<Events>>>,
+        lease: &mut Option<FdPollable<Platform>>,
+    ) -> Events {
+        let poll = |iop: &dyn IOPollable, observer| {
             if let Some(observer) = observer {
                 iop.register_observer(observer, mask);
             }
             iop.check_io_events() & (mask | Events::ALWAYS_POLLED)
         };
         match self {
-            Self::Eventfd(fd) => poll(&**fd),
-            Self::Epoll(fd) => poll(&**fd),
-            Self::File(fd) => poll(&**fd),
-            Self::Inet(fd) => poll(&**fd),
-            Self::Pipe(fd) => poll(&**fd),
-            Self::Unix(fd) => poll(&**fd),
-            Self::Timerfd(fd) => poll(&**fd),
-            Self::Vsock(fd) => poll(&**fd),
-            Self::Pidfd(fd) => poll(&**fd),
+            Self::Eventfd(fd) => poll(&**fd, observer),
+            Self::Epoll(fd) => poll(&**fd, observer),
+            Self::File(fd) => poll(&**fd, observer),
+            Self::Inet(fd) => poll(&**fd, observer),
+            Self::Pipe(fd) => poll(&**fd, observer),
+            Self::Unix(fd) => poll(&**fd, observer),
+            Self::Broker(info) => {
+                if let Some(observer) = observer {
+                    let pollable = task.global.litebox.observe_fd(info.handle);
+                    pollable.pollee().register_observer(observer, mask);
+                    *lease = Some(pollable);
+                }
+                // XXX: A close and reuse can make Poll sample a new object while the observer
+                // still follows the cached handle.
+                match task.fd_request(FdOperation::Poll(info.number)) {
+                    Ok(FdResponse::Readiness(flags)) => {
+                        readiness_events(flags) & (mask | Events::ALWAYS_POLLED)
+                    }
+                    Err(Errno::EBADF) => Events::NVAL,
+                    _ => Events::ERR,
+                }
+            }
+            Self::Vsock(fd) => poll(&**fd, observer),
+            Self::Pidfd(fd) => poll(&**fd, observer),
         }
     }
 
@@ -117,9 +143,7 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
             EpollDescriptor::Eventfd(fd) => {
                 global.with_eventfd(fd, |file| f(&ReadinessTarget::EventCounter(file.counter())))
             }
-            EpollDescriptor::Timerfd(fd) => {
-                global.with_timerfd(fd, |file| f(&ReadinessTarget::Timer(file.timer())))
-            }
+            EpollDescriptor::Broker(info) => f(&ReadinessTarget::Installed(info.handle)),
             EpollDescriptor::Unix(fd) => global.with_unix_socket(fd, |socket| {
                 f(&ReadinessTarget::UnixSocket(socket.unix_socket()))
             }),
@@ -291,6 +315,7 @@ struct PollEntry<Platform: ShimPlatform> {
     mask: Events,
     revents: Events,
     observer: Option<Arc<PollEntryObserver<Platform>>>,
+    lease: Option<FdPollable<Platform>>,
 }
 
 struct PollEntryObserver<Platform: ShimPlatform>(Waker<Platform>);
@@ -318,16 +343,23 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
             mask: mask | Events::ALWAYS_POLLED,
             revents: Events::empty(),
             observer: None,
+            lease: None,
         });
     }
 
-    fn scan_once(&mut self, files: &FilesState<Platform>, waker: Option<&Waker<Platform>>) -> bool {
+    fn scan_once(
+        &mut self,
+        files: &FilesState<Platform>,
+        task: &Task<Platform>,
+        waker: Option<&Waker<Platform>>,
+    ) -> bool {
+        // XXX: Batch the broker readiness samples for the whole scan.
         let mut is_ready = false;
         for entry in &mut self.entries {
             entry.revents = if entry.fd < 0 {
                 continue;
             } else if let Ok(poll_descriptor) =
-                EpollDescriptor::try_from(files, entry.fd.reinterpret_as_unsigned() as usize)
+                EpollDescriptor::try_from(files, entry.fd.reinterpret_as_unsigned())
             {
                 let observer = if !is_ready && let Some(waker) = waker {
                     // TODO: a separate allocation is necessary here
@@ -347,7 +379,7 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
                     None
                 };
                 // TODO: add machinery to unregister the observer to avoid leaks.
-                poll_descriptor.poll(entry.mask, observer)
+                poll_descriptor.poll(task, entry.mask, observer, &mut entry.lease)
             } else {
                 Events::NVAL
             };
@@ -359,8 +391,8 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
     }
 
     /// Scans the poll set for ready fds once.
-    pub fn scan(&mut self, files: &FilesState<Platform>) {
-        self.scan_once(files, None);
+    pub fn scan(&mut self, files: &FilesState<Platform>, task: &Task<Platform>) {
+        self.scan_once(files, task, None);
     }
 
     /// Waits for any of the fds in the poll set to become ready.
@@ -368,14 +400,15 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
         &mut self,
         cx: &WaitContext<'_, Platform>,
         files: &FilesState<Platform>,
+        task: &Task<Platform>,
     ) -> Result<(), WaitError> {
-        if self.scan_once(files, None) {
+        if self.scan_once(files, task, None) {
             return Ok(());
         }
 
         let mut register = true;
         cx.wait_until(|| {
-            if self.scan_once(files, register.then_some(cx.waker())) {
+            if self.scan_once(files, task, register.then_some(cx.waker())) {
                 return true;
             }
             // Don't register observers again in the next iteration.
@@ -507,12 +540,12 @@ mod test {
             revents[0]
         };
 
-        set.wait(&WaitState::new(platform()).context(), &no_fds)
+        set.wait(&WaitState::new(platform()).context(), &no_fds, &task)
             .unwrap();
         assert_eq!(revents(&set), Events::NVAL);
 
         task.sys_write(wfd, &[1], None).unwrap();
-        set.wait(&WaitState::new(platform()).context(), &fds)
+        set.wait(&WaitState::new(platform()).context(), &fds, &task)
             .unwrap();
         assert_eq!(revents(&set), Events::IN);
 
@@ -524,6 +557,7 @@ mod test {
                 .context()
                 .with_timeout(core::time::Duration::from_millis(100)),
             &fds,
+            &task,
         )
         .unwrap_err();
         assert!(revents(&set).is_empty());
@@ -533,7 +567,7 @@ mod test {
             assert_eq!(task.sys_write(wfd, &[1], None).unwrap(), 1);
         });
 
-        set.wait(&WaitState::new(platform()).context(), &fds)
+        set.wait(&WaitState::new(platform()).context(), &fds, &task)
             .unwrap();
         assert_eq!(revents(&set), Events::IN);
 

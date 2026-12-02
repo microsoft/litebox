@@ -101,7 +101,7 @@ impl AlarmScheduler {
     #[cfg_attr(target_os = "linux", expect(clippy::unused_self))]
     fn now(&self) -> Duration {
         // On Linux, the host's `CLOCK_MONOTONIC`, so that a runner that switches to reading time
-        // from the broker (`TimerRequest::ReadClocks`) agrees with host clock values it read
+        // from the broker (`ReadClocks`) agrees with host clock values it read
         // before.
         #[cfg(target_os = "linux")]
         {
@@ -210,6 +210,7 @@ mod tests {
         BrokerError, CallerCredential, ObjectRights, PolicyEngine, Result, timer,
     };
     use litebox_broker_protocol::ObjectHandle;
+    use litebox_broker_protocol::fd::{FdIoTarget, FdKind, FdResponse};
     use litebox_broker_protocol::fs::FileOpenFlags;
     use litebox_broker_protocol::readiness::ReadinessFlags;
     use litebox_broker_protocol::timer::{TimerClock, TimerSpec};
@@ -263,34 +264,55 @@ mod tests {
         let (sender, receiver) = channel();
         let sink: Arc<dyn ReadinessSink> =
             Arc::new(ChannelReadinessSink(std::sync::Mutex::new(sender)));
-        let clock = TimerClock::Monotonic;
-        let later = timer::create(&process, &sink, FileOpenFlags::NONE, clock).unwrap();
-        let cancelled = timer::create(&process, &sink, FileOpenFlags::NONE, clock).unwrap();
-        let sooner = timer::create(&process, &sink, FileOpenFlags::NONE, clock).unwrap();
-        let arm = |handle, delay: Duration| {
+        let create = || {
+            let pending = process.reserve_fds::<1>(false).unwrap();
+            let handle = timer::create(
+                &process,
+                &sink,
+                FileOpenFlags::NONBLOCKING,
+                TimerClock::Monotonic,
+            )
+            .unwrap();
+            let ([fd], _) = pending
+                .install(&process, &process, [(handle, FdKind::Timer)], &sink)
+                .unwrap();
+            fd
+        };
+        let later = create();
+        let cancelled = create();
+        let sooner = create();
+        let arm = |fd, delay: Duration| {
             let spec = TimerSpec {
                 value_ns: u64::try_from(delay.as_nanos()).unwrap(),
                 interval_ns: 0,
             };
-            timer::set(&process, handle, spec).unwrap();
+            process.fd_timer(fd, Some(spec.into())).unwrap();
         };
 
-        arm(cancelled, Duration::from_millis(200));
-        process.close_object_reference(cancelled).unwrap();
-        arm(sooner, Duration::from_millis(1));
-        arm(later, Duration::from_millis(400));
+        arm(cancelled.number, Duration::from_millis(200));
+        process.close_fd(cancelled.number).unwrap();
+        arm(sooner.number, Duration::from_millis(1));
+        arm(later.number, Duration::from_millis(400));
 
         let timeout = Duration::from_secs(30);
         assert_eq!(
             receiver.recv_timeout(timeout),
-            Ok((sooner, ReadinessFlags::READ))
+            Ok((sooner.handle, ReadinessFlags::READ))
         );
         assert_eq!(
             receiver.recv_timeout(timeout),
-            Ok((later, ReadinessFlags::READ))
+            Ok((later.handle, ReadinessFlags::READ))
         );
-        assert_eq!(timer::read(&process, sooner), Ok(1));
-        assert_eq!(timer::read(&process, later), Ok(1));
-        assert_eq!(timer::read(&process, later), Err(BrokerError::WouldBlock));
+        let read = |fd| {
+            let mut bytes = [0; 8];
+            assert_eq!(
+                process.fd_io(FdIoTarget::Number(fd), &mut bytes.as_mut_slice(), false)?,
+                FdResponse::Io(8)
+            );
+            Ok(u64::from_ne_bytes(bytes))
+        };
+        assert_eq!(read(sooner.number), Ok(1));
+        assert_eq!(read(later.number), Ok(1));
+        assert_eq!(read(later.number), Err(BrokerError::NonBlockingWouldBlock));
     }
 }

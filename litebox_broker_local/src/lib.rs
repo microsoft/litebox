@@ -34,7 +34,6 @@ mod shared_futex;
 mod signal;
 mod socket;
 mod thread;
-mod timer;
 mod unix_socket;
 mod vsock_socket;
 
@@ -331,6 +330,19 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         self.shared_buffers
             .read_sequence(buffer, offset, destination)
             .expect("validated shared buffer sequence must be accessible");
+    }
+
+    /// Reads the broker's monotonic and wall-clock times, in that order.
+    ///
+    /// # Panics
+    /// Panics if the response is not a clock response.
+    pub fn read_clocks(
+        &self,
+    ) -> Result<(core::time::Duration, core::time::Duration), Channel::Error> {
+        match self.request(BrokerOperation::ReadClocks)? {
+            BrokerResult::ReadClocks(response) => Ok((response.monotonic, response.realtime)),
+            response => panic!("unexpected broker clock response: {response:?}"),
+        }
     }
 
     /// Checks the current readiness of a broker-owned object.

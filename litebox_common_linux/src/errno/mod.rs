@@ -771,19 +771,6 @@ impl From<litebox::event::counter::EventCounterError> for Errno {
     }
 }
 
-impl From<litebox::event::timer::TimerError> for Errno {
-    fn from(value: litebox::event::timer::TimerError) -> Self {
-        match value {
-            litebox::event::timer::TimerError::WouldBlock => Errno::EAGAIN,
-            litebox::event::timer::TimerError::ResourceExhausted => Errno::ENOMEM,
-            litebox::event::timer::TimerError::PermissionDenied => Errno::EACCES,
-            litebox::event::timer::TimerError::Io
-            | litebox::event::timer::TimerError::Unavailable => Errno::EIO,
-            _ => Errno::EIO,
-        }
-    }
-}
-
 impl From<litebox::sync::futex::shared::SharedFutexError> for Errno {
     /// Maps broker failures, which Linux futexes cannot have, to the errnos LiteBox reports for
     /// other broker objects.
