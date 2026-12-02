@@ -123,6 +123,8 @@ pub trait ProcessTimer: Sync {
     /// interrupt at `deadline`, which interrupts a process running then there
     /// (see [`EnterShim::interrupt`]). Arming replaces an earlier deadline.
     fn arm(&self, deadline: Option<Instant>);
+
+    fn arm_if_earlier(&self, deadline: Instant);
 }
 
 #[derive(Debug, thiserror::Error)]
