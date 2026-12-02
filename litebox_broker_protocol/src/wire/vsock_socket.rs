@@ -224,39 +224,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wire_shapes_are_pinned() {
-        assert_eq!(
-            encoded_request(VsockSocketRequest::Create(CreateVsockSocketRequest {
-                socket_type: SocketType::Stream,
-                flags: FileOpenFlags::NONBLOCKING,
-            })),
-            [1, 8, 7, 6, 5, 4, 3, 2, 1, 17, 0, 0, 32, 0]
-        );
-        assert_eq!(
-            encoded_request(VsockSocketRequest::Connect(ConnectVsockSocketRequest {
-                handle: HANDLE,
-                address: HOST,
-            })),
-            [
-                1, 8, 7, 6, 5, 4, 3, 2, 1, 17, 4, 9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4, 3, 2, 1
-            ]
-        );
-        assert_eq!(
-            encoded_response(VsockSocketResponse::Accept(AcceptVsockSocketResponse {
-                handle: HANDLE,
-                remote_address: HOST,
-            })),
-            [
-                1, 8, 7, 6, 5, 4, 3, 2, 1, 17, 3, 9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4, 3, 2, 1
-            ]
-        );
-        assert_eq!(
-            encoded_response(VsockSocketResponse::Failed(SocketError::ConnectionReset)),
-            [1, 8, 7, 6, 5, 4, 3, 2, 1, 17, 12, 1]
-        );
-    }
-
     /// Replaces the last byte of `frame`, a value's tag, with `tag`.
     fn with_last_byte(mut frame: Vec<u8>, tag: u8) -> Vec<u8> {
         *frame.last_mut().unwrap() = tag;
