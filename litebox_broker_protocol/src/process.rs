@@ -55,6 +55,30 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// The namespaces of a process, possibly the caller, for the caller to join together. Each
+    /// field selects one kind, as in [`CreateNamespacesRequest`]; selecting none only checks
+    /// `source`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct JoinNamespacesRequest {
+        /// A process handle of the caller (see
+        /// [`ProcessRequest::OpenProcessHandle`](crate::message::ProcessRequest::OpenProcessHandle)).
+        pub source: ObjectHandle,
+        /// Make the caller's future children go into the source's own PID namespace, which must
+        /// be the caller's or nested in it.
+        pub children_pid_namespace: bool,
+    }
+}
+
+wire_struct! {
+    /// The caller's namespaces after a [`JoinNamespacesRequest`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct JoinedNamespaces {
+        /// Whether the caller's future children go into a PID namespace other than its own.
+        pub children_pid_namespace_nested: bool,
+    }
+}
+
+wire_struct! {
     /// How a PID namespace behaves. A namespace that no process created has the
     /// options its host gives it.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

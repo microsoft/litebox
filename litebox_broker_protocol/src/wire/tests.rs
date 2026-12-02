@@ -39,10 +39,11 @@ use crate::pipe::{
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostNameKind, HostNameSizes, MAX_HOST_NAME_SIZE, PidNamespaceOptions,
-    ProcessExitStatus, ProcessIdentity, ProcessInfo, ProcessStartupDescriptor, ResourceKind,
-    ResourceLimit, SetHostNameRequest, SetResourceLimitRequest, StartChildProcessRequest,
-    StartChildWithExistingRunnerRequest, ThreadInfo, WriteChildMemoryRequest,
+    GetResourceLimitRequest, HostNameKind, HostNameSizes, JoinNamespacesRequest, JoinedNamespaces,
+    MAX_HOST_NAME_SIZE, PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo,
+    ProcessStartupDescriptor, ResourceKind, ResourceLimit, SetHostNameRequest,
+    SetResourceLimitRequest, StartChildProcessRequest, StartChildWithExistingRunnerRequest,
+    ThreadInfo, WriteChildMemoryRequest,
 };
 use crate::process_group::{
     ProcessGroupError, ProcessGroupMembership, SetControllingTerminalRequest,
@@ -673,6 +674,10 @@ fn request_codec_round_trips_all_variants() {
             new_segment_namespace: false,
             copy_host_names: true,
             copy_mount_view: true,
+        })),
+        BrokerOperation::Process(ProcessRequest::JoinNamespaces(JoinNamespacesRequest {
+            source: handle,
+            children_pid_namespace: true,
         })),
         BrokerOperation::Process(ProcessRequest::DuplicateObjectsToChild(
             DuplicateObjectsToChildRequest {
@@ -1564,6 +1569,9 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Process(ProcessResponse::SetChildExitRetention),
         BrokerResult::Process(ProcessResponse::SetOrphanAdoption),
         BrokerResult::Process(ProcessResponse::CreateNamespaces),
+        BrokerResult::Process(ProcessResponse::JoinNamespaces(JoinedNamespaces {
+            children_pid_namespace_nested: true,
+        })),
         BrokerResult::Process(ProcessResponse::CollectChildExit(ChildExit {
             process_id: process_id(u32::MAX),
             exit_status: ProcessExitStatus::Exited { code: u32::MAX },

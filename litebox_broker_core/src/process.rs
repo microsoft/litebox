@@ -24,8 +24,8 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo,
-    ResourceKind, ResourceLimit, ThreadInfo,
+    HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, PidNamespaceOptions,
+    ProcessExitStatus, ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 
 use crate::pid_namespace::PerNamespaceIds;
@@ -257,7 +257,9 @@ pub struct BrokerProcess {
     pub(crate) segments: Mutex<crate::segment::ProcessSegments>,
     pub(crate) core: Arc<BrokerCore>,
     /// The PID namespace this process's later children get their IDs in, if
-    /// not its own (see [`Self::create_namespaces`]).
+    /// not its own (see [`Self::create_namespaces`] and
+    /// [`Self::join_namespaces`]). Released when the process releases its
+    /// references, at exit.
     ///
     /// No other lock is taken while this one is held.
     children_namespace: Mutex<Option<Arc<PidNamespace>>>,
@@ -1015,6 +1017,67 @@ impl BrokerProcess {
         PidNamespace::new_child(self.pid_namespace(), self, options)
     }
 
+    /// Makes this process join the namespaces of the process `request.source`
+    /// refers to, all of them or none. A joined PID namespace replaces the one
+    /// this process's later children go into; joining its own resets that. As
+    /// in Linux, an ended namespace can be joined, though no child can then be
+    /// created in it. Joining charges no namespace quota.
+    ///
+    /// A request selecting no namespace only checks the source.
+    ///
+    /// Returns:
+    /// - `UnknownObject` if this process has no `source` handle, and
+    ///   `InvalidRights` if it isn't a process handle or lacks the wait right.
+    /// - `PeerClosed` if the source has no namespaces to join: it was released,
+    ///   isn't starting or running, or reported its exit status. Also if this
+    ///   process no longer accepts operations.
+    /// - For a PID namespace, `InvalidArgument` unless it is this process's or
+    ///   nested in it, and `PeerClosed` if it is nested and has no recorded
+    ///   first process yet.
+    pub fn join_namespaces(&self, request: JoinNamespacesRequest) -> Result<JoinedNamespaces> {
+        let source = self.process_handle_target(request.source)?;
+        if !source.has_joinable_namespaces() {
+            return Err(BrokerError::PeerClosed);
+        }
+        // `Some(None)` is this process's own namespace.
+        let joined_pid_namespace = if request.children_pid_namespace {
+            if source
+                .process_id_in_namespace(self.pid_namespace())
+                .is_none()
+            {
+                return Err(BrokerError::InvalidArgument);
+            }
+            // The source may be a first process still being created, whose
+            // place a child of this process must not take. Once recorded, a
+            // first process stays recorded.
+            let namespace = source.pid_namespace();
+            let nested = !Arc::ptr_eq(namespace, self.pid_namespace());
+            if nested && !namespace.has_first_process() {
+                return Err(BrokerError::PeerClosed);
+            }
+            Some(nested.then(|| Arc::clone(namespace)))
+        } else {
+            None
+        };
+        // Held only to drop after the guards, declared later, as `source` does.
+        let mut _replaced = None;
+        let children_pid_namespace_nested = {
+            let state = self.state.lock();
+            if !self.accepts_operations(&state) {
+                return Err(BrokerError::PeerClosed);
+            }
+            // Last, since its lock may not nest another.
+            let mut children_namespace = self.children_namespace.lock();
+            if let Some(joined) = joined_pid_namespace {
+                _replaced = core::mem::replace(&mut *children_namespace, joined);
+            }
+            children_namespace.is_some()
+        };
+        Ok(JoinedNamespaces {
+            children_pid_namespace_nested,
+        })
+    }
+
     /// Returns the namespace this process's children get their IDs in.
     fn children_namespace(&self) -> Arc<PidNamespace> {
         let children_namespace = self.children_namespace.lock().clone();
@@ -1618,6 +1681,23 @@ impl BrokerProcess {
         &self,
         handle: ObjectHandle,
     ) -> Result<Arc<BrokerProcess>> {
+        let target = self.process_handle_target(handle)?;
+        if target
+            .process_id_in_namespace(self.pid_namespace())
+            .is_none()
+        {
+            return Err(BrokerError::UnknownObject);
+        }
+        Ok(target)
+    }
+
+    /// Returns the process that `handle`, a process handle of this process,
+    /// refers to.
+    ///
+    /// Returns `UnknownObject` if this process has no such handle,
+    /// `InvalidRights` if it isn't a process handle or lacks the wait right,
+    /// and `PeerClosed` if the process was released or torn down.
+    fn process_handle_target(&self, handle: ObjectHandle) -> Result<Arc<BrokerProcess>> {
         let object = self.authorized_object(handle, ObjectRights::WAIT)?;
         let target = {
             let object = object.read();
@@ -1632,14 +1712,7 @@ impl BrokerProcess {
             Weak::clone(&process_handle.target)
         };
         // The process's last reference must not drop under the object lock.
-        let target = target.upgrade().ok_or(BrokerError::PeerClosed)?;
-        if target
-            .process_id_in_namespace(self.pid_namespace())
-            .is_none()
-        {
-            return Err(BrokerError::UnknownObject);
-        }
-        Ok(target)
+        target.upgrade().ok_or(BrokerError::PeerClosed)
     }
 
     /// Returns the parent-exit signal of this running process or of its
@@ -1873,6 +1946,19 @@ impl BrokerProcess {
         let state = self.state.lock();
         matches!(state.status, ProcessStatus::Running)
             && matches!(state.retirement, ProcessRetirement::Active { .. })
+    }
+
+    /// Returns whether this process's namespaces can be joined. A process has
+    /// none once its runner reports its exit status, which it does after all
+    /// guest threads exited, though it stays running until host teardown.
+    fn has_joinable_namespaces(&self) -> bool {
+        let state = self.state.lock();
+        self.is_active(&state)
+            && matches!(
+                state.status,
+                ProcessStatus::Starting | ProcessStatus::Running
+            )
+            && state.reported_exit_status.is_none()
     }
 
     /// Returns whether this process exited or failed to start, after which it
@@ -3354,6 +3440,10 @@ impl BrokerProcess {
         // destroy backends, so release it outside the state lock.
         let fs = self.state.lock().fs.take();
         drop(fs);
+        // Nor the namespace for its children, whether it created it (with `unshare`, and maybe
+        // never used it) or joined another process's: either stays charged to its creator.
+        let children_namespace = self.children_namespace.lock().take();
+        drop(children_namespace);
         invariant_fault
     }
 

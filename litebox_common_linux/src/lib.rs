@@ -3727,6 +3727,10 @@ pub enum SyscallRequest {
     Unshare {
         flags: CloneFlags,
     },
+    Setns {
+        fd: i32,
+        nstype: CloneFlags,
+    },
     Setpgid {
         pid: i32,
         pgid: i32,
@@ -4200,6 +4204,13 @@ impl SyscallRequest {
             Sysno::getppid => SyscallRequest::Getppid,
             Sysno::unshare => SyscallRequest::Unshare {
                 flags: CloneFlags::from_bits_retain(ctx.syscall_arg(0) as u64),
+            },
+            Sysno::setns => SyscallRequest::Setns {
+                fd: ctx.sys_req_arg(0),
+                // Sign-extended, as Linux widens the `int`.
+                nstype: CloneFlags::from_bits_retain(
+                    i64::from(ctx.sys_req_arg::<i32>(1)).cast_unsigned(),
+                ),
             },
             Sysno::setpgid => sys_req!(Setpgid { pid, pgid }),
             Sysno::getpgid => sys_req!(Getpgid { pid }),

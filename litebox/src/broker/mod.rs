@@ -26,9 +26,9 @@ use litebox_broker_protocol::fs::{
 use litebox_broker_protocol::pipe::{CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
-    MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus, ProcessIdentity,
-    ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
+    MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus,
+    ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
@@ -115,6 +115,11 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         request: CreateNamespacesRequest,
     ) -> core::result::Result<(), BrokerControlError>;
+
+    fn join_namespaces(
+        &self,
+        request: JoinNamespacesRequest,
+    ) -> core::result::Result<JoinedNamespaces, BrokerControlError>;
 
     fn cancel_child_process(
         &self,
@@ -1203,6 +1208,13 @@ where
         request: CreateNamespacesRequest,
     ) -> core::result::Result<(), BrokerControlError> {
         self.request(|local| local.create_namespaces(request))
+    }
+
+    fn join_namespaces(
+        &self,
+        request: JoinNamespacesRequest,
+    ) -> core::result::Result<JoinedNamespaces, BrokerControlError> {
+        self.request(|local| local.join_namespaces(request))
     }
 
     fn cancel_child_process(

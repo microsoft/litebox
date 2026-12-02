@@ -12,12 +12,12 @@ use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
     GetResourceLimitRequest, HostName, HostNameKind, HostNameSizes, HostNames,
-    MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE,
-    MAX_PROCESS_BOOTSTRAP_SIZE, MAX_RUNNER_DESCRIPTOR_SIZE, OpenProcessHandleRequest,
-    ProcessExitStatus, ProcessIdentity, ProcessInfo, ProcessStartupDescriptor, ResourceKind,
-    ResourceLimit, SetHostNameRequest, SetParentExitSignalRequest, SetResourceLimitRequest,
-    StartChildProcessRequest, StartChildWithExistingRunnerRequest, ThreadInfo,
-    WriteChildMemoryRequest,
+    JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
+    MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE,
+    MAX_RUNNER_DESCRIPTOR_SIZE, OpenProcessHandleRequest, ProcessExitStatus, ProcessIdentity,
+    ProcessInfo, ProcessStartupDescriptor, ResourceKind, ResourceLimit, SetHostNameRequest,
+    SetParentExitSignalRequest, SetResourceLimitRequest, StartChildProcessRequest,
+    StartChildWithExistingRunnerRequest, ThreadInfo, WriteChildMemoryRequest,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSequence;
 use litebox_broker_protocol::{ObjectHandle, ProcessId, SharedObjectToken, ThreadId};
@@ -294,6 +294,21 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ) -> Result<(), Channel::Error> {
         match self.request_process(ProcessRequest::CreateNamespaces(request))? {
             ProcessResponse::CreateNamespaces => Ok(()),
+            response => panic!("broker returned unexpected process response: {response:?}"),
+        }
+    }
+
+    /// Joins the namespaces of another process, all of them or none.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a response for another operation.
+    pub fn join_namespaces(
+        &self,
+        request: JoinNamespacesRequest,
+    ) -> Result<JoinedNamespaces, Channel::Error> {
+        match self.request_process(ProcessRequest::JoinNamespaces(request))? {
+            ProcessResponse::JoinNamespaces(joined) => Ok(joined),
             response => panic!("broker returned unexpected process response: {response:?}"),
         }
     }
