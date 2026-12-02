@@ -3850,7 +3850,7 @@ mod tests {
         let mut channel = FakeHostControlChannel::new(
             std::vec::Vec::from([
                 Ok(HostReceive::Message(BrokerHandshakeRequest {
-                    protocol_version: ProtocolVersion(BROKER_PROTOCOL_VERSION.0 - 1),
+                    protocol_version: ProtocolVersion(BROKER_PROTOCOL_VERSION.0 + 1),
                 })),
                 Ok(HostReceive::PeerClosed),
             ]),
