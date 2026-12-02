@@ -11,8 +11,11 @@
 //!
 //! A test is a `programs.json` (see [`programs`]). The client creates and starts one container,
 //! whose init is `--init` (a program that waits until killed), runs the entries in order, each run
-//! an exec process, the runs of a group at once, then kills the container's init. It prints a line
-//! per run. With `--counted`, it only lists the entries with checks that only the VM kernel makes
+//! an exec process, the runs of a group at once, then kills the container's init. It stops at the
+//! first failed entry (unless `--keep-going`) or when its connection to the guest service fails.
+//! It prints `PASS  run INDEX (LABEL)` or `FAIL  run INDEX (LABEL): WHY` per run, then, if any
+//! failed, `FAIL: failed: run INDEX (LABEL), ...`.
+//! With `--counted`, it only lists the entries with checks that only the VM kernel makes
 //! (see [`programs`]), a line `INDEX MIN_REFLECTED_SYSCALLS REPLAY` each (`REPLAY` 0 or 1), for
 //! the test harness to run each alone (`--only`) in a boot of its own, and the others together
 //! (`--skip-counted`).
@@ -67,6 +70,9 @@ struct Cli {
     /// Skips the entries that `--counted` lists.
     #[arg(long)]
     skip_counted: bool,
+    /// Runs every entry, even after one fails.
+    #[arg(long)]
+    keep_going: bool,
     /// Lists the entries with checks that only the VM kernel makes, and exits.
     #[arg(long, conflicts_with_all = ["only", "skip_counted"])]
     counted: bool,
@@ -135,15 +141,29 @@ fn run(cli: &Cli) -> Result<()> {
     };
     let service = connect(cli)?;
     let container = Container::start(service, &cli.init, output, input)?;
-    let mut result = Ok(());
+    let mut failures = Vec::new();
+    let mut lost = false;
     for (first, entry) in selected {
-        result = container.run_entry(first, entry);
-        if result.is_err() {
+        let result = container.run_entry(first, entry);
+        failures.extend(result.failures);
+        lost = result.lost;
+        // Without the guest service, later runs could only fail.
+        if lost || (!failures.is_empty() && !cli.keep_going) {
             break;
         }
     }
-    container.end().context("ending the container")?;
-    result
+    let ended = if lost {
+        Ok(())
+    } else {
+        container.end().context("ending the container")
+    };
+    if failures.is_empty() {
+        return ended;
+    }
+    if let Err(error) = ended {
+        println!("FAIL: {error:#}");
+    }
+    bail!("failed: {}", failures.join(", "))
 }
 
 /// Connects to the guest service through `cli`'s bridge, retrying until it listens, for up to

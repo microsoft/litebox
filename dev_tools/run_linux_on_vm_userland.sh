@@ -6,8 +6,7 @@
 # Run Linux programs under QEMU or Cloud Hypervisor (VMM) with stacked
 # runners: litebox_runner_vm_kernel as the guest kernel and
 # litebox_runner_linux_on_vm_userland as a ring-3 process per guest process.
-# Every litebox_runner_vm_kernel/tests/linux/<name>.c, and each of SHARED,
-# the hosted runner's tests that run here as they are, is compiled three
+# Every litebox_runner_vm_kernel/tests/linux/<name>.c is compiled three
 # times, as /<name> (static), /<name>-pie (static PIE), and /<name>-dyn
 # (dynamically linked), or, if in DYNAMIC_ONLY, only as /<name>-dyn, and
 # every <name>.rs there, a no_std program, once, as /<name> (static), into
@@ -46,6 +45,19 @@
 #   egress: sockets reach only the policy's destinations.
 #   console_flood: the console keeps 4 writers' records (check_records).
 #
+# The hosted tests, only with -t, run litebox_runner_linux_userland/tests/*.c,
+# built static as /hosted/<name> (in litebox_runner_vm_kernel/tests below):
+#   hosted: each program of hosted_gating.txt must exit 0.
+#   hosted_dedicated: the runs in hosted_dedicated.json.
+#   hosted_init: a boot each of hosted_init.json's programs, as litebox.init:
+#     an ordinary process 1 (debug kernels only) unless `as_init`; its console
+#     must contain `expect_console_contains`, or be `expect_console`.
+#   hosted_unlisted: a boot each, with a timeout of UNLISTED_TIMEOUT, of the
+#     programs in none of these files or hosted_skipped.json (known bad), but
+#     build.rs's dedicated and helpers: new ones, for CI not to gate on.
+# Names of programs that no longer exist are warned of, and skipped.
+# Their root adds dash as /bin/sh, /tmp, and /held/lower (uid 1000).
+#
 # Runner processes' standard output and error go to a virtio console, backed
 # by a file.
 #
@@ -69,7 +81,8 @@
 # would be skipped is an error instead.
 #
 # Usage: dev_tools/run_linux_on_vm_userland.sh [-t <test>]... [-r] [-v]
-#   -t   test to run, e.g. hello (repeatable; default: every test)
+#   -t   test to run, e.g. hello (repeatable; default: every test but the
+#        hosted ones)
 #   -r   build and run the release kernel, runner and guest service
 #   -v   print the full guest log and console output for passing runs too
 #
@@ -86,6 +99,7 @@
 #   CLOUD_HYPERVISOR  Cloud Hypervisor binary/command (default:
 #                 cloud-hypervisor)
 #   TIMEOUT       per-run timeout in seconds (default: 120, or 600 with tcg)
+#   UNLISTED_TIMEOUT  hosted_unlisted's per-boot timeout (default: 30)
 #   LITEBOX_LOG   guest log level, e.g. debug (default: info)
 #   VHOST_DEVICE_VSOCK  the vhost-user vsock daemon (default:
 #                 vhost-device-vsock)
@@ -105,8 +119,10 @@ KERNEL_DIR="$REPO_DIR/litebox_runner_vm_kernel"
 USERLAND_DIR="$REPO_DIR/litebox_runner_linux_on_vm_userland"
 TESTS_DIR="$KERNEL_DIR/tests/linux"
 HOSTED_TESTS_DIR="$REPO_DIR/litebox_runner_linux_userland/tests"
-SHARED=(fork_threads_parent.c fork_interrupt_parent.c fork_event_parent.c fork_epoll_parent.c
-    fork_shared_futex_parent.c)
+HOSTED_DEDICATED="$KERNEL_DIR/tests/hosted_dedicated.json"
+HOSTED_INIT="$KERNEL_DIR/tests/hosted_init.json"
+HOSTED_SKIPPED="$KERNEL_DIR/tests/hosted_skipped.json"
+HOSTED_GATING="$KERNEL_DIR/tests/hosted_gating.txt"
 # shellcheck source=dev_tools/vm_test_lib.sh
 source "$SCRIPT_DIR/vm_test_lib.sh"
 
@@ -146,6 +162,30 @@ virtiofsd=
 declare -A INIT_TESTS=([pid1]=/pid1 [init_exit]=/init_exit [writable_root]=/writable_root [egress]=/egress
     [console_flood]=/console_flood [lifecycle]=/lifecycle)
 
+# Only with -t (see the header).
+HOSTED=(hosted hosted_dedicated hosted_init hosted_unlisted)
+
+# Whether test $1 is a hosted test.
+is_hosted() {
+    [[ " ${HOSTED[*]} " == *" $1 "* ]]
+}
+
+# Whether test $1 is among those to run.
+is_selected() {
+    [[ " ${tests[*]} " == *" $1 "* ]]
+}
+
+# Test $1's programs.json.
+test_json() {
+    case $1 in
+        hosted) echo "$WORK/hosted.json" ;;
+        hosted_dedicated) echo "$WORK/hosted_dedicated.json" ;;
+        hosted_init) echo "$HOSTED_INIT" ;;
+        hosted_unlisted) echo "$WORK/hosted_unlisted" ;;
+        *) echo "$TESTS_DIR/$1.json" ;;
+    esac
+}
+
 # Why test $1 is skipped with these CPUs or this RAM (see the header), if it
 # is.
 skip_reason() {
@@ -162,6 +202,7 @@ if [[ ${#tests[@]} -eq 0 ]]; then
         tests+=("$(basename "$f" .json)")
     done
     mapfile -t -O "${#tests[@]}" tests < <(printf '%s\n' "${!INIT_TESTS[@]}" | sort)
+    mapfile -t tests < <(for t in "${tests[@]}"; do is_hosted "$t" || echo "$t"; done)
 else
     for t in "${tests[@]}"; do
         why=$(skip_reason "$t")
@@ -171,9 +212,116 @@ else
         }
     done
 fi
+hosted=0
+for t in "${tests[@]}"; do
+    ! is_hosted "$t" || hosted=1
+done
+if [[ $hosted -ne 0 ]]; then
+    # Writes the hosted tests' programs.json files and hosted_init's boots (`NAME AS_INIT INIT
+    # STATUS|...`), and prints the programs to build.
+    mkdir -p "$WORK/rootfs/hosted/init" "$WORK/hosted_init"
+    hosted_programs=$(python3 - "$HOSTED_TESTS_DIR" "$HOSTED_GATING" "$HOSTED_SKIPPED" \
+        "$HOSTED_DEDICATED" "$HOSTED_INIT" "$WORK" <<'EOF'
+import json, pathlib, re, sys
+
+tests, gating_path, skipped_path, dedicated_path, init_path, work = map(pathlib.Path, sys.argv[1:])
+
+
+def warn(message):
+    print(f"warning: {message}", file=sys.stderr)
+
+
+# Program kinds, from build.rs's lists.
+build_rs = tests.parent / "build.rs"
+lists = {
+    name: re.findall(r'"([^"]+\.c)"', body)
+    for name, body in re.findall(
+        r"const (\w+): &\[&str\] = &\[(.*?)\];", build_rs.read_text(), re.S
+    )
+}
+for name in ("DEDICATED_C_TESTS", "HELPER_C_PROGRAMS", "WITH_EXEC_CHILD_C_TESTS"):
+    if not lists.get(name):
+        sys.exit(f"error: no list {name} of C programs in {build_rs}")
+exists = {source.name for source in tests.glob("*.c")}
+
+
+def runnable(text, where):
+    """Whether every hosted program that `text` runs exists; warns of those that don't."""
+    missing = sorted({f"{name}.c" for name in re.findall(r"/hosted/(\w+)", text)} - exists)
+    for name in missing:
+        warn(f"{where} runs {name}, which no longer exists: skipped")
+    return not missing
+
+
+# hosted_dedicated and hosted_init, without the entries whose programs are gone.
+dedicated = [run for run in json.loads(dedicated_path.read_text())
+             if runnable(json.dumps(run), dedicated_path.name)]
+init = [entry for entry in json.loads(init_path.read_text())
+        if runnable(json.dumps(entry), init_path.name)]
+(work / "hosted_dedicated.json").write_text(json.dumps(dedicated, indent=1))
+elsewhere = set(re.findall(r"/hosted/(\w+)", json.dumps(dedicated) + json.dumps(init)))
+
+# The sweep's programs: gating, unlisted, or skipped as known bad.
+sweep = exists - set(lists["DEDICATED_C_TESTS"] + lists["HELPER_C_PROGRAMS"])
+sweep -= {f"{name}.c" for name in elsewhere}
+gating = {line.strip() for line in gating_path.read_text().splitlines()
+          if line.strip() and not line.startswith("#")}
+skipped = set(json.loads(skipped_path.read_text()))
+if gating & skipped:
+    sys.exit(f"error: both gating and skipped: {', '.join(sorted(gating & skipped))}")
+for path, names in ((gating_path, gating), (skipped_path, skipped)):
+    for name in sorted(names - sweep):
+        warn(f"{path.name} names {name}, which the sweep does not run (renamed or removed?)")
+
+
+def run(name):
+    argv = [f"/hosted/{name[:-2]}"]
+    if name in lists["WITH_EXEC_CHILD_C_TESTS"]:
+        argv.append("/hosted/vfork_exec_child")
+    return {"argv": argv, "envp": ["HOME=/", "LITEBOX_PIPE_BROKER=1"]}
+
+
+(work / "hosted.json").write_text(json.dumps([run(name) for name in sorted(sweep & gating)]))
+unlisted = sorted(sweep - gating - skipped)
+(work / "hosted_unlisted").mkdir()
+for name in unlisted:
+    (work / "hosted_unlisted" / f"{name[:-2]}.json").write_text(json.dumps([run(name)]))
+
+boots = []
+for entry in init:
+    name, argv, statuses = entry["name"], entry["argv"], entry["expect_status"]
+    statuses = [statuses] if isinstance(statuses, str) else statuses
+    good = all(re.fullmatch(r"(exited|signaled) \d+", status) for status in statuses)
+    good &= all("\0" not in arg for arg in argv)
+    if not (re.fullmatch(r"\w+", name) and argv and statuses and good):
+        sys.exit(f"error: {init_path}: a bad entry {entry}")
+    path = argv[0]
+    if len(argv) > 1:
+        path = f"/hosted/init/{name}"
+        args = "".join(f"{arg}\0" for arg in argv)
+        (work / "rootfs" / path[1:]).with_suffix(".args").write_text(args)
+    boots.append(f"{name} {int(entry.get('as_init', False))} {path} {'|'.join(statuses)}\n")
+    contains = "".join(f"{text}\n" for text in entry.get("expect_console_contains", []))
+    (work / "hosted_init" / f"{name}.contains").write_text(contains)
+    if "expect_console" in entry:
+        (work / "hosted_init" / f"{name}.console").write_text(entry["expect_console"])
+(work / "hosted_init.boots").write_text("".join(boots))
+
+print("\n".join(sorted({"vfork_exec_child"} | elsewhere | {name[:-2] for name in sweep & gating})))
+EOF
+    )
+    if is_selected hosted_unlisted && ! compgen -G "$WORK/hosted_unlisted/*.json" >/dev/null
+    then
+        echo "SKIP  hosted_unlisted  (no unlisted hosted programs)"
+        mapfile -t tests < <(for t in "${tests[@]}"; do
+            [[ $t == hosted_unlisted ]] || echo "$t"
+        done)
+        [[ ${#tests[@]} -ne 0 ]] || exit 0
+    fi
+fi
 client_tests=0
 for t in "${tests[@]}"; do
-    [[ -n ${INIT_TESTS[$t]:-} ]] || client_tests=1
+    [[ -n ${INIT_TESTS[$t]:-} || $t == hosted_init ]] || client_tests=1
 done
 if [[ $VMM == qemu && $client_tests -ne 0 ]] && ! command -v "$VHOST_DEVICE_VSOCK" >/dev/null; then
     echo "error: no $VHOST_DEVICE_VSOCK, which the tests with a programs.json need" >&2
@@ -232,13 +380,24 @@ describe_vm
 DYNAMIC_ONLY=(dynamic)
 
 mkdir -p "$WORK/rootfs"
-for src in "$TESTS_DIR"/*.c "${SHARED[@]/#/$HOSTED_TESTS_DIR/}"; do
+# Builds $1 static, as a static PIE, and dynamic (see the header).
+build_program() {
+    local src=$1 name
     name=$(basename "$src" .c)
     if [[ ! " ${DYNAMIC_ONLY[*]} " =~ " $name " ]]; then
         ${CC:-cc} -static -O2 -o "$WORK/rootfs/$name" "$src"
         ${CC:-cc} -static-pie -fPIE -O2 -o "$WORK/rootfs/$name-pie" "$src"
     fi
     ${CC:-cc} -O2 -o "$WORK/rootfs/$name-dyn" "$src"
+}
+# In parallel.
+builds=()
+for src in "$TESTS_DIR"/*.c; do
+    build_program "$src" &
+    builds+=("$!")
+done
+for build in "${builds[@]}"; do
+    wait "$build" || { echo "error: a program of $TESTS_DIR did not build" >&2; exit 2; }
 done
 for src in "$TESTS_DIR"/*.rs; do
     [[ -f $src ]] || continue
@@ -246,9 +405,36 @@ for src in "$TESTS_DIR"/*.rs; do
     ${RUSTC:-rustc} --edition=2024 --target x86_64-unknown-none -C opt-level=2 \
         -C relocation-model=static -o "$WORK/rootfs/$(basename "$src" .rs)" "$src"
 done
+extra_programs=()
+if [[ $hosted -ne 0 ]]; then
+    mkdir -p "$WORK/rootfs/hosted"
+    # As the hosted tests build them. Only those that gate must build: hosted_unlisted reports each
+    # of its programs that does not.
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    xargs -P "$(nproc)" -I{} sh -c '${CC:-cc} -static -w -o "$1/{}" "$2/{}.c"' _ \
+        "$WORK/rootfs/hosted" "$HOSTED_TESTS_DIR" <<<"$hosted_programs"
+    unbuilt=()
+    if is_selected hosted_unlisted; then
+        for json in "$WORK/hosted_unlisted"/*.json; do
+            name=$(basename "$json" .json)
+            ${CC:-cc} -static -w -o "$WORK/rootfs/hosted/$name" "$HOSTED_TESTS_DIR/$name.c" ||
+                { unbuilt+=("$name"); rm "$json"; }
+        done
+    fi
+    # hosted_init's launcher, a copy per command line.
+    ${CC:-cc} -static -O2 -o "$WORK/hosted_init/launcher" "$KERNEL_DIR/tests/hosted_init.c"
+    for args in "$WORK/rootfs/hosted/init"/*.args; do
+        [[ ! -f $args ]] || cp "$WORK/hosted_init/launcher" "${args%.args}"
+    done
+    # For programs that start shells.
+    mkdir -p "$WORK/rootfs/bin" "$WORK/rootfs/tmp"
+    cp /usr/bin/dash "$WORK/rootfs/bin/sh"
+    : >"$WORK/rootfs/tmp/.keep"
+    extra_programs+=(/usr/bin/dash)
+fi
 # ldd's lines are `soname => /path (address)` or `/path (address)`, after a
 # `program:` line per program; the vDSO has no path.
-libs=$(ldd "$WORK"/rootfs/*-dyn |
+libs=$(ldd "$WORK"/rootfs/*-dyn "${extra_programs[@]}" |
     awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// && $2 ~ /^\(/ { print $1 }' | sort -u)
 # Not a link-time dependency, but glibc loads it (dlopen) to unwind threads
 # for pthread_exit and pthread_cancel; without it, they abort.
@@ -263,6 +449,13 @@ cp "$GUEST_SERVICE" "$WORK/rootfs/.litebox/guest-service"
 # Files only: the broker's root infers directories from paths.
 (cd "$WORK/rootfs" && find . -type f -printf '%P\n' |
     tar --format=ustar --owner=0 --group=0 -cf "$WORK/rootfs.tar" -T -)
+if [[ $hosted -ne 0 ]]; then
+    # For held_lower_dir.c.
+    mkdir -p "$WORK/held/held/lower"
+    : >"$WORK/held/held/lower/entry"
+    tar --format=ustar --owner=1000 --group=1000 --no-recursion -rf "$WORK/rootfs.tar" \
+        -C "$WORK/held" held held/lower held/lower/entry
+fi
 
 # Packs test $1's payload, with the root $2, as $WORK/$1.tar: the userland
 # runner, the root, and the test's policy, if any.
@@ -464,6 +657,22 @@ check_records() {
         }' "$1"
 }
 
+# Checks hosted_init's boot $1: init's exit status and console.
+check_hosted_init() {
+    show_output "$1"
+    local name=${1#hosted_init.} expected text
+    expected=$(awk -v name="$name" '$1 == name { $1 = $2 = $3 = ""; sub(/^ +/, ""); print }' \
+        "$WORK/hosted_init.boots")
+    grep -qE "^\[litebox\] init exit status: ($expected)"$'\r?$' "$WORK/$1.log" ||
+        { echo "no init exit status \`$expected\` in the log"; return 1; }
+    while IFS= read -r text; do
+        grep -qF -- "$text" "$WORK/$1.console" ||
+            { echo "no \`$text\` on the console"; return 1; }
+    done <"$WORK/hosted_init/$name.contains"
+    [[ ! -f $WORK/hosted_init/$name.console ]] || cmp -s "$WORK/hosted_init/$name.console" \
+        "$WORK/$1.console" || { echo "the console is not the expected one"; return 1; }
+}
+
 # Shows boot $1's output, and checks what only its kernel can (see the
 # header); for an init test, that init exited 0.
 check_boot() {
@@ -531,8 +740,8 @@ boot_client() {
 }
 
 for test in "${tests[@]}"; do
-    [[ -f "$TESTS_DIR/$test.json" || -n ${INIT_TESTS[$test]:-} ]] ||
-        { echo "error: no test $TESTS_DIR/$test.json" >&2; exit 2; }
+    json=$(test_json "$test")
+    [[ -e $json || -n ${INIT_TESTS[$test]:-} ]] || { echo "error: no test $json" >&2; exit 2; }
     why=$(skip_reason "$test")
     if [[ -n $why ]]; then
         echo "SKIP  $test  ($why: see the header)"
@@ -542,6 +751,46 @@ for test in "${tests[@]}"; do
     vsock=()
     kernel_args=
     counted=
+    if [[ $test == hosted_unlisted ]]; then
+        pack_payload "$test" "$WORK/rootfs.tar"
+        passing=()
+        for name in "${unbuilt[@]}"; do
+            echo "FAIL  hosted_unlisted.$name  (does not build)"
+            fail=$((fail + 1))
+            failed+=("hosted_unlisted.$name")
+        done
+        for json in "$json"/*.json; do
+            [[ -f $json ]] || break
+            name=$(basename "$json" .json)
+            fails_before=$fail
+            client_args=("$json")
+            TIMEOUT=${UNLISTED_TIMEOUT:-30} boot_client "hosted_unlisted.$name"
+            [[ $fail -ne $fails_before ]] || passing+=("$name.c")
+        done
+        [[ ${#passing[@]} -eq 0 ]] ||
+            echo "[*] unlisted, passing (add to hosted_gating.txt): ${passing[*]}"
+        continue
+    fi
+    if [[ $test == hosted_init ]]; then
+        while read -r name as_init path expected_status; do
+            if [[ $as_init -eq 0 && $profile != debug ]]; then
+                echo "FAIL  hosted_init.$name  (an ordinary process 1 needs a debug kernel)"
+                fail=$((fail + 1))
+                failed+=("hosted_init.$name")
+                continue
+            fi
+            pack_payload "hosted_init.$name" "$WORK/rootfs.tar"
+            kernel_args="litebox.init=$path"
+            [[ $as_init -ne 0 ]] || kernel_args+=" litebox.root_process_as_init=0"
+            check=check_hosted_init
+            # The kernel reports any other status as a failure.
+            [[ $expected_status == "exited 0" ]] || guest_failure_expected=1
+            boot "hosted_init.$name" "$WORK/hosted_init.$name.tar"
+            check=check_boot
+            guest_failure_expected=
+        done <"$WORK/hosted_init.boots"
+        continue
+    fi
     if [[ -n ${INIT_TESTS[$test]:-} ]]; then
         mkdir -p "$WORK/$test"
         cp "$WORK/rootfs.tar" "$WORK/$test/rootfs.tar"
@@ -557,21 +806,28 @@ for test in "${tests[@]}"; do
         continue
     fi
     pack_payload "$test" "$WORK/rootfs.tar"
-    counts=$("$CLIENT" --counted "$TESTS_DIR/$test.json") || {
+    counts=$("$CLIENT" --counted "$json") || {
         echo "FAIL  $test  (guest_service_test_client --counted failed: $counts)"
         fail=$((fail + 1))
         failed+=("$test")
         continue
     }
-    client_args=(--skip-counted "$TESTS_DIR/$test.json")
+    client_args=(--skip-counted "$json")
+    # Report every failed program.
+    ! is_hosted "$test" || client_args+=(--keep-going)
+    fails_before=$fail
     boot_client "$test"
+    if is_hosted "$test" && [[ $fail -ne $fails_before ]]; then
+        echo "      If this change makes a gated program fail on purpose, remove it from"
+        echo "      litebox_runner_vm_kernel/tests/hosted_gating.txt (or hosted_dedicated.json)."
+    fi
     while read -r index min_reflected replay; do
         [[ -n $index ]] || continue
         counted=1
         [[ $replay -eq 1 ]] || replay=
         kernel_args=
         [[ -z $replay || $profile != debug ]] || kernel_args=litebox.replay=1
-        client_args=(--only "$index" "$TESTS_DIR/$test.json")
+        client_args=(--only "$index" "$json")
         LITEBOX_LOG=$counted_log boot_client "$test.$index"
     done <<<"$counts"
 done

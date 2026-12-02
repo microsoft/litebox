@@ -21,11 +21,13 @@ use litebox_guest_service_protocol::guest_service::{
     WriteStreamResponse,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::{GuestService, create_guest_service};
-use ttrpc::TtrpcContext;
+use ttrpc::{Code, TtrpcContext};
 
 /// A process of the fake: `/echo [CODE]` writes its input to its stdout once it ends, and exits
-/// with CODE (default 0); `/kill SIGNAL` does so too, but then SIGNAL kills it; `/ready` first
-/// writes `ready`, then its input as it comes, and exits once it has some.
+/// with CODE (default 0); `/kill SIGNAL` does so too, but then SIGNAL kills it; `/missing` is
+/// rejected (`NOT_FOUND`); `/lost` drops the connection, as a dead guest service does; `/ready`
+/// first writes `ready`, then its input as it comes, and exits once it has some. A resize writes
+/// `size ROWSxCOLUMNS`.
 #[derive(Default)]
 struct Process {
     program: String,
@@ -43,6 +45,8 @@ struct Process {
 struct Fake {
     processes: Mutex<HashMap<String, Process>>,
     changed: Condvar,
+    /// The bridge's client connections, which `/lost` drops.
+    connections: Arc<Mutex<Vec<UnixStream>>>,
 }
 
 impl Fake {
@@ -105,6 +109,18 @@ impl GuestService for Fake {
         request: ExecProcessRequest,
     ) -> ttrpc::Result<Empty> {
         let args = &request.process.args;
+        if args[0] == "/missing" {
+            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                Code::NOT_FOUND,
+                "no such program",
+            )));
+        }
+        if args[0] == "/lost" {
+            for connection in self.connections.lock().unwrap().iter() {
+                let _ = connection.shutdown(std::net::Shutdown::Both);
+            }
+            return Err(ttrpc::Error::Others("lost".to_owned()));
+        }
         let process = Process {
             program: args[0].clone(),
             end: match (
@@ -208,8 +224,12 @@ impl GuestService for Fake {
     fn tty_win_resize(
         &self,
         _ctx: &TtrpcContext,
-        _request: TtyWinResizeRequest,
+        request: TtyWinResizeRequest,
     ) -> ttrpc::Result<Empty> {
+        self.update(&request.exec_id, |process| {
+            let size = format!("size {}x{}\n", request.row, request.column);
+            process.output.extend_from_slice(size.as_bytes());
+        });
         Ok(Empty::new())
     }
 }
@@ -218,10 +238,15 @@ impl GuestService for Fake {
 /// `CONNECT` to the guest service's port and forwards the connection to the fake.
 fn serve(dir: &Path) -> (ttrpc::Server, PathBuf) {
     let service = dir.join("service");
+    let connections = Arc::new(Mutex::new(Vec::new()));
+    let fake = Fake {
+        connections: Arc::clone(&connections),
+        ..Fake::default()
+    };
     let mut server = ttrpc::Server::new()
         .bind(&format!("unix://{}", service.display()))
         .unwrap()
-        .register_service(create_guest_service(Arc::new(Fake::default())));
+        .register_service(create_guest_service(Arc::new(fake)));
     server.start().unwrap();
     let bridge = dir.join("bridge");
     let listener = UnixListener::bind(&bridge).unwrap();
@@ -234,6 +259,10 @@ fn serve(dir: &Path) -> (ttrpc::Server, PathBuf) {
                 .unwrap();
             assert_eq!(line, format!("CONNECT {GUEST_SERVICE_PORT}\n").as_bytes());
             client.write_all(b"OK 1234\n").unwrap();
+            connections
+                .lock()
+                .unwrap()
+                .push(client.try_clone().unwrap());
             let guest = UnixStream::connect(&service).unwrap();
             for (mut from, mut to) in [
                 (client.try_clone().unwrap(), guest.try_clone().unwrap()),
@@ -252,6 +281,11 @@ fn serve(dir: &Path) -> (ttrpc::Server, PathBuf) {
 /// Runs the client on `programs` (with `input`, if any), and returns whether it passed, its
 /// stdout, and the runs' output.
 fn run_client(programs: &str, input: Option<&str>) -> (bool, String, String) {
+    run_client_with(programs, input, &[])
+}
+
+/// As [`run_client`], with the extra command-line arguments `args`.
+fn run_client_with(programs: &str, input: Option<&str>, args: &[&str]) -> (bool, String, String) {
     let dir = tempfile::tempdir().unwrap();
     let (server, bridge) = serve(dir.path());
     std::fs::write(dir.path().join("programs.json"), programs).unwrap();
@@ -261,6 +295,7 @@ fn run_client(programs: &str, input: Option<&str>) -> (bool, String, String) {
         .arg(&bridge)
         .arg("--output")
         .arg(dir.path().join("output"))
+        .args(args)
         .arg(dir.path().join("programs.json"));
     if let Some(input) = input {
         std::fs::write(dir.path().join("input"), input).unwrap();
@@ -329,4 +364,156 @@ fn a_run_that_ends_otherwise_fails() {
     );
     // Runs stop at the first failure.
     assert!(!report.contains("run 1"), "{report}");
+    assert!(
+        report.ends_with("FAIL: failed: run 0 (/echo)\n"),
+        "{report}"
+    );
+}
+
+/// A lost connection to the guest service stops the runs, even with `--keep-going`.
+#[test]
+fn a_lost_guest_service_stops_the_runs() {
+    let (passed, report, _) = run_client_with(
+        r#"[{ "argv": ["/echo", "1"] }, { "argv": ["/lost"] }, { "argv": ["/echo"] }]"#,
+        None,
+        &["--keep-going"],
+    );
+    assert!(!passed, "{report}");
+    assert!(!report.contains("run 2"), "{report}");
+    assert!(
+        report.ends_with("FAIL: failed: run 0 (/echo 1), run 1 (/lost)\n"),
+        "{report}"
+    );
+}
+
+/// A request that the client itself rejects (here, an oversized one) leaves the guest service
+/// connected: the others run, and the container ends.
+#[test]
+fn a_request_rejected_locally_fails_alone() {
+    let oversized = "x".repeat(5 << 20);
+    let (passed, report, _) = run_client_with(
+        &format!(
+            r#"[
+                {{ "argv": ["/echo", "{oversized}"], "name": "oversized" }},
+                {{ "argv": ["/echo"] }}
+            ]"#
+        ),
+        None,
+        &["--keep-going"],
+    );
+    assert!(!passed, "{report}");
+    assert!(
+        report.contains("FAIL  run 0 (oversized): ExecProcess"),
+        "{report}"
+    );
+    assert!(report.contains("PASS  run 1 (/echo)\n"), "{report}");
+    assert!(!report.contains("ending the container"), "{report}");
+    assert!(
+        report.ends_with("FAIL: failed: run 0 (oversized)\n"),
+        "{report}"
+    );
+}
+
+/// Expected lines are whole lines, but for a trailing `\r`, and unexpected strings fail a run.
+#[test]
+fn lines_match_whole_and_lacked_strings_fail() {
+    let (passed, report, _) = run_client(
+        r#"[
+            {
+                "argv": ["/echo"], "stdin": "cwd=/tmp\r\nok\n",
+                "expect_stdout_lines": ["cwd=/tmp", "ok"]
+            },
+            {
+                "argv": ["/echo"], "stdin": "cwd=/tmp\n",
+                "expect_stdout_lines": ["cwd=/"], "name": "prefix"
+            }
+        ]"#,
+        None,
+    );
+    assert!(!passed, "{report}");
+    assert!(report.contains("PASS  run 0 (/echo)"), "{report}");
+    assert!(
+        report.contains("FAIL  run 1 (prefix): stdout was"),
+        "{report}"
+    );
+    let (passed, report, _) = run_client(
+        r#"[{
+            "argv": ["/echo"], "stdin": "job control turned off\n",
+            "expect_stdout_lacks": ["job control"]
+        }]"#,
+        None,
+    );
+    assert!(!passed, "{report}");
+    assert!(report.contains(r#"with "job control""#), "{report}");
+}
+
+/// A run that the guest service rejects fails, but the others run, and the container ends.
+#[test]
+fn a_rejected_run_fails_alone() {
+    let (passed, report, _) = run_client_with(
+        r#"[{ "argv": ["/missing"] }, { "argv": ["/echo"] }]"#,
+        None,
+        &["--keep-going"],
+    );
+    assert!(!passed, "{report}");
+    assert!(
+        report.contains("FAIL  run 0 (/missing): ExecProcess"),
+        "{report}"
+    );
+    assert!(report.contains("PASS  run 1 (/echo)\n"), "{report}");
+    assert!(!report.contains("ending the container"), "{report}");
+    assert!(
+        report.ends_with("FAIL: failed: run 0 (/missing)\n"),
+        "{report}"
+    );
+}
+
+/// With `--keep-going`, every run runs; the last line names the failed ones.
+#[test]
+fn keep_going_names_every_failed_run() {
+    let (passed, report, _) = run_client_with(
+        r#"[
+            { "argv": ["/echo", "1"] },
+            { "argv": ["/echo"] },
+            { "argv": ["/echo", "2"], "name": "second" }
+        ]"#,
+        None,
+        &["--keep-going"],
+    );
+    assert!(!passed, "{report}");
+    assert!(report.contains("PASS  run 1 (/echo)\n"), "{report}");
+    assert!(
+        report.ends_with("FAIL: failed: run 0 (/echo 1), run 2 (second)\n"),
+        "{report}"
+    );
+}
+
+/// A script waits for each prompt before its resize and input.
+#[test]
+fn a_script_answers_prompts_in_order() {
+    let (passed, report, output) = run_client(
+        r#"[{
+            "argv": ["/ready"],
+            "terminal": true,
+            "script": [{ "wait": "ready\n", "resize": [3, 4] }, { "wait": "3x4", "send": "in\n" }],
+            "expect_stdout": "ready\nsize 3x4\nin\n",
+            "expect_stdout_contains": ["size 3x4", "in"]
+        }]"#,
+        None,
+    );
+    assert!(passed, "{report}");
+    assert_eq!(output, "ready\nsize 3x4\nin\n");
+}
+
+#[test]
+fn a_run_without_an_expected_string_fails() {
+    let (passed, report, _) = run_client(
+        r#"[{ "argv": ["/echo"], "stdin": "hi\n", "expect_stdout_contains": ["hi", "bye"] }]"#,
+        None,
+    );
+    assert!(!passed, "{report}");
+    assert!(
+        report.contains(r#"FAIL  run 0 (/echo): stdout was "hi\n", without "bye""#),
+        "{report}"
+    );
 }

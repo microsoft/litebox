@@ -11,8 +11,8 @@ use std::thread;
 use anyhow::{Context as _, Result, bail, ensure};
 use litebox_guest_service_protocol::guest_service::{
     CloseStdinRequest, CreateContainerRequest, ExecProcessRequest, Process, ReadStreamRequest,
-    ReleaseProcessRequest, SignalProcessRequest, StartContainerRequest, WaitProcessRequest,
-    WriteStreamRequest,
+    ReleaseProcessRequest, SignalProcessRequest, StartContainerRequest, TtyWinResizeRequest,
+    WaitProcessRequest, WriteStreamRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
 use ttrpc::context;
@@ -25,6 +25,8 @@ const CONTAINER: &str = "test";
 const INIT: &str = "";
 /// The most bytes one read asks for: the most the guest service returns.
 const READ_LEN: u32 = 64 * 1024;
+/// How long the guest service may take to answer [`Container::answers`]'s probe.
+const PROBE_TIMEOUT_NS: i64 = 10_000_000_000;
 /// The signal that ends the container's init.
 const SIGKILL: u32 = 9;
 
@@ -63,15 +65,22 @@ impl ReadyLine {
     }
 }
 
-/// Whether a run's standard output showed `ready`, or the run ended.
+/// A run's progress: `ready` seen, ended, and its standard output so far.
 #[derive(Default)]
 struct Progress {
-    state: Mutex<(bool, bool)>,
+    state: Mutex<State>,
     changed: Condvar,
 }
 
+#[derive(Default)]
+struct State {
+    ready: bool,
+    ended: bool,
+    stdout: Vec<u8>,
+}
+
 impl Progress {
-    fn update(&self, update: impl FnOnce(&mut (bool, bool))) {
+    fn update(&self, update: impl FnOnce(&mut State)) {
         update(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
         self.changed.notify_all();
     }
@@ -81,10 +90,43 @@ impl Progress {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = self
             .changed
-            .wait_while(state, |(ready, ended)| !*ready && !*ended)
+            .wait_while(state, |state| !state.ready && !state.ended)
             .unwrap_or_else(PoisonError::into_inner);
-        state.0
+        state.ready
     }
+
+    /// Waits for `text` in the standard output at or after `from`, and returns the offset after
+    /// it, or `None` if the run ended first.
+    fn wait_output(&self, text: &[u8], from: usize) -> Option<usize> {
+        let find = |state: &State| {
+            state.stdout[from..]
+                .windows(text.len())
+                .position(|window| window == text)
+                .map(|at| from + at + text.len())
+        };
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .changed
+            .wait_while(state, |state| find(state).is_none() && !state.ended)
+            .unwrap_or_else(PoisonError::into_inner);
+        find(&state)
+    }
+}
+
+/// How an entry's runs ended.
+#[derive(Default)]
+pub struct EntryResult {
+    /// The failed runs, as `run INDEX (LABEL)`.
+    pub failures: Vec<String>,
+    /// Whether the connection to the guest service failed (e.g., as the VM ended).
+    pub lost: bool,
+}
+
+/// Whether `error` is the guest service's reply, which leaves its connection working.
+fn answered(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref(), Some(ttrpc::Error::RpcStatus(_))))
 }
 
 /// How a run ended.
@@ -158,7 +200,7 @@ impl Container {
     }
 
     /// Runs `entry`, whose first run is run `first`, and checks how its runs ended.
-    pub fn run_entry(&self, first: usize, entry: &Entry) -> Result<()> {
+    pub fn run_entry(&self, first: usize, entry: &Entry) -> EntryResult {
         let runs = entry.runs();
         let outcomes: Vec<Result<Outcome>> = thread::scope(|scope| {
             let started: Vec<_> = (first..)
@@ -173,19 +215,39 @@ impl Container {
                 })
                 .collect()
         });
-        let mut failures = Vec::new();
+        let mut result = EntryResult::default();
         for ((index, run), outcome) in (first..).zip(runs).zip(outcomes) {
-            let path = &run.argv[0];
+            let run_label = format!("run {index} ({})", run.label());
+            result.lost |= outcome
+                .as_ref()
+                .is_err_and(|error| !answered(error) && !self.answers());
             match outcome.and_then(|outcome| check(run, &outcome)) {
-                Ok(()) => println!("PASS  run {index} ({path})"),
+                Ok(()) => println!("PASS  {run_label}"),
                 Err(error) => {
-                    println!("FAIL  run {index} ({path}): {error:#}");
-                    failures.push(index);
+                    println!("FAIL  {run_label}: {error:#}");
+                    result.failures.push(run_label);
                 }
             }
         }
-        ensure!(failures.is_empty(), "runs {failures:?} failed");
-        Ok(())
+        result
+    }
+
+    /// Whether the guest service still answers: a run's error that is not its reply may also be
+    /// the client's own (e.g., an oversized request), or a lost connection.
+    fn answers(&self) -> bool {
+        let probe = SignalProcessRequest {
+            container_id: CONTAINER.to_owned(),
+            exec_id: INIT.to_owned(),
+            signal: 0,
+            ..Default::default()
+        };
+        match self
+            .service
+            .signal_process(context::with_timeout(PROBE_TIMEOUT_NS), &probe)
+        {
+            Ok(_) | Err(ttrpc::Error::RpcStatus(_)) => true,
+            Err(_) => false,
+        }
     }
 
     /// Runs `run`, number `index`, in an exec process of its own.
@@ -215,7 +277,7 @@ impl Container {
             let stderr = scope.spawn(|| self.read(&exec_id, Stream::Stderr, &progress));
             let stdin = scope.spawn(|| self.feed(&exec_id, run, &progress));
             let exit_status = self.wait(&exec_id);
-            progress.update(|(_, ended)| *ended = true);
+            progress.update(|state| state.ended = true);
             let joined = |reader: thread::ScopedJoinHandle<'_, Result<Vec<u8>>>| {
                 reader
                     .join()
@@ -239,6 +301,10 @@ impl Container {
     /// Gives the run its standard input (see the `programs.json` format): failures to write are
     /// not the run's, which need not read it all.
     fn feed(&self, exec_id: &str, run: &Run, progress: &Progress) {
+        if !run.script.is_empty() {
+            self.play(exec_id, run, progress);
+            return;
+        }
         let input = if run.console_stdin {
             if !progress.wait_ready() {
                 return;
@@ -267,6 +333,42 @@ impl Container {
             let _ = self
                 .service
                 .close_stdin(context::Context::default(), &close);
+        }
+    }
+
+    /// Plays `run`'s `script`, until it or the run ends.
+    fn play(&self, exec_id: &str, run: &Run, progress: &Progress) {
+        let mut from = 0;
+        for step in &run.script {
+            if !step.wait.is_empty() {
+                let Some(after) = progress.wait_output(step.wait.as_bytes(), from) else {
+                    return;
+                };
+                from = after;
+            }
+            if let Some([row, column]) = step.resize {
+                let resize = TtyWinResizeRequest {
+                    container_id: CONTAINER.to_owned(),
+                    exec_id: exec_id.to_owned(),
+                    row,
+                    column,
+                    ..Default::default()
+                };
+                let _ = self
+                    .service
+                    .tty_win_resize(context::Context::default(), &resize);
+            }
+            if !step.send.is_empty() {
+                let write = WriteStreamRequest {
+                    container_id: CONTAINER.to_owned(),
+                    exec_id: exec_id.to_owned(),
+                    data: step.send.as_bytes().to_vec(),
+                    ..Default::default()
+                };
+                let _ = self
+                    .service
+                    .write_stdin(context::Context::default(), &write);
+            }
         }
     }
 
@@ -299,8 +401,12 @@ impl Container {
                 output.flush()?;
             }
             recorded.extend_from_slice(&response.data);
-            if matches!(stream, Stream::Stdout) && ready.feed(&response.data) {
-                progress.update(|(ready, _)| *ready = true);
+            if matches!(stream, Stream::Stdout) {
+                let ready_now = ready.feed(&response.data);
+                progress.update(|state| {
+                    state.ready |= ready_now;
+                    state.stdout.extend_from_slice(&response.data);
+                });
             }
         }
     }
@@ -357,6 +463,27 @@ fn check(run: &Run, outcome: &Outcome) -> Result<()> {
             expected.as_bytes() == actual.as_slice(),
             "{what} was {:?}, expected {expected:?}",
             String::from_utf8_lossy(actual)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    for expected in &run.expect_stdout_contains {
+        ensure!(
+            stdout.contains(expected.as_str()),
+            "stdout was {stdout:?}, without {expected:?}"
+        );
+    }
+    for expected in &run.expect_stdout_lines {
+        ensure!(
+            stdout
+                .lines()
+                .any(|line| line.trim_end_matches('\r') == expected),
+            "stdout was {stdout:?}, without the line {expected:?}"
+        );
+    }
+    for unexpected in &run.expect_stdout_lacks {
+        ensure!(
+            !stdout.contains(unexpected.as_str()),
+            "stdout was {stdout:?}, with {unexpected:?}"
         );
     }
     Ok(())
