@@ -67,7 +67,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.futex_wait_for(addr, flags, val, Some(bitmask), deadline)?;
                 0
             }
-            _ => unimplemented!("Unsupported futex operation"),
+            _ => {
+                log_unsupported!("futex operation {arg:?}");
+                return Err(Errno::ENOSYS);
+            }
         };
         Ok(res)
     }

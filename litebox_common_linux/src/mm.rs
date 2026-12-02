@@ -865,7 +865,8 @@ where
                     litebox::platform::page_mgmt::FixedAddressBehavior::NoReplace,
                 )
             } {
-                unimplemented!("failed to grow stack: {:?}", err)
+                litebox_util_log::debug!("failed to grow stack: {err:?}");
+                return Err(PageFaultError::AllocationFailed);
             }
         }
 
@@ -1221,7 +1222,7 @@ where
     /// `Normal`, `DontFork`, and `DoFork` are currently no-ops. `DontNeed` discards any mapping
     /// contents, while `Free` only discards anonymous contents; neither discards the contents of
     /// shared anonymous memory or shared file mappings, which other processes may still see.
-    /// Unsupported advice values panic.
+    /// Unsupported advice values fail with `EINVAL`.
     pub fn sys_madvise(
         &self,
         addr: UserPtrMut<u8>,
@@ -1266,7 +1267,10 @@ where
             crate::MadviseBehavior::Free => {
                 unsafe { self.reset_pages(addr, aligned_len, true) }.map_err(Errno::from)
             }
-            _ => unimplemented!("Unsupported madvise behavior {:?}", advice),
+            _ => {
+                litebox_util_log::debug!("unsupported madvise behavior {advice:?}");
+                Err(Errno::EINVAL)
+            }
         }
     }
 }

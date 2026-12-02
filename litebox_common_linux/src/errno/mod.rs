@@ -369,6 +369,10 @@ impl From<litebox::fs::errors::MkdirError> for Errno {
 impl From<litebox::platform::page_mgmt::AllocationError> for Errno {
     fn from(value: litebox::platform::page_mgmt::AllocationError) -> Self {
         match value {
+            litebox::platform::page_mgmt::AllocationError::UnsupportedByPlatform => {
+                litebox_util_log::debug!("page allocation is unsupported by the platform");
+                Errno::ENOSYS
+            }
             litebox::platform::page_mgmt::AllocationError::Unaligned => Errno::EINVAL,
             litebox::platform::page_mgmt::AllocationError::BelowMinAddress => Errno::EPERM,
             litebox::platform::page_mgmt::AllocationError::PermissionDenied => Errno::EACCES,

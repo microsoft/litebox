@@ -127,7 +127,8 @@ pub(super) fn write_sockaddr<Platform: ShimPlatform>(
     capacity: usize,
 ) -> Result<usize, Errno> {
     let SocketAddr::V4(addr) = addr else {
-        todo!("copy_sockaddr_to_user for IPv6");
+        log_unsupported!("writing an IPv6 socket address");
+        return Err(Errno::EAFNOSUPPORT);
     };
     let c_addr = CSockInetAddr::from(addr);
     let bytes = c_addr.as_bytes();
@@ -177,12 +178,10 @@ pub(super) fn create_request(
             }
             SocketType::Datagram
         }
-        SockType::Raw => todo!(),
-        SockType::SeqPacket => {
-            log_unsupported!("inet sequenced-packet socket");
+        _ => {
+            log_unsupported!("inet socket type {ty:?}");
             return Err(Errno::ESOCKTNOSUPPORT);
         }
-        _ => unimplemented!(),
     };
     Ok(socket::CreateSocketRequest {
         address_family: socket::AddressFamily::Ipv4,
@@ -601,7 +600,10 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
             socket::SocketOptionValue::Linger(Some(_)) if self.is_stream() => {
                 Err(Errno::EOPNOTSUPP)
             }
-            socket::SocketOptionValue::Broadcast(false) => todo!("disable SO_BROADCAST"),
+            socket::SocketOptionValue::Broadcast(false) => {
+                log_unsupported!("disabling SO_BROADCAST");
+                Err(Errno::EOPNOTSUPP)
+            }
             value => Ok(self.socket.set_option(value)?),
         }) {
             Err(Errno::ENOPROTOOPT) => {} // fall through to handle other options
