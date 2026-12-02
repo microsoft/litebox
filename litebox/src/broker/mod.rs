@@ -23,6 +23,7 @@ use litebox_broker_protocol::fs::{
     FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE,
     MapFileResponse, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
+use litebox_broker_protocol::memory::{FindFreeRequest, MemoryError, Region, SetRegionRequest};
 use litebox_broker_protocol::pipe::{CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -38,8 +39,8 @@ use litebox_broker_protocol::readiness_queue::{
     ReadyEvent,
 };
 use litebox_broker_protocol::segment::{
-    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
-    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, AttachmentId, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo,
+    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
@@ -93,7 +94,23 @@ pub(crate) trait SegmentControl: Send + Sync {
 
     fn attach_segment(&self, id: SegmentId) -> SegmentControlResult<AttachedSegment>;
 
-    fn release_segment(&self, request: ReleaseSegmentRequest) -> SegmentControlResult<()>;
+    fn release_segment(&self, id: AttachmentId) -> SegmentControlResult<()>;
+
+    fn detach_segment(&self, base: u64) -> SegmentControlResult<AttachmentId>;
+}
+
+pub(crate) type MemoryControlResult<T> =
+    core::result::Result<core::result::Result<T, MemoryError>, BrokerControlError>;
+
+/// The broker's record of the guest address space.
+pub(crate) trait MemoryControl: Send + Sync {
+    fn set_memory_region(&self, request: SetRegionRequest) -> MemoryControlResult<()>;
+
+    fn next_memory_region(&self, address: u64) -> MemoryControlResult<Option<Region>>;
+
+    fn find_free_memory(&self, request: FindFreeRequest) -> MemoryControlResult<Option<u64>>;
+
+    fn end_memory_change(&self) -> MemoryControlResult<()>;
 }
 
 /// Local-core access to the negotiated broker control channel.
@@ -105,7 +122,7 @@ pub(crate) trait SegmentControl: Send + Sync {
 /// The current interface is intentionally blocking for the initial broker POC.
 /// Longer-term broker integrations should move away from blocking control calls
 /// once the local-core wait and notification model supports that shape.
-pub(crate) trait BrokerControl: SegmentControl {
+pub(crate) trait BrokerControl: SegmentControl + MemoryControl {
     fn allocate_child_process(
         &self,
         request: AllocateChildRequest,
@@ -1181,8 +1198,34 @@ where
         self.request(|local| local.attach_segment(id))
     }
 
-    fn release_segment(&self, request: ReleaseSegmentRequest) -> SegmentControlResult<()> {
-        self.request(|local| local.release_segment(request))
+    fn release_segment(&self, id: AttachmentId) -> SegmentControlResult<()> {
+        self.request(|local| local.release_segment(id))
+    }
+
+    fn detach_segment(&self, base: u64) -> SegmentControlResult<AttachmentId> {
+        self.request(|local| local.detach_segment(base))
+    }
+}
+
+impl<Platform, Channel> MemoryControl for BrokerLocalControl<Platform, Channel>
+where
+    Platform: RawSyncPrimitivesProvider + TimeProvider,
+    Channel: LocalCallChannel + Send + Sync,
+{
+    fn set_memory_region(&self, request: SetRegionRequest) -> MemoryControlResult<()> {
+        self.request(|local| local.set_memory_region(request))
+    }
+
+    fn next_memory_region(&self, address: u64) -> MemoryControlResult<Option<Region>> {
+        self.request(|local| local.next_memory_region(address))
+    }
+
+    fn find_free_memory(&self, request: FindFreeRequest) -> MemoryControlResult<Option<u64>> {
+        self.request(|local| local.find_free_memory(request))
+    }
+
+    fn end_memory_change(&self) -> MemoryControlResult<()> {
+        self.request(BrokerLocal::end_memory_change)
     }
 }
 

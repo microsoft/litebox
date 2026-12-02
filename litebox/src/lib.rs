@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+pub mod address_space;
 pub mod arch;
 pub mod event;
 pub mod fd;

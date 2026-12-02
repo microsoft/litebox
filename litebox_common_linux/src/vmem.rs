@@ -8,7 +8,7 @@
 use core::num::NonZeroU64;
 use core::ops::Range;
 
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::vec::Vec;
 use rangemap::RangeMap;
 use thiserror::Error;
 
@@ -30,7 +30,8 @@ use litebox::platform::{
     common_providers::reservations::{NoTrackedReservations, TrackedReservations},
     page_mgmt::{DeallocationError, PageReservation, PermissionUpdateError, ReservationStore},
 };
-use litebox_broker_protocol::segment::SegmentId;
+use litebox_broker_protocol::memory::{RegionAccess, RegionAttributes};
+use litebox_broker_protocol::segment::AttachmentId;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 
 use crate::PAGE_SIZE;
@@ -199,23 +200,11 @@ enum Sharing {
 struct SharedMemoryView {
     memory: SharedMemoryId,
     /// The `shmat` this area maps, if any.
-    attachment: Option<SysvAttachmentId>,
+    attachment: Option<AttachmentId>,
     /// Address that offset zero of the memory maps at, which stays the same as the area splits.
     /// It wraps around for a mapping placed below its offset in the memory.
     base: usize,
 }
-
-/// One `shmat` in an address space. Neither the segment ID nor its [`SharedMemoryId`], which
-/// every attachment of the segment shares, tells two attachments of the same segment apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct SysvAttachmentId(NonZeroU64);
-
-impl SysvAttachmentId {
-    const MIN: Self = Self(NonZeroU64::MIN);
-    const MAX: Self = Self(NonZeroU64::MAX);
-}
-
-type SysvAttachmentKey = (usize, SysvAttachmentId);
 
 /// What a [`VmArea`]'s pages are to other mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,8 +289,64 @@ impl VmArea {
         }
     }
 
-    fn sysv_attachment(&self) -> Option<SysvAttachmentId> {
+    /// Returns the SysV attachment this area maps part of, if any.
+    pub fn sysv_attachment(&self) -> Option<AttachmentId> {
         self.shared_memory()?.attachment
+    }
+
+    /// Describes this area as a broker records it.
+    pub fn to_region(&self) -> RegionAttributes {
+        let flags = self.flags;
+        let mut access = RegionAccess::empty();
+        access.set(RegionAccess::READ, flags.contains(VmFlags::VM_READ));
+        access.set(RegionAccess::WRITE, flags.contains(VmFlags::VM_WRITE));
+        access.set(RegionAccess::EXEC, flags.contains(VmFlags::VM_EXEC));
+        let mut data = [0; 32];
+        data[..4].copy_from_slice(&flags.bits().to_le_bytes());
+        data[4] = u8::from(self.is_file_backed);
+        match self.sharing {
+            Sharing::None => {}
+            Sharing::Unnamed(mapping) => {
+                data[5] = 1;
+                data[8..16].copy_from_slice(&mapping.get().to_le_bytes());
+            }
+            Sharing::Named(view) => {
+                data[5] = 2;
+                data[8..24].copy_from_slice(&view.memory.0.to_le_bytes());
+                data[24..32].copy_from_slice(&(view.base as u64).to_le_bytes());
+            }
+        }
+        RegionAttributes {
+            access,
+            shared: flags.contains(VmFlags::VM_SHARED),
+            attachment: self.sysv_attachment(),
+            grows_down: flags.contains(VmFlags::VM_GROWSDOWN),
+            data,
+        }
+    }
+
+    /// Reads back an area that [`Self::to_region`] described, or `None` if `region` describes
+    /// none.
+    pub fn from_region(region: &RegionAttributes) -> Option<Self> {
+        let data = &region.data;
+        let flags = VmFlags::from_bits(u32::from_le_bytes(data[..4].try_into().ok()?))?;
+        let sharing = match data[5] {
+            0 => Sharing::None,
+            1 => Sharing::Unnamed(NonZeroU64::new(u64::from_le_bytes(
+                data[8..16].try_into().ok()?,
+            ))?),
+            2 => Sharing::Named(SharedMemoryView {
+                memory: SharedMemoryId(u128::from_le_bytes(data[8..24].try_into().ok()?)),
+                attachment: region.attachment,
+                base: usize::try_from(u64::from_le_bytes(data[24..32].try_into().ok()?)).ok()?,
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            flags,
+            is_file_backed: data[4] != 0,
+            sharing,
+        })
     }
 
     /// Returns the key of the futex word at `address` in this area, if the area maps named
@@ -373,7 +418,7 @@ fn mapping_options(vma: VmArea, populate_pages_immediately: bool) -> AllocationO
 }
 
 fn insert_mapped_vma<Platform: PageManagementProvider<ALIGN>, const ALIGN: usize>(
-    vmas: &mut RangeMap<usize, VmArea>,
+    vmas: &mut VmAreas,
     start: usize,
     length: usize,
     vma: VmArea,
@@ -409,7 +454,7 @@ where
     /// The caller must exclude all users of this address space.
     unsafe fn release_all(
         &mut self,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         platform: &Platform,
     ) -> Result<(), DeallocationError>;
 
@@ -424,7 +469,7 @@ where
     unsafe fn mmap(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         request: MmapRequest,
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError>;
 
@@ -439,7 +484,7 @@ where
     unsafe fn unmap(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         range: Range<usize>,
     ) -> Result<(), DeallocationError>;
 
@@ -466,7 +511,7 @@ where
     unsafe fn map_shared_object(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         range: Range<usize>,
         vma: VmArea,
         object: &SharedObjectOf<Platform, ALIGN>,
@@ -506,12 +551,12 @@ where
 {
     unsafe fn release_all(
         &mut self,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         platform: &Platform,
     ) -> Result<(), DeallocationError> {
         // Collect contiguous extents from the VMAs to release them with fewer platform calls.
         let mut extents: Vec<Range<usize>> = Vec::new();
-        for (range, _) in vmas.iter() {
+        for (range, _) in vmas.areas() {
             match extents.last_mut() {
                 Some(last) if last.end == range.start => last.end = range.end,
                 _ => extents.push(range.clone()),
@@ -528,7 +573,7 @@ where
     unsafe fn mmap(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         request: MmapRequest,
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError> {
         let MmapRequest {
@@ -557,7 +602,7 @@ where
     unsafe fn unmap(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         range: Range<usize>,
     ) -> Result<(), DeallocationError> {
         // SAFETY: The caller excludes all users of the released range.
@@ -585,7 +630,7 @@ where
     unsafe fn map_shared_object(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         range: Range<usize>,
         vma: VmArea,
         object: &SharedObjectOf<Platform, ALIGN>,
@@ -616,7 +661,7 @@ where
 {
     unsafe fn release_all(
         &mut self,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         platform: &Platform,
     ) -> Result<(), DeallocationError> {
         while let Some(reservation) = self.pop_first() {
@@ -632,7 +677,7 @@ where
     unsafe fn mmap(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         request: MmapRequest,
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError> {
         let MmapRequest {
@@ -789,7 +834,7 @@ where
     unsafe fn unmap(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         range: Range<usize>,
     ) -> Result<(), DeallocationError> {
         let alignment = Platform::RESERVATION_ALIGNMENT;
@@ -842,7 +887,7 @@ where
     unsafe fn map_shared_object(
         &mut self,
         platform: &Platform,
-        vmas: &mut RangeMap<usize, VmArea>,
+        vmas: &mut VmAreas,
         range: Range<usize>,
         vma: VmArea,
         object: &SharedObjectOf<Platform, ALIGN>,
@@ -889,7 +934,7 @@ where
 unsafe fn detach_replaced<Platform, Reservation, const ALIGN: usize>(
     store: &TrackedReservations<Reservation>,
     platform: &Platform,
-    vmas: &mut RangeMap<usize, VmArea>,
+    vmas: &mut VmAreas,
     range: Range<usize>,
 ) where
     Platform: PageManagementProvider<ALIGN, Reservations = TrackedReservations<Reservation>>,
@@ -933,21 +978,208 @@ pub(super) struct Vmem<Platform: PageManagementProvider<ALIGN> + 'static, const 
     /// Memory backend that provides the actual memory.
     pub(super) platform: &'static Platform,
     /// Virtual memory areas.
-    vmas: RangeMap<usize, VmArea>,
+    vmas: VmAreas,
     /// Reservations selected and owned by the platform.
     reservations: Platform::Reservations,
     /// The number of shared anonymous mappings created, which numbers each of their areas.
     shared_anonymous_mappings: u64,
-    /// The last ID issued to a SysV attachment.
-    sysv_attachment_ids: u64,
-    /// The attachments the broker counts for this address space.
-    sysv_attachments: BTreeMap<SysvAttachmentKey, SysvAttachment>,
 }
 
-struct SysvAttachment {
-    segment: SegmentId,
-    /// The end of the attachment as mapped, which bounds the areas left of it.
-    end: usize,
+/// A record of an address space's areas kept outside the address space, such as by a broker.
+///
+/// Its user serializes every call, and is the only one that changes the record.
+pub trait AreaRecord: Send + Sync {
+    /// The areas that overlap `range`, in address order, as recorded: the record merges adjacent
+    /// equal areas, as [`RangeMap`] does.
+    fn overlapping(&self, range: Range<usize>) -> Vec<(Range<usize>, VmArea)>;
+
+    /// Records that `range` now holds `area`, or nothing.
+    fn set(&self, range: Range<usize>, area: Option<VmArea>);
+
+    /// Finds a free range as `request` asks.
+    fn find_free(&self, request: &FreeRangeRequest) -> Option<usize>;
+}
+
+/// A free range to find.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeRangeRequest {
+    /// The range to place it within.
+    pub within: Range<usize>,
+    /// Its length.
+    pub length: usize,
+    /// The alignment of its start, a power of two.
+    pub alignment: usize,
+    /// Whether to take the highest free range rather than the lowest.
+    pub top_down: bool,
+    /// The gap to leave free below each area that grows down.
+    pub guard: usize,
+}
+
+impl FreeRangeRequest {
+    /// Finds the range among `areas`, every area in address order.
+    pub fn find_among(
+        &self,
+        areas: impl DoubleEndedIterator<Item = (Range<usize>, bool)>,
+    ) -> Option<usize> {
+        let Self {
+            within,
+            length,
+            alignment,
+            top_down,
+            guard,
+        } = self;
+        let low_limit = within.start.checked_next_multiple_of(*alignment)?;
+        let high_limit = within.end;
+        if high_limit.checked_sub(low_limit)? < *length {
+            return None;
+        }
+        let find_in_gap = |gap: Range<usize>| {
+            let start = if *top_down {
+                gap.end.checked_sub(*length)? & !(alignment - 1)
+            } else {
+                gap.start.checked_next_multiple_of(*alignment)?
+            };
+            if start >= gap.start && start.checked_add(*length)? <= gap.end {
+                Some(start)
+            } else {
+                None
+            }
+        };
+        // An area that grows down also blocks the guard gap below its start.
+        let blocked_extent = |(range, grows_down): (Range<usize>, bool)| {
+            let guard = if grows_down { *guard } else { 0 };
+            range.start.saturating_sub(guard).min(high_limit)..range.end.max(low_limit)
+        };
+        // Walk areas in search order, testing the free gap that precedes each one.
+        if *top_down {
+            let mut boundary = high_limit;
+            for blocked in areas.rev().map(blocked_extent) {
+                if let Some(start) = find_in_gap(blocked.end..boundary) {
+                    return Some(start);
+                }
+                boundary = blocked.start;
+            }
+            find_in_gap(low_limit..boundary)
+        } else {
+            let mut boundary = low_limit;
+            for blocked in areas.map(blocked_extent) {
+                if let Some(start) = find_in_gap(boundary..blocked.start) {
+                    return Some(start);
+                }
+                boundary = blocked.end;
+            }
+            find_in_gap(boundary..high_limit)
+        }
+    }
+}
+
+/// The areas of an address space: kept here, or in an [`AreaRecord`].
+#[derive(Default)]
+pub struct VmAreas {
+    map: RangeMap<usize, VmArea>,
+    record: Option<alloc::sync::Arc<dyn AreaRecord>>,
+}
+
+type Areas = alloc::vec::IntoIter<(Range<usize>, VmArea)>;
+
+impl VmAreas {
+    /// The areas that overlap `range`, in address order.
+    pub fn overlapping(&self, range: impl core::borrow::Borrow<Range<usize>>) -> Areas {
+        let range = range.borrow();
+        let areas: Vec<_> = match &self.record {
+            Some(record) if range.is_empty() => Vec::new(),
+            Some(record) => record.overlapping(range.clone()),
+            None => (self.map.overlapping(range))
+                .map(|(range, vma)| (range.clone(), *vma))
+                .collect(),
+        };
+        areas.into_iter()
+    }
+
+    /// Every area, in address order.
+    pub fn areas(&self) -> Areas {
+        self.overlapping(0..usize::MAX)
+    }
+
+    /// Whether any area overlaps `range`.
+    pub fn overlaps(&self, range: &Range<usize>) -> bool {
+        match &self.record {
+            Some(_) => self.overlapping(range).next().is_some(),
+            None => self.map.overlaps(range),
+        }
+    }
+
+    /// The gaps between areas in `range`, in address order.
+    pub fn gaps(&self, range: &Range<usize>) -> alloc::vec::IntoIter<Range<usize>> {
+        let mut gaps = Vec::new();
+        let mut at = range.start;
+        for (area, _) in self.overlapping(range) {
+            if at < area.start {
+                gaps.push(at..area.start);
+            }
+            at = at.max(area.end);
+        }
+        if at < range.end {
+            gaps.push(at..range.end);
+        }
+        gaps.into_iter()
+    }
+
+    /// The area that holds `address`, and its range.
+    pub fn get_key_value(&self, address: &usize) -> Option<(Range<usize>, VmArea)> {
+        self.overlapping(*address..address.saturating_add(1)).next()
+    }
+
+    /// Whether there are no areas.
+    pub fn is_empty(&self) -> bool {
+        self.areas().next().is_none()
+    }
+
+    /// Maps `range` to `vma`, replacing what it overlaps.
+    pub fn insert(&mut self, range: Range<usize>, vma: VmArea) {
+        match &self.record {
+            Some(record) => record.set(range, Some(vma)),
+            None => self.map.insert(range, vma),
+        }
+    }
+
+    /// Removes whatever `range` overlaps.
+    pub fn remove(&mut self, range: Range<usize>) {
+        match &self.record {
+            Some(record) if range.is_empty() => {}
+            Some(record) => record.set(range, None),
+            None => self.map.remove(range),
+        }
+    }
+
+    /// Removes every area.
+    pub fn clear(&mut self) {
+        self.remove(0..usize::MAX);
+    }
+
+    /// Finds a free range as `request` asks.
+    fn find_free(&self, request: &FreeRangeRequest) -> Option<usize> {
+        match &self.record {
+            Some(record) => record.find_free(request),
+            None => request
+                .find_among((self.map.iter()).map(|(range, vma)| {
+                    (range.clone(), vma.flags.contains(VmFlags::VM_GROWSDOWN))
+                })),
+        }
+    }
+
+    /// Keeps the areas in `record` from now on, returning the record used so far, if any. There
+    /// must be no areas kept here.
+    fn use_record(
+        &mut self,
+        record: alloc::sync::Arc<dyn AreaRecord>,
+    ) -> Option<alloc::sync::Arc<dyn AreaRecord>> {
+        assert!(
+            self.map.is_empty(),
+            "areas exist before their record is chosen"
+        );
+        self.record.replace(record)
+    }
 }
 
 impl<Platform, const ALIGN: usize> Vmem<Platform, ALIGN>
@@ -962,120 +1194,69 @@ where
         assert!(Platform::RESERVATION_ALIGNMENT.is_multiple_of(ALIGN));
         Self {
             platform,
-            vmas: RangeMap::new(),
+            vmas: VmAreas::default(),
             reservations: Platform::Reservations::default(),
             shared_anonymous_mappings: 0,
-            sysv_attachment_ids: 0,
-            sysv_attachments: BTreeMap::new(),
         }
     }
 
     /// Gets an iterator over all pairs of ([`Range<usize>`], [`VmArea`]),
     /// ordered by key range.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&Range<usize>, &VmArea)> {
-        self.vmas.iter()
+    pub(super) fn iter(&self) -> Areas {
+        self.vmas.areas()
+    }
+
+    /// Keeps the areas in `record` from now on, returning the record used so far, if any. There
+    /// must be no areas kept here.
+    pub(super) fn use_record(
+        &mut self,
+        record: alloc::sync::Arc<dyn AreaRecord>,
+    ) -> Option<alloc::sync::Arc<dyn AreaRecord>> {
+        self.vmas.use_record(record)
+    }
+
+    /// Forgets every area, as if none were mapped, without unmapping any pages.
+    pub(super) fn forget_areas(&mut self) {
+        self.vmas.clear();
     }
 
     pub(super) fn has_sysv_attachments(&self) -> bool {
-        !self.sysv_attachments.is_empty()
+        self.vmas
+            .areas()
+            .any(|(_, vma)| vma.sysv_attachment().is_some())
     }
 
-    fn next_sysv_attachment_id(&mut self) -> SysvAttachmentId {
-        self.sysv_attachment_ids = self
-            .sysv_attachment_ids
-            .checked_add(1)
-            .expect("exhausted SysV attachment IDs");
-        SysvAttachmentId(NonZeroU64::new(self.sysv_attachment_ids).unwrap())
-    }
-
-    /// Returns the areas that map the attachment at `key`, which ends at `end`: what `shmdt`
-    /// removes.
-    fn sysv_areas(
-        &self,
-        (base, id): SysvAttachmentKey,
-        end: usize,
-    ) -> impl Iterator<Item = &Range<usize>> {
-        (self.vmas.overlapping(base..end))
-            .filter(move |(_, vma)| vma.sysv_attachment() == Some(id))
-            .map(|(range, _)| range)
-    }
-
-    /// Ends every SysV attachment, returning their segments, one per attachment.
-    pub(super) fn take_sysv_attachments(&mut self) -> Vec<SegmentId> {
-        let attachments = core::mem::take(&mut self.sysv_attachments);
-        attachments.into_values().map(|a| a.segment).collect()
-    }
-
-    /// Ends the SysV attachments overlapping `range` that have no areas left, returning their
-    /// segments, one per attachment.
-    pub(super) fn end_vacated_sysv(&mut self, range: Range<usize>) -> Vec<SegmentId> {
-        // An attachment's areas stay within its mapped range.
-        let keys: Vec<SysvAttachmentKey> = (self.sysv_attachments)
-            .range(..(range.end, SysvAttachmentId::MIN))
-            .filter(|(_, a)| a.end > range.start)
-            .map(|(&key, _)| key)
-            .collect();
-        keys.into_iter()
-            .filter_map(|key| self.end_sysv_if_vacated(key))
-            .collect()
-    }
-
-    /// Ends the SysV attachment at `key` if it has no areas left, returning its segment.
-    fn end_sysv_if_vacated(&mut self, key: SysvAttachmentKey) -> Option<SegmentId> {
-        let end = self.sysv_attachments.get(&key)?.end;
-        if self.sysv_areas(key, end).next().is_some() {
-            return None;
-        }
-        self.sysv_attachments.remove(&key).map(|a| a.segment)
-    }
-
-    /// Removes the surviving areas of the newest attachment placed at `base` that has any,
-    /// never replacement pages, and ends it unless an area remains.
+    /// Removes every area that maps SysV attachment `attachment`, never replacement pages.
+    /// Like Linux, it removes as many as it can rather than stopping at a failure.
     ///
     /// # Safety
     ///
-    /// The caller must ensure no surviving fragment of the selected attachment is in use.
+    /// The caller must ensure no area of the attachment is in use.
     pub(super) unsafe fn detach_sysv(
         &mut self,
-        base: usize,
-    ) -> (Result<(), crate::errno::Errno>, Vec<SegmentId>)
+        attachment: AttachmentId,
+    ) -> Result<(), crate::errno::Errno>
     where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        let at_base: Vec<SysvAttachmentKey> = (self.sysv_attachments)
-            .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
-            .map(|(&key, _)| key)
+        let pieces: Vec<_> = (self.vmas.areas())
+            .filter(|(_, vma)| vma.sysv_attachment() == Some(attachment))
+            .map(|(range, _)| PageRange::new(range.start, range.end).unwrap())
             .collect();
-        let mut ended = Vec::new();
-        // Like Linux's, this detaches the newest attachment whose areas remain at `base`.
-        for key in at_base.into_iter().rev() {
-            if let Some(segment) = self.end_sysv_if_vacated(key) {
-                ended.push(segment);
-                continue;
+        let mut result = Ok(());
+        for piece in pieces {
+            // SAFETY: The caller excludes host users of every area of the attachment.
+            if let Err(error) = unsafe { self.remove_mapping(piece) }
+                && result.is_ok()
+            {
+                result = Err(error.into());
             }
-            let end = self.sysv_attachments[&key].end;
-            let pieces: Vec<_> = self
-                .sysv_areas(key, end)
-                .map(|range| PageRange::new(range.start, range.end).unwrap())
-                .collect();
-            // Like Linux, detach as many pieces as possible rather than stopping at a failure.
-            let mut result = Ok(());
-            for piece in pieces {
-                // SAFETY: The caller excludes host users of every selected fragment.
-                if let Err(error) = unsafe { self.remove_mapping(piece) }
-                    && result.is_ok()
-                {
-                    result = Err(error.into());
-                }
-            }
-            ended.extend(self.end_sysv_if_vacated(key));
-            return (result, ended);
         }
-        (Err(crate::errno::Errno::EINVAL), ended)
+        result
     }
 
-    /// Maps `mapping` as one new SysV attachment of `segment`, which the broker already counts,
-    /// `length` bytes at `address` as `flags` request.
+    /// Maps `mapping` as SysV attachment `attachment`, `length` bytes at `address` as `flags`
+    /// request.
     ///
     /// # Safety
     ///
@@ -1087,22 +1268,24 @@ where
         flags: CreatePagesFlags,
         permissions: MemoryRegionPermissions,
         mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
-        segment: SegmentId,
+        attachment: AttachmentId,
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
     where
         Platform: SharedObjectProvider<ALIGN>,
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        let id = self.next_sysv_attachment_id();
         // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
-        let ptr = unsafe {
-            self.map_shared_object(address, length, flags, permissions, None, mapping, Some(id))
-        }?;
-        let start = ptr.as_usize();
-        let end = start + length.as_usize();
-        self.sysv_attachments
-            .insert((start, id), SysvAttachment { segment, end });
-        Ok(ptr)
+        unsafe {
+            self.map_shared_object(
+                address,
+                length,
+                flags,
+                permissions,
+                None,
+                mapping,
+                Some(attachment),
+            )
+        }
     }
 
     /// Names every piece of the unnamed shared anonymous mapping numbered `mapping` as
@@ -1110,9 +1293,9 @@ where
     pub(super) fn name_shared_mapping(&mut self, mapping: NonZeroU64, memory: SharedMemoryId) {
         let pieces: Vec<(Range<usize>, VmArea)> = self
             .vmas
-            .iter()
+            .areas()
             .filter(|(_, vma)| vma.unnamed_shared_mapping() == Some(mapping))
-            .map(|(range, vma)| (range.clone(), *vma))
+            .map(|(range, vma)| (range.clone(), vma))
             .collect();
         let Some(base) = pieces.first().map(|(range, _)| range.start) else {
             return;
@@ -1134,10 +1317,7 @@ where
 
     /// Gets an iterator over all the stored ranges that are
     /// either partially or completely overlapped by the given range.
-    pub(super) fn overlapping(
-        &self,
-        range: Range<usize>,
-    ) -> impl DoubleEndedIterator<Item = (&Range<usize>, &VmArea)> {
+    pub(super) fn overlapping(&self, range: Range<usize>) -> Areas {
         self.vmas.overlapping(range)
     }
 
@@ -1217,7 +1397,7 @@ where
         let unmapped_error = self.has_gaps(&range);
         let overlapping_ranges: Vec<_> = self
             .overlapping(range.clone())
-            .map(|(r, vma)| (r.clone(), *vma))
+            .map(|(r, vma)| (r.clone(), vma))
             .collect();
         for (r, vma) in overlapping_ranges {
             match vma.kind() {
@@ -1551,7 +1731,7 @@ where
         let (last_range, last_vma) = self
             .vmas
             .get_key_value(&(range.end - 1))
-            .map(|(last_range, last_vma)| (last_range.clone(), *last_vma))
+            .map(|(last_range, last_vma)| (last_range.clone(), last_vma))
             .unwrap();
 
         if range.end == last_range.end {
@@ -1599,7 +1779,7 @@ where
     /// area to Linux. The returned area may hold data if any of them may.
     fn merged_area(&self, range: Range<usize>) -> Option<VmArea> {
         let (first_range, first) = self.vmas.get_key_value(&range.start)?;
-        let mut area = *first;
+        let mut area = first;
         let mut end = first_range.end;
         while end < range.end {
             let (next_range, next) = self.vmas.get_key_value(&end)?;
@@ -1837,7 +2017,7 @@ where
                 });
             }
             let intersection = range.start.max(r.start)..range.end.min(r.end);
-            mappings_to_change.push((intersection, *vma));
+            mappings_to_change.push((intersection, vma));
         }
         if mappings_to_change.is_empty() {
             return Ok(());
@@ -1906,7 +2086,7 @@ where
         permissions: MemoryRegionPermissions,
         allowed_range: Option<Range<usize>>,
         mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
-        attachment: Option<SysvAttachmentId>,
+        attachment: Option<AttachmentId>,
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
     where
         Platform: SharedObjectProvider<ALIGN>,
@@ -2181,59 +2361,17 @@ where
             request.behavior,
             FixedAddressBehavior::Hint(AllocationDirection::TopDown)
         );
-        let size = request.length.as_usize();
-        let low_limit = request
-            .address_range
-            .start
-            .max(Platform::TASK_ADDR_MIN)
-            .checked_next_multiple_of(request.alignment)?;
-        let high_limit = request.address_range.end.min(Platform::TASK_ADDR_MAX);
-        if high_limit.checked_sub(low_limit)? < size {
-            return None;
-        }
         debug_assert_eq!(Platform::TASK_ADDR_MIN % ALIGN, 0);
         debug_assert_eq!(Platform::TASK_ADDR_MAX % ALIGN, 0);
-        let find_in_gap = |gap: Range<usize>| {
-            let start = if top_down {
-                gap.end.checked_sub(size)? & !(request.alignment - 1)
-            } else {
-                gap.start.checked_next_multiple_of(request.alignment)?
-            };
-            if start >= gap.start && start.checked_add(size)? <= gap.end {
-                Some(start)
-            } else {
-                None
-            }
-        };
-        // A grow-down mapping also blocks the guard gap below its start.
-        let blocked_extent = |(range, vma): (&Range<usize>, &VmArea)| {
-            let guard = if vma.flags.contains(VmFlags::VM_GROWSDOWN) {
-                Self::STACK_GUARD_GAP << 1
-            } else {
-                0
-            };
-            range.start.saturating_sub(guard).min(high_limit)..range.end.max(low_limit)
-        };
-        // Walk mappings in search order, testing the free gap that precedes each one.
-        if top_down {
-            let mut boundary = high_limit;
-            for blocked in self.vmas.iter().rev().map(blocked_extent) {
-                if let Some(start) = find_in_gap(blocked.end..boundary) {
-                    return Some(start);
-                }
-                boundary = blocked.start;
-            }
-            find_in_gap(low_limit..boundary)
-        } else {
-            let mut boundary = low_limit;
-            for blocked in self.vmas.iter().map(blocked_extent) {
-                if let Some(start) = find_in_gap(boundary..blocked.start) {
-                    return Some(start);
-                }
-                boundary = blocked.end;
-            }
-            find_in_gap(boundary..high_limit)
-        }
+        let within = request.address_range.start.max(Platform::TASK_ADDR_MIN)
+            ..request.address_range.end.min(Platform::TASK_ADDR_MAX);
+        self.vmas.find_free(&FreeRangeRequest {
+            within,
+            length: request.length.as_usize(),
+            alignment: request.alignment,
+            top_down,
+            guard: Self::STACK_GUARD_GAP << 1,
+        })
     }
 }
 
@@ -2877,7 +3015,7 @@ mod tests {
             .overlapping(start..start + 2 * PAGE_SIZE)
             .next()
             .unwrap();
-        assert_eq!(*range, start..start + PAGE_SIZE);
+        assert_eq!(range, start..start + PAGE_SIZE);
         assert!(area.is_shared_anonymous());
 
         assert!(backend.remap_calls.lock().is_empty());
@@ -2921,7 +3059,7 @@ mod tests {
             [start..next, next..next + PAGE_SIZE]
         );
 
-        let areas: Vec<_> = vmem.iter().map(|(r, a)| (r.clone(), *a)).collect();
+        let areas: Vec<_> = vmem.iter().collect();
         assert_eq!(areas.len(), 2, "different objects never coalesce");
         let (_, area) = areas[0];
         assert_eq!(area.kind(), AreaKind::SharedObject);
@@ -3349,7 +3487,10 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(pointer.as_usize(), base);
-                assert_eq!(vmem.vmas.iter().collect::<Vec<_>>(), [(&range, &vma)]);
+                assert_eq!(
+                    vmem.vmas.areas().collect::<Vec<_>>(),
+                    [(range.clone(), vma)]
+                );
                 // Shared file-backed areas made here are copies; shared objects map through
                 // `create_shared_object_mapping`.
                 let expected: &[Range<usize>] = if shared && !file_backed {
@@ -3699,7 +3840,12 @@ mod tests {
                     assert_eq!(result.unwrap().as_usize(), target.start);
                     expected_mappings.insert(target.clone(), replacement);
                 }
-                assert_eq!(vmm.vmas, expected_mappings);
+                assert_eq!(
+                    vmm.vmas.areas().collect::<Vec<_>>(),
+                    (expected_mappings.iter())
+                        .map(|(range, vma)| (range.clone(), *vma))
+                        .collect::<Vec<_>>()
+                );
                 assert_eq!(*backend.decommits.lock(), expected_decommits);
                 let expected_shared: &[Range<usize>] =
                     if replacement.is_shared_anonymous() && !commit_fails {

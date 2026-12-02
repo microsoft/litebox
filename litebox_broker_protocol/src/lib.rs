@@ -23,6 +23,7 @@ pub mod error;
 pub mod event;
 pub mod fd;
 pub mod fs;
+pub mod memory;
 pub mod message;
 pub mod pipe;
 pub mod process;

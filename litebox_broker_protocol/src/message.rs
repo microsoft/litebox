@@ -17,6 +17,7 @@ use crate::fs::{
     SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest,
     TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
+use crate::memory::{FindFreeRequest, MemoryError, Region, SetRegionRequest};
 use crate::pipe::{
     CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
     WritePipeResponse,
@@ -39,8 +40,8 @@ use crate::readiness_queue::{
     ReadinessQueueError, RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
-    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, AttachmentId, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo,
+    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::SharedBufferSequence;
 use crate::shared_futex::{
@@ -127,6 +128,8 @@ wire_enum! {
         Segment(SegmentRequest),
         /// Guest descriptor table request.
         Fd(FdRequest),
+        /// Guest address-space record request family.
+        Memory(MemoryRequest),
     }
 }
 
@@ -228,6 +231,7 @@ impl BrokerOperation {
             | Self::Signal(_)
             | Self::SharedFutex(_)
             | Self::Segment(_)
+            | Self::Memory(_)
             | Self::Process(
                 ProcessRequest::AllocateChild(_)
                 | ProcessRequest::CreateNamespaces(_)
@@ -420,8 +424,45 @@ wire_enum! {
         /// Attach a segment, counting one more attachment of it, and deliver
         /// its backing object.
         Attach(SegmentId),
-        /// Stop counting attachments of a segment the caller has ended.
-        Release(ReleaseSegmentRequest),
+        /// End a pending attachment that the caller did not map.
+        Release(AttachmentId),
+        /// Find the newest attachment placed at an address that still maps any of
+        /// it, which ends once unmapped.
+        Detach(u64),
+    }
+}
+
+wire_enum! {
+    /// Request about the record of the caller's guest address space.
+    ///
+    /// Ordinary guest-visible failures are [`MemoryResponse::Failed`].
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MemoryRequest {
+        /// Record what a range now holds.
+        Set(SetRegionRequest),
+        /// Read the first region that ends past an address.
+        Next(u64),
+        /// Find a free range for a new region.
+        FindFree(FindFreeRequest),
+        /// End a change: the placed attachments that lost their last region end.
+        EndChange,
+    }
+}
+
+wire_enum! {
+    /// Response about the record of the caller's guest address space.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum MemoryResponse {
+        /// The range was recorded.
+        Set,
+        /// The first region that ends past the address, if any.
+        Next(Option<Region>),
+        /// The start of the free range found, if any.
+        FindFree(Option<u64>),
+        /// The change ended.
+        EndChange,
+        /// The request failed with a guest-visible error.
+        Failed(MemoryError),
     }
 }
 
@@ -730,6 +771,8 @@ wire_enum! {
         Segment(SegmentResponse),
         /// Guest descriptor table response.
         Fd(FdResponse),
+        /// Guest address-space record response family.
+        Memory(MemoryResponse),
     }
 }
 
@@ -818,6 +861,8 @@ wire_enum! {
         Attach(AttachedSegment),
         /// The attachment was no longer counted.
         Release,
+        /// The attachment found.
+        Detach(AttachmentId),
     }
 }
 

@@ -254,6 +254,8 @@ impl ProcessKey {
 /// the caller, then [`BrokerCore`] creates and registers this object before
 /// serving its association.
 pub struct BrokerProcess {
+    /// The record of the guest address space. Locked before `segments`.
+    pub(crate) memory: Mutex<crate::memory::AddressSpace>,
     pub(crate) segments: Mutex<crate::segment::ProcessSegments>,
     pub(crate) core: Arc<BrokerCore>,
     /// The PID namespace this process's later children get their IDs in, if
@@ -665,6 +667,7 @@ impl BrokerProcess {
         let socket_account = Arc::new(SocketAccount::new(&core, key));
         Self {
             core,
+            memory: Mutex::new(crate::memory::AddressSpace::default()),
             segments: Mutex::new(
                 creator.map_or_else(crate::segment::ProcessSegments::default, |p| {
                     p.segments.lock().new_for_child()
@@ -1048,7 +1051,7 @@ impl BrokerProcess {
         let AllocateChildRequest {
             new_pid_namespace,
             sibling,
-            inherit_segment_attachments,
+            inherit_address_space,
         } = request;
         if !self.core.policy.process_duplication_enabled() {
             return Err(BrokerError::PolicyDenied);
@@ -1090,7 +1093,8 @@ impl BrokerProcess {
                         })
                         .ok_or(BrokerError::Internal)
                         .and_then(|identity| {
-                            if inherit_segment_attachments {
+                            if inherit_address_space {
+                                *child.memory.lock() = self.memory.lock().copy_for_child();
                                 crate::segment::inherit(self, &child)?;
                             }
                             Ok(identity)

@@ -22,8 +22,8 @@ use crate::{
 use litebox_broker_protocol::{
     fs::MapFileResponse,
     segment::{
-        AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
-        SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+        AttachedSegment, AttachmentId, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo,
+        SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
     },
     shared_futex::SharedMemoryId,
 };
@@ -314,20 +314,25 @@ impl SegmentRef {
 }
 
 #[derive(Clone)]
-struct SegmentAttachments {
+struct Attachment {
     segment: SegmentRef,
-    /// How many attachments of the segment the process has.
-    count: u64,
+    /// Where the attachment was mapped, once a region that maps it is recorded.
+    base: Option<u64>,
 }
 
 /// A process's segment namespace, and its attachments of segments.
 #[derive(Default)]
 pub(crate) struct ProcessSegments {
-    // Lock order: process, namespace, segment, IDs. The registry owns all live
-    // segments in it; attachments can outlive that namespace, but must not pin
-    // unrelated segments in an otherwise dead namespace.
+    // Lock order: process memory, process, namespace, segment, IDs. The
+    // registry owns all live segments in it; attachments can outlive that
+    // namespace, but must not pin unrelated segments in an otherwise dead
+    // namespace.
     namespace: Arc<Namespace>,
-    attachments: BTreeMap<SegmentId, SegmentAttachments>,
+    /// Attachments that no recorded region maps yet are pending: the process
+    /// is mapping them. The others end when their last region goes.
+    attachments: BTreeMap<AttachmentId, Attachment>,
+    /// The last attachment ID issued.
+    last_attachment: u64,
     /// Attaches delivering a backing object, each about to add an attachment.
     attaching: u64,
     closed: bool,
@@ -337,9 +342,7 @@ impl ProcessSegments {
     /// Fails with `NoSpace` unless the process may have one more attachment,
     /// besides those its attaches are delivering.
     fn check_room(&self, limits: &BrokerCoreLimits) -> SegmentResult<()> {
-        let attachments = (self.attachments.values())
-            .map(|a| a.count)
-            .fold(self.attaching, u64::saturating_add);
+        let attachments = (self.attachments.len() as u64).saturating_add(self.attaching);
         if attachments < limits.max_segment_attachments_per_process {
             Ok(())
         } else {
@@ -367,13 +370,51 @@ impl ProcessSegments {
         Arc::ptr_eq(&self.namespace, &other.namespace)
     }
 
+    /// Whether the process closed, refusing requests.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Records that a region at `start` maps attachment `id`, which places a
+    /// pending attachment there. Fails if the process has no such attachment.
+    pub(crate) fn bind(&mut self, id: AttachmentId, start: u64) -> SegmentResult<()> {
+        let attachment = self
+            .attachments
+            .get_mut(&id)
+            .ok_or(SegmentError::InvalidArgument)?;
+        attachment.base.get_or_insert(start);
+        Ok(())
+    }
+
+    /// The placed attachments at `base`, newest first.
+    pub(crate) fn placed_at(&self, base: u64) -> impl Iterator<Item = AttachmentId> + '_ {
+        (self.attachments.iter().rev())
+            .filter(move |(_, a)| a.base == Some(base))
+            .map(|(&id, _)| id)
+    }
+
+    /// Ends the placed attachments in `ids`, which `process` no longer maps.
+    pub(crate) fn end(
+        &mut self,
+        process: &BrokerProcess,
+        ids: impl IntoIterator<Item = AttachmentId>,
+    ) {
+        for id in ids {
+            if self.attachments.get(&id).is_some_and(|a| a.base.is_some())
+                && let Some(a) = self.attachments.remove(&id)
+            {
+                a.segment.record_detach(process, 1);
+            }
+        }
+    }
+
     /// Releases every attachment of `process` and leaves its namespace, refusing
     /// later requests.
     pub(crate) fn close(&mut self, process: &BrokerProcess) {
         if !self.closed {
             self.closed = true;
             for (_, a) in core::mem::take(&mut self.attachments) {
-                a.segment.record_detach(process, a.count);
+                a.segment.record_detach(process, 1);
             }
             self.reset_namespace();
         }
@@ -465,17 +506,20 @@ pub fn attach(
     finish(Caller::new(process).and_then(|caller| caller.attach(id, deliver)))
 }
 
-/// Stops counting `request.count` attachments of segment `request.id` that
-/// `process` ended, recording a detach.
-pub fn release(
-    process: &BrokerProcess,
-    request: ReleaseSegmentRequest,
-) -> crate::Result<SegmentResult<()>> {
-    finish(Caller::new(process).and_then(|caller| caller.release(request)))
+/// Ends attachment `id`, which `process` attached but did not map, recording
+/// a detach.
+pub fn release(process: &BrokerProcess, id: AttachmentId) -> crate::Result<SegmentResult<()>> {
+    finish(Caller::new(process).and_then(|caller| caller.release(id)))
 }
 
-/// Copies `parent`'s attachments of segments to its new `child`, which
-/// inherits its address space, or fails and copies none.
+/// Finds the attachment `shmdt` at `base` detaches: the newest placed there
+/// that a recorded region still maps. It ends once its regions are unmapped.
+pub fn detach(process: &BrokerProcess, base: u64) -> crate::Result<SegmentResult<AttachmentId>> {
+    finish(Caller::new(process).and_then(|caller| caller.detach(base)))
+}
+
+/// Copies `parent`'s placed attachments of segments, under the same IDs, to
+/// its new `child`, which inherits its address space, or fails and copies none.
 ///
 /// Callers hold `parent`'s state lock, which keeps `child` pending.
 pub(crate) fn inherit(parent: &BrokerProcess, child: &BrokerProcess) -> crate::Result<()> {
@@ -487,23 +531,29 @@ pub(crate) fn inherit(parent: &BrokerProcess, child: &BrokerProcess) -> crate::R
     if !dest.attachments.is_empty() {
         return Err(BrokerError::Internal);
     }
+    let placed = || (parent_segments.attachments.iter()).filter(|(_, a)| a.base.is_some());
     // Validate every count before making the first change. Hold segment locks
     // in ID order so concurrent inheritance cannot invalidate the checks.
+    let mut counts: BTreeMap<SegmentId, (&SegmentRef, u64)> = BTreeMap::new();
+    for (_, a) in placed() {
+        counts.entry(a.segment.id).or_insert((&a.segment, 0)).1 += 1;
+    }
     let mut inherited = alloc::vec::Vec::new();
     inherited
-        .try_reserve_exact(parent_segments.attachments.len())
+        .try_reserve_exact(counts.len())
         .map_err(|_| BrokerError::OutOfMemory)?;
-    for (id, a) in &parent_segments.attachments {
-        let s = a.segment.entry.lock();
-        s.check_room(a.count)
+    for (segment, count) in counts.into_values() {
+        let s = segment.entry.lock();
+        s.check_room(count)
             .map_err(|_| BrokerError::ResourceExhausted)?;
-        inherited.push((id, a, s));
+        inherited.push((count, s));
     }
-    for (id, a, mut s) in inherited {
+    for (count, mut s) in inherited {
         // Fork's implicit attaches count as the forking process's.
-        s.record_attach(parent, a.count);
-        dest.attachments.insert(*id, a.clone());
+        s.record_attach(parent, count);
     }
+    dest.attachments = placed().map(|(&id, a)| (id, a.clone())).collect();
+    dest.last_attachment = parent_segments.last_attachment;
     Ok(())
 }
 
@@ -743,17 +793,21 @@ impl<'a> Caller<'a> {
         let delivered = self.pin_and_deliver(&namespace, id, deliver);
         let mut local = self.process.segments.lock();
         local.attaching -= 1;
-        let (segment, attached) = delivered?;
+        let (segment, mut attached) = delivered?;
         if local.closed {
             segment.end_delivery(self.process, false);
             return Err(BrokerError::PeerClosed.into());
         }
         segment.end_delivery(self.process, true);
-        local
-            .attachments
-            .entry(id)
-            .or_insert(SegmentAttachments { segment, count: 0 })
-            .count += 1;
+        local.last_attachment += 1;
+        attached.attachment = AttachmentId(local.last_attachment);
+        local.attachments.insert(
+            attached.attachment,
+            Attachment {
+                segment,
+                base: None,
+            },
+        );
         Ok(attached)
     }
 
@@ -787,6 +841,7 @@ impl<'a> Caller<'a> {
             Ok(token) => Ok((
                 segment,
                 AttachedSegment {
+                    attachment: AttachmentId::default(),
                     mapping: MapFileResponse {
                         memory,
                         token,
@@ -802,17 +857,23 @@ impl<'a> Caller<'a> {
         }
     }
 
-    fn release(&self, ReleaseSegmentRequest { id, count }: ReleaseSegmentRequest) -> Outcome<()> {
+    fn release(&self, id: AttachmentId) -> Outcome<()> {
         let mut local = self.segments()?;
-        let held = (local.attachments.get_mut(&id))
-            .filter(|held| (1..=held.count).contains(&count))
-            .ok_or(SegmentError::InvalidArgument)?;
-        held.segment.record_detach(self.process, count);
-        held.count -= count;
-        if held.count == 0 {
-            local.attachments.remove(&id);
+        if local.attachments.get(&id).is_none_or(|a| a.base.is_some()) {
+            return Err(SegmentError::InvalidArgument.into());
+        }
+        if let Some(a) = local.attachments.remove(&id) {
+            a.segment.record_detach(self.process, 1);
         }
         Ok(())
+    }
+
+    fn detach(&self, base: u64) -> Outcome<AttachmentId> {
+        let memory = self.process.memory.lock();
+        let local = self.segments()?;
+        // Like Linux's, this detaches the newest attachment whose areas remain at `base`.
+        let found = local.placed_at(base).find(|&id| memory.maps_attachment(id));
+        Ok(found.ok_or(SegmentError::InvalidArgument)?)
     }
 }
 
@@ -891,7 +952,7 @@ mod tests {
     fn allocate_child(parent: &BrokerProcess, inherit: bool) -> ProcessId {
         parent
             .allocate_child_process(AllocateChildRequest {
-                inherit_segment_attachments: inherit,
+                inherit_address_space: inherit,
                 ..AllocateChildRequest::default()
             })
             .unwrap()
@@ -944,8 +1005,8 @@ mod tests {
     fn attach_one(p: &BrokerProcess, id: SegmentId) -> AttachedSegment {
         attach_with(p, id, Ok(871)).unwrap()
     }
-    fn release_one(p: &BrokerProcess, id: SegmentId) -> SegmentResult<()> {
-        release(p, ReleaseSegmentRequest { id, count: 1 }).unwrap()
+    fn release_one(p: &BrokerProcess, id: AttachmentId) -> SegmentResult<()> {
+        release(p, id).unwrap()
     }
 
     #[test]
@@ -1155,9 +1216,9 @@ mod tests {
             })
             .unwrap();
             assert_eq!(result.is_ok(), delivered);
-            if delivered {
+            if let Ok(attached) = result {
                 assert_eq!(status_of(&p, id).attachments, 1);
-                assert_eq!(release_one(&p, id), Ok(()));
+                assert_eq!(release_one(&p, attached.attachment), Ok(()));
             }
             assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
         }
@@ -1175,7 +1236,7 @@ mod tests {
             attach_with(&p, id, Err(SegmentError::Io)),
             Err(SegmentError::Io)
         );
-        attach_one(&p, id);
+        let first = attach_one(&p, id).attachment;
         // An attach still delivering counts against the limit.
         let nested = attach(&p, id, |_, _, _| {
             assert_eq!(attach_with(&p, id, Ok(1)), Err(SegmentError::NoSpace));
@@ -1186,24 +1247,9 @@ mod tests {
         // The limit is per process.
         let other = new_child(&p, false);
         attach_one(&other, id);
-        assert_eq!(release_one(&p, id), Ok(()));
+        assert_eq!(release_one(&p, first), Ok(()));
         attach_one(&p, id);
         assert_eq!(status_of(&p, id).attachments, 3);
-    }
-
-    #[test]
-    fn release_takes_between_one_and_the_held_attachments() {
-        let Setup { root: p, .. } = setup();
-        let id = create(&p, 63);
-        attach_one(&p, id);
-        attach_one(&p, id);
-        let release_n = |count| release(&p, ReleaseSegmentRequest { id, count }).unwrap();
-        assert_eq!(release_n(0), Err(SegmentError::InvalidArgument));
-        assert_eq!(release_n(3), Err(SegmentError::InvalidArgument));
-        assert_eq!(status_of(&p, id).attachments, 2);
-        assert_eq!(release_n(2), Ok(()));
-        assert_eq!(status_of(&p, id).attachments, 0);
-        assert_eq!(release_n(1), Err(SegmentError::InvalidArgument));
     }
 
     #[test]
@@ -1213,7 +1259,7 @@ mod tests {
         let Setup { root, .. } = setup_with(limits);
         let attached = create(&root, 1);
         create(&root, 2);
-        attach_one(&root, attached);
+        let attachment = attach_one(&root, attached).attachment;
         // Leaving its only namespace frees the unattached segment but not the attached one.
         new_namespace(&root, root.id()).unwrap();
         let fresh = create(&root, 1);
@@ -1221,7 +1267,7 @@ mod tests {
             get(&root, request(2, 123, true, true)).unwrap(),
             Err(SegmentError::NoSpace)
         );
-        assert_eq!(release_one(&root, attached), Ok(()));
+        assert_eq!(release_one(&root, attachment), Ok(()));
         assert_ne!(create(&root, 2), fresh);
     }
 }

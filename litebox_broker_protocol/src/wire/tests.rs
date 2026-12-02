@@ -24,13 +24,16 @@ use crate::fs::{
     SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest,
     TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
+use crate::memory::{
+    FindFreeRequest, MemoryError, Region, RegionAccess, RegionAttributes, SetRegionRequest,
+};
 use crate::message::{
     BrokerOperation, BrokerResult, EventRequest, EventResponse, FileRequest, FileResponse,
-    PipeRequest, PipeResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
-    ProcessResponse, ReadinessNotification, ReadinessQueueRequest, ReadinessQueueResponse,
-    SegmentRequest, SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest,
-    SignalResponse, SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
-    UnixSocketRequest, UnixSocketResponse,
+    MemoryRequest, MemoryResponse, PipeRequest, PipeResponse, ProcessGroupRequest,
+    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification,
+    ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest, SegmentResponse,
+    SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest,
+    SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse,
 };
 use crate::pipe::{
     CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
@@ -55,8 +58,8 @@ use crate::readiness_queue::{
     RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
-    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, AttachmentId, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo,
+    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -162,10 +165,34 @@ fn request_codec_round_trips_all_variants() {
             slot: u32::MAX
         })),
         BrokerOperation::Segment(SegmentRequest::Attach(SegmentId(12))),
-        BrokerOperation::Segment(SegmentRequest::Release(ReleaseSegmentRequest {
-            id: SegmentId(u32::MAX),
-            count: u64::MAX,
+        BrokerOperation::Segment(SegmentRequest::Release(AttachmentId(u64::MAX))),
+        BrokerOperation::Segment(SegmentRequest::Detach(0x7000_0000)),
+        BrokerOperation::Memory(MemoryRequest::Set(SetRegionRequest {
+            start: 0x1000,
+            end: u64::MAX,
+            attributes: Some(RegionAttributes {
+                access: RegionAccess::READ | RegionAccess::EXEC,
+                shared: true,
+                attachment: Some(AttachmentId(3)),
+                grows_down: true,
+                data: [0xa5; 32],
+            }),
         })),
+        BrokerOperation::Memory(MemoryRequest::Set(SetRegionRequest {
+            start: 0,
+            end: 0x2000,
+            attributes: None,
+        })),
+        BrokerOperation::Memory(MemoryRequest::Next(u64::MAX)),
+        BrokerOperation::Memory(MemoryRequest::FindFree(FindFreeRequest {
+            start: 0x1000,
+            end: u64::MAX,
+            length: 0x3000,
+            alignment: 0x1000,
+            top_down: true,
+            guard: 0x10_0000,
+        })),
+        BrokerOperation::Memory(MemoryRequest::EndChange),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(17))),
         BrokerOperation::CloseObject(handle),
         BrokerOperation::CheckReadiness(handle),
@@ -641,17 +668,17 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: None,
             sibling: false,
-            inherit_segment_attachments: true,
+            inherit_address_space: true,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
             sibling: true,
-            inherit_segment_attachments: false,
+            inherit_address_space: false,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(false, true)),
             sibling: false,
-            inherit_segment_attachments: false,
+            inherit_address_space: false,
         })),
         BrokerOperation::Process(ProcessRequest::CreateNamespaces(CreateNamespacesRequest {
             process_id: process_id(7),
@@ -1147,6 +1174,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Segment(SegmentResponse::Set),
         BrokerResult::Segment(SegmentResponse::Remove),
         BrokerResult::Segment(SegmentResponse::Attach(AttachedSegment {
+            attachment: AttachmentId(9),
             mapping: MapFileResponse {
                 memory: SharedMemoryId(1234),
                 token: 56,
@@ -1155,6 +1183,24 @@ fn response_codec_round_trips_all_variants() {
             size: 751
         })),
         BrokerResult::Segment(SegmentResponse::Release),
+        BrokerResult::Segment(SegmentResponse::Detach(AttachmentId(1))),
+        BrokerResult::Memory(MemoryResponse::Set),
+        BrokerResult::Memory(MemoryResponse::Next(None)),
+        BrokerResult::Memory(MemoryResponse::Next(Some(Region {
+            start: 0x4000,
+            end: 0x6000,
+            attributes: RegionAttributes {
+                access: RegionAccess::WRITE,
+                shared: false,
+                attachment: None,
+                grows_down: false,
+                data: [7; 32],
+            },
+        }))),
+        BrokerResult::Memory(MemoryResponse::FindFree(Some(0x7000))),
+        BrokerResult::Memory(MemoryResponse::FindFree(None)),
+        BrokerResult::Memory(MemoryResponse::EndChange),
+        BrokerResult::Memory(MemoryResponse::Failed(MemoryError::NoSpace)),
         BrokerResult::Segment(SegmentResponse::Failed(SegmentError::AccessDenied)),
         BrokerResult::Segment(SegmentResponse::Failed(SegmentError::Io)),
         BrokerResult::Segment(SegmentResponse::Info(SegmentInfo {
@@ -2052,7 +2098,7 @@ fn decode_rejects_malformed_request_frames() {
         operation: BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
             new_pid_namespace: Some(PidNamespaceOptions::new(true, true)),
             sibling: true,
-            inherit_segment_attachments: true,
+            inherit_address_space: true,
         })),
     });
     assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1]);
