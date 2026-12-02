@@ -5,8 +5,8 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, SegmentRequest, SegmentResponse,
 };
 use litebox_broker_protocol::segment::{
-    GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 
@@ -86,6 +86,29 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         expect_segment_response!(
             self.request_segment(SegmentRequest::Remove(id))?,
             SegmentResponse::Remove => ()
+        )
+    }
+
+    /// Attaches a segment, counting one more attachment of it, whose backing object
+    /// the broker delivers out of band under the returned token.
+    pub fn attach_segment(
+        &self,
+        id: SegmentId,
+    ) -> Result<SegmentResult<AttachedSegment>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::Attach(id))?,
+            SegmentResponse::Attach(attached) => attached
+        )
+    }
+
+    /// Stops counting attachments of a segment this process ended.
+    pub fn release_segment(
+        &self,
+        request: ReleaseSegmentRequest,
+    ) -> Result<SegmentResult<()>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::Release(request))?,
+            SegmentResponse::Release => ()
         )
     }
 

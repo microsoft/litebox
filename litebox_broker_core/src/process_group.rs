@@ -624,6 +624,7 @@ pub fn set_foreground_group(
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
+    use litebox_broker_protocol::process::AllocateChildRequest;
 
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileUser,
@@ -758,7 +759,10 @@ mod tests {
             super::create_session(&root, child.id()),
             Err(BrokerError::UnknownObject)
         );
-        let pending = root.allocate_child_process(None, false).unwrap().process_id;
+        let pending = root
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap()
+            .process_id;
         super::create_session(&root, pending).unwrap();
         assert_eq!(
             get(&root, pending),
@@ -1187,7 +1191,10 @@ mod tests {
         // A pending child that leads a session can acquire a terminal before
         // it starts, here through a pseudo-terminal manager.
         let manager = open(&root, "/dev/ptmx", FileOpenFlags::NONE);
-        let pending = root.allocate_child_process(None, false).unwrap().process_id;
+        let pending = root
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap()
+            .process_id;
         assert_eq!(
             super::set_controlling_terminal(&root, pending, manager),
             Err(BrokerError::PolicyDenied)

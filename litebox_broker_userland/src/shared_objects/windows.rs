@@ -214,27 +214,40 @@ fn temp_file() -> Result<File, CreateSharedMemoryError> {
 /// Classifies a failure creating memory, telling the host running out of memory or handles
 /// apart from the disk being full.
 fn create_shared_memory_error(error: &IoError) -> CreateSharedMemoryError {
-    use windows_sys::Win32::Foundation::{
-        ERROR_COMMITMENT_LIMIT, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_NO_SYSTEM_RESOURCES,
-        ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_QUOTA, ERROR_OUTOFMEMORY,
-        ERROR_TOO_MANY_OPEN_FILES,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL};
 
+    if is_resource_exhaustion(error) {
+        return CreateSharedMemoryError::OutOfMemory;
+    }
     match error
         .raw_os_error()
         .and_then(|code| u32::try_from(code).ok())
     {
-        Some(
-            ERROR_NOT_ENOUGH_MEMORY
-            | ERROR_OUTOFMEMORY
-            | ERROR_COMMITMENT_LIMIT
-            | ERROR_NOT_ENOUGH_QUOTA
-            | ERROR_NO_SYSTEM_RESOURCES
-            | ERROR_TOO_MANY_OPEN_FILES,
-        ) => CreateSharedMemoryError::OutOfMemory,
         Some(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => CreateSharedMemoryError::NoSpace,
         _ => CreateSharedMemoryError::Io,
     }
+}
+
+/// Returns whether `error` reports the host running out of memory, quota or handles.
+pub(super) fn is_resource_exhaustion(error: &IoError) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_COMMITMENT_LIMIT, ERROR_NO_SYSTEM_RESOURCES, ERROR_NOT_ENOUGH_MEMORY,
+        ERROR_NOT_ENOUGH_QUOTA, ERROR_OUTOFMEMORY, ERROR_TOO_MANY_OPEN_FILES,
+    };
+
+    matches!(
+        error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok()),
+        Some(
+            ERROR_NOT_ENOUGH_MEMORY
+                | ERROR_OUTOFMEMORY
+                | ERROR_COMMITMENT_LIMIT
+                | ERROR_NOT_ENOUGH_QUOTA
+                | ERROR_NO_SYSTEM_RESOURCES
+                | ERROR_TOO_MANY_OPEN_FILES
+        )
+    )
 }
 
 /// Makes `file` sparse, so that sections covering mappings past its end, which extend it, take

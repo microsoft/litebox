@@ -50,7 +50,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         op: impl FnOnce(UserPtrMut<u8>) -> Result<usize, MappingError>,
     ) -> Result<UserPtrMut<u8>, MappingError> {
         let fixed_start = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED));
-        self.global.mm.do_mmap(
+        self.release_ended_sysv(self.global.mm.do_mmap(
             suggested_addr,
             len,
             prot,
@@ -62,7 +62,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 op(pointer)
             },
-        )
+        ))
     }
 
     /// Map a file, applying runtime ELF syscall patching to the new mapping.
@@ -297,7 +297,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Some(object) = object else {
             return self.do_mmap_resolved_file(suggested_addr, len, prot, flags, typed_fd, offset);
         };
-        let mapped = self.global.mm.do_mmap_shared_object(
+        let mapped = self.release_ended_sysv(self.global.mm.do_mmap_shared_object(
             suggested_addr,
             len,
             prot,
@@ -307,21 +307,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 file: object,
                 offset,
             },
-        );
+        ));
         if let Some(start) = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED)) {
-            // The replaced file mappings no longer need patching, nor do those a failed
-            // replacement unmapped.
-            if mapped.is_ok()
-                || self
-                    .global
-                    .mm
-                    .overlapping(start..start.saturating_add(len))
-                    .is_empty()
-            {
-                self.clear_file_mappings_for_range(start, len);
-            }
+            self.clear_replaced_file_mappings(start, len, mapped.is_ok());
         }
         Ok(mapped?)
+    }
+
+    /// Forgets the patching of the file mappings that a replacing mapping of `len` bytes at
+    /// `start` replaced, or, if it failed (`!replaced`), unmapped.
+    pub(super) fn clear_replaced_file_mappings(&self, start: usize, len: usize, replaced: bool) {
+        if replaced || self.global.mm.is_unmapped(start, len) {
+            self.clear_file_mappings_for_range(start, len);
+        }
     }
 
     /// Handle syscall `munmap`
@@ -338,7 +336,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// patching logic to avoid deadlocks (the patch path holds elf_patch_cache).
     #[inline]
     pub(crate) fn sys_munmap_raw(&self, addr: UserPtrMut<u8>, len: usize) -> Result<(), Errno> {
-        self.global.mm.sys_munmap(addr, len)
+        self.release_ended_sysv(self.global.mm.sys_munmap(addr, len))
     }
 
     /// Handle syscall `mprotect`
@@ -388,10 +386,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: MRemapFlags,
         new_addr: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let result = self
-            .global
-            .mm
-            .sys_mremap(old_addr, old_size, new_size, flags, new_addr)?;
+        let result = self.release_ended_sysv(
+            self.global
+                .mm
+                .sys_mremap(old_addr, old_size, new_size, flags, new_addr),
+        )?;
         let old_size = old_size.next_multiple_of(PAGE_SIZE);
         let new_size = new_size.next_multiple_of(PAGE_SIZE);
         if result.as_usize() != old_addr.as_usize() {
@@ -406,14 +405,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `brk`
     #[inline]
     pub(crate) fn sys_brk(&self, addr: UserPtrMut<u8>) -> Result<usize, Errno> {
-        // On failure, Linux returns the current break rather than a negative errno.
-        unsafe {
-            self.global
-                .mm
-                .brk(addr.as_usize())
-                .or_else(|_| self.global.mm.brk(0))
-        }
-        .map_err(Errno::from)
+        // SAFETY: Host code reaches guest pages only through fault-aware copies and holds no
+        // borrow of the released region.
+        let result = self.release_ended_sysv(unsafe { self.global.mm.brk(addr.as_usize()) });
+        // On failure, Linux returns the current break rather than a negative errno. Querying it
+        // ends no attachments.
+        result
+            .or_else(|_| unsafe { self.global.mm.brk(0) }.without_sysv())
+            .map_err(Errno::from)
     }
 
     /// Handle syscall `madvise`

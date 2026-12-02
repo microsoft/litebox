@@ -54,12 +54,11 @@ use litebox_broker_protocol::pipe::{
     CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE, ReadPipeResponse, WritePipeResponse,
 };
 use litebox_broker_protocol::process::{
-    AllocateChildRequest, DuplicateObjectsToChildRequest, ExitChildProcessRequest,
-    GetHostNamesRequest, HostName, HostNameSizes, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE,
-    MAX_CHILD_OBJECT_DUPLICATES, MAX_EXISTING_RUNNER_START_SIZE, MAX_HOST_NAME_SIZE,
-    MAX_PROCESS_BOOTSTRAP_SIZE, MAX_RUNNER_DESCRIPTOR_SIZE, ProcessStartupData,
-    ProcessStartupDescriptor, SetHostNameRequest, StartChildProcessRequest,
-    StartChildWithExistingRunnerRequest, WriteChildMemoryRequest,
+    DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
+    HostNameSizes, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
+    MAX_EXISTING_RUNNER_START_SIZE, MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE,
+    MAX_RUNNER_DESCRIPTOR_SIZE, ProcessStartupData, ProcessStartupDescriptor, SetHostNameRequest,
+    StartChildProcessRequest, StartChildWithExistingRunnerRequest, WriteChildMemoryRequest,
 };
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::readiness_queue::{
@@ -601,11 +600,8 @@ fn handle_process_request<Memory: SharedMemory>(
     readiness_sink: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<ProcessResponse> {
     let response = match request {
-        ProcessRequest::AllocateChild(AllocateChildRequest {
-            new_pid_namespace,
-            sibling,
-        }) => process
-            .allocate_child_process(new_pid_namespace, sibling)
+        ProcessRequest::AllocateChild(request) => process
+            .allocate_child_process(request)
             .map(ProcessResponse::AllocateChild),
         ProcessRequest::CreateNamespaces(request) => process
             .create_namespaces(request)
@@ -2190,6 +2186,7 @@ fn handle_segment_request(
     request: SegmentRequest,
 ) -> RequestResult<SegmentResponse> {
     use litebox_broker_core::segment;
+    use litebox_broker_protocol::segment::SegmentError;
 
     let response = match request {
         SegmentRequest::Get(request) => segment::get(process, request)?.map(SegmentResponse::Get),
@@ -2203,6 +2200,13 @@ fn handle_segment_request(
         SegmentRequest::Info => segment::info(process)?.map(SegmentResponse::Info),
         SegmentRequest::SlotStatus(request) => {
             segment::slot_status(process, request)?.map(SegmentResponse::SlotStatus)
+        }
+        SegmentRequest::Attach(id) => {
+            segment::attach(process, id, |_, _, _| Err(SegmentError::Unavailable))?
+                .map(SegmentResponse::Attach)
+        }
+        SegmentRequest::Release(request) => {
+            segment::release(process, request)?.map(|()| SegmentResponse::Release)
         }
     };
     Ok(response.unwrap_or_else(SegmentResponse::Failed))
@@ -2428,6 +2432,7 @@ mod tests {
     };
     use litebox_broker_protocol::message::BrokerHandshakeRequest;
     use litebox_broker_protocol::pipe::{CreatePipeRequest, ReadPipeRequest, WritePipeRequest};
+    use litebox_broker_protocol::process::AllocateChildRequest;
     use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
     use litebox_broker_protocol::shared_buffer::{
         SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SHARED_BUFFER_SLOT_SIZE,
@@ -2948,7 +2953,7 @@ mod tests {
         ));
 
         let child = parent
-            .allocate_child_process(None, false)
+            .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
         let buffer = single_slot_sequence(0, SHARED_BUFFER_SLOT_SIZE);
@@ -5319,7 +5324,7 @@ mod tests {
                 launched: Mutex::new(Vec::new()),
             });
             let child = parent
-                .allocate_child_process(None, false)
+                .allocate_child_process(AllocateChildRequest::default())
                 .unwrap()
                 .process_id;
             assert_eq!(

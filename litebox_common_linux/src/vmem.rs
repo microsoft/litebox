@@ -8,7 +8,7 @@
 use core::num::NonZeroU64;
 use core::ops::Range;
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use rangemap::RangeMap;
 use thiserror::Error;
 
@@ -30,6 +30,7 @@ use litebox::platform::{
     common_providers::reservations::{NoTrackedReservations, TrackedReservations},
     page_mgmt::{DeallocationError, PageReservation, PermissionUpdateError, ReservationStore},
 };
+use litebox_broker_protocol::segment::SegmentId;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 
 use crate::PAGE_SIZE;
@@ -197,10 +198,24 @@ enum Sharing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SharedMemoryView {
     memory: SharedMemoryId,
+    /// The `shmat` this area maps, if any.
+    attachment: Option<SysvAttachmentId>,
     /// Address that offset zero of the memory maps at, which stays the same as the area splits.
     /// It wraps around for a mapping placed below its offset in the memory.
     base: usize,
 }
+
+/// One `shmat` in an address space. Neither the segment ID nor its [`SharedMemoryId`], which
+/// every attachment of the segment shares, tells two attachments of the same segment apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SysvAttachmentId(NonZeroU64);
+
+impl SysvAttachmentId {
+    const MIN: Self = Self(NonZeroU64::MIN);
+    const MAX: Self = Self(NonZeroU64::MAX);
+}
+
+type SysvAttachmentKey = (usize, SysvAttachmentId);
 
 /// What a [`VmArea`]'s pages are to other mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +298,10 @@ impl VmArea {
             Sharing::Named(view) => Some(view),
             _ => None,
         }
+    }
+
+    fn sysv_attachment(&self) -> Option<SysvAttachmentId> {
+        self.shared_memory()?.attachment
     }
 
     /// Returns the key of the futex word at `address` in this area, if the area maps named
@@ -919,6 +938,16 @@ pub(super) struct Vmem<Platform: PageManagementProvider<ALIGN> + 'static, const 
     reservations: Platform::Reservations,
     /// The number of shared anonymous mappings created, which numbers each of their areas.
     shared_anonymous_mappings: u64,
+    /// The last ID issued to a SysV attachment.
+    sysv_attachment_ids: u64,
+    /// The attachments the broker counts for this address space.
+    sysv_attachments: BTreeMap<SysvAttachmentKey, SysvAttachment>,
+}
+
+struct SysvAttachment {
+    segment: SegmentId,
+    /// The end of the attachment as mapped, which bounds the areas left of it.
+    end: usize,
 }
 
 impl<Platform, const ALIGN: usize> Vmem<Platform, ALIGN>
@@ -936,6 +965,8 @@ where
             vmas: RangeMap::new(),
             reservations: Platform::Reservations::default(),
             shared_anonymous_mappings: 0,
+            sysv_attachment_ids: 0,
+            sysv_attachments: BTreeMap::new(),
         }
     }
 
@@ -943,6 +974,135 @@ where
     /// ordered by key range.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Range<usize>, &VmArea)> {
         self.vmas.iter()
+    }
+
+    pub(super) fn has_sysv_attachments(&self) -> bool {
+        !self.sysv_attachments.is_empty()
+    }
+
+    fn next_sysv_attachment_id(&mut self) -> SysvAttachmentId {
+        self.sysv_attachment_ids = self
+            .sysv_attachment_ids
+            .checked_add(1)
+            .expect("exhausted SysV attachment IDs");
+        SysvAttachmentId(NonZeroU64::new(self.sysv_attachment_ids).unwrap())
+    }
+
+    /// Returns the areas that map the attachment at `key`, which ends at `end`: what `shmdt`
+    /// removes.
+    fn sysv_areas(
+        &self,
+        (base, id): SysvAttachmentKey,
+        end: usize,
+    ) -> impl Iterator<Item = &Range<usize>> {
+        (self.vmas.overlapping(base..end))
+            .filter(move |(_, vma)| vma.sysv_attachment() == Some(id))
+            .map(|(range, _)| range)
+    }
+
+    /// Ends every SysV attachment, returning their segments, one per attachment.
+    pub(super) fn take_sysv_attachments(&mut self) -> Vec<SegmentId> {
+        let attachments = core::mem::take(&mut self.sysv_attachments);
+        attachments.into_values().map(|a| a.segment).collect()
+    }
+
+    /// Ends the SysV attachments overlapping `range` that have no areas left, returning their
+    /// segments, one per attachment.
+    pub(super) fn end_vacated_sysv(&mut self, range: Range<usize>) -> Vec<SegmentId> {
+        // An attachment's areas stay within its mapped range.
+        let keys: Vec<SysvAttachmentKey> = (self.sysv_attachments)
+            .range(..(range.end, SysvAttachmentId::MIN))
+            .filter(|(_, a)| a.end > range.start)
+            .map(|(&key, _)| key)
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.end_sysv_if_vacated(key))
+            .collect()
+    }
+
+    /// Ends the SysV attachment at `key` if it has no areas left, returning its segment.
+    fn end_sysv_if_vacated(&mut self, key: SysvAttachmentKey) -> Option<SegmentId> {
+        let end = self.sysv_attachments.get(&key)?.end;
+        if self.sysv_areas(key, end).next().is_some() {
+            return None;
+        }
+        self.sysv_attachments.remove(&key).map(|a| a.segment)
+    }
+
+    /// Removes the surviving areas of the newest attachment placed at `base` that has any,
+    /// never replacement pages, and ends it unless an area remains.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no surviving fragment of the selected attachment is in use.
+    pub(super) unsafe fn detach_sysv(
+        &mut self,
+        base: usize,
+    ) -> (Result<(), crate::errno::Errno>, Vec<SegmentId>)
+    where
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let at_base: Vec<SysvAttachmentKey> = (self.sysv_attachments)
+            .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        let mut ended = Vec::new();
+        // Like Linux's, this detaches the newest attachment whose areas remain at `base`.
+        for key in at_base.into_iter().rev() {
+            if let Some(segment) = self.end_sysv_if_vacated(key) {
+                ended.push(segment);
+                continue;
+            }
+            let end = self.sysv_attachments[&key].end;
+            let pieces: Vec<_> = self
+                .sysv_areas(key, end)
+                .map(|range| PageRange::new(range.start, range.end).unwrap())
+                .collect();
+            // Like Linux, detach as many pieces as possible rather than stopping at a failure.
+            let mut result = Ok(());
+            for piece in pieces {
+                // SAFETY: The caller excludes host users of every selected fragment.
+                if let Err(error) = unsafe { self.remove_mapping(piece) }
+                    && result.is_ok()
+                {
+                    result = Err(error.into());
+                }
+            }
+            ended.extend(self.end_sysv_if_vacated(key));
+            return (result, ended);
+        }
+        (Err(crate::errno::Errno::EINVAL), ended)
+    }
+
+    /// Maps `mapping` as one new SysV attachment of `segment`, which the broker already counts,
+    /// `length` bytes at `address` as `flags` request.
+    ///
+    /// # Safety
+    ///
+    /// For replacement, the caller must ensure overlapping mappings are not in use.
+    pub(super) unsafe fn attach_sysv(
+        &mut self,
+        address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        flags: CreatePagesFlags,
+        permissions: MemoryRegionPermissions,
+        mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
+        segment: SegmentId,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let id = self.next_sysv_attachment_id();
+        // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
+        let ptr = unsafe {
+            self.map_shared_object(address, length, flags, permissions, None, mapping, Some(id))
+        }?;
+        let start = ptr.as_usize();
+        let end = start + length.as_usize();
+        self.sysv_attachments
+            .insert((start, id), SysvAttachment { segment, end });
+        Ok(ptr)
     }
 
     /// Names every piece of the unnamed shared anonymous mapping numbered `mapping` as
@@ -961,7 +1121,11 @@ where
             self.vmas.insert(
                 range,
                 VmArea {
-                    sharing: Sharing::Named(SharedMemoryView { memory, base }),
+                    sharing: Sharing::Named(SharedMemoryView {
+                        memory,
+                        base,
+                        attachment: None,
+                    }),
                     ..vma
                 },
             );
@@ -1713,8 +1877,44 @@ where
         Platform: SharedObjectProvider<ALIGN>,
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
+        // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
+        unsafe {
+            self.map_shared_object(
+                suggested_address,
+                length,
+                flags,
+                permissions,
+                allowed_range,
+                mapping,
+                None,
+            )
+        }
+    }
+
+    /// Maps `mapping` as [`Self::create_shared_object_mapping`] does, as the areas of SysV
+    /// `attachment` if given, which may write only if mapped writable.
+    ///
+    /// # Safety
+    ///
+    /// For replacement, the caller must ensure overlapping mappings are not in use.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of a shared mmap")]
+    unsafe fn map_shared_object(
+        &mut self,
+        suggested_address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        flags: CreatePagesFlags,
+        permissions: MemoryRegionPermissions,
+        allowed_range: Option<Range<usize>>,
+        mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
+        attachment: Option<SysvAttachmentId>,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
         let SharedObjectMapping { file, offset } = mapping;
-        if permissions.contains(MemoryRegionPermissions::WRITE) && !file.may_write {
+        let writable = permissions.contains(MemoryRegionPermissions::WRITE);
+        if writable && !file.may_write {
             return Err(AllocationError::PermissionDenied);
         }
         let behavior = FixedAddressBehavior::from(flags);
@@ -1723,7 +1923,8 @@ where
             FixedAddressBehavior::Hint(_) => FixedAddressBehavior::NoReplace,
             behavior => behavior,
         };
-        let may = VmFlags::may_flags_for_mapping(true, file.may_write);
+        let may_write = file.may_write && (writable || attachment.is_none());
+        let may = VmFlags::may_flags_for_mapping(true, may_write);
         self.place_and_map(
             suggested_address,
             length,
@@ -1735,6 +1936,7 @@ where
                 vma.sharing = Sharing::Named(SharedMemoryView {
                     memory: file.memory,
                     base: range.start().wrapping_sub(offset),
+                    attachment,
                 });
                 // SAFETY: The caller authorizes replacement, and other requests target the VMA
                 // gaps that `place_and_map` finds.

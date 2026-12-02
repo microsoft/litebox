@@ -39,8 +39,8 @@ use crate::readiness_queue::{
     ReadinessQueueError, RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::SharedBufferSequence;
 use crate::shared_futex::{
@@ -398,7 +398,9 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Request about keyed shared segments in the caller's namespace.
+    /// Request about keyed shared segments in the caller's namespace, or about
+    /// the caller's attachments of segments, which outlive a move to another
+    /// namespace.
     ///
     /// Ordinary guest-visible failures are [`SegmentResponse::Failed`].
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -415,6 +417,11 @@ wire_enum! {
         Info,
         /// Read the metadata of the segment in a slot.
         SlotStatus(SegmentSlotStatusRequest),
+        /// Attach a segment, counting one more attachment of it, and deliver
+        /// its backing object.
+        Attach(SegmentId),
+        /// Stop counting attachments of a segment the caller has ended.
+        Release(ReleaseSegmentRequest),
     }
 }
 
@@ -807,6 +814,10 @@ wire_enum! {
         Info(SegmentInfo),
         /// The segment in the slot, and its metadata.
         SlotStatus(SegmentSlotStatus),
+        /// The segment was attached and its backing object delivered.
+        Attach(AttachedSegment),
+        /// The attachment was no longer counted.
+        Release,
     }
 }
 

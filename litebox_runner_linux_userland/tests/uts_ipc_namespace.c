@@ -6,7 +6,8 @@
 // namespace share them, and that a new namespace starts with a copy. Runs as guest root, or, with
 // the argument `unprivileged`, as another user, who can't create namespaces or set the names.
 //
-// A new IPC namespace starts without its creator's shared memory segments.
+// A new IPC namespace starts without its creator's shared memory segments, though attachments
+// made before the switch stay usable.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -111,9 +112,29 @@ static void segment_namespaces_are_separate(void) {
     if (parent < 0) {
         return;
     }
+    char *attached = shmat(parent, NULL, 0);
+    CHECK(attached != (void *)-1);
+    if (attached == (void *)-1) {
+        CHECK(shmctl(parent, IPC_RMID, NULL) == 0);
+        return;
+    }
+    attached[0] = 's';
     for (int use_clone = 0; use_clone <= 1; ++use_clone) {
+        int detached[2], release[2];
+        if (pipe(detached) != 0) {
+            CHECK(0);
+            break;
+        }
+        if (pipe(release) != 0) {
+            CHECK(0);
+            close(detached[0]);
+            close(detached[1]);
+            break;
+        }
         pid_t child = use_clone ? clone_child(CLONE_NEWIPC) : fork();
         if (child == 0) {
+            close(detached[0]);
+            close(release[1]);
             if ((!use_clone && unshare(CLONE_NEWIPC) != 0) ||
                 shmget(key, 0, 0) != -1 || errno != ENOENT) {
                 _exit(1);
@@ -126,14 +147,37 @@ static void segment_namespaces_are_separate(void) {
             struct shm_info usage;
             if (shmctl(0, SHM_INFO, (struct shmid_ds *)&usage) != 0 || usage.used_ids != 0 ||
                 usage.shm_tot != 0 || shmctl(0, SHM_STAT_ANY, &ds) != -1 || errno != EINVAL) {
+                _exit(6);
+            }
+            // The inherited attachment still belongs to the old namespace's segment.
+            if (attached[0] != 's' || shmdt(attached) != 0) {
                 _exit(4);
+            }
+            char byte = 'd';
+            if (write(detached[1], &byte, 1) != 1 || read(release[0], &byte, 1) != 1) {
+                _exit(5);
             }
             int local = shmget(key, 1, IPC_CREAT | IPC_EXCL | 0600);
             _exit(local >= 0 && shmctl(local, IPC_RMID, NULL) == 0 ? CHILD_CODE : 3);
         }
+        close(detached[1]);
+        close(release[0]);
+        if (child > 0) {
+            char byte;
+            if (read(detached[0], &byte, 1) == 1) {
+                struct shmid_ds ds;
+                CHECK(shmget(key, 0, 0) == parent);
+                CHECK(shmctl(parent, IPC_STAT, &ds) == 0 && ds.shm_nattch == 1);
+                CHECK(write(release[1], &byte, 1) == 1);
+            } else {
+                CHECK(0);
+            }
+        }
+        close(detached[0]);
+        close(release[1]);
         CHECK(child > 0 && exited_with(child, CHILD_CODE));
-        CHECK(shmget(key, 0, 0) == parent);
     }
+    CHECK(shmdt(attached) == 0);
     CHECK(shmctl(parent, IPC_RMID, NULL) == 0);
 }
 

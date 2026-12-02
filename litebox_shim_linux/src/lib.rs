@@ -197,6 +197,8 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
 
     /// Sets or queries the Linux program break.
     ///
+    /// Also returns the SysV attachments it ended.
+    ///
     /// # Panics
     ///
     /// Panics if the initial program break has not been set.
@@ -205,8 +207,35 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     ///
     /// If shrinking the program break, the caller must ensure that the released region is no
     /// longer used.
-    unsafe fn brk(&self, requested: usize) -> Result<usize, MappingError> {
+    unsafe fn brk(
+        &self,
+        requested: usize,
+    ) -> litebox_common_linux::mm::EndedSysv<Result<usize, MappingError>> {
         let mut state = self.brk.lock();
+        let old_page_end = state.current.next_multiple_of(PAGE_SIZE);
+        // SAFETY: The caller's guarantee covers the released region.
+        let result = unsafe { self.brk_locked(&mut state, requested) };
+        let new_page_end = state.current.next_multiple_of(PAGE_SIZE);
+        // Unlike Linux's, shrinking removes whatever is mapped above the new break, SysV
+        // attachments included.
+        let ended = if new_page_end < old_page_end {
+            self.vmem.end_vacated_sysv(new_page_end..old_page_end)
+        } else {
+            litebox_common_linux::mm::EndedSysv::none(())
+        };
+        ended.map(|()| result)
+    }
+
+    /// Does [`Self::brk`]'s work, with `state` locked.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::brk`].
+    unsafe fn brk_locked(
+        &self,
+        state: &mut ProgramBreakState,
+        requested: usize,
+    ) -> Result<usize, MappingError> {
         assert_ne!(state.initial, 0, "initial brk is not set yet");
         if requested == 0 {
             return Ok(state.current);
@@ -976,6 +1005,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getsid { .. }
                     | SyscallRequest::Unshare { .. }
                     | SyscallRequest::Shmget { .. }
+                    | SyscallRequest::Shmat { .. }
+                    | SyscallRequest::Shmdt { .. }
                     | SyscallRequest::Shmctl { .. }
                     | SyscallRequest::Uname { .. }
                     | SyscallRequest::Sethostname { .. }
@@ -1261,6 +1292,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .map(|ptr| ptr.as_usize()),
             SyscallRequest::Munmap { addr, length } => syscall!(sys_munmap(addr, length)),
             SyscallRequest::Shmget { key, size, shmflg } => syscall!(sys_shmget(key, size, shmflg)),
+            SyscallRequest::Shmat {
+                shmid,
+                shmaddr,
+                shmflg,
+            } => self
+                .sys_shmat(shmid, shmaddr, shmflg)
+                .map(|ptr| ptr.as_usize()),
+            SyscallRequest::Shmdt { shmaddr } => syscall!(sys_shmdt(shmaddr)),
             SyscallRequest::Shmctl { shmid, cmd, buf } => syscall!(sys_shmctl(shmid, cmd, buf)),
             SyscallRequest::Brk { addr } => self.sys_brk(addr),
             SyscallRequest::Readv { fd, iovec, iovcnt } => self.sys_readv(fd, iovec, iovcnt),

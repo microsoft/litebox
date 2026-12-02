@@ -6,6 +6,8 @@
 
 use thiserror::Error;
 
+use crate::fs::MapFileResponse;
+
 /// The page size that segment lengths and byte totals are in.
 pub const SEGMENT_PAGE_SIZE: u64 = 4096;
 
@@ -25,7 +27,7 @@ wire_enum! {
         Exists,
         #[error("the key has no segment")]
         Missing,
-        #[error("invalid segment ID or size")]
+        #[error("invalid segment ID or size, or no such attachment")]
         InvalidArgument,
         #[error("insufficient access rights")]
         AccessDenied,
@@ -51,7 +53,7 @@ wire_struct! {
         pub creator_pid: u32,
         /// Last attaching/detaching PID, or zero when unknown or not visible.
         pub last_pid: u32,
-        /// Total confirmed attachments in all processes.
+        /// Attachments of the segment, in all processes.
         pub attachments: u64,
         /// Creation or most recent metadata change.
         pub change_time: u64,
@@ -121,6 +123,17 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// Stops counting attachments of a segment that the caller ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ReleaseSegmentRequest {
+        /// The segment.
+        pub id: SegmentId,
+        /// How many of the caller's attachments of it ended, at least one.
+        pub count: u64,
+    }
+}
+
+wire_struct! {
     /// The segment in a slot, and its metadata.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SegmentSlotStatus {
@@ -128,5 +141,16 @@ wire_struct! {
         pub id: SegmentId,
         /// Its metadata.
         pub status: SegmentStatus,
+    }
+}
+
+wire_struct! {
+    /// An attached segment's delivered backing object.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AttachedSegment {
+        /// The delivered backing object, covering the page-rounded segment.
+        pub mapping: MapFileResponse,
+        /// The segment's byte length, before rounding to pages.
+        pub size: u64,
     }
 }

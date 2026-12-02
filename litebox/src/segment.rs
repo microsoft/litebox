@@ -6,12 +6,15 @@
 use crate::LiteBox;
 use crate::broker::error::BrokerControlError;
 use crate::broker::{SegmentControl, SegmentControlResult};
+use crate::fs::SharedFileObject;
+use crate::platform::SharedObjectProvider;
+use crate::platform::page_mgmt::SharedObjectReceiveError;
 use crate::sync::RawSyncPrimitivesProvider;
 use alloc::sync::Arc;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::segment::{
-    GetSegmentRequest, SegmentError as BrokerSegmentError, SegmentId, SegmentInfo,
-    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    GetSegmentRequest, ReleaseSegmentRequest, SegmentError as BrokerSegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_platform::time::TimeProvider;
 
@@ -24,7 +27,7 @@ pub enum SegmentError {
     Exists,
     #[error("no segment has this key")]
     Missing,
-    #[error("invalid segment ID or size")]
+    #[error("invalid segment ID, size or attachment")]
     Invalid,
     #[error("insufficient access rights")]
     AccessDenied,
@@ -61,6 +64,16 @@ impl From<BrokerControlError> for SegmentError {
             BrokerControlError::Broker(ErrorCode::PolicyDenied) => Self::AccessDenied,
             BrokerControlError::Broker(ErrorCode::UnsupportedOperation) => Self::Unavailable,
             _ => Self::ServiceFailed,
+        }
+    }
+}
+
+impl From<SharedObjectReceiveError> for SegmentError {
+    fn from(error: SharedObjectReceiveError) -> Self {
+        match error {
+            SharedObjectReceiveError::UnsupportedByPlatform => Self::Unavailable,
+            SharedObjectReceiveError::OutOfMemory => Self::NoMemory,
+            SharedObjectReceiveError::Io => Self::Io,
         }
     }
 }
@@ -108,5 +121,39 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// Unpublishes the segment's key; existing attachments keep it alive.
     pub fn remove_segment(&self, id: SegmentId) -> Result<(), SegmentError> {
         segment_result(self.segment_broker()?.remove_segment(id))
+    }
+
+    /// Attaches segment `id`, which counts one more attachment of it by this
+    /// process, takes its backing object from `platform`, and maps it with
+    /// `map(object, size)`: the object covers the page-rounded segment, whose
+    /// byte length is `size`.
+    pub fn attach_segment<Provider, const ALIGN: usize, T, E>(
+        &self,
+        platform: &Provider,
+        id: SegmentId,
+        map: impl FnOnce(SharedFileObject<Provider::SharedObject>, u64) -> Result<T, E>,
+    ) -> Result<Result<T, E>, SegmentError>
+    where
+        Provider: SharedObjectProvider<ALIGN>,
+    {
+        let broker = self.segment_broker()?;
+        let attached = segment_result(broker.attach_segment(id))?;
+        // SAFETY: The broker delivered this handle to this process before answering; it is
+        // taken only here.
+        let taken = unsafe { SharedFileObject::take(platform, attached.mapping) };
+        let mapped = taken.map(|object| map(object, attached.size));
+        if !matches!(mapped, Ok(Ok(_)))
+            && let Err(error) = self.release_segment(id, 1)
+        {
+            // The broker releases the attachment when this process ends.
+            litebox_util_log::warn!(error:?; "failed to release an unmapped segment attachment");
+        }
+        Ok(mapped?)
+    }
+
+    /// Stops counting `count` attachments of segment `id` that this process ended.
+    pub fn release_segment(&self, id: SegmentId, count: u64) -> Result<(), SegmentError> {
+        let request = ReleaseSegmentRequest { id, count };
+        segment_result(self.segment_broker()?.release_segment(request))
     }
 }

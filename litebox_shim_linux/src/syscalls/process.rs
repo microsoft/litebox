@@ -32,8 +32,8 @@ use litebox::sync::{Mutex, RwLock};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
 use litebox_broker_protocol::process::{
-    ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions, ProcessExitStatus,
-    ResourceKind, ResourceLimit, ThreadInfo,
+    AllocateChildRequest, ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions,
+    ProcessExitStatus, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::ProcessGroupMembership;
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -1028,17 +1028,24 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })
     }
 
-    /// Allocates a pending child of this process, as `relation` describes.
-    fn allocate_child_process(&self, relation: ChildRelation) -> Result<PendingChild, Errno> {
+    /// Allocates a pending child of this process, as `relation` describes. With
+    /// `inherit_segment_attachments`, the child, which inherits this address space, starts with
+    /// this process's SysV attachments.
+    fn allocate_child_process(
+        &self,
+        relation: ChildRelation,
+        inherit_segment_attachments: bool,
+    ) -> Result<PendingChild, Errno> {
         let child = self
             .global
             .litebox
-            .allocate_child_process(
-                relation
+            .allocate_child_process(AllocateChildRequest {
+                new_pid_namespace: relation
                     .new_pid_namespace
                     .then_some(PidNamespaceOptions::INIT),
-                relation.sibling,
-            )
+                sibling: relation.sibling,
+                inherit_segment_attachments,
+            })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`
                 // fails in a namespace whose init exited. The error also stands for refusals
@@ -1885,10 +1892,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let pause = self.pause_other_threads()?;
         // Copying would silently unshare shared memory, and turn a read-only copy of a file into
         // private memory that `mprotect` could make writable, so only a native child may inherit
-        // shared mappings.
+        // shared mappings. A copy would also lose the SysV attachments the broker counts for the
+        // child, even those whose areas are gone, so only a native child may inherit them.
         let has_shared_mappings = self.global.mm.has_shared_mappings();
+        let inherit_segments = self.global.mm.has_sysv_attachments();
+        let native_only = has_shared_mappings || inherit_segments;
         if !self.global.elf_patch_cache.lock().is_empty()
-            || (has_shared_mappings && self.global.fork_launcher.is_none())
+            || (native_only && self.global.fork_launcher.is_none())
         {
             return Err(Errno::EAGAIN);
         }
@@ -1940,8 +1950,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         startup.encode().map_err(|_| Errno::ENOMEM)?;
 
-        // Dropping the pending child on failure discards it.
-        let child = self.allocate_child_process(relation)?;
+        // Dropping the pending child on failure discards it, releasing any attachments it
+        // inherited, so a child with attachments starts natively or not at all.
+        let child = self.allocate_child_process(relation, inherit_segments)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         // Like Linux, the pidfd is installed after the child's descriptors are copied. The other
@@ -1950,7 +1961,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let pidfd = pidfd
             .map(|dest| self.install_child_pidfd(&child, dest))
             .transpose()?;
-        let started = self.start_forked_child(&child, startup, has_shared_mappings);
+        let started = self.start_forked_child(&child, startup, native_only);
         if started.is_err()
             && let Some(pidfd) = pidfd
         {
@@ -1966,7 +1977,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         &self,
         child: &PendingChild,
         mut startup: LinuxForkStartup,
-        has_shared_mappings: bool,
+        native_only: bool,
     ) -> Result<(), Errno> {
         if let Some(launcher) = &self.global.fork_launcher {
             let payload = startup
@@ -1976,7 +1987,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // calling thread and the stable process state.
             match unsafe { launcher.start(child, &payload) } {
                 Ok(()) => return Ok(()),
-                Err(litebox::platform::ForkError::Unsupported) if has_shared_mappings => {
+                Err(litebox::platform::ForkError::Unsupported) if native_only => {
                     return Err(Errno::EAGAIN);
                 }
                 Err(litebox::platform::ForkError::Unsupported) => {}
@@ -2153,7 +2164,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if self.vfork.borrow().is_some() || !self.thread.process.has_default_alarm_state() {
             return Err(Errno::EAGAIN);
         }
-        let child = self.allocate_child_process(relation)?;
+        // A vfork child shares this address space, so it maps no SysV attachments of its own.
+        let child = self.allocate_child_process(relation, false)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         let child_own_pid =
@@ -4087,6 +4099,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         unsafe { self.global.mm.release_memory() }.expect("failed to release memory mappings");
+        self.release_ended_sysv(self.global.mm.take_sysv_attachments());
 
         // AArch64 patch state contains addresses from the discarded image.
         // TODO: clear x86-64 patch state here too; it also contains addresses
@@ -4820,7 +4833,7 @@ mod tests {
 
     #[test]
     fn wait4_echild_drains_unnotified_ignored_child_exit() {
-        use litebox_broker_protocol::process::ProcessExitStatus;
+        use litebox_broker_protocol::process::{AllocateChildRequest, ProcessExitStatus};
         use litebox_common_linux::{
             errno::Errno,
             signal::{SIG_IGN, SigSet, SigmaskHow, Signal},
@@ -4832,7 +4845,7 @@ mod tests {
             let child = task
                 .global
                 .litebox
-                .allocate_child_process(None, false)
+                .allocate_child_process(AllocateChildRequest::default())
                 .unwrap();
             child.exit(ProcessExitStatus::Exited { code: 11 }).unwrap();
             forget_signal_notification(task);
@@ -4879,11 +4892,13 @@ mod tests {
         use litebox::event::{Events, IOPollable as _};
         use litebox::process::ProcessError;
         use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::process::ProcessExitStatus;
+        use litebox_broker_protocol::process::{AllocateChildRequest, ProcessExitStatus};
 
         let platform = crate::syscalls::tests::test_platform();
         let (litebox, _) = crate::syscalls::test_broker::litebox(platform);
-        let child = litebox.allocate_child_process(None, false).unwrap();
+        let child = litebox
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let child_id = child.identity().process_id;
         let process = litebox.open_process(child_id, FileOpenFlags::NONE).unwrap();
         let observer = Arc::new(RecordedEvents::new());
@@ -4946,12 +4961,16 @@ mod tests {
         };
         use litebox::event::{Events, wait::WaitState};
         use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::process::{ChildSelector, ProcessExitStatus};
+        use litebox_broker_protocol::process::{
+            AllocateChildRequest, ChildSelector, ProcessExitStatus,
+        };
         use litebox_broker_protocol::readiness_queue::ReadinessQueueEntryFlags;
 
         let platform = crate::syscalls::tests::test_platform();
         let (litebox, _) = crate::syscalls::test_broker::litebox(platform);
-        let child = litebox.allocate_child_process(None, false).unwrap();
+        let child = litebox
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let child_id = child.identity().process_id;
         let process = litebox.open_process(child_id, FileOpenFlags::NONE).unwrap();
         let queue = ReadinessQueue::new(&litebox).unwrap();
@@ -6467,7 +6486,9 @@ mod fork_tests {
             let initial_break = mapping.as_usize() + 64;
             parent.0.mm.set_initial_brk(initial_break);
             // SAFETY: The requested break remains inside the exclusively owned first page.
-            unsafe { parent.0.mm.brk(initial_break + 64) }.unwrap();
+            unsafe { parent.0.mm.brk(initial_break + 64) }
+                .without_sysv()
+                .unwrap();
             let mappings = parent.0.mm.mappings();
             drop(task);
             drop(parent);
@@ -6499,6 +6520,7 @@ mod fork_tests {
             child
                 .memory_manager()
                 .sys_munmap(mapping, 2 * PAGE_SIZE)
+                .without_sysv()
                 .unwrap();
             assert_eq!(child.0.mm.mappings(), vec![]);
         });
@@ -6777,7 +6799,9 @@ mod fork_tests {
         );
         let (litebox, _) =
             crate::syscalls::test_broker::litebox_with_channel(platform, limits, StartChannel);
-        let child = litebox.allocate_child_process(None, false).unwrap();
+        let child = litebox
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
         let launcher = launcher();
         // SAFETY: No native child is created and no guest threads or guest startup state exist.
         let result = unsafe { launcher.start(&child, b"startup") };

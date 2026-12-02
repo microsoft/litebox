@@ -561,7 +561,7 @@ wire_struct! {
         pub memory: crate::shared_futex::SharedMemoryId,
         /// Tag of the out-of-band delivery of the object.
         pub token: u64,
-        /// Whether the delivered object may be mapped writable: the file is open for writing.
+        /// Whether the delivered object may be mapped writable.
         pub writable: bool,
     }
 }

@@ -139,6 +139,9 @@ pub struct BrokerCoreLimits {
     /// Maximum total page-rounded bytes of live keyed shared segments created
     /// by the processes of one job.
     pub max_segment_bytes_per_job: u64,
+    /// Maximum attachments of keyed shared segments that one process has at
+    /// once.
+    pub max_segment_attachments_per_process: u64,
     /// Maximum PID namespaces that processes have created, across all jobs.
     pub max_pid_namespaces: usize,
     /// Maximum PID namespaces created by the processes of one job.
@@ -171,6 +174,7 @@ impl BrokerCoreLimits {
         max_segment_size: 64 * 1024 * 1024,
         max_total_segment_bytes: 4 * 1024 * 1024 * 1024,
         max_segment_bytes_per_job: 1024 * 1024 * 1024,
+        max_segment_attachments_per_process: 65_536,
         max_pid_namespaces: 1024,
         max_pid_namespaces_per_job: 256,
         max_pid_namespaces_per_process: 64,
@@ -204,6 +208,7 @@ impl BrokerCoreLimits {
             max_segment_size: Self::DEFAULT.max_segment_size,
             max_total_segment_bytes: Self::DEFAULT.max_total_segment_bytes,
             max_segment_bytes_per_job: Self::DEFAULT.max_segment_bytes_per_job,
+            max_segment_attachments_per_process: Self::DEFAULT.max_segment_attachments_per_process,
             max_pid_namespaces: Self::DEFAULT.max_pid_namespaces,
             max_pid_namespaces_per_job: Self::DEFAULT.max_pid_namespaces_per_job,
             max_pid_namespaces_per_process: Self::DEFAULT.max_pid_namespaces_per_process,
@@ -243,6 +248,7 @@ impl BrokerCoreLimits {
             max_segment_size: Self::DEFAULT.max_segment_size,
             max_total_segment_bytes: Self::DEFAULT.max_total_segment_bytes,
             max_segment_bytes_per_job: Self::DEFAULT.max_segment_bytes_per_job,
+            max_segment_attachments_per_process: Self::DEFAULT.max_segment_attachments_per_process,
             max_pid_namespaces: Self::DEFAULT.max_pid_namespaces,
             max_pid_namespaces_per_job: Self::DEFAULT.max_pid_namespaces_per_job,
             max_pid_namespaces_per_process: Self::DEFAULT.max_pid_namespaces_per_process,

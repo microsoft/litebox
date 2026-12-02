@@ -40,6 +40,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
                 },
                 op,
             )
+            .without_sysv()
             .map(UserPtrMut::to_platform_ptr::<Platform>)
     }
 
@@ -106,6 +107,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
         self.global
             .mm
             .sys_munmap(UserPtrMut::from_platform_ptr::<Platform>(addr), len)
+            .without_sysv()
     }
 
     /// Handle syscall `mprotect`
