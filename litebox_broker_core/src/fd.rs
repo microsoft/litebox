@@ -14,7 +14,7 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::process::ResourceKind;
 use litebox_broker_protocol::timer::TimerSetting;
-use litebox_platform::buffer::ReadBuffer;
+use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
@@ -520,9 +520,10 @@ impl BrokerProcess {
     pub fn fd_io(
         &self,
         target: FdIoTarget,
-        buffer: &mut impl ReadBuffer,
+        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
         write: bool,
     ) -> Result<FdResponse> {
+        const WORD_SIZE: u32 = u64::BITS / 8;
         let file = {
             let mut table = self.files.0.lock();
             match target {
@@ -530,19 +531,44 @@ impl BrokerProcess {
                 FdIoTarget::Retry(retry) => table.take_retry(retry)?,
             }
         };
-        let expirations = {
+        let len = u32::try_from(buffer.len()).map_err(|_| BrokerError::InvalidArgument)?;
+        let mut transferred = 0;
+        let result = (|| {
             let mut object = file.object.write();
-            let ObjectEntry::Timer(timer) = &mut *object else {
-                return Err(BrokerError::UnsupportedOperation);
-            };
-            if write || buffer.len() < size_of::<u64>() {
-                return Err(BrokerError::InvalidArgument);
+            if write {
+                let event = match &mut *object {
+                    ObjectEntry::Event(event) => event,
+                    ObjectEntry::Timer(_) => return Err(BrokerError::InvalidArgument),
+                    _ => return Err(BrokerError::UnsupportedOperation),
+                };
+                file.require(ObjectRights::WRITE)?;
+                if len == 0 || !len.is_multiple_of(WORD_SIZE) {
+                    return Err(BrokerError::InvalidArgument);
+                }
+                while transferred < len {
+                    let mut word = [0; WORD_SIZE as usize];
+                    buffer.copy_to_slice_at(transferred as usize, &mut word)?;
+                    event.add(u64::from_ne_bytes(word))?;
+                    transferred += WORD_SIZE;
+                }
+            } else {
+                if len < WORD_SIZE {
+                    return Err(BrokerError::InvalidArgument);
+                }
+                file.require(ObjectRights::WAIT)?;
+                let value = match &mut *object {
+                    ObjectEntry::Event(event) => event.consume()?,
+                    ObjectEntry::Timer(timer) => timer.read()?,
+                    _ => return Err(BrokerError::UnsupportedOperation),
+                };
+                drop(object);
+                buffer.copy_from_slice_at(0, &value.to_ne_bytes())?;
+                transferred = WORD_SIZE;
             }
-            file.require(ObjectRights::WAIT)?;
-            timer.read()
-        };
-        match expirations {
-            Err(BrokerError::WouldBlock) => {
+            Ok(())
+        })();
+        let result = match result {
+            Err(BrokerError::WouldBlock) => (|| {
                 let mut table = self.files.0.lock();
                 if table.closed {
                     return Err(BrokerError::PeerClosed);
@@ -554,7 +580,6 @@ impl BrokerProcess {
                     .blocked
                     .try_reserve(1)
                     .map_err(|_| BrokerError::OutOfMemory)?;
-                // XXX: Exhausting retry ids discards any bytes transferred instead of returning them.
                 let retry = table
                     .next_retry
                     .checked_add(1)
@@ -565,13 +590,15 @@ impl BrokerProcess {
                 Ok(FdResponse::WouldBlock {
                     object,
                     retry,
-                    transferred: 0,
+                    transferred,
                 })
-            }
-            result => {
-                buffer.copy_from_slice_at(0, &result?.to_ne_bytes())?;
-                Ok(FdResponse::Io(8))
-            }
+            })(),
+            result => result.map(|()| FdResponse::Io(transferred)),
+        };
+        // Words already applied must be reported even if the rest of the write fails.
+        match result {
+            Err(_) if transferred != 0 => Ok(FdResponse::Io(transferred)),
+            result => result,
         }
     }
 
@@ -582,13 +609,16 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Returns synthesized metadata for a timerfd.
+    /// Returns synthesized metadata for an eventfd or timerfd.
     pub fn fd_stat(&self, fd: u32) -> Result<FileStatus> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-        if !matches!(*file.object.read(), ObjectEntry::Timer(_)) {
+        if !matches!(
+            *file.object.read(),
+            ObjectEntry::Event(_) | ObjectEntry::Timer(_)
+        ) {
             return Err(BrokerError::UnsupportedOperation);
         }
-        // XXX: Assign a real inode identity and ownership to the timerfd.
+        // XXX: Assign real inode identities and ownership to these objects.
         Ok(FileStatus {
             file_type: FileType::AnonymousInode,
             mode: FileMode::RUSR | FileMode::WUSR,

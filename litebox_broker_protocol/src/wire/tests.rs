@@ -5,10 +5,6 @@ use super::*;
 use core::time::Duration;
 
 use crate::error::ErrorCode;
-use crate::event::{
-    AddEventRequest, AddEventResponse, ConsumeEventRequest, CreateEventRequest,
-    CreateEventResponse, EventConsumption,
-};
 use crate::fd::{
     DupTarget, FdCreate, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest, FdResponse,
 };
@@ -25,12 +21,12 @@ use crate::fs::{
     TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::message::{
-    BrokerOperation, BrokerResult, EventRequest, EventResponse, FileRequest, FileResponse,
-    PipeRequest, PipeResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
-    ProcessResponse, ReadinessNotification, ReadinessQueueRequest, ReadinessQueueResponse,
-    SegmentRequest, SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest,
-    SignalResponse, SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
-    UnixSocketRequest, UnixSocketResponse,
+    BrokerOperation, BrokerResult, FileRequest, FileResponse, PipeRequest, PipeResponse,
+    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
+    ReadinessNotification, ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest,
+    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
+    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
+    UnixSocketResponse,
 };
 use crate::pipe::{
     CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
@@ -176,14 +172,14 @@ fn request_codec_round_trips_all_variants() {
             mask: FileOpenFlags::STATUS,
             flags: FileOpenFlags::APPEND,
         }),
-        BrokerOperation::Event(EventRequest::Create(CreateEventRequest::default())),
-        BrokerOperation::Event(EventRequest::Create(CreateEventRequest {
-            initial_count: 7,
-            flags: FileOpenFlags::NONBLOCKING,
-            semaphore: true,
-        })),
-        BrokerOperation::Event(EventRequest::Add(AddEventRequest { handle, value: 3 })),
-        BrokerOperation::Event(EventRequest::Consume(ConsumeEventRequest { handle })),
+        fd(FdOperation::Create {
+            object: FdCreate::Event {
+                initial_count: 7,
+                flags: FileOpenFlags::NONBLOCKING,
+                semaphore: true,
+            },
+            cloexec: false,
+        }),
         fd(FdOperation::Create {
             object: FdCreate::Timer(CreateTimerRequest {
                 flags: FileOpenFlags::NONBLOCKING,
@@ -1203,14 +1199,6 @@ fn response_codec_round_trips_all_variants() {
             flags: FileOpenFlags::PATH
         }),
         BrokerResult::StatusFlagsSet,
-        BrokerResult::Event(EventResponse::Create(CreateEventResponse { handle })),
-        BrokerResult::Event(EventResponse::Add(AddEventResponse {
-            readiness: ReadinessFlags::READ | ReadinessFlags::WRITE
-        })),
-        BrokerResult::Event(EventResponse::Consume(EventConsumption {
-            value: 3,
-            readiness: ReadinessFlags::WRITE
-        })),
         BrokerResult::Fd(FdResponse::Timer(TimerSpec {
             value_ns: 5,
             interval_ns: u64::MAX
@@ -1219,7 +1207,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Fd(FdResponse::WouldBlock {
             object: handle,
             retry: u64::MAX,
-            transferred: 0
+            transferred: 16
         }),
         BrokerResult::Fd(FdResponse::Done),
         BrokerResult::Fd(FdResponse::Status(FileStatusFlags {
@@ -1767,7 +1755,10 @@ fn decode_rejects_malformed_handshake_request_frames() {
     assert_eq!(
         decode_handshake_request(&encode_request(&BrokerRequest {
             request_id: TEST_REQUEST_ID,
-            operation: BrokerOperation::Event(EventRequest::Create(CreateEventRequest::default())),
+            operation: BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::Poll(3),
+            }),
         })),
         Err(WireError::WrongMessagePhase)
     );
@@ -1810,9 +1801,20 @@ fn decode_rejects_malformed_request_frames() {
     );
     let mut invalid_semaphore_flag = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Event(EventRequest::Create(CreateEventRequest::default())),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::Event {
+                    initial_count: 0,
+                    flags: FileOpenFlags::NONE,
+                    semaphore: false,
+                },
+                cloexec: false,
+            },
+        }),
     });
-    *invalid_semaphore_flag.last_mut().unwrap() = 0xff;
+    let semaphore = invalid_semaphore_flag.len() - 2;
+    invalid_semaphore_flag[semaphore] = 0xff;
     assert_eq!(
         decode_request(&invalid_semaphore_flag),
         Err(WireError::InvalidTag)
@@ -2096,7 +2098,10 @@ fn decode_rejects_malformed_request_frames() {
     );
     let mut frame = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Event(EventRequest::Create(CreateEventRequest::default())),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Poll(3),
+        }),
     });
     frame.push(0xff);
     assert_eq!(decode_request(&frame), Err(WireError::TrailingBytes));
@@ -2501,7 +2506,7 @@ fn decode_rejects_malformed_socket_request_frames() {
 fn decode_rejects_malformed_socket_response_frames() {
     let mut unknown_response = Vec::from([1]);
     unknown_response.extend_from_slice(&TEST_REQUEST_ID.0.to_le_bytes());
-    unknown_response.extend_from_slice(&[7, 0xff]);
+    unknown_response.extend_from_slice(&[6, 0xff]);
     assert_eq!(
         decode_response(&unknown_response),
         Err(WireError::InvalidTag)
@@ -2636,9 +2641,7 @@ fn decode_rejects_malformed_handshake_response_frames() {
     assert_eq!(
         decode_handshake_response(&encode_response(&BrokerResponse {
             request_id: TEST_REQUEST_ID,
-            result: BrokerResult::Event(EventResponse::Create(CreateEventResponse {
-                handle: ObjectHandle(13)
-            })),
+            result: BrokerResult::Fd(FdResponse::Done),
         })),
         Err(WireError::WrongMessagePhase)
     );
@@ -2929,9 +2932,9 @@ fn decode_rejects_malformed_response_frames() {
 
     let mut frame = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Event(EventResponse::Add(AddEventResponse {
-            readiness: ReadinessFlags::READ | ReadinessFlags::WRITE,
-        })),
+        result: BrokerResult::Fd(FdResponse::Readiness(
+            ReadinessFlags::READ | ReadinessFlags::WRITE,
+        )),
     });
     frame.push(0xff);
     assert_eq!(decode_response(&frame), Err(WireError::TrailingBytes));

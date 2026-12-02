@@ -31,7 +31,6 @@ use litebox_broker_core::{
     BrokerError, BrokerProcess, CallerCredential, ChildImage, ProcessImage, ProcessKey,
 };
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::event::{AddEventResponse, CreateEventResponse};
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
     HandleFileStatusRequest, IsTerminalFileRequest, LockFileRequest, MAX_FILE_TRANSFER_SIZE,
@@ -43,12 +42,12 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
-    EventRequest, EventResponse, FileRequest, FileResponse, PipeRequest, PipeResponse,
-    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
-    ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest, SegmentResponse,
-    SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest,
-    SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse,
-    VsockSocketRequest, VsockSocketResponse,
+    FileRequest, FileResponse, PipeRequest, PipeResponse, ProcessGroupRequest,
+    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessQueueRequest,
+    ReadinessQueueResponse, SegmentRequest, SegmentResponse, SharedFutexRequest,
+    SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest, SocketResponse,
+    ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse, VsockSocketRequest,
+    VsockSocketResponse,
 };
 use litebox_broker_protocol::pipe::{
     CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE, ReadPipeResponse, WritePipeResponse,
@@ -521,9 +520,6 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::Process(request) => {
             handle_process_request(process, request, shared_buffers, readiness_sink)
                 .map(BrokerResult::Process)
-        }
-        BrokerOperation::Event(request) => {
-            handle_event_request(process, request).map(BrokerResult::Event)
         }
         BrokerOperation::Pipe(request) => {
             handle_pipe_request(process, request, shared_buffers).map(BrokerResult::Pipe)
@@ -2157,32 +2153,6 @@ fn read_unix_socket_address<Memory: SharedMemory>(
     Ok(UnixSocketAddress::decode(&encoded).map_err(|_| UnixSocketError::InvalidArgument))
 }
 
-fn handle_event_request(
-    process: &BrokerProcess,
-    request: EventRequest,
-) -> RequestResult<EventResponse> {
-    match request {
-        EventRequest::Create(request) => litebox_broker_core::event::create_with_mode(
-            process,
-            request.initial_count,
-            request.flags,
-            request.semaphore,
-        )
-        .map(|handle| EventResponse::Create(CreateEventResponse { handle }))
-        .map_err(RequestFailure::from),
-        EventRequest::Add(request) => {
-            litebox_broker_core::event::add(process, request.handle, request.value)
-                .map(|readiness| EventResponse::Add(AddEventResponse { readiness }))
-                .map_err(RequestFailure::from)
-        }
-        EventRequest::Consume(request) => {
-            litebox_broker_core::event::consume(process, request.handle)
-                .map(EventResponse::Consume)
-                .map_err(RequestFailure::from)
-        }
-    }
-}
-
 /// Handles a keyed shared segment request.
 fn handle_segment_request(
     process: &BrokerProcess,
@@ -2424,9 +2394,7 @@ mod tests {
     };
     use litebox_broker_core::{ObjectRights, PolicyEngine, SocketPolicy, VsockPolicy};
     use litebox_broker_protocol::ObjectKind;
-    use litebox_broker_protocol::event::{
-        AddEventRequest, ConsumeEventRequest, CreateEventRequest,
-    };
+    use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags, FileTimeUpdate,
         FileTimestamp, FileTimestamps, FileType, FileUser, OpenFileRequest, ReadDirectoryRequest,
@@ -2842,7 +2810,7 @@ mod tests {
         test_channel_rejects_active_request_before_negotiation(&broker);
         test_channel_rejects_handshake_request_after_negotiation(&broker);
         test_channel_returns_channel_error_when_response_send_fails(&broker);
-        test_channel_returns_event_readiness_in_control_responses(&broker);
+        active_requests_retry_partial_eventfd_writes(&broker);
         test_channel_continues_after_recoverable_request_failure(&broker);
         test_channel_aborts_on_stale_shared_buffer_request(&broker);
         test_channel_aborts_without_response_on_shared_memory_failure(&broker);
@@ -3537,22 +3505,14 @@ mod tests {
         else {
             panic!("unexpected create response: {response:?}");
         };
-        let response = handle_test_request(
-            &process,
-            BrokerOperation::Event(EventRequest::Create(CreateEventRequest {
-                initial_count: 1,
-                ..CreateEventRequest::default()
-            })),
-        );
-        let BrokerResult::Event(EventResponse::Create(CreateEventResponse { handle: event })) =
-            response
-        else {
+        let response = handle_test_request(&process, create_eventfd_operation(1));
+        let BrokerResult::Fd(FdResponse::Installed { first: event, .. }) = response else {
             panic!("unexpected create response: {response:?}");
         };
         let add = BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Add(
             AddReadinessQueueEntryRequest {
                 queue,
-                target: event,
+                target: event.handle,
                 key: 0,
                 interest: ReadinessQueueInterest {
                     readiness: ReadinessFlags::READ,
@@ -3621,7 +3581,7 @@ mod tests {
         }
 
         process.close_object_reference(queue).unwrap();
-        process.close_object_reference(event).unwrap();
+        process.close_fd(event.number).unwrap();
     }
 
     fn active_request_queries_file_terminal(broker: &TestBroker) {
@@ -3794,9 +3754,7 @@ mod tests {
                 protocol_version: BROKER_PROTOCOL_VERSION,
             }))]),
             std::vec::Vec::from([
-                Ok(HostReceive::Message(BrokerOperation::Event(
-                    EventRequest::Create(CreateEventRequest::default()),
-                ))),
+                Ok(HostReceive::Message(create_eventfd_operation(0))),
                 Ok(HostReceive::PeerClosed),
             ]),
         );
@@ -3815,7 +3773,7 @@ mod tests {
             }
         );
         let handle = match &channel.results[0] {
-            BrokerResult::Event(EventResponse::Create(response)) => response.handle,
+            BrokerResult::Fd(FdResponse::Installed { first, .. }) => first.handle,
             response => panic!("unexpected response: {response:?}"),
         };
         assert_ne!(handle.0, 0);
@@ -3927,9 +3885,7 @@ mod tests {
             std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
             }))]),
-            std::vec::Vec::from([Ok(HostReceive::Message(BrokerOperation::Event(
-                EventRequest::Create(CreateEventRequest::default()),
-            )))]),
+            std::vec::Vec::from([Ok(HostReceive::Message(create_eventfd_operation(0)))]),
         );
         channel.response_send_error = true;
         match serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())) {
@@ -3940,40 +3896,57 @@ mod tests {
         assert_eq!(channel.results, []);
     }
 
-    fn test_channel_returns_event_readiness_in_control_responses(broker: &TestBroker) {
-        let mut channel = FakeHostControlChannel::new(
-            std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
-                protocol_version: BROKER_PROTOCOL_VERSION,
-            }))]),
-            std::vec::Vec::from([Ok(HostReceive::Message(BrokerOperation::Event(
-                EventRequest::Create(CreateEventRequest {
-                    initial_count: 1,
-                    flags: FileOpenFlags::NONE,
-                    semaphore: true,
-                }),
-            )))]),
-        );
-        channel.enqueue_readiness_requests_after_create = true;
+    fn active_requests_retry_partial_eventfd_writes(broker: &TestBroker) {
+        let process = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let buffers = test_shared_buffers();
+        let readiness = test_readiness_sink();
+        let request =
+            |operation| handle_request(&process, operation, &buffers, &readiness).unwrap();
+        let BrokerResult::Fd(FdResponse::Installed { first, .. }) =
+            request(create_eventfd_operation(0))
+        else {
+            panic!("eventfd creation failed");
+        };
+        let fd = FdIoTarget::Number(first.number);
+        let io = |file, length, write| {
+            request(BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::Io {
+                    file,
+                    buffer: single_slot_sequence(0, length),
+                    write,
+                },
+            }))
+        };
+        let words = [u64::MAX - 2, 1, 3];
+        let bytes: Vec<_> = words.into_iter().flat_map(u64::to_ne_bytes).collect();
+        buffers.write(SharedBufferSlotIndex(0), &bytes).unwrap();
+        let BrokerResult::Fd(FdResponse::WouldBlock {
+            object,
+            retry,
+            transferred,
+        }) = io(fd, 24, true)
+        else {
+            panic!("eventfd write did not block");
+        };
+        assert_eq!((object, transferred), (first.handle, 16));
+        let read = || {
+            assert_eq!(io(fd, 8, false), BrokerResult::Fd(FdResponse::Io(8)));
+            let mut word = [0; 8];
+            buffers.read(SharedBufferSlotIndex(0), &mut word).unwrap();
+            u64::from_ne_bytes(word)
+        };
+        assert_eq!(read(), u64::MAX - 1);
+        buffers
+            .write(SharedBufferSlotIndex(0), &bytes[16..])
+            .unwrap();
         assert_eq!(
-            serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
-            ConnectionTermination::PeerClosed
+            io(FdIoTarget::Retry(retry), 8, true),
+            BrokerResult::Fd(FdResponse::Io(8))
         );
-        assert_eq!(
-            &channel.results[1..],
-            [
-                BrokerResult::Event(EventResponse::Add(AddEventResponse {
-                    readiness: litebox_broker_protocol::readiness::ReadinessFlags::READ
-                        | litebox_broker_protocol::readiness::ReadinessFlags::WRITE,
-                })),
-                BrokerResult::Event(EventResponse::Consume(
-                    litebox_broker_protocol::event::ConsumeEventResponse {
-                        value: 1,
-                        readiness: litebox_broker_protocol::readiness::ReadinessFlags::READ
-                            | litebox_broker_protocol::readiness::ReadinessFlags::WRITE,
-                    }
-                )),
-            ]
-        );
+        assert_eq!(read(), 3);
     }
 
     fn test_channel_continues_after_recoverable_request_failure(broker: &TestBroker) {
@@ -3988,9 +3961,7 @@ mod tests {
                         buffer: single_slot_sequence(0, 1),
                     }),
                 ))),
-                Ok(HostReceive::Message(BrokerOperation::Event(
-                    EventRequest::Create(CreateEventRequest::default()),
-                ))),
+                Ok(HostReceive::Message(create_eventfd_operation(0))),
                 Ok(HostReceive::PeerClosed),
             ]),
         );
@@ -4004,7 +3975,7 @@ mod tests {
         );
         assert!(matches!(
             channel.results[1],
-            BrokerResult::Event(EventResponse::Create(_))
+            BrokerResult::Fd(FdResponse::Installed { .. })
         ));
         assert_eq!(channel.response_ids, [RequestId(0), RequestId(1)]);
     }
@@ -4099,14 +4070,9 @@ mod tests {
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let response = handle_test_request(
-            &process,
-            BrokerOperation::Event(EventRequest::Create(CreateEventRequest::default())),
-        );
-        let BrokerResult::Event(EventResponse::Create(response)) = response else {
-            panic!("unexpected create response: {response:?}");
-        };
-        let handle = response.handle;
+        let handle =
+            litebox_broker_core::event::create_with_mode(&process, 0, FileOpenFlags::NONE, false)
+                .unwrap();
 
         assert_eq!(
             handle_test_request(&process, BrokerOperation::CloseObject(handle)),
@@ -5184,10 +5150,24 @@ mod tests {
         }
     }
 
+    fn create_eventfd_operation(initial_count: u64) -> BrokerOperation {
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::Event {
+                    initial_count,
+                    flags: FileOpenFlags::NONE,
+                    semaphore: false,
+                },
+                cloexec: false,
+            },
+        })
+    }
+
     fn event_create_request(request_id: u64) -> BrokerRequest {
         BrokerRequest {
             request_id: RequestId(request_id),
-            operation: BrokerOperation::Event(EventRequest::Create(CreateEventRequest::default())),
+            operation: create_eventfd_operation(0),
         }
     }
 
@@ -5419,7 +5399,6 @@ mod tests {
         response_ids: std::vec::Vec<RequestId>,
         next_request_id: u64,
         request_id_step: u64,
-        enqueue_readiness_requests_after_create: bool,
         enqueue_write_request_after_pipe_create: bool,
         response_send_error: bool,
     }
@@ -5439,7 +5418,6 @@ mod tests {
                 response_ids: std::vec::Vec::new(),
                 next_request_id: 0,
                 request_id_step: 1,
-                enqueue_readiness_requests_after_create: false,
                 enqueue_write_request_after_pipe_create: false,
                 response_send_error: false,
             }
@@ -5498,24 +5476,6 @@ mod tests {
                 return Err(());
             }
             let result = &response.result;
-            if self.enqueue_readiness_requests_after_create
-                && let BrokerResult::Event(EventResponse::Create(response)) = result
-            {
-                self.operations
-                    .push(Ok(HostReceive::Message(BrokerOperation::Event(
-                        EventRequest::Add(AddEventRequest {
-                            handle: response.handle,
-                            value: 1,
-                        }),
-                    ))));
-                self.operations
-                    .push(Ok(HostReceive::Message(BrokerOperation::Event(
-                        EventRequest::Consume(ConsumeEventRequest {
-                            handle: response.handle,
-                        }),
-                    ))));
-                self.operations.push(Ok(HostReceive::PeerClosed));
-            }
             if self.enqueue_write_request_after_pipe_create
                 && let BrokerResult::Pipe(PipeResponse::Create(response)) = result
             {

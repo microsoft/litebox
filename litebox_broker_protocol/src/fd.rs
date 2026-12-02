@@ -5,7 +5,6 @@
 
 use core::net::SocketAddrV4;
 
-use crate::event::CreateEventRequest;
 use crate::fs::{FileError, FileOpenFlags, FileStatus, FileStatusFlags, OpenFileRequest};
 use crate::pipe::CreatePipeRequest;
 use crate::process::OpenProcessHandleRequest;
@@ -107,7 +106,8 @@ wire_enum! {
         AcceptInet(AcceptSocketRequest),
         AcceptUnix { request: AcceptUnixSocketRequest, kind: SocketType, name: Option<SharedBufferSequence> },
         AcceptVsock { handle: ObjectHandle, flags: FileOpenFlags },
-        Event(CreateEventRequest),
+        /// An eventfd; semaphore mode consumes one credit per read instead of the full count.
+        Event { initial_count: u64, flags: FileOpenFlags, semaphore: bool },
         Timer(CreateTimerRequest),
         Epoll,
         Pidfd(OpenProcessHandleRequest),
@@ -139,6 +139,9 @@ wire_enum! {
         SetCloexec { fd: u32, cloexec: bool },
         List(SharedBufferSequence),
         Exec(Option<SharedBufferSequence>),
+        /// Counter reads return one native-endian u64. Eventfd writes contain one native-endian
+        /// u64 per staged iovec (one for `write`), applied in order. If a word blocks, the
+        /// `WouldBlock` reply counts the bytes already applied; retry with only the remaining words.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool },
         CancelIo(u64),
         Stat(u32),

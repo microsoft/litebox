@@ -1110,12 +1110,16 @@ fn exec_commit_sweeps_cloexec_and_keeps_sparse_descriptors() {
             task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD),
             Err(Errno::EBADF)
         );
-        assert!(matches!(task.typed_fd(fd.cast_signed()), Err(Errno::EBADF)));
+        assert!(matches!(task.fd(fd.cast_signed()), Err(Errno::EBADF)));
     }
     for fd in [eventfd, epoll, high.cast_unsigned()] {
         assert_eq!(task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD), Ok(0));
-        assert!(task.typed_fd(fd.cast_signed()).is_ok());
+        assert!(task.fd(fd.cast_signed()).is_ok());
     }
+    assert!(matches!(
+        task.fd(eventfd.cast_signed()),
+        Ok(super::fd_cache::Fd::Broker(_))
+    ));
 }
 
 #[test]

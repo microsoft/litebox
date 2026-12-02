@@ -2,10 +2,6 @@
 // Licensed under the MIT license.
 
 use crate::error::ErrorCode;
-use crate::event::{
-    AddEventRequest, AddEventResponse, ConsumeEventRequest, ConsumeEventResponse,
-    CreateEventRequest, CreateEventResponse,
-};
 use crate::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
@@ -98,8 +94,6 @@ wire_enum! {
         GetStatusFlags(ObjectHandle),
         /// Change status flags of a broker-owned object.
         SetStatusFlags(SetStatusFlagsRequest),
-        /// Event object request family.
-        Event(EventRequest),
         /// Pipe object request family.
         Pipe(PipeRequest),
         /// Socket object request family.
@@ -223,7 +217,6 @@ impl BrokerOperation {
             | Self::CheckReadiness(_)
             | Self::GetStatusFlags(_)
             | Self::SetStatusFlags(_)
-            | Self::Event(_)
             | Self::ProcessGroup(_)
             | Self::ReadClocks
             | Self::Signal(_)
@@ -349,19 +342,6 @@ wire_enum! {
         },
         /// Handshake failed with an ABI-neutral broker error.
         Error(ErrorCode),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned event object request.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum EventRequest {
-        /// Create a broker-owned event object.
-        Create(CreateEventRequest),
-        /// Add readiness credits to an event.
-        Add(AddEventRequest),
-        /// Consume readiness credits from an event.
-        Consume(ConsumeEventRequest),
     }
 }
 
@@ -709,8 +689,6 @@ wire_enum! {
         StatusFlags(FileStatusFlags),
         /// Status flags of a broker-owned object were changed.
         StatusFlagsSet,
-        /// Event object response family.
-        Event(EventResponse),
         /// Pipe object response family.
         Pipe(PipeResponse),
         /// Socket object response family.
@@ -752,19 +730,6 @@ wire_struct! {
         pub request_id: RequestId,
         /// Result of the requested broker operation.
         pub result: BrokerResult,
-    }
-}
-
-wire_enum! {
-    /// Broker-owned event object response.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum EventResponse {
-        /// Create operation response.
-        Create(CreateEventResponse),
-        /// Add operation response.
-        Add(AddEventResponse),
-        /// Consume operation response.
-        Consume(ConsumeEventResponse),
     }
 }
 

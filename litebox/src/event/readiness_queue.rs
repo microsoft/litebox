@@ -26,8 +26,8 @@ use crate::{
         readiness_events,
     },
     event::{
-        Events, IOPollable, counter::EventCounter, observer::Observer, polling::Pollee,
-        polling::TryOpError, wait::WaitContext,
+        Events, IOPollable, observer::Observer, polling::Pollee, polling::TryOpError,
+        wait::WaitContext,
     },
     fs::{File, errors::StatusFlagsError},
     inet_socket::InetSocket,
@@ -74,8 +74,6 @@ pub enum ReadinessTarget<'a, Platform: RawSyncPrimitivesProvider + TimeProvider>
     InetSocket(&'a InetSocket<Platform>),
     /// A vsock socket.
     VsockSocket(&'a VsockSocket<Platform>),
-    /// An event counter.
-    EventCounter(&'a EventCounter<Platform>),
     /// A broker object installed in the fd table with no typed shim view.
     Installed(ObjectHandle),
     /// A process.
@@ -285,7 +283,6 @@ fn with_target_handle<Platform: RawSyncPrimitivesProvider + TimeProvider>(
         ReadinessTarget::UnixSocket(socket) => request(socket.handle()),
         ReadinessTarget::InetSocket(socket) => request(socket.handle()),
         ReadinessTarget::VsockSocket(socket) => request(socket.handle()),
-        ReadinessTarget::EventCounter(counter) => request(counter.handle()),
         ReadinessTarget::Installed(handle) => request(*handle),
         ReadinessTarget::Process(process) => request(process.handle()),
     };
