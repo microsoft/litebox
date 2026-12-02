@@ -1952,9 +1952,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         // Dropping the pending child on failure discards it, releasing any attachments it
         // inherited, so a child with attachments starts natively or not at all.
-        //
-        // The broker counts the attachments this address space has: `shmat` and `shmdt` change
-        // them before they return, and the other threads paused only where none is in a call.
         let child = self.allocate_child_process(relation, inherit_segments)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");

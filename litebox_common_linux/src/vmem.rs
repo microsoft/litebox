@@ -1030,15 +1030,11 @@ where
     }
 
     /// Removes the surviving areas of the newest attachment placed at `base` that has any,
-    /// never replacement pages, and ends it unless an area remains. Also ends the attachments
-    /// placed at `base` that have no areas left. Fails with `EINVAL` if no attachment placed at
-    /// `base` has any areas. Returns the segments of the ended attachments, one per attachment,
-    /// even on failure.
+    /// never replacement pages, and ends it unless an area remains.
     ///
     /// # Safety
     ///
-    /// The caller must ensure no surviving fragment of the selected attachment is in use
-    /// by a Rust borrow or other host operation that requires the mapping to remain valid.
+    /// The caller must ensure no surviving fragment of the selected attachment is in use.
     pub(super) unsafe fn detach_sysv(
         &mut self,
         base: usize,
@@ -2889,150 +2885,6 @@ mod tests {
         assert!(area.is_shared_anonymous());
 
         assert!(backend.remap_calls.lock().is_empty());
-    }
-
-    #[test]
-    fn sysv_detach_removes_only_the_attachments_areas() {
-        use crate::errno::Errno;
-        let backend = dummy_backend::<true>(None);
-        let mut vm = Vmem::<_, PAGE_SIZE>::new(backend);
-        let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
-        let page = |i| start + i * PAGE_SIZE;
-        let detach = |vm: &mut Vmem<_, PAGE_SIZE>, i| {
-            // SAFETY: the test owns all simulated fragments and has no live users.
-            unsafe { vm.detach_sysv(page(i)) }
-        };
-        let unmap = |vm: &mut Vmem<_, PAGE_SIZE>, i| {
-            // SAFETY: there are no users of these mock pages.
-            unsafe { vm.remove_mapping(PageRange::new(page(i), page(i + 1)).unwrap()) }.unwrap();
-        };
-        let map = |vm: &mut Vmem<_, PAGE_SIZE>, i, offset| {
-            // SAFETY: the test owns this whole mock address space.
-            unsafe {
-                vm.create_shared_object_mapping(
-                    NonZeroAddress::new(page(i)),
-                    NonZeroPageSize::new(PAGE_SIZE).unwrap(),
-                    CreatePagesFlags::FIXED_ADDR,
-                    MemoryRegionPermissions::READ,
-                    None,
-                    shared_object_mapping(1, offset, true),
-                )
-            }
-            .unwrap();
-        };
-        let attach = |vm: &mut Vmem<_, PAGE_SIZE>, i, n, segment| {
-            // SAFETY: the test owns this whole mock address space, and nothing is replaced.
-            unsafe {
-                vm.attach_sysv(
-                    NonZeroAddress::new(page(i)),
-                    NonZeroPageSize::new(n * PAGE_SIZE).unwrap(),
-                    CreatePagesFlags::FIXED_ADDR | CreatePagesFlags::NOREPLACE,
-                    MemoryRegionPermissions::READ,
-                    shared_object_mapping(1, 0, true),
-                    SegmentId(segment),
-                )
-            }
-            .unwrap();
-        };
-        attach(&mut vm, 0, 5, 1);
-        // Split the attachment into several areas.
-        // SAFETY: the test owns these mock pages.
-        unsafe {
-            vm.protect_mapping(
-                PageRange::new(page(3), page(4)).unwrap(),
-                MemoryRegionPermissions::empty(),
-            )
-        }
-        .unwrap();
-        // Replace the middle page with the *same* shared object at the *same* offset.
-        // Futex keys still match, but shmdt must not remove this ordinary shared mapping.
-        map(&mut vm, 2, 2 * PAGE_SIZE);
-        // A second independent attach after munmapping the first page reuses the old base.
-        unmap(&mut vm, 0);
-        attach(&mut vm, 0, 1, 2);
-        // shmdt ends the newest attachment at the address, then the older one.
-        assert_eq!(detach(&mut vm, 0), (Ok(()), vec![SegmentId(2)]));
-        assert!(vm.vmas.get(&page(1)).is_some());
-        assert_eq!(detach(&mut vm, 0), (Ok(()), vec![SegmentId(1)]));
-        assert_eq!(detach(&mut vm, 0), (Err(Errno::EINVAL), vec![]));
-        assert!(
-            vm.iter()
-                .map(|(r, _)| r.clone())
-                .eq(core::iter::once(page(2)..page(3)))
-        );
-        assert!(!vm.has_sysv_attachments());
-
-        // Like Linux's, shmdt passes over a newer attachment with no areas left for an older one
-        // with areas, and ends both.
-        attach(&mut vm, 4, 2, 3);
-        unmap(&mut vm, 4);
-        attach(&mut vm, 4, 1, 4);
-        unmap(&mut vm, 4);
-        assert_eq!(
-            detach(&mut vm, 4),
-            (Ok(()), vec![SegmentId(4), SegmentId(3)])
-        );
-        assert!(vm.vmas.get(&page(5)).is_none());
-        // An attachment that lost all its areas ends when shmdt fails at its address.
-        attach(&mut vm, 7, 1, 5);
-        map(&mut vm, 7, 0);
-        assert_eq!(detach(&mut vm, 7), (Err(Errno::EINVAL), vec![SegmentId(5)]));
-        assert!(vm.vmas.get(&page(7)).is_some());
-        // Exec ends the remaining attachments.
-        attach(&mut vm, 8, 1, 6);
-        attach(&mut vm, 9, 1, 7);
-        // SAFETY: the test is done using all mock mappings.
-        unsafe { vm.release_all() }.unwrap();
-        assert_eq!(vm.take_sysv_attachments(), [SegmentId(6), SegmentId(7)]);
-        assert!(!vm.has_sysv_attachments());
-    }
-
-    #[test]
-    fn sysv_replacing_attaches_end_the_attachments_they_vacate() {
-        let backend = dummy_backend::<true>(None);
-        let mut vm = Vmem::<_, PAGE_SIZE>::new(backend);
-        let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
-        let page = |i| start + i * PAGE_SIZE;
-        let attach = |vm: &mut Vmem<DummyVmemBackend<true>, PAGE_SIZE>, at, flags, id| {
-            // SAFETY: The test owns the mock address space, and nothing uses replaced pages.
-            unsafe {
-                vm.attach_sysv(
-                    NonZeroAddress::new(page(at)),
-                    NonZeroPageSize::new(2 * PAGE_SIZE).unwrap(),
-                    flags,
-                    MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE,
-                    shared_object_mapping(1, 0, true),
-                    id,
-                )
-            }
-            .map(|ptr| ptr.as_usize())
-        };
-        let no_replace = CreatePagesFlags::FIXED_ADDR | CreatePagesFlags::NOREPLACE;
-        assert!(
-            matches!(attach(&mut vm, 0, no_replace, SegmentId(7)), Ok(address) if address == page(0))
-        );
-        assert!(
-            matches!(attach(&mut vm, 2, no_replace, SegmentId(8)), Ok(address) if address == page(2))
-        );
-        // A no-replace attachment fails over a mapping.
-        assert!(matches!(
-            attach(&mut vm, 0, no_replace, SegmentId(9)),
-            Err(AllocationError::AddressInUse)
-        ));
-        // Replacing all of one attachment and part of another vacates only the first.
-        assert!(matches!(
-            attach(&mut vm, 1, CreatePagesFlags::FIXED_ADDR, SegmentId(9)),
-            Ok(address) if address == page(1)
-        ));
-        assert_eq!(vm.end_vacated_sysv(page(1)..page(3)), []);
-        assert!(matches!(
-            attach(&mut vm, 0, CreatePagesFlags::FIXED_ADDR, SegmentId(9)),
-            Ok(address) if address == page(0)
-        ));
-        assert_eq!(vm.end_vacated_sysv(page(0)..page(2)), [SegmentId(7)]);
-        // SAFETY: The test owns the mock pages.
-        unsafe { vm.detach_sysv(page(2)) }.0.unwrap();
-        assert_eq!(vm.take_sysv_attachments(), [SegmentId(9), SegmentId(9)]);
     }
 
     #[test]

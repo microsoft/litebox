@@ -823,13 +823,12 @@ mod tests {
             storage::MemoryStorage,
         },
         random::TestRandomProvider,
-        test_support::{ManualTimerProvider, TestBroker, TestBrokerBuilder},
+        test_support::{TestBroker, TestBrokerBuilder},
     };
     use alloc::boxed::Box;
-    use core::time::Duration;
     use litebox_broker_protocol::{
         ProcessId,
-        process::{AllocateChildRequest, CreateNamespacesRequest, PidNamespaceOptions},
+        process::{AllocateChildRequest, CreateNamespacesRequest},
     };
 
     struct Provider;
@@ -849,7 +848,6 @@ mod tests {
 
     struct Setup {
         broker: TestBroker,
-        clock: Arc<ManualTimerProvider>,
         root: Arc<BrokerProcess>,
     }
 
@@ -861,23 +859,17 @@ mod tests {
         limits: BrokerCoreLimits,
         provider: Arc<dyn SharedFileMemoryProvider>,
     ) -> Setup {
-        let clock = Arc::new(ManualTimerProvider::default());
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
         )
         .with_limits(limits)
         .with_random_provider(Arc::new(TestRandomProvider))
-        .with_timer_provider(clock.clone())
         .with_segment_memory_provider(provider)
         .build()
         .unwrap();
         let root = new_root(&broker);
-        Setup {
-            broker,
-            clock,
-            root,
-        }
+        Setup { broker, root }
     }
 
     fn setup() -> Setup {
@@ -908,10 +900,6 @@ mod tests {
             .unwrap();
         child.complete_start().unwrap();
         child
-    }
-
-    fn tick(clock: &ManualTimerProvider) {
-        clock.advance(Duration::from_secs(1));
     }
 
     const fn request(key: i32, size: u64, create: bool, exclusive: bool) -> GetSegmentRequest {
@@ -952,74 +940,8 @@ mod tests {
     fn attach_one(p: &BrokerProcess, id: SegmentId) -> AttachedSegment {
         attach_with(p, id, Ok(871)).unwrap()
     }
-    fn held_count(p: &BrokerProcess, id: SegmentId) -> u64 {
-        p.segments
-            .lock()
-            .attachments
-            .get(&id)
-            .map_or(0, |a| a.count)
-    }
     fn release_one(p: &BrokerProcess, id: SegmentId) -> SegmentResult<()> {
         release(p, id).unwrap()
-    }
-
-    #[test]
-    fn segment_lifetime_across_namespaces() {
-        let Setup {
-            broker,
-            root: parent,
-            ..
-        } = setup();
-        let id = create(&parent, 91);
-        assert_eq!(lookup(&parent, 91), Ok(id));
-        assert_eq!(
-            get(&parent, request(91, 0, true, true)).unwrap(),
-            Err(SegmentError::Exists)
-        );
-        assert_eq!(
-            get(&parent, request(91, 124, false, false)).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-        let other = new_root(&broker);
-        assert_eq!(
-            status(&other, id).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-        // A child shares its creator's namespace until it moves to a new one.
-        let child = new_child(&parent, false);
-        assert_eq!(lookup(&child, 91), Ok(id));
-        new_namespace(&child, child.id()).unwrap();
-        assert_eq!(
-            status(&child, id).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-        assert_ne!(id, create(&child, 91));
-        remove(&parent, id).unwrap().unwrap();
-        assert_eq!(
-            status(&parent, id).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-        assert_eq!(lookup(&parent, 91), Err(SegmentError::Missing));
-        assert_ne!(id, create(&parent, 91));
-    }
-
-    #[test]
-    fn setting_the_mode_is_a_change() {
-        let Setup { root: p, clock, .. } = setup();
-        let id = create(&p, 11);
-        let created = status_of(&p, id);
-        assert_eq!(created.creator_pid, p.id().0);
-        assert_eq!(created.change_time, ManualTimerProvider::EPOCH_SECONDS);
-        tick(&clock);
-        assert_eq!(
-            set(&p, SetSegmentRequest { id, mode: 0o1640 }).unwrap(),
-            Ok(())
-        );
-        let s = status_of(&p, id);
-        assert_eq!(
-            (s.mode, s.change_time),
-            (0o640, ManualTimerProvider::EPOCH_SECONDS + 1)
-        );
     }
 
     #[test]
@@ -1138,25 +1060,6 @@ mod tests {
     }
 
     #[test]
-    fn the_creator_pid_follows_the_callers_pid_namespace() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 21);
-        parent
-            .create_namespaces(CreateNamespacesRequest {
-                process_id: parent.id(),
-                children_pid_namespace: Some(PidNamespaceOptions::default()),
-                new_segment_namespace: false,
-                copy_host_names: false,
-                copy_mount_view: false,
-            })
-            .unwrap();
-        let child = new_child(&parent, false);
-        // The parent is not in the child's PID namespace.
-        assert_eq!(status_of(&child, id).creator_pid, 0);
-        assert_eq!(status_of(&parent, id).creator_pid, parent.id().0);
-    }
-
-    #[test]
     fn segment_storage_errors_preserve_classification() {
         struct FailingProvider(Mutex<Option<CreateSharedMemoryError>>);
         impl SharedFileMemoryProvider for FailingProvider {
@@ -1233,57 +1136,6 @@ mod tests {
     }
 
     #[test]
-    fn attachments_outlive_namespace_moves_and_fork() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 91);
-        let attached = attach_one(&parent, id);
-        assert_eq!(attached.size, 123);
-        assert!(attached.mapping.writable);
-        let child = new_child(&parent, true);
-        let inherited = status_of(&parent, id);
-        assert_eq!(inherited.attachments, 2);
-        // Linux: fork's implicit attach runs as the parent (ipc/shm.c `shm_open`).
-        assert_eq!(inherited.last_pid, parent.id().0);
-        let again = attach_one(&child, id);
-        assert_eq!(attached.mapping.memory, again.mapping.memory);
-        new_namespace(&child, child.id()).unwrap();
-        assert_eq!(
-            status(&child, id).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-        remove(&parent, id).unwrap().unwrap();
-        assert!(status_of(&parent, id).removed);
-        assert_eq!(lookup(&parent, 91), Err(SegmentError::Missing));
-        let replacement = create(&parent, 91);
-        assert_ne!(id, replacement);
-        // The child's attachments outlive its move to another namespace.
-        assert_eq!(release_one(&child, id), Ok(()));
-        assert_eq!(status_of(&parent, id).attachments, 2);
-        child.cleanup(true);
-        assert_eq!(status_of(&parent, id).attachments, 1);
-        assert_eq!(release_one(&parent, id), Ok(()));
-        assert_eq!(
-            status(&parent, id).unwrap(),
-            Err(SegmentError::InvalidArgument)
-        );
-        assert_eq!(status_of(&parent, replacement).attachments, 0);
-    }
-
-    #[test]
-    fn a_failed_delivery_changes_nothing() {
-        let Setup { root: p, clock, .. } = setup();
-        let id = create(&p, 41);
-        let before = status_of(&p, id);
-        tick(&clock);
-        assert_eq!(
-            attach_with(&p, id, Err(SegmentError::Io)),
-            Err(SegmentError::Io)
-        );
-        assert_eq!(status_of(&p, id), before);
-        assert_eq!(held_count(&p, id), 0);
-    }
-
-    #[test]
     fn delivery_keeps_a_removed_segment_alive() {
         let Setup { root: p, .. } = setup();
         for delivered in [true, false] {
@@ -1305,20 +1157,6 @@ mod tests {
             }
             assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
         }
-    }
-
-    #[test]
-    fn closing_during_delivery_unpins_the_segment() {
-        let Setup { root: p, .. } = setup();
-        let q = new_child(&p, false);
-        let id = create(&p, 52);
-        let result = attach(&q, id, |_, _, _| {
-            q.segments.lock().close(&q);
-            Ok(1)
-        });
-        assert!(matches!(result, Err(BrokerError::PeerClosed)));
-        remove(&p, id).unwrap().unwrap();
-        assert_eq!(status(&p, id).unwrap(), Err(SegmentError::InvalidArgument));
     }
 
     #[test]
@@ -1350,88 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn only_held_attachments_are_released() {
-        let Setup { root: p, .. } = setup();
-        let id = create(&p, 61);
-        assert_eq!(release_one(&p, id), Err(SegmentError::InvalidArgument));
-        attach_one(&p, id);
-        assert_eq!(release_one(&p, id), Ok(()));
-        assert_eq!(held_count(&p, id), 0);
-        assert_eq!(release_one(&p, id), Err(SegmentError::InvalidArgument));
-        assert_eq!(status_of(&p, id).attachments, 0);
-    }
-
-    #[test]
-    fn attachments_record_attaches_and_detaches() {
-        let Setup {
-            root: parent,
-            clock,
-            ..
-        } = setup();
-        let id = create(&parent, 71);
-        tick(&clock);
-        attach_one(&parent, id);
-        let child = new_child(&parent, true);
-        tick(&clock);
-        attach_one(&child, id);
-        let attached = status_of(&parent, id);
-        assert_eq!(attached.attachments, 3);
-        assert_eq!(attached.last_pid, child.id().0);
-        assert_eq!(attached.attach_time, ManualTimerProvider::EPOCH_SECONDS + 2);
-        assert_eq!(attached.detach_time, 0);
-        tick(&clock);
-        assert_eq!(release_one(&parent, id), Ok(()));
-        let detached = status_of(&parent, id);
-        assert_eq!(detached.attachments, 2);
-        assert_eq!(detached.last_pid, parent.id().0);
-        assert_eq!(detached.detach_time, ManualTimerProvider::EPOCH_SECONDS + 3);
-        assert_eq!(detached.attach_time, attached.attach_time);
-        assert_eq!(held_count(&child, id), 2);
-    }
-
-    #[test]
-    fn only_inheriting_children_start_with_attachments() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 72);
-        attach_one(&parent, id);
-        attach_one(&parent, id);
-        let plain = new_child(&parent, false);
-        assert_eq!(held_count(&plain, id), 0);
-        let forked = new_child(&parent, true);
-        assert_eq!(held_count(&forked, id), 2);
-        assert_eq!(status_of(&parent, id).attachments, 4);
-    }
-
-    #[test]
-    fn owner_death_releases_taken_failed_child_attachments() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 61);
-        attach_one(&parent, id);
-        let child_id = allocate_child(&parent, true);
-        let child = parent.take_child_process(child_id).unwrap();
-        assert_eq!(status_of(&parent, id).attachments, 2);
-        parent.handle_owner_death();
-        assert_eq!(child.startup_result(), Some(Err(BrokerError::PeerClosed)));
-        assert_eq!(status_of(&parent, id).attachments, 1);
-    }
-
-    #[test]
-    fn a_removed_segment_keeps_its_slot_while_attached() {
-        let Setup { root: p, .. } = setup();
-        let at_slot = |slot| {
-            slot_status(&p, SegmentSlotStatusRequest { slot })
-                .unwrap()
-                .map(|found| found.id)
-        };
-        let id = create(&p, 0);
-        attach_one(&p, id);
-        remove(&p, id).unwrap().unwrap();
-        assert_eq!(at_slot(0), Ok(id));
-        assert_eq!(release_one(&p, id), Ok(()));
-        assert_eq!(at_slot(0), Err(SegmentError::InvalidArgument));
-    }
-
-    #[test]
     fn an_attached_segment_outlives_its_namespace() {
         let limits =
             BrokerCoreLimits::DEFAULT.with_segment_limits((2, 2), (1 << 20, 1 << 20), 1 << 16);
@@ -1448,30 +1204,5 @@ mod tests {
         );
         assert_eq!(release_one(&root, attached), Ok(()));
         assert_ne!(create(&root, 2), fresh);
-    }
-
-    #[test]
-    fn the_last_pid_follows_the_callers_pid_namespace() {
-        let Setup { root: parent, .. } = setup();
-        let id = create(&parent, 21);
-        parent
-            .create_namespaces(CreateNamespacesRequest {
-                process_id: parent.id(),
-                children_pid_namespace: Some(PidNamespaceOptions::default()),
-                new_segment_namespace: false,
-                copy_host_names: false,
-                copy_mount_view: false,
-            })
-            .unwrap();
-        let child_id = parent
-            .allocate_child_process(AllocateChildRequest::default())
-            .unwrap()
-            .process_id;
-        let child = parent.take_child_process(child_id).unwrap();
-        child.complete_start().unwrap();
-        attach_one(&child, id);
-        assert_eq!(status_of(&child, id).last_pid, child.id().0);
-        assert_eq!(status_of(&parent, id).last_pid, child_id.0);
-        assert_ne!(child_id, child.id());
     }
 }

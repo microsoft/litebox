@@ -1111,10 +1111,6 @@ where
     /// as a shared mapping of `len` bytes, a multiple of the page size, placed as
     /// `suggested_addr` and `flags` request with Linux `mmap` semantics, except that a
     /// `MAP_FIXED_NOREPLACE` collision fails with `EINVAL`, as `shmat` does.
-    ///
-    /// Also ends, and returns the segments of, the attachments left with no areas where it maps,
-    /// one per attachment: those it replaced, even if it failed, and those whose areas other
-    /// mappings had removed.
     pub fn attach_sysv(
         &self,
         suggested_addr: Option<usize>,
