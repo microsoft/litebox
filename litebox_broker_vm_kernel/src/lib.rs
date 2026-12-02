@@ -22,23 +22,19 @@
 //! cannot be created. Readiness (e.g., of standard input, a timer's expiry,
 //! or sockets) goes to the association's notification ring.
 //!
-//! As in the userland broker, requests are served apart from the runner's
-//! calls ([`Association::serve`]), and a wait blocks only its process: the
-//! kernel's scheduler polls it ([`Association::poll_wait`]).
+//! The kernel never takes the broker's locks, nor runs or drops broker state.
 //!
 //! A process can start a child process (`StartChild`). Its association queues a
 //! [`PendingRunnerAssociation`] ([`Association::take_pending_associations`]),
 //! for which the kernel creates a runner process and associates it
-//! ([`Broker::associate`]); the child's handshake returns its startup data.
-//! It can also start one with an existing runner
+//! ([`BrokerHandle::associate`]); the child's handshake returns its startup
+//! data. It can also start one with an existing runner
 //! (`StartChildWithExistingRunner`): a process clone it made (see
 //! `litebox_common_vm_abi`, `CloneKind::Process`), which the kernel associated
-//! as it made it ([`Broker::associate_clone`]). The child's queued association
-//! names the clone ([`PendingRunnerAssociation::clone_to_adopt`]), which the
-//! kernel adopts as the child's runner ([`Association::adopt`]), making the
-//! clone's handshake before it runs, so that the worker, suspended in the
-//! start, never waits for the clone. Memory images (`WriteChildMemory`) are not
-//! supported.
+//! as it made it ([`BrokerHandle::associate_clone`]). The child's queued
+//! association names the clone ([`PendingRunnerAssociation::clone_to_adopt`]),
+//! which the kernel adopts as the child's runner ([`Association::adopt`]).
+//! Memory images (`WriteChildMemory`) are not supported.
 //!
 //! When a process ends ([`Association::exited`]), its association ends and
 //! its broker process exits, releasing what it holds (e.g., pipe ends).
@@ -67,6 +63,7 @@
 
 extern crate alloc;
 
+mod inbox;
 mod memory;
 pub mod policy;
 mod providers;
@@ -77,32 +74,39 @@ pub mod stdio;
 mod timers;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::cell::{Cell, OnceCell, RefCell};
+use core::cell::Cell;
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use inbox::{Mismatches, Watched};
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
     BrokerCore, BrokerError, BrokerProcess, CallerCredential, ChildImage, ProcessImage,
     SocketPolicy, fs::FileService, job::Job, pid_namespace::PidNamespace,
 };
 use litebox_broker_host::{
-    BrokerHostAssociation, ProcessLauncher, default_host_names, handle_process_operation,
+    BrokerHostAssociation, BrokerHostError, ProcessLauncher, default_host_names,
+    handle_process_operation,
 };
-use litebox_broker_protocol::message::{BrokerHandshakeRequest, BrokerHandshakeResponse};
+use litebox_broker_protocol::message::{
+    BrokerHandshakeRequest, BrokerHandshakeResponse, BrokerRequest, BrokerResponse,
+};
 use litebox_broker_protocol::process::ProcessStartupData;
 use litebox_broker_protocol::process::{CpuTime, PidNamespaceOptions, ProcessExitStatus};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE};
-use litebox_broker_protocol::wire;
-use litebox_broker_transport::channel::{HostReceive, HostSetupChannel, PeerCredential};
+use litebox_broker_protocol::wire::{self, WireError};
+use litebox_broker_transport::channel::{
+    HostCallLane, HostReceive, HostSetupChannel, PeerCredential,
+};
 use litebox_broker_transport::control_ring::{
-    ControlRing, ControlRingConsumer, ControlRingLayout, ControlRingProducer,
-    ControlRingReadStatus, ControlRingWriteStatus, HostControlRingEndpoints,
+    ControlRing, ControlRingLayout, ControlRingReadError, ControlRingReadStatus,
+    ControlRingWriteStatus, HostControlRingEndpoints, HostControlRingLane,
 };
 use litebox_broker_transport::shared_memory::{ControlRingMemory, SharedBufferPool};
 use litebox_common_vm_abi::{Status, WireFrame};
 use litebox_platform::time::TimeProvider as _;
+use litebox_platform_vm_kernel::kthread::{self, Kthread, Ran, Stack, WaitQueue};
 use litebox_platform_vm_kernel::preempt::KernelMutex;
 use litebox_platform_vm_kernel::{Instant, PinnedUserPages, VmKernel, cpu};
 
@@ -112,7 +116,7 @@ use litebox_broker_smoltcp::{Network, SmoltcpSocketProvider};
 use memory::{PinnedControlRing, UserSharedMemory};
 use readiness::KernelReadiness;
 use stdio::ConsoleStdio;
-use timers::KernelTimers;
+use timers::{KernelTimers, PublishedDeadline};
 
 /// Size of a process's broker shared memory.
 pub const SHARED_MEMORY_SIZE: usize = SHARED_BUFFER_POOL_SIZE;
@@ -133,8 +137,7 @@ pub trait Events: Sync {
     /// halt).
     fn wait(&self, deadline: Option<Instant>) -> bool;
 
-    /// Whether a device interrupted since the calling CPU's last call.
-    fn take_device_interrupt(&self) -> bool;
+    fn poll(&self) -> bool;
 }
 
 /// The runner's sources for a [`Broker`].
@@ -162,11 +165,12 @@ pub struct Config {
     pub pid_namespace: PidNamespaceOptions,
     /// The wall clock, which runners also get.
     pub wall_clock: litebox_common_vm_abi::WallClock,
+    pub events: &'static dyn Events,
 }
 
-/// The kernel's broker; clones share it.
-#[derive(Clone)]
-pub struct Broker {
+pub struct Broker(Arc<BrokerState>);
+
+struct BrokerState {
     core: Arc<BrokerCore>,
     /// The PID namespace of the processes the kernel starts.
     pid_namespace: Arc<PidNamespace>,
@@ -180,6 +184,33 @@ pub struct Broker {
     sockets: Arc<SmoltcpSocketProvider>,
     /// With [`Config::vsock`].
     vsock: Option<Arc<VsockTransportProvider<Instant>>>,
+    runtime: Arc<Runtime>,
+}
+
+pub(crate) struct Runtime {
+    busy: AtomicUsize,
+    threads: AtomicUsize,
+    deadline: Arc<PublishedDeadline>,
+    events: &'static dyn Events,
+    platform: &'static VmKernel,
+    stopping: AtomicBool,
+    run_queue: spin::Once<&'static dyn RunQueue>,
+}
+
+impl Runtime {
+    fn run_queue(&self) -> &'static dyn RunQueue {
+        *self.run_queue.get().expect("the broker started")
+    }
+}
+
+pub trait RunQueue: Sync {
+    fn push(&self, thread: AssociationThread);
+}
+
+#[derive(Clone)]
+pub struct BrokerHandle {
+    runtime: Arc<Runtime>,
+    state: Weak<BrokerState>,
 }
 
 impl Broker {
@@ -190,8 +221,13 @@ impl Broker {
     /// Without a hardware CSPRNG, on a second call, or if a share cannot be
     /// mounted.
     pub fn new(config: Config) -> Self {
+        let deadline = Arc::new(PublishedDeadline::new());
         let stdio = Arc::new(ConsoleStdio::new(config.console));
-        let timers = Arc::new(KernelTimers::new(config.platform, config.wall_clock));
+        let timers = Arc::new(KernelTimers::new(
+            config.platform,
+            config.wall_clock,
+            deadline.clone(),
+        ));
         let sockets = Arc::new(SmoltcpSocketProvider::new(
             providers::LIMITS.max_sockets,
             providers::LIMITS.max_sockets_per_process,
@@ -221,7 +257,7 @@ impl Broker {
             config.pid_namespace,
         );
         let job = Job::new(None);
-        Self {
+        Self(Arc::new(BrokerState {
             core,
             pid_namespace,
             fs,
@@ -231,60 +267,94 @@ impl Broker {
             timers,
             sockets,
             vsock,
+            runtime: Arc::new(Runtime {
+                busy: AtomicUsize::new(0),
+                threads: AtomicUsize::new(0),
+                deadline,
+                events: config.events,
+                platform: config.platform,
+                stopping: AtomicBool::new(false),
+                run_queue: spin::Once::new(),
+            }),
+        }))
+    }
+
+    pub fn handle(&self) -> BrokerHandle {
+        BrokerHandle {
+            runtime: self.0.runtime.clone(),
+            state: Arc::downgrade(&self.0),
         }
     }
 
-    /// A process's association, before its handshake. The shared buffers are
-    /// `shared_memory` (see [`SHARED_MEMORY_SIZE`]), which may be pinned
-    /// lazily; the control ring is at the start of `control_ring_pages`. With
-    /// `launch`, the process is a launched one, and its handshake attaches it
-    /// to `launch`'s broker process. Otherwise, it is a root, whose broker
-    /// process is created here (see the [crate] docs).
-    ///
-    /// # Errors
-    ///
-    /// If the root's broker process cannot be created (e.g., too many
-    /// processes).
-    ///
     /// # Panics
     ///
-    /// If `control_ring_pages` cannot hold [`CONTROL_RING_SIZE`].
+    /// On a second call.
+    pub fn start(&self, run_queue: &'static dyn RunQueue, stack: Stack) -> Kthread {
+        let mut started = false;
+        self.0.runtime.run_queue.call_once(|| {
+            started = true;
+            run_queue
+        });
+        assert!(started, "the broker is already started");
+        let state = self.0.clone();
+        Kthread::new(
+            stack,
+            Box::new(move || {
+                debug_assert!(kthread::in_kthread(), "kernel code reached broker code");
+                state.run_source();
+            }),
+        )
+    }
+
+    pub fn stop_source(&self) {
+        self.0.runtime.stopping.store(true, Ordering::SeqCst);
+        self.0.runtime.deadline.wake_source();
+    }
+
+    pub fn threads(&self) -> usize {
+        self.0.runtime.threads.load(Ordering::SeqCst)
+    }
+
+    pub fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+}
+
+impl BrokerHandle {
+    /// # Panics
+    ///
+    /// If `control_ring_pages` cannot hold [`CONTROL_RING_SIZE`], or once the
+    /// broker is shut down.
     pub fn associate(
         &self,
         shared_memory: PinnedUserPages,
         control_ring_pages: PinnedUserPages,
         launch: Option<PendingRunnerAssociation>,
-    ) -> Result<Association, BrokerError> {
-        let launched = launch.is_some();
-        let launch = match launch {
-            Some(launch) => launch,
-            None => PendingRunnerAssociation {
-                process: self.create_root()?,
-                startup: None,
-                clone: None,
-            },
+    ) -> Result<Association, Status> {
+        let Some(stack) = Stack::allocate() else {
+            if let Some(launch) = launch {
+                launch.fail(BrokerError::OutOfMemory);
+            }
+            return Err(Status::NoMemory);
         };
-        Ok(self.association(shared_memory, control_ring_pages, launched, Some(launch)))
+        let shutdown_requested = launch
+            .as_ref()
+            .and_then(|launch| launch.shutdown_requested.clone())
+            .unwrap_or_default();
+        let (association, parts) = self.association(
+            shared_memory,
+            control_ring_pages,
+            launch.is_some(),
+            shutdown_requested,
+        );
+        let runner = launch.map_or(Runner::Root, Runner::Launched);
+        association
+            .ring
+            .inbox()
+            .start(self.thread(stack, parts, runner));
+        Ok(association)
     }
 
-    /// Creates a new root's broker process, with no parent.
-    fn create_root(&self) -> Result<Arc<BrokerProcess>, BrokerError> {
-        self.core.create_process(
-            CallerCredential::HostGuaranteed,
-            &self.pid_namespace,
-            &self.fs,
-            &self.job,
-            default_host_names(),
-            None,
-        )
-    }
-
-    /// A process clone's association (see `litebox_common_vm_abi`,
-    /// `CloneKind::Process`), before its handshake: as a launched process's
-    /// (see [`Self::associate`]), but with no process until
-    /// [`Association::adopt`] gives it one. `control_ring_pages` must be
-    /// zeroed, as a new process's are.
-    ///
     /// # Panics
     ///
     /// If `control_ring_pages` cannot hold [`CONTROL_RING_SIZE`].
@@ -292,8 +362,12 @@ impl Broker {
         &self,
         shared_memory: PinnedUserPages,
         control_ring_pages: PinnedUserPages,
-    ) -> Association {
-        self.association(shared_memory, control_ring_pages, true, None)
+    ) -> Result<Association, Status> {
+        let stack = Stack::allocate().ok_or(Status::NoMemory)?;
+        let (association, parts) =
+            self.association(shared_memory, control_ring_pages, true, Arc::default());
+        association.unthreaded.set(Some((stack, parts)));
+        Ok(association)
     }
 
     /// # Panics
@@ -304,53 +378,125 @@ impl Broker {
         shared_memory: PinnedUserPages,
         control_ring_pages: PinnedUserPages,
         launched: bool,
-        launch: Option<PendingRunnerAssociation>,
-    ) -> Association {
-        let memory =
-            PinnedControlRing::new(control_ring_pages).expect("the pages hold the control ring");
-        let ring = ControlRing::new(memory, CONTROL_RING_LAYOUT)
-            .expect("a pinned control ring has the exact size");
-        let association = Association {
-            broker: self.clone(),
-            readiness: Arc::new(KernelReadiness::new()),
-            launched,
-            process: launch
-                .as_ref()
-                .map_or_default(|launch| OnceCell::from(launch.process.clone())),
-            shutdown_requested: Arc::default(),
-            exit_status: Cell::new(None),
-            launcher: Arc::new(KernelProcessLauncher::default()),
-            state: RefCell::new(State::New(
-                ring,
-                UserSharedMemory::new(shared_memory),
-                launch,
-            )),
-            adoption_response: Cell::new(None),
-            submitted: Cell::new(false),
+        shutdown_requested: Arc<AtomicBool>,
+    ) -> (Association, AssociationParts) {
+        let ring = PinnedControlRing::new(control_ring_pages, self.runtime.clone())
+            .expect("the pages hold the control ring");
+        let readiness = Arc::new(KernelReadiness::new());
+        let children = Arc::new(KernelProcessLauncher::default());
+        let parts = AssociationParts {
+            ring: ControlRing::new(ring.clone(), CONTROL_RING_LAYOUT)
+                .expect("a pinned control ring has the exact size"),
+            shared_memory: UserSharedMemory::new(shared_memory),
+            readiness: readiness.clone(),
+            launcher: children.clone(),
+            shutdown_requested: shutdown_requested.clone(),
         };
-        if let Some(process) = association.process.get() {
-            association.install_shutdown(process);
-        }
-        association
+        let association = Association {
+            ring,
+            readiness,
+            launcher: children,
+            broker: self.clone(),
+            launched,
+            unthreaded: Cell::new(None),
+            adoption_pending: Cell::new(false),
+            shutdown_requested,
+        };
+        (association, parts)
     }
 
-    /// Looks at what changes outside requests: standard streams, timers, the
-    /// network, and the socket device.
-    fn poll_sources(&self) {
-        self.stdio.poll();
-        self.timers.fire();
-        self.sockets.poll();
-        if let Some(vsock) = &self.vsock {
-            vsock.poll();
-        }
-    }
-
-    /// When the network stack, or the vsock sockets, must next run, if ever.
-    fn next_sources_deadline(&self) -> Option<Instant> {
-        timers::earliest(
-            self.sockets.next_deadline().map(timers::instant),
-            self.vsock.as_ref().and_then(|vsock| vsock.next_deadline()),
+    fn thread(&self, stack: Stack, parts: AssociationParts, runner: Runner) -> Kthread {
+        let state = self.state.upgrade().expect("the broker runs");
+        Kthread::new(
+            stack,
+            Box::new(move || {
+                debug_assert!(kthread::in_kthread(), "kernel code reached broker code");
+                state.run_process_to_completion(parts, runner);
+            }),
         )
+    }
+
+    pub fn poll_devices(&self) -> bool {
+        let interrupted = self.runtime.events.poll();
+        if interrupted {
+            self.runtime.deadline.wake_source();
+        }
+        interrupted
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.runtime.busy.load(Ordering::SeqCst) == 0
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.runtime.deadline.get()
+    }
+}
+
+#[must_use = "a thread must be run until it finishes"]
+pub struct AssociationThread {
+    ring: PinnedControlRing,
+    thread: Kthread,
+}
+
+impl AssociationThread {
+    pub fn is_due(&self, now: Instant) -> bool {
+        self.thread.is_due(now)
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.thread.deadline()
+    }
+
+    pub fn count_handoff(&self) {
+        self.ring.inbox().count_handoff();
+    }
+
+    pub fn run(self, slice_end: Option<Instant>) -> (Stopped, Option<Instant>) {
+        let (ran, slice_end) = self.thread.run(slice_end);
+        let stopped = Stopped {
+            ring: self.ring,
+            ran,
+        };
+        (stopped, slice_end)
+    }
+}
+
+#[must_use = "a stop must be published"]
+pub struct Stopped {
+    ring: PinnedControlRing,
+    ran: Ran,
+}
+
+impl Stopped {
+    pub fn runs_on(&self) -> bool {
+        matches!(self.ran, Ran::Slept(_) | Ran::Preempted(_))
+    }
+
+    pub fn was_preempted(&self) -> bool {
+        matches!(self.ran, Ran::Preempted(_))
+    }
+
+    pub fn publish(self, handoff: bool, epoch: impl FnOnce()) -> Option<AssociationThread> {
+        let Self { ring, ran } = self;
+        let inbox = ring.inbox();
+        let thread = match ran {
+            Ran::Parked(thread) => inbox
+                .commit(thread, handoff, |wait| ring.differs(wait), epoch)
+                .err()?,
+            Ran::Slept(thread) | Ran::Preempted(thread) => {
+                if handoff {
+                    inbox.count_handoff();
+                }
+                thread
+            }
+            Ran::Finished(stack) => {
+                drop(stack);
+                inbox.exit(handoff, epoch);
+                return None;
+            }
+        };
+        Some(AssociationThread { ring, thread })
     }
 }
 
@@ -392,60 +538,31 @@ impl HostSetupChannel for KernelHostSetup {
     }
 }
 
-enum State {
-    /// Before the handshake, with the ring and shared buffers it would
-    /// activate, and the pending association, if the broker process already
-    /// exists (see [`Broker::associate`]).
-    New(
-        ControlRing<PinnedControlRing>,
-        UserSharedMemory,
-        Option<PendingRunnerAssociation>,
-    ),
-    Active(Box<Active>),
-    /// The handshake did not activate one, or it failed.
-    Ended,
-}
-
-/// The broker's ends of the request and response rings; the notification
-/// ring's is in [`Association::readiness`].
-struct Active {
-    association: BrokerHostAssociation<UserSharedMemory>,
-    requests: ControlRingConsumer<PinnedControlRing>,
-    responses: ControlRingProducer<PinnedControlRing>,
-    /// For [`RingFutex::Wait`].
-    words: PinnedControlRing,
-    /// A response the full ring could not take; no request is consumed while
-    /// it waits.
-    overflow: Option<Vec<u8>>,
-}
-
-/// A process's broker association. Only [`Association::serve`] and the
-/// handshake touch the shared buffers.
-pub struct Association {
-    broker: Broker,
+struct AssociationParts {
+    ring: ControlRing<PinnedControlRing>,
+    shared_memory: UserSharedMemory,
     readiness: Arc<KernelReadiness>,
-    /// See [`Broker::associate`].
-    launched: bool,
-    /// The broker process: set from the start, except in a process clone's
-    /// association, which [`Self::adopt`] gives one. The process's end
-    /// completes its exit.
-    process: OnceCell<Arc<BrokerProcess>>,
-    /// Set once the broker asks to shut the process down.
-    shutdown_requested: Arc<AtomicBool>,
-    /// Once the process ended (see [`Self::exited`]); the association ends
-    /// as soon as the worker is not using it.
-    exit_status: Cell<Option<ProcessExitStatus>>,
-    /// Queues the child processes the process starts, for the kernel.
     launcher: Arc<KernelProcessLauncher>,
-    state: RefCell<State>,
-    /// The response of a process clone's handshake, which [`Self::adopt`]
-    /// made, until the clone's own [`Self::handshake`] takes it.
-    adoption_response: Cell<Option<WireFrame>>,
-    /// See [`Association::has_submitted`].
-    submitted: Cell<bool>,
+    shutdown_requested: Arc<AtomicBool>,
 }
 
-/// A [`RingFutex::Wait`] that did not end at once.
+enum Runner {
+    Root,
+    Launched(PendingRunnerAssociation),
+    Adopted(PendingRunnerAssociation),
+}
+
+pub struct Association {
+    ring: PinnedControlRing,
+    readiness: Arc<KernelReadiness>,
+    launcher: Arc<KernelProcessLauncher>,
+    broker: BrokerHandle,
+    launched: bool,
+    unthreaded: Cell<Option<(Stack, AssociationParts)>>,
+    adoption_pending: Cell<bool>,
+    shutdown_requested: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Wait {
     offset: usize,
@@ -461,31 +578,20 @@ impl Wait {
     pub fn is_for_notifications(&self) -> bool {
         self.notifications
     }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn may_stall(&self) -> bool {
+        self.deadline.is_none() && !self.notifications
+    }
 }
 
-/// A futex operation on a word of the control ring (see
-/// `litebox_common_vm_abi`, Broker).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RingFutex {
-    /// On the requests' producer wake counter, has the broker serve them; on
-    /// other words, nothing.
-    Wake,
-    /// Until the word differs from `expected`, or `deadline` passes.
-    Wait {
-        expected: u32,
-        deadline: Option<Instant>,
-    },
-}
-
-/// What [`Association::futex`] leaves to the caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Entered {
-    Done,
-    /// [`RingFutex::Wake`] on the requests' producer wake counter: serve
-    /// before the call returns.
-    Woke,
-    /// Poll it with [`Association::poll_wait`].
-    Wait(Wait),
+pub struct Ticket {
+    watched: Watched,
+    handoffs: u64,
 }
 
 /// See [`Association::poll_wait`].
@@ -504,36 +610,15 @@ fn frame(bytes: &[u8]) -> Result<WireFrame, Status> {
 }
 
 impl Association {
-    /// When, on the kernel clock, [`Self::poll_events`] next has something
-    /// to do: the earliest armed broker timer's deadline, the network stack's
-    /// (e.g., to retransmit), the vsock sockets', or, while output waits for
-    /// a console that does not interrupt, its next poll.
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        let broker = &self.broker;
-        [
-            broker.timers.next_deadline(),
-            broker.next_sources_deadline(),
-            broker.stdio.next_deadline(broker.platform.now()),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        self.broker.next_deadline()
     }
 
-    /// Looks at the devices (standard streams, the network, vsock) and fires
-    /// the broker timers that are due, publishing readiness, as
-    /// [`RingFutex::Wait`] would; for a process that is running instead
-    /// (e.g., an interrupt stopped it). A notification ring this corrupts
-    /// fails the association, which its next [`Self::futex`] reports.
     pub fn poll_events(&self) {
-        self.broker.poll_sources();
-        let _ = self.flush_readiness();
+        self.broker.poll_devices();
+        self.readiness.flush();
     }
 
-    /// Whether a notification was published since the last call (e.g., a
-    /// timer fired, or standard input arrived, as the broker served a request
-    /// or [`Self::poll_events`]): the process then has something to receive,
-    /// even while it runs.
     pub fn take_published(&self) -> bool {
         self.readiness.take_published()
     }
@@ -545,318 +630,184 @@ impl Association {
         self.readiness.unconsumed()
     }
 
-    /// [`BrokerHandshake`](litebox_common_vm_abi::CallId::BrokerHandshake):
-    /// one attempt, successful or not; success activates the control ring.
-    /// For an adopted process clone, it returns the response of the handshake
-    /// that [`Self::adopt`] made, if `request` is the one runners make.
-    ///
-    /// # Errors
-    ///
-    /// The status for the runner.
-    pub fn handshake(&self, request: &WireFrame) -> Result<WireFrame, Status> {
-        let request = request
-            .as_slice()
-            .and_then(|request| wire::decode_handshake_request(request).ok())
-            .ok_or(Status::InvalidArgument);
-        if let Some(response) = self.adoption_response.take() {
-            return match request {
-                Ok(request) if request == RUNNER_HANDSHAKE => Ok(response),
-                _ => Err(Status::InvalidArgument),
-            };
-        }
-        self.connect(request)
+    pub fn handshake(&self, request: &WireFrame) -> Result<(), Status> {
+        self.ring.inbox().store_handshake(*request)
     }
 
-    /// Whether the association holds the response of the handshake that
-    /// [`Self::adopt`] made, which the process clone's [`Self::handshake`]
-    /// takes.
-    pub fn holds_adoption_response(&self) -> bool {
-        self.adoption_response.get().is_some()
+    pub fn post_handshake(&self) -> Option<AssociationThread> {
+        self.ring
+            .inbox()
+            .post_handshake()
+            .map(|thread| self.own(thread))
     }
 
-    /// Makes the association's one handshake, with `request` (or fails with
-    /// its error), as [`Self::handshake`] does.
-    fn connect(
-        &self,
-        request: Result<BrokerHandshakeRequest, Status>,
-    ) -> Result<WireFrame, Status> {
-        let mut state = self.state.borrow_mut();
-        let (ring, shared_memory, mut launch) = match core::mem::replace(&mut *state, State::Ended)
-        {
-            State::New(ring, shared_memory, Some(launch)) => (ring, shared_memory, launch),
-            // Left as it was (e.g., active, on a repeated handshake, or a
-            // process clone's that no start adopted).
-            other => {
-                *state = other;
-                return Err(Status::Denied);
-            }
-        };
-        let startup = launch.startup.take();
-        // `launch` lives until the end, so a failed handshake fails the start
-        // (see `PendingRunnerAssociation`'s `Drop`).
-        let request = request?;
-        let shared_buffers = SharedBufferPool::new(shared_memory, SHARED_BUFFER_LAYOUT)
-            .map_err(|_| Status::Unsupported)?;
-        let mut setup = KernelHostSetup {
-            request: Some(request),
-            response: None,
-        };
-        let readiness: Arc<dyn ReadinessSink> = self.readiness.clone();
-        let result = litebox_broker_host::setup_connection(
-            &launch.process,
-            startup,
-            &mut setup,
-            Arc::new(shared_buffers),
-            readiness,
-            |_| Ok(()),
-        );
-        if let Ok(Ok(host)) = result {
-            if host.activate_process().is_err() {
-                // Releases its broker process ID.
-                host.finish();
-                return Err(Status::Denied);
-            }
-            let words = ring.memory().clone();
-            let HostControlRingEndpoints {
-                lanes,
-                lane_demand: _,
-                notification_producer,
-            } = ring.into_host();
-            let [lane] = <[_; 1]>::try_from(lanes)
-                .unwrap_or_else(|_| unreachable!("a single-lane layout has one lane"));
-            self.readiness.activate(notification_producer);
-            *state = State::Active(Box::new(Active {
-                association: host,
-                requests: lane.request_consumer,
-                responses: lane.response_producer,
-                words,
-                overflow: None,
-            }));
-        }
-        let response = setup.response.ok_or(Status::Denied)?;
-        frame(&wire::encode_handshake_response(&response))
+    pub fn take_handshake_reply(&self) -> Option<Result<WireFrame, Status>> {
+        self.ring.inbox().take_reply()
     }
 
-    /// [`Futex`](litebox_common_vm_abi::CallId::Futex) on the `u32` at
-    /// `offset` into the control ring: leaves published requests to
-    /// [`Self::serve`], and a wait that does not end at once to the caller.
-    /// An invalid request has no effect. Before the handshake, any request is
-    /// [`Status::Denied`]. A corrupted notification ring fails the
-    /// association, as a corrupted request ring does.
-    ///
-    /// # Errors
-    ///
-    /// See [`EnterError`].
-    pub fn futex(&self, offset: usize, op: RingFutex) -> Result<Entered, EnterError> {
-        if !matches!(*self.state.borrow(), State::Active(_)) {
+    pub fn has_handshake_reply(&self) -> bool {
+        self.ring.inbox().has_reply()
+    }
+
+    pub fn adoption_pending(&self) -> bool {
+        self.adoption_pending.get() && !self.ring.inbox().is_handshaken()
+    }
+
+    fn ring_word(&self, offset: usize) -> Result<(), EnterError> {
+        let inbox = self.ring.inbox();
+        if !inbox.is_active() || inbox.is_ending() {
             return Err(EnterError::Status(Status::Denied));
         }
-        if !CONTROL_RING_LAYOUT.permits_u32(offset) {
+        if self.has_failed() {
+            return Err(EnterError::Failed);
+        }
+        if CONTROL_RING_LAYOUT.waitable_word_index(offset).is_none() {
             return Err(EnterError::Status(Status::InvalidArgument));
         }
-        let wait = match op {
-            RingFutex::Wake => {
-                if offset != CONTROL_RING_LAYOUT.requests(0).producer_wake_offset() {
-                    // The broker waits on no other word.
-                    return Ok(Entered::Done);
-                }
-                None
+        Ok(())
+    }
+
+    pub fn wake(&self, offset: usize, count: u64) -> Result<Option<Ticket>, EnterError> {
+        self.ring_word(offset)?;
+        if offset == CONTROL_RING_LAYOUT.notifications().consumer_wake_offset() {
+            self.readiness.flush();
+            if self.has_failed() {
+                return Err(EnterError::Failed);
             }
-            RingFutex::Wait { expected, deadline } => Some(Wait {
-                offset,
-                expected,
-                deadline,
-                notifications: offset == CONTROL_RING_LAYOUT.notifications().producer_wake_offset(),
-            }),
-        };
-        self.submitted.set(true);
-        let Some(wait) = wait else {
-            self.with_active(|_| self.poll())?;
-            return Ok(Entered::Woke);
-        };
-        match self.poll_wait(&wait) {
-            WaitState::Ended(result) => result.map(|()| Entered::Done),
-            WaitState::Blocked { .. } => Ok(Entered::Wait(wait)),
         }
+        let inbox = self.ring.inbox();
+        Ok(Watched::at(offset)
+            .filter(|&watched| count != 0 && inbox.parked_on(watched))
+            .map(|watched| Ticket {
+                watched,
+                handoffs: inbox.handoffs(),
+            }))
     }
 
-    /// Whether a call since the last [`Self::serve`] may have published
-    /// requests.
-    pub fn has_submitted(&self) -> bool {
-        self.submitted.get()
-    }
-
-    /// Serves the published requests, unless the response ring fills up.
-    ///
-    /// Must run on a CPU's worker
-    /// ([`litebox_platform_vm_kernel::worker`]), as a request may suspend it:
-    /// one starting a child process, which waits until the child's handshake
-    /// or failure (on any CPU). While the worker is suspended, the caller must
-    /// keep creating what [`Self::take_pending_associations`] returns, running
-    /// the processes, and resuming the worker, or the request never completes.
-    /// Elsewhere, such a request panics.
-    ///
-    /// # Errors
-    ///
-    /// [`EnterError::Failed`], which ended the association.
-    pub fn serve(&self) -> Result<(), EnterError> {
-        self.submitted.set(false);
-        self.with_active(|active| {
-            serving::serve(&self.readiness, || active.serve(&self.launcher))
-                .map_err(|Failed| EnterError::Failed)?;
-            self.flush_readiness()
+    pub fn wait(
+        &self,
+        offset: usize,
+        expected: u32,
+        deadline: Option<Instant>,
+    ) -> Result<Wait, EnterError> {
+        self.ring_word(offset)?;
+        Ok(Wait {
+            offset,
+            expected,
+            deadline,
+            notifications: offset == CONTROL_RING_LAYOUT.notifications().producer_wake_offset(),
         })
     }
 
-    /// The child processes the process started since the last call, in order,
-    /// for the caller to create a runner process for each (see
-    /// [`Broker::associate`]), or adopt the process clone it names as its
-    /// runner ([`PendingRunnerAssociation::clone_to_adopt`]), or fail it
-    /// ([`PendingRunnerAssociation::fail`]). The request that started one
-    /// keeps the worker suspended until the child starts or fails (see
-    /// [`Self::serve`]); dropping a pending association fails it too.
-    pub fn take_pending_associations(&self) -> Vec<PendingRunnerAssociation> {
-        core::mem::take(&mut *self.launcher.pending.lock())
+    /// Under the claim the Wake was made under, the thread is still parked.
+    pub fn wake_broker(&self, ticket: Ticket) -> Option<AssociationThread> {
+        self.ring
+            .inbox()
+            .wake(ticket.watched)
+            .map(|thread| self.own(thread))
     }
 
-    /// The broker, e.g., to associate the process's children.
-    pub fn broker(&self) -> &Broker {
+    pub fn handed_off(&self, ticket: Ticket) -> bool {
+        self.ring.inbox().handoffs() != ticket.handoffs
+    }
+
+    pub fn take_pending_associations(&self) -> Vec<PendingRunnerAssociation> {
+        self.launcher.take_pending()
+    }
+
+    pub fn broker(&self) -> &BrokerHandle {
         &self.broker
     }
 
-    /// Whether the process is a launched one (see [`Broker::associate`]).
     pub fn is_launched(&self) -> bool {
         self.launched
     }
 
-    /// Adopts the process clone this association is for (see
-    /// [`Broker::associate_clone`]) as the runner of `launch`'s process
-    /// (`StartChildWithExistingRunner`): makes the clone's handshake as its
-    /// runner would, which completes the start before the clone runs; the
-    /// clone's own [`Self::handshake`] then returns the response.
+    /// # Panics
     ///
-    /// # Errors
-    ///
-    /// [`BrokerError::PolicyDenied`] unless the association is a clone's that
-    /// no start adopted and that has not ended, or [`BrokerError::PeerClosed`]
-    /// if the handshake fails; either fails `launch`.
-    pub fn adopt(&self, launch: PendingRunnerAssociation) -> Result<(), BrokerError> {
-        let adoptable =
-            self.launched && self.process.get().is_none() && self.exit_status.get().is_none();
-        if adoptable
-            && let Ok(mut state) = self.state.try_borrow_mut()
-            && let State::New(_, _, pending @ None) = &mut *state
-        {
-            let _ = self.process.set(launch.process.clone());
-            self.install_shutdown(&launch.process);
-            *pending = Some(launch);
-        } else {
+    /// Once the broker is shut down.
+    pub fn adopt(&self, launch: PendingRunnerAssociation) {
+        let Some((stack, parts)) = self.unthreaded.take() else {
             launch.fail(BrokerError::PolicyDenied);
-            return Err(BrokerError::PolicyDenied);
-        }
-        match self.connect(Ok(RUNNER_HANDSHAKE)) {
-            Ok(response) if matches!(*self.state.borrow(), State::Active(_)) => {
-                self.adoption_response.set(Some(response));
-                Ok(())
-            }
-            // Dropping `launch` failed the start.
-            _ => Err(BrokerError::PeerClosed),
-        }
+            return;
+        };
+        let thread = self.broker.thread(stack, parts, Runner::Adopted(launch));
+        self.ring.inbox().adopt();
+        self.adoption_pending.set(true);
+        self.push(thread);
     }
 
-    /// Whether the broker asked to shut the process down (e.g., its PID
-    /// namespace ended), which the kernel does by killing it.
+    pub fn exited(&self, status: ProcessExitStatus) {
+        let inbox = self.ring.inbox();
+        if let Some(thread) = inbox.end(status) {
+            self.push(thread);
+        } else if let Some(unthreaded) = self.unthreaded.take() {
+            drop(unthreaded);
+            inbox.exit_unthreaded();
+        }
+        self.launcher.end();
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.readiness.failure_coordinator.failed()
+    }
+
     pub fn shutdown_requested(&self) -> bool {
         self.shutdown_requested.load(Ordering::SeqCst)
     }
 
-    fn install_shutdown(&self, process: &BrokerProcess) {
-        let requested = Arc::clone(&self.shutdown_requested);
-        process.install_shutdown(Arc::new(move || {
-            requested.store(true, Ordering::SeqCst);
-            cpu::notify_all();
-        }));
+    pub fn is_idle(&self) -> bool {
+        self.ring.inbox().is_idle()
     }
 
-    /// The process ended (e.g., it exited, or the kernel killed it) with
-    /// `status`, unless it reported its own: ends the association and
-    /// completes the broker process's exit, or fails its start if it never
-    /// started. If the worker is using the association (e.g., suspended in a
-    /// request), this happens once the worker is done. Only the first call
-    /// counts.
-    pub fn exited(&self, status: ProcessExitStatus) {
-        if self.exit_status.get().is_none() {
-            self.exit_status.set(Some(status));
-        }
-        self.end_if_ended();
+    pub fn owns(&self, thread: &AssociationThread) -> bool {
+        core::ptr::eq(self.ring.inbox(), thread.ring.inbox())
     }
 
-    /// Does what [`Self::exited`] recorded, unless the worker is using the
-    /// association (its state is borrowed); [`Self::with_active`] then calls
-    /// this again.
-    fn end_if_ended(&self) {
-        let Some(status) = self.exit_status.get() else {
-            return;
-        };
-        let Ok(mut state) = self.state.try_borrow_mut() else {
-            return;
-        };
-        // A pending association that never started fails (see
-        // `PendingRunnerAssociation`'s `Drop`).
-        let previous = core::mem::replace(&mut *state, State::Ended);
-        drop(state);
-        if let State::Active(active) = previous {
-            end(active.association, &self.readiness);
-        }
-        if let Some(process) = self.process.get() {
-            // Only the first completion counts; a process that never started
-            // has none. This kernel does not measure its processes' CPU time.
-            let _ = process.complete_exit(status, CpuTime::default());
-        }
+    pub fn set_stopped(&self, stopped: bool) {
+        self.ring.inbox().set_stopped(stopped);
     }
 
-    /// Where `wait` stands, after firing due timers and publishing readiness.
-    /// Without a deadline, a wait on a word other than the notification wake
-    /// counter is [`Status::Stalled`] once [`Self::serve`] has nothing left to
-    /// serve.
-    pub fn poll_wait(&self, wait: &Wait) -> WaitState {
-        self.with_active(|active| {
-            self.poll()?;
-            match active.words.load_u32_acquire(wait.offset) {
-                Ok(word) if word != wait.expected => {
-                    if wait.notifications {
-                        // The runner receives them next, so need not also
-                        // be interrupted for them.
-                        self.readiness.take_published();
-                    }
-                    return Ok(WaitState::Ended(Ok(())));
-                }
-                Ok(_) => {}
-                Err(_) => return Err(EnterError::Status(Status::InvalidArgument)),
+    pub fn poll_wait(&self, wait: &Wait, alone: bool) -> WaitState {
+        self.wait_state(wait, alone)
+            .unwrap_or_else(|error| WaitState::Ended(Err(error)))
+    }
+
+    fn wait_state(&self, wait: &Wait, alone: bool) -> Result<WaitState, EnterError> {
+        let inbox = self.ring.inbox();
+        if !inbox.is_active() {
+            return Err(EnterError::Status(Status::Denied));
+        }
+        self.readiness.flush();
+        // Before the word, which the thread wrote before it parked; failure after, as
+        // after any completion it guards.
+        let parked = inbox.is_parked();
+        let word = self
+            .ring
+            .load_u32_acquire(wait.offset)
+            .map_err(|_| EnterError::Status(Status::InvalidArgument))?;
+        if self.has_failed() {
+            return Err(EnterError::Failed);
+        }
+        if word != wait.expected {
+            if wait.notifications {
+                // The runner receives them next: no interrupt for them.
+                self.readiness.take_published();
             }
-            let now = self.broker.platform.now();
-            if wait.deadline.is_some_and(|deadline| now >= deadline) {
-                return Err(EnterError::Status(Status::TimedOut));
-            }
-            if wait.deadline.is_none() && !wait.notifications && !self.submitted.get() {
-                return Err(EnterError::Status(Status::Stalled));
-            }
-            // Only notifications see timers and output's polls; the network
-            // stack and the vsock sockets run at their deadlines, whatever the
-            // wait.
-            let wake = if wait.notifications {
-                self.next_timer_deadline()
-            } else {
-                self.broker.next_sources_deadline()
-            };
-            let wake = timers::earliest(wait.deadline, wake);
-            Ok(WaitState::Blocked { wake })
+            return Ok(WaitState::Ended(Ok(())));
+        }
+        let now = self.broker.runtime.platform.now();
+        if wait.deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(EnterError::Status(Status::TimedOut));
+        }
+        if wait.may_stall() && parked && alone {
+            return Err(EnterError::Status(Status::Stalled));
+        }
+        Ok(WaitState::Blocked {
+            wake: wait.deadline,
         })
-        .unwrap_or_else(|error| WaitState::Ended(Err(error)))
     }
 
-    /// For a blocked wait that the caller ends itself (e.g., stalled, or the
-    /// process killed).
     pub fn abandon_wait(&self) {
         self.readiness.set_waiting(false);
     }
@@ -873,152 +824,485 @@ impl Association {
         self.readiness.set_waiting(waiting);
     }
 
-    /// Runs `f` on the active association, ending it if `f` fails it.
-    /// Then ends it if the process ended meanwhile (see [`Self::exited`]).
-    fn with_active<T>(
-        &self,
-        f: impl FnOnce(&mut Active) -> Result<T, EnterError>,
-    ) -> Result<T, EnterError> {
-        let result = {
-            let mut state = self.state.borrow_mut();
-            let State::Active(active) = &mut *state else {
-                return Err(EnterError::Status(Status::Denied));
-            };
-            let result = f(active);
-            if let Err(EnterError::Failed) = result
-                && let State::Active(active) = core::mem::replace(&mut *state, State::Ended)
-            {
-                end(active.association, &self.readiness);
-            }
-            result
-        };
-        self.end_if_ended();
-        result
-    }
-
-    /// Catches up with what changed outside requests (devices, timers),
-    /// publishing readiness.
-    fn poll(&self) -> Result<(), EnterError> {
-        self.broker.poll_sources();
-        self.flush_readiness()
-    }
-
-    /// Publishes pending readiness; a corrupted notification ring fails the
-    /// association.
-    fn flush_readiness(&self) -> Result<(), EnterError> {
-        self.readiness.flush();
-        if self.readiness.failed() {
-            return Err(EnterError::Failed);
-        }
-        Ok(())
-    }
-}
-
-impl Active {
-    fn serve(&mut self, launcher: &Arc<KernelProcessLauncher>) -> Result<(), Failed> {
-        if let Some(response) = self.overflow.take()
-            && !self.publish(response)?
-        {
-            return Ok(());
-        }
-        let mut served = 0u64;
-        while let ControlRingReadStatus::Message(request) = self
-            .requests
-            .try_read(wire::decode_request)
-            .map_err(failure("request ring"))?
-        {
-            let mut response = None;
-            self.association
-                .execute_request_with(
-                    request,
-                    |parent, operation, shared_buffers| {
-                        handle_process_operation(launcher, parent, operation, shared_buffers)
-                    },
-                    |r| {
-                        response = Some(wire::encode_response(r));
-                        Ok::<(), Infallible>(())
-                    },
-                )
-                .map_err(failure("request execution"))?;
-            served += 1;
-            let response = response
-                .ok_or("no response")
-                .map_err(failure("request execution"))?;
-            if !self.publish(response)? {
-                break;
-            }
-        }
-        self.requests
-            .publish_head()
-            .map_err(failure("request ring"))?;
-        log::trace!("broker served {served} requests");
-        Ok(())
-    }
-
-    /// Whether the response ring took `response`; if not, it overflows.
-    fn publish(&mut self, response: Vec<u8>) -> Result<bool, Failed> {
-        match self
-            .responses
-            .try_write(&response)
-            .map_err(failure("response ring"))?
-        {
-            ControlRingWriteStatus::Written => Ok(true),
-            ControlRingWriteStatus::Full { .. } => {
-                self.overflow = Some(response);
-                Ok(false)
-            }
+    fn own(&self, thread: Kthread) -> AssociationThread {
+        AssociationThread {
+            ring: self.ring.clone(),
+            thread,
         }
     }
-}
 
-/// Serving failed; the cause is logged.
-struct Failed;
-
-/// Logs why `what` failed the association.
-fn failure<E: core::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> Failed {
-    move |error| {
-        log::warn!("broker {what} failed: {error:?}");
-        Failed
+    fn push(&self, thread: Kthread) {
+        self.broker.runtime.run_queue().push(self.own(thread));
     }
-}
-
-/// Why [`Association::futex`] failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnterError {
-    /// A status for the runner; the association is unaffected.
-    Status(Status),
-    /// Serving failed, which ended the association.
-    Failed,
-}
-
-/// Ends an active association as the userland broker does when its runner
-/// goes away.
-fn end(association: BrokerHostAssociation<UserSharedMemory>, readiness: &KernelReadiness) {
-    readiness.close();
-    association.request_cancellation();
-    association.association_ending();
-    association.finish();
 }
 
 impl Drop for Association {
-    /// Ends the association if the process's end did not (see
-    /// [`Self::exited`]).
     fn drop(&mut self) {
         self.exited(ProcessExitStatus::Unknown);
     }
 }
 
+impl BrokerState {
+    fn run_process_to_completion(&self, parts: AssociationParts, runner: Runner) {
+        let words = parts.ring.memory().clone();
+        let inbox = words.inbox();
+        let process = self.serve_association_inner(parts, runner);
+        let status = loop {
+            if let Some(status) = inbox.ending() {
+                break status;
+            }
+            if inbox.take_handshake().is_some() {
+                inbox.reply(Err(Status::Denied));
+            }
+            words.wait(None);
+        };
+        if let Some(process) = process {
+            let _ = process.fail_start(BrokerError::PeerClosed, false, false);
+            process.retire(true);
+            let _ = process.complete_exit(status, CpuTime::default());
+        }
+        // Releasing the process's objects may have changed the deadlines.
+        self.publish_deadline(true);
+    }
+
+    fn serve_association_inner(
+        &self,
+        parts: AssociationParts,
+        runner: Runner,
+    ) -> Option<Arc<BrokerProcess>> {
+        let AssociationParts {
+            ring,
+            shared_memory,
+            readiness,
+            launcher,
+            shutdown_requested,
+        } = parts;
+        let words = ring.memory().clone();
+        let inbox = words.inbox();
+        let (mut launch, adopted) = match runner {
+            Runner::Root => (None, false),
+            Runner::Launched(launch) => (Some(launch), false),
+            Runner::Adopted(launch) => (Some(launch), true),
+        };
+        let request = loop {
+            if inbox.is_ending() {
+                return launch.map(|launch| launch.process().clone());
+            }
+            if adopted {
+                break Some(RUNNER_HANDSHAKE);
+            }
+            if let Some(request) = inbox.take_handshake() {
+                break request
+                    .as_slice()
+                    .and_then(|request| wire::decode_handshake_request(request).ok());
+            }
+            words.wait(None);
+        };
+        let Some(request) = request else {
+            inbox.reply(Err(Status::InvalidArgument));
+            return launch.map(|launch| launch.process().clone());
+        };
+        // `launch` lives until the reply, so a failed handshake fails the start.
+        let (process, startup) = match &mut launch {
+            Some(launch) => {
+                if adopted {
+                    install_shutdown(launch.process(), &shutdown_requested);
+                }
+                (launch.process().clone(), launch.startup.take())
+            }
+            None => match self.create_root() {
+                Ok(process) => {
+                    install_shutdown(&process, &shutdown_requested);
+                    (process, None)
+                }
+                Err(error) => {
+                    let response = BrokerHandshakeResponse::Error(error.into());
+                    inbox.reply(frame(&wire::encode_handshake_response(&response)));
+                    return None;
+                }
+            },
+        };
+        let mut setup = KernelHostSetup {
+            request: Some(request),
+            response: None,
+        };
+        let (association, reply) =
+            match connect(&process, startup, shared_memory, &readiness, &mut setup) {
+                Ok(association) => {
+                    let reply = setup
+                        .response
+                        .ok_or(Status::Denied)
+                        .and_then(|response| frame(&wire::encode_handshake_response(&response)));
+                    (association, reply)
+                }
+                Err(status) => (None, Err(status)),
+            };
+        let served = association.map(|association| {
+            let HostControlRingEndpoints {
+                lanes,
+                lane_demand: _,
+                notification_producer,
+            } = ring.into_host();
+            let [lane] = <[_; 1]>::try_from(lanes)
+                .unwrap_or_else(|_| unreachable!("a single-lane layout has one lane"));
+            readiness.activate(notification_producer);
+            // Before the reply, after which the runner uses the ring.
+            inbox.activate();
+            (association, lane)
+        });
+        self.publish_deadline(true);
+        let adoption_response = if adopted {
+            if served.is_none() {
+                readiness.failure_coordinator.report(format_args!(
+                    "a process clone's adoption activated no association"
+                ));
+            }
+            Some(reply)
+        } else {
+            inbox.reply(reply);
+            None
+        };
+        drop(launch);
+        let Some((association, lane)) = served else {
+            let _ = process.fail_start(BrokerError::PeerClosed, false, true);
+            process.retire(true);
+            return Some(process);
+        };
+        let lane = KernelCallLane {
+            lane,
+            words: words.clone(),
+            broker: self,
+            readiness: &readiness,
+            adoption_response,
+            served: false,
+        };
+        dispatch_requests(association, lane, &readiness, &launcher);
+        Some(process)
+    }
+
+    fn run_source(&self) {
+        let runtime = &self.runtime;
+        while !runtime.stopping.load(Ordering::SeqCst) {
+            let prepared = runtime.deadline.prepare_source();
+            self.poll_sources(false);
+            if runtime.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            prepared.sleep(runtime.deadline.get());
+        }
+    }
+
+    fn poll_sources(&self, wake: bool) {
+        self.stdio.poll(self.platform.now());
+        self.timers.fire();
+        self.sockets.poll();
+        if let Some(vsock) = &self.vsock {
+            vsock.poll();
+        }
+        self.publish_deadline(wake);
+    }
+
+    fn publish_deadline(&self, wake: bool) {
+        let changed = self.runtime.deadline.publish(|| {
+            [
+                self.timers.next_deadline(),
+                self.next_sources_deadline(),
+                self.stdio.next_deadline(
+                    self.platform.now(),
+                    self.runtime.threads.load(Ordering::SeqCst) != 0,
+                ),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        });
+        if changed && wake {
+            self.runtime.deadline.wake_source();
+        }
+    }
+
+    fn next_sources_deadline(&self) -> Option<Instant> {
+        timers::earliest(
+            self.sockets.next_deadline().map(timers::instant),
+            self.vsock.as_ref().and_then(|vsock| vsock.next_deadline()),
+        )
+    }
+
+    fn create_root(&self) -> Result<Arc<BrokerProcess>, BrokerError> {
+        self.core.create_process(
+            CallerCredential::HostGuaranteed,
+            &self.pid_namespace,
+            &self.fs,
+            &self.job,
+            default_host_names(),
+            None,
+        )
+    }
+}
+
+fn connect(
+    process: &Arc<BrokerProcess>,
+    startup: Option<ProcessStartupData>,
+    shared_memory: UserSharedMemory,
+    readiness: &Arc<KernelReadiness>,
+    setup: &mut KernelHostSetup,
+) -> Result<Option<BrokerHostAssociation<UserSharedMemory>>, Status> {
+    let shared_buffers = SharedBufferPool::new(shared_memory, SHARED_BUFFER_LAYOUT)
+        .map_err(|_| Status::Unsupported)?;
+    let readiness: Arc<dyn ReadinessSink> = readiness.clone();
+    let Ok(Ok(association)) = litebox_broker_host::setup_connection(
+        process,
+        startup,
+        setup,
+        Arc::new(shared_buffers),
+        readiness,
+        |_| Ok(()),
+    ) else {
+        return Ok(None);
+    };
+    if association.activate_process().is_err() {
+        association.finish();
+        return Err(Status::Denied);
+    }
+    Ok(Some(association))
+}
+
+fn dispatch_requests(
+    association: BrokerHostAssociation<UserSharedMemory>,
+    lane: KernelCallLane<'_>,
+    readiness: &Arc<KernelReadiness>,
+    launcher: &Arc<KernelProcessLauncher>,
+) {
+    serving::serve(readiness, || {
+        serve(&association, &readiness.failure_coordinator, launcher, lane);
+    });
+    association.request_cancellation();
+    association.association_ending();
+    readiness.close();
+}
+
+fn serve(
+    association: &BrokerHostAssociation<UserSharedMemory>,
+    failure_coordinator: &HostAssociationFailureCoordinator,
+    launcher: &Arc<KernelProcessLauncher>,
+    mut lane: KernelCallLane<'_>,
+) {
+    while !failure_coordinator.failed() {
+        let request = match lane.recv_request() {
+            Ok(HostReceive::Message(request)) => request,
+            Ok(HostReceive::PeerClosed) | Err(LaneEnded) => return,
+            Ok(HostReceive::ProtocolViolation) => {
+                failure_coordinator.report(format_args!("a request for the wrong protocol phase"));
+                return;
+            }
+        };
+        match association.execute_request_with(
+            request,
+            |process, operation, shared_buffers| {
+                handle_process_operation(launcher, process, operation, shared_buffers)
+            },
+            |response| lane.send_response(response),
+        ) {
+            Ok(()) | Err(BrokerHostError::AssociationFailed | BrokerHostError::Channel(_)) => {}
+            Err(error) => failure_coordinator.report(format_args!("request execution: {error:?}")),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HostAssociationFailureCoordinator {
+    failed: AtomicBool,
+}
+
+impl HostAssociationFailureCoordinator {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn report(&self, what: core::fmt::Arguments<'_>) {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            log::warn!("broker association failed: {what}");
+            cpu::notify_all();
+        }
+    }
+}
+
+struct KernelCallLane<'a> {
+    lane: HostControlRingLane<PinnedControlRing>,
+    words: PinnedControlRing,
+    broker: &'a BrokerState,
+    readiness: &'a KernelReadiness,
+    adoption_response: Option<Result<WireFrame, Status>>,
+    served: bool,
+}
+
+#[derive(Debug)]
+struct LaneEnded;
+
+fn fail(
+    failure_coordinator: &HostAssociationFailureCoordinator,
+    what: &str,
+    error: impl core::fmt::Debug,
+) -> LaneEnded {
+    failure_coordinator.report(format_args!("{what}: {error:?}"));
+    LaneEnded
+}
+
+impl KernelCallLane<'_> {
+    fn answer_handshake(&mut self) {
+        let inbox = self.words.inbox();
+        let Some(request) = inbox.take_handshake() else {
+            return;
+        };
+        let runners = request
+            .as_slice()
+            .and_then(|request| wire::decode_handshake_request(request).ok())
+            == Some(RUNNER_HANDSHAKE);
+        let reply = match self.adoption_response.take() {
+            Some(response) if runners => response,
+            Some(_) => Err(Status::InvalidArgument),
+            None => Err(Status::Denied),
+        };
+        inbox.reply(reply);
+    }
+
+    fn before_wait(&mut self, mismatches: &Mismatches, counter: &str) -> Result<(), LaneEnded> {
+        if mismatches.exhausted() {
+            self.readiness
+                .failure_coordinator
+                .report(format_args!("{counter} moves without messages"));
+            return Err(LaneEnded);
+        }
+        if core::mem::take(&mut self.served) {
+            self.broker.poll_sources(true);
+            self.readiness.flush();
+        }
+        Ok(())
+    }
+
+    fn after_wait(&self, mismatches: &mut Mismatches) {
+        let retry = self.words.inbox().take_mismatched();
+        mismatches.returned(retry);
+        if retry {
+            kthread::safe_point();
+        }
+    }
+}
+
+impl HostCallLane for KernelCallLane<'_> {
+    type Error = LaneEnded;
+
+    fn recv_request(&mut self) -> Result<HostReceive<BrokerRequest>, LaneEnded> {
+        let failure_coordinator = &self.readiness.failure_coordinator;
+        let mut mismatches = Mismatches::default();
+        let mut read = None;
+        loop {
+            // Before each read and dispatch: a dead process's request goes unserved.
+            if failure_coordinator.failed() {
+                return Err(LaneEnded);
+            }
+            if self.words.inbox().is_ending() {
+                return Ok(HostReceive::PeerClosed);
+            }
+            if let Some(request) = read {
+                return Ok(HostReceive::Message(request));
+            }
+            self.answer_handshake();
+            let consumer = &mut self.lane.request_consumer;
+            match consumer.try_read(wire::decode_request) {
+                Ok(ControlRingReadStatus::Message(request)) => {
+                    consumer
+                        .publish_head()
+                        .map_err(|error| fail(failure_coordinator, "request ring", error))?;
+                    consumer
+                        .wake_producer()
+                        .map_err(|error| fail(failure_coordinator, "request ring", error))?;
+                    if core::mem::replace(&mut self.served, true) {
+                        kthread::safe_point();
+                        // A request may change the source's deadline; this
+                        // one may block.
+                        self.broker.publish_deadline(true);
+                    }
+                    read = Some(request);
+                }
+                Ok(ControlRingReadStatus::Empty { wake_count }) => {
+                    self.before_wait(&mismatches, "the requests' producer wake counter")?;
+                    self.lane
+                        .request_consumer
+                        .wait_for_message(wake_count)
+                        .map_err(|error| fail(failure_coordinator, "request ring", error))?;
+                    self.after_wait(&mut mismatches);
+                }
+                Err(ControlRingReadError::Decode(WireError::WrongMessagePhase)) => {
+                    return Ok(HostReceive::ProtocolViolation);
+                }
+                Err(error) => return Err(fail(failure_coordinator, "request ring", error)),
+            }
+        }
+    }
+
+    fn send_response(&mut self, response: &BrokerResponse) -> Result<(), LaneEnded> {
+        let failure_coordinator = &self.readiness.failure_coordinator;
+        let frame = wire::encode_response(response);
+        let mut mismatches = Mismatches::default();
+        loop {
+            if failure_coordinator.failed() || self.words.inbox().is_ending() {
+                return Err(LaneEnded);
+            }
+            self.answer_handshake();
+            let producer = &mut self.lane.response_producer;
+            match producer.try_write(&frame) {
+                Ok(ControlRingWriteStatus::Written) => {
+                    return producer
+                        .wake_consumer()
+                        .map_err(|error| fail(failure_coordinator, "response ring", error));
+                }
+                Ok(ControlRingWriteStatus::Full { wake_count }) => {
+                    self.before_wait(&mismatches, "the responses' consumer wake counter")?;
+                    self.lane
+                        .response_producer
+                        .wait_for_capacity(wake_count)
+                        .map_err(|error| fail(failure_coordinator, "response ring", error))?;
+                    self.after_wait(&mut mismatches);
+                }
+                Err(error) => return Err(fail(failure_coordinator, "response ring", error)),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnterError {
+    /// A status for the runner; the association is unaffected.
+    Status(Status),
+    Failed,
+}
+
+/// On a broker thread: installing takes the broker core's locks.
+fn install_shutdown(process: &BrokerProcess, requested: &Arc<AtomicBool>) {
+    debug_assert!(kthread::in_kthread(), "kernel code reached broker code");
+    let requested = requested.clone();
+    process.install_shutdown(Arc::new(move || {
+        requested.store(true, Ordering::SeqCst);
+        cpu::notify_all();
+    }));
+}
+
 /// A child process to start (`StartChild`), for which the kernel creates a
 /// runner process (see [`Association::take_pending_associations`]), or adopts a
 /// process clone as its runner (`StartChildWithExistingRunner`), or a root
-/// (see [`Broker::associate`]). Dropping it before the process's handshake
-/// fails the start.
+/// (see [`BrokerHandle::associate`]). Dropping it before the process's
+/// handshake fails the start.
 pub struct PendingRunnerAssociation {
-    process: Arc<BrokerProcess>,
+    /// Until handed back: the kernel drops no reference to a broker process, as
+    /// the last one's cleanup takes broker locks.
+    process: Option<Arc<BrokerProcess>>,
     /// Until the handshake takes it; a root has none.
     startup: Option<ProcessStartupData>,
     /// See [`Self::clone_to_adopt`].
     clone: Option<u64>,
+    launcher: Weak<KernelProcessLauncher>,
+    shutdown_requested: Option<Arc<AtomicBool>>,
 }
 
 impl PendingRunnerAssociation {
@@ -1030,58 +1314,124 @@ impl PendingRunnerAssociation {
         self.clone
     }
 
-    /// Fails to start the process, e.g., if its runner process cannot be
-    /// created.
-    pub fn fail(self, error: BrokerError) {
-        let _ = self.process.fail_start(error, false, true);
+    pub fn fail(mut self, error: BrokerError) {
+        if !self.hand_back(error) {
+            let _ = self.process().fail_start(error, false, true);
+        }
+    }
+
+    fn process(&self) -> &Arc<BrokerProcess> {
+        self.process
+            .as_ref()
+            .expect("a start not handed back has its process")
+    }
+
+    fn hand_back(&mut self, error: BrokerError) -> bool {
+        if kthread::in_kthread() {
+            return false;
+        }
+        let launcher = core::mem::take(&mut self.launcher)
+            .upgrade()
+            .expect("the request that started a child waits for its start");
+        // Moved, not cloned: the request may drop every other reference first.
+        let start = Self {
+            process: self.process.take(),
+            startup: self.startup.take(),
+            clone: self.clone,
+            launcher: Weak::new(),
+            shutdown_requested: self.shutdown_requested.take(),
+        };
+        launcher.failed.lock().push((start, error));
+        launcher.started.wake(1);
+        true
     }
 }
 
 impl Drop for PendingRunnerAssociation {
-    /// Retires the process unless it started; `fail_start` keeps an earlier
-    /// failure's error. Either way, its start is over: the worker waiting for
-    /// it, on whichever CPU, looks again (see `KernelProcessLauncher`).
     fn drop(&mut self) {
-        if !matches!(self.process.startup_result(), Some(Ok(()))) {
-            let _ = self
-                .process
-                .fail_start(BrokerError::PeerClosed, false, true);
-            self.process.retire(true);
+        if self.launcher.strong_count() != 0 {
+            self.hand_back(BrokerError::PeerClosed);
         }
-        cpu::notify_all();
+        let Some(process) = &self.process else {
+            return;
+        };
+        debug_assert!(
+            kthread::in_kthread(),
+            "the kernel drops a broker process's reference, not handing its start back"
+        );
+        if kthread::in_kthread() && !matches!(process.startup_result(), Some(Ok(()))) {
+            let _ = process.fail_start(BrokerError::PeerClosed, false, true);
+            process.retire(true);
+        }
+        if let Some(launcher) = self.launcher.upgrade() {
+            launcher.started.wake(1);
+        }
     }
 }
 
-/// An association's [`ProcessLauncher`]: queues each child process for the
-/// kernel, and suspends the worker until the child starts or fails.
 #[derive(Default)]
 struct KernelProcessLauncher {
     pending: KernelMutex<Vec<PendingRunnerAssociation>>,
+    failed: KernelMutex<Vec<(PendingRunnerAssociation, BrokerError)>>,
+    started: WaitQueue,
+    ended: AtomicBool,
 }
 
 impl KernelProcessLauncher {
-    /// Queues `launch`, and suspends the worker until its process started or
-    /// failed, which notifies every CPU (see `PendingRunnerAssociation`'s
-    /// `Drop`): meanwhile, the kernel creates its runner process, or adopts
-    /// the process clone it names as its runner.
-    fn start(&self, launch: PendingRunnerAssociation) -> Result<(), BrokerError> {
-        let process = launch.process.clone();
+    /// None once the process ended: the kernel never ends it meanwhile, so it
+    /// fails no start after that, and [`Self::start`] fails those left.
+    fn take_pending(&self) -> Vec<PendingRunnerAssociation> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        core::mem::take(&mut *self.pending.lock())
+    }
+
+    fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        self.started.wake(1);
+    }
+
+    fn start(self: &Arc<Self>, mut launch: PendingRunnerAssociation) -> Result<(), BrokerError> {
+        let process = launch.process().clone();
+        launch.launcher = Arc::downgrade(self);
         self.pending.lock().push(launch);
         loop {
+            // Before the registration: failing a start is broker work, which may itself
+            // sleep.
+            let failed = core::mem::take(&mut *self.failed.lock());
+            for (launch, error) in failed {
+                launch.fail(error);
+            }
+            let prepared = self.started.prepare();
             if let Some(result) = process.startup_result() {
                 return result;
             }
-            assert!(
-                litebox_platform_vm_kernel::worker::suspend(),
-                "requests are served on the worker"
-            );
+            if self.ended.load(Ordering::SeqCst) {
+                // Failed as they drop, after the locks.
+                let _pending = core::mem::take(&mut *self.pending.lock());
+                let _failed = core::mem::take(&mut *self.failed.lock());
+                return process.fail_start(BrokerError::PeerClosed, false, true);
+            }
+            if self.failed.lock().is_empty() {
+                prepared.sleep(None);
+            }
         }
+    }
+}
+
+impl Drop for KernelProcessLauncher {
+    fn drop(&mut self) {
+        debug_assert!(
+            self.pending.lock().is_empty() && self.failed.lock().is_empty(),
+            "a launcher dropped with starts left"
+        );
     }
 }
 
 impl ProcessLauncher for KernelProcessLauncher {
     /// Never created: the kernel associates clones itself (see [`Self::launch_existing`]).
-    type ChildConnection = core::convert::Infallible;
+    type ChildConnection = Infallible;
 
     fn launch(
         self: Arc<Self>,
@@ -1092,17 +1442,25 @@ impl ProcessLauncher for KernelProcessLauncher {
         if image.is_some() {
             // Only from `create_image`, which creates none.
             PendingRunnerAssociation {
-                process,
+                process: Some(process),
                 startup: Some(startup),
                 clone: None,
+                launcher: Weak::new(),
+                shutdown_requested: None,
             }
             .fail(BrokerError::UnsupportedOperation);
             return Err(BrokerError::UnsupportedOperation);
         }
+        // Before the start is published, so that a shutdown reaches the child however
+        // late its first call comes.
+        let requested = Arc::default();
+        install_shutdown(&process, &requested);
         self.start(PendingRunnerAssociation {
-            process,
+            process: Some(process),
             startup: Some(startup),
             clone: None,
+            launcher: Weak::new(),
+            shutdown_requested: Some(requested),
         })
     }
 
@@ -1115,13 +1473,15 @@ impl ProcessLauncher for KernelProcessLauncher {
         process: Arc<BrokerProcess>,
         startup: ProcessStartupData,
         runner_descriptor: Vec<u8>,
-        _connection: Option<core::convert::Infallible>,
+        _connection: Option<Infallible>,
     ) -> Result<(), BrokerError> {
         let clone = litebox_common_vm_abi::decode_clone_descriptor(&runner_descriptor);
         let launch = PendingRunnerAssociation {
-            process,
+            process: Some(process),
             startup: Some(startup),
             clone,
+            launcher: Weak::new(),
+            shutdown_requested: None,
         };
         if clone.is_none() {
             log::warn!("rejected a runner descriptor that names no process clone");
@@ -1140,8 +1500,6 @@ impl ProcessLauncher for KernelProcessLauncher {
 mod tests {
     use super::CONTROL_RING_LAYOUT;
 
-    /// `ABI_VERSION` stands in for the userland broker's ring-layout token;
-    /// change both together.
     #[test]
     fn ring_layout_change_needs_an_abi_version_change() {
         assert_eq!(

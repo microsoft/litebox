@@ -12,20 +12,22 @@
 
 use crate::memory::{checked_range, copy_from_user, copy_to_user};
 use crate::sched::Parked;
-use crate::{Inner, State, Suspended, layout, new_thread, sched};
+use crate::{BrokerCall, Flow, Inner, State, Suspended, layout, new_thread, respond, sched};
 use alloc::sync::Arc;
 use core::cell::{Cell, RefCell, RefMut};
+use core::sync::atomic::{AtomicU64, Ordering};
 use litebox::utils::TruncateExt as _;
-use litebox_broker_vm_kernel::{EnterError, Entered, RingFutex};
+use litebox_broker_vm_kernel::{CONTROL_RING_LAYOUT, EnterError, WaitState};
 use litebox_common_linux::PtRegs;
 use litebox_common_vm_abi::{
-    CloneReply, CloneRequest, FutexOp, FutexRequest, InterruptThreadRequest, NewThread,
+    CloneReply, CloneRequest, FutexOp, FutexReply, FutexRequest, InterruptThreadRequest, NewThread,
     RUNNER_MANAGED_MIN, Registers, Status, USER_END, UserRange,
 };
 use litebox_platform::time::TimeProvider as _;
 use litebox_platform_vm_kernel::cpu::{self, CpuId};
 use litebox_platform_vm_kernel::{Instant, UserThreadState};
 use spin::mutex::SpinMutex;
+use zerocopy::IntoBytes as _;
 
 pub(crate) use litebox_common_vm_abi::MAIN_THREAD as MAIN;
 
@@ -52,9 +54,8 @@ pub(crate) struct Thread {
     /// next holder. Locked briefly: to move it, or to see whether it is there
     /// ([`Self::cpu_to_interrupt`]).
     pub(crate) parked: SpinMutex<Option<Parked>>,
-    /// While it runs, when its slice ends (see `sched`); `None` if nothing
-    /// else needs its CPU.
     pub(crate) slice_end: Cell<Option<Instant>>,
+    pub(crate) slice_start: Cell<Instant>,
     pub(crate) upcall_stack: UserRange,
     pub(crate) suspended: Cell<Suspended>,
     /// [`CallId::InterruptThread`](litebox_common_vm_abi::CallId::InterruptThread):
@@ -65,6 +66,8 @@ pub(crate) struct Thread {
     pub(crate) exited: Cell<bool>,
     /// Nanoseconds, for `sched` to pick the thread that used the least.
     pub(crate) cpu_time: Cell<u64>,
+    /// Added without the claim, for the claim's holder to fold into `cpu_time`.
+    pub(crate) broker_time: Arc<AtomicU64>,
 }
 
 impl Thread {
@@ -109,11 +112,13 @@ impl Thread {
             running: Cell::new(None),
             parked: SpinMutex::new(None),
             slice_end: Cell::new(None),
+            slice_start: Cell::new(Instant::from_nanos(0)),
             upcall_stack: thread.upcall_stack,
             suspended: Cell::new(Suspended::No),
             kicked: Cell::new(false),
             exited: Cell::new(false),
             cpu_time: Cell::new(0),
+            broker_time: Arc::default(),
         }
     }
 
@@ -157,11 +162,24 @@ impl Thread {
         self.running.get().filter(|_| self.parked.lock().is_none())
     }
 
-    /// Adds the time elapsed since `start` (its run, or a worker job for
-    /// it) to its CPU time, capped at one slice (see `sched::charged`).
     pub(crate) fn charge(&self, platform: &litebox_platform_vm_kernel::VmKernel, start: Instant) {
         let used = sched::charged_since(platform, start);
         self.cpu_time.set(self.cpu_time.get().saturating_add(used));
+    }
+
+    pub(crate) fn fold_broker_time(&self) {
+        let used = self.broker_time.swap(0, Ordering::Relaxed);
+        self.cpu_time.set(self.cpu_time.get().saturating_add(used));
+    }
+
+    pub(crate) fn add_broker_time(&self, used: u64) {
+        self.broker_time.fetch_add(used, Ordering::Relaxed);
+    }
+
+    pub(crate) fn start_slice(&self, platform: &litebox_platform_vm_kernel::VmKernel) -> Instant {
+        let now = platform.now();
+        self.slice_start.set(now);
+        now
     }
 }
 
@@ -172,19 +190,6 @@ pub(crate) struct FutexWait {
     deadline: Option<Instant>,
 }
 
-/// What a [`CallId::Futex`](litebox_common_vm_abi::CallId::Futex) leaves to
-/// the caller.
-pub(crate) enum FutexFlow {
-    /// Return successfully, with how many threads it woke.
-    Done(u64),
-    /// Suspend the thread so.
-    Block(Suspended),
-    /// Make the call again later (see `Inner::retry`).
-    Retry,
-    /// The broker association failed.
-    Failed,
-}
-
 /// Where a [`FutexWait`] stands.
 pub(crate) enum FutexState {
     Ended(Result<(), Status>),
@@ -192,6 +197,21 @@ pub(crate) enum FutexState {
     Blocked {
         wake: Option<Instant>,
     },
+}
+
+fn waits_on(thread: &Thread, offset: usize) -> bool {
+    matches!(thread.suspended.get(), Suspended::Waiting(wait) if wait.offset() == offset)
+}
+
+/// The reply first: the call may read a word the slot overlaps.
+fn block(thread: &Thread, slot: u64, suspended: Suspended) -> Flow {
+    match copy_to_user(slot, FutexReply { woken: 0 }.as_bytes()) {
+        Ok(()) => {
+            thread.suspended.set(suspended);
+            Flow::Stop
+        }
+        Err(status) => Flow::Return(Err(status)),
+    }
 }
 
 fn user_address(addr: u64) -> bool {
@@ -225,29 +245,6 @@ fn pt_regs(regs: &Registers) -> PtRegs {
 }
 
 impl Inner {
-    /// The main thread, which every process has.
-    pub(crate) fn main_thread(&self) -> Arc<Thread> {
-        self.threads
-            .borrow()
-            .first()
-            .filter(|thread| thread.is_main())
-            .cloned()
-            .expect("the main thread is the first")
-    }
-
-    /// The thread the worker's serving is for (see `sched`): the last to
-    /// make a broker call, which may have published requests, else the main
-    /// thread.
-    pub(crate) fn broker_requester(&self) -> Arc<Thread> {
-        let id = self.broker_requester.get();
-        self.threads
-            .borrow()
-            .iter()
-            .find(|thread| thread.id == id && !thread.exited.get())
-            .cloned()
-            .unwrap_or_else(|| self.main_thread())
-    }
-
     /// The threads that have not exited.
     pub(crate) fn live_threads(&self) -> usize {
         self.threads
@@ -325,66 +322,113 @@ impl Inner {
             self.notified.set(true);
             self.interrupt_running();
         }
-        if clear != 0 && clear.is_multiple_of(4) && copy_to_user(clear, &0u32.to_ne_bytes()).is_ok()
+        // Not on the broker's control ring, whose words are its futex's.
+        if clear != 0
+            && clear.is_multiple_of(4)
+            && !layout::BROKER_CONTROL_RING.contains(clear)
+            && copy_to_user(clear, &0u32.to_ne_bytes()).is_ok()
         {
             self.futex_wake(clear, u64::MAX);
+        }
+        // The one left may be in a ring Wait that is now `Stalled`: a CPU polls it
+        // again.
+        if self.live_threads() == 1
+            && self.threads.borrow().iter().any(|other| {
+                matches!(other.suspended.get(), Suspended::Waiting(wait) if wait.may_stall())
+            })
+        {
+            self.share();
         }
         log::debug!("thread {} exited", thread.id);
     }
 
-    /// [`CallId::Futex`](litebox_common_vm_abi::CallId::Futex): the
-    /// broker's on its control ring (see `litebox_common_vm_abi`, Broker),
-    /// else between the process's threads.
-    pub(crate) fn futex(&self, thread: &Thread, r: &FutexRequest) -> Result<FutexFlow, Status> {
+    pub(crate) fn futex(&self, thread: &Thread, r: &FutexRequest, slot: u64) -> Flow {
         let unused = match r.op {
             FutexOp::Wait => r.count,
             FutexOp::Wake => u64::from(r.expected) | r.deadline,
         };
         if !r.addr.is_multiple_of(4) || unused != 0 {
-            return Err(Status::InvalidArgument);
+            return Flow::Return(Err(Status::InvalidArgument));
         }
         let ring = layout::BROKER_CONTROL_RING;
         if ring.contains(r.addr) {
-            return self.ring_futex(thread, (r.addr - ring.start).trunc(), r);
+            let offset = (r.addr - ring.start).trunc();
+            return self
+                .ring_futex(thread, offset, r, slot)
+                .unwrap_or_else(|error| match error {
+                    EnterError::Status(status) => Flow::Return(Err(status)),
+                    EnterError::Failed => {
+                        self.kill("broker association failed");
+                        Flow::Stop
+                    }
+                });
         }
-        Ok(match r.op {
-            FutexOp::Wait => self
-                .futex_wait(thread, r)?
-                .map_or(FutexFlow::Done(0), |wait| {
-                    FutexFlow::Block(Suspended::Futex(wait))
-                }),
-            FutexOp::Wake => FutexFlow::Done(self.futex_wake(r.addr, r.count)),
-        })
+        match r.op {
+            FutexOp::Wait => match self.futex_wait(thread, r) {
+                Ok(Some(wait)) => block(thread, slot, Suspended::Futex(wait)),
+                result => respond(r, slot, result.map(|_| FutexReply { woken: 0 })),
+            },
+            FutexOp::Wake => {
+                let woken = self.futex_wake(r.addr, r.count);
+                respond(r, slot, Ok(FutexReply { woken }))
+            }
+        }
     }
 
-    /// The broker's futex, on the word at `offset` into the control ring.
     fn ring_futex(
         &self,
         thread: &Thread,
         offset: usize,
         r: &FutexRequest,
-    ) -> Result<FutexFlow, Status> {
-        if self.broker_busy() {
-            // The worker is using the association (see `sched`).
-            return Ok(FutexFlow::Retry);
+        slot: u64,
+    ) -> Result<Flow, EnterError> {
+        if r.op == FutexOp::Wait {
+            let deadline = (r.deadline != 0).then(|| Instant::from_nanos(r.deadline));
+            let wait = self.broker.wait(offset, r.expected, deadline)?;
+            return match self.broker.poll_wait(&wait, self.live_threads() == 1) {
+                WaitState::Ended(ended) => {
+                    ended.map(|()| respond(r, slot, Ok(FutexReply { woken: 0 })))
+                }
+                WaitState::Blocked { .. } => Ok(block(thread, slot, Suspended::Waiting(wait))),
+            };
         }
-        // Either may have published requests.
-        self.broker_requester.set(thread.id);
-        let op = match r.op {
-            FutexOp::Wait => RingFutex::Wait {
-                expected: r.expected,
-                deadline: (r.deadline != 0).then(|| Instant::from_nanos(r.deadline)),
-            },
-            FutexOp::Wake => RingFutex::Wake,
+        // Replies before it wakes: one whose reply cannot be written wakes nobody.
+        let broker = self.broker.wake(offset, r.count)?;
+        // There, a Wake only publishes (see `litebox_common_vm_abi`).
+        let rest = if offset == CONTROL_RING_LAYOUT.notifications().consumer_wake_offset() {
+            0
+        } else {
+            r.count - u64::from(broker.is_some())
         };
-        match self.broker.futex(offset, op) {
-            Ok(Entered::Done) => Ok(FutexFlow::Done(0)),
-            // The worker serves at once (see `sched`).
-            Ok(Entered::Woke) => Ok(FutexFlow::Block(Suspended::Yielded)),
-            Ok(Entered::Wait(wait)) => Ok(FutexFlow::Block(Suspended::Waiting(wait))),
-            Err(EnterError::Status(status)) => Err(status),
-            Err(EnterError::Failed) => Ok(FutexFlow::Failed),
+        let waiting = |other: &&Arc<Thread>| waits_on(other, offset);
+        let waits = (self.threads.borrow().iter().filter(waiting).count() as u64).min(rest);
+        let woken = u64::from(broker.is_some()) + waits;
+        copy_to_user(slot, FutexReply { woken }.as_bytes()).map_err(EnterError::Status)?;
+        // Not a success for a failed association.
+        if self.broker.has_failed() {
+            return Err(EnterError::Failed);
         }
+        for other in self
+            .threads
+            .borrow()
+            .iter()
+            .filter(waiting)
+            .take(waits.trunc())
+        {
+            other.suspended.set(Suspended::Woken(Ok(())));
+        }
+        if waits != 0 {
+            self.share_cpu();
+        }
+        Ok(match broker {
+            Some(ticket) => {
+                thread
+                    .suspended
+                    .set(Suspended::InBroker(BrokerCall::Wake(ticket)));
+                Flow::Stop
+            }
+            None => Flow::Return(Ok(())),
+        })
     }
 
     fn futex_wait(&self, thread: &Thread, r: &FutexRequest) -> Result<Option<FutexWait>, Status> {
@@ -402,8 +446,6 @@ impl Inner {
         }
     }
 
-    /// Where `wait` stands, after firing due timers and publishing
-    /// readiness.
     pub(crate) fn poll_futex(&self, thread: &Thread, wait: &FutexWait) -> FutexState {
         self.broker.poll_events();
         if self.take_interrupt(thread) {
@@ -413,14 +455,10 @@ impl Inner {
         if wait.deadline.is_some_and(|deadline| now >= deadline) {
             return FutexState::Ended(Err(Status::TimedOut));
         }
-        let wake = [
-            wait.deadline,
-            self.armed_deadline.get(),
-            self.broker.next_timer_deadline(),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let wake = [wait.deadline, self.armed_deadline.get()]
+            .into_iter()
+            .flatten()
+            .min();
         FutexState::Blocked { wake }
     }
 
