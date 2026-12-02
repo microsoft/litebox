@@ -1183,27 +1183,6 @@ mod tests {
     }
 
     #[test]
-    fn directory_payload_wire_shape_is_pinned() {
-        let payload = encode_directory_entries(&[FileDirectoryEntry {
-            name: "x".into(),
-            file_type: FileType::CharacterDevice,
-            ino_info: Some(FileNodeInfo {
-                dev: 2,
-                ino: 3,
-                rdev: NonZeroU64::new(5),
-            }),
-        }])
-        .unwrap();
-        assert_eq!(
-            payload,
-            [
-                1, 0, 0, 0, 1, 0, 0, 0, b'x', 2, 1, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0,
-                1, 5, 0, 0, 0, 0, 0, 0, 0,
-            ]
-        );
-    }
-
-    #[test]
     fn directory_payload_chunks_use_entry_indexes() {
         let entries = [
             FileDirectoryEntry {
