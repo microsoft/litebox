@@ -909,10 +909,10 @@ pub trait Vtl1Gate {
     /// page at `cpu_online_mask_pfn`.
     fn boot_aps(&self, cpu_online_mask_pfn: u64) -> Result<(), VsmError>;
 
-    /// Read the platform root key from VTL0 `key_pa` and store it in VTL1 state.
-    fn set_platform_root_key(&self, key_pa: u64) -> Result<(), VsmError>;
+    /// Store the platform root key in VTL1 state.
+    fn set_platform_root_key(&self, key: &[u8; PRK_LEN]) -> Result<(), VsmError>;
 
-    /// Read a CRNG seed from VTL0 `trusted_seed_pa` and store it in VTL1.
+    /// Store the CRNG seed in VTL1 state.
     fn set_crng_seed(&self, seed: &[u8; CRNG_SEED_LEN]) -> Result<(), VsmError>;
 
     /// Close VTL1's window of trusting VTL0, making

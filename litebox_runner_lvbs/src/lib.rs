@@ -312,6 +312,7 @@ fn exchange_secrets(platform: &'static Platform, request_pa: u64) -> i64 {
     else {
         return Errno::EFAULT.as_neg().into();
     };
+    // TODO: Avoid unnecessary copy of IDK_S output fields, which are currently not directly used.
     let Ok(request) = request_ptr.read_at_offset(0) else {
         return Errno::EFAULT.as_neg().into();
     };
@@ -342,7 +343,7 @@ fn exchange_secrets(platform: &'static Platform, request_pa: u64) -> i64 {
 
     let vtl1 = LvbsVtl1Gate::mint(platform);
     let result = vtl1
-        .set_platform_root_key(request_pa)
+        .set_platform_root_key(&request.prk)
         .and_then(|()| vtl1.set_crng_seed(&request.idks_seed));
     if let Err(error) = result {
         return vsm_error_to_errno(error).as_neg().into();

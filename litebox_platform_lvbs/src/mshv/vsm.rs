@@ -784,17 +784,18 @@ impl Vtl1Gate for LvbsVtl1Gate {
         self.platform.signal_end_of_boot();
     }
 
-    fn set_platform_root_key(&self, key_pa: u64) -> Result<(), VsmError> {
+    fn set_platform_root_key(
+        &self,
+        key: &[u8; litebox_common_lvbs::PRK_LEN],
+    ) -> Result<(), VsmError> {
         if self.platform.end_of_boot_reached() {
             return Err(VsmError::OperationAfterEndOfBoot("set platform root key"));
         }
 
-        let key_pa = PhysAddr::try_new(key_pa).map_err(|_| VsmError::InvalidPhysicalAddress)?;
-        // Read into the vault installer's zeroized boot buffer.
+        // Copy into the vault installer's zeroized boot buffer.
         let result = crate::vault::install(self.platform.page_table_manager(), |prk| {
-            LvbsVtl0Gate::mint(self.platform)
-                .read_vtl0_contiguous(key_pa.as_u64(), prk)
-                .map_err(|_| VsmError::Vtl0CopyFailed)
+            prk.copy_from_slice(key);
+            Ok::<(), VsmError>(())
         });
         match result {
             // Set once: keep the first key.
