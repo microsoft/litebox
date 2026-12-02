@@ -441,6 +441,8 @@ bitflags::bitflags! {
 #[repr(u32)]
 #[derive(IntEnum)]
 pub enum InodeType {
+    /// Anonymous inode with no file-type mode bits.
+    Anonymous = 0,
     /// FIFO (named pipe)
     NamedPipe = 0o010000,
     /// character device
@@ -464,6 +466,7 @@ impl From<FileType> for InodeType {
             FileType::Directory => InodeType::Dir,
             FileType::CharacterDevice => InodeType::CharDevice,
             FileType::SymbolicLink => InodeType::SymLink,
+            FileType::AnonymousInode => InodeType::Anonymous,
             _ => unimplemented!(),
         }
     }
@@ -496,6 +499,7 @@ impl From<FileType> for DirentType {
             FileType::Directory => DirentType::Directory,
             FileType::CharacterDevice => DirentType::CharDevice,
             FileType::SymbolicLink => DirentType::SymLink,
+            FileType::AnonymousInode => DirentType::Unknown,
             _ => unimplemented!(),
         }
     }

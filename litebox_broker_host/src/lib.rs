@@ -47,8 +47,8 @@ use litebox_broker_protocol::message::{
     ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
     ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest, SegmentResponse,
     SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest,
-    SocketResponse, ThreadRequest, ThreadResponse, TimerRequest, TimerResponse, UnixSocketRequest,
-    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
+    SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse,
+    VsockSocketRequest, VsockSocketResponse,
 };
 use litebox_broker_protocol::pipe::{
     CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE, ReadPipeResponse, WritePipeResponse,
@@ -76,9 +76,7 @@ use litebox_broker_protocol::socket::{
     MAX_UDP_DATAGRAM_SIZE, ReceiveFlags, ReceiveFromSocketResponse, ReceiveSocketResponse,
     SendSocketResponse, SendToSocketResponse, SocketOutcome,
 };
-use litebox_broker_protocol::timer::{
-    CreateTimerResponse, GetTimerResponse, ReadClocksResponse, ReadTimerResponse, SetTimerResponse,
-};
+use litebox_broker_protocol::timer::ReadClocksResponse;
 use litebox_broker_protocol::unix_socket::{
     AcceptUnixSocketResponse, CreateUnixSocketPairResponse, CreateUnixSocketResponse,
     ENCODED_TRANSFERRED_OBJECT_SIZE, GetUnixSocketNameResponse, GetUnixSocketOptionResponse,
@@ -531,8 +529,12 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::Pipe(request) => {
             handle_pipe_request(process, request, shared_buffers).map(BrokerResult::Pipe)
         }
-        BrokerOperation::Timer(request) => {
-            handle_timer_request(process, request, readiness_sink).map(BrokerResult::Timer)
+        BrokerOperation::ReadClocks => {
+            let (monotonic, realtime) = litebox_broker_core::timer::read_clocks(process);
+            Ok(BrokerResult::ReadClocks(ReadClocksResponse {
+                monotonic,
+                realtime,
+            }))
         }
         BrokerOperation::Signal(request) => {
             handle_signal_request(process, request, readiness_sink).map(BrokerResult::Signal)
@@ -2235,38 +2237,6 @@ fn handle_shared_futex_request(
     response.map_err(RequestFailure::from)
 }
 
-fn handle_timer_request(
-    process: &BrokerProcess,
-    request: TimerRequest,
-    readiness_sink: &Arc<dyn ReadinessSink>,
-) -> RequestResult<TimerResponse> {
-    let response = match request {
-        TimerRequest::Create(request) => litebox_broker_core::timer::create(
-            process,
-            readiness_sink,
-            request.flags,
-            request.clock,
-        )
-        .map(|handle| TimerResponse::Create(CreateTimerResponse { handle })),
-        TimerRequest::Set(request) => {
-            litebox_broker_core::timer::set(process, request.handle, request.setting)
-                .map(|previous| TimerResponse::Set(SetTimerResponse { previous }))
-        }
-        TimerRequest::Get(request) => litebox_broker_core::timer::get(process, request.handle)
-            .map(|current| TimerResponse::Get(GetTimerResponse { current })),
-        TimerRequest::Read(request) => litebox_broker_core::timer::read(process, request.handle)
-            .map(|expirations| TimerResponse::Read(ReadTimerResponse { expirations })),
-        TimerRequest::ReadClocks => {
-            let (monotonic, realtime) = litebox_broker_core::timer::read_clocks(process);
-            Ok(TimerResponse::ReadClocks(ReadClocksResponse {
-                monotonic,
-                realtime,
-            }))
-        }
-    };
-    response.map_err(RequestFailure::from)
-}
-
 fn handle_signal_request(
     process: &BrokerProcess,
     request: SignalRequest,
@@ -2471,10 +2441,7 @@ mod tests {
         ShutdownSocketRequest, SocketConnectionStatus, SocketError, SocketOptionName,
         SocketOptionValue, SocketType,
     };
-    use litebox_broker_protocol::timer::{
-        CreateTimerRequest, GetTimerRequest, ReadTimerRequest, SetTimerRequest, TimerClock,
-        TimerSetting, TimerSpec,
-    };
+    use litebox_broker_protocol::timer::{CreateTimerRequest, TimerClock, TimerSetting, TimerSpec};
     use litebox_broker_protocol::unix_socket::{
         ConnectUnixSocketRequest, CreateUnixSocketRequest, ReceiveUnixSocketRequest,
         SendUnixSocketRequest, TransferredObject, UnixSocketName,
@@ -4220,20 +4187,36 @@ mod tests {
     }
 
     fn active_requests_operate_timers(broker: &TestBroker, clock: &ManualTimerProvider) {
+        use litebox_broker_protocol::fd::{
+            FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse,
+        };
+
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let response = handle_test_request(
-            &process,
-            BrokerOperation::Timer(TimerRequest::Create(CreateTimerRequest {
+
+        let buffers = test_shared_buffers();
+        let request = |operation| {
+            handle_test_request_with_buffers(
+                &process,
+                BrokerOperation::Fd(FdRequest {
+                    pending_child: None,
+                    operation,
+                }),
+                &buffers,
+            )
+        };
+        let response = request(FdOperation::Create {
+            object: FdCreate::Timer(CreateTimerRequest {
                 flags: FileOpenFlags::NONE,
                 clock: TimerClock::RealTime,
-            })),
-        );
-        let BrokerResult::Timer(TimerResponse::Create(CreateTimerResponse { handle })) = response
-        else {
+            }),
+            cloexec: false,
+        });
+        let BrokerResult::Fd(FdResponse::Installed { first, .. }) = response else {
             panic!("unexpected create response: {response:?}");
         };
+        let fd = first.number;
         let setting = TimerSetting::Absolute {
             deadline: Duration::new(1, 10),
             interval_ns: 5,
@@ -4242,45 +4225,44 @@ mod tests {
         };
 
         assert_eq!(
-            handle_test_request(
-                &process,
-                BrokerOperation::Timer(TimerRequest::Set(SetTimerRequest { handle, setting }))
-            ),
-            BrokerResult::Timer(TimerResponse::Set(SetTimerResponse {
-                previous: TimerSpec::default()
-            }))
+            request(FdOperation::TimerSet { fd, setting }),
+            BrokerResult::Fd(FdResponse::Timer(TimerSpec::default()))
         );
-        assert_eq!(
-            handle_test_request(
-                &process,
-                BrokerOperation::Timer(TimerRequest::Read(ReadTimerRequest { handle }))
-            ),
-            BrokerResult::Error(ErrorCode::WouldBlock)
-        );
+        let read = |file| {
+            request(FdOperation::Io {
+                file,
+                buffer: single_slot_sequence(0, 8),
+                write: false,
+            })
+        };
+        let BrokerResult::Fd(FdResponse::WouldBlock {
+            object,
+            retry,
+            transferred: 0,
+        }) = read(FdIoTarget::Number(fd))
+        else {
+            panic!("expected a blocked timerfd read");
+        };
+        assert_eq!(object, first.handle);
         clock.advance(Duration::from_nanos(12));
         assert_eq!(
-            handle_test_request(
-                &process,
-                BrokerOperation::Timer(TimerRequest::Get(GetTimerRequest { handle }))
-            ),
-            BrokerResult::Timer(TimerResponse::Get(GetTimerResponse {
-                current: TimerSpec {
-                    value_ns: 3,
-                    interval_ns: 5
-                }
+            request(FdOperation::TimerGet(fd)),
+            BrokerResult::Fd(FdResponse::Timer(TimerSpec {
+                value_ns: 3,
+                interval_ns: 5,
             }))
         );
         assert_eq!(
-            handle_test_request(
-                &process,
-                BrokerOperation::Timer(TimerRequest::Read(ReadTimerRequest { handle }))
-            ),
-            BrokerResult::Timer(TimerResponse::Read(ReadTimerResponse { expirations: 1 }))
+            read(FdIoTarget::Retry(retry)),
+            BrokerResult::Fd(FdResponse::Io(8))
         );
-        assert_eq!(
-            handle_test_request(&process, BrokerOperation::CloseObject(handle)),
-            BrokerResult::ObjectClosed
-        );
+        let mut bytes = [0; 8];
+        buffers.read(SharedBufferSlotIndex(0), &mut bytes).unwrap();
+        assert_eq!(u64::from_ne_bytes(bytes), 1);
+        assert!(matches!(
+            request(FdOperation::Close(fd)),
+            BrokerResult::Fd(FdResponse::Changed(_))
+        ));
         assert_eq!(clock.alarm_count(), 0);
     }
 

@@ -16,7 +16,7 @@ use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::timer::{TimerClock, TimerSetting, TimerSpec};
 
-use crate::object::{ObjectEntry, ObjectRights, StatusFlags};
+use crate::object::{ObjectEntry, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessSink, SharedReadinessWatchers};
 use crate::{BrokerError, BrokerProcess, Result};
 
@@ -98,59 +98,11 @@ pub fn create(
     )
 }
 
-/// Arms or disarms a timer, returning its previous schedule.
-///
-/// A zero deadline or relative delay disarms the timer. Unconsumed expirations
-/// are discarded.
-pub fn set(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    setting: impl Into<TimerSetting>,
-) -> Result<TimerSpec> {
-    let object = process.authorized_object(handle, ObjectRights::WRITE)?;
-    let mut object = object.write();
-    Ok(object.as_timer_mut()?.set(setting.into()))
-}
-
-/// Returns a timer's current schedule.
-pub fn get(process: &BrokerProcess, handle: ObjectHandle) -> Result<TimerSpec> {
-    let object = process.authorized_object(handle, ObjectRights::WAIT)?;
-    let object = object.read();
-    let timer = object.as_timer()?;
-    Ok(timer.current(timer.clock.now()))
-}
-
 /// Returns the provider's monotonic and wall-clock times, in that order.
 #[must_use]
 pub fn read_clocks(process: &BrokerProcess) -> (Duration, Duration) {
     let clock = &process.core.timer_provider;
     (clock.now(), clock.current_time())
-}
-
-/// Consumes a timer's pending expirations, returning how many passed.
-///
-/// Returns `WouldBlock` if none has passed, or `NonBlockingWouldBlock` if the
-/// timer is also non-blocking.
-pub fn read(process: &BrokerProcess, handle: ObjectHandle) -> Result<u64> {
-    let object = process.authorized_object(handle, ObjectRights::WAIT)?;
-    let mut object = object.write();
-    object.as_timer_mut()?.read()
-}
-
-impl ObjectEntry {
-    fn as_timer(&self) -> Result<&TimerObject> {
-        match self {
-            Self::Timer(timer) => Ok(timer),
-            _ => Err(BrokerError::InvalidRights),
-        }
-    }
-
-    fn as_timer_mut(&mut self) -> Result<&mut TimerObject> {
-        match self {
-            Self::Timer(timer) => Ok(timer),
-            _ => Err(BrokerError::InvalidRights),
-        }
-    }
 }
 
 /// A timer, whose references share its clock, schedule, and status flags.
@@ -176,7 +128,8 @@ impl TimerObject {
         }
     }
 
-    fn set(&mut self, setting: TimerSetting) -> TimerSpec {
+    /// Arms or disarms a timer, returning its previous schedule.
+    pub(crate) fn set(&mut self, setting: TimerSetting) -> TimerSpec {
         let spec = match setting {
             TimerSetting::Relative(spec) => spec,
             TimerSetting::Absolute {
@@ -210,7 +163,8 @@ impl TimerObject {
         previous
     }
 
-    fn read(&mut self) -> Result<u64> {
+    /// Consumes the timer's pending expirations.
+    pub(crate) fn read(&mut self) -> Result<u64> {
         let now = self.clock.now();
         let expirations = self.expirations(now);
         if expirations == 0 {
@@ -235,6 +189,10 @@ impl TimerObject {
     /// Changes the status flags in `mask` to their values in `flags`.
     pub(crate) fn set_status_flags(&mut self, mask: FileOpenFlags, flags: FileOpenFlags) {
         self.status.set(mask, flags);
+    }
+
+    pub(crate) fn get(&self) -> TimerSpec {
+        self.current(self.clock.now())
     }
 
     fn current(&self, now: Duration) -> TimerSpec {
@@ -331,6 +289,19 @@ mod tests {
         )
     }
 
+    fn with_timer<T>(
+        process: &BrokerProcess,
+        handle: ObjectHandle,
+        f: impl FnOnce(&mut super::TimerObject) -> T,
+    ) -> T {
+        let (object, _) = process.object_reference(handle).unwrap();
+        let mut object = object.write();
+        let super::ObjectEntry::Timer(timer) = &mut *object else {
+            panic!("expected a timer");
+        };
+        f(timer)
+    }
+
     #[test]
     fn timer_expirations_are_derived_from_the_clock() {
         let clock = Arc::new(ManualTimerProvider::default());
@@ -338,14 +309,21 @@ mod tests {
         let sink = Arc::new(TestReadinessSink::default());
         let handle = create(&process, &sink, FileOpenFlags::NONE).unwrap();
         let republished = || sink.republished.lock().unwrap().clone();
+        let get = || with_timer(&process, handle, |timer| timer.get());
+        let read = || with_timer(&process, handle, super::TimerObject::read);
+        let set = |value| {
+            with_timer(&process, handle, |timer| {
+                timer.set(TimerSetting::Relative(value))
+            })
+        };
 
-        assert_eq!(super::get(&process, handle), Ok(spec(0, 0)));
-        assert_eq!(super::read(&process, handle), Err(BrokerError::WouldBlock));
+        assert_eq!(get(), spec(0, 0));
+        assert_eq!(read(), Err(BrokerError::WouldBlock));
 
         // One-shot: expires once, then stays disarmed.
-        assert_eq!(super::set(&process, handle, spec(100, 0)), Ok(spec(0, 0)));
+        assert_eq!(set(spec(100, 0)), spec(0, 0));
         clock.advance(Duration::from_nanos(40));
-        assert_eq!(super::get(&process, handle), Ok(spec(60, 0)));
+        assert_eq!(get(), spec(60, 0));
         assert_eq!(
             process.check_readiness(handle),
             Ok(ReadinessFlags::default())
@@ -354,9 +332,9 @@ mod tests {
         clock.advance(Duration::from_nanos(60));
         assert_eq!(republished(), [(handle, ReadinessFlags::READ)]);
         assert_eq!(process.check_readiness(handle), Ok(ReadinessFlags::READ));
-        assert_eq!(super::get(&process, handle), Ok(spec(0, 0)));
-        assert_eq!(super::read(&process, handle), Ok(1));
-        assert_eq!(super::read(&process, handle), Err(BrokerError::WouldBlock));
+        assert_eq!(get(), spec(0, 0));
+        assert_eq!(read(), Ok(1));
+        assert_eq!(read(), Err(BrokerError::WouldBlock));
         assert_eq!(
             process.check_readiness(handle),
             Ok(ReadinessFlags::default())
@@ -365,21 +343,21 @@ mod tests {
         assert_eq!(republished().len(), 1);
 
         // Periodic: overruns accumulate until read, and the phase is kept.
-        assert_eq!(super::set(&process, handle, spec(10, 30)), Ok(spec(0, 0)));
+        assert_eq!(set(spec(10, 30)), spec(0, 0));
         clock.advance(Duration::from_nanos(75));
         assert_eq!(republished().len(), 2);
-        assert_eq!(super::get(&process, handle), Ok(spec(25, 30)));
-        assert_eq!(super::read(&process, handle), Ok(3));
-        assert_eq!(super::get(&process, handle), Ok(spec(25, 30)));
+        assert_eq!(get(), spec(25, 30));
+        assert_eq!(read(), Ok(3));
+        assert_eq!(get(), spec(25, 30));
         clock.advance(Duration::from_nanos(25));
         assert_eq!(republished().len(), 3);
-        assert_eq!(super::get(&process, handle), Ok(spec(30, 30)));
+        assert_eq!(get(), spec(30, 30));
 
         // Re-arming discards unconsumed expirations and reports the old schedule.
-        assert_eq!(super::set(&process, handle, spec(50, 0)), Ok(spec(30, 30)));
-        assert_eq!(super::read(&process, handle), Err(BrokerError::WouldBlock));
-        assert_eq!(super::set(&process, handle, spec(0, 7)), Ok(spec(50, 0)));
-        assert_eq!(super::get(&process, handle), Ok(spec(0, 7)));
+        assert_eq!(set(spec(50, 0)), spec(30, 30));
+        assert_eq!(read(), Err(BrokerError::WouldBlock));
+        assert_eq!(set(spec(0, 7)), spec(50, 0));
+        assert_eq!(get(), spec(0, 7));
         clock.advance(Duration::from_micros(1));
         assert_eq!(republished().len(), 3);
 
@@ -399,13 +377,15 @@ mod tests {
         )
         .unwrap();
 
-        super::set(&process, handle, spec(u64::MAX, u64::MAX)).unwrap();
-        assert_eq!(super::get(&process, handle), Ok(spec(u64::MAX, u64::MAX)));
+        with_timer(&process, handle, |timer| {
+            timer.set(spec(u64::MAX, u64::MAX).into());
+            assert_eq!(timer.get(), spec(u64::MAX, u64::MAX));
 
-        super::set(&process, handle, spec(1, 1)).unwrap();
-        clock.advance(Duration::from_secs(u64::MAX / 2));
-        assert_eq!(super::read(&process, handle), Ok(u64::MAX));
-        assert_eq!(super::get(&process, handle), Ok(spec(1, 1)));
+            timer.set(spec(1, 1).into());
+            clock.advance(Duration::from_secs(u64::MAX / 2));
+            assert_eq!(timer.read(), Ok(u64::MAX));
+            assert_eq!(timer.get(), spec(1, 1));
+        });
     }
 
     #[test]
@@ -449,18 +429,18 @@ mod tests {
             .unwrap();
 
         // The duplicated reference uses the original clock and arms the shared alarm.
-        super::set(
-            &target,
-            duplicated,
-            TimerSetting::Absolute {
+        with_timer(&target, duplicated, |timer| {
+            timer.set(TimerSetting::Absolute {
                 deadline: Duration::new(1, 10),
                 interval_ns: 0,
                 realtime_now: Duration::from_secs(1),
                 monotonic_now: Duration::ZERO,
-            },
-        )
-        .unwrap();
-        assert_eq!(super::get(&source, handle), Ok(spec(10, 0)));
+            })
+        });
+        assert_eq!(
+            with_timer(&source, handle, |timer| timer.get()),
+            spec(10, 0)
+        );
         clock.advance(Duration::from_nanos(10));
         assert_eq!(
             *source_sink.republished.lock().unwrap(),
@@ -470,9 +450,9 @@ mod tests {
             *target_sink.republished.lock().unwrap(),
             [(duplicated, ReadinessFlags::READ)]
         );
-        assert_eq!(super::read(&source, handle), Ok(1));
+        assert_eq!(with_timer(&source, handle, super::TimerObject::read), Ok(1));
         assert_eq!(
-            super::read(&target, duplicated),
+            with_timer(&target, duplicated, super::TimerObject::read),
             Err(BrokerError::WouldBlock)
         );
 
@@ -480,7 +460,7 @@ mod tests {
         source.close_object_reference(handle).unwrap();
         assert_eq!(*source_sink.retired.lock().unwrap(), [handle]);
         assert_eq!(clock.alarm_count(), 1);
-        super::set(&target, duplicated, spec(5, 0)).unwrap();
+        with_timer(&target, duplicated, |timer| timer.set(spec(5, 0).into()));
         clock.advance(Duration::from_nanos(5));
         assert_eq!(source_sink.republished.lock().unwrap().len(), 1);
         assert_eq!(target_sink.republished.lock().unwrap().len(), 2);

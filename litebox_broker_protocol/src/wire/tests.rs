@@ -9,7 +9,9 @@ use crate::event::{
     AddEventRequest, AddEventResponse, ConsumeEventRequest, CreateEventRequest,
     CreateEventResponse, EventConsumption,
 };
-use crate::fd::{DupTarget, FdCreate, FdInfo, FdKind, FdOperation, FdRequest, FdResponse};
+use crate::fd::{
+    DupTarget, FdCreate, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest, FdResponse,
+};
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryReadMode, DirectoryRecordBudget, FileAccessMode,
     FileError, FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse,
@@ -27,8 +29,8 @@ use crate::message::{
     PipeRequest, PipeResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
     ProcessResponse, ReadinessNotification, ReadinessQueueRequest, ReadinessQueueResponse,
     SegmentRequest, SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest,
-    SignalResponse, SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, TimerRequest,
-    TimerResponse, UnixSocketRequest, UnixSocketResponse,
+    SignalResponse, SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
+    UnixSocketRequest, UnixSocketResponse,
 };
 use crate::pipe::{
     CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
@@ -80,11 +82,7 @@ use crate::socket::{
     SocketConnectionStatus, SocketError, SocketOptionName, SocketOptionValue, SocketType,
     TakeSocketErrorRequest, TakeSocketErrorResponse,
 };
-use crate::timer::{
-    CreateTimerRequest, CreateTimerResponse, GetTimerRequest, GetTimerResponse, ReadClocksResponse,
-    ReadTimerRequest, ReadTimerResponse, SetTimerRequest, SetTimerResponse, TimerClock,
-    TimerSetting, TimerSpec,
-};
+use crate::timer::{CreateTimerRequest, ReadClocksResponse, TimerClock, TimerSetting, TimerSpec};
 use crate::unix_socket::{
     AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
     ConnectUnixSocketRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
@@ -139,6 +137,12 @@ fn request_codec_round_trips_all_variants() {
         u32::try_from(MAX_SHARED_BUFFER_SEQUENCE_SLOTS).unwrap() * SHARED_BUFFER_SLOT_SIZE,
     )
     .unwrap();
+    let fd = |operation| {
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation,
+        })
+    };
     let operations = alloc::vec![
         BrokerOperation::Segment(SegmentRequest::Get(GetSegmentRequest {
             key: -7,
@@ -174,30 +178,50 @@ fn request_codec_round_trips_all_variants() {
         })),
         BrokerOperation::Event(EventRequest::Add(AddEventRequest { handle, value: 3 })),
         BrokerOperation::Event(EventRequest::Consume(ConsumeEventRequest { handle })),
-        BrokerOperation::Timer(TimerRequest::Create(CreateTimerRequest::default())),
-        BrokerOperation::Timer(TimerRequest::Create(CreateTimerRequest {
-            flags: FileOpenFlags::NONBLOCKING,
-            clock: TimerClock::RealTime,
-        })),
-        BrokerOperation::Timer(TimerRequest::Set(SetTimerRequest {
-            handle,
+        fd(FdOperation::Create {
+            object: FdCreate::Timer(CreateTimerRequest {
+                flags: FileOpenFlags::NONBLOCKING,
+                clock: TimerClock::RealTime,
+            }),
+            cloexec: true,
+        }),
+        fd(FdOperation::TimerSet {
+            fd: 3,
             setting: TimerSetting::Relative(TimerSpec {
                 value_ns: u64::MAX,
-                interval_ns: 1,
+                interval_ns: 1
             }),
-        })),
-        BrokerOperation::Timer(TimerRequest::Set(SetTimerRequest {
-            handle,
+        }),
+        fd(FdOperation::TimerSet {
+            fd: 3,
             setting: TimerSetting::Absolute {
                 deadline: Duration::new(u64::MAX, 1),
                 interval_ns: 2,
                 realtime_now: Duration::new(3, 4),
                 monotonic_now: Duration::new(5, 6),
             },
-        })),
-        BrokerOperation::Timer(TimerRequest::Get(GetTimerRequest { handle })),
-        BrokerOperation::Timer(TimerRequest::Read(ReadTimerRequest { handle })),
-        BrokerOperation::Timer(TimerRequest::ReadClocks),
+        }),
+        fd(FdOperation::TimerGet(3)),
+        fd(FdOperation::Io {
+            file: FdIoTarget::Number(3),
+            buffer: largest_sequence,
+            write: false
+        }),
+        fd(FdOperation::Io {
+            file: FdIoTarget::Retry(u64::MAX),
+            buffer: largest_sequence,
+            write: true
+        }),
+        fd(FdOperation::CancelIo(u64::MAX)),
+        fd(FdOperation::Poll(3)),
+        fd(FdOperation::Stat(3)),
+        fd(FdOperation::GetStatus(3)),
+        fd(FdOperation::SetStatus {
+            fd: 3,
+            mask: FileOpenFlags::STATUS,
+            flags: FileOpenFlags::APPEND
+        }),
+        BrokerOperation::ReadClocks,
         BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
         BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Add(
             AddReadinessQueueEntryRequest {
@@ -1169,23 +1193,39 @@ fn response_codec_round_trips_all_variants() {
             value: 3,
             readiness: ReadinessFlags::WRITE
         })),
-        BrokerResult::Timer(TimerResponse::Create(CreateTimerResponse { handle })),
-        BrokerResult::Timer(TimerResponse::Set(SetTimerResponse {
-            previous: TimerSpec {
-                value_ns: 5,
-                interval_ns: u64::MAX
-            }
+        BrokerResult::Fd(FdResponse::Timer(TimerSpec {
+            value_ns: 5,
+            interval_ns: u64::MAX
         })),
-        BrokerResult::Timer(TimerResponse::Get(GetTimerResponse {
-            current: TimerSpec::default()
+        BrokerResult::Fd(FdResponse::Io(8)),
+        BrokerResult::Fd(FdResponse::WouldBlock {
+            object: handle,
+            retry: u64::MAX,
+            transferred: 0
+        }),
+        BrokerResult::Fd(FdResponse::Done),
+        BrokerResult::Fd(FdResponse::Status(FileStatusFlags {
+            access: FileAccessMode::ReadWrite,
+            flags: FileOpenFlags::NONBLOCKING,
         })),
-        BrokerResult::Timer(TimerResponse::Read(ReadTimerResponse {
-            expirations: u64::MAX
+        BrokerResult::Fd(FdResponse::Stat(FileStatus {
+            file_type: FileType::AnonymousInode,
+            mode: FileMode::RUSR | FileMode::WUSR,
+            size: 0,
+            owner: FileUser::ROOT,
+            node_info: FileNodeInfo {
+                dev: 0,
+                ino: 0,
+                rdev: None
+            },
+            blksize: 4096,
+            times: None,
         })),
-        BrokerResult::Timer(TimerResponse::ReadClocks(ReadClocksResponse {
+        BrokerResult::Fd(FdResponse::Readiness(ReadinessFlags::READ)),
+        BrokerResult::ReadClocks(ReadClocksResponse {
             monotonic: Duration::new(1, 2),
             realtime: Duration::new(u64::MAX, 999_999_999),
-        })),
+        }),
         BrokerResult::UnixSocket(UnixSocketResponse::Create(CreateUnixSocketResponse {
             handle
         })),
@@ -1756,21 +1796,31 @@ fn decode_rejects_malformed_request_frames() {
         decode_request(&invalid_semaphore_flag),
         Err(WireError::InvalidTag)
     );
-    let mut unknown_timer_request = encode_request(&BrokerRequest {
+    let mut unknown_fd_io_target = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Timer(TimerRequest::Create(CreateTimerRequest::default())),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Io {
+                file: FdIoTarget::Number(3),
+                buffer: sequence(0, 8),
+                write: false,
+            },
+        }),
     });
-    unknown_timer_request[10] = 0xff;
+    unknown_fd_io_target[12] = 0xff;
     assert_eq!(
-        decode_request(&unknown_timer_request),
+        decode_request(&unknown_fd_io_target),
         Err(WireError::InvalidTag)
     );
     let truncated_timer_set = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Timer(TimerRequest::Set(SetTimerRequest {
-            handle: ObjectHandle(13),
-            setting: TimerSpec::default().into(),
-        })),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::TimerSet {
+                fd: 3,
+                setting: TimerSpec::default().into(),
+            },
+        }),
     });
     assert_eq!(
         decode_request(&truncated_timer_set[..truncated_timer_set.len() - 1]),
@@ -2762,13 +2812,13 @@ fn decode_rejects_malformed_response_frames() {
         );
     }
 
-    let mut unknown_timer_response = encode_response(&BrokerResponse {
+    let mut unknown_fd_response = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Timer(TimerResponse::Read(ReadTimerResponse { expirations: 1 })),
+        result: BrokerResult::Fd(FdResponse::Io(8)),
     });
-    unknown_timer_response[10] = 0xff;
+    unknown_fd_response[10] = 0xff;
     assert_eq!(
-        decode_response(&unknown_timer_response),
+        decode_response(&unknown_fd_response),
         Err(WireError::InvalidTag)
     );
 

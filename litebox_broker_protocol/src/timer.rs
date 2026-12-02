@@ -3,7 +3,6 @@
 
 use core::time::Duration;
 
-use crate::ObjectHandle;
 use crate::fs::FileOpenFlags;
 
 wire_struct! {
@@ -63,53 +62,6 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Response to a timer create request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct CreateTimerResponse {
-        /// Created timer handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Request to arm or disarm a timer.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetTimerRequest {
-        /// Timer handle.
-        pub handle: ObjectHandle,
-        /// New schedule. A zero deadline or relative delay disarms the timer.
-        pub setting: TimerSetting,
-    }
-}
-
-wire_struct! {
-    /// Response to a timer set request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetTimerResponse {
-        /// Schedule in effect before the set request.
-        pub previous: TimerSpec,
-    }
-}
-
-wire_struct! {
-    /// Request to read a timer's current schedule.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct GetTimerRequest {
-        /// Timer handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Response to a timer get request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct GetTimerResponse {
-        /// Current schedule.
-        pub current: TimerSpec,
-    }
-}
-
-wire_struct! {
     /// Response to a clock read request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ReadClocksResponse {
@@ -117,26 +69,5 @@ wire_struct! {
         pub monotonic: Duration,
         /// Current wall-clock time since the Unix epoch.
         pub realtime: Duration,
-    }
-}
-
-wire_struct! {
-    /// Request to consume a timer's pending expirations.
-    ///
-    /// The broker returns `WouldBlock` when no expiration is pending, or
-    /// `NonBlockingWouldBlock` if the timer is also non-blocking.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ReadTimerRequest {
-        /// Timer handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Response to a timer read request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ReadTimerResponse {
-        /// Number of expirations consumed. Always nonzero.
-        pub expirations: u64,
     }
 }

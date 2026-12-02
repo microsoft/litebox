@@ -75,7 +75,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let typed_fd = self.typed_fd(fd)?;
+        let typed_fd = self.fd(fd)?.into_typed().ok_or(Errno::ENODEV)?;
         self.do_mmap_resolved_file(suggested_addr, len, prot, flags, &typed_fd, offset)
     }
 
@@ -244,8 +244,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 (FileAccessMode::ReadOnly, false) | (FileAccessMode::ReadWrite, _)
             )
         };
-        let typed_fd = self.typed_fd(fd)?;
-        let AnyTypedFd::File(file_fd) = &typed_fd else {
+        let descriptor = self.fd(fd)?;
+        let super::fd_cache::Fd::Typed(typed_fd @ AnyTypedFd::File(file_fd)) = &descriptor else {
             let flags = OFlags::from_bits_retain(self.sys_fcntl(fd, FcntlArg::GETFL)?);
             let access = match flags & (OFlags::WRONLY | OFlags::RDWR) {
                 OFlags::WRONLY => FileAccessMode::WriteOnly,
@@ -295,7 +295,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
         })?;
         let Some(object) = object else {
-            return self.do_mmap_resolved_file(suggested_addr, len, prot, flags, &typed_fd, offset);
+            return self.do_mmap_resolved_file(suggested_addr, len, prot, flags, typed_fd, offset);
         };
         let mapped = self.global.mm.do_mmap_shared_object(
             suggested_addr,

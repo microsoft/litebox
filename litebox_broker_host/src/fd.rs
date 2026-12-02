@@ -5,7 +5,7 @@ use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdKind, FdOperation, FdPeer, FdRequest,
-    FdResponse,
+    FdResponse, MAX_FD_IO_SIZE,
 };
 use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileType};
 use litebox_broker_protocol::socket::{AcceptSocketRequest, SocketType};
@@ -15,9 +15,9 @@ use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, EventRequest, EventResponse, FileError,
     FileRequest, FileResponse, PipeRequest, PipeResponse, ProcessRequest, ProcessResponse,
     ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool,
-    SharedBufferSequence, SharedMemory, SocketRequest, SocketResponse, TimerRequest, TimerResponse,
-    UnixSocketRequest, UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
-    handle_pipe_request, handle_request, handle_unix_socket_request, write_shared_buffer,
+    SharedBufferSequence, SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest,
+    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse, handle_pipe_request,
+    handle_request, handle_unix_socket_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -79,6 +79,26 @@ pub(super) fn handle<Memory: SharedMemory>(
                 }
                 list(target, buffer, buffers)?
             }
+            FdOperation::Io {
+                file,
+                buffer,
+                write,
+            } => {
+                let mut buffer = super::shared_buffer(buffers, buffer, MAX_FD_IO_SIZE)?;
+                target.fd_io(file, &mut buffer, write)?
+            }
+            FdOperation::CancelIo(retry) => {
+                target.cancel_fd_io(retry)?;
+                FdResponse::Done
+            }
+            FdOperation::Stat(fd) => FdResponse::Stat(target.fd_stat(fd)?),
+            FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
+            FdOperation::SetStatus { fd, mask, flags } => {
+                target.fd_status(fd, Some((mask, flags)))?
+            }
+            FdOperation::TimerGet(fd) => target.fd_timer(fd, None)?,
+            FdOperation::TimerSet { fd, setting } => target.fd_timer(fd, Some(setting))?,
+            FdOperation::Poll(fd) => target.fd_poll(fd)?,
         })
     })
 }
@@ -212,10 +232,23 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::Event(EventRequest::Create(request)),
             FdKind::Event,
         ),
-        FdCreate::Timer(request) => (
-            BrokerOperation::Timer(TimerRequest::Create(request)),
-            FdKind::Timer,
-        ),
+        FdCreate::Timer(request) => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = litebox_broker_core::timer::create(
+                process,
+                readiness,
+                request.flags,
+                request.clock,
+            )?;
+            let ([first], revision) =
+                pending.install(process, target, [(handle, FdKind::Timer)], readiness)?;
+            return Ok(FdResponse::Installed {
+                revision,
+                first,
+                second: None,
+                peer: None,
+            });
+        }
         FdCreate::Epoll => (
             BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
             FdKind::Epoll,
@@ -303,7 +336,6 @@ fn create<Memory: SharedMemory>(
             Some(FdPeer::Vsock(response.remote_address)),
         ),
         BrokerResult::Event(EventResponse::Create(response)) => (response.handle, None),
-        BrokerResult::Timer(TimerResponse::Create(response)) => (response.handle, None),
         BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(response)) => {
             (response.handle, None)
         }

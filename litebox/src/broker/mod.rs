@@ -6,14 +6,17 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::net::SocketAddrV4;
+use core::{
+    net::SocketAddrV4,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use hashbrown::HashMap;
 use litebox_broker_local::{BrokerLocal, ReceivedUnixSocket};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::event::ConsumeEventResponse;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdOperation, FdPeer, FdRequest, FdResponse,
+    FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdRequest, FdResponse,
 };
 use litebox_broker_protocol::fs::{
     DirectoryReadMode, FileAccessMode, FileDirectoryEntry, FileError, FileLockOperation, FileMode,
@@ -49,7 +52,6 @@ use litebox_broker_protocol::socket::{
     SocketType,
 };
 use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
-use litebox_broker_protocol::timer::{TimerClock, TimerSetting, TimerSpec};
 use litebox_broker_protocol::unix_socket::{
     CreateUnixSocketPairResponse, ENCODED_TRANSFERRED_OBJECT_SIZE,
     MAX_ENCODED_UNIX_SOCKET_NAME_SIZE, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
@@ -423,25 +425,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         handle: ObjectHandle,
     ) -> core::result::Result<ConsumeEventResponse, BrokerControlError>;
-
-    fn create_timer(
-        &self,
-        flags: FileOpenFlags,
-        clock: TimerClock,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
-    fn set_timer(
-        &self,
-        handle: ObjectHandle,
-        setting: TimerSetting,
-    ) -> core::result::Result<TimerSpec, BrokerControlError>;
-
-    fn get_timer(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<TimerSpec, BrokerControlError>;
-
-    fn read_timer(&self, handle: ObjectHandle) -> core::result::Result<u64, BrokerControlError>;
 
     fn read_clocks(
         &self,
@@ -892,6 +875,14 @@ pub(crate) trait BrokerControl: SegmentControl {
 
     fn fd_request(&self, request: FdRequest) -> Result<FdResponse, BrokerControlError>;
 
+    fn fd_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        file: FdIoTarget,
+        write: bool,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, BrokerControlError>;
+
     fn accept_unix_fd(
         &self,
         request: FdRequest,
@@ -922,27 +913,94 @@ pub(crate) trait BrokerControl: SegmentControl {
 }
 
 pub(crate) struct BrokerPollableRegistry<Platform: RawSyncPrimitivesProvider> {
-    pollables: Mutex<Platform, HashMap<ObjectHandle, Weak<Pollee<Platform>>>>,
+    pollables: Mutex<Platform, HashMap<ObjectHandle, RegisteredPollable<Platform>>>,
+    epoch: AtomicU64,
+}
+
+struct RegisteredPollable<Platform: RawSyncPrimitivesProvider> {
+    pollee: Weak<Pollee<Platform>>,
+    temporary_users: usize,
+}
+
+/// A lease on the local pollable shared by waiters on one broker-owned open file.
+pub struct FdPollable<Platform: RawSyncPrimitivesProvider> {
+    registry: Arc<BrokerPollableRegistry<Platform>>,
+    handle: ObjectHandle,
+    pollee: Arc<Pollee<Platform>>,
+}
+
+impl<Platform: RawSyncPrimitivesProvider> FdPollable<Platform> {
+    /// Returns the pollable to attach an observer to.
+    #[must_use]
+    pub fn pollee(&self) -> &Pollee<Platform> {
+        &self.pollee
+    }
+}
+
+impl<Platform: RawSyncPrimitivesProvider> Drop for FdPollable<Platform> {
+    fn drop(&mut self) {
+        let mut pollables = self.registry.pollables.lock();
+        let registered = pollables.get_mut(&self.handle).unwrap();
+        registered.temporary_users -= 1;
+        if registered.temporary_users == 0 {
+            pollables.remove(&self.handle);
+        }
+    }
 }
 
 impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     pub(crate) fn new() -> Self {
         Self {
             pollables: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn temporary_pollable(self: &Arc<Self>, handle: ObjectHandle) -> FdPollable<Platform>
+    where
+        Platform: TimeProvider,
+    {
+        let mut pollables = self.pollables.lock();
+        let registered = pollables
+            .entry(handle)
+            .or_insert_with(|| RegisteredPollable {
+                pollee: Weak::new(),
+                temporary_users: 0,
+            });
+        let pollee = registered.pollee.upgrade().unwrap_or_else(|| {
+            let pollee = Arc::new(Pollee::new());
+            registered.pollee = Arc::downgrade(&pollee);
+            pollee
+        });
+        registered.temporary_users += 1;
+        FdPollable {
+            registry: self.clone(),
+            handle,
+            pollee,
         }
     }
 
     pub(crate) fn register_pollable(&self, handle: ObjectHandle, pollee: &Arc<Pollee<Platform>>) {
         // A borrowed view's last Arc can disappear just before its destructor unregisters.
-        self.pollables.lock().insert(handle, Arc::downgrade(pollee));
+        self.pollables.lock().insert(
+            handle,
+            RegisteredPollable {
+                pollee: Arc::downgrade(pollee),
+                temporary_users: 0,
+            },
+        );
     }
 
     pub(crate) fn unregister_pollable(&self, handle: ObjectHandle, pollee: &Arc<Pollee<Platform>>) {
         let mut pollables = self.pollables.lock();
-        if pollables
-            .get(&handle)
-            .is_some_and(|current| core::ptr::eq(current.as_ptr(), Arc::as_ptr(pollee)))
-        {
+        if pollables.get(&handle).is_some_and(|current| {
+            current.temporary_users == 0
+                && core::ptr::eq(current.pollee.as_ptr(), Arc::as_ptr(pollee))
+        }) {
             pollables.remove(&handle);
         }
     }
@@ -951,10 +1009,13 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     where
         Platform: TimeProvider,
     {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let events = readiness_events(readiness);
         let pollee = {
             let mut pollables = self.pollables.lock();
-            let pollee = pollables.get(&handle).and_then(Weak::upgrade);
+            let pollee = pollables
+                .get(&handle)
+                .and_then(|entry| entry.pollee.upgrade());
             if pollee.is_none() {
                 pollables.remove(&handle);
             }
@@ -973,10 +1034,11 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     where
         Platform: TimeProvider,
     {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         let pollables = {
             let mut pollables = Vec::new();
             self.pollables.lock().retain(|_, registered| {
-                let Some(pollee) = registered.upgrade() else {
+                let Some(pollee) = registered.pollee.upgrade() else {
                     return false;
                 };
                 pollables.push(pollee);
@@ -1667,33 +1729,6 @@ where
         handle: ObjectHandle,
     ) -> core::result::Result<ConsumeEventResponse, BrokerControlError> {
         self.request(|local| local.consume_event(handle))
-    }
-
-    fn create_timer(
-        &self,
-        flags: FileOpenFlags,
-        clock: TimerClock,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(|local| local.create_timer(flags, clock))
-    }
-
-    fn set_timer(
-        &self,
-        handle: ObjectHandle,
-        setting: TimerSetting,
-    ) -> core::result::Result<TimerSpec, BrokerControlError> {
-        self.request(|local| local.set_timer(handle, setting))
-    }
-
-    fn get_timer(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<TimerSpec, BrokerControlError> {
-        self.request(|local| local.get_timer(handle))
-    }
-
-    fn read_timer(&self, handle: ObjectHandle) -> core::result::Result<u64, BrokerControlError> {
-        self.request(|local| local.read_timer(handle))
     }
 
     fn read_clocks(
@@ -2412,6 +2447,17 @@ where
         self.request(|local| local.fd_request(request))
     }
 
+    fn fd_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        file: FdIoTarget,
+        write: bool,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, BrokerControlError> {
+        let lease = self.acquire_shared_buffer(bytes.len())?;
+        self.request(|local| local.fd_io(pending_child, file, lease.sequence(), write, bytes))
+    }
+
     fn accept_unix_fd(
         &self,
         mut request: FdRequest,
@@ -2485,7 +2531,9 @@ where
 /// Maps broker readiness to events: an object whose peer closed its write
 /// side reports [`Events::RDHUP`], and one that can neither receive more data
 /// nor send reports [`Events::HUP`].
-pub(crate) fn readiness_events(readiness: ReadinessFlags) -> Events {
+/// Converts broker readiness flags to local events.
+#[must_use]
+pub fn readiness_events(readiness: ReadinessFlags) -> Events {
     let mut events = Events::empty();
     events.set(Events::IN, readiness.contains(ReadinessFlags::READ));
     events.set(Events::OUT, readiness.contains(ReadinessFlags::WRITE));

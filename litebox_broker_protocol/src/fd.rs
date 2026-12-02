@@ -6,14 +6,15 @@
 use core::net::SocketAddrV4;
 
 use crate::event::CreateEventRequest;
-use crate::fs::{FileError, FileOpenFlags, OpenFileRequest};
+use crate::fs::{FileError, FileOpenFlags, FileStatus, FileStatusFlags, OpenFileRequest};
 use crate::pipe::CreatePipeRequest;
 use crate::process::OpenProcessHandleRequest;
+use crate::readiness::ReadinessFlags;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
 use crate::socket::{AcceptSocketRequest, CreateSocketRequest, SocketError, SocketType};
-use crate::timer::CreateTimerRequest;
+use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
 use crate::unix_socket::{AcceptUnixSocketRequest, CreateUnixSocketRequest, UnixSocketError};
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
@@ -46,6 +47,9 @@ wire_struct! {
         pub kind: FdKind,
     }
 }
+
+/// Maximum length of a descriptor I/O transfer buffer.
+pub const MAX_FD_IO_SIZE: u32 = SHARED_BUFFER_SLOT_SIZE;
 
 /// The byte stride of entries in a list response, including padding.
 pub const FD_LIST_STRIDE: usize = FdInfo::MAX_SIZE;
@@ -112,6 +116,17 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Looks up a descriptor number or resumes I/O on the previously resolved open file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdIoTarget {
+        /// Start I/O on the open file currently installed at this descriptor number.
+        Number(u32),
+        /// Resume I/O on the retained open file using the ID from `FdResponse::WouldBlock`.
+        Retry(u64),
+    }
+}
+
+wire_enum! {
     /// Operations on one broker descriptor table.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FdOperation {
@@ -124,6 +139,14 @@ wire_enum! {
         SetCloexec { fd: u32, cloexec: bool },
         List(SharedBufferSequence),
         Exec(Option<SharedBufferSequence>),
+        Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool },
+        CancelIo(u64),
+        Stat(u32),
+        GetStatus(u32),
+        SetStatus { fd: u32, mask: FileOpenFlags, flags: FileOpenFlags },
+        TimerGet(u32),
+        TimerSet { fd: u32, setting: TimerSetting },
+        Poll(u32),
     }
 }
 
@@ -159,5 +182,12 @@ wire_enum! {
         FileFailed(FileError),
         SocketFailed(SocketError),
         UnixFailed(UnixSocketError),
+        Io(u32),
+        WouldBlock { object: ObjectHandle, retry: u64, transferred: u32 },
+        Done,
+        Stat(FileStatus),
+        Status(FileStatusFlags),
+        Timer(TimerSpec),
+        Readiness(ReadinessFlags),
     }
 }

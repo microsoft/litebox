@@ -59,10 +59,7 @@ use crate::socket::{
     TakeSocketErrorResponse,
 };
 use crate::terminal::TerminalResponse;
-use crate::timer::{
-    CreateTimerRequest, CreateTimerResponse, GetTimerRequest, GetTimerResponse, ReadClocksResponse,
-    ReadTimerRequest, ReadTimerResponse, SetTimerRequest, SetTimerResponse,
-};
+use crate::timer::ReadClocksResponse;
 use crate::unix_socket::{
     AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
     ConnectUnixSocketRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
@@ -114,8 +111,8 @@ wire_enum! {
         Process(ProcessRequest),
         /// Process group and session request family.
         ProcessGroup(ProcessGroupRequest),
-        /// Timer object request family.
-        Timer(TimerRequest),
+        /// Read the broker's monotonic and wall clocks.
+        ReadClocks,
         /// Signal request family.
         Signal(SignalRequest),
         /// Unix socket request family.
@@ -142,6 +139,7 @@ impl BrokerOperation {
                 operation:
                     FdOperation::List(buffer)
                     | FdOperation::Exec(Some(buffer))
+                    | FdOperation::Io { buffer, .. }
                     | FdOperation::Create {
                         object:
                             FdCreate::Open(OpenFileRequest { path: buffer, .. })
@@ -226,7 +224,7 @@ impl BrokerOperation {
             | Self::SetStatusFlags(_)
             | Self::Event(_)
             | Self::ProcessGroup(_)
-            | Self::Timer(_)
+            | Self::ReadClocks
             | Self::Signal(_)
             | Self::SharedFutex(_)
             | Self::Segment(_)
@@ -362,28 +360,6 @@ wire_enum! {
         Add(AddEventRequest),
         /// Consume readiness credits from an event.
         Consume(ConsumeEventRequest),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned timer object request.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum TimerRequest {
-        /// Create a disarmed broker-owned timer.
-        ///
-        /// Timers are clock-agnostic: they count relative time on the broker's
-        /// monotonic clock, and guests convert their own clocks and absolute
-        /// expiration times before arming them.
-        Create(CreateTimerRequest),
-        /// Arm or disarm a timer.
-        Set(SetTimerRequest),
-        /// Read a timer's current schedule.
-        Get(GetTimerRequest),
-        /// Consume a timer's pending expirations.
-        Read(ReadTimerRequest),
-        /// Read the broker's monotonic and wall clocks, for runners that cannot read host
-        /// clocks without a system call their sandbox forbids.
-        ReadClocks,
     }
 }
 
@@ -729,8 +705,8 @@ wire_enum! {
         Process(ProcessResponse),
         /// Process group and session response family.
         ProcessGroup(ProcessGroupResponse),
-        /// Timer object response family.
-        Timer(TimerResponse),
+        /// Current readings of the broker's clocks.
+        ReadClocks(ReadClocksResponse),
         /// Signal response family.
         Signal(SignalResponse),
         /// Unix socket response family.
@@ -771,23 +747,6 @@ wire_enum! {
         Add(AddEventResponse),
         /// Consume operation response.
         Consume(ConsumeEventResponse),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned timer object response.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum TimerResponse {
-        /// Create operation response.
-        Create(CreateTimerResponse),
-        /// Set operation response.
-        Set(SetTimerResponse),
-        /// Get operation response.
-        Get(GetTimerResponse),
-        /// Read operation response.
-        Read(ReadTimerResponse),
-        /// Clock read response.
-        ReadClocks(ReadClocksResponse),
     }
 }
 

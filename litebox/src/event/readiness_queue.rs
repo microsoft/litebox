@@ -27,7 +27,7 @@ use crate::{
     },
     event::{
         Events, IOPollable, counter::EventCounter, observer::Observer, polling::Pollee,
-        polling::TryOpError, timer::Timer, wait::WaitContext,
+        polling::TryOpError, wait::WaitContext,
     },
     fs::{File, errors::StatusFlagsError},
     inet_socket::InetSocket,
@@ -76,8 +76,8 @@ pub enum ReadinessTarget<'a, Platform: RawSyncPrimitivesProvider + TimeProvider>
     VsockSocket(&'a VsockSocket<Platform>),
     /// An event counter.
     EventCounter(&'a EventCounter<Platform>),
-    /// A timer.
-    Timer(&'a Timer<Platform>),
+    /// A broker object installed in the fd table with no typed shim view.
+    Installed(ObjectHandle),
     /// A process.
     Process(&'a Process<Platform>),
 }
@@ -286,7 +286,7 @@ fn with_target_handle<Platform: RawSyncPrimitivesProvider + TimeProvider>(
         ReadinessTarget::InetSocket(socket) => request(socket.handle()),
         ReadinessTarget::VsockSocket(socket) => request(socket.handle()),
         ReadinessTarget::EventCounter(counter) => request(counter.handle()),
-        ReadinessTarget::Timer(timer) => request(timer.handle()),
+        ReadinessTarget::Installed(handle) => request(*handle),
         ReadinessTarget::Process(process) => request(process.handle()),
     };
     match result.map_err(BrokerObjectError::from)? {
