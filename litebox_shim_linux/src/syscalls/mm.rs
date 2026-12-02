@@ -184,7 +184,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 | MapFlags::MAP_HUGE_2MB
                 | MapFlags::MAP_HUGE_1GB,
         ) {
-            todo!("Unsupported flags {:?}", flags);
+            log_unsupported!("mmap flags: {flags:?}");
+            return Err(Errno::EOPNOTSUPP);
         }
 
         let aligned_len = len

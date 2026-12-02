@@ -1195,10 +1195,6 @@ where
     /// `VmArea` properties, which will cause the pages to be unmapped and mapped again.
     /// However, shared areas are skipped to keep their contents.
     ///
-    /// # Panics
-    ///
-    /// Private file-backed mappings are not supported yet.
-    ///
     /// # Safety
     ///
     /// The caller must ensure that the memory contents in the affected region are no longer accessed or
@@ -1232,13 +1228,17 @@ where
                 // them.
                 AreaKind::SharedObject | AreaKind::SharedFileCopy => continue,
                 AreaKind::Private if vma.is_file_backed() => {
-                    unimplemented!("resetting file-backed mappings is not supported yet");
+                    litebox_util_log::debug!(
+                        "resetting private file-backed mappings is unsupported"
+                    );
+                    return Err(VmemResetError::FileBacked);
                 }
                 AreaKind::Private => {}
             }
             let start = r.start.max(range.start);
             let end = r.end.min(range.end);
             let new_range = PageRange::new(start, end).unwrap();
+            // SAFETY: The caller relinquishes the contents of the affected range.
             unsafe { self.insert_mapping(new_range, vma, false, FixedAddressBehavior::Replace) }
                 .expect("failed to reset pages");
         }
@@ -1561,7 +1561,8 @@ where
                 return Err(VmemResizeError::RangeOccupied(r));
             }
             if last_vma.is_file_backed() {
-                unimplemented!("file-backed mapping expansion is not supported yet");
+                litebox_util_log::debug!("file-backed mapping expansion is unsupported");
+                return Err(VmemResizeError::Unsupported);
             }
             let range = PageRange::new(range.end, new_end).unwrap();
             // Try to extend the mapping. Although we checked that there are no

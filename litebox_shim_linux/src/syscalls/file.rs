@@ -10,10 +10,7 @@ use litebox::{
         observer::Observer,
         wait::{WaitContext, WaitError},
     },
-    fs::{
-        DirectoryAnchor,
-        errors::{LockError, OpenError},
-    },
+    fs::{DirectoryAnchor, errors::LockError},
     guest_fd::FdReadError,
     process::ProcessError,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
@@ -244,7 +241,7 @@ impl<Platform: ShimPlatform> FsState<Platform> {
 }
 
 /// Translate Linux open flags after descriptor-local `O_CLOEXEC` has been removed.
-fn file_open_options(flags: OFlags) -> Result<(FileAccessMode, FileOpenFlags), OpenError> {
+fn file_open_options(flags: OFlags) -> Result<(FileAccessMode, FileOpenFlags), Errno> {
     const SUPPORTED_FLAGS: OFlags = OFlags::CREAT
         .union(OFlags::RDONLY)
         .union(OFlags::WRONLY)
@@ -260,13 +257,14 @@ fn file_open_options(flags: OFlags) -> Result<(FileAccessMode, FileOpenFlags), O
         .union(OFlags::PATH);
 
     if flags.intersects(SUPPORTED_FLAGS.complement()) {
-        unimplemented!("{flags:?}")
+        log_unsupported!("open flags: {flags:?}");
+        return Err(Errno::EOPNOTSUPP);
     }
     let access = match flags.bits() & 3 {
         0 => FileAccessMode::ReadOnly,
         1 => FileAccessMode::WriteOnly,
         2 => FileAccessMode::ReadWrite,
-        _ => return Err(OpenError::AccessNotAllowed),
+        _ => return Err(Errno::EACCES),
     };
     let mut output = FileOpenFlags::NONE;
     for (linux, file) in [
@@ -637,8 +635,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             flags
         };
-        let (access, open_flags) =
-            file_open_options(flags - OFlags::CLOEXEC).map_err(Errno::from)?;
+        let (access, open_flags) = file_open_options(flags - OFlags::CLOEXEC)?;
         let file = self
             .global
             .litebox
@@ -948,8 +945,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let fd = self.fd(fd)?.into_typed().ok_or(Errno::EINVAL)?;
         fd.dispatch(
             |fd| self.global.with_file(fd, |file| file.truncate(length)),
-            |_fd| todo!("net"),
-            |_fd| todo!("pipes"),
+            |_fd| {
+                log_unsupported!("ftruncate on a socket");
+                Err(Errno::EINVAL)
+            },
+            |_fd| {
+                log_unsupported!("ftruncate on a pipe");
+                Err(Errno::EINVAL)
+            },
             |_fd| Err(Errno::EINVAL),
             |_fd| Err(Errno::EINVAL),
             |_fd| Err(Errno::EINVAL),
@@ -2276,8 +2279,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             .ok_or(Errno::EFAULT)?;
                         Ok(0)
                     },
-                    |_fd| todo!("net"),
-                    |_fd| todo!("pipes"),
+                    |_fd| {
+                        log_unsupported!("F_GETLK on a socket");
+                        Err(Errno::EBADF)
+                    },
+                    |_fd| {
+                        log_unsupported!("F_GETLK on a pipe");
+                        Err(Errno::EBADF)
+                    },
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
@@ -2296,8 +2305,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         // can always acquire the lock it owns, so we don't need to maintain anything.
                         Ok(0)
                     },
-                    |_fd| todo!("net"),
-                    |_fd| todo!("pipes"),
+                    |_fd| {
+                        log_unsupported!("record locking on a socket");
+                        Err(Errno::EBADF)
+                    },
+                    |_fd| {
+                        log_unsupported!("record locking on a pipe");
+                        Err(Errno::EBADF)
+                    },
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
                     |_fd| Err(Errno::EBADF),
@@ -2305,7 +2320,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     |_fd| Err(Errno::EBADF),
                 )
             }
-            _ => unimplemented!(),
+            _ => {
+                log_unsupported!("fcntl operation {arg:?}");
+                Err(Errno::EINVAL)
+            }
         }
     }
 
@@ -2435,7 +2453,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
         if flags.contains(OFlags::DIRECT) {
-            todo!("O_DIRECT not supported");
+            log_unsupported!("pipe2(O_DIRECT)");
+            return Err(Errno::EOPNOTSUPP);
         }
         let object = FdCreate::Pipe(CreatePipeRequest {
             capacity: 64 * 1024,

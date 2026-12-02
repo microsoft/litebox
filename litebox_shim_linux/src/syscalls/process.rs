@@ -1495,7 +1495,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .set(flags.contains(SveSetVlFlags::INHERIT));
                 Ok(status)
             }
-            _ => unimplemented!(),
+            _ => {
+                log_unsupported!("prctl operation {arg:?}");
+                Err(Errno::EINVAL)
+            }
         }
     }
 
@@ -1558,7 +1561,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
             ArchPrctlArg::CETStatus | ArchPrctlArg::CETDisable | ArchPrctlArg::CETLock => {
                 Err(Errno::EINVAL)
             }
-            _ => unimplemented!(),
+            _ => {
+                log_unsupported!("arch_prctl operation {arg:?}");
+                Err(Errno::EINVAL)
+            }
         }
     }
 }
@@ -1608,7 +1614,8 @@ fn handle_futex_death(futex_addr: UserPtr<u32>, _pi: bool, _pending_op: bool) ->
         return Err(Errno::EINVAL);
     }
 
-    todo!("handle_futex_death is not implemented yet");
+    log_unsupported!("robust futex cleanup");
+    Err(Errno::ENOSYS)
 }
 
 fn fetch_robust_entry(
@@ -2921,7 +2928,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.cpu_clock_time(clock)?;
                 Duration::from_nanos(1)
             }
-            _ => unimplemented!(),
+            _ => {
+                log_unsupported!("clock_getres clock {clockid:?}");
+                return Err(Errno::EINVAL);
+            }
         };
 
         res.write::<Platform>(resolution)
@@ -3203,7 +3213,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
             {
                 Ok(handle) => alarm.handle = Some(handle),
                 Err(litebox::platform::TimerCreationError::Unsupported) => {}
-                Err(_) => unimplemented!(),
+                Err(error) => {
+                    log_unsupported!("alarm timer creation failed: {error:?}");
+                    return Err(Errno::EIO);
+                }
             }
         }
         if let Some(handle) = &alarm.handle {

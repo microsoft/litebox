@@ -456,8 +456,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 },
             ),
             AddressFamily::VSOCK => FdCreate::Vsock(vsock::create_request(ty, protocol, flags)?),
-            AddressFamily::INET6 | AddressFamily::NETLINK => return Err(Errno::EAFNOSUPPORT),
-            _ => unimplemented!(),
+            _ => {
+                log_unsupported!("socket(domain = {domain:?})");
+                return Err(Errno::EAFNOSUPPORT);
+            }
         };
         self.create_fds(object, flags.contains(SockFlags::CLOEXEC))
             .map(|(fd, _, _)| fd.number)
@@ -543,7 +545,10 @@ pub(crate) fn read_sockaddr_from_user<Platform: ShimPlatform>(
         AddressFamily::VSOCK => Ok(SocketAddress::Vsock(vsock::read_sockaddr::<Platform>(
             sockaddr, addrlen,
         )?)),
-        _ => todo!("unsupported family {family:?}"),
+        _ => {
+            log_unsupported!("socket address family {family:?}");
+            Err(Errno::EAFNOSUPPORT)
+        }
     }
 }
 
