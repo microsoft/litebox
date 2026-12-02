@@ -148,6 +148,67 @@ pub struct MemoryManager<Platform: ShimPlatform> {
     brk: Mutex<Platform, ProgramBreakState>,
 }
 
+/// The broker's record of the guest address space, which keeps its areas when a broker does.
+struct BrokerAreas<Platform: ShimPlatform> {
+    litebox: Arc<LiteBox<Platform>>,
+}
+
+impl<Platform: ShimPlatform> litebox_common_linux::vmem::AreaRecord for BrokerAreas<Platform> {
+    fn overlapping(
+        &self,
+        range: core::ops::Range<usize>,
+    ) -> Vec<(core::ops::Range<usize>, litebox_common_linux::vmem::VmArea)> {
+        let mut areas = Vec::new();
+        let mut at = range.start as u64;
+        while let Some(region) = (self.litebox.next_memory_region(at))
+            .expect("the broker failed to read the address-space record")
+        {
+            if region.start >= range.end as u64 {
+                break;
+            }
+            let area = litebox_common_linux::vmem::VmArea::from_region(&region.attributes)
+                .expect("the address-space record holds an area this shim did not describe");
+            let address = |value: u64| {
+                usize::try_from(value).expect("the address-space record holds a foreign address")
+            };
+            areas.push((address(region.start)..address(region.end), area));
+            at = region.end;
+        }
+        areas
+    }
+
+    fn set(
+        &self,
+        range: core::ops::Range<usize>,
+        area: Option<litebox_common_linux::vmem::VmArea>,
+    ) {
+        let request = litebox_broker_protocol::memory::SetRegionRequest {
+            start: range.start as u64,
+            end: range.end as u64,
+            attributes: area.map(|area| area.to_region()),
+        };
+        // TODO: Linux fails a mapping that would exceed `vm.max_map_count` with `ENOMEM`; here,
+        // exceeding the broker's limit on regions ends the process.
+        self.litebox
+            .set_memory_region(request)
+            .expect("the broker failed to record a memory change");
+    }
+
+    fn find_free(&self, request: &litebox_common_linux::vmem::FreeRangeRequest) -> Option<usize> {
+        let request = litebox_broker_protocol::memory::FindFreeRequest {
+            start: request.within.start as u64,
+            end: request.within.end as u64,
+            length: request.length as u64,
+            alignment: request.alignment as u64,
+            top_down: request.top_down,
+            guard: request.guard as u64,
+        };
+        (self.litebox.find_free_memory(request))
+            .expect("the broker failed to find free memory")
+            .and_then(|start| usize::try_from(start).ok())
+    }
+}
+
 impl<Platform: ShimPlatform> MemoryManager<Platform> {
     fn new(platform: &'static Platform) -> Self {
         Self {
@@ -197,8 +258,6 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
 
     /// Sets or queries the Linux program break.
     ///
-    /// Also returns the SysV attachments it ended.
-    ///
     /// # Panics
     ///
     /// Panics if the initial program break has not been set.
@@ -207,35 +266,8 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     ///
     /// If shrinking the program break, the caller must ensure that the released region is no
     /// longer used.
-    unsafe fn brk(
-        &self,
-        requested: usize,
-    ) -> litebox_common_linux::mm::EndedSysv<Result<usize, MappingError>> {
+    unsafe fn brk(&self, requested: usize) -> Result<usize, MappingError> {
         let mut state = self.brk.lock();
-        let old_page_end = state.current.next_multiple_of(PAGE_SIZE);
-        // SAFETY: The caller's guarantee covers the released region.
-        let result = unsafe { self.brk_locked(&mut state, requested) };
-        let new_page_end = state.current.next_multiple_of(PAGE_SIZE);
-        // Unlike Linux's, shrinking removes whatever is mapped above the new break, SysV
-        // attachments included.
-        let ended = if new_page_end < old_page_end {
-            self.vmem.end_vacated_sysv(new_page_end..old_page_end)
-        } else {
-            litebox_common_linux::mm::EndedSysv::none(())
-        };
-        ended.map(|()| result)
-    }
-
-    /// Does [`Self::brk`]'s work, with `state` locked.
-    ///
-    /// # Safety
-    ///
-    /// As for [`Self::brk`].
-    unsafe fn brk_locked(
-        &self,
-        state: &mut ProgramBreakState,
-        requested: usize,
-    ) -> Result<usize, MappingError> {
         assert_ne!(state.initial, 0, "initial brk is not set yet");
         if requested == 0 {
             return Ok(state.current);
@@ -500,6 +532,16 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
     /// Build the shim.
     pub fn build(self) -> LinuxShim<Platform> {
         let litebox = Arc::new(self.litebox);
+        if litebox.records_memory() {
+            let record = Arc::new(BrokerAreas {
+                litebox: Arc::clone(&litebox),
+            });
+            if let Some(inherited) = self.memory_manager.use_area_record(record) {
+                // A native fork child inherits the parent's record, whose broker connection the
+                // copied parent runtime owns and must never use or drop.
+                core::mem::forget(inherited);
+            }
+        }
         let global = Arc::new(GlobalState {
             platform: self.platform,
             mm: self.memory_manager,
@@ -964,7 +1006,25 @@ impl<Platform: ShimPlatform> Task<Platform> {
         &self,
         ctx: &mut litebox_common_linux::PtRegs,
     ) -> Option<SyscallRestart> {
+        use ::syscalls::Sysno;
+        let changes_memory = matches!(
+            Sysno::new(ctx.syscall_number()),
+            Some(
+                Sysno::mmap
+                    | Sysno::munmap
+                    | Sysno::mremap
+                    | Sysno::mprotect
+                    | Sysno::brk
+                    | Sysno::shmat
+                    | Sysno::shmdt
+                    | Sysno::execve
+                    | Sysno::execveat
+            )
+        );
         let result = self.do_syscall(ctx);
+        if changes_memory {
+            self.end_memory_change();
+        }
         let restart = result.err().and_then(SyscallRestart::from_errno);
         let return_value = match result {
             Ok(v) => v,

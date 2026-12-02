@@ -24,6 +24,7 @@ mod error;
 mod event;
 mod fd;
 mod fs;
+mod memory;
 mod pipe;
 mod process;
 mod process_group;

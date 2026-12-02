@@ -5,8 +5,8 @@ use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, SegmentRequest, SegmentResponse,
 };
 use litebox_broker_protocol::segment::{
-    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
-    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, AttachmentId, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo,
+    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 
@@ -101,14 +101,19 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         )
     }
 
-    /// Stops counting attachments of a segment this process ended.
-    pub fn release_segment(
-        &self,
-        request: ReleaseSegmentRequest,
-    ) -> Result<SegmentResult<()>, Channel::Error> {
+    /// Ends a pending attachment that this process did not map.
+    pub fn release_segment(&self, id: AttachmentId) -> Result<SegmentResult<()>, Channel::Error> {
         expect_segment_response!(
-            self.request_segment(SegmentRequest::Release(request))?,
+            self.request_segment(SegmentRequest::Release(id))?,
             SegmentResponse::Release => ()
+        )
+    }
+
+    /// Finds the newest attachment placed at `base` that still maps any of it.
+    pub fn detach_segment(&self, base: u64) -> Result<SegmentResult<AttachmentId>, Channel::Error> {
+        expect_segment_response!(
+            self.request_segment(SegmentRequest::Detach(base))?,
+            SegmentResponse::Detach(id) => id
         )
     }
 

@@ -11,7 +11,7 @@ use litebox_broker_protocol::segment::{
 };
 use litebox_common_linux::{
     IpcPerm, MapFlags, PAGE_SIZE, ProtFlags, ShmLimits, ShmMode, ShmUsage, ShmatFlags, ShmctlCmd,
-    ShmgetFlags, ShmidDs, errno::Errno, mm::EndedSysv,
+    ShmgetFlags, ShmidDs, errno::Errno,
 };
 
 // Segment byte totals count broker pages, which `IPC_INFO` and `SHM_INFO` report as guest pages.
@@ -132,21 +132,24 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
         }
         litebox
-            .attach_segment::<_, PAGE_SIZE, _, _>(self.global.platform, id, |object, size| {
-                let len = usize::try_from(size)
-                    .ok()
-                    .and_then(|size| size.checked_next_multiple_of(PAGE_SIZE))
-                    .ok_or(Errno::ENOMEM)?;
-                let mapped = self.release_ended_sysv(
-                    self.global
+            .attach_segment::<_, PAGE_SIZE, _, _>(
+                self.global.platform,
+                id,
+                |object, size, attachment| {
+                    let len = usize::try_from(size)
+                        .ok()
+                        .and_then(|size| size.checked_next_multiple_of(PAGE_SIZE))
+                        .ok_or(Errno::ENOMEM)?;
+                    let mapped = self
+                        .global
                         .mm
-                        .attach_sysv(address, len, prot, placement, object, id),
-                );
-                if let Some(start) = address.filter(|_| remap) {
-                    self.clear_replaced_file_mappings(start, len, mapped.is_ok());
-                }
-                mapped
-            })
+                        .attach_sysv(address, len, prot, placement, object, attachment);
+                    if let Some(start) = address.filter(|_| remap) {
+                        self.clear_replaced_file_mappings(start, len, mapped.is_ok());
+                    }
+                    mapped
+                },
+            )
             .map_err(|error| match error {
                 // `shmat` reports any lack of resources as ENOMEM; ENOSPC is `shmget`'s.
                 SegmentError::NoSpace | SegmentError::Io => Errno::ENOMEM,
@@ -156,23 +159,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     pub(crate) fn sys_shmdt(&self, addr: usize) -> Result<(), Errno> {
         self.einval_in_vfork_child()?;
-        self.release_ended_sysv(self.global.mm.detach_sysv(addr))
-    }
-
-    /// Stops the broker counting the attachments that `op` ended, and returns its outcome.
-    pub(crate) fn release_ended_sysv<T>(&self, op: EndedSysv<T>) -> T {
-        op.release_with(|segments| {
-            let mut counts = alloc::collections::BTreeMap::<SegmentId, u64>::new();
-            for segment in segments {
-                *counts.entry(segment).or_default() += 1;
-            }
-            for (segment, count) in counts {
-                if let Err(error) = self.global.litebox.release_segment(segment, count) {
-                    // The broker then counts the attachments until this process ends.
-                    litebox_util_log::warn!(segment:?, count, error:?; "failed to release shared segment attachments");
-                }
-            }
-        })
+        // The broker's record finds the attachment, which ends once what remains of it is
+        // unmapped.
+        let attachment = self.global.litebox.detach_segment(addr as u64)?;
+        self.global.mm.detach_sysv(attachment)
     }
 
     pub(crate) fn sys_shmctl(

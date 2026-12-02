@@ -96,8 +96,9 @@ wire_struct! {
         /// Whether the child's parent is the caller's parent rather than the
         /// caller. Either way, the caller owns the child until it starts.
         pub sibling: bool,
-        /// Whether the child starts with the caller's attachments of segments.
-        pub inherit_segment_attachments: bool,
+        /// Whether the child starts with the caller's address-space record and
+        /// its attachments of segments.
+        pub inherit_address_space: bool,
     }
 }
 

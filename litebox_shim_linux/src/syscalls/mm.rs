@@ -50,7 +50,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         op: impl FnOnce(UserPtrMut<u8>) -> Result<usize, MappingError>,
     ) -> Result<UserPtrMut<u8>, MappingError> {
         let fixed_start = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED));
-        self.release_ended_sysv(self.global.mm.do_mmap(
+        self.global.mm.do_mmap(
             suggested_addr,
             len,
             prot,
@@ -62,7 +62,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 op(pointer)
             },
-        ))
+        )
     }
 
     /// Map a file, applying runtime ELF syscall patching to the new mapping.
@@ -297,7 +297,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Some(object) = object else {
             return self.do_mmap_resolved_file(suggested_addr, len, prot, flags, typed_fd, offset);
         };
-        let mapped = self.release_ended_sysv(self.global.mm.do_mmap_shared_object(
+        let mapped = self.global.mm.do_mmap_shared_object(
             suggested_addr,
             len,
             prot,
@@ -307,7 +307,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 file: object,
                 offset,
             },
-        ));
+        );
         if let Some(start) = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED)) {
             self.clear_replaced_file_mappings(start, len, mapped.is_ok());
         }
@@ -336,7 +336,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// patching logic to avoid deadlocks (the patch path holds elf_patch_cache).
     #[inline]
     pub(crate) fn sys_munmap_raw(&self, addr: UserPtrMut<u8>, len: usize) -> Result<(), Errno> {
-        self.release_ended_sysv(self.global.mm.sys_munmap(addr, len))
+        self.global.mm.sys_munmap(addr, len)
     }
 
     /// Handle syscall `mprotect`
@@ -386,11 +386,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: MRemapFlags,
         new_addr: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let result = self.release_ended_sysv(
-            self.global
-                .mm
-                .sys_mremap(old_addr, old_size, new_size, flags, new_addr),
-        )?;
+        let result = self
+            .global
+            .mm
+            .sys_mremap(old_addr, old_size, new_size, flags, new_addr)?;
         let old_size = old_size.next_multiple_of(PAGE_SIZE);
         let new_size = new_size.next_multiple_of(PAGE_SIZE);
         if result.as_usize() != old_addr.as_usize() {
@@ -402,17 +401,32 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(result)
     }
 
+    /// Ends a change to the broker's record of the address space, which ends the SysV
+    /// attachments the change left with no regions.
+    pub(crate) fn end_memory_change(&self) {
+        use litebox::address_space::MemoryRecordError;
+        match self.global.litebox.end_memory_change() {
+            Ok(()) | Err(MemoryRecordError::Unavailable) => {}
+            Err(error) => {
+                // The attachments then end at the next change, or when the process ends.
+                litebox_util_log::warn!(error:?; "failed to end a memory change");
+            }
+        }
+    }
+
     /// Handle syscall `brk`
     #[inline]
     pub(crate) fn sys_brk(&self, addr: UserPtrMut<u8>) -> Result<usize, Errno> {
+        // On failure, Linux returns the current break rather than a negative errno.
         // SAFETY: Host code reaches guest pages only through fault-aware copies and holds no
         // borrow of the released region.
-        let result = self.release_ended_sysv(unsafe { self.global.mm.brk(addr.as_usize()) });
-        // On failure, Linux returns the current break rather than a negative errno. Querying it
-        // ends no attachments.
-        result
-            .or_else(|_| unsafe { self.global.mm.brk(0) }.without_sysv())
-            .map_err(Errno::from)
+        unsafe {
+            self.global
+                .mm
+                .brk(addr.as_usize())
+                .or_else(|_| self.global.mm.brk(0))
+        }
+        .map_err(Errno::from)
     }
 
     /// Handle syscall `madvise`

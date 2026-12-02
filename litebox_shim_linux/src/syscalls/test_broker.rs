@@ -102,7 +102,58 @@ where
     let root = broker
         .create_process_with_terminal(CallerCredential::Unauthenticated, stdio.terminal())
         .expect("the test broker must create a root process");
-    let setup = InProcessBrokerSetup::new(root);
+    connect(platform, root, wrap_channel)
+}
+
+/// Returns a LiteBox connected to a new process of the process-wide test broker, and that
+/// process.
+pub(crate) fn litebox_and_process(
+    platform: &'static TestPlatform,
+) -> (
+    litebox::LiteBox<TestPlatform>,
+    i32,
+    Arc<litebox_broker_core::BrokerProcess>,
+) {
+    let TestBroker { broker, stdio } = test_broker(BrokerCoreLimits::DEFAULT);
+    let root = broker
+        .create_process_with_terminal(CallerCredential::Unauthenticated, stdio.terminal())
+        .expect("the test broker must create a root process");
+    let (litebox, process_id) = connect(platform, Arc::clone(&root), |channel| channel);
+    (litebox, process_id, root)
+}
+
+/// Returns a LiteBox connected to a new child of `parent` that inherits its address space, as a
+/// native fork child does.
+pub(crate) fn forked_litebox(
+    platform: &'static TestPlatform,
+    parent: &litebox_broker_core::BrokerProcess,
+) -> (litebox::LiteBox<TestPlatform>, i32) {
+    let child = parent
+        .allocate_child_process(litebox_broker_protocol::process::AllocateChildRequest {
+            inherit_address_space: true,
+            ..Default::default()
+        })
+        .expect("the test broker must allocate a child")
+        .own_process_id;
+    let child = parent
+        .take_child_process(child)
+        .expect("the test broker must hand over the child");
+    // Tests open the child's standard streams afresh.
+    for number in 0..3 {
+        let _ = child.close_fd(number);
+    }
+    connect(platform, child, |channel| channel)
+}
+
+fn connect<Channel>(
+    platform: &'static TestPlatform,
+    process: Arc<litebox_broker_core::BrokerProcess>,
+    wrap_channel: impl FnOnce(InProcessBrokerChannel) -> Channel,
+) -> (litebox::LiteBox<TestPlatform>, i32)
+where
+    Channel: LocalCallChannel<Error = BrokerHostError<Infallible>> + Send + Sync + 'static,
+{
+    let setup = InProcessBrokerSetup::new(process);
     let readiness = setup.readiness_sink();
     let (broker_local, _startup, ()) = BrokerLocal::negotiate(setup, |setup| {
         let memory = setup.shared_memory();

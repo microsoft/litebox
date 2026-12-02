@@ -413,7 +413,8 @@ mod tests {
 
         let platform = test_platform();
         TestPlatform::run_test_thread(|| {
-            let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+            let (litebox, process_id, broker_process) =
+                crate::syscalls::test_broker::litebox_and_process(platform);
             let builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
             let memory = std::sync::Arc::clone(&builder.memory_manager);
             let parent = builder.build();
@@ -423,8 +424,9 @@ mod tests {
             drop(task);
             drop(parent);
 
-            // A native fork child is another broker process holding the parent's memory manager.
-            let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+            // A native fork child is a child broker process holding the parent's memory manager.
+            let (litebox, process_id) =
+                crate::syscalls::test_broker::forked_litebox(platform, &broker_process);
             // SAFETY: The old task and shim are gone, no locks are held, and this test transfers
             // the manager to a single fresh shim using the same live platform.
             let child = unsafe {

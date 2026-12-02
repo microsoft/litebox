@@ -43,12 +43,12 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
-    EventRequest, EventResponse, FileRequest, FileResponse, PipeRequest, PipeResponse,
-    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
-    ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest, SegmentResponse,
-    SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest,
-    SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse,
-    VsockSocketRequest, VsockSocketResponse,
+    EventRequest, EventResponse, FileRequest, FileResponse, MemoryRequest, MemoryResponse,
+    PipeRequest, PipeResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
+    ProcessResponse, ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest,
+    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
+    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
+    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
 };
 use litebox_broker_protocol::pipe::{
     CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE, ReadPipeResponse, WritePipeResponse,
@@ -548,6 +548,9 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::SharedFutex(request) => {
             handle_shared_futex_request(process, request, readiness_sink)
                 .map(BrokerResult::SharedFutex)
+        }
+        BrokerOperation::Memory(request) => {
+            handle_memory_request(process, request).map(BrokerResult::Memory)
         }
         BrokerOperation::Segment(request) => {
             handle_segment_request(process, request).map(BrokerResult::Segment)
@@ -2205,11 +2208,38 @@ fn handle_segment_request(
             segment::attach(process, id, |_, _, _| Err(SegmentError::Unavailable))?
                 .map(SegmentResponse::Attach)
         }
-        SegmentRequest::Release(request) => {
-            segment::release(process, request)?.map(|()| SegmentResponse::Release)
+        SegmentRequest::Release(id) => {
+            segment::release(process, id)?.map(|()| SegmentResponse::Release)
+        }
+        SegmentRequest::Detach(base) => {
+            segment::detach(process, base)?.map(SegmentResponse::Detach)
         }
     };
     Ok(response.unwrap_or_else(SegmentResponse::Failed))
+}
+
+/// Handles a request about the record of the caller's guest address space.
+fn handle_memory_request(
+    process: &BrokerProcess,
+    request: MemoryRequest,
+) -> RequestResult<MemoryResponse> {
+    use litebox_broker_core::memory;
+
+    let response = match request {
+        MemoryRequest::Set(request) => {
+            memory::set_region(process, request)?.map(|()| MemoryResponse::Set)
+        }
+        MemoryRequest::Next(address) => {
+            memory::next_region(process, address)?.map(MemoryResponse::Next)
+        }
+        MemoryRequest::FindFree(request) => {
+            memory::find_free(process, request)?.map(MemoryResponse::FindFree)
+        }
+        MemoryRequest::EndChange => {
+            memory::end_change(process)?.map(|()| MemoryResponse::EndChange)
+        }
+    };
+    Ok(response.unwrap_or_else(MemoryResponse::Failed))
 }
 
 fn handle_shared_futex_request(

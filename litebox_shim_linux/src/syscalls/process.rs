@@ -1029,12 +1029,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Allocates a pending child of this process, as `relation` describes. With
-    /// `inherit_segment_attachments`, the child, which inherits this address space, starts with
-    /// this process's SysV attachments.
+    /// `inherit_address_space`, the child, which inherits this address space, starts with
+    /// the broker's record of it and this process's SysV attachments.
     fn allocate_child_process(
         &self,
         relation: ChildRelation,
-        inherit_segment_attachments: bool,
+        inherit_address_space: bool,
     ) -> Result<PendingChild, Errno> {
         let child = self
             .global
@@ -1044,7 +1044,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .new_pid_namespace
                     .then_some(PidNamespaceOptions::INIT),
                 sibling: relation.sibling,
-                inherit_segment_attachments,
+                inherit_address_space,
             })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`
@@ -1950,9 +1950,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         startup.encode().map_err(|_| Errno::ENOMEM)?;
 
+        // The child starts with the broker's record of this address space, and its attachments.
         // Dropping the pending child on failure discards it, releasing any attachments it
         // inherited, so a child with attachments starts natively or not at all.
-        let child = self.allocate_child_process(relation, inherit_segments)?;
+        let child = self.allocate_child_process(relation, true)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         // Like Linux, the pidfd is installed after the child's descriptors are copied. The other
@@ -2073,6 +2074,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         regions: &[ForkMemoryRegion],
         mut load_image: impl FnMut(u64, &mut [u8]) -> Result<(), Errno>,
     ) -> Result<(), crate::ForkRestoreError> {
+        // The inherited record of the address space describes the parent's mappings, which are
+        // not mapped here yet.
+        mm.forget_mappings();
         let mut image_offset = 0u64;
         for region in regions {
             let (Some(address), Some(length)) = (
@@ -4099,7 +4103,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         unsafe { self.global.mm.release_memory() }.expect("failed to release memory mappings");
-        self.release_ended_sysv(self.global.mm.take_sysv_attachments());
 
         // AArch64 patch state contains addresses from the discarded image.
         // TODO: clear x86-64 patch state here too; it also contains addresses
@@ -6466,7 +6469,8 @@ mod fork_tests {
 
         let platform = test_platform();
         TestPlatform::run_test_thread(|| {
-            let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+            let (litebox, process_id, broker_process) =
+                crate::syscalls::test_broker::litebox_and_process(platform);
             let builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
             let memory = Arc::clone(&builder.memory_manager);
             let parent = builder.build();
@@ -6486,14 +6490,13 @@ mod fork_tests {
             let initial_break = mapping.as_usize() + 64;
             parent.0.mm.set_initial_brk(initial_break);
             // SAFETY: The requested break remains inside the exclusively owned first page.
-            unsafe { parent.0.mm.brk(initial_break + 64) }
-                .without_sysv()
-                .unwrap();
+            unsafe { parent.0.mm.brk(initial_break + 64) }.unwrap();
             let mappings = parent.0.mm.mappings();
             drop(task);
             drop(parent);
 
-            let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+            let (litebox, process_id) =
+                crate::syscalls::test_broker::forked_litebox(platform, &broker_process);
             // SAFETY: The old task and shim are gone, no locks are held, and this test transfers
             // the manager to a single fresh shim using the same live platform.
             let builder = unsafe {
@@ -6520,7 +6523,6 @@ mod fork_tests {
             child
                 .memory_manager()
                 .sys_munmap(mapping, 2 * PAGE_SIZE)
-                .without_sysv()
                 .unwrap();
             assert_eq!(child.0.mm.mappings(), vec![]);
         });

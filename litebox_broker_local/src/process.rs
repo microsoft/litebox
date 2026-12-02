@@ -266,8 +266,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// the first process of a new namespace with those options, nested in
     /// this process's. The child's parent is this process, or this process's
     /// parent if `request.sibling` is set. With
-    /// `request.inherit_segment_attachments`, it starts with this process's
-    /// segment attachments.
+    /// `request.inherit_address_space`, it starts with this process's
+    /// address-space record and segment attachments.
     ///
     /// # Panics
     ///

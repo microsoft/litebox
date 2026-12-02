@@ -17,6 +17,13 @@ pub struct SegmentId(pub u32);
 
 wire_newtype!(SegmentId: u32);
 
+/// Names one attachment of a segment by a process, unique in that process and
+/// kept by the children that inherit it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttachmentId(pub u64);
+
+wire_newtype!(AttachmentId: u64);
+
 wire_enum! {
     /// Segment operation failure that is meaningful to the guest.
     #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -123,17 +130,6 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Stops counting attachments of a segment that the caller ended.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ReleaseSegmentRequest {
-        /// The segment.
-        pub id: SegmentId,
-        /// How many of the caller's attachments of it ended, at least one.
-        pub count: u64,
-    }
-}
-
-wire_struct! {
     /// The segment in a slot, and its metadata.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SegmentSlotStatus {
@@ -148,6 +144,9 @@ wire_struct! {
     /// An attached segment's delivered backing object.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AttachedSegment {
+        /// The new attachment, pending until a region that maps it is recorded or the
+        /// process releases it.
+        pub attachment: AttachmentId,
         /// The delivered backing object, covering the page-rounded segment.
         pub mapping: MapFileResponse,
         /// The segment's byte length, before rounding to pages.
