@@ -12,8 +12,28 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// Segments this process created, removed on a failed check so that a failure leaks none.
+static int created[32];
+static size_t created_count;
+
+static void remove_created(void) {
+    for (size_t i = 0; i < created_count; i++) {
+        shmctl(created[i], IPC_RMID, NULL);
+    }
+    created_count = 0;
+}
+
+static int create(key_t key, size_t size, int flags) {
+    int id = shmget(key, size, flags);
+    if (id >= 0 && created_count < sizeof(created) / sizeof(created[0])) {
+        created[created_count++] = id;
+    }
+    return id;
+}
+
 #define CHECK(test) do { if (!(test)) { \
     fprintf(stderr, "line %d: %s (errno=%d)\n", __LINE__, #test, errno); \
+    remove_created(); \
     return 1; \
 } } while (0)
 
@@ -26,7 +46,7 @@ static long nattch(int id) {
 // A split attachment stays in use while any piece of it is mapped, and shmdt removes every piece.
 static int split_attachment(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    int id = shmget(IPC_PRIVATE, 4 * page, 0600);
+    int id = create(IPC_PRIVATE, 4 * page, 0600);
     CHECK(id >= 0);
     char *data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
@@ -57,7 +77,7 @@ static int split_attachment(void) {
 // page, and an attachment ends once munmap, mremap or another mapping removes its last page.
 static int detach_after_unmapping(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    int id = shmget(IPC_PRIVATE, 2 * page, 0600);
+    int id = create(IPC_PRIVATE, 2 * page, 0600);
     CHECK(id >= 0);
     char *data = shmat(id, NULL, 0);
     CHECK(data != (void *)-1);
@@ -88,7 +108,7 @@ static int detach_after_unmapping(void) {
 
     // Two attachments can start at one address: shmdt detaches the newer while it has pages
     // there, else the older one, whose remaining pages it finds by their offset.
-    int other = shmget(IPC_PRIVATE, page, 0600);
+    int other = create(IPC_PRIVATE, page, 0600);
     CHECK(other >= 0);
     for (int newer_unmapped = 0; newer_unmapped <= 1; newer_unmapped++) {
         data = shmat(id, NULL, 0);
@@ -131,12 +151,12 @@ static int detach_after_unmapping(void) {
 // uses. Other processes' segments may share the namespace.
 static int listing(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    int id = shmget(IPC_PRIVATE, 3 * page, 0600);
+    int id = create(IPC_PRIVATE, 3 * page, 0600);
     CHECK(id >= 0);
     struct shminfo limits;
     int highest = shmctl(0, IPC_INFO, (struct shmid_ds *)&limits);
     CHECK(highest >= 0 && limits.shmmin == 1 && limits.shmmax >= 3 * page);
-    CHECK(shmget(IPC_PRIVATE, limits.shmmax + 1, 0600) == -1 && errno == EINVAL);
+    CHECK(create(IPC_PRIVATE, limits.shmmax + 1, 0600) == -1 && errno == EINVAL);
     CHECK(limits.shmmni > 0 && limits.shmall >= 3);
     struct shm_info usage;
     CHECK(shmctl(0, SHM_INFO, (struct shmid_ds *)&usage) == highest);
@@ -163,7 +183,7 @@ static int listing(void) {
 // Checks that SHM_EXEC maps executable pages, and that SHM_REMAP replaces what the range maps.
 static int exec_and_remap(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    int id = shmget(IPC_PRIVATE, page, 0600);
+    int id = create(IPC_PRIVATE, page, 0600);
     CHECK(id >= 0);
     struct shmid_ds ds;
     CHECK(shmctl(id, IPC_STAT, &ds) == 0);
@@ -211,7 +231,7 @@ static int exec_and_remap(void) {
 // the count as it was.
 static int unmappable_address(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    int id = shmget(IPC_PRIVATE, page, 0600);
+    int id = create(IPC_PRIVATE, page, 0600);
     CHECK(id >= 0);
     struct shmid_ds before, ds;
     CHECK(shmctl(id, IPC_STAT, &before) == 0);
@@ -227,7 +247,7 @@ static int unmappable_address(void) {
 
 static int owner_permissions_as_user(void) {
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    int id = shmget(IPC_PRIVATE, page, 0400);
+    int id = create(IPC_PRIVATE, page, 0400);
     CHECK(id >= 0);
     CHECK(shmat(id, NULL, 0) == (void *)-1 && errno == EACCES);
     CHECK(shmat(id, NULL, SHM_RDONLY | SHM_EXEC) == (void *)-1 && errno == EACCES);
@@ -276,9 +296,9 @@ int main(int argc, char **argv) {
     CHECK(unmappable_address() == 0);
     CHECK(owner_permissions() == 0);
     key_t key = getpid();
-    int id = shmget(key, 123, IPC_CREAT | IPC_EXCL | 0600);
+    int id = create(key, 123, IPC_CREAT | IPC_EXCL | 0600);
     CHECK(id >= 0);
-    CHECK(shmget(key, 1, IPC_CREAT | IPC_EXCL) == -1 && errno == EEXIST);
+    CHECK(create(key, 1, IPC_CREAT | IPC_EXCL) == -1 && errno == EEXIST);
     CHECK(shmget(key, 124, 0) == -1 && errno == EINVAL);
     CHECK(shmget(key, 0, 0) == id);
     CHECK(shmctl(id, IPC_STAT, &ds) == 0 && ds.shm_segsz == 123 && ds.shm_nattch == 0);
@@ -345,7 +365,7 @@ int main(int argc, char **argv) {
     char *again = shmat(id, NULL, SHM_RDONLY);
     CHECK(again != (void *)-1 && again[0] == 'a');
     CHECK(shmdt(again) == 0);
-    int replacement = shmget(key, 123, IPC_CREAT | IPC_EXCL | 0600);
+    int replacement = create(key, 123, IPC_CREAT | IPC_EXCL | 0600);
     CHECK(replacement >= 0 && replacement != id);
     CHECK(shmctl(replacement, IPC_RMID, NULL) == 0);
     CHECK(shmdt(ro + 1) == -1 && errno == EINVAL);
@@ -355,8 +375,8 @@ int main(int argc, char **argv) {
     CHECK(shmdt(rw) == 0);
     CHECK(shmctl(id, IPC_STAT, &ds) == -1 && errno == EINVAL);
 
-    int first = shmget(IPC_PRIVATE, 4096, 0600);
-    int second = shmget(IPC_PRIVATE, 4096, 0600);
+    int first = create(IPC_PRIVATE, 4096, 0600);
+    int second = create(IPC_PRIVATE, 4096, 0600);
     CHECK(first >= 0 && second >= 0 && first != second);
     CHECK(shmctl(first, IPC_RMID, NULL) == 0 && shmctl(second, IPC_RMID, NULL) == 0);
     return 0;

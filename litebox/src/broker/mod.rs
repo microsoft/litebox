@@ -38,8 +38,8 @@ use litebox_broker_protocol::readiness_queue::{
     ReadyEvent,
 };
 use litebox_broker_protocol::segment::{
-    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
@@ -93,7 +93,7 @@ pub(crate) trait SegmentControl: Send + Sync {
 
     fn attach_segment(&self, id: SegmentId) -> SegmentControlResult<AttachedSegment>;
 
-    fn release_segment(&self, id: SegmentId) -> SegmentControlResult<()>;
+    fn release_segment(&self, request: ReleaseSegmentRequest) -> SegmentControlResult<()>;
 }
 
 /// Local-core access to the negotiated broker control channel.
@@ -1181,8 +1181,8 @@ where
         self.request(|local| local.attach_segment(id))
     }
 
-    fn release_segment(&self, id: SegmentId) -> SegmentControlResult<()> {
-        self.request(|local| local.release_segment(id))
+    fn release_segment(&self, request: ReleaseSegmentRequest) -> SegmentControlResult<()> {
+        self.request(|local| local.release_segment(request))
     }
 }
 

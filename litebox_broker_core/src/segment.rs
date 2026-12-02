@@ -22,8 +22,8 @@ use crate::{
 use litebox_broker_protocol::{
     fs::MapFileResponse,
     segment::{
-        AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo,
-        SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+        AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
+        SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
     },
     shared_futex::SharedMemoryId,
 };
@@ -198,7 +198,6 @@ impl Segment {
             .ok_or(SegmentError::NoSpace)
     }
 
-    /// Counts `count` more attachments by `process`.
     fn record_attach(&mut self, process: &BrokerProcess, count: u64) {
         self.status.attachments += count;
         self.status.attach_time = now(process);
@@ -315,7 +314,7 @@ impl SegmentRef {
 }
 
 #[derive(Clone)]
-struct Attachment {
+struct SegmentAttachments {
     segment: SegmentRef,
     /// How many attachments of the segment the process has.
     count: u64,
@@ -328,7 +327,7 @@ pub(crate) struct ProcessSegments {
     // segments in it; attachments can outlive that namespace, but must not pin
     // unrelated segments in an otherwise dead namespace.
     namespace: Arc<Namespace>,
-    attachments: BTreeMap<SegmentId, Attachment>,
+    attachments: BTreeMap<SegmentId, SegmentAttachments>,
     /// Attaches delivering a backing object, each about to add an attachment.
     attaching: u64,
     closed: bool,
@@ -466,10 +465,13 @@ pub fn attach(
     finish(Caller::new(process).and_then(|caller| caller.attach(id, deliver)))
 }
 
-/// Stops counting one attachment of segment `id` that `process` ended,
-/// recording a detach.
-pub fn release(process: &BrokerProcess, id: SegmentId) -> crate::Result<SegmentResult<()>> {
-    finish(Caller::new(process).and_then(|caller| caller.release(id)))
+/// Stops counting `request.count` attachments of segment `request.id` that
+/// `process` ended, recording a detach.
+pub fn release(
+    process: &BrokerProcess,
+    request: ReleaseSegmentRequest,
+) -> crate::Result<SegmentResult<()>> {
+    finish(Caller::new(process).and_then(|caller| caller.release(request)))
 }
 
 /// Copies `parent`'s attachments of segments to its new `child`, which
@@ -750,7 +752,7 @@ impl<'a> Caller<'a> {
         local
             .attachments
             .entry(id)
-            .or_insert(Attachment { segment, count: 0 })
+            .or_insert(SegmentAttachments { segment, count: 0 })
             .count += 1;
         Ok(attached)
     }
@@ -800,11 +802,13 @@ impl<'a> Caller<'a> {
         }
     }
 
-    fn release(&self, id: SegmentId) -> Outcome<()> {
+    fn release(&self, ReleaseSegmentRequest { id, count }: ReleaseSegmentRequest) -> Outcome<()> {
         let mut local = self.segments()?;
-        let held = (local.attachments.get_mut(&id)).ok_or(SegmentError::InvalidArgument)?;
-        held.segment.record_detach(self.process, 1);
-        held.count -= 1;
+        let held = (local.attachments.get_mut(&id))
+            .filter(|held| (1..=held.count).contains(&count))
+            .ok_or(SegmentError::InvalidArgument)?;
+        held.segment.record_detach(self.process, count);
+        held.count -= count;
         if held.count == 0 {
             local.attachments.remove(&id);
         }
@@ -941,7 +945,7 @@ mod tests {
         attach_with(p, id, Ok(871)).unwrap()
     }
     fn release_one(p: &BrokerProcess, id: SegmentId) -> SegmentResult<()> {
-        release(p, id).unwrap()
+        release(p, ReleaseSegmentRequest { id, count: 1 }).unwrap()
     }
 
     #[test]
@@ -1185,6 +1189,21 @@ mod tests {
         assert_eq!(release_one(&p, id), Ok(()));
         attach_one(&p, id);
         assert_eq!(status_of(&p, id).attachments, 3);
+    }
+
+    #[test]
+    fn release_takes_between_one_and_the_held_attachments() {
+        let Setup { root: p, .. } = setup();
+        let id = create(&p, 63);
+        attach_one(&p, id);
+        attach_one(&p, id);
+        let release_n = |count| release(&p, ReleaseSegmentRequest { id, count }).unwrap();
+        assert_eq!(release_n(0), Err(SegmentError::InvalidArgument));
+        assert_eq!(release_n(3), Err(SegmentError::InvalidArgument));
+        assert_eq!(status_of(&p, id).attachments, 2);
+        assert_eq!(release_n(2), Ok(()));
+        assert_eq!(status_of(&p, id).attachments, 0);
+        assert_eq!(release_n(1), Err(SegmentError::InvalidArgument));
     }
 
     #[test]

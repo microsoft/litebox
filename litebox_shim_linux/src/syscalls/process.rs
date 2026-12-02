@@ -4099,7 +4099,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         unsafe { self.global.mm.release_memory() }.expect("failed to release memory mappings");
-        self.release_sysv_attachments(self.global.mm.take_sysv_attachments());
+        self.release_ended_sysv(self.global.mm.take_sysv_attachments());
 
         // AArch64 patch state contains addresses from the discarded image.
         // TODO: clear x86-64 patch state here too; it also contains addresses
@@ -6486,7 +6486,9 @@ mod fork_tests {
             let initial_break = mapping.as_usize() + 64;
             parent.0.mm.set_initial_brk(initial_break);
             // SAFETY: The requested break remains inside the exclusively owned first page.
-            unsafe { parent.0.mm.brk(initial_break + 64) }.0.unwrap();
+            unsafe { parent.0.mm.brk(initial_break + 64) }
+                .without_sysv()
+                .unwrap();
             let mappings = parent.0.mm.mappings();
             drop(task);
             drop(parent);
@@ -6518,7 +6520,7 @@ mod fork_tests {
             child
                 .memory_manager()
                 .sys_munmap(mapping, 2 * PAGE_SIZE)
-                .0
+                .without_sysv()
                 .unwrap();
             assert_eq!(child.0.mm.mappings(), vec![]);
         });

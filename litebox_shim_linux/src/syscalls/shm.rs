@@ -11,7 +11,7 @@ use litebox_broker_protocol::segment::{
 };
 use litebox_common_linux::{
     IpcPerm, MapFlags, PAGE_SIZE, ProtFlags, ShmLimits, ShmMode, ShmUsage, ShmatFlags, ShmctlCmd,
-    ShmgetFlags, ShmidDs, errno::Errno,
+    ShmgetFlags, ShmidDs, errno::Errno, mm::EndedSysv,
 };
 
 // Segment byte totals count broker pages, which `IPC_INFO` and `SHM_INFO` report as guest pages.
@@ -87,26 +87,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let id = SegmentId(u32::try_from(shmid).map_err(|_| Errno::EINVAL)?);
         let remap = flags.contains(ShmatFlags::SHM_REMAP);
         let address = if addr == 0 {
-            if remap {
-                return Err(Errno::EINVAL);
-            }
             None
+        } else if addr.is_multiple_of(PAGE_SIZE) {
+            Some(addr)
+        } else if flags.contains(ShmatFlags::SHM_RND) {
+            Some(addr & !(PAGE_SIZE - 1))
         } else {
-            let addr = if addr.is_multiple_of(PAGE_SIZE) {
-                addr
-            } else if flags.contains(ShmatFlags::SHM_RND) {
-                addr & !(PAGE_SIZE - 1)
-            } else {
-                return Err(Errno::EINVAL);
-            };
-            match addr {
-                // Linux refuses to replace from the rounded address 0, and otherwise fails to map
-                // there, below `mmap_min_addr`.
-                0 if remap => return Err(Errno::EINVAL),
-                0 => return Err(Errno::EPERM),
-                addr => Some(addr),
-            }
+            return Err(Errno::EINVAL);
         };
+        // Linux refuses to replace from address 0, rounded or not. Otherwise the rounded address
+        // 0 fails placement, below `mmap_min_addr`, once the segment is found and accessible.
+        if remap && address.is_none_or(|addr| addr == 0) {
+            return Err(Errno::EINVAL);
+        }
         let placement = match address {
             None => MapFlags::empty(),
             Some(_) if remap => MapFlags::MAP_FIXED,
@@ -144,14 +137,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .ok()
                     .and_then(|size| size.checked_next_multiple_of(PAGE_SIZE))
                     .ok_or(Errno::ENOMEM)?;
-                let (mapped, vacated) = self
-                    .global
-                    .mm
-                    .attach_sysv(address, len, prot, placement, object, id);
+                let mapped = self.release_ended_sysv(
+                    self.global
+                        .mm
+                        .attach_sysv(address, len, prot, placement, object, id),
+                );
                 if let Some(start) = address.filter(|_| remap) {
                     self.clear_replaced_file_mappings(start, len, mapped.is_ok());
                 }
-                self.release_sysv_attachments(vacated);
                 mapped
             })
             .map_err(|error| match error {
@@ -163,19 +156,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     pub(crate) fn sys_shmdt(&self, addr: usize) -> Result<(), Errno> {
         self.einval_in_vfork_child()?;
-        let (result, ended) = self.global.mm.detach_sysv(addr);
-        self.release_sysv_attachments(ended);
-        result
+        self.release_ended_sysv(self.global.mm.detach_sysv(addr))
     }
 
-    /// Stops the broker counting the ended attachments of `segments`, one per attachment.
-    pub(crate) fn release_sysv_attachments(&self, segments: impl IntoIterator<Item = SegmentId>) {
-        for segment in segments {
-            if let Err(error) = self.global.litebox.release_segment(segment) {
-                // The broker then counts the attachment until this process ends.
-                litebox_util_log::warn!(segment:?, error:?; "failed to release a shared segment attachment");
+    /// Stops the broker counting the attachments that `op` ended, and returns its outcome.
+    pub(crate) fn release_ended_sysv<T>(&self, op: EndedSysv<T>) -> T {
+        op.release_with(|segments| {
+            let mut counts = alloc::collections::BTreeMap::<SegmentId, u64>::new();
+            for segment in segments {
+                *counts.entry(segment).or_default() += 1;
             }
-        }
+            for (segment, count) in counts {
+                if let Err(error) = self.global.litebox.release_segment(segment, count) {
+                    // The broker then counts the attachments until this process ends.
+                    litebox_util_log::warn!(segment:?, count, error:?; "failed to release shared segment attachments");
+                }
+            }
+        })
     }
 
     pub(crate) fn sys_shmctl(

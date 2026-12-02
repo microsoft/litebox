@@ -123,6 +123,17 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// Stops counting attachments of a segment that the caller ended.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ReleaseSegmentRequest {
+        /// The segment.
+        pub id: SegmentId,
+        /// How many of the caller's attachments of it ended, at least one.
+        pub count: u64,
+    }
+}
+
+wire_struct! {
     /// The segment in a slot, and its metadata.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SegmentSlotStatus {

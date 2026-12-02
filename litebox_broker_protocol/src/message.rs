@@ -39,8 +39,8 @@ use crate::readiness_queue::{
     ReadinessQueueError, RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::SharedBufferSequence;
 use crate::shared_futex::{
@@ -420,8 +420,8 @@ wire_enum! {
         /// Attach a segment, counting one more attachment of it, and deliver
         /// its backing object.
         Attach(SegmentId),
-        /// Stop counting one attachment of a segment the caller has ended.
-        Release(SegmentId),
+        /// Stop counting attachments of a segment the caller has ended.
+        Release(ReleaseSegmentRequest),
     }
 }
 

@@ -2205,8 +2205,8 @@ fn handle_segment_request(
             segment::attach(process, id, |_, _, _| Err(SegmentError::Unavailable))?
                 .map(SegmentResponse::Attach)
         }
-        SegmentRequest::Release(id) => {
-            segment::release(process, id)?.map(|()| SegmentResponse::Release)
+        SegmentRequest::Release(request) => {
+            segment::release(process, request)?.map(|()| SegmentResponse::Release)
         }
     };
     Ok(response.unwrap_or_else(SegmentResponse::Failed))

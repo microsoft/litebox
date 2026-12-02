@@ -55,8 +55,8 @@ use crate::readiness_queue::{
     RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
-    AttachedSegment, GetSegmentRequest, SegmentError, SegmentId, SegmentInfo, SegmentSlotStatus,
-    SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -162,7 +162,10 @@ fn request_codec_round_trips_all_variants() {
             slot: u32::MAX
         })),
         BrokerOperation::Segment(SegmentRequest::Attach(SegmentId(12))),
-        BrokerOperation::Segment(SegmentRequest::Release(SegmentId(u32::MAX))),
+        BrokerOperation::Segment(SegmentRequest::Release(ReleaseSegmentRequest {
+            id: SegmentId(u32::MAX),
+            count: u64::MAX,
+        })),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(17))),
         BrokerOperation::CloseObject(handle),
         BrokerOperation::CheckReadiness(handle),

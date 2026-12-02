@@ -13,8 +13,8 @@ use crate::sync::RawSyncPrimitivesProvider;
 use alloc::sync::Arc;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::segment::{
-    GetSegmentRequest, SegmentError as BrokerSegmentError, SegmentId, SegmentInfo,
-    SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
+    GetSegmentRequest, ReleaseSegmentRequest, SegmentError as BrokerSegmentError, SegmentId,
+    SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
 use litebox_platform::time::TimeProvider;
 
@@ -143,7 +143,7 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         let taken = unsafe { SharedFileObject::take(platform, attached.mapping) };
         let mapped = taken.map(|object| map(object, attached.size));
         if !matches!(mapped, Ok(Ok(_)))
-            && let Err(error) = self.release_segment(id)
+            && let Err(error) = self.release_segment(id, 1)
         {
             // The broker releases the attachment when this process ends.
             litebox_util_log::warn!(error:?; "failed to release an unmapped segment attachment");
@@ -151,8 +151,9 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         Ok(mapped?)
     }
 
-    /// Stops counting one attachment of segment `id` that this process ended.
-    pub fn release_segment(&self, id: SegmentId) -> Result<(), SegmentError> {
-        segment_result(self.segment_broker()?.release_segment(id))
+    /// Stops counting `count` attachments of segment `id` that this process ended.
+    pub fn release_segment(&self, id: SegmentId, count: u64) -> Result<(), SegmentError> {
+        let request = ReleaseSegmentRequest { id, count };
+        segment_result(self.segment_broker()?.release_segment(request))
     }
 }

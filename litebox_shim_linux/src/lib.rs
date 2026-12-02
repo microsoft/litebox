@@ -197,7 +197,7 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
 
     /// Sets or queries the Linux program break.
     ///
-    /// Also returns the segments of the SysV attachments it ended, one per attachment.
+    /// Also returns the SysV attachments it ended.
     ///
     /// # Panics
     ///
@@ -210,23 +210,20 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     unsafe fn brk(
         &self,
         requested: usize,
-    ) -> (
-        Result<usize, MappingError>,
-        Vec<litebox_broker_protocol::segment::SegmentId>,
-    ) {
+    ) -> litebox_common_linux::mm::EndedSysv<Result<usize, MappingError>> {
         let mut state = self.brk.lock();
         let old_page_end = state.current.next_multiple_of(PAGE_SIZE);
         // SAFETY: The caller's guarantee covers the released region.
-        let result = unsafe { self.set_brk(&mut state, requested) };
+        let result = unsafe { self.brk_locked(&mut state, requested) };
         let new_page_end = state.current.next_multiple_of(PAGE_SIZE);
         // Unlike Linux's, shrinking removes whatever is mapped above the new break, SysV
         // attachments included.
         let ended = if new_page_end < old_page_end {
             self.vmem.end_vacated_sysv(new_page_end..old_page_end)
         } else {
-            Vec::new()
+            litebox_common_linux::mm::EndedSysv::none(())
         };
-        (result, ended)
+        ended.map(|()| result)
     }
 
     /// Does [`Self::brk`]'s work, with `state` locked.
@@ -234,7 +231,7 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     /// # Safety
     ///
     /// As for [`Self::brk`].
-    unsafe fn set_brk(
+    unsafe fn brk_locked(
         &self,
         state: &mut ProgramBreakState,
         requested: usize,

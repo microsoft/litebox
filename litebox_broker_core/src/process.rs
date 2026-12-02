@@ -1035,10 +1035,10 @@ impl BrokerProcess {
     ///
     /// The child gets its IDs in this process's namespace for its children
     /// (see [`Self::create_namespaces`]), or, if
-    /// `new_pid_namespace` gives options, in a new namespace with those
+    /// `request.new_pid_namespace` gives options, in a new namespace with those
     /// options nested in this process's, which returns `UnsupportedOperation`
     /// if this process's children already go to another namespace. Its parent
-    /// is this process, or with `sibling` this process's parent, and this
+    /// is this process, or with `request.sibling` this process's parent, and this
     /// returns `PolicyDenied` if it has none. Its job, file service,
     /// credential, group, session, limits and host names are this process's
     /// either way.
