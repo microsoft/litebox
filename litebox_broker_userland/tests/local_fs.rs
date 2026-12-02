@@ -54,7 +54,7 @@ fn backend(root: &Path) -> LocalFs {
 #[cfg(unix)]
 #[test]
 fn descriptor_chmod_survives_rename_and_unlink() {
-    let temp = tempfile::tempdir_in(".").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("original"), b"data").unwrap();
     let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
     let open = resolver
@@ -65,7 +65,7 @@ fn descriptor_chmod_survives_rename_and_unlink() {
         .unwrap();
     assert!(matches!(
         resolver.chmod_handle(USER, &path_only, Mode::RUSR),
-        Err(ChmodError::BadDescriptor)
+        Err(ChmodError::PathOnly)
     ));
     fs::rename(temp.path().join("original"), temp.path().join("renamed")).unwrap();
     fs::write(temp.path().join("original"), b"replacement").unwrap();
@@ -99,7 +99,7 @@ fn descriptor_chmod_survives_rename_and_unlink() {
 #[cfg(unix)]
 #[test]
 fn descriptor_chmod_directory_and_read_only_mount() {
-    let temp = tempfile::tempdir_in(".").unwrap();
+    let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("directory")).unwrap();
     let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
     let open = resolver
@@ -119,9 +119,7 @@ fn descriptor_chmod_directory_and_read_only_mount() {
     );
 
     fs::write(temp.path().join("file"), b"data").unwrap();
-    let read_only = Resolver::<TestPlatform, _>::new(ReadOnly::new(
-        LocalFs::new(temp.path(), InodeAllocators::new().next()).unwrap(),
-    ));
+    let read_only = Resolver::<TestPlatform, _>::new(ReadOnly::new(backend(temp.path())));
     let open = read_only
         .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
         .unwrap();
@@ -129,6 +127,24 @@ fn descriptor_chmod_directory_and_read_only_mount() {
         read_only.chmod_handle(USER, &open, Mode::WUSR),
         Err(ChmodError::ReadOnlyFileSystem)
     ));
+}
+
+#[cfg(windows)]
+#[test]
+fn descriptor_chmod_through_read_only_handle() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("file");
+    fs::write(&path, b"data").unwrap();
+    let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
+    let open = resolver
+        .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    resolver.chmod_handle(USER, &open, Mode::RUSR).unwrap();
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    resolver
+        .chmod_handle(USER, &open, Mode::RUSR | Mode::WUSR)
+        .unwrap();
+    assert!(!fs::metadata(&path).unwrap().permissions().readonly());
 }
 
 fn resolved_file<'a>(local: &'a LocalFs, name: &str) -> ResolvedFile<'a> {

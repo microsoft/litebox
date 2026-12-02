@@ -146,8 +146,8 @@ pub enum MapSharedError {
 /// [`super::resolver::Resolver::chmod_handle`]
 #[derive(Error, Debug)]
 pub enum ChmodError {
-    #[error("the handle is not open for metadata changes")]
-    BadDescriptor,
+    #[error("the handle is path-only")]
+    PathOnly,
     #[error("descriptor permission changes are unsupported")]
     Unsupported,
     #[error(
@@ -427,6 +427,18 @@ pub(super) fn set_times_walk_error(error: WalkError) -> SetTimesError {
             SetTimesError::Io
         }
         WalkError::PathError(error) => SetTimesError::PathError(error),
+    }
+}
+
+/// Error mapping for walking to an open object to change its mode: an object that can no longer
+/// be reached is not thereby nonexistent.
+pub(super) fn chmod_walk_error(error: WalkError) -> ChmodError {
+    match error {
+        WalkError::Io => ChmodError::Io,
+        WalkError::PathError(PathError::NoSuchFileOrDirectory | PathError::MissingComponent) => {
+            ChmodError::Unsupported
+        }
+        WalkError::PathError(error) => ChmodError::PathError(error),
     }
 }
 

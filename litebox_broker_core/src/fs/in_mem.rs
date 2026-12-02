@@ -943,39 +943,22 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     }
 
     fn chmod_handle(&self, h: super::backend::HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
-        let mut perms = match h {
+        match h {
             super::backend::HandleRef::File(h) => {
-                let file = h.get_typed::<Self>().file.write();
-                if file.file_type() == FileType::SymbolicLink {
-                    return Err(ChmodError::IsSymlink);
-                }
-                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
+                Node::File(h.get_typed::<Self>().file.clone()).set_mode(mode)
             }
             super::backend::HandleRef::Dir(h) => {
-                sync::RwLockWriteGuard::map(h.get_typed::<Self>().dir.write(), |d| &mut d.perms)
+                Node::Dir(h.get_typed::<Self>().dir.clone()).set_mode(mode)
             }
-        };
-        perms.mode = mode;
-        Ok(())
+        }
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
-        let node = match h {
+        match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        };
-        let mut perms = match &node {
-            Node::File(file) => {
-                let file = file.write();
-                if file.file_type() == FileType::SymbolicLink {
-                    return Err(ChmodError::IsSymlink);
-                }
-                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
-            }
-            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
-        };
-        perms.mode = mode;
-        Ok(())
+        }
+        .set_mode(mode)
     }
 
     fn chown(
@@ -1099,6 +1082,21 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             file_type,
             ino_info: Some(node_info),
         }
+    }
+
+    fn set_mode(&self, mode: Mode) -> Result<(), ChmodError> {
+        let mut perms = match self {
+            Node::File(file) => {
+                let file = file.write();
+                if file.file_type() == FileType::SymbolicLink {
+                    return Err(ChmodError::IsSymlink);
+                }
+                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
+            }
+            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
+        };
+        perms.mode = mode;
+        Ok(())
     }
 }
 

@@ -1094,8 +1094,6 @@ wire_enum! {
         TerminalControl(TerminalControlFileRequest),
         /// Change mode bits by path.
         Chmod(ChmodFileRequest),
-        /// Change mode bits on an open object.
-        ChmodHandle(ChmodHandleRequest),
         /// Change ownership by path.
         Chown(ChownFileRequest),
         /// Remove a file by path.
@@ -1155,6 +1153,8 @@ wire_enum! {
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
         SetProcessExecutable(ObjectHandle),
+        /// Change mode bits on an open object.
+        ChmodHandle(ChmodHandleRequest),
     }
 }
 
@@ -1192,8 +1192,6 @@ wire_enum! {
         TerminalControl(TerminalResponse),
         /// Mode change completed.
         Chmod,
-        /// Open-object mode change completed.
-        ChmodHandle,
         /// Ownership change completed.
         Chown,
         /// File removal completed.
@@ -1220,6 +1218,8 @@ wire_enum! {
         CwdStatus(FileStatus),
         /// Executable recorded.
         SetProcessExecutable,
+        /// Open-object mode change completed.
+        ChmodHandle,
     }
 }
 

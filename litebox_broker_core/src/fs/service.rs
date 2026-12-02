@@ -1726,7 +1726,7 @@ fn file_map_shared_error(error: MapSharedError) -> FileError {
 
 fn file_chmod_error(error: ChmodError) -> FileError {
     match error {
-        ChmodError::BadDescriptor => FileError::PathOnly,
+        ChmodError::PathOnly => FileError::PathOnly,
         ChmodError::Unsupported => FileError::NotSupported,
         ChmodError::NotTheOwner => FileError::NotOwner,
         ChmodError::ReadOnlyFileSystem => FileError::ReadOnlyFs,

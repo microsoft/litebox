@@ -473,7 +473,7 @@ fn check_descriptor_chmod<B: super::backend::Backend>(fs: Resolver<TestPlatform,
         .unwrap();
     assert!(matches!(
         fs.chmod_handle(USER, &path_only, Mode::RUSR),
-        Err(ChmodError::BadDescriptor)
+        Err(ChmodError::PathOnly)
     ));
     assert!(matches!(
         fs.chmod_handle(
@@ -580,9 +580,21 @@ fn read_only_descriptor_chmod() {
         fs.chmod_handle(ROOT, &file, Mode::RUSR),
         Err(super::errors::ChmodError::ReadOnlyFileSystem)
     ));
+    let other = UserInfo {
+        user: 1001,
+        group: USER.group,
+    };
+    assert!(matches!(
+        fs.chmod_handle(other, &file, Mode::RUSR),
+        Err(super::errors::ChmodError::ReadOnlyFileSystem)
+    ));
+    assert!(matches!(
+        fs.chmod(other, None, "/foo", Mode::RUSR),
+        Err(super::errors::ChmodError::ReadOnlyFileSystem)
+    ));
 }
 
-fn check_descriptor_mutation_policy(rights: ObjectRights, allowed: bool) {
+fn check_descriptor_chmod_policy(rights: ObjectRights, allowed: bool) {
     use crate::fs;
     use crate::readiness::{ReadinessSink, tests::TestReadinessSink};
     use crate::test_support::TestBrokerBuilder;
@@ -633,13 +645,13 @@ fn check_descriptor_mutation_policy(rights: ObjectRights, allowed: bool) {
 }
 
 #[test]
-fn descriptor_mutations_require_process_write_authority() {
-    check_descriptor_mutation_policy(ObjectRights::WAIT, false);
+fn descriptor_chmod_requires_process_write_authority() {
+    check_descriptor_chmod_policy(ObjectRights::WAIT, false);
 }
 
 #[test]
-fn authorized_process_may_mutate_a_read_only_reference() {
-    check_descriptor_mutation_policy(ObjectRights::all(), true);
+fn authorized_process_may_chmod_a_read_only_reference() {
+    check_descriptor_chmod_policy(ObjectRights::all(), true);
 }
 
 /// An overlay of `upper` over a tar-backed lower layer.
@@ -3194,6 +3206,25 @@ mod overlay {
                 .unwrap()
                 .mode,
             Mode::RWXU
+        );
+    }
+
+    /// Changing an open lower directory's mode copies it up rather than changing the lower layer.
+    #[test]
+    fn descriptor_chmod_copies_lower_directories_up() {
+        let fs = overlay_fs(upper([]));
+        let dir = fs
+            .open(USER, None, "bar", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        fs.chmod_handle(super::ROOT, &dir, Mode::RUSR | Mode::XUSR)
+            .unwrap();
+        assert_eq!(
+            fs.handle_status(Caller::default(), &dir).unwrap().mode,
+            Mode::RUSR | Mode::XUSR
+        );
+        assert_eq!(
+            fs.file_status(USER, None, "bar", true).unwrap().mode,
+            Mode::RUSR | Mode::XUSR
         );
     }
 

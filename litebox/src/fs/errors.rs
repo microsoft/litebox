@@ -174,6 +174,8 @@ pub enum ChmodError {
     PathOnly,
     #[error("descriptor permission changes are unsupported")]
     NotSupported,
+    #[error("fd has been closed already")]
+    ClosedFd,
     #[error(
         "the effective UID does not match the owner of the file, \
          and the process is not privileged"

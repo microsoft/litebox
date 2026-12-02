@@ -14,21 +14,40 @@
 use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{Error, Result};
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use litebox_broker_core::fs::Mode;
 use litebox_broker_core::fs::errors::SetTimesError;
 use litebox_broker_protocol::fs::{FileTimeUpdate, FileTimestamp, SetFileTimes};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
-use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING};
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile, ReadFile, WriteFile,
+};
 
 use super::win_flags::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_WRITE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::core::BOOL;
+
+/// Changes `file`'s permissions through a handle of its own with attribute access, as `file` may
+/// be open for reading only, and its path may now name another file.
+pub(super) fn set_open_file_permissions(file: &File, mode: Mode) -> Result<()> {
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    // SAFETY: `file` is open, and the call returns a handle of its own, or none.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, share, 0) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so this owns `handle`.
+    let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+    super::set_permissions_file(&file, mode)
+}
 
 /// Reads from `file` at `offset` directly into `buf`, from `start` to its end,
 /// with one `ReadFile`.

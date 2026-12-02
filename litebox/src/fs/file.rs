@@ -662,15 +662,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         Ok((response.first_index, entries))
     }
 
-    /// Change permissions on this open object.
+    /// Changes permissions on this open object as `user`.
     ///
-    /// A backend that can reach the object only through the path it was opened by, such as an
-    /// overlay whose file is still in a lower layer, reports [`ChmodError::NotSupported`] once
-    /// that path no longer names it.
-    pub fn chmod(&self, context: &Context, mode: Mode) -> Result<(), ChmodError> {
+    /// Reports [`ChmodError::NotSupported`] when the broker cannot reach the open object.
+    pub fn chmod(&self, user: UserInfo, mode: Mode) -> Result<(), ChmodError> {
         self.broker
-            .chmod_handle(self.handle, context.acting_user(), mode & Mode::SUPPORTED)
-            .map_err(|_| ChmodError::Io)?
+            .chmod_handle(self.handle, user, mode & Mode::SUPPORTED)?
             .map_err(ChmodError::from)
     }
 
@@ -967,6 +964,12 @@ impl From<BrokerControlError> for ReadDirError {
 }
 
 impl From<BrokerControlError> for FileStatusError {
+    fn from(error: BrokerControlError) -> Self {
+        broker_fd_error(error, Self::ClosedFd, Self::Io, Self::Io)
+    }
+}
+
+impl From<BrokerControlError> for ChmodError {
     fn from(error: BrokerControlError) -> Self {
         broker_fd_error(error, Self::ClosedFd, Self::Io, Self::Io)
     }
