@@ -167,4 +167,8 @@ pub struct SharedObjectToken(pub u64);
 pub struct ProtocolVersion(pub u16);
 
 /// Current broker protocol version.
-pub const BROKER_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(3);
+///
+/// The protocol is currently unstable, so this stays at 0 and is not bumped
+/// on breaking changes; broker and client must be built from the same source
+/// revision. Bumping starts at 1 once the protocol is stabilized.
+pub const BROKER_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion(0);
