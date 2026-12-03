@@ -26,7 +26,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo, InitThread};
 use litebox::utils::TruncateExt as _;
 use litebox_common_linux::PtRegs;
-use litebox_common_vm_abi::{NewThread, Registers, Status, UpcallFrame, UpcallKind, UserRange};
+use litebox_common_vm_abi::{
+    NewThread, Registers, Status, UpcallFlags, UpcallFrame, UpcallKind, UserRange,
+};
 use zerocopy::TryFromBytes as _;
 
 use crate::kcall;
@@ -268,13 +270,15 @@ unsafe extern "C" fn guest_exception_handler(
     vector: u64,
     error_code: u64,
     fault_address: u64,
+    flags: u64,
 ) {
+    let flags = UpcallFlags::from_bits_retain(u32::try_from(flags).unwrap_or(0));
     let info = ExceptionInfo {
         exception: Exception(u8::try_from(vector).unwrap_or(u8::MAX)),
         error_code: u32::try_from(error_code).unwrap_or(u32::MAX),
         cr2: usize::try_from(fault_address).unwrap_or(usize::MAX),
         kernel_mode: false,
-        bus_error: false,
+        bus_error: flags.contains(UpcallFlags::BUS_ERROR),
     };
     thread_ctx.call_shim(|shim, ctx| shim.exception(ctx, &info));
 }
@@ -372,9 +376,11 @@ unsafe extern "C" fn run_thread_arch(
         "call {guest_interrupt_handler}",
         "jmp vmu_thread_done",
 
-        // As above; rdi = vector, rsi = error code, rdx = fault address.
+        // As above; rdi = vector, rsi = error code, rdx = fault address,
+        // rcx = flags.
         ".globl vmu_guest_exception_callback",
         "vmu_guest_exception_callback:",
+        "mov r8, rcx",
         "mov rcx, rdx",
         "mov rdx, rsi",
         "mov rsi, rdi",
@@ -410,7 +416,12 @@ unsafe extern "C" {
     fn vmu_syscall_callback();
     fn vmu_guest_syscall_upcall() -> !;
     fn vmu_guest_interrupt_upcall() -> !;
-    fn vmu_guest_exception_callback(vector: u64, error_code: u64, fault_address: u64) -> !;
+    fn vmu_guest_exception_callback(
+        vector: u64,
+        error_code: u64,
+        fault_address: u64,
+        flags: u64,
+    ) -> !;
 }
 
 pub(crate) fn syscall_callback_address() -> usize {
@@ -561,7 +572,12 @@ extern "C" fn upcall_dispatch(frame: *const UpcallFrame) -> ! {
             UpcallKind::Syscall => unsafe { vmu_guest_syscall_upcall() },
             // Safety: as above.
             UpcallKind::Exception => unsafe {
-                vmu_guest_exception_callback(frame.vector, frame.error_code, frame.fault_address)
+                vmu_guest_exception_callback(
+                    frame.vector,
+                    frame.error_code,
+                    frame.fault_address,
+                    u64::from(frame.flags.bits()),
+                )
             },
             // Safety: as above.
             UpcallKind::Interrupt => unsafe { vmu_guest_interrupt_upcall() },

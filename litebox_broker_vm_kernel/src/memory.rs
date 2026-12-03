@@ -6,6 +6,7 @@
 //! control ring. The runner may write either at any time, from other CPUs.
 
 use crate::inbox::{Inbox, RingWait, Watched};
+use crate::objects::Objects;
 use crate::{CONTROL_RING_LAYOUT, CONTROL_RING_SIZE, Runtime};
 use alloc::sync::Arc;
 use core::ops::Range;
@@ -91,6 +92,7 @@ pub(crate) struct PinnedControlRing(Arc<Pinned>);
 struct Pinned {
     pages: PinnedUserPages,
     inbox: Inbox,
+    objects: Objects,
 }
 
 impl PinnedControlRing {
@@ -99,12 +101,17 @@ impl PinnedControlRing {
             Self(Arc::new(Pinned {
                 pages,
                 inbox: Inbox::new(runtime),
+                objects: Objects::default(),
             }))
         })
     }
 
     pub(crate) fn inbox(&self) -> &Inbox {
         &self.0.inbox
+    }
+
+    pub(crate) fn objects(&self) -> &Objects {
+        &self.0.objects
     }
 
     pub(crate) fn wait(&self, ring: Option<RingWait>) {

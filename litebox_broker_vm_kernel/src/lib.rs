@@ -81,6 +81,7 @@ extern crate alloc;
 
 mod inbox;
 mod memory;
+pub mod objects;
 pub mod policy;
 mod providers;
 mod readiness;
@@ -675,6 +676,17 @@ impl Association {
             .inbox()
             .post_handshake()
             .map(|thread| self.own(thread))
+    }
+
+    /// The object the process holds under `handle` (see
+    /// `litebox_common_vm_abi`, Objects).
+    pub fn object(&self, handle: u64) -> Option<objects::Object> {
+        self.ring.objects().get(handle)
+    }
+
+    /// Returns the object for the caller to drop, holding no lock.
+    pub fn release_object(&self, handle: u64) -> Option<objects::Object> {
+        self.ring.objects().release(handle)
     }
 
     pub fn take_handshake_reply(&self) -> Option<Result<WireFrame, Status>> {

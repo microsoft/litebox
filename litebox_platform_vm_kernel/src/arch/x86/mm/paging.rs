@@ -27,7 +27,7 @@ use x86_64::{
 use crate::UserMutPtr;
 use crate::mm::{
     MemoryProvider,
-    pgtable::{COW, PROT_NONE, PageTableAllocator, PageTableImpl, SHARED},
+    pgtable::{COW, PROT_NONE, PageTableAllocator, PageTableImpl, SHARED, SHMEM},
 };
 use crate::preempt::KernelMutex;
 use crate::tlb;
@@ -240,16 +240,21 @@ fn for_each_user_leaf<M: MemoryProvider>(
     }
 }
 
-/// Releases a user leaf's frame, mapped with `flags`, which the leaf no
-/// longer maps: frees it unless another leaf maps it.
+/// Drops one owner's hold on `frame` (see [`MemoryProvider::share_count`]),
+/// freeing it unless another owner holds it: a user leaf, mapped with
+/// `flags`, that no longer maps it, or a shared memory, with [`SHARED`], that
+/// no longer has it.
 ///
 /// # Safety
 ///
-/// No access or stale translation through the leaf may remain.
-unsafe fn release_user_frame<M: MemoryProvider>(frame: PhysFrame, flags: PageTableFlags) {
-    // Safety: a leaf's frame, so RAM's, counted as this module does.
+/// No access or stale translation through that owner may remain.
+pub(crate) unsafe fn release_user_frame<M: MemoryProvider>(
+    frame: PhysFrame,
+    flags: PageTableFlags,
+) {
+    // Safety: an owner's frame, so RAM's, counted as this module does.
     let count = || unsafe { M::share_count(frame) };
-    // Acquire-release: every leaf's accesses come before the free.
+    // Acquire-release: every owner's accesses come before the free.
     if flags.intersects(COW | SHARED)
         && count()
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
@@ -724,8 +729,9 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     ///
     /// # Errors
     ///
-    /// `OutOfMemory`, for frames of `dst`'s page tables; `dst` then maps only
-    /// some of the leaves, which dropping it releases.
+    /// `OutOfMemory`, for frames of `dst`'s page tables, or for a frame of
+    /// shared memory whose count is at its maximum; `dst` then maps only some
+    /// of the leaves, which dropping it releases.
     pub(crate) fn clone_user_mappings(&self, dst: &Self) -> Result<(), page_mgmt::AllocationError> {
         let pinned = self.pinned.lock().clone();
         // The leaves made read-only may be cached writable.
@@ -775,13 +781,24 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                             } else {
                                 (entry.flags() | COW) - PageTableFlags::WRITABLE
                             };
-                            // Relaxed: nothing reaches `dst` before it is
-                            // registered. No overflow: a table maps a frame
-                            // once at most, and owns a frame of RAM itself.
                             let frame = PhysFrame::containing_address(entry.addr());
                             // Safety: a leaf's frame, so RAM's, counted as
                             // this module does.
-                            unsafe { M::share_count(frame) }.fetch_add(1, Ordering::Relaxed);
+                            let count = unsafe { M::share_count(frame) };
+                            // Relaxed: nothing reaches `dst` before it is
+                            // registered. A table maps a frame once at most,
+                            // and owns a frame of RAM itself, so only shared
+                            // memory, which it may map at many addresses, can
+                            // overflow.
+                            if entry.flags().contains(SHMEM) {
+                                count
+                                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                                        c.checked_add(1)
+                                    })
+                                    .map_err(|_| page_mgmt::AllocationError::OutOfMemory)?;
+                            } else {
+                                count.fetch_add(1, Ordering::Relaxed);
+                            }
                             copy[p1_index].set_addr(entry.addr(), flags);
                             // Only those made read-only: shared memory's keep
                             // their flags, and those already read-only only
@@ -801,6 +818,81 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             }
             Ok(())
         })
+    }
+
+    /// Whether `page` has a present leaf allowing the access: a fault on it
+    /// came through a stale translation (see [`needs_flush`]).
+    pub(crate) fn allows(&self, page: Page<Size4KiB>, write: bool) -> bool {
+        match self.inner.lock().translate(page.start_address()) {
+            TranslateResult::Mapped { flags, .. } => {
+                flags.contains(PageTableFlags::PRESENT)
+                    && (!write || flags.contains(PageTableFlags::WRITABLE))
+            }
+            _ => false,
+        }
+    }
+
+    /// Maps `page`, which has no leaf, to a shared memory's `frame`, as a leaf
+    /// counted as one more owner of it; a leaf there denies the access (see
+    /// [`Self::allows`]).
+    ///
+    /// # Safety
+    ///
+    /// The access must be allowed, serialized as
+    /// [`PageTableImpl::handle_page_fault`] requires, and the memory must hold
+    /// `frame` meanwhile.
+    pub(crate) unsafe fn map_shmem_frame(
+        &self,
+        page: Page<Size4KiB>,
+        frame: PhysFrame,
+        flags: PageTableFlags,
+    ) -> Result<(), PageFaultError> {
+        let mut inner = self.inner.lock();
+        if !matches!(
+            inner.translate(page.start_address()),
+            TranslateResult::NotMapped
+        ) {
+            return Err(PageFaultError::AccessError("a leaf denies the access"));
+        }
+        let mut allocator = PageTableAllocator::<M>::new();
+        // As in `map_fresh_frame`.
+        let table_flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::ACCESSED
+            | PageTableFlags::DIRTY;
+        // Safety: RAM's frame, counted as this module does.
+        let count = unsafe { M::share_count(frame) };
+        // Relaxed: the memory holds the frame meanwhile. A table may map a
+        // page of the memory at many addresses, so this may overflow.
+        count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_add(1))
+            .map_err(|_| PageFaultError::AllocationFailed)?;
+        // Safety: `page` has no leaf, the caller may map it with `flags`, and
+        // the leaf is counted as one more owner of `frame`.
+        match unsafe {
+            inner.map_to_with_table_flags(
+                page,
+                frame,
+                flags | SHARED | SHMEM,
+                table_flags,
+                &mut allocator,
+            )
+        } {
+            // A newly present entry needs no flush.
+            Ok(flush) => {
+                flush.ignore();
+                Ok(())
+            }
+            Err(error) => {
+                count.fetch_sub(1, Ordering::Relaxed);
+                match error {
+                    MapToError::FrameAllocationFailed => Err(PageFaultError::AllocationFailed),
+                    MapToError::ParentEntryHugePage => Err(PageFaultError::HugePage),
+                    MapToError::PageAlreadyMapped(_) => unreachable!("checked above"),
+                }
+            }
+        }
     }
 
     /// Maps `frame_range` at `PA + offset`: frames in `text` RX, in

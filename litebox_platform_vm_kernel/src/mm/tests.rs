@@ -8,6 +8,8 @@
 
 extern crate std;
 
+mod shared_memory;
+
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU32, Ordering};
 use litebox::mm::page::PageRange;
