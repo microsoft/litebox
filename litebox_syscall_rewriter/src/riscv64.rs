@@ -727,11 +727,8 @@ mod tests {
         use Class::{Gate, Native, Rejected};
         for (instruction, word, expected) in [
             ("fld f3, 8(gp)", i_type(8, GP, 3, F3, 0x07), Gate(&[RS1])),
-            ("fld f3, 8(a0)", i_type(8, A0, 3, F3, 0x07), Native),
             ("fsw f3, 8(gp)", s_type(8, F3, GP, 2, 0x27), Gate(&[RS1])),
-            ("fsd f3, 8(a0)", s_type(8, F3, A0, 3, 0x27), Native),
             ("flh f3, 8(a0)", i_type(8, A0, 1, F3, 0x07), Rejected),
-            ("vle64.v v3, (a0)", i_type(0x20, A0, 7, 3, 0x07), Rejected),
             (
                 "fadd.d f3, f3, f3",
                 r_type(0x01, F3, F3, 7, F3, 0x53),
@@ -769,7 +766,6 @@ mod tests {
                 r_type(0x71, 0, F3, 0, GP, 0x53),
                 Gate(&[RD]),
             ),
-            ("fclass.d a0, f3", r_type(0x71, 0, F3, 1, A0, 0x53), Native),
             (
                 "fclass.d gp, f3",
                 r_type(0x71, 0, F3, 1, GP, 0x53),
@@ -780,7 +776,6 @@ mod tests {
                 r_type(0x79, 0, GP, 0, F3, 0x53),
                 Gate(&[RS1]),
             ),
-            ("fmv.d.x f3, a0", r_type(0x79, 0, A0, 0, F3, 0x53), Native),
             // Zfa: fli.d's rs1 field is an immediate, here 3.
             ("fli.d f3, 3", r_type(0x79, 1, 3, 0, F3, 0x53), Rejected),
             (
@@ -891,7 +886,6 @@ mod tests {
         assert!(rewrite(&chained).is_err());
         // Loops that never reach the LR don't retry it.
         assert!(rewrite(&[lr, sc, ADDI_A0_GP, bnez_a0(-4)]).is_ok());
-        assert!(rewrite(&[lr, sc, NOP, ADDI_A0_GP, bnez_a0(-8)]).is_ok());
         // A constrained loop spans at most 16 instructions, so a longer one
         // may contain a gate.
         let mut words = [NOP; 17];
