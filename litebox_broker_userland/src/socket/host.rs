@@ -95,9 +95,16 @@ pub(crate) trait HostErrno:
     const HOSTUNREACH: Self;
     const TIMEDOUT: Self;
     const INVAL: Self;
+    /// The host does not support the operation.
+    const OPNOTSUPP: Self;
 
     /// Maps an error that reports the host out of a resource to the broker's.
     fn broker_resource_error(self) -> Option<BrokerError>;
+
+    /// Whether the error reports that the host denied the call: the broker lacks a privilege for
+    /// it, or the host's configuration forbids it (e.g., on Linux, a `prohibit` route, a security
+    /// module, or a cgroup program).
+    fn is_denial(self) -> bool;
 }
 
 /// A nonblocking IPv4 TCP or UDP host socket.
@@ -128,7 +135,7 @@ pub(crate) trait HostErrno:
 /// stays until a call or [`Self::take_error`] takes it, and
 /// [`Self::error_pending`] reports it until then.
 pub(crate) trait HostSocket: Sized + Send {
-    type Errno;
+    type Errno: HostErrno;
 
     /// Opens a TCP socket.
     fn tcp() -> Result<Self, Self::Errno>;
@@ -136,11 +143,16 @@ pub(crate) trait HostSocket: Sized + Send {
     /// Opens a UDP socket.
     fn udp() -> Result<Self, Self::Errno>;
 
-    /// Opens a TCP socket listening at `address` with room for [`LISTEN_BACKLOG`] connections,
-    /// which keeps every other socket off the port.
+    /// Opens a TCP socket that listens at `address`, asking for room for [`LISTEN_BACKLOG`]
+    /// pending connections. While it listens, no later bind at an address that overlaps
+    /// `address` takes its port.
     fn tcp_listening(address: SocketAddrV4) -> Result<Self, Self::Errno>;
 
-    /// Listens with room for `backlog` connections; a listener keeps those pending.
+    /// Listens, asking for room for `backlog` pending connections. The host may cap the backlog.
+    /// If the socket already listens, Winsock keeps the backlog of its first listen.
+    ///
+    /// A TCP socket that the poller watches stays watched under the same token. If it is watched
+    /// for reading, it reports a connection to accept as [`SocketEvents::READABLE`].
     fn listen(&self, backlog: u32) -> Result<(), Self::Errno>;
 
     /// Accepts a listener's connection and its peer, or fails with [`HostErrno::AGAIN`].
@@ -148,8 +160,78 @@ pub(crate) trait HostSocket: Sized + Send {
 
     fn bind(&self, address: SocketAddrV4) -> Result<(), Self::Errno>;
 
-    /// Binds the socket so that no other shares its port, whichever address either binds.
+    /// Binds the socket so that no other socket binds its port at an overlapping address: the same
+    /// address, or the wildcard address on either side. The socket must not be set to share its
+    /// address ([`Self::set_reuse_address`]).
     fn bind_exclusively(&self, address: SocketAddrV4) -> Result<(), Self::Errno>;
+
+    /// Whether this host supports host addressing. Host addressing needs [`Self::disconnect`] to
+    /// disconnect a socket in place.
+    ///
+    /// A host without it keeps the default implementations of the methods that only host
+    /// addressing calls: [`Self::bind_as_guest`], [`Self::owns_address`], [`Self::disconnect`],
+    /// [`Self::set_reuse_address`], and [`Self::reuse_address`] fail with
+    /// [`HostErrno::OPNOTSUPP`], and [`Self::connection_ended`] reports `false`.
+    const SUPPORTS_HOST_ADDRESSING: bool = false;
+
+    /// Binds a TCP socket at `address` for a host-addressed guest socket.
+    ///
+    /// With `reuse_address`, the socket shares the address as far as the host's `SO_REUSEADDR`
+    /// lets sockets that do not listen share one. On a host where that would let other sockets
+    /// take the port, the socket binds exclusively, whatever `reuse_address` says.
+    ///
+    /// The bind fails with [`HostErrno::ADDRINUSE`] if it conflicts with another socket's bind. It
+    /// fails with [`HostErrno::ADDRNOTAVAIL`] at an exact address that is not the host's own
+    /// ([`Self::owns_address`]), even if the host itself would accept the bind. It fails with a
+    /// denial ([`HostErrno::is_denial`]) only if the host denies the broker an operation that the
+    /// bind needs, as Linux denies a bind at a privileged port without the privilege.
+    ///
+    /// Drop a socket that fails to bind: it may be bound even so.
+    fn bind_as_guest(
+        &self,
+        _address: SocketAddrV4,
+        _reuse_address: bool,
+    ) -> Result<(), Self::Errno> {
+        Err(<Self::Errno as HostErrno>::OPNOTSUPP)
+    }
+
+    /// Gets the source address that the host would send to `destination` from, without sending
+    /// any traffic. Over a route without a source address of its own, this is the unspecified
+    /// address, which the host's own TCP connect over that route uses too.
+    ///
+    /// Gets `None` if the probe cannot tell, e.g., if no UDP port is free for it. Fails only with
+    /// an error that [`HostErrno::broker_resource_error`] maps.
+    ///
+    /// This is a hint, not an ownership check: policy routing can allow TCP while denying the UDP
+    /// route used here.
+    fn preferred_source_for(destination: SocketAddrV4) -> Result<Option<Ipv4Addr>, Self::Errno> {
+        let hint = || {
+            let socket = Self::udp()?;
+            loop {
+                match socket.connect(destination) {
+                    Err(error) if error == <Self::Errno as HostErrno>::INTR => continue,
+                    result => result?,
+                }
+                return socket.local_address();
+            }
+        };
+        match hint() {
+            Ok(source) => Ok(Some(*source.ip())),
+            Err(error) if error.broker_resource_error().is_some() => Err(error),
+            Err(error) => {
+                // Without a hint, the caller uses another valid source for an in-memory stream,
+                // and never treats a connect as one from the socket to its own address.
+                litebox_util_log::debug!("No UDP source hint for {destination}: {error}");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether `address` is one of the host's own unicast addresses, whatever the host's routes
+    /// for a particular flow say.
+    fn owns_address(_address: Ipv4Addr) -> Result<bool, Self::Errno> {
+        Err(<Self::Errno as HostErrno>::OPNOTSUPP)
+    }
 
     /// Connects to `address`, or starts connecting a TCP socket, which fails
     /// with [`HostErrno::INPROGRESS`].
@@ -166,6 +248,21 @@ pub(crate) trait HostSocket: Sized + Send {
     /// shutdown discards no queued data: receives return it before they end
     /// the stream.
     fn shutdown(&self, how: Shutdown) -> Result<(), Self::Errno>;
+
+    /// Disconnects a TCP socket in place, whatever its state, as Linux's `connect` to
+    /// `AF_UNSPEC` does.
+    ///
+    /// A listener stops listening and resets the connections it has not accepted. A connect in
+    /// progress stops, without a reset if nothing has come from the peer yet. No error stays
+    /// pending.
+    ///
+    /// A socket that was listening, connecting, or connected releases a port the host chose, but
+    /// keeps a port it was bound at explicitly. Its address returns to the one it was bound at: a
+    /// socket bound at the wildcard address is at the wildcard again, even if a connect chose an
+    /// exact address.
+    fn disconnect(&self) -> Result<(), Self::Errno> {
+        Err(<Self::Errno as HostErrno>::OPNOTSUPP)
+    }
 
     /// Sends `data` with one system call, to `destination` if set, and
     /// returns how many bytes it sent.
@@ -252,8 +349,17 @@ pub(crate) trait HostSocket: Sized + Send {
     /// [`Self::take_error`] would report it.
     fn error_pending(&self) -> Result<bool, Self::Errno>;
 
-    /// Reports whether a TCP connect is still in progress.
+    /// Reports whether a TCP connect is still in progress. Once it reports `false`, a connect that
+    /// failed has its error pending.
     fn connect_pending(&self) -> Result<bool, Self::Errno>;
+
+    /// Reports whether a TCP socket's established connection is known to have ended, by closing
+    /// both ways or by a reset. An ended connection no longer holds its pair of addresses. A host
+    /// may also report a connect still in progress as ended. A host that cannot tell reports
+    /// `false`.
+    fn connection_ended(&self) -> Result<bool, Self::Errno> {
+        Ok(false)
+    }
 
     /// Sets whether a TCP socket sends small segments without delay.
     ///
@@ -278,6 +384,28 @@ pub(crate) trait HostSocket: Sized + Send {
     /// Makes closing the socket reset its connection instead of finishing
     /// it.
     fn set_linger_zero(&self) -> Result<(), Self::Errno>;
+
+    /// Sets whether a TCP socket shares its port with other sockets that share theirs, with the
+    /// same meaning as `reuse_address` in [`Self::bind_as_guest`].
+    ///
+    /// The change applies to the socket's own next bind or listen. If the socket is unbound, that
+    /// includes the bind that a connect makes for it, though a connect shares such a port across
+    /// destinations either way. It applies to later binds and listens of other sockets as far as
+    /// the host applies a change to a bound socket. For example, some Linux kernels let a sharing
+    /// bind take a port whose sockets all shared it when they bound, even after one of them
+    /// stopped sharing it.
+    ///
+    /// A host that binds a guest's socket exclusively, whatever it asks, ignores the change.
+    fn set_reuse_address(&self, _value: bool) -> Result<(), Self::Errno> {
+        Err(<Self::Errno as HostErrno>::OPNOTSUPP)
+    }
+
+    /// Reports whether a TCP socket shares its address, as [`Self::set_reuse_address`] last set
+    /// it. A connection that a listener accepted starts with the listener's setting from when the
+    /// host connected it.
+    fn reuse_address(&self) -> Result<bool, Self::Errno> {
+        Err(<Self::Errno as HostErrno>::OPNOTSUPP)
+    }
 
     fn set_receive_buffer_size(&self, size: usize) -> Result<(), Self::Errno>;
 
@@ -360,7 +488,8 @@ pub(crate) trait HostEventBuffer: Sized {
     fn iter(&self) -> impl Iterator<Item = (u64, SocketEvents)> + '_;
 }
 
-/// The backlog a host listener starts with, which Winsock keeps whatever the guest's listen asks.
+/// The backlog that [`HostSocket::tcp_listening`] asks for when it opens a listener. The host may
+/// cap it. Winsock keeps it, whatever backlog the guest's listen later asks for.
 pub(crate) const LISTEN_BACKLOG: u32 = 128;
 
 /// Poller token reserved for the poller's own wakes.

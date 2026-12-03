@@ -27,12 +27,12 @@ use windows_sys::Win32::Networking::WinSock::{
     LPFN_WSARECVMSG, MSG_BCAST, MSG_MCAST, MSG_PEEK, POLLERR, POLLRDNORM, POLLWRNORM,
     SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SO_CONNECT_TIME,
     SO_EXCLUSIVEADDRUSE, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_NOT_ENOUGH_MEMORY,
-    WSABUF, WSAEADDRINUSE, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEALREADY, WSAECONNABORTED,
-    WSAECONNREFUSED, WSAECONNRESET, WSAEHOSTUNREACH, WSAEINPROGRESS, WSAEINTR, WSAEINVAL,
-    WSAEISCONN, WSAEMFILE, WSAEMSGSIZE, WSAENETRESET, WSAENETUNREACH, WSAENOBUFS, WSAENOTCONN,
-    WSAESHUTDOWN, WSAETIMEDOUT, WSAEWOULDBLOCK, WSAGetLastError, WSAID_WSARECVMSG, WSAIoctl,
-    WSAMSG, WSAPOLLFD, WSAPoll, WSARecv, WSARecvFrom, WSASend, WSASendMsg, WSASendTo, getsockopt,
-    ioctlsocket, setsockopt,
+    WSABUF, WSAEACCES, WSAEADDRINUSE, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEALREADY,
+    WSAECONNABORTED, WSAECONNREFUSED, WSAECONNRESET, WSAEHOSTUNREACH, WSAEINPROGRESS, WSAEINTR,
+    WSAEINVAL, WSAEISCONN, WSAEMFILE, WSAEMSGSIZE, WSAENETRESET, WSAENETUNREACH, WSAENOBUFS,
+    WSAENOTCONN, WSAEOPNOTSUPP, WSAESHUTDOWN, WSAETIMEDOUT, WSAEWOULDBLOCK, WSAGetLastError,
+    WSAID_WSARECVMSG, WSAIoctl, WSAMSG, WSAPOLLFD, WSAPoll, WSARecv, WSARecvFrom, WSASend,
+    WSASendMsg, WSASendTo, getsockopt, ioctlsocket, setsockopt,
 };
 use windows_sys::core::GUID;
 
@@ -93,6 +93,7 @@ impl HostErrno for Errno {
     const HOSTUNREACH: Self = Self(WSAEHOSTUNREACH);
     const TIMEDOUT: Self = Self(WSAETIMEDOUT);
     const INVAL: Self = Self(WSAEINVAL);
+    const OPNOTSUPP: Self = Self(WSAEOPNOTSUPP);
 
     fn broker_resource_error(self) -> Option<BrokerError> {
         match self {
@@ -100,6 +101,10 @@ impl HostErrno for Errno {
             Self::MFILE | Self::NOBUFS => Some(BrokerError::ResourceExhausted),
             _ => None,
         }
+    }
+
+    fn is_denial(self) -> bool {
+        self.0 == WSAEACCES
     }
 }
 
@@ -353,27 +358,41 @@ impl HostSocket for Socket {
     }
 
     /// Winsock keeps a listener's first backlog: listening again succeeds without changing it.
+    ///
+    /// A stream that listens stays a mio stream, because making it a mio listener would drop its
+    /// watch. mio reports a connection to accept on a watched stream as readable, as it does on a
+    /// listener, and [`Self::accept`] accepts on either.
     fn listen(&self, backlog: u32) -> Result<(), Errno> {
         Ok(self
             .socket()
             .listen(i32::try_from(backlog).unwrap_or(i32::MAX))?)
     }
 
-    /// mio's accept rearms the listener when it would block. Unlike `socket`, `accept` cannot
-    /// make a socket non-inheritable, so runners would get it if it stayed so.
+    /// mio's accept rearms the listener when it would block, and `try_io` does the same for a
+    /// stream that listens. Unlike `socket`, `accept` cannot make a socket non-inheritable, so
+    /// runners would get it if it stayed so.
     fn accept(&self) -> Result<(Self, SocketAddrV4), Errno> {
         let _accepting = INHERITABLE.read().unwrap_or_else(PoisonError::into_inner);
-        if let Source::Listener(listener) = &self.source
-            && let (stream, SocketAddr::V4(peer)) = listener.accept()?
-        {
-            let handle = raw_socket(&stream) as HANDLE;
-            // SAFETY: The call changes only the flags of the handle that `stream` owns.
-            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
-                return Err(Error::last_os_error().into());
+        let (stream, peer) = match &self.source {
+            Source::Listener(listener) => listener.accept()?,
+            Source::Tcp(stream) => {
+                // Winsock gives the accepted socket the listener's nonblocking mode. mio's own
+                // accept relies on this too.
+                let (socket, peer) = stream.try_io(|| SockRef::from(stream).accept())?;
+                let peer = peer.as_socket().ok_or(Errno::AFNOSUPPORT)?;
+                (TcpStream::from_std(socket.into()), peer)
             }
-            return Ok((Self::new(Source::Tcp(stream)), peer));
+            Source::Udp(_) => return Err(Errno::INVAL),
+        };
+        let SocketAddr::V4(peer) = peer else {
+            return Err(Errno::INVAL);
+        };
+        let handle = raw_socket(&stream) as HANDLE;
+        // SAFETY: The call changes only the flags of the handle that `stream` owns.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(Error::last_os_error().into());
         }
-        Err(Errno::INVAL)
+        Ok((Self::new(Source::Tcp(stream)), peer))
     }
 
     fn bind(&self, address: SocketAddrV4) -> Result<(), Errno> {

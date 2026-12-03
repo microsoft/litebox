@@ -19,8 +19,8 @@ use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, epoll, eventfd, p
 use rustix::io::{Errno as RustixErrno, ioctl_fionread, read, write};
 use rustix::net::{
     AddressFamily, Protocol, RecvFlags, SendFlags, Shutdown as HostShutdown, SocketFlags,
-    SocketType, acceptfrom_with, bind, connect, getpeername, getsockname, ipproto, listen,
-    shutdown, socket_with, sockopt,
+    SocketType, acceptfrom_with, bind, connect, connect_unspec, getpeername, getsockname, ipproto,
+    listen, shutdown, socket_with, sockopt,
 };
 
 use super::{
@@ -66,6 +66,7 @@ impl HostErrno for Errno {
     const HOSTUNREACH: Self = Self(RustixErrno::HOSTUNREACH);
     const TIMEDOUT: Self = Self(RustixErrno::TIMEDOUT);
     const INVAL: Self = Self(RustixErrno::INVAL);
+    const OPNOTSUPP: Self = Self(RustixErrno::OPNOTSUPP);
 
     fn broker_resource_error(self) -> Option<BrokerError> {
         match self.0 {
@@ -75,6 +76,12 @@ impl HostErrno for Errno {
             }
             _ => None,
         }
+    }
+
+    /// Both errors are denials. A cgroup program's refusal reports `EPERM`, while a missing
+    /// privilege, a security module's refusal, or a `prohibit` route reports `EACCES`.
+    fn is_denial(self) -> bool {
+        matches!(self.0, RustixErrno::ACCESS | RustixErrno::PERM)
     }
 }
 
@@ -134,6 +141,24 @@ impl HostSocket for Socket {
         Self::open(SocketType::DGRAM, ipproto::UDP)
     }
 
+    const SUPPORTS_HOST_ADDRESSING: bool = true;
+
+    fn owns_address(address: Ipv4Addr) -> Result<bool, Errno> {
+        if address.is_unspecified() || address.is_multicast() || address.is_broadcast() {
+            return Ok(false);
+        }
+        // Selecting a multicast interface by address uses Linux's ip_dev_find, which checks
+        // assigned addresses and local unicast routes (including loopback aliases), not the route
+        // for a particular flow. This only sets an option on a private fd; it neither joins a
+        // group nor sends traffic.
+        let probe = Self::udp()?;
+        match sockopt::set_ip_multicast_if(&probe.0, &address) {
+            Ok(()) => Ok(true),
+            Err(RustixErrno::ADDRNOTAVAIL) => Ok(false),
+            Err(error) => Err(Errno(error)),
+        }
+    }
+
     /// `SO_REUSEADDR` lets the bind take a port whose connections linger in `TIME_WAIT`; it stays
     /// on, as other binds of a listener's port fail all the same.
     fn tcp_listening(address: SocketAddrV4) -> Result<Self, Errno> {
@@ -164,6 +189,22 @@ impl HostSocket for Socket {
         self.bind(address)
     }
 
+    /// Linux's `SO_REUSEADDR` lets sockets share an address only if all of them set it and none
+    /// listens, so the guest's setting applies as is.
+    ///
+    /// The host's bind runs first, so that its error is the one reported. If it accepts an address
+    /// the host does not own, such as a directed broadcast address or one that `ip_nonlocal_bind`
+    /// permits, the bind then fails with `EADDRNOTAVAIL`.
+    fn bind_as_guest(&self, address: SocketAddrV4, reuse_address: bool) -> Result<(), Errno> {
+        sockopt::set_socket_reuseaddr(&self.0, reuse_address).map_err(Errno)?;
+        self.bind(address)?;
+        let ip = *address.ip();
+        if !ip.is_unspecified() && !Self::owns_address(ip)? {
+            return Err(Errno::ADDRNOTAVAIL);
+        }
+        Ok(())
+    }
+
     fn connect(&self, address: SocketAddrV4) -> Result<(), Errno> {
         connect(&self.0, &address).map_err(Errno)
     }
@@ -180,6 +221,19 @@ impl HostSocket for Socket {
             Shutdown::Both => HostShutdown::Both,
         };
         shutdown(&self.0, how).map_err(Errno)
+    }
+
+    fn disconnect(&self) -> Result<(), Errno> {
+        loop {
+            match connect_unspec(&self.0) {
+                Err(RustixErrno::INTR) => {}
+                result => break result.map_err(Errno)?,
+            }
+        }
+        // Linux leaves a stopped connect's `ECONNRESET` pending. A later connect clears it, but a
+        // listen does not, and the listener's watch would then report it.
+        self.take_error()?;
+        Ok(())
     }
 
     fn send(&self, data: RawParts<'_>, destination: Option<SocketAddrV4>) -> Result<usize, Errno> {
@@ -325,6 +379,17 @@ impl HostSocket for Socket {
         }
     }
 
+    fn connection_ended(&self) -> Result<bool, Errno> {
+        // Linux reports no peer for a socket in `TCP_CLOSE`. An established connection reaches
+        // that state only once its last segment is acknowledged, or once a reset or time-out ends
+        // it.
+        match getpeername(&self.0) {
+            Ok(_) => Ok(false),
+            Err(RustixErrno::NOTCONN) => Ok(true),
+            Err(error) => Err(Errno(error)),
+        }
+    }
+
     fn set_no_delay(&self, value: bool) -> Result<(), Errno> {
         sockopt::set_tcp_nodelay(&self.0, value).map_err(Errno)
     }
@@ -345,6 +410,14 @@ impl HostSocket for Socket {
 
     fn set_linger_zero(&self) -> Result<(), Errno> {
         sockopt::set_socket_linger(&self.0, Some(Duration::ZERO)).map_err(Errno)
+    }
+
+    fn set_reuse_address(&self, value: bool) -> Result<(), Errno> {
+        sockopt::set_socket_reuseaddr(&self.0, value).map_err(Errno)
+    }
+
+    fn reuse_address(&self) -> Result<bool, Errno> {
+        sockopt::socket_reuseaddr(&self.0).map_err(Errno)
     }
 
     fn set_receive_buffer_size(&self, size: usize) -> Result<(), Errno> {

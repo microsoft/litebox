@@ -27,6 +27,7 @@ pub(super) fn run(
     args: super::CliArgs,
     stdio: Arc<UserlandStdioProvider>,
 ) -> Result<(), Box<dyn Error>> {
+    super::check_network_arguments(&args)?;
     let policy = PolicyEngine::with_host_guaranteed_rights(ObjectRights::all())
         .with_socket_policy(configured_socket_policy(
             &args.allow_tcp_destination,
