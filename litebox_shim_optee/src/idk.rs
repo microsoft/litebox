@@ -19,14 +19,22 @@ use litebox_common_linux::errno::Errno;
 use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{TaFlags, TeeParamType, TeeResult, TeeUuid, UteeParams};
 use num_enum::TryFromPrimitive;
-use p384::{NistP384, NonZeroScalar, PublicKey, ecdsa::Signature, pkcs8::EncodePublicKey};
+use p384::{
+    NistP384, NonZeroScalar, PublicKey,
+    ecdsa::Signature,
+    elliptic_curve::sec1::ToEncodedPoint,
+    pkcs8::{
+        der::{Encode, asn1::BitStringRef},
+        spki::{AssociatedAlgorithmIdentifier, SubjectPublicKeyInfo},
+    },
+};
 use sha2::{Digest, Sha384};
 use spin::Once;
 use zeroize::{Zeroize, Zeroizing};
 
 const IDENTITY_SIGNING_KEY_LABEL: &[u8] = b"litebox-optee-idks-v1";
 const IDENTITY_SIGNING_PRIVATE_KEY_LEN: usize = 48;
-pub const IDENTITY_SIGNING_PUBLIC_KEY_LEN: usize = 120; // 23-byte SPKI prefix + 97-byte public key
+const IDENTITY_SIGNING_PUBLIC_KEY_LEN: usize = 120; // 23-byte SPKI prefix + 97-byte public key
 const SHA384_DIGEST_LEN: usize = 48;
 const KEY_ALGORITHM_MASK: u64 = 0xff00;
 const KEY_VARIANT_MASK: u64 = 0xff;
@@ -455,12 +463,17 @@ fn identity_signing_public_key_op(key: &[u8], params: ComputeParams<'_>) -> Resu
         return Err(Errno::EINVAL);
     }
     let secret = identity_signing_key(key)?;
-    let public_key = PublicKey::from_secret_scalar(&secret);
-    let spki = public_key.to_public_key_der().map_err(|_| Errno::EIO)?;
-    if spki.as_bytes().len() != params.output.len() {
+    let point = PublicKey::from_secret_scalar(&secret).to_encoded_point(false);
+    let spki = SubjectPublicKeyInfo {
+        algorithm: PublicKey::ALGORITHM_IDENTIFIER,
+        subject_public_key: BitStringRef::from_bytes(point.as_bytes()).map_err(|_| Errno::EIO)?,
+    };
+    let written = spki
+        .encode_to_slice(params.output)
+        .map_err(|_| Errno::EIO)?;
+    if written.len() != IDENTITY_SIGNING_PUBLIC_KEY_LEN {
         return Err(Errno::EIO);
     }
-    params.output.copy_from_slice(spki.as_bytes());
     Ok(())
 }
 
