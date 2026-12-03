@@ -195,7 +195,6 @@ macro_rules! on_both_backends {
 on_both_backends! {
     a_container_runs_and_reports_its_exit,
     the_broker_group_dies_with_the_daemon,
-    binds_copy_files_and_serve_directories,
     a_container_with_a_small_memory_limit_runs,
     the_guest_reaches_the_namespace_s_loopback_as_far_as_egress_rules_allow,
     refused_or_unsupported_specs_and_annotations_fail_create;
@@ -220,7 +219,8 @@ on_both_backends! {
     the_container_cannot_kill_the_guest_service,
     a_guest_service_that_does_not_answer_is_taken_for_dead,
     a_guest_service_that_does_not_answer_an_exec_is_taken_for_dead;
-    privileged: with_mount_privilege_bind_and_overlay_mounts_are_read_then_unmounted;
+    privileged: with_mount_privilege_bind_and_overlay_mounts_are_read_then_unmounted,
+        with_mount_privilege_binds_copy_files_and_serve_directories;
     as root: as_root_the_broker_joins_or_creates_the_container_s_network_namespace;
     vm only: a_dead_vsock_device_stops_the_broker, qemu_takes_the_cpu_quota_and_prefers_kvm,
         a_vm_that_boots_late_starts;
@@ -1911,7 +1911,9 @@ fn a_guest_service_that_does_not_answer_an_exec_is_taken_for_dead(backend: Backe
     );
 }
 
-fn binds_copy_files_and_serve_directories(backend: Backend) {
+/// The VM's directory binds are bind mounts (see `vm/share.rs`), each host file system below them
+/// too.
+fn with_mount_privilege_binds_copy_files_and_serve_directories(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "family"]));
     let (hosts, resolv) = (shim.path("hosts"), shim.path("resolv"));
     std::fs::write(&hosts, "hosts\n").unwrap();
@@ -1923,6 +1925,23 @@ fn binds_copy_files_and_serve_directories(backend: Backend) {
     std::fs::create_dir(shim.path("read-only/child")).unwrap();
     std::fs::write(shim.path("read-only/marker"), "parent\n").unwrap();
     std::fs::write(shim.path("read-only/child/marker"), "child\n").unwrap();
+    // Another, with a file system mounted below it.
+    let other = shim.path("other");
+    let all = shim.dir.path().to_str().unwrap().to_owned();
+    std::fs::create_dir_all(shim.path("other/inner")).unwrap();
+    std::fs::write(shim.path("other/inner/covered"), "covered\n").unwrap();
+    let flags = rustix::mount::MountFlags::empty();
+    rustix::mount::mount("tmpfs", shim.path("other/inner"), "tmpfs", flags, c"").unwrap();
+    std::fs::write(shim.path("other/inner/mounted"), "mounted\n").unwrap();
+    // A file, as runtimes mount `resolv.conf`.
+    std::fs::write(shim.path("other/file"), "covered\n").unwrap();
+    std::fs::write(shim.path("file-source"), "bound\n").unwrap();
+    rustix::mount::mount_bind(shim.path("file-source"), shim.path("other/file")).unwrap();
+    // One the host moves once the container runs.
+    std::fs::create_dir_all(shim.path("other/deep/m")).unwrap();
+    std::fs::write(shim.path("other/deep/m/covered"), "covered\n").unwrap();
+    rustix::mount::mount("tmpfs", shim.path("other/deep/m"), "tmpfs", flags, c"").unwrap();
+    std::fs::write(shim.path("other/deep/m/moved"), "moved\n").unwrap();
     // Without mounts, the spec's root, here outside the bundle, is the image; `rootfs` is unused.
     let image = shim.path("image");
     std::fs::rename(shim.bundle.join("rootfs"), &image).unwrap();
@@ -1933,6 +1952,9 @@ fn binds_copy_files_and_serve_directories(backend: Backend) {
             serde_json::json!({"destination": "/etc/resolv.conf", "type": "bind", "source": resolv}),
             // Beneath `/bin -> usr/bin`: served at `/usr/bin/ro`.
             serde_json::json!({"destination": "/bin/ro", "type": "bind", "source": read_only, "options": ["rbind", "ro"]}),
+            serde_json::json!({"destination": "/srv/other", "type": "bind", "source": other, "options": ["rbind", "ro"]}),
+            // The state root's directory, and so the VM's share.
+            serde_json::json!({"destination": "/srv/all", "type": "bind", "source": all, "options": ["rbind", "ro"]}),
         ]);
     });
     let pid = shim.create().unwrap();
@@ -1947,12 +1969,14 @@ fn binds_copy_files_and_serve_directories(backend: Backend) {
             "/etc/resolv.conf",
             "/bin/ro/in",
             "/usr/bin/ro/in",
+            "/srv/other/inner/mounted",
+            "/srv/other/file",
         ],
     );
     assert_eq!(status, 0, "{output}");
     let expected = "link=/bin/guest\nhosts\nnameserver 192.0.2.1\n\
                     # Added by the LiteBox shim: IPv4 only, for glibc.\noptions no-aaaa\n\
-                    read-only\nread-only\n";
+                    read-only\nread-only\nmounted\nbound\n";
     assert!(output.ends_with(expected), "{output}");
     // A symlink in a directory bind, read and followed.
     let (status, output) = shim.run("e2", &["guest", "read", "/bin/ro/link", "/bin/ro/link"]);
@@ -1980,7 +2004,26 @@ fn binds_copy_files_and_serve_directories(backend: Backend) {
     let entries: Vec<_> = std::fs::read_dir(&read_only).unwrap().collect();
     assert_eq!(entries.len(), 4);
     assert_eq!(shim.output("read-only/in"), "read-only\n");
+    // The moved mount, not what it covers, as the mount tree has it.
+    std::fs::rename(shim.path("other/deep"), shim.path("other/moved")).unwrap();
+    // Not the share, in which the first bind is staged.
+    let staged = format!("/srv/all/state/{NAMESPACE}/c/share/0/in");
+    let (status, output) = shim.run(
+        "e10",
+        &["guest", "read", "/bin/sh", "/srv/all/read-only/in"],
+    );
+    assert_eq!(status, 0, "{output}");
+    let (status, output) = shim.run("e11", &["guest", "read", "/bin/sh", &staged]);
+    assert_eq!(status, 82, "{output}");
+    let moved = "/srv/other/moved/m/moved";
+    let (status, output) = shim.run("e9", &["guest", "read", "/bin/sh", moved]);
+    assert_eq!(status, 0, "{output}");
+    assert!(output.ends_with("link=/bin/guest\nmoved\n"), "{output}");
     shim.kill_and_finish(pid);
+    let detach = rustix::mount::UnmountFlags::DETACH;
+    for dir in ["other/inner", "other/file", "other/moved/m"] {
+        rustix::mount::unmount(shim.path(dir), detach).unwrap();
+    }
 }
 
 fn a_container_with_a_small_memory_limit_runs(backend: Backend) {
@@ -2239,13 +2282,6 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         cases.push((
             "annotations",
             serde_json::json!({"io.litebox.publish.tcp": "127.0.0.1:20881:80"}),
-            Code::UNIMPLEMENTED,
-        ));
-        // One directory bind at most.
-        let bind = |destination: &str| serde_json::json!({"destination": destination, "type": "bind", "source": data, "options": ["ro"]});
-        cases.push((
-            "mounts",
-            serde_json::json!([bind("/first"), bind("/second")]),
             Code::UNIMPLEMENTED,
         ));
     }

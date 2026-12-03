@@ -3,12 +3,13 @@
 
 //! The VM backends: `litebox_runner_vm_kernel` in a VMM, QEMU ([`qemu`]) or Cloud Hypervisor
 //! ([`cloud_hypervisor`]), which boots the guest service as process 1. The guardian runs the VMM,
-//! whose pid is the broker's, its daemons, and a `virtiofsd` for each directory bind.
+//! whose pid is the broker's, and its daemons.
 //!
 //! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy`, the
-//! egress rules, and the `binds` (see `litebox_broker_vm_kernel`'s docs). The VM serves one
-//! directory bind at most for now, as a virtio-fs device, which the kernel keeps read-only; `virtiofsd` runs without its sandbox, which needs user namespaces, as the broker's
-//! user. The VM publishes no ports yet. The VMM's stdout is the kernel's log, and its stderr the
+//! egress rules, and the `binds` (see `litebox_broker_vm_kernel`'s docs). Directory binds, which
+//! need mount privilege, are served by one `virtiofsd` (see [`share`]), and kept read-only by the
+//! kernel; `virtiofsd` runs without its sandbox, which needs user namespaces, as the broker's user.
+//! The VM publishes no ports yet. The VMM's stdout is the kernel's log, and its stderr the
 //! processes' output. The vhost-user daemons map the guest's memory: `virtiofsd`, QEMU's
 //! `vhost-device-vsock`, and Cloud Hypervisor's passt, which faces remote peers.
 //!
@@ -19,6 +20,7 @@
 
 mod cloud_hypervisor;
 mod qemu;
+mod share;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -53,6 +55,8 @@ fn kernel_command_line() -> String {
 const KERNEL: &str = "litebox_runner_vm_kernel";
 const RUNNER: &str = "litebox_runner_linux_on_vm_userland";
 const VIRTIOFSD: &str = "virtiofsd";
+/// The share's virtio-fs tag, which its `binds` name.
+const SHARE_TAG: &str = "share";
 /// Guest RAM besides the payload's without a memory limit.
 const DEFAULT_MEMORY_MIB: u64 = 2048;
 /// Guest RAM besides a memory limit's and the payload's, for the kernel and the guest service.
@@ -138,13 +142,13 @@ struct Vm<'a> {
     cpus: usize,
     /// Whether the guest has a network device: with egress rules only.
     network: bool,
-    /// The directory binds' virtio-fs tags, and their `virtiofsd`s' sockets.
-    shares: Vec<(String, PathBuf)>,
+    /// The share's `virtiofsd`'s socket, with directory binds.
+    share: Option<PathBuf>,
 }
 
-/// Adds the guardian's arguments for the VM of `vmm` to `command`, packing the payload first: the
-/// VMM's daemons, a `virtiofsd` for each directory bind (see `guardian::guard_vm`), and the VMM's
-/// command. Returns the guest RAM, in MiB.
+/// Adds the guardian's arguments for the VM of `vmm` to `command`, mounting the share and packing
+/// the payload first: the VMM's daemons (see `guardian::guard_vm`) and its command. Returns the
+/// guest RAM, in MiB.
 pub fn guardian_arguments(
     vmm: Vmm,
     command: &mut Command,
@@ -153,15 +157,8 @@ pub fn guardian_arguments(
     binds: &[Bind],
     plan: &Plan,
 ) -> Result<u64> {
-    // TODO: serve any number of directory and file binds, nested ones too, live, through one
-    // device for the sandbox exporting a tree the host composes: a device per bind takes a PCI
-    // slot each, and file binds are copies in the root archive.
-    if binds.len() > 1 {
-        return Err(unsupported(format!(
-            "the VM backend serves one directory bind at most for now, not {}",
-            binds.len()
-        )));
-    }
+    // TODO: serve binds live, and file binds through the share too: they are copies in the root
+    // archive.
     let virtiofsd = std::env::var_os("LITEBOX_VIRTIOFSD").unwrap_or_else(|| VIRTIOFSD.into());
     let kernel = program("LITEBOX_VM_KERNEL", KERNEL);
     if !kernel.is_file() {
@@ -172,11 +169,11 @@ pub fn guardian_arguments(
     }
     let runner = program("LITEBOX_VM_RUNNER", RUNNER);
     let policy = policy(&plan.egress);
-    let tag = |index: usize| format!("virtiofs{index}");
-    let mut kernel_binds = Vec::new();
-    for (index, bind) in binds.iter().enumerate() {
-        add_bind(&mut kernel_binds, &tag(index), "/", &bind.destination);
-    }
+    let kernel_binds = if binds.is_empty() {
+        Vec::new()
+    } else {
+        share::mount(state, binds)?
+    };
     let payload_size = pack_payload(state, archive, &runner, policy.as_bytes(), &kernel_binds)?;
     let host_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let vm = Vm {
@@ -185,24 +182,21 @@ pub fn guardian_arguments(
         memory_mib: memory_mib(plan.resources.memory, payload_size),
         cpus: cpus(plan.resources.cpus, host_cpus),
         network: !policy.is_empty(),
-        shares: (binds.iter().enumerate())
-            .map(|(index, _)| (tag(index), state.device_socket(&tag(index))))
-            .collect(),
+        share: (!binds.is_empty()).then(|| state.device_socket("virtiofs")),
     };
     command.env("PATH", search_path()?);
     match vmm {
         Vmm::Qemu => qemu::daemons(command, &vm),
         Vmm::CloudHypervisor => cloud_hypervisor::daemons(command, &vm),
     }
-    // Only read-only ones reach here (see `RootFs::bind`).
-    for (bind, (_, socket)) in binds.iter().zip(&vm.shares) {
+    if let Some(socket) = &vm.share {
         command
             .arg("listen")
             .arg(socket)
             .arg(&virtiofsd)
             .arg(format!("--fd={LISTENER_FD}"))
             .arg("--shared-dir")
-            .arg(&bind.source)
+            .arg(state.share())
             .args(["--sandbox=none", "--log-level=error", "--"]);
     }
     match vmm {

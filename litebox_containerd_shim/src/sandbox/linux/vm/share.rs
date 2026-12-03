@@ -1,0 +1,311 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! The VM's directory binds, staged for one `virtiofsd`. Each directory mount below a bind is a
+//! guest backend of its own, so that distinct host file systems never share a device ID; a file's
+//! mount, or one whose path is not UTF-8, shares its bind's.
+//!
+//! Assumed: `virtiofsd` can search every mount the shim finds, and the host does not move them
+//! while the VM runs.
+
+use std::collections::HashMap;
+use std::os::fd::AsRawFd as _;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{AtFlags, CWD, StatxFlags};
+use rustix::mount::{MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeFlags};
+
+use super::super::super::StateDir;
+use super::{SHARE_TAG, add_bind};
+use crate::spec::Bind;
+use crate::{Result, internal};
+
+/// Returns the kernel's `binds`. Mounts made before a failure stay until the share is detached.
+pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
+    let share = state.share();
+    let failed = |what: &str, path: &Path, error: rustix::io::Errno| {
+        internal(format!(
+            "cannot {what} {} for the VM's directory binds, which need mount privilege: {error}",
+            path.display()
+        ))
+    };
+    let create = |dir: &Path| {
+        std::fs::create_dir(dir)
+            .map_err(|error| internal(format!("cannot create {}: {error}", dir.display())))
+    };
+    create(&share)?;
+    let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+    rustix::mount::mount(
+        "litebox-share",
+        &share,
+        "tmpfs",
+        flags,
+        c"mode=0755,size=1m",
+    )
+    .map_err(|error| failed("mount a tmpfs at", &share, error))?;
+    // Left out of clones of sources that hold it (`/var/lib` holds the default state root).
+    rustix::mount::mount_change(&share, MountPropagationFlags::UNBINDABLE)
+        .map_err(|error| failed("make unbindable", &share, error))?;
+    let mut staged = Vec::with_capacity(binds.len());
+    for (index, bind) in binds.iter().enumerate() {
+        let target = share.join(index.to_string());
+        create(&target)?;
+        stage(&bind.source, &target, bind.read_only)
+            .map_err(|error| failed("stage", &bind.source, error))?;
+        let id = rustix::fs::statx(CWD, &target, AtFlags::empty(), StatxFlags::MNT_ID)
+            .map_err(|error| failed("find the mount at", &target, error))?
+            .stx_mnt_id;
+        staged.push(id);
+    }
+    let mounts = std::fs::read("/proc/self/mountinfo")
+        .map_err(|error| internal(format!("cannot read the host's mounts: {error}")))?;
+    let is_dir = |point: &Path| std::fs::metadata(point).is_ok_and(|metadata| metadata.is_dir());
+    kernel_binds(&mount_table(&mounts), &staged, binds, is_dir)
+}
+
+/// Paths come from `mounts`, whose spelling of the share may differ from the state root's
+/// (`/run` for `/var/run`, say).
+fn kernel_binds(
+    mounts: &[Mount],
+    staged: &[u64],
+    binds: &[Bind],
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<Vec<u8>> {
+    let tree = Tree::new(mounts);
+    let mut kernel_binds = Vec::new();
+    for (&id, (index, bind)) in staged.iter().zip(binds.iter().enumerate()) {
+        let root = tree.by_id.get(&id).ok_or_else(|| {
+            internal(format!(
+                "the staged mount of the bind at {} is not among the host's",
+                bind.destination
+            ))
+        })?;
+        for point in tree.visible(id) {
+            let Some(relative) = point.strip_prefix(&root.point).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            if !relative.is_empty() && !is_dir(point) {
+                continue;
+            }
+            let (directory, destination) = if relative.is_empty() {
+                (format!("/{index}"), bind.destination.clone())
+            } else {
+                (
+                    format!("/{index}/{relative}"),
+                    format!("{}/{relative}", bind.destination),
+                )
+            };
+            add_bind(&mut kernel_binds, SHARE_TAG, &directory, &destination);
+        }
+    }
+    Ok(kernel_binds)
+}
+
+/// Private, so that no later host mount reaches the clone.
+fn stage(source: &Path, target: &Path, read_only: bool) -> rustix::io::Result<()> {
+    let flags = OpenTreeFlags::OPEN_TREE_CLONE
+        | OpenTreeFlags::OPEN_TREE_CLOEXEC
+        | OpenTreeFlags::AT_RECURSIVE;
+    let tree = rustix::mount::open_tree(CWD, source, flags)?;
+    let attr = libc::mount_attr {
+        attr_set: if read_only {
+            libc::MOUNT_ATTR_RDONLY
+        } else {
+            0
+        },
+        attr_clr: 0,
+        propagation: libc::MS_PRIVATE,
+        userns_fd: 0,
+    };
+    // SAFETY: `mount_setattr` reads `attr`, of the size given, and the empty path.
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_RECURSIVE,
+            &raw const attr,
+            size_of::<libc::mount_attr>(),
+        )
+    };
+    if set < 0 {
+        return Err(
+            rustix::io::Errno::from_io_error(&std::io::Error::last_os_error())
+                .unwrap_or(rustix::io::Errno::IO),
+        );
+    }
+    rustix::mount::move_mount(
+        tree,
+        c"",
+        CWD,
+        target,
+        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+    )
+}
+
+/// A line of `/proc/self/mountinfo`.
+#[derive(Debug)]
+struct Mount {
+    id: u64,
+    parent: u64,
+    point: PathBuf,
+}
+
+fn mount_table(mounts: &[u8]) -> Vec<Mount> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse().ok();
+    mounts
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&byte| byte == b' ');
+            let id = number(fields.next()?)?;
+            let parent = number(fields.next()?)?;
+            let point = fields.nth(2)?;
+            let point = PathBuf::from(std::ffi::OsString::from_vec(unescape(point)));
+            Some(Mount { id, parent, point })
+        })
+        .collect()
+}
+
+/// A mountinfo field, whose space, tab, line feed and backslash are octal escapes.
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let octal = tail
+            .get(..3)
+            .filter(|digits| digits.iter().all(|d| (b'0'..=b'7').contains(d)));
+        match octal {
+            Some(digits) if byte == b'\\' => {
+                let value = digits
+                    .iter()
+                    .fold(0u32, |value, d| value * 8 + u32::from(d - b'0'));
+                bytes.push(u8::try_from(value).unwrap_or(byte));
+                rest = &tail[3..];
+            }
+            _ => {
+                bytes.push(byte);
+                rest = tail;
+            }
+        }
+    }
+    bytes
+}
+
+struct Tree<'a> {
+    by_id: HashMap<u64, &'a Mount>,
+    children: HashMap<u64, Vec<&'a Mount>>,
+}
+
+impl<'a> Tree<'a> {
+    fn new(mounts: &'a [Mount]) -> Self {
+        let mut children: HashMap<u64, Vec<&Mount>> = HashMap::new();
+        for mount in mounts.iter().filter(|mount| mount.parent != mount.id) {
+            children.entry(mount.parent).or_default().push(mount);
+        }
+        let by_id = mounts.iter().map(|mount| (mount.id, mount)).collect();
+        Self { by_id, children }
+    }
+
+    fn children(&self, id: u64) -> &[&'a Mount] {
+        self.children.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A mount at its parent's root covers the parent and its siblings; a sibling at or above
+    /// another's point covers it, as one mounted later inside it would be its child.
+    fn visible(&self, root: u64) -> Vec<&'a Path> {
+        let mut found = Vec::new();
+        let mut pending = vec![root];
+        while let Some(mut id) = pending.pop() {
+            let Some(mount) = self.by_id.get(&id) else {
+                continue;
+            };
+            let mut point = &mount.point;
+            while let Some(top) = self.children(id).iter().find(|child| child.point == *point) {
+                (id, point) = (top.id, &top.point);
+            }
+            found.push(point.as_path());
+            let siblings = self.children(id);
+            let mut points: HashMap<&Path, usize> = HashMap::new();
+            for sibling in siblings {
+                *points.entry(&sibling.point).or_default() += 1;
+            }
+            for child in siblings {
+                let covered = child.point.ancestors().any(|point| {
+                    let at = points.get(point).copied().unwrap_or(0);
+                    if point == child.point { at > 1 } else { at > 0 }
+                });
+                if !covered {
+                    pending.push(child.id);
+                }
+            }
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{Tree, kernel_binds, mount_table};
+    use crate::spec::Bind;
+
+    /// The share's path as the kernel has it, whatever the state root's spelling (`/var/run` for
+    /// `/run`, say).
+    #[test]
+    fn binds_are_the_staged_mounts_and_those_visible_below() {
+        let mounts = mount_table(
+            b"30 1 0:2 / /run/lbx/share/0 ro - tmpfs t rw\n\
+              31 30 0:3 / /run/lbx/share/0/m ro - tmpfs t rw\n\
+            32 30 0:4 /f /run/lbx/share/0/f ro - ext4 /dev/a rw\n",
+        );
+        let bind = Bind {
+            source: "/src".into(),
+            destination: "/data".to_owned(),
+            read_only: true,
+        };
+        let is_dir = |point: &Path| point != Path::new("/run/lbx/share/0/f");
+        let binds = kernel_binds(&mounts, &[30], std::slice::from_ref(&bind), is_dir).unwrap();
+        // Not the file's.
+        assert_eq!(binds, b"share\0/0\0/data\0share\0/0/m\0/data/m\0");
+        assert!(kernel_binds(&mounts, &[40], &[bind], is_dir).is_err());
+    }
+
+    #[test]
+    fn mount_points_are_unescaped() {
+        let mounts = b"22 1 0:21 / / rw - ext4 /dev/a rw\n\
+            30 22 0:30 / /data/a\\040b rw - tmpfs tmpfs rw\n\
+            31 22 0:31 / /x\\134y rw - tmpfs tmpfs rw\n";
+        let points: Vec<_> = (mount_table(mounts).into_iter())
+            .map(|mount| mount.point)
+            .collect();
+        assert_eq!(
+            points,
+            [Path::new("/"), Path::new("/data/a b"), Path::new("/x\\y")]
+        );
+    }
+
+    /// By parents, not by lines' order: 33, listed first, was moved into 32 after it was mounted.
+    #[test]
+    fn visible_mounts_follow_parents() {
+        let mounts = mount_table(
+            b"33 32 0:1 / /s/b/moved rw - tmpfs t rw\n\
+              30 1 0:2 / /s rw - tmpfs t rw\n\
+              31 30 0:3 / /s/a rw - tmpfs t rw\n\
+              32 30 0:4 / /s/b rw - tmpfs t rw\n\
+              34 31 0:5 / /s/a/c rw - tmpfs t rw\n\
+              35 30 0:6 / /s/a/d rw - tmpfs t rw\n\
+              36 32 0:7 / /s/b rw - tmpfs t rw\n\
+              37 36 0:8 / /s/b/e rw - tmpfs t rw\n\
+              40 1 0:9 / /other rw - tmpfs t rw\n",
+        );
+        let mut found = Tree::new(&mounts).visible(30);
+        found.sort();
+        // 35 is below 31, its sibling; 33 below 36, which covers 32.
+        assert_eq!(
+            found,
+            ["/s", "/s/a", "/s/a/c", "/s/b", "/s/b/e"].map(Path::new)
+        );
+    }
+}

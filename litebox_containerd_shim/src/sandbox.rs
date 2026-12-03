@@ -138,6 +138,9 @@ impl StateDir {
         if !self.try_lock() {
             return Err(cleanup_pending());
         }
+        if !self.unshare() {
+            return Err(internal("cannot unmount an earlier container's VM share"));
+        }
         let mut stale: Vec<PathBuf> = std::fs::read_dir(&self.path)
             .map_err(failed)?
             .filter_map(|entry| Some(entry.ok()?.path()))
@@ -165,19 +168,76 @@ impl StateDir {
     /// directory, and the bridge's directory, but keeps the state directory: the mark that
     /// `poststop` is still due.
     pub fn clear(&self) {
+        if !self.checked_roots() {
+            return;
+        }
+        self.unshare();
         let (archive, payload, temp) = (self.archive(), self.payload(), self.temp());
         self.remove_paths(&[archive, payload, temp, self.sockets.clone()]);
     }
 
-    /// Removes both directories.
+    /// Removes both directories, but the state directory if its VM share stays mounted.
     pub fn remove(&self) {
-        self.remove_paths(&[self.sockets.clone(), self.path.clone()]);
+        if !self.checked_roots() {
+            return;
+        }
+        let mut paths = vec![self.sockets.clone()];
+        if self.unshare() {
+            paths.push(self.path.clone());
+        }
+        self.remove_paths(&paths);
+    }
+
+    /// Checked before anything below the roots is touched: one that others can write may hold
+    /// anything.
+    fn checked_roots(&self) -> bool {
+        let checked = self.private_roots();
+        if let Err(error) = &checked {
+            log::error!("left the state directory: {error}");
+        }
+        checked.is_ok()
+    }
+
+    /// False if the VM's share stays, which removals must not descend into. Callers check the roots
+    /// first.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only Linux has VMs")
+    )]
+    fn unshare(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let share = self.share();
+            if let Err(error) = unmount_rootfs(&share) {
+                log::error!("{error}");
+            }
+            // Only once nothing is mounted there.
+            let mount = |path: &Path| {
+                let flags = rustix::fs::AtFlags::SYMLINK_NOFOLLOW;
+                rustix::fs::statx(rustix::fs::CWD, path, flags, rustix::fs::StatxFlags::MNT_ID)
+                    .map(|status| status.stx_mnt_id)
+            };
+            let removed = match (mount(&share), mount(&self.path)) {
+                (Err(rustix::io::Errno::NOENT), _) => Ok(()),
+                (Ok(share_mount), Ok(state_mount)) if share_mount == state_mount => {
+                    std::fs::remove_file(&share).or_else(|_| std::fs::remove_dir_all(&share))
+                }
+                (Ok(_), Ok(_)) => Err(io::Error::other("it is still mounted")),
+                (Err(error), _) | (_, Err(error)) => Err(error.into()),
+            };
+            if let Err(error) = removed
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                log::error!("left the VM share {}: {error}", share.display());
+                return false;
+            }
+        }
+        true
     }
 
     /// Removes the files or directories `paths`, unless a root fails [`private_root`].
     fn remove_paths(&self, paths: &[PathBuf]) {
-        if let Err(error) = self.private_roots() {
-            log::error!("left the state directory: {error}");
+        if !self.checked_roots() {
             return;
         }
         for path in paths {
@@ -204,6 +264,12 @@ impl StateDir {
 
     fn bridge(&self) -> PathBuf {
         self.sockets.join("vsock")
+    }
+
+    /// The VM's share (see `linux/vm/share.rs`).
+    #[cfg(target_os = "linux")]
+    fn share(&self) -> PathBuf {
+        self.path.join("share")
     }
 
     /// The socket `name` of a VM device daemon.
@@ -511,6 +577,46 @@ impl Broker {
 #[cfg(test)]
 mod tests {
     use super::{MAX_LOG_LINE, for_each_line};
+
+    /// Not even the VM's share, below a root that another user could have planted it in.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanups_leave_the_state_below_a_root_that_is_not_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let state = super::StateDir::at(root, "ns", "c");
+        std::fs::create_dir_all(state.share()).unwrap();
+        state.clear();
+        state.remove();
+        assert!(state.share().is_dir());
+    }
+
+    /// An earlier daemon's share, whatever it left, takes no reuse of the container's ID.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stale_share_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        super::private_root(&root).unwrap();
+        let state = super::StateDir::at(root, "ns", "c");
+        for stale in ["file", "symlink", "directory"] {
+            std::fs::create_dir_all(&state.path).unwrap();
+            match stale {
+                "file" => std::fs::write(state.share(), "x").unwrap(),
+                "symlink" => std::os::unix::fs::symlink(dir.path(), state.share()).unwrap(),
+                _ => {
+                    std::fs::create_dir(state.share()).unwrap();
+                    std::fs::write(state.share().join("0"), "x").unwrap();
+                }
+            }
+            state.remove();
+            assert!(!state.path.exists(), "{stale}");
+        }
+        assert!(dir.path().join("root").is_dir());
+    }
 
     #[test]
     fn a_long_line_is_logged_in_bounded_pieces() {

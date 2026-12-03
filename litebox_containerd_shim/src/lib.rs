@@ -10,9 +10,10 @@
 //! With a root daemon, the guardian, broker and runners run without supplementary groups as
 //! `LITEBOX_USER` (a non-root numeric `uid[:gid]`). Rootful containerd defaults to
 //! `2100000000:2100000000` without a user account; rootless containerd has no default.
-//! This user needs read/execute access to the binaries and traversal access to read-only bind
-//! sources' parents. `LITEBOX_ROOT_BROKER=1` drops privileges only for runners: binds use the
-//! daemon's identity, and the state root must be at most 40 bytes long.
+//! This user needs read/execute access to the binaries, and traversal access to read-only bind
+//! sources' parents, or, in a VM, to the directories leading to each mount below a source.
+//! `LITEBOX_ROOT_BROKER=1` drops privileges only for runners: binds use the daemon's identity, and
+//! the state root must be at most 40 bytes long.
 //!
 //! Without an OCI network namespace, the broker inherits the daemon's. In a private namespace,
 //! guest TCP listeners and fixed-port UDP sockets automatically publish on `0.0.0.0` at their
@@ -25,6 +26,7 @@
 //! The guest reaches the container's network namespace, as far as the egress annotations allow,
 //! through a NAT: QEMU's user network, or passt in Cloud Hypervisor. Both refuse the publish
 //! annotations, and serve no guest listener.
+//! Their directory binds need mount privilege.
 //!
 //! # Windows x86-64
 //!
