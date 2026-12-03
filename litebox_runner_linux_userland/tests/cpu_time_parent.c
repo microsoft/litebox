@@ -18,7 +18,14 @@
 #include <unistd.h>
 
 // CPU time each process burns.
-#define WORK_NS 50000000LL
+#define WORK_NS 60000000LL
+
+// Linux may charge a zombie child a little more CPU time until it last switches out.
+#define REAP_SLACK_NS 1000000LL
+
+// Linux's SIGCHLD CPU time is tick-sampled, so a few ticks off under load. `ticks(WORK_NS)` exceeds
+// twice this plus one, to still tell the child's own time from that including its child's.
+#define SIGCHLD_SLACK_TICKS 2
 
 static int failures;
 
@@ -45,6 +52,11 @@ static long long timeval_ns(struct timeval time) {
 
 static long long rusage_ns(const struct rusage *usage) {
     return timeval_ns(usage->ru_utime) + timeval_ns(usage->ru_stime);
+}
+
+// Returns whether two readings of a reaped child's CPU time agree.
+static int reaped_ns_agree(long long a, long long b) {
+    return llabs(a - b) <= REAP_SLACK_NS;
 }
 
 static long long usage_ns(int who) {
@@ -119,7 +131,7 @@ static void run_child(int report) {
         _exit(1);
     }
     long long times[2] = {usage_ns(RUSAGE_SELF), usage_ns(RUSAGE_CHILDREN)};
-    if (rusage_ns(&usage) != times[1] ||
+    if (!reaped_ns_agree(rusage_ns(&usage), times[1]) ||
         write(report, times, sizeof times) != (ssize_t)sizeof times) {
         _exit(1);
     }
@@ -181,13 +193,16 @@ int main(void) {
     long long child_ns = rusage_ns(&usage);
     CHECK(reported[1] >= WORK_NS);
     CHECK(child_ns >= reported[0] + reported[1]);
-    CHECK(usage_ns(RUSAGE_CHILDREN) == child_ns);
+    long long children_ns = usage_ns(RUSAGE_CHILDREN);
+    CHECK(reaped_ns_agree(children_ns, child_ns));
     CHECK(times(&tms) != (clock_t)-1);
-    CHECK(tms.tms_cutime + tms.tms_cstime >= ticks(child_ns) - 1);
+    CHECK(tms.tms_cutime + tms.tms_cstime >= ticks(children_ns) - 1);
     await_sigchld();
-    // Like Linux, SIGCHLD reports only the child's own usage.
+    // Like Linux, SIGCHLD reports only the child's own usage, each of two truncated fields losing
+    // less than a tick.
     long long own_ns = child_ns - reported[1];
-    CHECK(sigchld_ticks >= ticks(own_ns) - 1 && sigchld_ticks <= ticks(own_ns));
+    CHECK(sigchld_ticks >= ticks(own_ns) - 1 - SIGCHLD_SLACK_TICKS &&
+          sigchld_ticks <= ticks(own_ns) + SIGCHLD_SLACK_TICKS);
 
     printf("cpu-time failures=%d\n", failures);
     return failures != 0;
