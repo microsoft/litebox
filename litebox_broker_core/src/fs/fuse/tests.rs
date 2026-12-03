@@ -354,24 +354,33 @@ impl Server {
                         (valid & GID != 0).then_some(gid),
                     ));
                 }
+                let held = if valid & FH == 0 {
+                    None
+                } else {
+                    Some(self.opens.get(&fh).ok_or(EBADF)?)
+                };
                 if valid & MODE != 0 {
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-                        .map_err(errno)?;
+                    let permissions = std::fs::Permissions::from_mode(mode);
+                    match held {
+                        None => std::fs::set_permissions(path, permissions),
+                        Some(OpenState::File(file)) => file.set_permissions(permissions),
+                        Some(OpenState::Dir(dir)) => std::fs::set_permissions(dir, permissions),
+                    }
+                    .map_err(errno)?;
                 }
                 if valid & SIZE != 0 {
-                    if valid & FH == 0 {
-                        File::options()
-                            .write(true)
-                            .open(path)
-                            .and_then(|file| file.set_len(size))
-                            .map_err(errno)?;
-                    } else {
+                    match held {
+                        None => {
+                            File::options()
+                                .write(true)
+                                .open(path)
+                                .and_then(|file| file.set_len(size))
+                                .map_err(errno)?;
+                        }
                         // Through the handle's own descriptor, as a passthrough server does: a
                         // read-only one cannot truncate.
-                        let Some(OpenState::File(file)) = self.opens.get(&fh) else {
-                            return Err(EBADF);
-                        };
-                        file.set_len(size).map_err(errno)?;
+                        Some(OpenState::File(file)) => file.set_len(size).map_err(errno)?,
+                        Some(OpenState::Dir(_)) => return Err(EBADF),
                     }
                 }
                 let time = |set, now, seconds, nanoseconds| {
@@ -395,7 +404,12 @@ impl Server {
                         .and_then(|file| file.set_times(times))
                         .map_err(errno)?;
                 }
-                Ok(self.attr_out(&std::fs::symlink_metadata(path).map_err(errno)?))
+                let metadata = match held {
+                    Some(OpenState::File(file)) => file.metadata(),
+                    Some(OpenState::Dir(dir)) => std::fs::symlink_metadata(dir),
+                    None => std::fs::symlink_metadata(path),
+                };
+                Ok(self.attr_out(&metadata.map_err(errno)?))
             }
             Opcode::Readlink => Ok(std::fs::read_link(path)
                 .map_err(errno)?
@@ -1809,6 +1823,46 @@ fn test_fuse_setuid_and_setgid_bits_are_dropped() {
     fs.chmod(USER, None, "/file", mode).unwrap();
     fs.chmod(USER, None, "/dir", mode).unwrap();
     assert_eq!((host_mode("file"), host_mode("dir")), (0o700, 0o700));
+    h.finish();
+}
+
+/// A descriptor's mode change reaches the object it holds, not whatever its name now names.
+#[test]
+fn test_fuse_descriptor_chmod_follows_the_open_object() {
+    let h = Harness::new();
+    let fs = &h.fs;
+    std::fs::write(h.host_path("file"), b"data").unwrap();
+    std::fs::create_dir(h.host_path("dir")).unwrap();
+    let file = fs
+        .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let dir = fs
+        .open(USER, None, "/dir", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.rename(USER, None, "/file", None, "/renamed").unwrap();
+    fs.rename(USER, None, "/dir", None, "/moved").unwrap();
+    std::fs::write(h.host_path("file"), b"replacement").unwrap();
+    std::fs::set_permissions(h.host_path("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    fs.chmod_handle(USER, &file, Mode::RUSR).unwrap();
+    fs.chmod_handle(USER, &dir, Mode::RUSR | Mode::XUSR)
+        .unwrap();
+    let host_mode = |path| {
+        let metadata = std::fs::metadata(h.host_path(path)).unwrap();
+        metadata.permissions().mode() & 0o7777
+    };
+    assert_eq!(
+        (host_mode("renamed"), host_mode("moved"), host_mode("file")),
+        (0o400, 0o500, 0o600)
+    );
+    let held = File::open(h.host_path("renamed")).unwrap();
+    std::fs::remove_file(h.host_path("renamed")).unwrap();
+    fs.chmod_handle(USER, &file, Mode::WUSR).unwrap();
+    assert_eq!(
+        held.metadata().unwrap().permissions().mode() & 0o7777,
+        0o200
+    );
+    assert_eq!(host_mode("file"), 0o600);
+    drop((file, dir));
     h.finish();
 }
 

@@ -4,14 +4,15 @@
 use crate::error::ErrorCode;
 use crate::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
-    FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
-    LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest, MountFileRequest,
-    OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetFileTimes,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest,
-    TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
+    FileStatus, FileStatusFlags, FileUser, HandleFilePathRequest, HandleFileStatusRequest,
+    IsTerminalFileRequest, LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest,
+    MountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use crate::pipe::{
     CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
@@ -261,6 +262,7 @@ impl BrokerOperation {
                 FileRequest::Seek(_)
                 | FileRequest::Truncate(_)
                 | FileRequest::Lock(_)
+                | FileRequest::ChmodHandle(_)
                 | FileRequest::HandleStatus(_)
                 | FileRequest::SetTimes(_)
                 | FileRequest::IsTerminal(_)
@@ -1151,6 +1153,8 @@ wire_enum! {
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
         SetProcessExecutable(ObjectHandle),
+        /// Change mode bits on an open object.
+        ChmodHandle(ChmodHandleRequest),
     }
 }
 
@@ -1214,6 +1218,8 @@ wire_enum! {
         CwdStatus(FileStatus),
         /// Executable recorded.
         SetProcessExecutable,
+        /// Open-object mode change completed.
+        ChmodHandle,
     }
 }
 

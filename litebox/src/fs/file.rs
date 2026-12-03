@@ -662,6 +662,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         Ok((response.first_index, entries))
     }
 
+    /// Changes permissions on this open object as `user`.
+    pub fn chmod(&self, user: UserInfo, mode: Mode) -> Result<(), ChmodError> {
+        self.broker
+            .chmod_handle(self.handle, user, mode & Mode::SUPPORTED)?
+            .map_err(ChmodError::from)
+    }
+
     /// Equivalent to [`LiteBox::path_file_status`], but on this open file.
     pub fn status(&self) -> Result<FileStatus, FileStatusError> {
         self.broker
@@ -960,6 +967,12 @@ impl From<BrokerControlError> for FileStatusError {
     }
 }
 
+impl From<BrokerControlError> for ChmodError {
+    fn from(error: BrokerControlError) -> Self {
+        broker_fd_error(error, Self::ClosedFd, Self::Io, Self::Io)
+    }
+}
+
 impl From<BrokerControlError> for SetTimesError {
     fn from(error: BrokerControlError) -> Self {
         broker_fd_error(error, Self::ClosedFd, Self::AccessNotAllowed, Self::Io)
@@ -1088,7 +1101,9 @@ impl From<FileError> for ChmodError {
             return error.into();
         }
         match error {
+            FileError::PathOnly => Self::PathOnly,
             FileError::NotOwner => Self::NotTheOwner,
+            FileError::NotSupported => Self::NotSupported,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,
         }

@@ -132,6 +132,7 @@ trait OpenFile: Send + Sync {
     fn get_status_flags(&self) -> FileStatusFlags;
     fn set_status_flags(&self, mask: FileOpenFlags, flags: FileOpenFlags) -> Result<()>;
     fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()>;
+    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()>;
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -537,6 +538,21 @@ where
             .filter(|view| shares(view))
             .unwrap_or(&self.resolver)
     }
+
+    /// Runs `change` on the open entry through the caller's resolver when it shares both the
+    /// object and the anchor the entry was opened from, since changing metadata may walk to it.
+    fn change_metadata<T>(
+        &self,
+        caller: Caller<'_>,
+        change: impl FnOnce(&Resolver<Platform, Backend>, &ResolverEntry<Backend>) -> T,
+    ) -> Result<T> {
+        let view = caller_view(caller)?;
+        let entry = self.entry.read();
+        let resolver = self.resolver_for(view.as_deref(), |view| {
+            view.shares_object(&self.resolver, &entry) && view.shares_anchor(&self.resolver, &entry)
+        });
+        Ok(change(resolver, &entry))
+    }
 }
 
 /// The file service of the process `caller`, if any. Fails with [`BrokerError::PeerClosed`] if
@@ -845,15 +861,19 @@ where
     }
 
     fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()> {
-        let view = caller_view(context.caller())?;
-        let entry = self.entry.read();
-        Ok(self
-            .resolver_for(view.as_deref(), |view| {
-                view.shares_object(&self.resolver, &entry)
-                    && view.shares_anchor(&self.resolver, &entry)
-            })
-            .set_times(context, &entry, times)
-            .map_err(file_set_times_error))
+        self.change_metadata(context.caller(), |resolver, entry| {
+            resolver
+                .set_times(context, entry, times)
+                .map_err(file_set_times_error)
+        })
+    }
+
+    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()> {
+        self.change_metadata(context.caller(), |resolver, entry| {
+            resolver
+                .chmod_handle(context, entry, mode & FileMode::SUPPORTED)
+                .map_err(file_chmod_error)
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1369,6 +1389,19 @@ pub fn chmod(
     })
 }
 
+/// Changes mode bits on an open file or directory, including read-only opens.
+pub fn chmod_handle(
+    process: &BrokerProcess,
+    handle: ObjectHandle,
+    user: FileUser,
+    mode: FileMode,
+) -> Result<FileResult<()>> {
+    process.require_object_rights(ObjectRights::WRITE)?;
+    let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+    file.state
+        .chmod_handle(Context::new(user, Caller::new(process)), mode)
+}
+
 /// Changes ownership, resolving a relative `path` from `directory`.
 /// `directory` must be given exactly when `path` is relative.
 pub fn chown(
@@ -1700,6 +1733,8 @@ fn file_map_shared_error(error: MapSharedError) -> FileError {
 
 fn file_chmod_error(error: ChmodError) -> FileError {
     match error {
+        ChmodError::PathOnly => FileError::PathOnly,
+        ChmodError::NotSupported => FileError::NotSupported,
         ChmodError::NotTheOwner => FileError::NotOwner,
         ChmodError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChmodError::PathError(error) => file_path_error(error),
@@ -1809,6 +1844,27 @@ mod tests {
     use core::num::NonZeroU64;
     use litebox_broker_protocol::fs::{FileNodeInfo, FileType};
 
+    /// A broker serving `fs` that grants unauthenticated processes `rights`, one such process,
+    /// and a readiness sink for its opens.
+    fn broker_with_rights(
+        fs: Arc<dyn FileService>,
+        rights: ObjectRights,
+    ) -> (TestBroker, Arc<BrokerProcess>, Arc<dyn ReadinessSink>) {
+        use crate::PolicyEngine;
+        use crate::readiness::tests::TestReadinessSink;
+        use crate::test_support::TestBrokerBuilder;
+
+        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
+            .with_file_service(fs)
+            .build()
+            .unwrap();
+        let process = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        (broker, process, sink)
+    }
+
     /// A broker serving `fs`, one of its processes holding `/` open with `O_PATH`, that handle,
     /// and a readiness sink for further opens.
     fn broker_with_root_anchor(
@@ -1819,20 +1875,7 @@ mod tests {
         ObjectHandle,
         Arc<dyn ReadinessSink>,
     ) {
-        use crate::PolicyEngine;
-        use crate::readiness::tests::TestReadinessSink;
-        use crate::test_support::TestBrokerBuilder;
-
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
-        .with_file_service(fs)
-        .build()
-        .unwrap();
-        let owner = broker
-            .create_process(CallerCredential::Unauthenticated)
-            .unwrap();
-        let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        let (broker, owner, sink) = broker_with_rights(fs, ObjectRights::all());
         let anchor = open(
             &owner,
             None,
@@ -1846,6 +1889,54 @@ mod tests {
         .unwrap()
         .unwrap();
         (broker, owner, anchor, sink)
+    }
+
+    fn check_descriptor_chmod_policy(rights: ObjectRights, allowed: bool) {
+        let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
+            InodeAllocators::new().next(),
+        ));
+        resolver
+            .open(
+                FileUser::ROOT,
+                None,
+                "/file",
+                crate::fs::OFlags::CREAT | crate::fs::OFlags::RDWR,
+                FileMode::RWXU,
+            )
+            .unwrap();
+        let (_broker, process, sink) = broker_with_rights(Arc::new(resolver), rights);
+        let handle = open(
+            &process,
+            None,
+            "/file",
+            FileUser::ROOT,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::NONE,
+            FileMode::empty(),
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        let chmod = chmod_handle(&process, handle, FileUser::ROOT, FileMode::RUSR);
+        if allowed {
+            assert_eq!(chmod, Ok(Ok(())));
+        } else {
+            assert_eq!(chmod, Err(BrokerError::PolicyDenied));
+            assert_eq!(
+                handle_status(&process, handle).unwrap().unwrap().mode,
+                FileMode::RWXU
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_chmod_requires_process_write_authority() {
+        check_descriptor_chmod_policy(ObjectRights::WAIT, false);
+    }
+
+    #[test]
+    fn authorized_process_may_chmod_a_read_only_reference() {
+        check_descriptor_chmod_policy(ObjectRights::all(), true);
     }
 
     #[test]

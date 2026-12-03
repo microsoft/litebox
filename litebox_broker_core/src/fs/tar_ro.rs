@@ -410,6 +410,10 @@ impl super::backend::Backend for TarRo {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
+    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
+        Err(ChmodError::ReadOnlyFileSystem)
+    }
+
     fn chown(
         &self,
         _h: ResolvedTarget<'_>,

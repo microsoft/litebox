@@ -942,23 +942,25 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         Ok(())
     }
 
+    fn try_chmod_handle(
+        &self,
+        h: super::backend::HandleRef<'_>,
+        mode: Mode,
+    ) -> Result<bool, ChmodError> {
+        match h {
+            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
+            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
+        }
+        .set_mode(mode)?;
+        Ok(true)
+    }
+
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
-        let node = match h {
+        match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        };
-        let mut perms = match &node {
-            Node::File(file) => {
-                let file = file.write();
-                if file.file_type() == FileType::SymbolicLink {
-                    return Err(ChmodError::IsSymlink);
-                }
-                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
-            }
-            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
-        };
-        perms.mode = mode;
-        Ok(())
+        }
+        .set_mode(mode)
     }
 
     fn chown(
@@ -1082,6 +1084,21 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             file_type,
             ino_info: Some(node_info),
         }
+    }
+
+    fn set_mode(&self, mode: Mode) -> Result<(), ChmodError> {
+        let mut perms = match self {
+            Node::File(file) => {
+                let file = file.write();
+                if file.file_type() == FileType::SymbolicLink {
+                    return Err(ChmodError::IsSymlink);
+                }
+                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
+            }
+            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
+        };
+        perms.mode = mode;
+        Ok(())
     }
 }
 

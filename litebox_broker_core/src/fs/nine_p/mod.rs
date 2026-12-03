@@ -147,20 +147,30 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         )
     }
 
-    /// The attributes of the directory `dir` holds, failing with `NoSuchFileOrDirectory` once its
-    /// fid names another object. Servers such as diod track fids by path, so a renamed or
-    /// replaced held directory cannot be followed; failing keeps operations from acting on
-    /// whatever now has its old name.
+    /// The attributes of the object a held `fid` was opened on (whose qid path was `qid_path`),
+    /// failing with `NoSuchFileOrDirectory` once the fid names another object. Servers such as
+    /// diod track fids by path, so a renamed or replaced held object cannot be followed; failing
+    /// keeps operations from acting on whatever now has its old name.
+    fn verified_held_attr(
+        &self,
+        fid: &OwnedFid<Platform, T>,
+        qid_path: u64,
+        mask: fcall::GetattrMask,
+    ) -> Result<fcall::Rgetattr, WalkError> {
+        let attr = self.client.getattr(&fid.fid, mask)?;
+        if attr.qid.path != qid_path {
+            return Err(PathError::NoSuchFileOrDirectory.into());
+        }
+        Ok(attr)
+    }
+
+    /// [`Self::verified_held_attr`] of a held directory.
     fn verified_held_dir_attr(
         &self,
         dir: &NinePDirHandle<Platform, T>,
         mask: fcall::GetattrMask,
     ) -> Result<fcall::Rgetattr, WalkError> {
-        let attr = self.client.getattr(&dir.fid.fid, mask)?;
-        if attr.qid.path != dir.qid_path {
-            return Err(PathError::NoSuchFileOrDirectory.into());
-        }
-        Ok(attr)
+        self.verified_held_attr(&dir.fid, dir.qid_path, mask)
     }
 
     /// [`Backend::dir_path`](super::backend::Backend::dir_path) of `dir`, whose attributes
@@ -314,6 +324,9 @@ pub struct NinePFileHandle<
     T: transport::Read + transport::Write,
 > {
     fid: Arc<OwnedFid<Platform, T>>,
+    /// Qid path of the file `fid` named when this handle was created (see
+    /// [`NineP::verified_held_attr`]).
+    qid_path: u64,
 }
 impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::Write> Clone
     for NinePFileHandle<Platform, T>
@@ -321,6 +334,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
     fn clone(&self) -> Self {
         Self {
             fid: Arc::clone(&self.fid),
+            qid_path: self.qid_path,
         }
     }
 }
@@ -334,6 +348,26 @@ where
     type ResolvedFile<'a> = NinePFileHandle<Platform, T>;
     type FileHandle = NinePFileHandle<Platform, T>;
     type DirHandle = NinePDirHandle<Platform, T>;
+}
+
+impl<Platform, T> NineP<Platform, T>
+where
+    Platform: sync::RawSyncPrimitivesProvider + 'static,
+    T: transport::Read + transport::Write + Send + 'static,
+{
+    /// The fid an open handle holds and the qid path of the object it was opened on.
+    fn held_fid(h: HandleRef<'_>) -> (&OwnedFid<Platform, T>, u64) {
+        match h {
+            HandleRef::File(h) => {
+                let h = h.get_typed::<Self>();
+                (&h.fid, h.qid_path)
+            }
+            HandleRef::Dir(h) => {
+                let h = h.get_typed::<Self>();
+                (&h.fid, h.qid_path)
+            }
+        }
+    }
 }
 
 impl<Platform, T> super::backend::Backend for NineP<Platform, T>
@@ -396,7 +430,10 @@ where
                 })?;
                 return Ok(Resolution::Found(ResolvedTarget::File(
                     ResolvedFile::from_typed::<Self>(
-                        NinePFileHandle { fid },
+                        NinePFileHandle {
+                            fid,
+                            qid_path: result.wqids[non_dir].path,
+                        },
                         PermissionCheck::ByBackend,
                         qid_type_to_file_type(result.wqids[non_dir].typ),
                     ),
@@ -544,7 +581,7 @@ where
             return Err(OpenError::PathError(PathError::ComponentNotADirectory));
         }
 
-        let NinePFileHandle { fid } = file.into_typed::<Self>();
+        let NinePFileHandle { fid, qid_path } = file.into_typed::<Self>();
 
         if !flags.contains(OFlags::PATH) {
             // An `O_PATH` handle addresses the file without opening it server-side.
@@ -556,7 +593,10 @@ where
                 oflags_to_lopen(flags - OFlags::CREAT - OFlags::EXCL),
             )?;
         }
-        Ok(FileHandle::from_typed::<Self>(NinePFileHandle { fid }))
+        Ok(FileHandle::from_typed::<Self>(NinePFileHandle {
+            fid,
+            qid_path,
+        }))
     }
 
     fn list_dir_at(
@@ -649,14 +689,10 @@ where
         _caller: Caller<'_>,
         h: HandleRef<'_>,
     ) -> Result<super::FileStatus, FileStatusError> {
-        let attr = match h {
-            HandleRef::File(h) => self
-                .client
-                .getattr(&h.get_typed::<Self>().fid.fid, fcall::GetattrMask::ALL)?,
-            HandleRef::Dir(h) => self
-                .verified_held_dir_attr(h.get_typed::<Self>(), fcall::GetattrMask::ALL)
-                .map_err(walk_error_or(FileStatusError::Io))?,
-        };
+        let (fid, qid_path) = Self::held_fid(h);
+        let attr = self
+            .verified_held_attr(fid, qid_path, fcall::GetattrMask::ALL)
+            .map_err(walk_error_or(FileStatusError::Io))?;
         Ok(rgetattr_to_file_status(&attr, self.device_id)?)
     }
 
@@ -688,7 +724,7 @@ where
         //
         // XXX: `Tlcreate` only carries a gid; the owning uid is whichever user the connection
         // attached as, so `metadata.owner.user` cannot be honored here.
-        let (_, fid) = self.client.create(
+        let (qid, fid) = self.client.create(
             fid,
             name,
             fcall::LOpenFlags::O_RDWR,
@@ -697,6 +733,7 @@ where
         )?;
         Ok(FileHandle::from_typed::<Self>(NinePFileHandle {
             fid: self.own(fid),
+            qid_path: qid.path,
         }))
     }
 
@@ -817,6 +854,11 @@ where
         self.client
             .setattr(&fid.fid, valid, stat)
             .map_err(Into::into)
+    }
+
+    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: super::Mode) -> Result<bool, ChmodError> {
+        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+        Err(ChmodError::NotSupported)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {

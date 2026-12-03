@@ -133,10 +133,16 @@ fn test_utimensat_through_broker_mount() {
     );
 }
 
-/// Runs a directory rename test with its working directory on a host mount, so held directories
-/// and the cwd follow renames and removals of host directories.
+/// Runs a test with its working directory on a host mount, so held directories and the cwd follow
+/// renames and removals of host directories. The host mount is the test's first argument, and
+/// `configure` sets up anything else the test needs, such as further arguments.
 #[cfg(target_os = "linux")]
-fn run_rename_test_through_broker_mount(source: &str, name: &str, expected: &str) {
+fn run_test_through_broker_mount(
+    source: &str,
+    name: &str,
+    expected: &str,
+    configure: impl FnOnce(&mut Runner),
+) {
     let target = common::compile(source, name, true, false);
     // A fresh directory per run, so entries a failed run leaves behind (possibly without search
     // permission) cannot fail later runs.
@@ -148,12 +154,13 @@ fn run_rename_test_through_broker_mount(source: &str, name: &str, expected: &str
         eprintln!("skipping {name}: the host uid does not fit a guest uid");
         return;
     };
-    // LocalFs does not support guest-created symlinks.
-    let output = Runner::new(&target, name)
+    let mut runner = Runner::new(&target, name);
+    runner
         .guest_uid(host_uid)
         .mount(host.path(), "/work")
-        .args(["/work", "no-symlinks"])
-        .output();
+        .arg("/work");
+    configure(&mut runner);
+    let output = runner.output();
     assert!(String::from_utf8_lossy(&output).contains(expected));
     assert!(
         std::fs::read_dir(host.path()).unwrap().next().is_none(),
@@ -164,21 +171,62 @@ fn run_rename_test_through_broker_mount(source: &str, name: &str, expected: &str
 #[test]
 #[cfg(target_os = "linux")]
 fn test_dirfd_rename_through_broker_mount() {
-    run_rename_test_through_broker_mount(
+    // LocalFs does not support guest-created symlinks.
+    run_test_through_broker_mount(
         "./tests/dirfd_rename.c",
         "dirfd_rename_broker_mount",
         "All directory fd rename tests passed.",
+        |runner| {
+            runner.arg("no-symlinks");
+        },
     );
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn test_cwd_rename_through_broker_mount() {
-    run_rename_test_through_broker_mount(
+    // LocalFs does not support guest-created symlinks.
+    run_test_through_broker_mount(
         "./tests/cwd_rename.c",
         "cwd_rename_broker_mount",
         "All cwd rename tests passed.",
+        |runner| {
+            runner.arg("no-symlinks");
+        },
     );
+}
+
+/// Runs the fchmod checks on a host mount, and on a read-only one, which neither the sweep's
+/// LiteBox runs nor its native ones have.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_fchmod_through_broker_mounts() {
+    let read_only = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let file = read_only.path().join("file");
+    std::fs::write(&file, b"immutable").unwrap();
+    run_test_through_broker_mount(
+        "./tests/fchmod.c",
+        "fchmod_broker_mount",
+        "fchmod: OK",
+        |runner| {
+            runner
+                .arg("/read-only/file")
+                .broker_arg("--mount-ro")
+                .broker_arg(format!("{}::/read-only", read_only.path().display()));
+        },
+    );
+
+    // The checks encode Linux's behavior, so they pass natively too.
+    let target = common::compile("./tests/fchmod.c", "fchmod_broker_mount", true, false);
+    let work = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    if let Some(mut native) = Native::with_read_only_dir(&target, read_only.path()) {
+        let output = native.arg(work.path()).arg(&file).output();
+        assert!(output.contains("fchmod: OK"), "{output}");
+        assert!(
+            std::fs::read_dir(work.path()).unwrap().next().is_none(),
+            "the test left entries behind natively"
+        );
+    }
 }
 
 /// A held directory from the read-only lower layer, once its entry and then itself are removed,

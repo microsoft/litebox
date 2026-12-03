@@ -32,13 +32,13 @@ use litebox_broker_core::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
-    HandleFileStatusRequest, IsTerminalFileRequest, LockFileRequest, MAX_FILE_TRANSFER_SIZE,
-    MkdirFileRequest, MountFileRequest, OpenFileRequest, OpenFileResponse, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetTimesFileRequest,
-    SymlinkFileRequest, TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
+    HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest, LockFileRequest,
+    MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, OpenFileRequest, OpenFileResponse,
+    PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest, TruncateFileRequest,
+    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -1002,6 +1002,14 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
+        FileRequest::ChmodHandle(ChmodHandleRequest { handle, user, mode }) => Ok(
+            match litebox_broker_core::fs::chmod_handle(process, handle, user, mode)
+                .map_err(RequestFailure::from)?
+            {
+                Ok(()) => FileResponse::ChmodHandle,
+                Err(error) => FileResponse::Failed(error),
+            },
+        ),
         FileRequest::Chown(ChownFileRequest {
             dir,
             path,

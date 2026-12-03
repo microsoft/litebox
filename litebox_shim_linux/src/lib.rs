@@ -1156,6 +1156,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 let linkpath = linkpath.to_str().map_err(|_| Errno::EINVAL)?;
                 syscall!(sys_symlinkat(target, dirfd, linkpath))
             }
+            SyscallRequest::Fchmod { fd, mode } => syscall!(sys_fchmod(fd, mode)),
             SyscallRequest::Fchmodat {
                 dirfd,
                 pathname,

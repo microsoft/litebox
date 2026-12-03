@@ -525,9 +525,23 @@ fn open_for_io(path: &Location, readable: bool, writable: bool) -> std::io::Resu
 }
 
 #[cfg(windows)]
+fn log_windows_chmod(mode: Mode) {
+    litebox_util_log::debug!(
+        mode:? = mode;
+        "Windows chmod keeps only whether any write bit is set (the readonly attribute)"
+    );
+}
+
 fn set_permissions_file(file: &File, mode: Mode) -> std::io::Result<()> {
-    let mut permissions = file.metadata()?.permissions();
-    permissions.set_readonly(readonly_for_mode(mode));
+    #[cfg(unix)]
+    let permissions =
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(host_mode(mode));
+    #[cfg(windows)]
+    let permissions = {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(readonly_for_mode(mode));
+        permissions
+    };
     file.set_permissions(permissions)
 }
 
@@ -1438,13 +1452,35 @@ impl Backend for LocalFs {
         }
     }
 
+    /// Changes an open regular file through its host descriptor. Directories hold no I/O
+    /// descriptor.
+    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
+        let HandleRef::File(file) = h else {
+            return Ok(false);
+        };
+        let file = file.get_typed::<Self>();
+        if !self.valid_file(file) {
+            return Err(ChmodError::Io);
+        }
+        let Some(open) = &file.file else {
+            return Ok(false);
+        };
+        #[cfg(windows)]
+        log_windows_chmod(mode);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let result = windows::set_open_file_permissions(open, mode);
+        // TODO: aarch64 Windows builds lack windows-sys here, so a read-only descriptor's
+        // handle cannot change attributes and fails with EPERM.
+        #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
+        let result = set_permissions_file(open, mode);
+        result.map_err(chmod_error)?;
+        Ok(true)
+    }
+
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
         guard_path_operations!(self, Err(ChmodError::Io));
         #[cfg(windows)]
-        litebox_util_log::debug!(
-            mode:? = mode;
-            "Windows chmod keeps only whether any write bit is set (the readonly attribute)"
-        );
+        log_windows_chmod(mode);
         let result = match h {
             ResolvedTarget::Dir(dir) => {
                 let dir = dir.get_typed::<Self>();
