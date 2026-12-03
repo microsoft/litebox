@@ -4162,6 +4162,22 @@ impl SyscallRequest {
             Sysno::sethostname => sys_req!(Sethostname { name:*, len }),
             Sysno::setdomainname => sys_req!(Setdomainname { name:*, len }),
             Sysno::statfs => sys_req!(Statfs { pathname:*, buf:* }),
+            // LiteBox's file systems keep no extended attributes.
+            Sysno::setxattr
+            | Sysno::lsetxattr
+            | Sysno::fsetxattr
+            | Sysno::getxattr
+            | Sysno::lgetxattr
+            | Sysno::fgetxattr
+            | Sysno::listxattr
+            | Sysno::llistxattr
+            | Sysno::flistxattr
+            | Sysno::removexattr
+            | Sysno::lremovexattr
+            | Sysno::fremovexattr => {
+                log_unsupported(format_args!("unsupported syscall {sysno:?}"));
+                return Err(errno::Errno::EOPNOTSUPP);
+            }
             Sysno::fstatfs => sys_req!(Fstatfs { fd, buf:* }),
             Sysno::fcntl => {
                 let cmd: i32 = ctx.sys_req_arg(1);
