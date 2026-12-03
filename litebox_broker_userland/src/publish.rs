@@ -11,7 +11,7 @@ use litebox_broker_core::Ipv4Cidr;
 use litebox_broker_protocol::socket::Ipv4Address;
 
 /// What the broker publishes to the host, and to which clients. With host addressing, the broker
-/// publishes nothing, and only `tcp_sources` applies, as
+/// publishes nothing, and only `tcp_sources` and `udp_sources` apply, as
 /// [`UserlandSocketProvider::with_addressing`](crate::socket::UserlandSocketProvider::with_addressing)
 /// describes.
 #[derive(Clone, Debug, Default)]
@@ -25,6 +25,8 @@ pub struct Publishing {
     /// clients' own addresses.
     pub tcp_sources: Vec<Ipv4Cidr>,
     /// The networks whose senders published and mirrored UDP ports admit, as the guest sees them.
+    /// With host addressing, the networks whose host senders the guest's UDP sockets admit, by the
+    /// senders' own addresses.
     pub udp_sources: Vec<Ipv4Cidr>,
 }
 

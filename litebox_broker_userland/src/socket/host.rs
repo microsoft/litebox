@@ -174,7 +174,7 @@ pub(crate) trait HostSocket: Sized + Send {
     /// [`HostErrno::OPNOTSUPP`], and [`Self::connection_ended`] reports `false`.
     const SUPPORTS_HOST_ADDRESSING: bool = false;
 
-    /// Binds a TCP socket at `address` for a host-addressed guest socket.
+    /// Binds a TCP or UDP socket at `address` for a host-addressed guest socket.
     ///
     /// With `reuse_address`, the socket shares the address as far as the host's `SO_REUSEADDR`
     /// lets sockets that do not listen share one. On a host where that would let other sockets
@@ -385,24 +385,24 @@ pub(crate) trait HostSocket: Sized + Send {
     /// it.
     fn set_linger_zero(&self) -> Result<(), Self::Errno>;
 
-    /// Sets whether a TCP socket shares its port with other sockets that share theirs, with the
-    /// same meaning as `reuse_address` in [`Self::bind_as_guest`].
+    /// Sets whether a TCP or UDP socket shares its port with other sockets that share theirs, with
+    /// the same meaning as `reuse_address` in [`Self::bind_as_guest`].
     ///
     /// The change applies to the socket's own next bind or listen. If the socket is unbound, that
-    /// includes the bind that a connect makes for it, though a connect shares such a port across
-    /// destinations either way. It applies to later binds and listens of other sockets as far as
-    /// the host applies a change to a bound socket. For example, some Linux kernels let a sharing
-    /// bind take a port whose sockets all shared it when they bound, even after one of them
-    /// stopped sharing it.
+    /// includes the bind that a connect makes for it, though a TCP connect shares such a port
+    /// across destinations either way. It applies to later binds and listens of other sockets as
+    /// far as the host applies a change to a bound socket. For example, some Linux kernels let a
+    /// sharing bind take a port whose sockets all shared it when they bound, even after one of
+    /// them stopped sharing it.
     ///
     /// A host that binds a guest's socket exclusively, whatever it asks, ignores the change.
     fn set_reuse_address(&self, _value: bool) -> Result<(), Self::Errno> {
         Err(<Self::Errno as HostErrno>::OPNOTSUPP)
     }
 
-    /// Reports whether a TCP socket shares its address, as [`Self::set_reuse_address`] last set
-    /// it. A connection that a listener accepted starts with the listener's setting from when the
-    /// host connected it.
+    /// Reports whether a TCP or UDP socket shares its address, as [`Self::set_reuse_address`] last
+    /// set it. A connection that a listener accepted starts with the listener's setting from when
+    /// the host connected it.
     fn reuse_address(&self) -> Result<bool, Self::Errno> {
         Err(<Self::Errno as HostErrno>::OPNOTSUPP)
     }

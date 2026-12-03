@@ -1,12 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Tests of host addressing, where each guest TCP socket uses the host's own addresses and ports.
+//! Tests of host addressing, where each guest TCP or UDP socket uses the host's own addresses and
+//! ports.
 //!
 //! They cover binds, listens, accepts, and connects; how in-memory connections and connections
 //! through the host share ports and pairs of addresses; and when those ports and pairs are
-//! released. Tests that change the host's addresses, routes, or settings run in a network
-//! namespace of their own.
+//! released. For UDP, they cover which datagrams stay in memory, which go through the host, and
+//! which host senders a socket admits. Tests that change the host's addresses, routes, or settings
+//! run in a network namespace of their own.
 
 use super::*;
 use crate::publish::parse_ipv4_cidr;
@@ -25,12 +27,30 @@ struct Guest {
 /// `policy` authorizes the guest's connects.
 fn guest(tcp_sources: &[&str], policy: &SocketPolicy) -> Guest {
     let publishing = Publishing {
-        tcp_sources: tcp_sources
-            .iter()
-            .map(|source| parse_ipv4_cidr(source).unwrap())
-            .collect(),
+        tcp_sources: networks(tcp_sources),
         ..Publishing::default()
     };
+    guest_publishing(publishing, policy)
+}
+
+/// Starts a guest whose UDP sockets admit host senders from the networks in `udp_sources`.
+/// `policy` authorizes the guest's connects and sends.
+fn udp_guest(udp_sources: &[&str], policy: &SocketPolicy) -> Guest {
+    let publishing = Publishing {
+        udp_sources: networks(udp_sources),
+        ..Publishing::default()
+    };
+    guest_publishing(publishing, policy)
+}
+
+fn networks(networks: &[&str]) -> Vec<Ipv4Cidr> {
+    networks
+        .iter()
+        .map(|network| parse_ipv4_cidr(network).unwrap())
+        .collect()
+}
+
+fn guest_publishing(publishing: Publishing, policy: &SocketPolicy) -> Guest {
     let provider = Arc::new(
         UserlandSocketProvider::with_addressing(8, 8, SocketAddressing::Host, publishing).unwrap(),
     );
@@ -54,7 +74,20 @@ fn guest(tcp_sources: &[&str], policy: &SocketPolicy) -> Guest {
 
 /// A policy whose rules let the guest connect through the host to `destinations`.
 fn permitting(destinations: &[SocketAddrV4]) -> SocketPolicy {
-    let rules: Vec<_> = destinations
+    SocketPolicy::guest_network()
+        .with_tcp_destination_rules(&rules_for(destinations))
+        .unwrap()
+}
+
+/// A policy whose rules let the guest send datagrams through the host to `destinations`.
+fn permitting_udp(destinations: &[SocketAddrV4]) -> SocketPolicy {
+    SocketPolicy::guest_network()
+        .with_udp_destination_rules(&rules_for(destinations))
+        .unwrap()
+}
+
+fn rules_for(destinations: &[SocketAddrV4]) -> Vec<DestinationRule> {
+    destinations
         .iter()
         .map(|destination| {
             let network = Ipv4Cidr::new(Ipv4Address(destination.ip().octets()), 32).unwrap();
@@ -65,10 +98,7 @@ fn permitting(destinations: &[SocketAddrV4]) -> SocketPolicy {
                 DestinationPortRange::new(port, port).unwrap(),
             )
         })
-        .collect();
-    SocketPolicy::guest_network()
-        .with_tcp_destination_rules(&rules)
-        .unwrap()
+        .collect()
 }
 
 impl Guest {
@@ -76,11 +106,20 @@ impl Guest {
         create_socket(&self.process, self.readiness.clone())
     }
 
+    fn udp_socket(&self) -> ObjectHandle {
+        create_udp_socket(&self.process, self.readiness.clone())
+    }
+
+    /// Sets `socket`'s SO_REUSEADDR option.
+    fn reuse_address(&self, socket: ObjectHandle) {
+        let reuse = SocketOptionValue::ReuseAddress(true);
+        litebox_broker_core::socket::set_option(&self.process, socket, reuse).unwrap();
+    }
+
     /// A new socket with the SO_REUSEADDR option.
     fn reusing_socket(&self) -> ObjectHandle {
         let socket = self.socket();
-        let reuse = SocketOptionValue::ReuseAddress(true);
-        litebox_broker_core::socket::set_option(&self.process, socket, reuse).unwrap();
+        self.reuse_address(socket);
         socket
     }
 
@@ -153,6 +192,38 @@ impl Guest {
 
     fn name(&self, socket: ObjectHandle, peer: bool) -> Option<SocketAddrV4> {
         litebox_broker_core::socket::get_name(&self.process, socket, peer).unwrap()
+    }
+
+    /// Sends a datagram from `socket` to `destination`, or to its peer if `None`.
+    fn send(
+        &self,
+        socket: ObjectHandle,
+        data: &[u8],
+        destination: Option<SocketAddrV4>,
+    ) -> SocketOutcome<usize> {
+        send_datagram(&self.process, socket, data, SendFlags::NONE, destination).unwrap()
+    }
+
+    /// Receives a datagram on `socket`, waiting for one, and returns it with its source.
+    fn receive(&self, socket: ObjectHandle) -> (Vec<u8>, SocketAddrV4) {
+        let mut data = [0; 64];
+        loop {
+            match receive_datagram_into(&self.process, socket, &mut data, ReceiveFromFlags::NONE) {
+                Ok(SocketOutcome::Completed(received)) => {
+                    return (data[..received.received].to_vec(), received.source_address);
+                }
+                Err(BrokerError::WouldBlock) => self.wait(socket),
+                received => panic!("the receive failed: {received:?}"),
+            }
+        }
+    }
+
+    /// Whether `socket` has a datagram to receive.
+    fn readable(&self, socket: ObjectHandle) -> bool {
+        self.process
+            .check_readiness(socket)
+            .unwrap()
+            .contains(ReadinessFlags::READ)
     }
 
     /// Peeks at one window of `socket`'s data: the request at `offset` of a peek that spans two
@@ -270,7 +341,7 @@ impl Drop for HeldEventThread {
 }
 
 #[test]
-fn host_addressing_publishes_nothing_and_admits_no_udp_senders() {
+fn host_addressing_publishes_nothing_but_admits_tcp_and_udp_sources() {
     let refused = |publishing| {
         UserlandSocketProvider::with_addressing(8, 8, SocketAddressing::Host, publishing)
             .err()
@@ -286,18 +357,15 @@ fn host_addressing_publishes_nothing_and_admits_no_udp_senders() {
             listener_ip: Some(Ipv4Addr::LOCALHOST),
             ..Publishing::default()
         },
-        Publishing {
-            udp_sources: source(),
-            ..Publishing::default()
-        },
     ] {
         assert_eq!(refused(publishing), Some(std::io::ErrorKind::InvalidInput));
     }
-    let tcp_only = Publishing {
+    let sources_only = Publishing {
         tcp_sources: source(),
+        udp_sources: source(),
         ..Publishing::default()
     };
-    assert_eq!(refused(tcp_only), None);
+    assert_eq!(refused(sources_only), None);
 }
 
 #[test]
@@ -2497,4 +2565,278 @@ fn in_memory_connections_take_reuse_address_as_their_listener_had_it_at_the_conn
     guest.close(other);
     guest.close(accepted);
     guest.close(connector);
+}
+
+/// A guest datagram that none of the guest's sockets receives goes through the host only if a rule
+/// permits it. The socket then accepts replies from that destination, but not datagrams from other
+/// host senders. Without a rule, a datagram to one of the host's own addresses is dropped, and a
+/// socket connected there gets the connection refused; a datagram elsewhere is denied. A socket
+/// connected to a peer that a rule permits sends to it through the host, and accepts its datagrams
+/// even before sending any. A refusal that the host reports for the peer fails the next receive or
+/// send, even if one of the guest's sockets has since bound at the peer's address.
+#[test]
+fn host_addressed_datagrams_elsewhere_need_a_rule() {
+    let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    host.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let host_address = socket_address_v4(host.local_addr().unwrap());
+    let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let closed = socket_address_v4(peer.local_addr().unwrap());
+    let guest = udp_guest(&[], &permitting_udp(&[host_address, closed]));
+    let socket = guest.udp_socket();
+    let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), host_address.port());
+    assert_eq!(
+        guest.send(socket, b"denied", Some(remote)),
+        SocketOutcome::Failed(SocketError::PolicyDenied)
+    );
+    let unpermitted = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    unpermitted.set_nonblocking(true).unwrap();
+    let unserved = socket_address_v4(unpermitted.local_addr().unwrap());
+    assert_eq!(
+        guest.send(socket, b"dropped", Some(unserved)),
+        SocketOutcome::Completed(7)
+    );
+    assert_eq!(
+        guest.send(socket, b"request", Some(host_address)),
+        SocketOutcome::Completed(7)
+    );
+    let mut data = [0; 8];
+    let (length, source) = host.recv_from(&mut data).unwrap();
+    assert_eq!(&data[..length], b"request");
+    assert_eq!(
+        source.port(),
+        guest.name(socket, false).map(|bound| bound.port()).unwrap()
+    );
+    peer.send_to(b"stray", source).unwrap();
+    host.send_to(b"reply", source).unwrap();
+    assert_eq!(guest.receive(socket), (b"reply".to_vec(), host_address));
+    let connected = guest.udp_socket();
+    assert_eq!(
+        guest.connect(connected, unserved),
+        SocketOutcome::Completed(SocketConnectionStatus::Connected)
+    );
+    assert_eq!(
+        guest.send(connected, b"dropped", None),
+        SocketOutcome::Completed(7)
+    );
+    assert_eq!(
+        guest.send(connected, b"dropped", None),
+        SocketOutcome::Failed(SocketError::ConnectionRefused)
+    );
+    assert_eq!(
+        unpermitted.recv_from(&mut data).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let refused = guest.udp_socket();
+    assert_eq!(
+        guest.connect(refused, closed),
+        SocketOutcome::Completed(SocketConnectionStatus::Connected)
+    );
+    let local = guest.name(refused, false).unwrap();
+    peer.send_to(b"first", local).unwrap();
+    assert_eq!(guest.receive(refused), (b"first".to_vec(), closed));
+    assert_eq!(
+        guest.send(refused, b"probe", None),
+        SocketOutcome::Completed(5)
+    );
+    let (length, source) = peer.recv_from(&mut data).unwrap();
+    assert_eq!(&data[..length], b"probe");
+    assert_eq!(socket_address_v4(source), local);
+    drop(peer);
+    assert_eq!(
+        guest.send(refused, b"refused", None),
+        SocketOutcome::Completed(7)
+    );
+    // Unlike a readiness check, this leaves the error with the provider.
+    wait_for_readiness_publication(&guest.publications, refused, ReadinessFlags::ERROR);
+    let server = guest.udp_socket();
+    assert_eq!(guest.bind(server, closed), SocketOutcome::Completed(closed));
+    assert_eq!(
+        guest.send(server, b"answer", Some(local)),
+        SocketOutcome::Completed(6)
+    );
+    let received =
+        receive_datagram_into(&guest.process, refused, &mut data, ReceiveFromFlags::NONE);
+    assert_eq!(
+        received,
+        Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
+    );
+    assert_eq!(guest.receive(refused), (b"answer".to_vec(), closed));
+    guest.close(server);
+    while guest.publications.try_recv().is_ok() {}
+    assert_eq!(
+        guest.send(refused, b"refused", None),
+        SocketOutcome::Completed(7)
+    );
+    wait_for_readiness_publication(&guest.publications, refused, ReadinessFlags::ERROR);
+    let server = guest.udp_socket();
+    assert_eq!(guest.bind(server, closed), SocketOutcome::Completed(closed));
+    assert_eq!(
+        guest.send(refused, b"failed", None),
+        SocketOutcome::Failed(SocketError::ConnectionRefused)
+    );
+    assert_eq!(
+        guest.send(refused, b"served", None),
+        SocketOutcome::Completed(6)
+    );
+    assert_eq!(guest.receive(server), (b"served".to_vec(), local));
+}
+
+/// A host-addressed UDP socket accepts datagrams from host senders in its allowed sources and drops
+/// the others. It may reply to a sender it accepted without a rule, but may not send to it first.
+/// A socket connected to a host address that no rule permits accepts the peer's datagrams only if
+/// the peer is an allowed source. It may then reply to the peer, but may not send to it first,
+/// even if another of the guest's sockets may already reply to it.
+#[test]
+fn host_addressed_udp_sockets_admit_host_senders_from_allowed_sources() {
+    let guest = udp_guest(&["127.0.0.1/32"], &SocketPolicy::guest_network());
+    let socket = guest.udp_socket();
+    let SocketOutcome::Completed(address) =
+        guest.bind(socket, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+    else {
+        panic!("the bind failed");
+    };
+    let other = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    let admitted = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let admitted_address = socket_address_v4(admitted.local_addr().unwrap());
+    // Being an allowed source does not make an address a permitted destination.
+    assert_eq!(
+        guest.send(socket, b"probe", Some(admitted_address)),
+        SocketOutcome::Completed(5)
+    );
+    admitted.set_nonblocking(true).unwrap();
+    assert_eq!(
+        admitted.recv_from(&mut [0; 8]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    admitted.set_nonblocking(false).unwrap();
+    admitted.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    other.send_to(b"other", address).unwrap();
+    admitted.send_to(b"admitted", address).unwrap();
+    assert_eq!(
+        guest.receive(socket),
+        (b"admitted".to_vec(), admitted_address)
+    );
+    assert_eq!(
+        guest.send(socket, b"reply", Some(admitted_address)),
+        SocketOutcome::Completed(5)
+    );
+    let mut data = [0; 8];
+    let (length, source) = admitted.recv_from(&mut data).unwrap();
+    assert_eq!(&data[..length], b"reply");
+    assert_eq!(socket_address_v4(source), address);
+    let connected = guest.udp_socket();
+    let other_address = socket_address_v4(other.local_addr().unwrap());
+    let connection = SocketOutcome::Completed(SocketConnectionStatus::Connected);
+    assert_eq!(guest.connect(connected, other_address), connection);
+    let local = guest.name(connected, false).unwrap();
+    let hook = TestHook::install(&guest.provider);
+    let start = hook.len();
+    other.send_to(b"other", local).unwrap();
+    hook.wait_for_received_handled(start, |token| token & UDP_EVENT_TOKEN_FLAG != 0);
+    assert!(!guest.readable(connected));
+    assert_eq!(guest.connect(connected, admitted_address), connection);
+    assert_eq!(
+        guest.send(connected, b"first", None),
+        SocketOutcome::Completed(5)
+    );
+    admitted.set_nonblocking(true).unwrap();
+    assert_eq!(
+        admitted.recv_from(&mut data).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    admitted.set_nonblocking(false).unwrap();
+    assert_eq!(
+        guest.send(connected, b"refused", None),
+        SocketOutcome::Failed(SocketError::ConnectionRefused)
+    );
+    admitted.send_to(b"peer", local).unwrap();
+    assert_eq!(
+        guest.receive(connected),
+        (b"peer".to_vec(), admitted_address)
+    );
+    assert_eq!(
+        guest.send(connected, b"reply", None),
+        SocketOutcome::Completed(5)
+    );
+    let (length, source) = admitted.recv_from(&mut data).unwrap();
+    assert_eq!(&data[..length], b"reply");
+    assert_eq!(socket_address_v4(source), local);
+}
+
+/// Host-addressed UDP sockets share an address as SO_REUSEADDR directs, even if a socket sets it
+/// after binding. A datagram to the address stays in memory and goes to one of the sockets bound
+/// exactly there, as the host would pick: one connected to the sender, or else the newest one not
+/// connected elsewhere. Only if every socket bound there is connected elsewhere does the socket
+/// bound at the wildcard address get it. The sockets' host sockets hold their ports, including the
+/// one that the sender's first send bound.
+#[test]
+fn host_addressed_udp_sockets_share_an_address_as_so_reuseaddr_directs() {
+    let guest = udp_guest(&[], &SocketPolicy::guest_network());
+    // The port is free at every address, for the wildcard binding below.
+    let port = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let first = guest.udp_socket();
+    assert_eq!(
+        guest.bind(first, address),
+        SocketOutcome::Completed(address)
+    );
+    let second = guest.udp_socket();
+    guest.reuse_address(second);
+    assert_eq!(
+        guest.bind(second, address),
+        SocketOutcome::Failed(SocketError::AddressInUse)
+    );
+    guest.reuse_address(first);
+    assert_eq!(
+        guest.bind(second, address),
+        SocketOutcome::Completed(address)
+    );
+    let wildcard = guest.udp_socket();
+    guest.reuse_address(wildcard);
+    let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, address.port());
+    assert_eq!(guest.bind(wildcard, any), SocketOutcome::Completed(any));
+    let sender = guest.udp_socket();
+    assert_eq!(
+        guest.send(sender, b"newest", Some(address)),
+        SocketOutcome::Completed(6)
+    );
+    assert_eq!(guest.receive(second).0, b"newest");
+    assert!(!guest.readable(first) && !guest.readable(wildcard));
+    let elsewhere = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+    let connected = SocketOutcome::Completed(SocketConnectionStatus::Connected);
+    assert_eq!(guest.connect(second, elsewhere), connected);
+    assert_eq!(
+        guest.send(sender, b"older", Some(address)),
+        SocketOutcome::Completed(5)
+    );
+    let (data, source) = guest.receive(first);
+    assert_eq!(data, b"older");
+    for port in [address.port(), source.port()] {
+        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+    assert_eq!(guest.connect(first, source), connected);
+    let third = guest.udp_socket();
+    guest.reuse_address(third);
+    assert_eq!(
+        guest.bind(third, address),
+        SocketOutcome::Completed(address)
+    );
+    assert_eq!(
+        guest.send(sender, b"peer", Some(address)),
+        SocketOutcome::Completed(4)
+    );
+    assert_eq!(guest.receive(first).0, b"peer");
+    assert!(!guest.readable(third) && !guest.readable(wildcard));
+    assert_eq!(guest.connect(first, elsewhere), connected);
+    assert_eq!(guest.connect(third, elsewhere), connected);
+    assert_eq!(
+        guest.send(sender, b"wildcard", Some(address)),
+        SocketOutcome::Completed(8)
+    );
+    assert_eq!(guest.receive(wildcard).0, b"wildcard");
 }

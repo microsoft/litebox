@@ -173,7 +173,12 @@ impl PlatformSocket for SmoltcpSocket {
         data: &dyn WriteBuffer,
         _flags: SendFlags,
         destination: Option<SocketAddrV4>,
+        egress: SocketEgressVerdict,
     ) -> BrokerResult<SocketOutcome<usize>> {
+        // The stack keeps no senders to reply to, so it serves no destination that policy denies.
+        if egress == SocketEgressVerdict::ServedOnly {
+            return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+        }
         self.run(|stack| match stack.parts(self.id)?.0 {
             Kind::Tcp(_) => Ok(invalid()),
             Kind::Udp(_) => stack.send_udp(self.id, data, destination),
@@ -214,14 +219,14 @@ impl PlatformSocket for SmoltcpSocket {
         })
     }
 
-    fn set_tcp_option(&self, value: SocketOptionValue) -> BrokerResult<()> {
+    fn set_transport_option(&self, value: SocketOptionValue) -> BrokerResult<()> {
         self.with(
             |tcp, sockets| tcp.set_option(sockets, value),
             |_, _| Err(BrokerError::UnsupportedOperation),
         )
     }
 
-    fn get_tcp_option(&self, name: SocketOptionName) -> BrokerResult<SocketOptionValue> {
+    fn get_transport_option(&self, name: SocketOptionName) -> BrokerResult<SocketOptionValue> {
         self.with(
             |tcp, _| tcp.option(name),
             |_, _| Err(BrokerError::UnsupportedOperation),
