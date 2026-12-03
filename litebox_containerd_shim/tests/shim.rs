@@ -220,7 +220,8 @@ on_both_backends! {
     a_guest_service_that_does_not_answer_is_taken_for_dead,
     a_guest_service_that_does_not_answer_an_exec_is_taken_for_dead;
     privileged: with_mount_privilege_bind_and_overlay_mounts_are_read_then_unmounted,
-        with_mount_privilege_binds_copy_files_and_serve_directories;
+        with_mount_privilege_binds_copy_files_and_serve_directories,
+        with_mount_privilege_nested_binds_are_checked_as_served;
     as root: as_root_the_broker_joins_or_creates_the_container_s_network_namespace;
     vm only: a_dead_vsock_device_stops_the_broker, qemu_takes_the_cpu_quota_and_prefers_kvm,
         a_vm_that_boots_late_starts;
@@ -1912,7 +1913,7 @@ fn a_guest_service_that_does_not_answer_an_exec_is_taken_for_dead(backend: Backe
 }
 
 /// The VM's directory binds are bind mounts (see `vm/share.rs`), each host file system below them
-/// too.
+/// too. Binds nest, and a later one covers those at or below it, as mounts do.
 fn with_mount_privilege_binds_copy_files_and_serve_directories(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "family"]));
     let (hosts, resolv) = (shim.path("hosts"), shim.path("resolv"));
@@ -1930,13 +1931,23 @@ fn with_mount_privilege_binds_copy_files_and_serve_directories(backend: Backend)
     let all = shim.dir.path().to_str().unwrap().to_owned();
     std::fs::create_dir_all(shim.path("other/inner")).unwrap();
     std::fs::write(shim.path("other/inner/covered"), "covered\n").unwrap();
+    std::fs::create_dir(shim.path("other/covered")).unwrap();
     let flags = rustix::mount::MountFlags::empty();
-    rustix::mount::mount("tmpfs", shim.path("other/inner"), "tmpfs", flags, c"").unwrap();
+    for dir in ["other/inner", "other/covered"] {
+        rustix::mount::mount("tmpfs", shim.path(dir), "tmpfs", flags, c"").unwrap();
+    }
     std::fs::write(shim.path("other/inner/mounted"), "mounted\n").unwrap();
     // A file, as runtimes mount `resolv.conf`.
     std::fs::write(shim.path("other/file"), "covered\n").unwrap();
     std::fs::write(shim.path("file-source"), "bound\n").unwrap();
     rustix::mount::mount_bind(shim.path("file-source"), shim.path("other/file")).unwrap();
+    let (nested, replacement) = (shim.path("nested"), shim.path("replacement"));
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(shim.path("nested/n"), "nested\n").unwrap();
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::write(shim.path("replacement/replaced"), "replaced\n").unwrap();
+    std::fs::create_dir(shim.path("replacement/child")).unwrap();
+    std::fs::write(shim.path("replacement/child/n"), "covering\n").unwrap();
     // One the host moves once the container runs.
     std::fs::create_dir_all(shim.path("other/deep/m")).unwrap();
     std::fs::write(shim.path("other/deep/m/covered"), "covered\n").unwrap();
@@ -1955,6 +1966,12 @@ fn with_mount_privilege_binds_copy_files_and_serve_directories(backend: Backend)
             serde_json::json!({"destination": "/srv/other", "type": "bind", "source": other, "options": ["rbind", "ro"]}),
             // The state root's directory, and so the VM's share.
             serde_json::json!({"destination": "/srv/all", "type": "bind", "source": all, "options": ["rbind", "ro"]}),
+            // Over a host mount, and where the host has nothing.
+            serde_json::json!({"destination": "/srv/other/covered", "type": "bind", "source": replacement, "options": ["rbind", "ro"]}),
+            serde_json::json!({"destination": "/srv/other/nested", "type": "bind", "source": nested, "options": ["rbind", "ro"]}),
+            // Covered by the next.
+            serde_json::json!({"destination": "/srv/early/child", "type": "bind", "source": nested, "options": ["rbind", "ro"]}),
+            serde_json::json!({"destination": "/srv/early", "type": "bind", "source": replacement, "options": ["rbind", "ro"]}),
         ]);
     });
     let pid = shim.create().unwrap();
@@ -1971,12 +1988,15 @@ fn with_mount_privilege_binds_copy_files_and_serve_directories(backend: Backend)
             "/usr/bin/ro/in",
             "/srv/other/inner/mounted",
             "/srv/other/file",
+            "/srv/other/covered/replaced",
+            "/srv/other/nested/n",
+            "/srv/early/child/n",
         ],
     );
     assert_eq!(status, 0, "{output}");
     let expected = "link=/bin/guest\nhosts\nnameserver 192.0.2.1\n\
                     # Added by the LiteBox shim: IPv4 only, for glibc.\noptions no-aaaa\n\
-                    read-only\nread-only\nmounted\nbound\n";
+                    read-only\nread-only\nmounted\nbound\nreplaced\nnested\ncovering\n";
     assert!(output.ends_with(expected), "{output}");
     // A symlink in a directory bind, read and followed.
     let (status, output) = shim.run("e2", &["guest", "read", "/bin/ro/link", "/bin/ro/link"]);
@@ -2021,9 +2041,48 @@ fn with_mount_privilege_binds_copy_files_and_serve_directories(backend: Backend)
     assert!(output.ends_with("link=/bin/guest\nmoved\n"), "{output}");
     shim.kill_and_finish(pid);
     let detach = rustix::mount::UnmountFlags::DETACH;
-    for dir in ["other/inner", "other/file", "other/moved/m"] {
+    for dir in [
+        "other/inner",
+        "other/file",
+        "other/covered",
+        "other/moved/m",
+    ] {
         rustix::mount::unmount(shim.path(dir), detach).unwrap();
     }
+}
+
+/// The VM checks a bind nested in a directory bind against what `virtiofsd` exports, which lacks the
+/// source's unbindable mounts, and the userland broker against the host's files, which it serves.
+fn with_mount_privilege_nested_binds_are_checked_as_served(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "exit", "0"]));
+    let (data, nested) = (shim.path("data"), shim.path("nested"));
+    std::fs::create_dir_all(shim.path("data/u")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", shim.path("data/u/s")).unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    let flags = rustix::mount::MountFlags::empty();
+    rustix::mount::mount("tmpfs", shim.path("data/u"), "tmpfs", flags, c"").unwrap();
+    let unbindable = rustix::mount::MountPropagationFlags::UNBINDABLE;
+    rustix::mount::mount_change(shim.path("data/u"), unbindable).unwrap();
+    std::fs::create_dir(shim.path("data/u/s")).unwrap();
+    let bind = |destination: &str, source: &str| serde_json::json!({"destination": destination, "type": "bind", "source": source, "options": ["rbind", "ro"]});
+    let config = std::fs::read(shim.bundle.join("config.json")).unwrap();
+    let binds = [
+        bind("/srv/data", &data),
+        bind("/srv/data/u/s/inner", &nested),
+    ];
+    shim.configure(|spec| spec["mounts"].as_array_mut().unwrap().extend(binds));
+    if backend != Backend::Userland {
+        // A symlink there, below the left-out tmpfs.
+        assert_eq!(code(&shim.create().unwrap_err()), Code::UNIMPLEMENTED);
+        std::fs::write(shim.bundle.join("config.json"), &config).unwrap();
+        let parent = bind("/srv/data", &data);
+        shim.configure(|spec| spec["mounts"].as_array_mut().unwrap().push(parent));
+    }
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0);
+    shim.finish(pid);
+    rustix::mount::unmount(shim.path("data/u"), rustix::mount::UnmountFlags::DETACH).unwrap();
 }
 
 fn a_container_with_a_small_memory_limit_runs(backend: Backend) {
@@ -2224,6 +2283,8 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
     let config = std::fs::read(shim.bundle.join("config.json")).unwrap();
     let data = shim.path("data");
     std::fs::create_dir(&data).unwrap();
+    let file = shim.path("file");
+    std::fs::write(&file, "").unwrap();
     let fifo = shim.path("fifo");
     rustix::fs::mknodat(
         rustix::fs::CWD,
@@ -2245,7 +2306,7 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
             serde_json::json!({"namespaces": [{"type": "network", "path": fifo}]}),
             Code::INTERNAL,
         ),
-        // Not supported yet: mounts of other types, binds nested in a directory bind, writable
+        // Not supported yet: mounts of other types, file binds in a directory bind, writable
         // directory binds.
         (
             "mounts",
@@ -2255,8 +2316,8 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         (
             "mounts",
             serde_json::json!([
-                {"destination": "/d/child", "type": "bind", "source": data, "options": ["ro"]},
                 {"destination": "/d", "type": "bind", "source": data, "options": ["ro"]},
+                {"destination": "/d/file", "type": "bind", "source": file, "options": ["ro"]},
             ]),
             Code::UNIMPLEMENTED,
         ),

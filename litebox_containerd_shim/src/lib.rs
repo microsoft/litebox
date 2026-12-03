@@ -40,9 +40,11 @@
 //!
 //! The shim copies the broker and the runner, with any `vcruntime140.dll` next to them (Nano
 //! Server lacks it), into the container, but nothing else from their directories; they run there
-//! as `ContainerUser`. LiteBox does not sandbox guests on Windows yet. `binary://` logging
-//! programs are not supported. A hook gets its `path` as `args[0]`, so one whose `args[0]` is not
-//! that path, its file name or stem is refused.
+//! as `ContainerUser` (`S-1-5-93-2-2`), which must be able to read directory binds' sources: the
+//! shim maps them in read-only, but shares nothing of them. Directory binds do not nest. LiteBox
+//! does not sandbox guests on Windows yet. `binary://` logging programs are not supported. A hook
+//! gets its `path` as `args[0]`, so one whose `args[0]` is not that path, its file name or stem is
+//! refused.
 //!
 //! The container joins the HCN namespace of `windows.network.networkNamespace` (a CRI pod's).
 //! Linux network namespaces, `endpointList` and `networkSharedContainerName` are refused, as are
