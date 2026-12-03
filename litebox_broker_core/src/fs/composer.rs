@@ -1497,12 +1497,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         }
     }
 
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
         match h {
             HandleRef::File(h) => {
                 let h = h.get_typed::<Self>();
                 self.backend(h.mount_index)
-                    .chmod_handle(HandleRef::File(&h.handle), mode)
+                    .try_chmod_handle(HandleRef::File(&h.handle), mode)
             }
             HandleRef::Dir(h) => match &h.get_typed::<Self>().inner {
                 ComposerDirHandleInner::Virtual { .. } => Err(ChmodError::ReadOnlyFileSystem),
@@ -1512,7 +1512,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                     ..
                 } => self
                     .backend(*mount_index)
-                    .chmod_handle(HandleRef::Dir(handle), mode),
+                    .try_chmod_handle(HandleRef::Dir(handle), mode),
             },
         }
     }

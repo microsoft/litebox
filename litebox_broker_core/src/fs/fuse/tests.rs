@@ -354,33 +354,33 @@ impl Server {
                         (valid & GID != 0).then_some(gid),
                     ));
                 }
+                let held = if valid & FH == 0 {
+                    None
+                } else {
+                    Some(self.opens.get(&fh).ok_or(EBADF)?)
+                };
                 if valid & MODE != 0 {
                     let permissions = std::fs::Permissions::from_mode(mode);
-                    if valid & FH == 0 {
-                        std::fs::set_permissions(path, permissions)
-                    } else {
-                        match self.opens.get(&fh) {
-                            Some(OpenState::File(file)) => file.set_permissions(permissions),
-                            Some(OpenState::Dir(dir)) => std::fs::set_permissions(dir, permissions),
-                            None => return Err(EBADF),
-                        }
+                    match held {
+                        None => std::fs::set_permissions(path, permissions),
+                        Some(OpenState::File(file)) => file.set_permissions(permissions),
+                        Some(OpenState::Dir(dir)) => std::fs::set_permissions(dir, permissions),
                     }
                     .map_err(errno)?;
                 }
                 if valid & SIZE != 0 {
-                    if valid & FH == 0 {
-                        File::options()
-                            .write(true)
-                            .open(path)
-                            .and_then(|file| file.set_len(size))
-                            .map_err(errno)?;
-                    } else {
+                    match held {
+                        None => {
+                            File::options()
+                                .write(true)
+                                .open(path)
+                                .and_then(|file| file.set_len(size))
+                                .map_err(errno)?;
+                        }
                         // Through the handle's own descriptor, as a passthrough server does: a
                         // read-only one cannot truncate.
-                        let Some(OpenState::File(file)) = self.opens.get(&fh) else {
-                            return Err(EBADF);
-                        };
-                        file.set_len(size).map_err(errno)?;
+                        Some(OpenState::File(file)) => file.set_len(size).map_err(errno)?,
+                        Some(OpenState::Dir(_)) => return Err(EBADF),
                     }
                 }
                 let time = |set, now, seconds, nanoseconds| {
@@ -404,11 +404,10 @@ impl Server {
                         .and_then(|file| file.set_times(times))
                         .map_err(errno)?;
                 }
-                let metadata = match (valid & FH != 0, self.opens.get(&fh)) {
-                    (true, Some(OpenState::File(file))) => file.metadata(),
-                    (true, Some(OpenState::Dir(dir))) => std::fs::symlink_metadata(dir),
-                    (true, None) => return Err(EBADF),
-                    (false, _) => std::fs::symlink_metadata(path),
+                let metadata = match held {
+                    Some(OpenState::File(file)) => file.metadata(),
+                    Some(OpenState::Dir(dir)) => std::fs::symlink_metadata(dir),
+                    None => std::fs::symlink_metadata(path),
                 };
                 Ok(self.attr_out(&metadata.map_err(errno)?))
             }

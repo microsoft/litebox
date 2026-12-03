@@ -562,7 +562,7 @@ fn composed_descriptor_chmod() {
 }
 
 #[test]
-fn read_only_descriptor_chmod() {
+fn descriptor_chmod_on_read_only_tar() {
     let fs = tar_ro_fs(Cow::Borrowed(TEST_TAR_FILE));
     let directory = fs
         .open(ROOT, None, "/", OFlags::RDONLY, Mode::empty())

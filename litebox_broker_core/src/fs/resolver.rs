@@ -1149,7 +1149,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             return Err(ChmodError::PathOnly);
         }
         match entry.permission_check {
-            OpenPermissionCheck::ReadOnly => return Err(ChmodError::ReadOnlyFileSystem),
+            OpenPermissionCheck::ReadOnlyFs => return Err(ChmodError::ReadOnlyFileSystem),
             OpenPermissionCheck::ByBackend => {}
             OpenPermissionCheck::ByResolver => {
                 let owner = self
@@ -1162,16 +1162,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 }
             }
         }
-        if self.backend.chmod_handle(entry.handle.as_ref(), mode)? {
+        if self.backend.try_chmod_handle(entry.handle.as_ref(), mode)? {
             Ok(())
         } else {
             self.chmod_by_walk(&context, entry, mode)
         }
     }
 
-    /// Fallback for backends that cannot change an open object directly: walk to it, a
-    /// directory by its identity and a file by the name it was opened by while that name still
-    /// leads to it.
+    /// Fallback for backends that cannot change an open object directly.
     fn chmod_by_walk(
         &self,
         context: &Context,
@@ -1892,14 +1890,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 enum OpenPermissionCheck {
     ByBackend,
     ByResolver,
-    ReadOnly,
+    ReadOnlyFs,
 }
 
 impl From<&PermissionCheck> for OpenPermissionCheck {
     fn from(check: &PermissionCheck) -> Self {
         match check {
             PermissionCheck::ByBackend => Self::ByBackend,
-            PermissionCheck::ByResolver(info) if info.on_read_only_fs => Self::ReadOnly,
+            PermissionCheck::ByResolver(info) if info.on_read_only_fs => Self::ReadOnlyFs,
             PermissionCheck::ByResolver(_) => Self::ByResolver,
         }
     }

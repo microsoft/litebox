@@ -1453,8 +1453,8 @@ impl Backend for LocalFs {
     }
 
     /// Changes an open regular file through its host descriptor. Directories hold no I/O
-    /// descriptor, so the resolver changes them through [`Self::walking_dir_at`] instead.
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
+    /// descriptor.
+    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
         let HandleRef::File(file) = h else {
             return Ok(false);
         };

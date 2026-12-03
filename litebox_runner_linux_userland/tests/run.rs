@@ -222,6 +222,10 @@ fn test_fchmod_through_broker_mounts() {
     if let Some(mut native) = Native::with_read_only_dir(&target, read_only.path()) {
         let output = native.arg(work.path()).arg(&file).output();
         assert!(output.contains("fchmod: OK"), "{output}");
+        assert!(
+            std::fs::read_dir(work.path()).unwrap().next().is_none(),
+            "the test left entries behind natively"
+        );
     }
 }
 

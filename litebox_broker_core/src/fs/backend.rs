@@ -350,10 +350,10 @@ pub trait Backend: Send + Sync + Any {
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
-    /// did. A backend whose handle lacks what the change needs (e.g. a name for an overlay
-    /// copy-up) returns `false`, so the resolver walks to the object, verifying its identity, and
-    /// changes it through [`Self::chmod`].
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError>;
+    /// did. A backend whose handle lacks what the change needs returns `false`, so the resolver
+    /// walks to the object, verifying its identity, and changes it through [`Self::chmod`].
+    #[must_use = "`false` means the mode was not changed and the object must be walked to"]
+    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError>;
 
     /// Update a resolved target's owner/group.
     fn chown(

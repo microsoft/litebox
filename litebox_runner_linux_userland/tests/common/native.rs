@@ -36,7 +36,7 @@ pub(crate) struct Native {
 #[allow(dead_code, reason = "not used by every test binary")]
 impl Native {
     /// Prepares to run `program`, or returns `None`, after reporting why, if the host doesn't let
-    /// unprivileged users create the namespaces it runs in (see [`namespaces_available`]).
+    /// unprivileged users create the namespaces it runs in (see [`isolation_available`]).
     pub(crate) fn new(program: &Path) -> Option<Self> {
         Self::isolated(program, None)
     }
@@ -49,7 +49,7 @@ impl Native {
     }
 
     fn isolated(program: &Path, read_only: Option<CString>) -> Option<Self> {
-        if !namespaces_available(read_only.clone()) {
+        if !isolation_available(read_only.clone()) {
             return None;
         }
         println!("Running `{}` natively", program.display());
@@ -94,11 +94,9 @@ impl Native {
     }
 }
 
-/// Returns whether the host lets unprivileged users create the namespaces a program runs in
-/// and bind-mount `read_only` read-only if given, after reporting
-/// why not if it doesn't. Panics if it doesn't under CI, which must, or if running a program fails
-/// for any other reason.
-fn namespaces_available(read_only: Option<CString>) -> bool {
+/// Returns whether the host lets unprivileged users create the namespaces a program runs in and
+/// bind-mount `read_only` read-only if given.
+fn isolation_available(read_only: Option<CString>) -> bool {
     let feature = if read_only.is_some() {
         "read-only bind mounts in a private mount namespace"
     } else {
@@ -108,7 +106,8 @@ fn namespaces_available(read_only: Option<CString>) -> bool {
 }
 
 /// Returns whether `true` runs natively with `read_only` bind-mounted, reporting that the host
-/// lacks unprivileged `feature` if it doesn't.
+/// lacks unprivileged `feature` if it doesn't. Panics if it doesn't under CI, which must, or if
+/// running fails for any other reason.
 fn isolation_works(read_only: Option<CString>, feature: &str) -> bool {
     let error = match isolated_command("true", read_only).status() {
         Ok(status) if status.success() => return true,
@@ -158,7 +157,7 @@ fn isolated_command(program: impl AsRef<OsStr>, read_only: Option<CString>) -> C
     command
 }
 
-/// Forks the first process of new user, PID and IPC namespaces, mapping the user and group
+/// Forks the first process of new user, PID, IPC and, with `read_only`, mount namespaces, mapping the user and group
 /// IDs in `uid_map` and `gid_map` in them, bind-mounting `read_only` read-only if given, and has it
 /// fork the process that returns to run the program.
 /// PID 1 relays the wait status to the outer supervisor, which exits as the program does.

@@ -1059,7 +1059,7 @@ where
         Ok(())
     }
 
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
         self.setattr_handle(
             h,
             client::SetAttr {

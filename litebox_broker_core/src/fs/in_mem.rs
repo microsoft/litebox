@@ -942,7 +942,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         Ok(())
     }
 
-    fn chmod_handle(
+    fn try_chmod_handle(
         &self,
         h: super::backend::HandleRef<'_>,
         mode: Mode,

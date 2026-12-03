@@ -729,7 +729,7 @@ impl Backend for Devices {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
