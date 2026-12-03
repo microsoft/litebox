@@ -3893,6 +3893,22 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_getegid(&self) -> u32 {
         self.credentials.egid
     }
+
+    /// Handle syscalls `getresuid` and `getresgid`, given the IDs to report.
+    pub(crate) fn sys_getres_ids(
+        real: u32,
+        effective: u32,
+        pointers: [UserPtrMut<u32>; 3],
+    ) -> Result<usize, Errno> {
+        // Guest credentials stay fixed for the guest's lifetime, so the saved ID is the effective
+        // one.
+        for (pointer, id) in pointers.into_iter().zip([real, effective, effective]) {
+            pointer
+                .write_at_offset::<Platform>(0, id)
+                .ok_or(Errno::EFAULT)?;
+        }
+        Ok(0)
+    }
 }
 
 /// Number of CPUs
