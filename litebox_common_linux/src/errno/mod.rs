@@ -226,7 +226,6 @@ impl From<litebox::fs::errors::ChmodError> for Errno {
             litebox::fs::errors::ChmodError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::ChmodError::PathOnly
             | litebox::fs::errors::ChmodError::ClosedFd => Errno::EBADF,
-            litebox::fs::errors::ChmodError::NotSupported => Errno::EOPNOTSUPP,
             litebox::fs::errors::ChmodError::ReadOnlyFileSystem => Errno::EROFS,
             litebox::fs::errors::ChmodError::Io => Errno::EIO,
             litebox::fs::errors::ChmodError::PathError(path_error) => path_error.into(),

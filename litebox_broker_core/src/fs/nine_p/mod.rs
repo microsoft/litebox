@@ -360,6 +360,26 @@ where
     type DirHandle = NinePDirHandle<Platform, T>;
 }
 
+impl<Platform, T> NineP<Platform, T>
+where
+    Platform: sync::RawSyncPrimitivesProvider + 'static,
+    T: transport::Read + transport::Write + Send + 'static,
+{
+    /// The fid an open handle holds and the qid path of the object it was opened on.
+    fn held_fid(h: HandleRef<'_>) -> (&OwnedFid<Platform, T>, u64) {
+        match h {
+            HandleRef::File(h) => {
+                let h = h.get_typed::<Self>();
+                (&h.fid, h.qid_path)
+            }
+            HandleRef::Dir(h) => {
+                let h = h.get_typed::<Self>();
+                (&h.fid, h.qid_path)
+            }
+        }
+    }
+}
+
 impl<Platform, T> super::backend::Backend for NineP<Platform, T>
 where
     Platform: sync::RawSyncPrimitivesProvider + 'static,
@@ -679,16 +699,10 @@ where
         _caller: Caller<'_>,
         h: HandleRef<'_>,
     ) -> Result<super::FileStatus, FileStatusError> {
-        let attr = match h {
-            HandleRef::File(h) => {
-                let h = h.get_typed::<Self>();
-                self.verified_held_attr(&h.fid, h.qid_path, fcall::GetattrMask::ALL)
-                    .map_err(walk_error_or(FileStatusError::Io))?
-            }
-            HandleRef::Dir(h) => self
-                .verified_held_dir_attr(h.get_typed::<Self>(), fcall::GetattrMask::ALL)
-                .map_err(walk_error_or(FileStatusError::Io))?,
-        };
+        let (fid, qid_path) = Self::held_fid(h);
+        let attr = self
+            .verified_held_attr(fid, qid_path, fcall::GetattrMask::ALL)
+            .map_err(walk_error_or(FileStatusError::Io))?;
         Ok(rgetattr_to_file_status(&attr, self.device_id)?)
     }
 
@@ -852,21 +866,12 @@ where
             .map_err(Into::into)
     }
 
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<(), ChmodError> {
-        let (fid, qid_path) = match h {
-            HandleRef::File(h) => {
-                let h = h.get_typed::<Self>();
-                (&h.fid, h.qid_path)
-            }
-            HandleRef::Dir(h) => {
-                let h = h.get_typed::<Self>();
-                (&h.fid, h.qid_path)
-            }
-        };
-        // Not `Unsupported`: the resolver's walk by name would find what now has the old name.
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
+        let (fid, qid_path) = Self::held_fid(h);
         self.verified_held_attr(fid, qid_path, fcall::GetattrMask::NLINK)
             .map_err(|_| ChmodError::Io)?;
-        self.set_mode(fid, mode)
+        self.set_mode(fid, mode)?;
+        Ok(true)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {

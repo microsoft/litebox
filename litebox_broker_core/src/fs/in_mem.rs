@@ -942,15 +942,17 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         Ok(())
     }
 
-    fn chmod_handle(&self, h: super::backend::HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
+    fn chmod_handle(
+        &self,
+        h: super::backend::HandleRef<'_>,
+        mode: Mode,
+    ) -> Result<bool, ChmodError> {
         match h {
-            super::backend::HandleRef::File(h) => {
-                Node::File(h.get_typed::<Self>().file.clone()).set_mode(mode)
-            }
-            super::backend::HandleRef::Dir(h) => {
-                Node::Dir(h.get_typed::<Self>().dir.clone()).set_mode(mode)
-            }
+            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
+            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
+        .set_mode(mode)?;
+        Ok(true)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {

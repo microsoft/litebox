@@ -522,6 +522,16 @@ where
         (node, open.as_ref().map(|open| open.fh))
     }
 
+    /// [`Self::setattr`] on the open object, through its open file handle if it has one.
+    fn setattr_handle(&self, h: HandleRef<'_>, mut attr: client::SetAttr) -> Result<(), Error> {
+        let (node, fh) = Self::handle_parts(h);
+        if let Some(fh) = fh {
+            attr.valid |= abi::fattr::FH;
+            attr.fh = fh;
+        }
+        self.setattr(node, attr)
+    }
+
     fn target_node(target: ResolvedTarget<'_>) -> Arc<Node<Platform, T>> {
         match target {
             ResolvedTarget::File(file) => file.into_typed::<Self>().node,
@@ -814,22 +824,19 @@ where
     }
 
     fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
-        let (node, fh) = Self::handle_parts(HandleRef::File(h));
         // Linux's `EFBIG`.
         let size = u64::try_from(length)
             .ok()
             .filter(|&size| size <= i64::MAX.cast_unsigned())
             .ok_or(TruncateError::NoSpace)?;
-        let mut attr = client::SetAttr {
-            valid: abi::fattr::SIZE,
-            size,
-            ..Default::default()
-        };
-        if let Some(fh) = fh {
-            attr.valid |= abi::fattr::FH;
-            attr.fh = fh;
-        }
-        self.setattr(node, attr)?;
+        self.setattr_handle(
+            HandleRef::File(h),
+            client::SetAttr {
+                valid: abi::fattr::SIZE,
+                size,
+                ..Default::default()
+            },
+        )?;
         Ok(())
     }
 
@@ -1052,19 +1059,16 @@ where
         Ok(())
     }
 
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<(), ChmodError> {
-        let (node, fh) = Self::handle_parts(h);
-        let mut attr = client::SetAttr {
-            valid: abi::fattr::MODE,
-            mode: host_mode(mode),
-            ..Default::default()
-        };
-        if let Some(fh) = fh {
-            attr.valid |= abi::fattr::FH;
-            attr.fh = fh;
-        }
-        self.setattr(node, attr)?;
-        Ok(())
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
+        self.setattr_handle(
+            h,
+            client::SetAttr {
+                valid: abi::fattr::MODE,
+                mode: host_mode(mode),
+                ..Default::default()
+            },
+        )?;
+        Ok(true)
     }
 
     fn chmod(&self, target: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {

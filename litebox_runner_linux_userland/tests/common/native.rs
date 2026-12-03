@@ -53,7 +53,7 @@ impl Native {
             return None;
         }
         println!("Running `{}` natively", program.display());
-        let mut command = isolated(program, read_only);
+        let mut command = isolated_command(program, read_only);
         // Use a short absolute path even in deep worktrees or when the host's TMPDIR is long:
         // Unix socket fixtures include TMPDIR in sockaddr_un.sun_path.
         let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -95,17 +95,26 @@ impl Native {
 }
 
 /// Returns whether the host lets unprivileged users create the user, PID, IPC and mount namespaces
-/// a program runs in, and the read-only bind mount of `read_only` if given, after reporting why not
-/// if it doesn't. Panics if it doesn't under CI, which must, or if running a program fails for any
-/// other reason.
+/// a program runs in, and then bind-mount `read_only` read-only in them if given, after reporting
+/// why not if it doesn't. Panics if it doesn't under CI, which must, or if running a program fails
+/// for any other reason.
 fn namespaces_available(read_only: Option<CString>) -> bool {
-    let error = match isolated("true", read_only).status() {
+    isolation_works(None, "user, PID, IPC and mount namespaces")
+        && read_only.is_none_or(|read_only| {
+            isolation_works(Some(read_only), "read-only bind mounts in those namespaces")
+        })
+}
+
+/// Returns whether `true` runs natively with `read_only` bind-mounted, reporting that the host
+/// lacks unprivileged `feature` if it doesn't.
+fn isolation_works(read_only: Option<CString>, feature: &str) -> bool {
+    let error = match isolated_command("true", read_only).status() {
         Ok(status) if status.success() => return true,
         Ok(status) => panic!("failed to run `true` natively: {status}"),
         Err(error) => error,
     };
-    // Creating the namespaces fails with these when they're off limits, and writing the ID maps
-    // with the last two when a security module restricts them.
+    // Creating the namespaces fails with these when they're off limits, and writing the ID maps or
+    // mounting with the last two when a security module restricts them.
     let unavailable = [libc::ENOSPC, libc::EUSERS, libc::EPERM, libc::EACCES];
     assert!(
         error
@@ -115,16 +124,16 @@ fn namespaces_available(read_only: Option<CString>) -> bool {
     );
     assert!(
         std::env::var_os("CI").is_none(),
-        "CI runner must let unprivileged users create user, PID, IPC and mount namespaces: {error}"
+        "CI runner must let unprivileged users create {feature}: {error}"
     );
-    eprintln!("skipped: no unprivileged user, PID, IPC and mount namespaces: {error}");
+    eprintln!("skipped: no unprivileged {feature}: {error}");
     false
 }
 
 /// Returns a command that runs `program` natively, in namespaces of its own, as the second process
 /// of its PID namespace, with `read_only`, if given, bind-mounted read-only in a mount namespace of
 /// its own. The command's exit status is the program's.
-fn isolated(program: impl AsRef<OsStr>, read_only: Option<CString>) -> Command {
+fn isolated_command(program: impl AsRef<OsStr>, read_only: Option<CString>) -> Command {
     // SAFETY: `getuid` and `getgid` cannot fail.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     // The child may not allocate, so the maps are formatted here.

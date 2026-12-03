@@ -20,8 +20,8 @@ use super::composer::Composer;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SeekError, SetTimesError,
-    SymlinkError, TruncateError, UnlinkError, WalkError, WriteError, chmod_walk_error,
-    set_times_walk_error, walk_error_or,
+    SymlinkError, TruncateError, UnlinkError, WalkError, WriteError, open_object_walk_error,
+    walk_error_or,
 };
 use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
@@ -1151,9 +1151,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 return Err(ChmodError::NotTheOwner);
             }
         }
-        match self.backend.chmod_handle(entry.handle.as_ref(), mode) {
-            Err(ChmodError::Unsupported) => self.chmod_by_walk(&context, entry, mode),
-            result => result,
+        if self.backend.chmod_handle(entry.handle.as_ref(), mode)? {
+            Ok(())
+        } else {
+            self.chmod_by_walk(&context, entry, mode)
         }
     }
 
@@ -1168,8 +1169,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     ) -> Result<(), ChmodError> {
         let target = self
             .walk_to_open_object(context, entry)
-            .map_err(chmod_walk_error)?
-            .ok_or(ChmodError::Unsupported)?;
+            .map_err(open_object_walk_error(ChmodError::Io))?;
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
@@ -1238,12 +1238,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         times: &SetFileTimes,
     ) -> Result<(), SetTimesError> {
         let context = context.into();
-        // XXX: a removed directory fails with EIO, like a stale file, where Linux updates the
-        // open inode.
         let target = self
             .walk_to_open_object(&context, entry)
-            .map_err(set_times_walk_error)?
-            .ok_or(SetTimesError::Io)?;
+            .map_err(open_object_walk_error(SetTimesError::Io))?;
         Self::authorize_set_times(&context, &target, times)?;
         if matches!(
             (times.access, times.modify),
@@ -1256,20 +1253,23 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
     /// Walks to the object an open entry holds: a directory by its identity, which renames
     /// cannot redirect, and a file through [`Self::rewalk_open_file`].
+    ///
+    /// XXX: a removed directory that the backend cannot walk by its identity fails like a stale
+    /// file, where Linux updates the open inode.
     fn walk_to_open_object(
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
-    ) -> Result<Option<ResolvedTarget<'_>>, WalkError> {
+    ) -> Result<ResolvedTarget<'_>, WalkError> {
         match &entry.handle {
-            Handle::Dir(dir) => Ok(Some(ResolvedTarget::Dir(self.backend.walking_dir_at(dir)?))),
+            Handle::Dir(dir) => Ok(ResolvedTarget::Dir(self.backend.walking_dir_at(dir)?)),
             Handle::File(_) => self.rewalk_open_file(context, entry),
         }
     }
 
     /// The backend accepts a resolved target rather than an open handle, so rewalk a file from
-    /// its original resolution base and verify its identity before updating anything. Returns
-    /// `None` when that name now leads to a different object.
+    /// its original resolution base and verify its identity before updating anything, failing
+    /// with `Io` when that name now leads to a different object.
     ///
     /// XXX: callers therefore fail on a renamed, unlinked, or replaced open file, and on losing
     /// search permission on the walk, where Linux updates the open inode.
@@ -1277,7 +1277,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
-    ) -> Result<Option<ResolvedTarget<'_>>, WalkError> {
+    ) -> Result<ResolvedTarget<'_>, WalkError> {
         // Before resolving: the resolved target can hold a backend lock (e.g. the overlay's
         // namespace) that querying the open handle would take again.
         let opened = self
@@ -1290,7 +1290,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .resolved_status(context.caller, &target)
             .map_err(|_| WalkError::Io)?;
         let identity = |info: super::NodeInfo| (info.dev, info.ino);
-        Ok((identity(opened.node_info) == identity(resolved.node_info)).then_some(target))
+        if identity(opened.node_info) != identity(resolved.node_info) {
+            return Err(WalkError::Io);
+        }
+        Ok(target)
     }
 
     /// Change the permissions of a file.

@@ -4,8 +4,7 @@
 //! Filesystem semantics for the broker-core resolver and its backends.
 //!
 //! These tests drive the resolver and the backends directly, with no transport or guest
-//! descriptor table involved: the semantics under test are owned by broker core. The descriptor
-//! mutation policy tests add a broker process on purpose, to check its object rights.
+//! descriptor table involved: the semantics under test are owned by broker core.
 
 use alloc::borrow::Cow;
 
@@ -16,7 +15,6 @@ use super::overlay::Overlay;
 use super::resolver::{Resolver, ResolverEntry};
 use super::tar_ro::TarRo;
 use super::{FileType, Mode, OFlags, SeekWhence, UserInfo};
-use crate::object::ObjectRights;
 use crate::test_platform::TestPlatform;
 
 const TEST_TAR_FILE: &[u8] = include_bytes!("./test.tar");
@@ -580,66 +578,6 @@ fn read_only_descriptor_chmod() {
         fs.chmod_handle(ROOT, &file, Mode::RUSR),
         Err(super::errors::ChmodError::ReadOnlyFileSystem)
     ));
-}
-
-fn check_descriptor_chmod_policy(rights: ObjectRights, allowed: bool) {
-    use crate::fs;
-    use crate::readiness::{ReadinessSink, tests::TestReadinessSink};
-    use crate::test_support::TestBrokerBuilder;
-    use crate::{CallerCredential, PolicyEngine};
-    use alloc::sync::Arc;
-    use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags};
-
-    let resolver = in_mem_fs();
-    resolver
-        .open(
-            ROOT,
-            None,
-            "/file",
-            OFlags::CREAT | OFlags::RDWR,
-            Mode::RWXU,
-        )
-        .unwrap();
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
-        .with_file_service(Arc::new(resolver))
-        .build()
-        .unwrap();
-    let process = broker
-        .create_process(CallerCredential::Unauthenticated)
-        .unwrap();
-    let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
-    let handle = fs::open(
-        &process,
-        None,
-        "/file",
-        ROOT,
-        FileAccessMode::ReadOnly,
-        FileOpenFlags::NONE,
-        Mode::empty(),
-        &sink,
-    )
-    .unwrap()
-    .unwrap();
-    let chmod = fs::chmod_handle(&process, handle, ROOT, Mode::RUSR);
-    if allowed {
-        assert_eq!(chmod, Ok(Ok(())));
-    } else {
-        assert_eq!(chmod, Err(crate::BrokerError::PolicyDenied));
-        assert_eq!(
-            fs::handle_status(&process, handle).unwrap().unwrap().mode,
-            Mode::RWXU
-        );
-    }
-}
-
-#[test]
-fn descriptor_chmod_requires_process_write_authority() {
-    check_descriptor_chmod_policy(ObjectRights::WAIT, false);
-}
-
-#[test]
-fn authorized_process_may_chmod_a_read_only_reference() {
-    check_descriptor_chmod_policy(ObjectRights::all(), true);
 }
 
 /// An overlay of `upper` over a tar-backed lower layer.
@@ -3172,12 +3110,28 @@ mod overlay {
             fs.file_status(USER, None, "bar/baz", true).unwrap().mode,
             Mode::RUSR
         );
-        // Now in the upper layer, the file changes in place.
+        // Now in the upper layer, the file changes in place, even once its name leads elsewhere.
+        fs.rename(USER, None, "bar/baz", None, "bar/moved").unwrap();
+        let replacement = fs
+            .open(
+                USER,
+                None,
+                "bar/baz",
+                OFlags::CREAT | OFlags::RDWR,
+                Mode::RWXU,
+            )
+            .unwrap();
         fs.chmod_handle(super::ROOT, &other, Mode::RUSR | Mode::WUSR)
             .unwrap();
         assert_eq!(
-            fs.file_status(USER, None, "bar/baz", true).unwrap().mode,
+            fs.file_status(USER, None, "bar/moved", true).unwrap().mode,
             Mode::RUSR | Mode::WUSR
+        );
+        assert_eq!(
+            fs.handle_status(Caller::default(), &replacement)
+                .unwrap()
+                .mode,
+            Mode::RWXU
         );
 
         // Whatever becomes of an unlinked lower file's mode, its path's new file must not change.

@@ -553,7 +553,7 @@ impl Backend for ProcFs {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<(), ChmodError> {
+    fn chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 

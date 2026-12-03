@@ -1497,7 +1497,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         }
     }
 
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
         match h {
             HandleRef::File(h) => {
                 let h = h.get_typed::<Self>();

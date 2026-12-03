@@ -1453,18 +1453,17 @@ impl Backend for LocalFs {
     }
 
     /// Changes an open regular file through its host descriptor. Directories hold no I/O
-    /// descriptor, so they are [`ChmodError::Unsupported`] here and the resolver changes them
-    /// through [`Self::walking_dir_at`] instead.
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
+    /// descriptor, so the resolver changes them through [`Self::walking_dir_at`] instead.
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
         let HandleRef::File(file) = h else {
-            return Err(ChmodError::Unsupported);
+            return Ok(false);
         };
         let file = file.get_typed::<Self>();
         if !self.valid_file(file) {
             return Err(ChmodError::Io);
         }
         let Some(open) = &file.file else {
-            return Err(ChmodError::Unsupported);
+            return Ok(false);
         };
         #[cfg(windows)]
         log_windows_chmod(mode);
@@ -1474,7 +1473,8 @@ impl Backend for LocalFs {
         // handle cannot change attributes and fails with EPERM.
         #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
         let result = set_permissions_file(open, mode);
-        result.map_err(chmod_error)
+        result.map_err(chmod_error)?;
+        Ok(true)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {

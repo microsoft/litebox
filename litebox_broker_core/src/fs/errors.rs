@@ -148,8 +148,6 @@ pub enum MapSharedError {
 pub enum ChmodError {
     #[error("the handle is path-only")]
     PathOnly,
-    #[error("descriptor permission changes are unsupported")]
-    Unsupported,
     #[error(
         "the effective UID does not match the owner of the file, \
          and the process is not privileged"
@@ -418,27 +416,15 @@ impl From<WalkError> for OpenError {
     }
 }
 
-/// Error mapping for rewalking an open handle to update its times: a handle whose name no longer
-/// leads anywhere is stale, so it fails with `Io` rather than a lookup error.
-pub(super) fn set_times_walk_error(error: WalkError) -> SetTimesError {
-    match error {
+/// Error mapping for walking to the object an open handle holds: a handle whose name no longer
+/// leads anywhere is stale, so it fails with `io` rather than a lookup error.
+pub(super) fn open_object_walk_error<E: From<PathError>>(io: E) -> impl FnOnce(WalkError) -> E {
+    move |error| match error {
         WalkError::Io
         | WalkError::PathError(PathError::NoSuchFileOrDirectory | PathError::MissingComponent) => {
-            SetTimesError::Io
+            io
         }
-        WalkError::PathError(error) => SetTimesError::PathError(error),
-    }
-}
-
-/// Error mapping for walking to an open object to change its mode: an object that can no longer
-/// be reached is not thereby nonexistent.
-pub(super) fn chmod_walk_error(error: WalkError) -> ChmodError {
-    match error {
-        WalkError::Io => ChmodError::Io,
-        WalkError::PathError(PathError::NoSuchFileOrDirectory | PathError::MissingComponent) => {
-            ChmodError::Unsupported
-        }
-        WalkError::PathError(error) => ChmodError::PathError(error),
+        WalkError::PathError(error) => error.into(),
     }
 }
 

@@ -172,8 +172,6 @@ impl From<crate::platform::page_mgmt::SharedObjectReceiveError> for SharedObject
 pub enum ChmodError {
     #[error("the descriptor is path-only")]
     PathOnly,
-    #[error("descriptor permission changes are unsupported")]
-    NotSupported,
     #[error("fd has been closed already")]
     ClosedFd,
     #[error(

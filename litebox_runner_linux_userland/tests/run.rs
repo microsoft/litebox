@@ -134,13 +134,12 @@ fn test_utimensat_through_broker_mount() {
 }
 
 /// Runs a test with its working directory on a host mount, so held directories and the cwd follow
-/// renames and removals of host directories. `mode`, if any, is the test's second argument, and
-/// `configure` sets up anything else the test needs.
+/// renames and removals of host directories. The host mount is the test's first argument, and
+/// `configure` sets up anything else the test needs, such as further arguments.
 #[cfg(target_os = "linux")]
 fn run_test_through_broker_mount(
     source: &str,
     name: &str,
-    mode: Option<&str>,
     expected: &str,
     configure: impl FnOnce(&mut Runner),
 ) {
@@ -159,8 +158,7 @@ fn run_test_through_broker_mount(
     runner
         .guest_uid(host_uid)
         .mount(host.path(), "/work")
-        .arg("/work")
-        .args(mode);
+        .arg("/work");
     configure(&mut runner);
     let output = runner.output();
     assert!(String::from_utf8_lossy(&output).contains(expected));
@@ -177,9 +175,10 @@ fn test_dirfd_rename_through_broker_mount() {
     run_test_through_broker_mount(
         "./tests/dirfd_rename.c",
         "dirfd_rename_broker_mount",
-        Some("no-symlinks"),
         "All directory fd rename tests passed.",
-        |_| {},
+        |runner| {
+            runner.arg("no-symlinks");
+        },
     );
 }
 
@@ -190,9 +189,10 @@ fn test_cwd_rename_through_broker_mount() {
     run_test_through_broker_mount(
         "./tests/cwd_rename.c",
         "cwd_rename_broker_mount",
-        Some("no-symlinks"),
         "All cwd rename tests passed.",
-        |_| {},
+        |runner| {
+            runner.arg("no-symlinks");
+        },
     );
 }
 
@@ -207,10 +207,10 @@ fn test_fchmod_through_broker_mounts() {
     run_test_through_broker_mount(
         "./tests/fchmod.c",
         "fchmod_broker_mount",
-        Some("/read-only/file"),
         "fchmod: OK",
         |runner| {
             runner
+                .arg("/read-only/file")
                 .broker_arg("--mount-ro")
                 .broker_arg(format!("{}::/read-only", read_only.path().display()));
         },

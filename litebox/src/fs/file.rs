@@ -1102,7 +1102,6 @@ impl From<FileError> for ChmodError {
         }
         match error {
             FileError::PathOnly => Self::PathOnly,
-            FileError::NotSupported => Self::NotSupported,
             FileError::NotOwner => Self::NotTheOwner,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,

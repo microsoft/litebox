@@ -2024,15 +2024,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
     }
 
     /// Changes an upper file in place. A file still in a lower layer must be copied up first,
-    /// which needs its name, so it is [`ChmodError::Unsupported`] here, as is a directory, which
-    /// the resolver changes through its walking handle instead.
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
+    /// which needs its name, so it needs a walk, as does a directory, which the resolver changes
+    /// through its walking handle instead.
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
         let HandleRef::File(handle) = h else {
-            return Err(ChmodError::Unsupported);
+            return Ok(false);
         };
         self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
             if layer.is_some() {
-                return Err(ChmodError::Unsupported);
+                return Ok(false);
             }
             backend.chmod_handle(HandleRef::File(handle), mode)
         })
