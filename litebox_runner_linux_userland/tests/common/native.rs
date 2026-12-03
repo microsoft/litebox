@@ -303,11 +303,11 @@ fn bind_read_only(directory: &CStr) -> io::Result<()> {
             core::ptr::null(),
         )
     })?;
-    let mut status = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: a `statvfs` is plain data, for which all zeros is valid.
+    let mut status: libc::statvfs = unsafe { core::mem::zeroed() };
     // SAFETY: `path` is a NUL-terminated string, and `status` has room for the result.
-    check(unsafe { libc::statvfs(path, status.as_mut_ptr()) })?;
-    // SAFETY: `statvfs` succeeded, so it initialized `status`.
-    let flags = unsafe { status.assume_init() }.f_flag;
+    check(unsafe { libc::statvfs(path, &raw mut status) })?;
+    let flags = status.f_flag;
     // A remount in a user namespace must keep the flags the mount was locked with.
     let locked = [
         (libc::ST_NOSUID, libc::MS_NOSUID),
