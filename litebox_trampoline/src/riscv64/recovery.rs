@@ -31,6 +31,18 @@
 //! gate's first instruction, which is equivalent: a restarted context holds
 //! the guest's scratch register and nothing else the gate has changed.
 //!
+//! A widened site's neighbor runs in the trampoline in a word that starts
+//! with a compressed instruction, so recovery never mistakes it for a gate,
+//! which starts with a 4-byte `sd`. A context interrupted at the neighbor, or
+//! at the `jal` after the neighbor when it follows the gate, is guest code,
+//! and recovery leaves it unchanged. A widened gate always restarts at its
+//! first instruction, because no instruction just before its `next` jumps to
+//! it. If the neighbor precedes the site, `next - 4` is the guest's `jal` to
+//! the neighbor, not to the gate, and the gate is out of reach of a `c.j` at
+//! `next - 2`. If the neighbor follows the site, the gate's `next` is the
+//! neighbor's word in the trampoline, so `next - 4` is the gate's own
+//! `jal x0, 4`, whose upper half is not a `c.j`.
+//!
 //! An `ecall` gate is at its reload only after the runtime has completed the
 //! syscall; [`canonicalize_syscall_entry`] handles a context interrupted when
 //! entering the runtime, before the syscall.
@@ -236,7 +248,7 @@ pub fn syscall_return_pc(
 
 #[cfg(test)]
 mod tests {
-    use super::super::gate::{GateKind, RD, RS1, RS2, emit, reg};
+    use super::super::gate::{GateKind, Neighbor, RD, RS1, RS2, emit, emit_widened, reg};
     use super::*;
     use alloc::collections::BTreeMap;
     use alloc::vec::Vec;
@@ -497,9 +509,16 @@ mod tests {
                 let mut word = [0; 4];
                 assert!(self.fetch(self.pc, &mut word));
                 self.exec(u32::from_le_bytes(word), 4);
-            } else {
-                let offset = gate::compressed_jump_offset(half).expect("only c.j is rewritten");
+            } else if let Some(offset) = gate::compressed_jump_offset(half) {
                 self.pc = self.pc.wrapping_add_signed(offset as isize);
+            } else {
+                // `c.addi`, the neighbor of widened sites, or the `c.nop`
+                // padding it.
+                assert_eq!(half & 0xe003, 1, "unsupported instruction {half:#06x}");
+                let half = u32::from(half);
+                let imm = ((((half >> 12) & 1) << 5 | (half >> 2) & 31) << 26).cast_signed() >> 26;
+                let rd = reg(half, RD);
+                self.exec(i_type(imm, rd, 0, rd, 0x13), 2);
             }
         }
 
@@ -546,14 +565,19 @@ mod tests {
             code.extend_from_slice(&site);
             rewritten.push((pc, gate));
         }
+        (machine(&code, BASE, &gates), rewritten)
+    }
+
+    /// A machine with `code` at [`CODE`] and `gates` at `base`.
+    fn machine(code: &[u8], base: usize, gates: &[u8]) -> Machine {
         let mut m = Machine {
             pc: 0,
             x: core::array::from_fn(|i| if i == 0 { 0 } else { 0x0100_0000 + i * 0x1111 }),
             mem: BTreeMap::new(),
             execute_only: false,
         };
-        m.map(CODE, &code);
-        m.map(BASE, &gates);
+        m.map(CODE, code);
+        m.map(base, gates);
         m.map(BLOCK, &[0; 24]);
         m.map(STACK, &[0x5a; 32]);
         m.map(DATA, &[0xa5; 32]);
@@ -561,7 +585,7 @@ mod tests {
         m.x[3] = BLOCK;
         m.store(BLOCK, DATA);
         m.store(BLOCK + 16, ENTRY);
-        (m, rewritten)
+        m
     }
 
     /// The guest context after the original instruction at `site` runs.
@@ -651,6 +675,152 @@ mod tests {
                 assert!(visited >= 5, "{name:?} visited {visited} gate instructions");
             }
         }
+    }
+
+    /// `c.addi a1, 1` and its expansion: the neighbor that widened sites in
+    /// these tests absorb.
+    const C_ADDI_A1: [u8; 2] = [0x85, 0x05];
+    const ADDI_A1: u32 = i_type(1, 11, 0, 11, 0x13);
+    /// A trampoline out of `c.j` reach of [`CODE`].
+    const FAR: usize = CODE + 0x1000;
+
+    /// Widens every compressed case three ways: with the neighbor before the
+    /// site, with the neighbor after it, and with the neighbor after it and
+    /// the gate within `c.j` reach. Interrupts the pair at every instruction
+    /// it runs and checks that recovery maps a context in the gate to the
+    /// gate's first instruction or to `next`, and leaves any other context
+    /// unchanged, including at the neighbor and the jump back in the
+    /// trampoline. Resuming must reach the same guest context as running the
+    /// original pair.
+    #[test]
+    fn widened_sites_resume_equivalently_at_every_instruction() {
+        let compressed = cases().into_iter().filter(|case| case.bytes.len() == 2);
+        for case in compressed {
+            for (neighbor, trampoline) in [
+                (Neighbor::Before, FAR),
+                (Neighbor::After, FAR),
+                (Neighbor::After, BASE),
+            ] {
+                for execute_only in [false, true] {
+                    let name = (case.name, neighbor, trampoline, execute_only);
+                    let (pair, order) = match neighbor {
+                        Neighbor::Before => (
+                            [C_ADDI_A1, [case.bytes[0], case.bytes[1]]],
+                            [ADDI_A1, case.word],
+                        ),
+                        Neighbor::After => (
+                            [[case.bytes[0], case.bytes[1]], C_ADDI_A1],
+                            [case.word, ADDI_A1],
+                        ),
+                    };
+                    let mut window = pair.concat().try_into().unwrap();
+                    let mut gates = Vec::new();
+                    emit_widened(
+                        &mut window,
+                        CODE as u64,
+                        case.kind,
+                        neighbor,
+                        trampoline as u64,
+                        &mut gates,
+                    )
+                    .unwrap();
+                    let end = CODE + 4;
+                    let tail = trampoline + gates.len();
+                    // The gate's start and `next`, and the guest code the
+                    // trampoline runs.
+                    let (start, next, outside) = match neighbor {
+                        Neighbor::Before => (trampoline + 4, end, trampoline..trampoline + 4),
+                        Neighbor::After => (trampoline, tail - 8, tail - 8..tail),
+                    };
+                    let mut m = machine(&window, trampoline, &gates);
+                    m.execute_only = execute_only;
+                    m.pc = CODE;
+                    let mut expected = m.guest();
+                    for word in order {
+                        expected.exec(word, 2);
+                    }
+                    let run = |mut m: Machine| {
+                        while m.pc != end {
+                            m.step();
+                        }
+                        m.guest()
+                    };
+                    let mut visited = 0;
+                    while m.pc != end {
+                        let (result, canonical) = m.canonicalize(GateInterruption::Asynchronous);
+                        if m.pc < trampoline || outside.contains(&m.pc) {
+                            assert_eq!(
+                                result,
+                                GateSignalResult::NotGate,
+                                "{name:?} at {:#x}",
+                                m.pc
+                            );
+                            assert_eq!(canonical, m, "{name:?}");
+                        } else {
+                            visited += 1;
+                            assert_eq!(result, GateSignalResult::Canonicalized, "{name:?}");
+                            assert!(
+                                [start, next].contains(&canonical.pc),
+                                "{name:?} at {:#x} resumes at {:#x}",
+                                m.pc,
+                                canonical.pc
+                            );
+                            let mut word = [0; 4];
+                            assert!(m.read(m.pc, &mut word));
+                            let (result, synchronous) =
+                                m.canonicalize(GateInterruption::Synchronous);
+                            if gate::accesses_gate_tls(u32::from_le_bytes(word)) {
+                                assert_eq!(result, GateSignalResult::InvalidRuntimeState);
+                                assert_eq!(synchronous, m, "{name:?}");
+                            } else {
+                                assert_eq!(synchronous, canonical, "{name:?}");
+                            }
+                        }
+                        assert_eq!(
+                            run(canonical),
+                            expected,
+                            "{name:?} interrupted at {:#x}",
+                            m.pc
+                        );
+                        m.step();
+                    }
+                    assert_eq!(m.guest(), expected, "{name:?}");
+                    assert!(visited >= 3, "{name:?} visited {visited} gate instructions");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_site_is_widened_only_as_recovery_requires() {
+        let cases = cases();
+        let c_mv = cases
+            .iter()
+            .find(|case| case.name == "c.mv a0, gp")
+            .unwrap();
+        let site = [c_mv.bytes[0], c_mv.bytes[1]];
+        let refused = |window: [[u8; 2]; 2], kind, base: usize| {
+            let original: [u8; 4] = window.concat().try_into().unwrap();
+            let mut window = original;
+            let mut gates = Vec::new();
+            let result = emit_widened(
+                &mut window,
+                CODE as u64,
+                kind,
+                Neighbor::Before,
+                base as u64,
+                &mut gates,
+            );
+            result.is_err() && gates.is_empty() && window == original
+        };
+        assert!(!refused([C_ADDI_A1, site], c_mv.kind, FAR));
+        // A `c.j` at the site reaches the gate.
+        assert!(refused([C_ADDI_A1, site], c_mv.kind, BASE));
+        // The neighbor is the lower half of a 32-bit instruction.
+        assert!(refused([[0x13, 0], site], c_mv.kind, FAR));
+        assert!(refused([C_ADDI_A1, site], GateKind::Ecall, FAR));
+        // The gate would not be 4-byte aligned.
+        assert!(refused([C_ADDI_A1, site], c_mv.kind, FAR + 2));
     }
 
     #[test]

@@ -1027,12 +1027,10 @@ fn trap_site(buf: &mut [u8], file_offset: usize) {
 /// Replace every patch site in `buf` with a breakpoint, returning how
 /// many were trapped.
 ///
-/// The fail-safe behind [`crate::trap_all_syscalls_in_code`], for a segment
-/// that could not be patched at all. The main hooker traps its own unreachable
-/// sites as it goes and does not come through here.
-///
-/// The `cfg` tracks reachability, not capability: the scan and the rewrite are
-/// host-agnostic, but nothing calls this in an x86-64 build.
+/// The fail-safe behind
+/// [`crate::trap_all_aarch64_patch_sites_with_options_and_ranges`], for a
+/// segment that could not be patched at all. The main hooker traps its own
+/// unreachable sites as it goes and does not come through here.
 pub(crate) fn trap_all_patch_sites_with_code_ranges(
     buf: &mut [u8],
     executable_sections: &[TextSectionInfo],

@@ -156,10 +156,14 @@ pub enum GateKind {
     /// gp, [recovery](super::recovery) may restart the original instruction
     /// after the relocated `word` has run but before the gate stores its
     /// result, so writing the scratch register must then be its only effect,
-    /// as for a load or an integer computation. Any other `word` is followed
-    /// directly by the reload, which completes the gate. The rewriter
-    /// relocates only integer loads and stores, integer computations and
-    /// `lui`, and rejects control transfers through gp.
+    /// as for a load, an integer computation, or a move or classification
+    /// from an FP register. Any other `word` is followed directly by the
+    /// reload, which completes the gate. The rewriter relocates only integer
+    /// and FP loads and stores, integer computations, `lui`, moves and
+    /// conversions from integer to FP registers, and moves and
+    /// classifications from FP to integer registers. It refuses any control
+    /// transfer, atomic (LR, SC or AMO), CSR access, FP comparison or
+    /// conversion from FP to integer that uses gp.
     Gp { word: u32, fields: &'static [u32] },
 }
 
@@ -184,17 +188,138 @@ pub fn emit(
     gates: &mut Vec<u8>,
 ) -> Result<()> {
     assert!(matches!(site.len(), 2 | 4));
+    let start = gate_start(base, gates)?;
+    if matches!(kind, GateKind::Ecall) && site.len() != 4 {
+        return Err(Error::TrampolinePatchFailure(format!(
+            "RV64 ecall site at {pc:#x} is not 4 bytes long"
+        )));
+    }
+    let next = checked_add(pc, site.len() as u64, "RV64 resume PC")?;
+    append(kind, pc, base, Some(next), gates)?;
+    if site.len() == 2 {
+        site.copy_from_slice(&compressed_jump(pc, start)?.to_le_bytes());
+    } else {
+        site.copy_from_slice(&jal(pc, start)?.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Whether a `c.j` at `pc` can jump to `target`. A compressed site whose gate
+/// it cannot reach needs [`emit_widened`].
+pub fn compressed_jump_reaches(pc: u64, target: u64) -> bool {
+    compressed_jump(pc, target).is_ok()
+}
+
+/// The side of a compressed site from which [`emit_widened`] absorbs a
+/// compressed neighbor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Neighbor {
+    /// The instruction just before the site.
+    Before,
+    /// The instruction just after the site.
+    After,
+}
+
+/// `c.nop`, which pads an absorbed neighbor to a word.
+const C_NOP: u16 = 0x0001;
+
+/// Appends the gate for a compressed [`GateKind::Gp`] site whose gate a `c.j`
+/// cannot reach to `gates`, which will be loaded at `base`, moving one
+/// compressed neighbor of the site, on the `neighbor` side, into the
+/// trampoline. `window` is the four bytes at `pc` that hold the site and its
+/// neighbor; it is overwritten with a `jal` to the trampoline, which runs the
+/// neighbor, padded with a `c.nop`, before the gate (for
+/// [`Neighbor::Before`]) or after it (for [`Neighbor::After`]) and then
+/// returns to `pc + 4`.
+///
+/// The neighbor must be a compressed instruction that falls through and has
+/// no gp operand. It runs at a different address, in the trampoline, so it
+/// must not depend on its pc, as a control transfer does; a signal it raises,
+/// or one that interrupts it, reports that trampoline pc. Nothing may jump to
+/// the second half of `window`.
+///
+/// # Errors
+/// Fails, before appending anything, if the gate would not be 4-byte aligned,
+/// `kind` is not [`GateKind::Gp`], either half of `window` is not a compressed
+/// instruction, or, for [`Neighbor::Before`], a `c.j` at the site can reach
+/// its gate; recovery requires all of these. Otherwise fails if a jump is out
+/// of range or an address overflows.
+///
+/// # Panics
+/// Panics if `kind`'s `fields` name all of t0, t1 and t2, as [`emit`] does.
+pub fn emit_widened(
+    window: &mut [u8; 4],
+    pc: u64,
+    kind: GateKind,
+    neighbor: Neighbor,
+    base: u64,
+    gates: &mut Vec<u8>,
+) -> Result<()> {
+    let start = gate_start(base, gates)?;
+    let refuse = |reason: &str| {
+        Err(Error::TrampolinePatchFailure(format!(
+            "RV64 site at {pc:#x} cannot be widened: {reason}"
+        )))
+    };
+    if !matches!(kind, GateKind::Gp { .. }) {
+        return refuse("not a gp operand");
+    }
+    let halves = [0, 2].map(|i| u16::from_le_bytes([window[i], window[i + 1]]));
+    if halves.iter().any(|half| half & 3 == 3) {
+        return refuse("not two compressed instructions");
+    }
+    let next = checked_add(pc, 4, "RV64 resume PC")?;
+    let (site, absorbed) = match neighbor {
+        Neighbor::Before => {
+            let site = next - 2;
+            if compressed_jump_reaches(site, checked_add(start, 4, "RV64 gate")?) {
+                return refuse("a c.j reaches its gate");
+            }
+            (site, halves[0])
+        }
+        Neighbor::After => (pc, halves[1]),
+    };
+    let jump = jal(pc, start)?;
+    let padded = u32::from(absorbed) | u32::from(C_NOP) << 16;
+    match neighbor {
+        Neighbor::Before => {
+            gates.extend_from_slice(&padded.to_le_bytes());
+            append(kind, site, base, Some(next), gates)?;
+        }
+        Neighbor::After => {
+            append(kind, site, base, None, gates)?;
+            gates.extend_from_slice(&padded.to_le_bytes());
+            let at = checked_add(base, gates.len() as u64, "RV64 return jump")?;
+            gates.extend_from_slice(&jal(at, next)?.to_le_bytes());
+        }
+    }
+    window.copy_from_slice(&jump.to_le_bytes());
+    Ok(())
+}
+
+/// The address where the next gate appended to `gates` will start. Fails if
+/// it is not 4-byte aligned, as recovery requires.
+fn gate_start(base: u64, gates: &[u8]) -> Result<u64> {
     let start = checked_add(base, gates.len() as u64, "RV64 gate")?;
     if !start.is_multiple_of(4) {
         return Err(Error::TrampolinePatchFailure(format!(
             "RV64 gate at {start:#x} is not 4-byte aligned"
         )));
     }
-    if matches!(kind, GateKind::Ecall) && site.len() != 4 {
-        return Err(Error::TrampolinePatchFailure(format!(
-            "RV64 ecall site at {pc:#x} is not 4 bytes long"
-        )));
-    }
+    Ok(start)
+}
+
+/// Appends the gate for the instruction at `pc` to `gates`, which will be
+/// loaded at `base`. The gate jumps back to `next`, or, for `None`, to the
+/// word right after the gate.
+fn append(
+    kind: GateKind,
+    pc: u64,
+    base: u64,
+    next: Option<u64>,
+    gates: &mut Vec<u8>,
+) -> Result<()> {
+    let start = checked_add(base, gates.len() as u64, "RV64 gate")?;
     let mut emit = |word: u32| gates.extend_from_slice(&word.to_le_bytes());
     match kind {
         GateKind::Ecall => {
@@ -241,14 +366,12 @@ pub fn emit(
             emit(ld(tmp, SPILL));
         }
     }
-    let next = checked_add(pc, site.len() as u64, "RV64 resume PC")?;
     let at = checked_add(base, gates.len() as u64, "RV64 return jump")?;
+    let next = match next {
+        Some(next) => next,
+        None => checked_add(at, 4, "RV64 return jump")?,
+    };
     gates.extend_from_slice(&jal(at, next)?.to_le_bytes());
-    if site.len() == 2 {
-        site.copy_from_slice(&compressed_jump(pc, start)?.to_le_bytes());
-    } else {
-        site.copy_from_slice(&jal(pc, start)?.to_le_bytes());
-    }
     Ok(())
 }
 

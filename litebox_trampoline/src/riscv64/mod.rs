@@ -28,6 +28,19 @@
 //!   preceded by `ld r, GUEST_GP(gp)` if it reads gp and followed by
 //!   `sd r, GUEST_GP(gp)` if it writes gp.
 //!
+//! A compressed site whose gate is out of `c.j` range is widened by
+//! [`gate::emit_widened`]: the site and a compressed instruction next to it
+//! are replaced together by one `jal x0` to the trampoline. The trampoline
+//! runs that neighbor, padded to 4 bytes with `c.nop`, before or after the
+//! gate, then jumps back to the instruction after the pair:
+//!
+//! ```text
+//! neighbor before the site:       neighbor after the site:
+//! neighbor; c.nop                 gate, with next = the neighbor below
+//! gate, with next = pair + 4      neighbor; c.nop
+//!                                 jal  x0, pair + 4
+//! ```
+//!
 //! `ecall` gates enter the runtime with `t0` holding the continuation, the
 //! address of the reload. A runtime either returns there, with `t0` equal to
 //! the continuation and the guest `t0` in [`GateTls::spill`], or resumes the
