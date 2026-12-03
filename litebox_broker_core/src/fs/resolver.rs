@@ -20,8 +20,8 @@ use super::composer::Composer;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SeekError, SetTimesError,
-    SymlinkError, TruncateError, UnlinkError, WalkError, WriteError, open_object_walk_error,
-    walk_error_or,
+    SymlinkError, SyncError, TruncateError, UnlinkError, WalkError, WriteError,
+    open_object_walk_error, walk_error_or,
 };
 use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
@@ -1135,6 +1135,19 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
         self.backend.truncate(file, length)?;
         Ok(())
+    }
+
+    /// Flush the open object to stable storage, accepting files and directories opened for any
+    /// access.
+    pub(super) fn sync(
+        &self,
+        entry: &ResolverEntry<Backend>,
+        data_only: bool,
+    ) -> Result<(), SyncError> {
+        if entry.path_only {
+            return Err(SyncError::PathOnly);
+        }
+        self.backend.sync(entry.handle.as_ref(), data_only)
     }
 
     /// Change permissions on the object held by an open descriptor.

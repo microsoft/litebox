@@ -215,6 +215,11 @@ impl Location {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 impl Location {
+    /// Flushes the pinned directory, which this location must be, to stable storage.
+    pub(super) fn sync_dir(&self, data_only: bool) -> io::Result<()> {
+        super::sync_host_file(&self.directory.file, data_only)
+    }
+
     pub(super) fn pin_dir(path: &Path) -> io::Result<Self> {
         let file = open_directory(path)?;
         Ok(Self {
@@ -325,6 +330,26 @@ impl Location {
             OFlags::PATH | OFlags::CLOEXEC | flags,
             Mode::empty(),
         )?))))
+    }
+
+    /// Flushes the pinned directory to stable storage. The pin is `O_PATH`, which the host
+    /// refuses to sync, so this syncs a fresh read-only open of the same directory.
+    pub(super) fn sync_dir(&self, data_only: bool) -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags, openat};
+        let dir = match openat(
+            &*self.pin,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => File::from(dir),
+            // Linux syncs an open directory whatever its current mode, but the reopen checks it.
+            // TODO: keep a readable descriptor for directories opened for reading so a directory
+            // whose mode no longer grants the broker read access is still flushed.
+            Err(rustix::io::Errno::ACCESS) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        super::sync_host_file(&dir, data_only)
     }
 
     pub(super) fn pin_dir(path: &Path) -> io::Result<Self> {
@@ -500,6 +525,17 @@ impl Location {
             return Err(super::invalid_path());
         }
         Ok(Arc::new(pin))
+    }
+
+    /// Succeeds without flushing: `FlushFileBuffers` needs write access, which the traverse-only
+    /// directory locks lack, and NTFS journals directory metadata itself.
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "matches the other hosts' signature"
+    )]
+    pub(super) fn sync_dir(&self, _data_only: bool) -> io::Result<()> {
+        Ok(())
     }
 
     pub(super) fn pin_dir(path: &Path) -> io::Result<Self> {

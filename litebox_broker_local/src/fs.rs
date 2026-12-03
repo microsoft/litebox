@@ -14,8 +14,8 @@ use litebox_broker_protocol::fs::{
     MountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
     RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
-    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
-    try_decode_directory_entries,
+    SyncFileRequest, TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest,
+    WriteFileRequest, try_decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
@@ -171,6 +171,24 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             FileResponse::Truncate => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected file truncate response: {response:?}"),
+        }
+    }
+
+    /// Flushes an open file or directory to stable storage; with `data_only`, metadata not needed
+    /// to read the data back may be skipped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a response for another file operation.
+    pub fn sync_file(
+        &self,
+        handle: ObjectHandle,
+        data_only: bool,
+    ) -> Result<FileOperationResult<()>, Channel::Error> {
+        match self.request_file(FileRequest::Sync(SyncFileRequest { handle, data_only }))? {
+            FileResponse::Sync => Ok(Ok(())),
+            FileResponse::Failed(error) => Ok(Err(error)),
+            response => panic!("broker returned unexpected file sync response: {response:?}"),
         }
     }
 

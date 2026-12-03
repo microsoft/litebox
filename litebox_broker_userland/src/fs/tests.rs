@@ -283,3 +283,55 @@ fn absolute_link_targets_cannot_climb_out_of_the_root() {
         "x"
     );
 }
+
+#[test]
+fn sync_flushes_open_files_and_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("dir")).unwrap();
+    fs::write(temp.path().join("file"), b"data").unwrap();
+    let local = LocalFs::new(temp.path(), InodeAllocators::new().next()).unwrap();
+    let resolve = |name: &str| {
+        let Resolution::Found(target) = local
+            .resolve(
+                Caller::default(),
+                local.root(Caller::default()).unwrap(),
+                &[name],
+                &|_| unreachable!(),
+            )
+            .unwrap()
+        else {
+            panic!("expected {name}")
+        };
+        target
+    };
+
+    for flags in [OFlags::RDONLY, OFlags::WRONLY] {
+        let ResolvedTarget::File(file) = resolve("file") else {
+            panic!("expected file")
+        };
+        let file = local.open_file(file, flags).unwrap();
+        for data_only in [false, true] {
+            local.sync(HandleRef::File(&file), data_only).unwrap();
+        }
+    }
+
+    // The directory's host pin is `O_PATH`, which the host cannot sync directly.
+    let ResolvedTarget::Dir(dir) = resolve("dir") else {
+        panic!("expected directory")
+    };
+    let dir = local.open_dir(dir, OFlags::RDONLY).unwrap();
+    for data_only in [false, true] {
+        local.sync(HandleRef::Dir(&dir), data_only).unwrap();
+    }
+
+    // Like Linux, a held directory stays syncable after its mode stops granting read access.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let host_dir = temp.path().join("dir");
+        fs::set_permissions(&host_dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let result = local.sync(HandleRef::Dir(&dir), false);
+        fs::set_permissions(&host_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+    }
+}

@@ -37,8 +37,8 @@ use litebox_broker_protocol::fs::{
     MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, OpenFileRequest, OpenFileResponse,
     PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest, ReadFileResponse,
     ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest, TruncateFileRequest,
-    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    SetTimesFileRequest, SymlinkFileRequest, SyncFileRequest, TerminalControlFileRequest,
+    TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -831,6 +831,14 @@ fn handle_file_request<Memory: SharedMemory>(
                 .map_err(RequestFailure::from)?
             {
                 Ok(()) => Ok(FileResponse::Truncate),
+                Err(error) => Ok(FileResponse::Failed(error)),
+            }
+        }
+        FileRequest::Sync(SyncFileRequest { handle, data_only }) => {
+            match litebox_broker_core::fs::sync(process, handle, data_only)
+                .map_err(RequestFailure::from)?
+            {
+                Ok(()) => Ok(FileResponse::Sync),
                 Err(error) => Ok(FileResponse::Failed(error)),
             }
         }

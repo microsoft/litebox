@@ -714,7 +714,6 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
     }
 
     /// Fsync a file
-    #[expect(dead_code)]
     pub(super) fn fsync(&self, fid: &Fid<Platform>, datasync: bool) -> Result<(), Error> {
         self.fcall(
             Fcall::Tfsync(fcall::Tfsync {

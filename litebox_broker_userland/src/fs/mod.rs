@@ -64,6 +64,14 @@ pub(crate) mod linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) mod windows;
 
+fn sync_host_file(file: &File, data_only: bool) -> std::io::Result<()> {
+    if data_only {
+        file.sync_data()
+    } else {
+        file.sync_all()
+    }
+}
+
 /// Reads from `file` at `offset` into `buf` with one positioned read.
 pub(crate) fn read_slice_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     check_offset(offset)?;
@@ -110,7 +118,7 @@ use litebox_broker_core::fs::backend::{
 };
 use litebox_broker_core::fs::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use litebox_broker_core::fs::inode_allocator::InodeAllocator;
@@ -1163,6 +1171,32 @@ impl Backend for LocalFs {
             .ok_or(TruncateError::NotForWriting)?;
         file.set_len(u64::try_from(length).map_err(|_| TruncateError::Io)?)
             .map_err(|_| TruncateError::Io)
+    }
+
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        match h {
+            HandleRef::File(h) => {
+                let file = h.get_typed::<Self>();
+                if !self.valid_file(file) {
+                    return Err(SyncError::Io);
+                }
+                let host = file.file.as_ref().ok_or(SyncError::PathOnly)?;
+                // `FlushFileBuffers` needs write access; Linux lets read-only descriptors sync,
+                // so treat a read-only Windows handle as having nothing of its own to flush.
+                #[cfg(windows)]
+                if !file.writable {
+                    return Ok(());
+                }
+                sync_host_file(host, data_only).map_err(|_| SyncError::Io)
+            }
+            HandleRef::Dir(h) => {
+                let dir = h.get_typed::<Self>();
+                if !self.valid_dir(dir) {
+                    return Err(SyncError::Io);
+                }
+                dir.location.sync_dir(data_only).map_err(|_| SyncError::Io)
+            }
+        }
     }
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {

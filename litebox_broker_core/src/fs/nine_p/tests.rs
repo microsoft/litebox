@@ -536,6 +536,38 @@ fn test_nine_p_truncate() {
 }
 
 #[test]
+fn test_nine_p_sync() {
+    let server = DiodServer::start();
+    let fs = connect_9p(&server);
+
+    let mut writer = fs
+        .open(
+            USER,
+            None,
+            "/sync_test.txt",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    fs.write(&mut writer, b"durable", None).unwrap();
+    let reader = fs
+        .open(USER, None, "/sync_test.txt", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let dir = fs
+        .open(USER, None, "/", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    for entry in [&writer, &reader, &dir] {
+        for data_only in [false, true] {
+            fs.sync(entry, data_only).expect("failed to sync via 9P");
+        }
+    }
+    drop(writer);
+
+    let content = std::fs::read_to_string(server.export_path().join("sync_test.txt")).unwrap();
+    assert_eq!(content, "durable");
+}
+
+#[test]
 fn test_nine_p_host_files_visible() {
     let server = DiodServer::start();
 

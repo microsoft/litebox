@@ -133,6 +133,25 @@ fn test_utimensat_through_broker_mount() {
     );
 }
 
+/// Runs `fsync.c`, which the sweeps run on the guest's tmpfs, in a host mount, where syncs reach
+/// host files and directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn fsync_through_host_mount() {
+    let target = common::compile("./tests/fsync.c", "fsync_host_mount", true, false);
+    let host = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let host_uid = u16::try_from(std::os::unix::fs::MetadataExt::uid(
+        &std::fs::metadata(host.path()).unwrap(),
+    ))
+    .unwrap();
+    let output = Runner::new(&target, "fsync_host_mount")
+        .guest_uid(host_uid)
+        .mount(host.path(), "/synced")
+        .arg("/synced")
+        .output();
+    assert!(String::from_utf8(output).unwrap().contains("fsync: OK"));
+}
+
 /// Runs a test with its working directory on a host mount, so held directories and the cwd follow
 /// renames and removals of host directories. The host mount is the test's first argument, and
 /// `configure` sets up anything else the test needs, such as further arguments.

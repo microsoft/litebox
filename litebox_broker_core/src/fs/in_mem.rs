@@ -615,6 +615,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         Ok(())
     }
 
+    fn sync(
+        &self,
+        _h: super::backend::HandleRef<'_>,
+        _data_only: bool,
+    ) -> Result<(), super::errors::SyncError> {
+        Ok(())
+    }
+
     fn seek_behavior(&self, _h: &super::backend::FileHandle) -> super::backend::SeekBehavior {
         super::backend::SeekBehavior::PositionBased
     }

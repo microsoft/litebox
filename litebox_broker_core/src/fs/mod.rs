@@ -45,7 +45,7 @@ pub use service::{
     FileResult, FileService, UnsupportedFileService, chdir, chmod, chmod_handle, chown, cwd_status,
     fchdir, getcwd, handle_path, handle_status, is_terminal, lock, map_shared, mkdir, mount_in_mem,
     open, path_status, read, read_directory, read_link, rename, rmdir, seek, set_cwd_times,
-    set_process_executable, set_times, symlink, terminal_control, truncate, unlink, write,
+    set_process_executable, set_times, symlink, sync, terminal_control, truncate, unlink, write,
 };
 
 bitflags! {

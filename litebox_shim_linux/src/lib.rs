@@ -1562,6 +1562,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     syscall!(sys_openat(dirfd, path, flags, mode))
                 }),
             SyscallRequest::Ftruncate { fd, length } => syscall!(sys_ftruncate(fd, length)),
+            SyscallRequest::Fsync { fd, data_only } => syscall!(sys_fsync(fd, data_only)),
             SyscallRequest::Mknodat {
                 dirfd,
                 pathname,

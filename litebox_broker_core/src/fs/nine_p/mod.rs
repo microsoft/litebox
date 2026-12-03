@@ -25,8 +25,8 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SeekError, SymlinkError, TruncateError,
-    UnlinkError, WalkError, WriteError, walk_error_or,
+    ReadError, RenameError, ResolutionError, RmdirError, SeekError, SymlinkError, SyncError,
+    TruncateError, UnlinkError, WalkError, WriteError, walk_error_or,
 };
 use litebox_platform::buffer::{Fault, ReadBuffer, WriteBuffer};
 use litebox_platform::sync;
@@ -679,6 +679,20 @@ where
         Ok(())
     }
 
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        let fid = match h {
+            HandleRef::File(h) => &h.get_typed::<Self>().fid,
+            // `Tfsync` needs an opened fid; internal walk handles have no `reader` and nothing of
+            // ours to flush.
+            HandleRef::Dir(h) => match &h.get_typed::<Self>().reader {
+                Some(reader) => reader,
+                None => return Ok(()),
+            },
+        };
+        self.client.fsync(&fid.fid, data_only)?;
+        Ok(())
+    }
+
     fn seek_behavior(&self, _h: &FileHandle) -> SeekBehavior {
         // 9P has no server-side file position; the resolver owns positions and passes offsets in.
         SeekBehavior::PositionBased
@@ -1295,6 +1309,19 @@ impl From<Error> for SeekError {
                 _ => SeekError::Io,
             },
             _ => SeekError::Io,
+        }
+    }
+}
+
+impl From<Error> for SyncError {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Remote(EINVAL) => SyncError::Unsupported,
+            Error::Remote(_)
+            | Error::Io
+            | Error::InvalidResponse
+            | Error::InvalidPathname
+            | Error::Broker(_) => SyncError::Io,
         }
     }
 }

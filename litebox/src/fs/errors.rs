@@ -113,6 +113,20 @@ pub enum SeekError {
     Io,
 }
 
+/// Possible errors from [`super::File::sync`].
+#[non_exhaustive]
+#[derive(Error, Debug)]
+pub enum SyncError {
+    #[error("fd has been closed already")]
+    ClosedFd,
+    #[error("the descriptor is path-only")]
+    PathOnly,
+    #[error("the object does not support synchronization to storage")]
+    NotSupported,
+    #[error("I/O error")]
+    Io,
+}
+
 /// Possible errors from [`super::File::truncate`].
 #[derive(Error, Debug)]
 pub enum TruncateError {
