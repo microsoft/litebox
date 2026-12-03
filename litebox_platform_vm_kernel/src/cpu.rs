@@ -5,16 +5,25 @@
 //! with a dense index ([`CpuId`]; the boot CPU's is 0) and a local APIC ID
 //! ([`apic_id`]), for IPIs.
 //!
-//! An idle CPU halts ([`halt`]). [`wake`], [`wake_idle`] and [`notify_all`]
-//! mark CPUs, and end the halts of those idle with the runner's wake IPI
-//! ([`InterruptController`]); [`notify_all`] also tells busy CPUs
-//! ([`take_notified`]). No wakeup is lost: a halt marks its CPU idle, then
-//! halts unless it was marked; a waker marks, then sends the IPI to those idle
-//! (all sequentially consistent). Only the loop a CPU runs (e.g., its
-//! scheduler) clears its marks ([`acknowledge`], [`take_notified`],
-//! [`take_resched`]), before it
-//! looks again at what it was woken for; until then, its halts return at once,
-//! taking only the pending interrupts (e.g., a driver's, which then polls).
+//! An idle CPU halts ([`halt`]), polling briefly first. [`wake`],
+//! [`wake_idle`] and [`notify_all`] mark CPUs, and choose one of those idle,
+//! whose poll then ends, or whose halt the runner's wake IPI
+//! ([`InterruptController`]) ends; [`notify_all`] also tells busy CPUs
+//! ([`take_notified`]). No wakeup is lost: a CPU starts polling, then goes on
+//! only if it was unmarked, and polls, then halts, until it is chosen or
+//! interrupted; a waker marks, then chooses one CPU polling or halted, by
+//! moving it from that state to chosen, which only one waker can, and sends
+//! the IPI if it halted (all sequentially consistent). So each marked CPU is
+//! busy then, and looks again before it halts, or is chosen, or stays idle
+//! while a chosen one looks: work a look finds but leaves (e.g., for other
+//! work, or held by another CPU) must wake a CPU again. A halted CPU stays so
+//! until it resumes, and stays chosen only if its IPI was sent. The boot CPU,
+//! which may return to its services without looking, is woken only if no
+//! other is idle, so that all the others look. Only the loop a CPU runs
+//! (e.g., its scheduler) clears its marks ([`acknowledge`],
+//! [`take_notified`], [`take_resched`]), before it looks again at what it was
+//! woken for; until then, the halts it begins return at once, taking only the
+//! pending interrupts (e.g., a driver's, which then polls).
 //! Wakers publish what they wake for first; halts may also end spuriously:
 //! check for work before halting, and again after.
 //!
@@ -28,7 +37,7 @@
 
 use crate::VmKernel;
 use crate::per_cpu::with_per_cpu_variables;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// At most this many CPUs run; any others are not started.
 pub const MAX_CPUS: usize = 64;
@@ -126,8 +135,6 @@ pub type CpuEntry = fn(&'static VmKernel, CpuId) -> !;
 struct Cpus {
     /// Bit `i`: CPU `i` is online. The boot CPU is from the start.
     online: AtomicU64,
-    /// Bit `i`: CPU `i` is in [`halt`].
-    idle: AtomicU64,
     /// Bit `i`: CPU `i` was woken since it last [acknowledged](acknowledge);
     /// until then, its halts return at once. Set busy or not: a CPU about to
     /// halt may not be idle yet.
@@ -137,6 +144,11 @@ struct Cpus {
     /// for halts.
     notified: AtomicU64,
     resched: AtomicU64,
+    /// Per CPU, where it is in [`halt`]: [`Halt::Running`] outside, then
+    /// [`Halt::Polling`], then [`Halt::Halted`], unless [`Halt::Chosen`] (by a
+    /// waker, from either, or by an interrupt, from polling) first; a waker
+    /// whose IPI was not sent halts it again.
+    halt: [HaltState; MAX_CPUS],
     /// Index to local APIC ID, set before the CPU is online.
     apic_ids: [AtomicU32; MAX_CPUS],
     /// Set by [`VmKernel::start_cpus`]; until then, no IPIs are sent.
@@ -145,10 +157,10 @@ struct Cpus {
 
 static CPUS: Cpus = Cpus {
     online: AtomicU64::new(CpuId::BOOT.bit()),
-    idle: AtomicU64::new(0),
     woken: AtomicU64::new(0),
     notified: AtomicU64::new(0),
     resched: AtomicU64::new(0),
+    halt: [const { HaltState::new(Halt::Running) }; MAX_CPUS],
     apic_ids: [const { AtomicU32::new(0) }; MAX_CPUS],
     controller: spin::Once::new(),
 };
@@ -214,11 +226,12 @@ pub(crate) fn controller() -> Option<&'static dyn InterruptController> {
 }
 
 /// Halts the calling CPU until an interrupt, with interrupts enabled only for
-/// the halt, or until it is woken ([`wake`], [`wake_idle`], [`notify_all`]):
-/// at once while it is marked (see [`acknowledge`]), taking the pending
-/// interrupts ([`relax`]), or if an interrupt became pending while they were
-/// disabled. Clears no mark. May return spuriously: check for work first,
-/// and again after.
+/// the halt, or until a waker chooses it ([`wake`], [`wake_idle`],
+/// [`notify_all`]): at once if it is marked as it begins (see
+/// [`acknowledge`]), taking the pending interrupts ([`relax`]), or if an
+/// interrupt became pending while they were disabled. First polls for either,
+/// taking the pending interrupts, for at most `POLL_TICKS`. Clears no mark.
+/// May return spuriously: check for work first, and again after.
 ///
 /// # Panics
 ///
@@ -228,9 +241,10 @@ pub fn halt() {
         !crate::kthread::in_kthread(),
         "a kernel thread halts its CPU"
     );
-    let bit = current().bit();
-    CPUS.idle.fetch_or(bit, Ordering::SeqCst);
-    if marks() & bit == 0 {
+    let cpu = current();
+    let state = &CPUS.halt[cpu.index()];
+    state.set(Halt::Polling);
+    if marks() & cpu.bit() == 0 && !poll(state) && state.replace(Halt::Polling, Halt::Halted) {
         x86_64::instructions::interrupts::enable_and_hlt();
         x86_64::instructions::interrupts::disable();
     } else {
@@ -238,7 +252,71 @@ pub fn halt() {
     }
     // A waker that then finds this CPU busy sends no IPI: its mark ends the
     // next halt at once.
-    CPUS.idle.fetch_and(!bit, Ordering::SeqCst);
+    state.set(Halt::Running);
+}
+
+/// [`Cpus::halt`]'s states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Halt {
+    Running = 0,
+    Polling = 1,
+    Halted = 2,
+    Chosen = 3,
+}
+
+struct HaltState(AtomicU8);
+
+impl HaltState {
+    const fn new(state: Halt) -> Self {
+        Self(AtomicU8::new(state as u8))
+    }
+
+    fn get(&self) -> Halt {
+        match self.0.load(Ordering::SeqCst) {
+            0 => Halt::Running,
+            1 => Halt::Polling,
+            2 => Halt::Halted,
+            3 => Halt::Chosen,
+            _ => unreachable!("only a `Halt` is stored"),
+        }
+    }
+
+    fn set(&self, state: Halt) {
+        self.0.store(state as u8, Ordering::SeqCst);
+    }
+
+    /// Moves it from `from` to `to`: whether it was `from`.
+    fn replace(&self, from: Halt, to: Halt) -> bool {
+        self.0
+            .compare_exchange(from as u8, to as u8, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+/// How long [`halt`] first polls, in TSC ticks (about 50 µs at 2.5 GHz): a
+/// wakeup meanwhile costs no IPI or halt, two VM exits under KVM.
+const POLL_TICKS: u64 = 1 << 17;
+
+/// Whether the calling CPU (its `state`) was chosen as it polled.
+fn poll(state: &HaltState) -> bool {
+    let end = litebox_hal::clock::now().saturating_add(POLL_TICKS);
+    while state.get() == Halt::Polling {
+        if litebox_hal::clock::now() >= end {
+            return false;
+        }
+        relax();
+    }
+    true
+}
+
+/// Ends the calling CPU's poll (see [`halt`]), as an interrupt ends a halt.
+pub(crate) fn interrupted() {
+    let state = &CPUS.halt[current().index()];
+    // Not a CAS: meanwhile, only a waker moves it from polling, to chosen too.
+    if state.get() == Halt::Polling {
+        state.set(Halt::Chosen);
+    }
 }
 
 /// A step of a spin wait (e.g., for a lock, or for another CPU): takes the
@@ -305,28 +383,25 @@ pub fn take_resched() -> bool {
         && CPUS.resched.fetch_and(!bit, Ordering::SeqCst) & bit != 0
 }
 
-/// Wakes the idle CPUs, or, if none is, marks this one to reschedule: whether
-/// it did.
+/// Wakes an idle CPU, or, if none is, marks this one to reschedule: whether it
+/// did.
 pub fn wake_idle_or_resched() -> bool {
     let me = current().bit();
-    CPUS.woken.fetch_or(!me, Ordering::SeqCst);
-    // After the marks: a CPU idle here acknowledges them only after its halt.
-    let idle = CPUS.idle.load(Ordering::SeqCst) & !me;
-    if idle == 0 {
-        CPUS.resched.fetch_or(me, Ordering::SeqCst);
-        return true;
+    if signal(&CPUS.woken, !me) {
+        return false;
     }
-    interrupt_mask(idle);
-    false
+    CPUS.resched.fetch_or(me, Ordering::SeqCst);
+    true
 }
 
-/// Wakes `cpu` if it is idle (in [`halt`]); if not, its halts return at once
-/// until it acknowledges it.
-pub fn wake(cpu: CpuId) {
-    signal(&CPUS.woken, cpu.bit());
+/// Wakes `cpu` if it is idle (in [`halt`]): whether it did; if not, the
+/// halts it begins return at once until it acknowledges it.
+pub fn wake(cpu: CpuId) -> bool {
+    CPUS.woken.fetch_or(cpu.bit(), Ordering::SeqCst);
+    unpreempted(|| CPUS.wake_one(cpu.bit(), kick))
 }
 
-/// Wakes the idle CPUs (in [`halt`]) but `except`, e.g., for work any CPU
+/// Wakes an idle CPU (in [`halt`]) but `except`, e.g., for work any CPU
 /// could take: `except` looks for work again itself (e.g., the calling CPU,
 /// or the one an interrupt handler runs on), and its halts do not return at
 /// once for this. Busy CPUs are not interrupted, but marked, as by [`wake`].
@@ -334,16 +409,62 @@ pub fn wake_idle(except: CpuId) {
     signal(&CPUS.woken, !except.bit());
 }
 
-/// Notifies every CPU ([`take_notified`]), waking the idle ones, e.g., for an
+/// Notifies every CPU ([`take_notified`]), waking an idle one, e.g., for an
 /// event that may end what any CPU waits for.
 pub fn notify_all() {
     signal(&CPUS.notified, u64::MAX);
 }
 
-/// Marks `cpus` in `set`, then sends the wake IPI to those idle.
-fn signal(set: &AtomicU64, cpus: u64) {
-    set.fetch_or(cpus, Ordering::SeqCst);
-    interrupt_mask(CPUS.idle.load(Ordering::SeqCst) & cpus);
+/// [`Cpus::signal`] with the wake IPI.
+fn signal(set: &AtomicU64, cpus: u64) -> bool {
+    unpreempted(|| CPUS.signal(set, cpus, kick))
+}
+
+/// Not preempted between choosing a halted CPU, which hides it from other
+/// wakers, and its IPI.
+fn unpreempted(wake: impl FnOnce() -> bool) -> bool {
+    x86_64::instructions::interrupts::without_interrupts(wake)
+}
+
+/// Sends the wake IPI to the CPU `bit`: whether it did.
+fn kick(bit: u64) -> bool {
+    send(bit, Ipi::Wake) == 0
+}
+
+impl Cpus {
+    /// Marks `cpus` in `set`, then wakes one of those online (one abandoned as
+    /// it started may still be idle; see the module docs): whether it did.
+    fn signal(&self, set: &AtomicU64, cpus: u64, kick: impl Fn(u64) -> bool) -> bool {
+        set.fetch_or(cpus, Ordering::SeqCst);
+        self.wake_one(cpus & self.online.load(Ordering::SeqCst), kick)
+    }
+
+    /// Chooses one of `cpus` polling or halted, moving it from that state to
+    /// chosen, which only one waker can, so that concurrent wakers choose
+    /// others, and `kick`s it if it halted (false if the IPI was not sent,
+    /// which halts it again): whether it did.
+    fn wake_one(&self, cpus: u64, kick: impl Fn(u64) -> bool) -> bool {
+        let boot = CpuId::BOOT.bit();
+        // A polling CPU sees its choice, a halted one needs the IPI; the boot
+        // CPU last.
+        for (from, among) in [
+            (Halt::Polling, !boot),
+            (Halt::Halted, !boot),
+            (Halt::Polling, boot),
+            (Halt::Halted, boot),
+        ] {
+            for cpu in cpus_in(cpus & among) {
+                let state = &self.halt[cpu.index()];
+                if state.get() == from && state.replace(from, Halt::Chosen) {
+                    if from == Halt::Polling || kick(cpu.bit()) {
+                        return true;
+                    }
+                    state.replace(Halt::Chosen, Halt::Halted);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Sends the wake IPI to each of `cpus`, busy or idle, marking
@@ -392,7 +513,57 @@ fn send(cpus: u64, ipi: Ipi) -> u64 {
     unsent
 }
 
-/// Whether `cpu` is in [`halt`].
+/// Whether `cpu` halted in [`halt`].
 pub(crate) fn is_idle(cpu: CpuId) -> bool {
-    CPUS.idle.load(Ordering::SeqCst) & cpu.bit() != 0
+    CPUS.halt[cpu.index()].get() == Halt::Halted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cpus, Halt, HaltState, MAX_CPUS};
+    use core::cell::Cell;
+    use core::sync::atomic::{AtomicU32, AtomicU64};
+
+    /// CPUs 0 to 3 online, in `halt` states `states`; CPU 0 wakes the others.
+    fn wake(states: [Halt; 4]) -> ([Halt; 4], u64) {
+        let cpus = Cpus {
+            online: AtomicU64::new(0b1111),
+            woken: AtomicU64::new(0),
+            notified: AtomicU64::new(0),
+            resched: AtomicU64::new(0),
+            halt: core::array::from_fn(|i| {
+                HaltState::new(states.get(i).copied().unwrap_or(Halt::Running))
+            }),
+            apic_ids: [const { AtomicU32::new(0) }; MAX_CPUS],
+            controller: spin::Once::new(),
+        };
+        let kicked = Cell::new(0);
+        assert!(cpus.signal(&cpus.woken, !0b0001, |bit| {
+            kicked.set(kicked.get() | bit);
+            true
+        }));
+        let states = core::array::from_fn(|i| cpus.halt[i].get());
+        (states, kicked.get())
+    }
+
+    #[test]
+    fn a_wake_ends_one_poll_and_sends_no_ipi() {
+        assert_eq!(
+            wake([Halt::Running, Halt::Polling, Halt::Polling, Halt::Halted]),
+            (
+                [Halt::Running, Halt::Chosen, Halt::Polling, Halt::Halted],
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn a_wake_skips_a_cpu_another_chose_or_that_resumed() {
+        for first in [Halt::Chosen, Halt::Running] {
+            assert_eq!(
+                wake([Halt::Running, first, Halt::Halted, Halt::Running]),
+                ([Halt::Running, first, Halt::Chosen, Halt::Running], 0b0100)
+            );
+        }
+    }
 }

@@ -50,12 +50,13 @@ pub(crate) fn kthreads(devices: &Devices) {
         })
     });
     cpu::acknowledge();
+    let fired = devices.timer_fired();
     let Ran::Preempted(thread) = thread.run(Some(now)).0 else {
         panic!("a run past its slice end is preempted");
     };
     assert!(
-        !devices.timer_disarmed(),
-        "a run with a slice end arms the timer"
+        devices.timer_fired() > fired,
+        "the timer interrupts a run past its slice end"
     );
     spin.store(false, Ordering::Relaxed);
     finished(step(thread));

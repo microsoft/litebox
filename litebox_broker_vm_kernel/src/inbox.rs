@@ -224,6 +224,8 @@ pub(crate) struct Inbox {
     wait: AtomicU64,
     mismatched: AtomicBool,
     stopped: AtomicBool,
+    /// See [`crate::Association::set_unpolled`].
+    unpolled: AtomicBool,
     runtime: Arc<Runtime>,
 }
 
@@ -235,6 +237,7 @@ impl Inbox {
             wait: AtomicU64::new(0),
             mismatched: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            unpolled: AtomicBool::new(false),
             runtime,
         }
     }
@@ -330,9 +333,20 @@ impl Inbox {
                 moved
             })
         })?;
+        // Run from the queue, not by a call that then retakes its claim: a step
+        // must poll what it ended (e.g., the call). After the park, which a
+        // step that cleared the flag before may miss.
+        if !handoff {
+            self.set_unpolled(true);
+        }
         epoch();
-        self.runtime.busy.fetch_sub(1, Ordering::SeqCst);
-        if self.stopped.load(Ordering::SeqCst) {
+        // The boot CPU sets the flag, then reads `busy`; this writes `busy`, then
+        // reads the flag (all sequentially consistent): it sees no work, or is
+        // woken.
+        let last = self.runtime.busy.fetch_sub(1, Ordering::SeqCst) == 1;
+        if (last && self.runtime.idle_waiter.load(Ordering::SeqCst))
+            || self.stopped.load(Ordering::SeqCst)
+        {
             cpu::wake(cpu::CpuId::BOOT);
         }
         Ok(())
@@ -361,6 +375,14 @@ impl Inbox {
             "a broker thread mirrors whether a process stopped"
         );
         self.stopped.store(stopped, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_unpolled(&self, unpolled: bool) {
+        self.unpolled.store(unpolled, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_unpolled(&self) -> bool {
+        self.unpolled.load(Ordering::SeqCst)
     }
 
     pub(crate) fn take_mismatched(&self) -> bool {

@@ -7,8 +7,8 @@
 //! legacy 8259 PICs are only masked.
 
 use crate::clock::{Clock, now};
-use crate::dma::{Hal, Mmio};
-use core::sync::atomic::{Ordering, compiler_fence};
+use crate::dma::{Hal, Mmio, PAGE_SIZE};
+use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 use x86_64::instructions::port::Port;
 use x86_64::registers::model_specific::Msr;
 
@@ -26,6 +26,11 @@ const IA32_APIC_BASE_EXTD: u64 = 1 << 10;
 /// reserved, so 0).
 const IA32_APIC_BASE_ADDRESS: u64 = 0xf_ffff_ffff_f000;
 const IA32_TSC_DEADLINE: u32 = 0x6e0;
+/// KVM's paravirtual end of interrupt (PV EOI): a CPU's flag's physical
+/// address, bit 0 enabling it.
+const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
+/// CPUID `0x4000_0001` EAX: [`MSR_KVM_PV_EOI_EN`].
+const KVM_FEATURE_PV_EOI: u32 = 1 << 6;
 
 /// Local APIC registers, as xAPIC offsets; x2APIC MSR `0x800 + offset / 16`.
 mod reg {
@@ -174,6 +179,41 @@ pub struct LocalApic {
     /// TSC-deadline timer. The same for every CPU.
     one_shot: Option<(u64, u64)>,
     timer_vector: u8,
+    pv_eoi: Option<PvEoiFlags>,
+}
+
+/// With KVM's PV EOI, a flag per CPU slot (see [`LocalApic::enable_pv_eoi`]),
+/// in a page never freed, as KVM writes them.
+#[derive(Clone, Copy)]
+struct PvEoiFlags {
+    flags: &'static [AtomicU32],
+    pa: u64,
+}
+
+impl PvEoiFlags {
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "a page is aligned for `AtomicU32`"
+    )]
+    fn new(hal: &dyn Hal) -> Option<Self> {
+        let (va, pa) = hal.dma_alloc(1)?;
+        // Safety: a page, freshly allocated and exclusively owned (`Hal`
+        // contract), never freed, page-aligned, and zeroed before use.
+        let flags = unsafe {
+            va.write_bytes(0, PAGE_SIZE);
+            core::slice::from_raw_parts(
+                va.as_ptr().cast::<AtomicU32>(),
+                PAGE_SIZE / size_of::<AtomicU32>(),
+            )
+        };
+        Some(Self { flags, pa })
+    }
+
+    /// `slot`'s flag, with its physical address.
+    fn flag(self, slot: usize) -> (&'static AtomicU32, u64) {
+        let offset = slot * size_of::<AtomicU32>();
+        (&self.flags[slot], self.pa + offset as u64)
+    }
 }
 
 /// CPUID leaf 1's ECX bits.
@@ -182,6 +222,12 @@ const CPUID_TSC_DEADLINE: u32 = 24;
 
 fn has_cpu_feature(ecx_bit: u32) -> bool {
     core::arch::x86_64::__cpuid_count(1, 0).ecx & (1 << ecx_bit) != 0
+}
+
+fn has_pv_eoi() -> bool {
+    crate::kvmclock::kvm_leaves().is_some_and(|base| {
+        core::arch::x86_64::__cpuid_count(base + 1, 0).eax & KVM_FEATURE_PV_EOI != 0
+    })
 }
 
 /// Enables the calling CPU's local APIC, in x2APIC mode if `x2apic`;
@@ -223,6 +269,7 @@ impl LocalApic {
             xapic_base,
             one_shot: None,
             timer_vector,
+            pv_eoi: has_pv_eoi().then(|| PvEoiFlags::new(hal)).flatten(),
         };
         apic.enable_vectors();
         if !has_cpu_feature(CPUID_TSC_DEADLINE) {
@@ -238,7 +285,8 @@ impl LocalApic {
         apic.init_timer();
         litebox_util_log::info!(
             mode:% = if apic.xapic.is_some() { "xAPIC" } else { "x2APIC" },
-            timer:% = if apic.one_shot.is_some() { "one-shot" } else { "TSC-deadline" };
+            timer:% = if apic.one_shot.is_some() { "one-shot" } else { "TSC-deadline" },
+            pv_eoi:% = apic.pv_eoi.is_some();
             "local APIC"
         );
         apic
@@ -315,9 +363,37 @@ impl LocalApic {
         }
     }
 
-    /// For interrupt handlers: ends the interrupt.
-    pub fn end_of_interrupt(&self) {
-        self.write(reg::EOI, 0);
+    /// For interrupt handlers: ends the interrupt; `slot` is the calling
+    /// CPU's (see [`Self::enable_pv_eoi`]).
+    pub fn end_of_interrupt(&self, slot: usize) {
+        // Tested and cleared atomically: KVM may clear it at any exit, then
+        // waiting for the write.
+        let ended = self.pv_eoi.is_some_and(|flags| {
+            let (flag, _) = flags.flag(slot);
+            flag.fetch_and(!1, Ordering::Relaxed) & 1 != 0
+        });
+        if !ended {
+            self.write(reg::EOI, 0);
+        }
+    }
+
+    /// If KVM offers paravirtual EOI (PV EOI) to the calling CPU, as its own
+    /// CPUID says, has it flag the CPU's interrupts that
+    /// [`Self::end_of_interrupt`] can end by clearing the flag, instead of
+    /// writing the EOI register, a VM exit. `slot` must be the calling CPU's
+    /// alone.
+    ///
+    /// # Panics
+    ///
+    /// With PV EOI, if `slot` is 1024 or more.
+    pub fn enable_pv_eoi(&self, slot: usize) {
+        let Some(flags) = self.pv_eoi.filter(|_| has_pv_eoi()) else {
+            return;
+        };
+        let (_, pa) = flags.flag(slot);
+        // Safety: a zeroed 4-byte flag in RAM, never freed, which KVM writes
+        // only while this CPU is stopped, and this CPU accesses atomically.
+        unsafe { Msr::new(MSR_KVM_PV_EOI_EN).write(pa | 1) };
     }
 
     /// Interrupts raising `vector` on this CPU.
@@ -472,5 +548,10 @@ impl LocalApic {
             None => unsafe { Msr::new(IA32_TSC_DEADLINE).write(0) },
             Some(_) => self.write(reg::TIMER_INITIAL_COUNT, 0),
         }
+    }
+
+    /// Whether the timer runs in TSC-deadline mode, rather than counting down.
+    pub fn has_tsc_deadline(&self) -> bool {
+        self.one_shot.is_none()
     }
 }

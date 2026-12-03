@@ -122,6 +122,8 @@ pub trait ProcessTimer: Sync {
     /// Arms the calling CPU's timer, or with `None` disarms it, for a one-shot
     /// interrupt at `deadline`, which interrupts a process running then there
     /// (see [`EnterShim::interrupt`]). Arming replaces an earlier deadline.
+    /// A runner may instead keep an earlier deadline armed: it fires early,
+    /// and what it interrupts arms its own again.
     fn arm(&self, deadline: Option<Instant>);
 
     fn arm_if_earlier(&self, deadline: Instant);
@@ -1202,9 +1204,9 @@ impl Inner {
     /// delivered: the deadline is kept, and armed once there is one.
     ///
     /// Shares the timer with the broker's bounded waits (see
-    /// [`ProcessTimer::arm`]), which always disarm it afterward, so nothing
-    /// is lost by calling this unconditionally. Also arms the end of the time
-    /// slice, if earlier.
+    /// [`ProcessTimer::arm`]), which disarm it afterward or leave a deadline
+    /// that fires early, so nothing is lost by calling this unconditionally.
+    /// Also arms the end of the time slice, if earlier.
     ///
     /// Also at once for `thread` if it was kicked
     /// ([`CallId::InterruptThread`]).

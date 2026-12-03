@@ -87,7 +87,7 @@ fn has_kvm_clock() -> bool {
 /// `0x4000_0000`, since another hypervisor's interface may come first (e.g.,
 /// Hyper-V's, with KVM's Hyper-V enlightenments, moving KVM's to
 /// `0x4000_0100`).
-fn kvm_leaves() -> Option<u32> {
+pub(crate) fn kvm_leaves() -> Option<u32> {
     const KVM: [u32; 3] = [0x4b4d_564b, 0x564b_4d56, 0x0000_004d]; // "KVMKVMKVM\0\0\0"
     if cpuid(1, 0).ecx & (1 << 31) == 0 {
         return None;

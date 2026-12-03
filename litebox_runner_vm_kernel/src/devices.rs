@@ -123,6 +123,9 @@ pub struct Devices {
     /// a VM exit, and it rearms before every resume of a process.
     armed: [AtomicU64; MAX_CPUS],
     device_interrupted: AtomicBool,
+    /// Timer interrupts so far, for the self-check.
+    #[cfg(debug_assertions)]
+    timer_fired: AtomicU64,
     waiters: WaitQueue,
 }
 
@@ -136,6 +139,7 @@ impl Devices {
     /// Brings up the devices and enables their interrupts. Call once.
     pub fn init(platform: &'static VmKernel, clock: Clock) -> &'static Self {
         let apic = LocalApic::init(platform, TIMER_VECTOR, clock);
+        apic.enable_pv_eoi(cpu::current().index());
         let console = match ConsoleDevice::probe(platform, apic.target(DEVICE_VECTOR)) {
             Ok(Some(device)) => device,
             Ok(None) => ConsoleDevice::serial(),
@@ -181,6 +185,8 @@ impl Devices {
             vsock: vsock.map(KernelMutex::new),
             armed: [const { AtomicU64::new(ARMED_UNKNOWN) }; MAX_CPUS],
             device_interrupted: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            timer_fired: AtomicU64::new(0),
             waiters: WaitQueue::new(),
             console: KernelMutex::new(console),
         }));
@@ -321,19 +327,23 @@ impl Devices {
         match vector {
             // Fired: arming the same deadline again (e.g., after an early
             // fire) must reprogram it. Another CPU's timer may still be armed.
-            TIMER_VECTOR => self.armed[cpu.index()].store(ARMED_UNKNOWN, Ordering::Relaxed),
+            TIMER_VECTOR => {
+                #[cfg(debug_assertions)]
+                self.timer_fired.fetch_add(1, Ordering::Relaxed);
+                self.armed[cpu.index()].store(ARMED_UNKNOWN, Ordering::Relaxed);
+            }
             DEVICE_VECTOR => {
                 self.device_interrupted.store(true, Ordering::SeqCst);
                 cpu::wake_idle(CpuId::BOOT);
             }
             WAKE_VECTOR => {}
             FLUSH_VECTOR => {
-                self.apic.end_of_interrupt();
+                self.apic.end_of_interrupt(cpu.index());
                 return Handled::Doorbell;
             }
             _ => return Handled::Unexpected,
         }
-        self.apic.end_of_interrupt();
+        self.apic.end_of_interrupt(cpu.index());
         Handled::Event
     }
 
@@ -343,8 +353,8 @@ impl Devices {
     }
 
     #[cfg(debug_assertions)]
-    pub(crate) fn timer_disarmed(&self) -> bool {
-        self.armed().load(Ordering::Relaxed) == armed(None)
+    pub(crate) fn timer_fired(&self) -> u64 {
+        self.timer_fired.load(Ordering::Relaxed)
     }
 
     /// Halts the calling CPU until an interrupt, or until `deadline`; while
@@ -357,6 +367,11 @@ impl Devices {
     fn halt(&self, deadline: Option<Instant>) {
         if cpu::marked() {
             cpu::relax();
+            return;
+        }
+        if self.apic.has_tsc_deadline() {
+            self.arm(deadline);
+            self.platform.halt_until_interrupt();
             return;
         }
         if let Some(deadline) = deadline {
@@ -377,6 +392,7 @@ impl Devices {
 unsafe impl InterruptController for Devices {
     fn init_cpu(&self) {
         self.apic.init_cpu();
+        self.apic.enable_pv_eoi(cpu::current().index());
     }
 
     unsafe fn send_ipi(&self, apic_id: u32, ipi: Ipi) -> bool {
@@ -423,7 +439,17 @@ impl ProcessTimer for Devices {
     /// re-arms it as it resumes), and one without a deadline keeps it, so it
     /// may end such a halt early (harmless: waits recheck). Writes the timer
     /// only when the deadline changed, or it fired since.
+    ///
+    /// In TSC-deadline mode, only for an earlier deadline than the one armed,
+    /// and never disarms it, not even after a bounded halt: a deadline no
+    /// longer needed fires early, and what it interrupts arms its own again.
     fn arm(&self, deadline: Option<Instant>) {
+        if self.apic.has_tsc_deadline() {
+            if let Some(deadline) = deadline {
+                self.arm_if_earlier(deadline);
+            }
+            return;
+        }
         if self.armed().swap(armed(deadline), Ordering::Relaxed) == armed(deadline) {
             return;
         }
@@ -444,7 +470,13 @@ impl ProcessTimer for Devices {
         {
             return;
         }
-        self.arm(Some(deadline));
+        if !self.apic.has_tsc_deadline() {
+            self.arm(Some(deadline));
+            return;
+        }
+        self.armed().store(armed(Some(deadline)), Ordering::Relaxed);
+        self.apic
+            .arm_timer(self.clock.ticks_at(deadline.as_nanos()));
     }
 }
 

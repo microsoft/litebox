@@ -205,6 +205,8 @@ struct BrokerState {
 
 pub(crate) struct Runtime {
     busy: AtomicUsize,
+    /// See [`BrokerHandle::set_idle_waiter`].
+    idle_waiter: AtomicBool,
     threads: AtomicUsize,
     deadline: Arc<PublishedDeadline>,
     events: &'static dyn Events,
@@ -285,6 +287,7 @@ impl Broker {
             vsock,
             runtime: Arc::new(Runtime {
                 busy: AtomicUsize::new(0),
+                idle_waiter: AtomicBool::new(false),
                 threads: AtomicUsize::new(0),
                 deadline,
                 events: config.events,
@@ -442,6 +445,17 @@ impl BrokerHandle {
 
     pub fn is_idle(&self) -> bool {
         self.runtime.busy.load(Ordering::SeqCst) == 0
+    }
+
+    /// Whether the boot CPU waits for [`Self::is_idle`] (set before it checks):
+    /// then the end of broker work wakes it.
+    pub fn set_idle_waiter(&self, waiting: bool) {
+        self.runtime.idle_waiter.store(waiting, Ordering::SeqCst);
+    }
+
+    /// See [`Self::set_idle_waiter`].
+    pub fn has_idle_waiter(&self) -> bool {
+        self.runtime.idle_waiter.load(Ordering::SeqCst)
     }
 
     pub fn next_deadline(&self) -> Option<Instant> {
@@ -782,6 +796,18 @@ impl Association {
 
     pub fn set_stopped(&self, stopped: bool) {
         self.ring.inbox().set_stopped(stopped);
+    }
+
+    /// Whether the process has work that no step has polled since: shared as
+    /// its claim was released, or published without it (e.g., a thread
+    /// parked, or a call its association's thread ended from the queue). A
+    /// step clears it as it begins to poll, before it finishes parked runs.
+    pub fn set_unpolled(&self, unpolled: bool) {
+        self.ring.inbox().set_unpolled(unpolled);
+    }
+
+    pub fn is_unpolled(&self) -> bool {
+        self.ring.inbox().is_unpolled()
     }
 
     pub fn poll_wait(&self, wait: &Wait, alone: bool) -> WaitState {
