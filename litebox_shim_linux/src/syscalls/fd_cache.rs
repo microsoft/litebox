@@ -141,7 +141,7 @@ impl<P: ShimPlatform> FilesState<P> {
         let (revision, entries) = global
             .litebox
             .list_fds(pending_child, false)
-            .map_err(fd_errno)?;
+            .map_err(|error| fd_errno(error, Errno::ENOBUFS))?;
         let files = Self::new();
         let mutation = files.mutation();
         for entry in entries {
@@ -277,23 +277,35 @@ impl<P: ShimPlatform> Task<P> {
     }
 
     pub(super) fn fd_request(&self, operation: FdOperation) -> Result<FdResponse, Errno> {
+        self.fd_request_with_exhaustion_errno(operation, Errno::ENOBUFS)
+    }
+
+    fn fd_request_with_exhaustion_errno(
+        &self,
+        operation: FdOperation,
+        exhaustion_errno: Errno,
+    ) -> Result<FdResponse, Errno> {
         self.global
             .litebox
             .fd_request(FdRequest {
                 pending_child: self.pending_fd_child(),
                 operation,
             })
-            .map_err(fd_errno)
+            .map_err(|error| fd_errno(error, exhaustion_errno))
     }
 
     pub(super) fn create_fds(
         &self,
         object: FdCreate,
         cloexec: bool,
+        exhaustion_errno: Errno,
     ) -> Result<(FdInfo, Option<FdInfo>, Option<FdPeer>), Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
-        let response = self.fd_request(FdOperation::Create { object, cloexec })?;
+        let response = self.fd_request_with_exhaustion_errno(
+            FdOperation::Create { object, cloexec },
+            exhaustion_errno,
+        )?;
         self.cache_installed(&mutation, response)
     }
 
@@ -301,11 +313,15 @@ impl<P: ShimPlatform> Task<P> {
         &self,
         object: FdCreate,
         cloexec: bool,
+        exhaustion_errno: Errno,
         publish: impl FnOnce(u32, u32) -> Result<(), Errno>,
     ) -> Result<(u32, u32), Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
-        let response = self.fd_request(FdOperation::Create { object, cloexec })?;
+        let response = self.fd_request_with_exhaustion_errno(
+            FdOperation::Create { object, cloexec },
+            exhaustion_errno,
+        )?;
         let FdResponse::Installed {
             first,
             second: Some(second),
@@ -401,13 +417,13 @@ impl<P: ShimPlatform> Task<P> {
             .global
             .litebox
             .list_fds(self.pending_fd_child(), true)
-            .map_err(fd_errno)?;
+            .map_err(|error| fd_errno(error, Errno::ENOBUFS))?;
         self.finalize_closed(mutation.keep(&entries));
         Ok(())
     }
 }
 
-pub(crate) fn fd_errno(error: ErrorCode) -> Errno {
+pub(crate) fn fd_errno(error: ErrorCode, exhaustion_errno: Errno) -> Errno {
     match error {
         ErrorCode::UnknownObject | ErrorCode::InvalidRights => Errno::EBADF,
         ErrorCode::TooManyOpenFiles => Errno::EMFILE,
@@ -415,9 +431,7 @@ pub(crate) fn fd_errno(error: ErrorCode) -> Errno {
         ErrorCode::DescriptorBusy => Errno::EBUSY,
         ErrorCode::WouldBlock | ErrorCode::NonBlockingWouldBlock => Errno::EAGAIN,
         ErrorCode::OutOfMemory => Errno::ENOMEM,
-        // XXX: Only socket creation means ENOBUFS; pipe2 wants ENFILE, eventfd/timerfd ENOMEM,
-        // pidfd_open EAGAIN. Map per syscall.
-        ErrorCode::ResourceExhausted => Errno::ENOBUFS,
+        ErrorCode::ResourceExhausted => exhaustion_errno,
         ErrorCode::PolicyDenied => Errno::EACCES,
         ErrorCode::UnsupportedOperation => Errno::EOPNOTSUPP,
         _ => Errno::EIO,

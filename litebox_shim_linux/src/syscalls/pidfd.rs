@@ -88,6 +88,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     flags: status,
                 }),
                 true,
+                Errno::EAGAIN,
             )?
             .0
             .number)

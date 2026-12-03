@@ -461,7 +461,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::EAFNOSUPPORT);
             }
         };
-        self.create_fds(object, flags.contains(SockFlags::CLOEXEC))
+        self.create_fds(object, flags.contains(SockFlags::CLOEXEC), Errno::ENOBUFS)
             .map(|(fd, _, _)| fd.number)
             .map_err(|error| {
                 if matches!(domain, AddressFamily::VSOCK) && error == Errno::EOPNOTSUPP {
@@ -510,6 +510,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.create_fd_pair(
                     FdCreate::UnixPair(request),
                     flags.contains(SockFlags::CLOEXEC),
+                    Errno::ENOBUFS,
                     publish,
                 )
             }
@@ -707,7 +708,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
             };
             match result {
                 Err(ErrorCode::WouldBlock) => Err(TryOpError::TryAgain),
-                Err(error) => Err(TryOpError::Other(super::fd_cache::fd_errno(error))),
+                Err(error) => Err(TryOpError::Other(super::fd_cache::fd_errno(
+                    error,
+                    Errno::ENOBUFS,
+                ))),
                 Ok((FdResponse::SocketFailed(socket::SocketError::NotConnected), _))
                     if matches!(socket, AnyTypedFd::Inet(_)) =>
                 {

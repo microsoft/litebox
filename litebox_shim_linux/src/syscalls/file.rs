@@ -702,7 +702,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 mode & !self.get_umask(),
                 flags.contains(OFlags::CLOEXEC),
             )
-            .map_err(super::fd_cache::fd_errno)??;
+            .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
         Ok(self.cache_installed(&mutation, response)?.0.number)
     }
 
@@ -1381,10 +1381,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
 fn fd_io_errno(error: FdIoError) -> Errno {
     match error {
-        FdIoError::Broker(litebox_broker_protocol::error::ErrorCode::ResourceExhausted) => {
-            Errno::ENOMEM
-        }
-        FdIoError::Broker(error) => fd_errno(error),
+        FdIoError::Broker(error) => fd_errno(error, Errno::ENOMEM),
         FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
         FdIoError::Wait(WaitError::TimedOut) => Errno::ETIMEDOUT,
         FdIoError::Fault => Errno::EFAULT,
@@ -2457,7 +2454,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             atomic_write_size: 4096,
             flags: status_flags_change(OFlags::NONBLOCK, flags).1,
         });
-        self.create_fd_pair(object, flags.contains(OFlags::CLOEXEC), publish)
+        self.create_fd_pair(
+            object,
+            flags.contains(OFlags::CLOEXEC),
+            Errno::ENFILE,
+            publish,
+        )
     }
 
     pub fn sys_eventfd2(&self, initval: u32, flags: EfdFlags) -> Result<u32, Errno> {
@@ -2477,7 +2479,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             semaphore: flags.contains(EfdFlags::SEMAPHORE),
         };
         Ok(self
-            .create_fds(object, flags.contains(EfdFlags::CLOEXEC))?
+            .create_fds(object, flags.contains(EfdFlags::CLOEXEC), Errno::ENOMEM)?
             .0
             .number)
     }
@@ -2729,15 +2731,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.create_fds(
             FdCreate::Epoll,
             flags.contains(EpollCreateFlags::EPOLL_CLOEXEC),
+            Errno::ENOMEM,
         )
         .map(|(fd, _, _)| fd.number)
-        .map_err(|error| {
-            if error == Errno::ENOBUFS {
-                Errno::ENOMEM
-            } else {
-                error
-            }
-        })
     }
 
     /// Handle syscall `epoll_ctl`

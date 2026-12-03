@@ -37,7 +37,7 @@ impl<Platform: ShimPlatform> FilesState<Platform> {
                     Mode::empty(),
                     false,
                 )
-                .map_err(fd_errno)??;
+                .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
             let FdResponse::Installed {
                 first, revision, ..
             } = response
