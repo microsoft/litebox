@@ -1459,12 +1459,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.do_mkdir(lookup, Mode::from_u32_bits_truncate(mode))
     }
 
-    /// Handle syscall `mount` for a fresh tmpfs mount or a change of a mount's propagation type.
+    /// Handle syscall `mount` for a fresh tmpfs mount, a change of a mount's propagation type, or
+    /// a move of a mount onto `/`.
+    ///
+    /// Unlike Linux, a move takes absolute paths and only `/` as its target, fails as `sys_unshare`
+    /// does in a `vfork` child or with other threads, and fails with `EBUSY` in a mount namespace
+    /// other processes share, since it changes only the caller's view.
+    ///
+    /// `options` is whether the call passed file system options, which only a new mount uses.
     pub(crate) fn sys_mount(
         &self,
+        source: Option<&str>,
         target: &str,
         filesystemtype: Option<&str>,
         flags: usize,
+        options: bool,
     ) -> Result<(), Errno> {
         // No set-ID exec or device nodes exist, so NOSUID/NODEV already hold; atime flags are advisory.
         const ACCEPTED_FLAGS: usize = (1 << 1) // MS_NOSUID
@@ -1475,14 +1484,26 @@ impl<Platform: ShimPlatform> Task<Platform> {
             | (1 << 21) // MS_RELATIME
             | (1 << 24) // MS_STRICTATIME
             | (1 << 25); // MS_LAZYTIME
+        const MS_REMOUNT: usize = 1 << 5;
+        const MS_BIND: usize = 1 << 12;
+        const MS_MOVE: usize = 1 << 13;
         const MS_REC: usize = 1 << 14;
         const MS_SILENT: usize = 1 << 15;
         const MS_UNBINDABLE: usize = 1 << 17;
         const MS_PRIVATE: usize = 1 << 18;
         const MS_SLAVE: usize = 1 << 19;
         const MS_SHARED: usize = 1 << 20;
-        // Like Linux, a propagation flag, unless `MS_REMOUNT` or `MS_BIND` is also set (both
-        // unsupported, so rejected below), makes this a change of the target's propagation type,
+        const MS_NOUSER: usize = 1 << 31;
+        // Like Linux, before choosing the operation.
+        if flags & MS_NOUSER != 0 {
+            return Err(Errno::EINVAL);
+        }
+        // Linux gives remounts and binds precedence over the other operations.
+        if flags & (MS_REMOUNT | MS_BIND) != 0 {
+            log_unsupported!("mount flags {flags:#x}");
+            return Err(Errno::EINVAL);
+        }
+        // Like Linux, a propagation flag makes this a change of the target's propagation type,
         // which ignores the file system type.
         if flags & (MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHARED) != 0 {
             self.sys_stat(target)?;
@@ -1498,6 +1519,38 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
             };
         }
+        // Like Linux, a move ignores the file system type and other flags. Unlike Linux, it also
+        // changes the root, which is the mount view's, so no `chroot(".")` or `pivot_root` follows.
+        if flags & MS_MOVE != 0 {
+            self.sys_stat(target)?;
+            self.check_admin()?;
+            if self.vfork.borrow().is_some() {
+                log_unsupported!("moving a mount in a vfork child");
+                return Err(Errno::EINVAL);
+            }
+            if self.process().nr_threads() > 1 {
+                return Err(Errno::EINVAL);
+            }
+            let source = source
+                .filter(|source| !source.is_empty())
+                .ok_or(Errno::EINVAL)?;
+            // The broker identifies both endpoints by walking them from the root.
+            if !source.starts_with('/') || !target.starts_with('/') {
+                log_unsupported!("moving a mount by a relative path");
+                return Err(Errno::EINVAL);
+            }
+            return self
+                .global
+                .litebox
+                .move_mount(&self.fs_context(), source, target)
+                .map_err(|error| {
+                    if error == litebox_broker_protocol::fs::FileError::NotSupported {
+                        log_unsupported!("moving a mount onto a directory other than the root");
+                        return Errno::EINVAL;
+                    }
+                    mount_errno(error)
+                });
+        }
         if flags & !ACCEPTED_FLAGS != 0 {
             log_unsupported!("mount flags {flags:#x}");
             return Err(Errno::EINVAL);
@@ -1508,29 +1561,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
             log_unsupported!("mount filesystem {filesystemtype}");
             return Err(Errno::ENODEV);
         }
+        // XXX(jayb): tmpfs options (size=, mode=, ...) unsupported; Linux accepts them.
+        if options {
+            log_unsupported!("tmpfs mount options");
+            return Err(Errno::EINVAL);
+        }
         // Mounting is name-based, so a relative target is named from the cwd handle's current path.
         let target = self.absolute_name(target)?;
         let context = self.fs_context();
         self.global
             .litebox
             .mount_in_mem(&context, &target)
-            .map_err(|error| {
-                use litebox_broker_protocol::fs::FileError;
-                match error {
-                    FileError::NotOwner => Errno::EPERM,
-                    FileError::AccessNotAllowed
-                    | FileError::NoWritePermissions
-                    | FileError::NoSearchPermissions => Errno::EACCES,
-                    FileError::NoSuchFileOrDirectory | FileError::MissingComponent => Errno::ENOENT,
-                    FileError::NotDirectory | FileError::ComponentNotDirectory => Errno::ENOTDIR,
-                    FileError::InvalidPathname | FileError::InvalidArgument => Errno::EINVAL,
-                    FileError::TooManySymlinks => Errno::ELOOP,
-                    FileError::Busy => Errno::EBUSY,
-                    FileError::NoSpace => Errno::ENOSPC,
-                    FileError::NotSupported => Errno::EOPNOTSUPP,
-                    _ => Errno::EIO,
-                }
-            })
+            .map_err(mount_errno)
     }
 
     pub(crate) fn do_close(&self, raw_fd: usize) -> Result<(), Errno> {
@@ -2374,6 +2416,25 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_fchdir(&self, fd: i32) -> Result<(), Errno> {
         let dir = self.file_for_dirfd(fd)?;
         Ok(dir.fchdir(self.pending_cwd_child(), self.fs_context().acting_user())?)
+    }
+}
+
+/// The errno for a failed mount request.
+fn mount_errno(error: litebox_broker_protocol::fs::FileError) -> Errno {
+    use litebox_broker_protocol::fs::FileError;
+    match error {
+        FileError::NotOwner => Errno::EPERM,
+        FileError::AccessNotAllowed
+        | FileError::NoWritePermissions
+        | FileError::NoSearchPermissions => Errno::EACCES,
+        FileError::NoSuchFileOrDirectory | FileError::MissingComponent => Errno::ENOENT,
+        FileError::NotDirectory | FileError::ComponentNotDirectory => Errno::ENOTDIR,
+        FileError::InvalidPathname | FileError::InvalidArgument => Errno::EINVAL,
+        FileError::TooManySymlinks => Errno::ELOOP,
+        FileError::Busy => Errno::EBUSY,
+        FileError::NoSpace => Errno::ENOSPC,
+        FileError::NotSupported => Errno::EOPNOTSUPP,
+        _ => Errno::EIO,
     }
 }
 
@@ -3406,6 +3467,62 @@ mod tests {
     }
 
     #[test]
+    fn a_mount_moved_onto_the_root_becomes_the_root() {
+        use crate::syscalls::tests::{create_directory, init_platform};
+
+        const MS_MOVE: usize = 1 << 13;
+
+        let task = init_platform();
+        create_directory(&task, "/move_test");
+        task.sys_mount(None, "/move_test", Some("tmpfs"), 0, false)
+            .unwrap();
+        create_directory(&task, "/move_test/inner");
+        task.sys_chdir("/move_test/inner").unwrap();
+        let identity = |path| {
+            let status = task.sys_stat(path).unwrap();
+            (status.st_dev, status.st_ino)
+        };
+        let new_root = identity("/move_test");
+        for (source, target, errno) in [
+            (None, "/", Errno::EINVAL),
+            (Some("/missing"), "/", Errno::ENOENT),
+            (Some("/move_test/inner"), "/", Errno::EINVAL),
+            (Some("/move_test"), "/move_test/inner", Errno::EINVAL),
+            (Some("/move_test"), "/missing", Errno::ENOENT),
+            (Some(".."), "/", Errno::EINVAL),
+        ] {
+            assert_eq!(
+                task.sys_mount(source, target, None, MS_MOVE, false),
+                Err(errno),
+                "{source:?} onto {target}"
+            );
+        }
+
+        // Remounts, binds, and `MS_NOUSER` take precedence.
+        for flags in [MS_MOVE | 1 << 5, MS_MOVE | 1 << 12, MS_MOVE | 1 << 31] {
+            assert_eq!(
+                task.sys_mount(Some("/move_test"), "/", None, flags, false),
+                Err(Errno::EINVAL)
+            );
+        }
+        assert_eq!(identity("/move_test"), new_root);
+
+        // The endpoints are the directories the paths resolve to, and a move ignores options.
+        task.sys_mount(
+            Some("/move_test/inner/.."),
+            "/move_test/..",
+            None,
+            MS_MOVE,
+            true,
+        )
+        .unwrap();
+        for path in ["/", ".", "/..", "/inner/.."] {
+            assert_eq!(identity(path), new_root, "{path}");
+        }
+        assert_eq!(task.sys_stat("/move_test").unwrap_err(), Errno::ENOENT);
+    }
+
+    #[test]
     fn mount_tmpfs_preserves_open_files_and_rejects_unsupported_requests() {
         use crate::syscalls::tests::{create_directory, init_platform};
 
@@ -3426,43 +3543,47 @@ mod tests {
         let fd = i32::try_from(fd).unwrap();
         let old_dev = task.sys_stat("/mount_tmpfs_test").unwrap().st_dev;
         assert_eq!(
-            task.sys_mount("/missing_mount_target", Some("tmpfs"), 0),
+            task.sys_mount(None, "/missing_mount_target", Some("tmpfs"), 0, false),
             Err(Errno::ENOENT)
         );
         assert_eq!(
-            task.sys_mount("/mount_tmpfs_test/old", Some("tmpfs"), 0),
+            task.sys_mount(None, "/mount_tmpfs_test/old", Some("tmpfs"), 0, false),
             Err(Errno::ENOTDIR)
         );
         assert_eq!(
-            task.sys_mount("/mount_tmpfs_test", Some("proc"), 0),
+            task.sys_mount(None, "/mount_tmpfs_test", Some("proc"), 0, false),
             Err(Errno::ENODEV)
         );
         for flags in [1, 1 << 3, 1 << 5, 1 << 12, 1 << 13, usize::MAX] {
             assert_eq!(
-                task.sys_mount("/mount_tmpfs_test", Some("tmpfs"), flags),
+                task.sys_mount(None, "/mount_tmpfs_test", Some("tmpfs"), flags, false),
                 Err(Errno::EINVAL)
             );
         }
         assert_eq!(
-            task.sys_mount("/mount_tmpfs_test", None, 0),
+            task.sys_mount(None, "/mount_tmpfs_test", None, 0, false),
             Err(Errno::EINVAL)
         );
         // Propagation changes ignore the type, and only `MS_PRIVATE` and `MS_SLAVE`, both no-ops
         // for mounts that never propagate, are supported.
         assert_eq!(
-            task.sys_mount("/missing_mount_target", None, MS_PRIVATE),
+            task.sys_mount(None, "/missing_mount_target", None, MS_PRIVATE, false),
             Err(Errno::ENOENT)
         );
         for flags in [MS_REC | MS_PRIVATE, MS_SLAVE] {
-            task.sys_mount("/", None, flags).unwrap();
+            task.sys_mount(None, "/", None, flags, true).unwrap();
         }
+        assert_eq!(
+            task.sys_mount(None, "/mount_tmpfs_test", Some("tmpfs"), 0, true),
+            Err(Errno::EINVAL)
+        );
         for flags in [MS_SHARED, MS_PRIVATE | MS_SLAVE, MS_PRIVATE | 1] {
             assert_eq!(
-                task.sys_mount("/", Some("tmpfs"), flags),
+                task.sys_mount(None, "/", Some("tmpfs"), flags, false),
                 Err(Errno::EINVAL)
             );
         }
-        task.sys_mount("/mount_tmpfs_test", Some("tmpfs"), 0)
+        task.sys_mount(None, "/mount_tmpfs_test", Some("tmpfs"), 0, false)
             .unwrap();
         let status = task.sys_stat("/mount_tmpfs_test").unwrap();
         assert_ne!({ status.st_dev }, old_dev);
@@ -3474,7 +3595,7 @@ mod tests {
         task.sys_fstat(fd).unwrap();
         task.sys_close(fd).unwrap();
         assert_eq!(
-            task.sys_mount("/mount_tmpfs_test", Some("tmpfs"), 0),
+            task.sys_mount(None, "/mount_tmpfs_test", Some("tmpfs"), 0, false),
             Err(Errno::EBUSY)
         );
         let fd = task

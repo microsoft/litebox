@@ -370,6 +370,23 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             .map_err(|_| FileError::Io)?
     }
 
+    /// Move a mount, as Linux's `mount(source, target, NULL, MS_MOVE, NULL)`, by absolute paths.
+    pub fn move_mount(
+        &self,
+        context: &Context,
+        source: &str,
+        target: &str,
+    ) -> Result<(), FileError> {
+        let broker = self.broker_control().ok_or(FileError::Io)?;
+        // Validation only.
+        for path in [source, target] {
+            Self::path_anchor(&broker, DirectoryAnchor::None, path)?;
+        }
+        broker
+            .move_mount(source, target, context.acting_user())
+            .map_err(|_| FileError::Io)?
+    }
+
     /// Remove a directory. See [`Self::open_file`] for the rules on `dir`.
     pub fn rmdir_file<'a>(
         &self,

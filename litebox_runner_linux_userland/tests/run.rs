@@ -308,6 +308,24 @@ fn unshare_copies_the_mount_view() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_moved_onto_the_root_hides_the_old_root() {
+    let target = common::compile("./tests/mount_move_root.c", "mount_move_root", true, false);
+    for (name, uid) in [
+        ("mount_move_root", 0),
+        ("mount_move_root_unprivileged", 1000),
+    ] {
+        let mut runner = Runner::new(&target, name);
+        runner.allow_process_duplication().guest_uid(uid).arg(name);
+        let output = String::from_utf8(runner.output()).unwrap();
+        assert!(
+            output.lines().any(|line| line == "mount move root ok"),
+            "{output}"
+        );
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/c_tests.rs"));
 
 /// The program that C tests of the `with_exec_child` kind execute.

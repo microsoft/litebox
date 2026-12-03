@@ -672,6 +672,13 @@ pub(crate) trait BrokerControl: SegmentControl {
         user: FileUser,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
+    fn move_mount(
+        &self,
+        source: &str,
+        target: &str,
+        user: FileUser,
+    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
+
     fn rmdir_file(
         &self,
         dir: PathAnchor,
@@ -2115,6 +2122,21 @@ where
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| local.mount_in_mem(lease.sequence(), path, user))
+    }
+
+    fn move_mount(
+        &self,
+        source: &str,
+        target: &str,
+        user: FileUser,
+    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
+        let length = source
+            .len()
+            .checked_add(target.len())
+            .filter(|&length| length <= SHARED_BUFFER_SLOT_SIZE as usize)
+            .ok_or(BrokerControlError::Broker(ErrorCode::ResourceExhausted))?;
+        let lease = self.acquire_shared_buffer(length)?;
+        self.request(|local| local.move_mount(lease.sequence(), source, target, user))
     }
 
     fn rmdir_file(

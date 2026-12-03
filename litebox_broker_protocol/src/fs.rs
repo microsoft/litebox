@@ -871,6 +871,20 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// Moves a mount, as Linux's `mount(source, target, NULL, MS_MOVE, NULL)`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MoveMountFileRequest {
+        /// Shared-buffer region containing the absolute source UTF-8 path followed by the
+        /// absolute target path.
+        pub paths: SharedBufferSequence,
+        /// Length of the source path at the start of `paths`.
+        pub source_path_length: u32,
+        /// Caller identity for permission checks.
+        pub user: FileUser,
+    }
+}
+
+wire_struct! {
     /// Removes a directory by path.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct RmdirFileRequest {

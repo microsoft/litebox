@@ -14,11 +14,12 @@ use crate::fs::{
     FileSeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps,
     FileType, FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
     LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest, MountFileRequest,
-    OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetFileTimes,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest,
-    TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, PipeRequest, PipeResponse,
@@ -480,6 +481,11 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::File(FileRequest::Mount(MountFileRequest {
             path: sequence(14, 9),
             user: FileUser { user: 2, group: 3 },
+        })),
+        BrokerOperation::File(FileRequest::MoveMount(MoveMountFileRequest {
+            paths: sequence(14, 9),
+            source_path_length: 5,
+            user: FileUser::ROOT,
         })),
         BrokerOperation::File(FileRequest::Chdir {
             pending_child: Some(ProcessId(77)),
@@ -1519,6 +1525,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::Unlink),
         BrokerResult::File(FileResponse::Mkdir),
         BrokerResult::File(FileResponse::Mount),
+        BrokerResult::File(FileResponse::MoveMount),
         BrokerResult::File(FileResponse::Chdir),
         BrokerResult::File(FileResponse::GetCwd(FilePathResponse { length: 1 })),
         BrokerResult::File(FileResponse::Rmdir),
