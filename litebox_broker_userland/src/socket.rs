@@ -54,6 +54,16 @@
 //! memory is open; for a wildcard listener, that holds the port at every host
 //! address. A socket bound at a port the guest named keeps that port until it
 //! closes, as a native socket does.
+//!
+//! Each guest UDP socket, too, has a host socket of its own, bound where the
+//! guest asks. A guest datagram sent to an address where guest sockets would
+//! receive it stays in memory: it is queued in the inbox of the guest socket
+//! that the host would pick among them. Because it never reaches the host, a
+//! host program's socket bound at the same address, as `SO_REUSEADDR`
+//! allows, never receives it, even where the host would pick that socket.
+//! Any other datagram goes out through the sender's host socket where policy
+//! permits its destination, or where the socket replies to a sender it
+//! accepted.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -161,12 +171,22 @@ impl UserlandSocketProvider {
     /// Starts a provider that addresses guest sockets as `addressing` says. Otherwise, it starts as
     /// [`Self::with_publishing`] does.
     ///
-    /// With [`SocketAddressing::Host`], guest TCP sockets bind, listen, and connect through host
-    /// sockets, at the host's own addresses and ports. The guest sees the network as if the broker
-    /// ran in a network namespace of the guest's own: the host's addresses, loopback included, are
-    /// the guest's. This mode needs a host that can disconnect a socket in place, and fails on any
-    /// other. `publishing` may then set only `tcp_sources`: the networks whose host clients the
-    /// guest's TCP listeners admit, by the clients' own addresses.
+    /// With [`SocketAddressing::Host`], guest TCP and UDP sockets bind, listen, and connect through
+    /// host sockets, at the host's own addresses and ports. The guest sees the network as if the
+    /// broker ran in a network namespace of the guest's own: the host's addresses, loopback
+    /// included, are the guest's. This mode needs a host that can disconnect a socket in place, and
+    /// fails on any other. `publishing` may then set only `tcp_sources` and `udp_sources`: the
+    /// networks whose host clients the guest's TCP listeners admit, and whose host datagrams the
+    /// guest's UDP sockets accept, by the senders' own addresses. An unconnected UDP socket also
+    /// accepts datagrams from destinations it sent to through its host socket. A connected one
+    /// accepts only its peer's, as on the host. If policy lets it send to the peer, it accepts them
+    /// from the connect on, before it sends anything.
+    ///
+    /// Datagrams that one of the guest's UDP sockets would receive stay in memory. Several of these
+    /// sockets can share an address if each sets `SO_REUSEADDR`, as on the host. A datagram sent
+    /// in memory then goes to the one the host would pick among them: one connected to the sender,
+    /// or else the newest that is not connected to another peer. These datagrams never reach the
+    /// host, so a host program's socket at the same address never receives them.
     ///
     /// Connections to guest listeners at one of the host's own addresses stay in memory, even if
     /// the host's routing would send a native connection elsewhere. Their ports stay taken on the
@@ -192,13 +212,10 @@ impl UserlandSocketProvider {
                     "this host does not support host addressing",
                 ));
             }
-            if !publishing.rules.is_empty()
-                || publishing.listener_ip.is_some()
-                || !publishing.udp_sources.is_empty()
-            {
+            if !publishing.rules.is_empty() || publishing.listener_ip.is_some() {
                 return Err(Error::new(
                     ErrorKind::InvalidInput,
-                    "host addressing publishes no ports and admits no UDP senders",
+                    "host addressing publishes no ports",
                 ));
             }
         }
@@ -266,6 +283,8 @@ struct ProviderCore {
     /// by the clients' own addresses.
     tcp_sources: Vec<Ipv4Cidr>,
     /// The networks whose senders published and mirrored UDP ports admit, as the guest sees them.
+    /// With [`SocketAddressing::Host`], the networks whose senders the guest's UDP sockets accept,
+    /// by the senders' own addresses.
     udp_sources: Vec<Ipv4Cidr>,
     /// Ports that failed to be mirrored, each reported once.
     unmirrored: Mutex<HashSet<(Protocol, u16)>>,
@@ -451,7 +470,7 @@ fn token_set(capacity: usize) -> IoResult<HashSet<u64>> {
 }
 
 impl ProviderCore {
-    /// Whether guest TCP sockets bind, listen, and connect through host sockets, at the host's own
+    /// Whether guest sockets bind, listen, and connect through host sockets, at the host's own
     /// addresses and ports ([`SocketAddressing::Host`]).
     fn host_addressed(&self) -> bool {
         self.addressing == SocketAddressing::Host
@@ -1053,7 +1072,7 @@ impl PlatformSocket for UserlandSocket {
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         self.call(|socket| {
             Ok(match socket.kind() {
-                SocketKind::Udp => socket.connect_udp_socket(address),
+                SocketKind::Udp => socket.connect_udp_socket(address, egress),
                 SocketKind::Tcp => {
                     socket.connect_tcp_destination(address, guest_source_lease, egress)
                 }
@@ -1077,9 +1096,10 @@ impl PlatformSocket for UserlandSocket {
         data: &dyn WriteBuffer,
         _flags: SendFlags,
         destination: Option<SocketAddrV4>,
+        egress: SocketEgressVerdict,
     ) -> BrokerResult<SocketOutcome<usize>> {
         send_from(data, |data| {
-            self.call(|socket| socket.send_to_socket(data, destination))
+            self.call(|socket| socket.send_to_socket(data, destination, egress))
         })
     }
 
@@ -1144,12 +1164,18 @@ impl PlatformSocket for UserlandSocket {
         self.call(|socket| socket.shutdown_socket(mode))
     }
 
-    fn set_tcp_option(&self, value: SocketOptionValue) -> BrokerResult<()> {
-        self.call(|socket| socket.set_tcp_socket_option(value))
+    fn set_transport_option(&self, value: SocketOptionValue) -> BrokerResult<()> {
+        self.call(|socket| match socket.kind() {
+            SocketKind::Tcp => socket.set_tcp_socket_option(value),
+            SocketKind::Udp => socket.set_udp_socket_option(value),
+        })
     }
 
-    fn get_tcp_option(&self, name: SocketOptionName) -> BrokerResult<SocketOptionValue> {
-        self.call(|socket| socket.get_tcp_socket_option(name))
+    fn get_transport_option(&self, name: SocketOptionName) -> BrokerResult<SocketOptionValue> {
+        self.call(|socket| match socket.kind() {
+            SocketKind::Tcp => socket.get_tcp_socket_option(name),
+            SocketKind::Udp => socket.get_udp_socket_option(name),
+        })
     }
 
     fn status(&self) -> BrokerResult<PlatformSocketStatus> {
@@ -1162,24 +1188,6 @@ impl PlatformSocket for UserlandSocket {
 
     fn readiness(&self) -> ReadinessFlags {
         self.inbox.readiness()
-    }
-
-    fn send_reply_to(
-        &self,
-        data: &dyn WriteBuffer,
-        _flags: SendFlags,
-        destination: SocketAddrV4,
-    ) -> BrokerResult<SocketOutcome<usize>> {
-        send_from(data, |data| {
-            self.call(|socket| {
-                // Under the socket's lock, so the endpoint that took the sender's datagram sends.
-                let inbound = socket.udp_state()?.inbound();
-                if inbound.is_none_or(|peers| peers.sent_to(destination).is_none()) {
-                    return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
-                }
-                socket.send_to_socket(data, Some(destination))
-            })
-        })
     }
 }
 
@@ -1341,7 +1349,7 @@ impl<'a> SocketEntry<'a> {
     }
 
     /// Binds the socket as `request` asks: at the address core reserved for it, or, for a
-    /// host-addressed TCP socket, through a host socket of its own at the requested address.
+    /// host-addressed socket, through a host socket of its own at the requested address.
     fn bind_socket(
         &mut self,
         request: SocketBindRequest,
@@ -1350,10 +1358,11 @@ impl<'a> SocketEntry<'a> {
         let already_bound = self.guest_local_address.is_some();
         let binding = match request {
             SocketBindRequest::Isolated(binding) if !self.core().host_addressed() => binding,
-            SocketBindRequest::Host(request)
-                if self.core().host_addressed() && kind == SocketKind::Tcp =>
-            {
-                return self.bind_host_addressed_tcp(request.address());
+            SocketBindRequest::Host(request) if self.core().host_addressed() => {
+                return match kind {
+                    SocketKind::Tcp => self.bind_host_addressed_tcp(request.address()),
+                    SocketKind::Udp => self.bind_host_addressed_udp(request.address()),
+                };
             }
             _ => return Err(BrokerError::Internal),
         };
@@ -1371,11 +1380,27 @@ impl<'a> SocketEntry<'a> {
         self.bind_tcp_socket(binding, already_bound)
     }
 
+    /// Sends a datagram to `destination`, or to the connected peer if `None`.
+    ///
+    /// Without host addressing, [`SocketEgressVerdict::ServedOnly`] means the socket may only
+    /// reply: the destination must be a sender that its published endpoint recorded.
     fn send_to_socket(
         &mut self,
         data: RawParts<'_>,
         destination: Option<SocketAddrV4>,
+        egress: SocketEgressVerdict,
     ) -> BrokerResult<SocketOutcome<usize>> {
+        let host_addressed = self.core().host_addressed();
+        if !host_addressed && egress == SocketEgressVerdict::ServedOnly {
+            // Check under the socket's lock, so the reply leaves through the endpoint that
+            // received the sender's datagram.
+            let inbound = self.udp_state()?.inbound();
+            if destination.is_none_or(|destination| {
+                inbound.is_none_or(|peers| peers.sent_to(destination).is_none())
+            }) {
+                return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+            }
+        }
         if self.kind() != SocketKind::Udp || data.len() > MAX_UDP_DATAGRAM_SIZE as usize {
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         }
@@ -1384,6 +1409,9 @@ impl<'a> SocketEntry<'a> {
         }
         if self.write_shutdown {
             return Ok(SocketOutcome::Failed(SocketError::Shutdown));
+        }
+        if host_addressed {
+            return self.send_host_addressed_udp(data, destination, egress);
         }
         let connected_peer = self.udp_state()?.peer;
         let (peer, authorize_external_reply) = match destination {
@@ -1418,8 +1446,8 @@ impl<'a> SocketEntry<'a> {
             _ => return Err(BrokerError::UnsupportedOperation),
         };
         if shut_read {
-            let peer = self.udp_state()?.peer;
-            self.filter_udp_receive_queue(peer, true);
+            let peer = self.udp_state()?.connected_peer();
+            self.reset_udp_receive_queue(peer, true);
         }
         self.read_shutdown |= shut_read;
         self.write_shutdown |= shut_write;
@@ -1447,6 +1475,13 @@ impl<'a> SocketEntry<'a> {
         if self.read_shutdown {
             return Ok(ReceiveFromOutcome::Failed(SocketError::Shutdown));
         }
+        // A host socket reports a pending error before any queued datagram, so report it before
+        // any in-memory datagram too. A datagram that an earlier peek returned stays queued.
+        if self.core().host_addressed()
+            && let Some(error) = self.take_host_udp_endpoint_error()?
+        {
+            return Ok(ReceiveFromOutcome::Failed(error));
+        }
         let pinned = self.udp_state()?.peeked_origin;
         let next = self.udp_state()?.next_receive_origin;
         let first = pinned.unwrap_or(next);
@@ -1462,7 +1497,9 @@ impl<'a> SocketEntry<'a> {
             if let Some(outcome) = outcome {
                 return Ok(outcome);
             }
-            if pinned.is_some() {
+            // A peeked datagram that is still queued must come next; one that was discarded no
+            // longer holds back the other queue.
+            if self.udp_state()?.peeked_origin.is_some() {
                 break;
             }
         }
@@ -1710,6 +1747,15 @@ fn host_addressed_error_from_errno(error: Errno) -> BrokerResult<SocketError> {
         Ok(SocketError::PolicyDenied)
     } else {
         socket_operation_error_from_errno(error)
+    }
+}
+
+/// Converts the error of a host call that fails before a host-addressed connect starts into the
+/// connect's failure. Such a failure leaves the socket as it was.
+fn rejected_from_errno(error: Errno) -> PlatformConnectError {
+    match host_addressed_error_from_errno(error) {
+        Ok(error) => PlatformConnectError::Rejected(error),
+        Err(error) => PlatformConnectError::PeerUnchanged(error),
     }
 }
 

@@ -190,7 +190,8 @@ impl HostSocket for Socket {
     }
 
     /// Linux's `SO_REUSEADDR` lets sockets share an address only if all of them set it and none
-    /// listens, so the guest's setting applies as is.
+    /// listens, so the guest's setting applies as is. Without `CAP_NET_BIND_SERVICE`, a bind at a
+    /// port below `ip_unprivileged_port_start` fails with `EACCES`, a denial.
     ///
     /// The host's bind runs first, so that its error is the one reported. If it accepts an address
     /// the host does not own, such as a directed broadcast address or one that `ip_nonlocal_bind`
@@ -223,6 +224,7 @@ impl HostSocket for Socket {
         shutdown(&self.0, how).map_err(Errno)
     }
 
+    /// A `connect` to `AF_UNSPEC` disconnects the socket in place.
     fn disconnect(&self) -> Result<(), Errno> {
         loop {
             match connect_unspec(&self.0) {
@@ -323,6 +325,7 @@ impl HostSocket for Socket {
         receive_parts(&self.0, RawParts::EMPTY, RecvFlags::empty()).map(drop)
     }
 
+    /// `FIONREAD` stops at the urgent mark, as a receive does.
     fn queued_bytes(&self) -> Result<usize, Errno> {
         usize::try_from(ioctl_fionread(&self.0).map_err(Errno)?)
             .map_err(|_| Errno(RustixErrno::OVERFLOW))
@@ -412,6 +415,8 @@ impl HostSocket for Socket {
         sockopt::set_socket_linger(&self.0, Some(Duration::ZERO)).map_err(Errno)
     }
 
+    /// Some kernels still let a sharing TCP bind take a port if every socket there shared it when
+    /// it bound, even after one of them stopped sharing it.
     fn set_reuse_address(&self, value: bool) -> Result<(), Errno> {
         sockopt::set_socket_reuseaddr(&self.0, value).map_err(Errno)
     }

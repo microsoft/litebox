@@ -7,6 +7,15 @@
 //! guest sockets is routed by address and queued directly in the receiver's
 //! inbox. A socket stages a native endpoint only for external destinations;
 //! [`UdpPorts`] keeps those endpoints distinct from external hosts.
+//!
+//! With [`SocketAddressing::Host`], each guest socket's native endpoint is a
+//! host socket of its own, bound where the guest asks, and `topology` lists
+//! the socket at that host address. A datagram that one of these sockets
+//! would receive is queued in the inbox of the one that the host would pick
+//! among them, and never reaches the host. Any other datagram goes out
+//! through the sender's host socket if destination policy permits it or the
+//! sender may reply to the destination. Otherwise, one to the host's own
+//! addresses is dropped, and policy denies any other.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -15,13 +24,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use litebox_broker_core::socket::{
-    GUEST_IPV4_ADDRESS, GuestSocketBinding, PlatformConnectError, host_socket_destination,
-    is_internal_socket_address, normalize_socket_destination,
+    GUEST_IPV4_ADDRESS, GuestSocketBinding, PlatformConnectError, SocketAddressing,
+    SocketEgressVerdict, host_socket_destination, is_internal_socket_address,
+    normalize_socket_destination,
 };
 use litebox_broker_core::{BrokerError, ProcessKey, Result as BrokerResult};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::socket::{
-    MAX_UDP_DATAGRAM_SIZE, ReceiveFromFlags, SocketConnectionStatus, SocketError, SocketOutcome,
+    MAX_UDP_DATAGRAM_SIZE, ReceiveFromFlags, SocketConnectionStatus, SocketError, SocketOptionName,
+    SocketOptionValue, SocketOutcome,
 };
 #[cfg(test)]
 use litebox_platform::buffer::RawBytes;
@@ -34,9 +45,10 @@ use super::host::{
 };
 use super::{
     PlatformSocketStatus, ProviderCore, ReceiveFromOutcome, SocketEntry, SocketInbox, Topology,
-    broker_error_from_errno, guest_visible_client, local_socket_address, lock,
-    poller_error_from_errno, read_lock, republish_own_readiness, set_own_readiness,
-    socket_error_from_errno, socket_operation_error_from_errno, write_lock, zeroed_vec,
+    broker_error_from_errno, guest_visible_client, host_addressed_error_from_errno,
+    local_socket_address, lock, poller_error_from_errno, read_lock, rejected_from_errno,
+    republish_own_readiness, set_own_readiness, socket_error_from_errno,
+    socket_operation_error_from_errno, write_lock, zeroed_vec,
 };
 use crate::publish::Protocol;
 
@@ -52,12 +64,19 @@ const UDP_NATIVE_RECEIVE_BUFFER_REQUEST: usize = 64 * 1024;
 pub(super) const MAX_UDP_NATIVE_RECEIVE_BUFFER: usize = UDP_NATIVE_RECEIVE_BUFFER_REQUEST * 2;
 pub(super) const UDP_EVENT_TOKEN_FLAG: u64 = 1 << 63;
 const MAX_UDP_INBOUND_PEERS: usize = 1024;
+/// How many receivers an in-memory datagram from a host-addressed socket tries. It tries another
+/// when the one picked closed or connected to another peer before the datagram reached it.
+const MAX_UDP_HOST_DELIVERY_ATTEMPTS: usize = 4;
 
 /// Guest UDP bindings and external peer accounting shared between sockets.
 #[derive(Default)]
 pub(super) struct UdpTopology {
     wildcard: HashMap<u16, UdpBinding>,
     exact: HashMap<SocketAddrV4, UdpBinding>,
+    /// With host addressing, the provider's sockets, keyed by the host address each is bound at
+    /// (wildcard addresses included). Sockets that share an address are listed oldest first;
+    /// [`Self::host_receiver`] prefers the newest among equals.
+    host_bound: HashMap<SocketAddrV4, Vec<HostUdpBinding>>,
     external_peer_count: usize,
     /// External reply peers on host-local addresses, also counted in
     /// `external_peer_count`.
@@ -72,6 +91,26 @@ pub(super) struct UdpBinding {
     inbox: Arc<SocketInbox>,
     /// UDP queue accounting of the socket's process.
     counters: Arc<ProcessCounters>,
+}
+
+/// What other sockets need to deliver to a host-addressed socket at the host address it is bound
+/// at.
+pub(super) struct HostUdpBinding {
+    socket_id: u64,
+    inbox: Arc<SocketInbox>,
+    /// UDP queue accounting of the socket's process.
+    counters: Arc<ProcessCounters>,
+}
+
+/// Which of the provider's host-addressed sockets receives a datagram.
+enum HostUdpReceiver<'a> {
+    Bound(&'a HostUdpBinding),
+    /// None of them; the host's routes decide where the datagram goes.
+    Unbound,
+    /// The answer depends on whether the destination is one of the host's own addresses.
+    OwnershipUnknown,
+    /// The answer may depend on the datagram's source.
+    SourceUnknown,
 }
 
 impl UdpTopology {
@@ -133,6 +172,121 @@ impl UdpTopology {
                 .iter()
                 .find_map(|(address, binding)| (address.port() == port).then_some(binding))
         })
+    }
+
+    /// Lists a host-addressed socket at `address` as the newest of the sockets bound there.
+    fn insert_host_binding(
+        &mut self,
+        address: SocketAddrV4,
+        binding: HostUdpBinding,
+    ) -> BrokerResult<()> {
+        self.host_bound
+            .try_reserve(1)
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        let bindings = self.host_bound.entry(address).or_default();
+        if bindings.try_reserve(1).is_err() {
+            if bindings.is_empty() {
+                self.host_bound.remove(&address);
+            }
+            return Err(BrokerError::OutOfMemory);
+        }
+        bindings.push(binding);
+        Ok(())
+    }
+
+    fn remove_host_binding(&mut self, address: SocketAddrV4, socket_id: u64) {
+        let Some(bindings) = self.host_bound.get_mut(&address) else {
+            return;
+        };
+        bindings.retain(|binding| binding.socket_id != socket_id);
+        if bindings.is_empty() {
+            self.host_bound.remove(&address);
+        }
+    }
+
+    /// Moves a host-addressed socket's listing from `from` to `to`, as the newest there. The host
+    /// does the same when a connect fixes a socket's local address.
+    fn move_host_binding(
+        &mut self,
+        from: SocketAddrV4,
+        to: SocketAddrV4,
+        socket_id: u64,
+    ) -> BrokerResult<()> {
+        let binding = self
+            .host_bound
+            .get(&from)
+            .and_then(|bindings| {
+                bindings
+                    .iter()
+                    .find(|binding| binding.socket_id == socket_id)
+            })
+            .map(|binding| HostUdpBinding {
+                socket_id,
+                inbox: Arc::clone(&binding.inbox),
+                counters: Arc::clone(&binding.counters),
+            })
+            .ok_or(BrokerError::Internal)?;
+        self.insert_host_binding(to, binding)?;
+        self.remove_host_binding(from, socket_id);
+        Ok(())
+    }
+
+    /// Finds the host-addressed socket that receives a datagram from `source` to `destination`,
+    /// choosing as the host does among sockets without `SO_REUSEPORT`.
+    ///
+    /// The host first looks at the sockets bound at `destination`. If none of them takes the
+    /// datagram and `destination` is one of the host's own addresses, it then looks at those bound
+    /// at the wildcard address with the same port. Within each group:
+    ///
+    /// - A closed socket, or one connected to a peer other than `source`, is skipped.
+    /// - A socket connected to `source` beats an unconnected one.
+    /// - Among equals, the most recently bound wins. Linux 6.13 and later instead pick the most
+    ///   recently connected of several sockets connected to `source`.
+    ///
+    /// `owns_destination` says whether `destination` is one of the host's own addresses, and
+    /// `source` is the datagram's source; `None` means not yet known.
+    ///
+    /// This locks the candidates' inboxes, one at a time.
+    fn host_receiver(
+        &self,
+        destination: SocketAddrV4,
+        owns_destination: Option<bool>,
+        source: Option<SocketAddrV4>,
+    ) -> HostUdpReceiver<'_> {
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, destination.port());
+        for (address, needs_ownership) in [(destination, false), (wildcard, true)] {
+            let Some(bindings) = self.host_bound.get(&address) else {
+                continue;
+            };
+            if needs_ownership {
+                match owns_destination {
+                    Some(true) => {}
+                    Some(false) => break,
+                    None => return HostUdpReceiver::OwnershipUnknown,
+                }
+            }
+            let Some(source) = source else {
+                return HostUdpReceiver::SourceUnknown;
+            };
+            let mut unconnected = None;
+            for binding in bindings.iter().rev() {
+                let inbox = binding.inbox.lock();
+                match inbox.udp.peer {
+                    _ if inbox.closed => {}
+                    None => {
+                        unconnected.get_or_insert(binding);
+                    }
+                    Some(peer) if peer == UdpPeer::Internal(source) => {
+                        return HostUdpReceiver::Bound(binding);
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(binding) = unconnected {
+                return HostUdpReceiver::Bound(binding);
+            }
+        }
+        HostUdpReceiver::Unbound
     }
 }
 
@@ -445,6 +599,48 @@ impl UdpInbox {
         core::mem::take(&mut self.queue)
     }
 
+    /// Empties the queue and from now on accepts deliveries only from `peer`, if set, or none after
+    /// a read shutdown. Returns the emptied datagrams, which the caller drops once it releases the
+    /// inbox.
+    fn reset(&mut self, peer: Option<UdpPeer>, read_shutdown: bool) -> VecDeque<InternalDatagram> {
+        self.peer = peer;
+        self.read_shutdown = read_shutdown;
+        self.take_queue()
+    }
+
+    /// Resets the inbox to accept only `peer`'s datagrams, as [`Self::reset`] does, but keeps
+    /// those already queued from `peer`, as a connecting host socket keeps the peer's datagrams.
+    /// Returns the other datagrams, which the caller drops once it releases the inbox. If memory
+    /// runs out, it drops the peer's datagrams too, as UDP may lose any datagram.
+    fn reset_keeping_peer(
+        &mut self,
+        peer: SocketAddrV4,
+        read_shutdown: bool,
+    ) -> VecDeque<InternalDatagram> {
+        let mut queue = self.reset(Some(UdpPeer::Internal(peer)), read_shutdown);
+        let from_peer = |datagram: &InternalDatagram| datagram.source_address == peer;
+        let kept = queue.iter().filter(|datagram| from_peer(datagram)).count();
+        if read_shutdown
+            || kept == 0
+            || self.queue.try_reserve(kept).is_err()
+            || self.by_source.try_reserve(kept).is_err()
+        {
+            return queue;
+        }
+        // Rotating the queue once keeps both groups in order without allocating.
+        for _ in 0..queue.len() {
+            let Some(datagram) = queue.pop_front() else {
+                break;
+            };
+            if from_peer(&datagram) {
+                self.push(datagram);
+            } else {
+                queue.push_back(datagram);
+            }
+        }
+        queue
+    }
+
     fn accepts_from(&self, source_address: SocketAddrV4) -> bool {
         self.peer
             .is_none_or(|peer| peer == UdpPeer::Internal(source_address))
@@ -509,7 +705,8 @@ impl UdpInbox {
 pub(super) struct UdpSocketState {
     /// The socket's guest binding, once bound.
     binding: Option<GuestSocketBinding>,
-    /// A connected peer; an external one holds a reference in `udp_ports`.
+    /// An isolated socket's connected peer. An `External` peer holds a reference in `udp_ports`.
+    /// A host-addressed socket keeps its peer in `host_peer` instead.
     pub(super) peer: Option<UdpPeer>,
     pub(super) peeked_origin: Option<UdpReceiveOrigin>,
     pub(super) next_receive_origin: UdpReceiveOrigin,
@@ -520,6 +717,32 @@ pub(super) struct UdpSocketState {
     /// The error a send to an unreachable internal peer leaves, which the
     /// next call reports before any of the native endpoint's.
     pending_error: Option<SocketError>,
+    /// A host-addressed socket's `SO_REUSEADDR` setting, applied to its host socket at bind and
+    /// on every change.
+    reuse_address: bool,
+    /// Where a host-addressed socket's native endpoint, its own host socket, is bound; `topology`
+    /// lists the socket under this address.
+    host_local_address: Option<SocketAddrV4>,
+    /// A host-addressed socket's connected peer, as the connect resolved it.
+    host_peer: Option<HostUdpPeer>,
+}
+
+/// A host-addressed socket's connected peer, with what the connect looked up about it, which
+/// later sends to the peer reuse.
+#[derive(Clone, Copy)]
+struct HostUdpPeer {
+    address: SocketAddrV4,
+    /// Whether the peer is one of the host's own addresses.
+    owned: bool,
+    /// The source IP of in-memory datagrams to the peer: the local IP that the host's connect
+    /// fixed, or the peer's own IP if it fixed none.
+    source: Ipv4Addr,
+    /// Whether datagrams to the peer go through the host when none of the provider's sockets
+    /// receives them: policy permits the peer, or the socket may reply to it.
+    reaches_host: bool,
+    /// Whether a send to the peer has gone through the host. The socket then accepts the peer's
+    /// replies, as an unconnected socket would. Unlike `reaches_host`, this permits no send.
+    sent_through_host: bool,
 }
 
 /// An external peer that an unconnected socket accepts replies from.
@@ -547,23 +770,41 @@ impl Default for UdpSocketState {
             native_endpoint: None,
             external_peers: HashMap::new(),
             pending_error: None,
+            reuse_address: false,
+            host_local_address: None,
+            host_peer: None,
         }
     }
 }
 
 impl UdpSocketState {
-    /// The inbound peers of the socket's endpoint, if it is published.
+    /// The inbound peers of the socket's endpoint, if it accepts every admitted sender: if it is
+    /// published, or the socket is host-addressed.
     pub(super) fn inbound(&self) -> Option<&InboundPeers> {
         self.native_endpoint.as_ref()?.inbound.as_ref()
     }
+
+    /// The connected peer, if any. A host-addressed socket's peer is `Internal`, as its inbox
+    /// takes only in-memory datagrams; its connected host socket filters the host's itself.
+    pub(super) fn connected_peer(&self) -> Option<UdpPeer> {
+        self.peer
+            .or_else(|| self.host_peer.map(|peer| UdpPeer::Internal(peer.address)))
+    }
 }
 
-/// A published endpoint's guest port and host IP, and its senders by guest-visible address with
-/// when each was last seen and the host address it sent to, unspecified if unknown.
+/// An endpoint's senders by guest-visible address, with when each was last seen and the host
+/// address it sent to, unspecified if unknown. Only a published endpoint, which also keeps its
+/// port, learns the host addresses.
 pub(super) struct InboundPeers {
+    published: Option<PublishedUdpPort>,
+    seen: HashMap<SocketAddrV4, (Instant, Ipv4Addr)>,
+}
+
+/// A published endpoint's guest port and host IP.
+#[derive(Clone, Copy)]
+struct PublishedUdpPort {
     guest_port: u16,
     host_ip: Ipv4Addr,
-    seen: HashMap<SocketAddrV4, (Instant, Ipv4Addr)>,
 }
 
 impl InboundPeers {
@@ -635,7 +876,8 @@ pub(super) struct UdpNativeEndpoint {
     pub(super) readable: bool,
     write_blocked: bool,
     error: UdpNativeErrorState,
-    /// Set if the endpoint is a published port's, which accepts every admitted sender.
+    /// Set if the endpoint accepts every admitted sender: if it is a published port's, or a
+    /// host-addressed socket's own.
     inbound: Option<InboundPeers>,
 }
 
@@ -749,8 +991,10 @@ impl SocketEntry<'_> {
             write_blocked: false,
             error: UdpNativeErrorState::None,
             inbound: Some(InboundPeers {
-                guest_port: port,
-                host_ip: *bound.ip(),
+                published: Some(PublishedUdpPort {
+                    guest_port: port,
+                    host_ip: *bound.ip(),
+                }),
                 seen: HashMap::new(),
             }),
         });
@@ -861,15 +1105,22 @@ impl SocketEntry<'_> {
             }
             None => false,
         };
-        if !reachable && self.udp_state()?.peer == Some(UdpPeer::Internal(destination)) {
-            // Report the undeliverable datagram to a sender connected to its
-            // destination, as an ICMP port-unreachable error would.
+        if !reachable {
+            self.refuse_udp_peer(destination)?;
+        }
+        Ok(SocketOutcome::Completed(data.len()))
+    }
+
+    /// Reports a datagram that reached no socket at `destination` to a sender connected to it, as
+    /// an ICMP port-unreachable error would.
+    fn refuse_udp_peer(&mut self, destination: SocketAddrV4) -> BrokerResult<()> {
+        if self.udp_state()?.connected_peer() == Some(UdpPeer::Internal(destination)) {
             self.udp_state_mut()?.pending_error = Some(SocketError::ConnectionRefused);
             // The error is already committed; ignore a failure to recompute
             // readiness.
             let _ = self.publish_udp_readiness();
         }
-        Ok(SocketOutcome::Completed(data.len()))
+        Ok(())
     }
 
     /// Queues a datagram in a receiver's inbox; returns whether the receiver
@@ -944,14 +1195,12 @@ impl SocketEntry<'_> {
         Ok(Some(outcome))
     }
 
-    /// Drops every queued internal datagram and makes the inbox accept later
+    /// Drops every queued internal datagram and from now on accepts later
     /// ones only from `peer`, if set, or none after a read shutdown.
-    pub(super) fn filter_udp_receive_queue(&mut self, peer: Option<UdpPeer>, read_shutdown: bool) {
+    pub(super) fn reset_udp_receive_queue(&mut self, peer: Option<UdpPeer>, read_shutdown: bool) {
         let dropped = {
             let mut inbox = self.inbox();
-            inbox.udp.peer = peer;
-            inbox.udp.read_shutdown = read_shutdown;
-            let dropped = inbox.udp.take_queue();
+            let dropped = inbox.udp.reset(peer, read_shutdown);
             inbox.publish();
             dropped
         };
@@ -969,7 +1218,7 @@ impl SocketEntry<'_> {
     ) -> BrokerResult<SocketOutcome<bool>> {
         let core = self.core();
         let process_key = self.process_key();
-        let host_destination = host_socket_destination(external_destination);
+        let host_destination = core.udp_host_destination(external_destination);
         let udp = self.udp_state_mut()?;
         if let Some(existing) = udp.external_peers.get(&host_destination) {
             if existing.address != external_destination {
@@ -983,7 +1232,8 @@ impl SocketEntry<'_> {
         udp.external_peers
             .try_reserve(1)
             .map_err(|_| BrokerError::OutOfMemory)?;
-        let host_local = is_local_ipv4_address(*host_destination.ip());
+        // With host addressing, the broker stages no native endpoints, so a peer blocks no port.
+        let host_local = !core.host_addressed() && is_local_ipv4_address(*host_destination.ip());
         let local = usize::from(host_local);
         lock(&core.topology).charge_udp_external_peer(
             process_key,
@@ -1012,7 +1262,7 @@ impl SocketEntry<'_> {
     fn remove_udp_external_peer(&mut self, external_destination: SocketAddrV4) {
         let core = self.core();
         let process_key = self.process_key();
-        let host_destination = host_socket_destination(external_destination);
+        let host_destination = core.udp_host_destination(external_destination);
         let Ok(udp) = self.udp_state_mut() else {
             return;
         };
@@ -1060,7 +1310,12 @@ impl SocketEntry<'_> {
     pub(super) fn connect_udp_socket(
         &mut self,
         requested_destination: SocketAddrV4,
+        egress: SocketEgressVerdict,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        if self.core().host_addressed() {
+            return self.connect_host_addressed_udp(requested_destination, egress);
+        }
+        debug_assert_eq!(egress, SocketEgressVerdict::Permitted);
         let peer = match self.resolve_udp_destination(requested_destination) {
             SocketOutcome::Completed(peer) => peer,
             SocketOutcome::Failed(error) => {
@@ -1139,7 +1394,7 @@ impl SocketEntry<'_> {
             }
         };
         let read_shutdown = self.read_shutdown;
-        self.filter_udp_receive_queue(Some(peer), read_shutdown);
+        self.reset_udp_receive_queue(Some(peer), read_shutdown);
         if !reused_native_endpoint {
             self.replace_udp_endpoint(staged_endpoint)
                 .map_err(PlatformConnectError::PeerIndeterminate)?;
@@ -1193,7 +1448,7 @@ impl SocketEntry<'_> {
             };
             self.replace_udp_endpoint(Some(endpoint))?;
         }
-        self.send_external_udp(data, external_destination)
+        self.send_external_udp(data, external_destination, false)
     }
 
     /// Creates a native endpoint on a host port that no guest peer refers to.
@@ -1320,17 +1575,29 @@ impl SocketEntry<'_> {
             .udp_tokens
             .remove(&endpoint.event_token);
         core.unwatch_host_socket(&mut endpoint.socket);
-        let ip =
-            (endpoint.inbound.as_ref()).map_or(Ipv4Addr::UNSPECIFIED, |inbound| inbound.host_ip);
-        let bound = SocketAddrV4::new(ip, endpoint.guest_local_address.port());
-        // A published socket stays open, and goes back once its port leaves `udp_ports`.
-        let published = endpoint
-            .inbound
-            .map(|inbound| (inbound.guest_port, endpoint.socket));
+        let port = endpoint.guest_local_address.port();
+        let published = match &endpoint.inbound {
+            // A host-addressed socket's own endpoint, which `udp_ports` does not list.
+            Some(InboundPeers {
+                published: None, ..
+            }) => return,
+            Some(InboundPeers {
+                published: Some(published),
+                ..
+            }) => *published,
+            None => {
+                // Close the socket before its port leaves `udp_ports`, so that no other socket
+                // treats the port as an external socket's while this one still holds it.
+                drop(endpoint);
+                let bound = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+                write_lock(&core.udp_ports).native.remove(&bound);
+                return;
+            }
+        };
+        let bound = SocketAddrV4::new(published.host_ip, port);
         write_lock(&core.udp_ports).native.remove(&bound);
-        if let Some((guest_port, socket)) = published {
-            core.release_published(Protocol::Udp, guest_port, socket);
-        }
+        // A published socket stays open, and goes back once its port leaves `udp_ports`.
+        core.release_published(Protocol::Udp, published.guest_port, endpoint.socket);
     }
 
     fn replace_udp_endpoint(&mut self, endpoint: Option<UdpNativeEndpoint>) -> BrokerResult<()> {
@@ -1358,19 +1625,24 @@ impl SocketEntry<'_> {
         let id = self.id();
         let core = self.core();
         let process_key = self.process_key();
-        let (binding, external_peers, connected_peer, endpoint) = match self.udp_state_mut() {
-            Ok(udp) => (
-                udp.binding.take(),
-                core::mem::take(&mut udp.external_peers),
-                udp.peer.take(),
-                udp.native_endpoint.take(),
-            ),
-            Err(_) => (None, HashMap::new(), None, None),
-        };
+        let (binding, host_bound, external_peers, connected_peer, endpoint) =
+            match self.udp_state_mut() {
+                Ok(udp) => (
+                    udp.binding.take(),
+                    udp.host_local_address.take(),
+                    core::mem::take(&mut udp.external_peers),
+                    udp.peer.take(),
+                    udp.native_endpoint.take(),
+                ),
+                Err(_) => (None, None, HashMap::new(), None, None),
+            };
         {
             let mut topology = self.topology();
             if let Some(binding) = &binding {
                 topology.udp.remove_binding(binding.local_address(), id);
+            }
+            if let Some(host_bound) = host_bound {
+                topology.udp.remove_host_binding(host_bound, id);
             }
             if !external_peers.is_empty() {
                 topology.release_udp_external_peers(
@@ -1597,7 +1869,34 @@ impl SocketEntry<'_> {
             return Ok(None);
         }
         let udp = self.udp_state()?;
-        if read_lock(&self.core().udp_ports).targets_broker_endpoint(host_source) {
+        let core = self.core();
+        if core.host_addressed() {
+            // Accept only a source that the guest could address unchanged, as core requires: not
+            // the unspecified address, a multicast address or the broadcast address. An
+            // unconnected socket accepts senders it sent to through the host and senders that
+            // policy admits. A connected socket accepts only its peer, as its connected host
+            // socket does; this also drops other senders' datagrams that the host queued before
+            // the connect. It accepts the peer only if it may send to the peer through the host,
+            // has done so, or policy admits the peer. Otherwise the guest's datagrams to the peer
+            // stay in memory, if they go anywhere, so a host sender at the peer's address is not
+            // one the guest contacted.
+            let accepted = SocketAddressing::Host.normalize_destination(host_source)
+                == Ok(host_source)
+                && match udp.host_peer {
+                    Some(peer) => {
+                        peer.address == host_source
+                            && (peer.reaches_host
+                                || peer.sent_through_host
+                                || core.admits(&core.udp_sources, host_source))
+                    }
+                    None => {
+                        udp.external_peers.contains_key(&host_source)
+                            || core.admits(&core.udp_sources, host_source)
+                    }
+                };
+            return Ok(accepted.then_some(host_source));
+        }
+        if read_lock(&core.udp_ports).targets_broker_endpoint(host_source) {
             return Ok(None);
         }
         if udp.inbound().is_some() {
@@ -1665,6 +1964,16 @@ impl SocketEntry<'_> {
         }
     }
 
+    /// Forgets that a peek returned a host datagram, once a host datagram is discarded. A peeked
+    /// datagram stays at the head until it is received, so it is the one discarded.
+    fn unpin_external_udp_peek(&mut self) -> BrokerResult<()> {
+        let udp = self.udp_state_mut()?;
+        if udp.peeked_origin == Some(UdpReceiveOrigin::External) {
+            udp.peeked_origin = None;
+        }
+        Ok(())
+    }
+
     /// Discards queued native datagrams the socket does not accept, leaving
     /// the endpoint readable only if an accepted datagram or an error is at
     /// the head.
@@ -1694,7 +2003,7 @@ impl SocketEntry<'_> {
                 RawParts::EMPTY,
                 ReceiveFromFlags::NONE,
             ) {
-                Ok(ReceiveFromOutcome::Received { .. }) => {}
+                Ok(ReceiveFromOutcome::Received { .. }) => self.unpin_external_udp_peek()?,
                 Ok(ReceiveFromOutcome::Failed(error)) => {
                     self.record_udp_endpoint_error(error)?;
                     self.udp_endpoint_mut()?.readable = true;
@@ -1707,22 +2016,37 @@ impl SocketEntry<'_> {
         Ok(())
     }
 
+    /// Sends a datagram through the socket's native endpoint to `external_destination`.
+    ///
+    /// With `to_connected_peer`, the guest's send named no destination, and the endpoint, which is
+    /// connected to `external_destination`, sends without one too, so that the host handles the
+    /// datagram as a native connected socket's.
     pub(super) fn send_external_udp(
         &mut self,
         data: RawParts<'_>,
         external_destination: SocketAddrV4,
+        to_connected_peer: bool,
     ) -> BrokerResult<SocketOutcome<usize>> {
         if let Some(error) = self.take_consumed_udp_endpoint_error()? {
             return Ok(SocketOutcome::Failed(error));
         }
-        let destination = host_socket_destination(external_destination);
-        // A reply leaves from the address its peer sent to, which a connected peer expects.
+        let destination = self.core().udp_host_destination(external_destination);
+        // A published endpoint's reply leaves from the address its peer sent to, which a connected
+        // peer expects. A host-addressed socket's leaves as a native socket's would.
         let inbound = self.udp_state()?.inbound();
-        let reply_source = inbound.and_then(|inbound| inbound.sent_to(external_destination));
+        let reply_source = inbound
+            .filter(|inbound| inbound.published.is_some())
+            .and_then(|inbound| inbound.sent_to(external_destination));
         let past_peer = matches!(
             self.udp_state()?.peer,
             Some(UdpPeer::External(peer)) if host_socket_destination(peer) != destination
         );
+        // A host-addressed socket's send is the guest's own, so a host denial is a policy denial.
+        let error_from_errno = if self.core().host_addressed() {
+            host_addressed_error_from_errno
+        } else {
+            socket_operation_error_from_errno
+        };
         let result = {
             // Hold the port set so no broker endpoint appears on the
             // destination port between the check and the send.
@@ -1732,7 +2056,9 @@ impl SocketEntry<'_> {
             }
             let socket = &self.udp_endpoint()?.socket;
             loop {
-                let sent = if let Some(source) = reply_source {
+                let sent = if to_connected_peer {
+                    socket.send(data, None)
+                } else if let Some(source) = reply_source {
                     socket.send_from(data, destination, source)
                 } else if past_peer {
                     socket.send_as_unconnected(data, destination)
@@ -1744,9 +2070,7 @@ impl SocketEntry<'_> {
                     Ok(_) => break Err(BrokerError::Internal),
                     Err(Errno::INTR) => {}
                     Err(Errno::AGAIN) => break Err(BrokerError::WouldBlock),
-                    Err(error) => {
-                        break socket_operation_error_from_errno(error).map(SocketOutcome::Failed);
-                    }
+                    Err(error) => break error_from_errno(error).map(SocketOutcome::Failed),
                 }
             }
         };
@@ -1805,7 +2129,7 @@ impl SocketEntry<'_> {
                 RawParts::EMPTY,
                 ReceiveFromFlags::NONE,
             ) {
-                Ok(ReceiveFromOutcome::Received { .. }) => {}
+                Ok(ReceiveFromOutcome::Received { .. }) => self.unpin_external_udp_peek()?,
                 Ok(ReceiveFromOutcome::Failed(error)) => {
                     return self.finish_udp_receive_error(error);
                 }
@@ -1832,13 +2156,19 @@ impl SocketEntry<'_> {
         source_address: SocketAddrV4,
         flags: ReceiveFromFlags,
     ) -> BrokerResult<Option<ReceiveFromOutcome>> {
+        // A host-addressed socket records the senders that policy admits, so it may reply to
+        // them. It also accepts the destinations it sent to, but those need no record here.
+        let core = self.core();
+        let reply_authorized =
+            !core.host_addressed() || core.admits(&core.udp_sources, source_address);
         let endpoint = self.udp_endpoint_mut()?;
-        if let Some(inbound) = endpoint.inbound.as_mut() {
-            inbound.record(
-                source_address,
-                Instant::now(),
-                endpoint.socket.peek_destination(),
-            );
+        if let Some(inbound) = endpoint.inbound.as_mut().filter(|_| reply_authorized) {
+            let sent_to = if inbound.published.is_some() {
+                endpoint.socket.peek_destination()
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            };
+            inbound.record(source_address, Instant::now(), sent_to);
         }
         if flags.contains(ReceiveFromFlags::PEEK) {
             let (received, datagram_length) = match receive_datagram(
@@ -1913,7 +2243,424 @@ impl SocketEntry<'_> {
     }
 }
 
+/// Host addressing.
+impl SocketEntry<'_> {
+    /// Binds a host-addressed socket's own host socket at `requested`, with the socket's
+    /// `SO_REUSEADDR`, and lists the socket in `topology` at the address that the host bound. The
+    /// host decides whether the address is free, and chooses the port for port 0.
+    pub(super) fn bind_host_addressed_udp(
+        &mut self,
+        requested: SocketAddrV4,
+    ) -> BrokerResult<SocketOutcome<SocketAddrV4>> {
+        let udp = self.udp_state()?;
+        if self.guest_local_address.is_some() || udp.native_endpoint.is_some() {
+            return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
+        }
+        // Read under the socket's `state`, where a change of the option is made too, so that the
+        // bind uses the latest value.
+        let reuse_address = udp.reuse_address;
+        let binding = HostUdpBinding {
+            socket_id: self.id(),
+            inbox: Arc::clone(&self.socket.inbox),
+            counters: self.udp_counters()?,
+        };
+        let mut socket = Socket::udp().map_err(broker_error_from_errno)?;
+        configure_udp_native_receive_buffer(&socket)?;
+        if let Err(error) = socket.bind_as_guest(requested, reuse_address) {
+            return host_addressed_error_from_errno(error).map(SocketOutcome::Failed);
+        }
+        let local_address = local_socket_address(&socket)?;
+        let event_token = self.core().allocate_udp_event_token()?;
+        if let SocketOutcome::Failed(error) =
+            self.register_udp_endpoint(&mut socket, event_token, None)?
+        {
+            return Ok(SocketOutcome::Failed(error));
+        }
+        self.udp_state_mut()?.native_endpoint = Some(UdpNativeEndpoint {
+            socket,
+            event_token,
+            guest_local_address: local_address,
+            readable: false,
+            write_blocked: false,
+            error: UdpNativeErrorState::None,
+            inbound: Some(InboundPeers {
+                published: None,
+                seen: HashMap::new(),
+            }),
+        });
+        let inserted = self
+            .topology()
+            .udp
+            .insert_host_binding(local_address, binding);
+        if let Err(error) = inserted {
+            let _ = self.replace_udp_endpoint(None);
+            return Err(error);
+        }
+        self.udp_state_mut()?.host_local_address = Some(local_address);
+        self.guest_local_address = Some(local_address);
+        Ok(SocketOutcome::Completed(local_address))
+    }
+
+    /// The UDP queue accounting of the socket's process.
+    fn udp_counters(&self) -> BrokerResult<Arc<ProcessCounters>> {
+        self.topology()
+            .processes
+            .get(&self.process_key())
+            .map(|process| Arc::clone(&process.udp_counters))
+            .ok_or(BrokerError::Internal)
+    }
+
+    /// Connects a host-addressed socket to `requested_destination`.
+    ///
+    /// The connect succeeds if the socket's datagrams to the destination can go somewhere:
+    /// `egress` permits the destination, the socket may reply to it, or one of the provider's
+    /// sockets may serve it. The last holds for one of the host's own addresses and for an
+    /// address where one of the provider's sockets is bound. Otherwise policy denies the connect,
+    /// and the socket stays as it was.
+    ///
+    /// The socket's host socket connects too, so the host fixes its local address, as for a native
+    /// socket, and lets in only the peer's datagrams. The socket likewise keeps only the peer's
+    /// datagrams queued in memory. If the host connect fails, the socket stays as it was, as the
+    /// host leaves a socket whose connect finds no route. The provider then moves the socket in
+    /// `topology` to the local address that the host fixed, and keeps what later sends to the peer
+    /// need: whether the peer is one of the host's own addresses, and the source IP of its
+    /// in-memory datagrams.
+    fn connect_host_addressed_udp(
+        &mut self,
+        requested_destination: SocketAddrV4,
+        egress: SocketEgressVerdict,
+    ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        let unchanged = PlatformConnectError::PeerUnchanged;
+        let indeterminate = PlatformConnectError::PeerIndeterminate;
+        let destination = match SocketAddressing::Host.normalize_destination(requested_destination)
+        {
+            Ok(destination) => destination,
+            Err(error) => return Err(PlatformConnectError::Rejected(error)),
+        };
+        let udp = self.udp_state().map_err(unchanged)?;
+        let bound = udp
+            .host_local_address
+            .ok_or(unchanged(BrokerError::Internal))?;
+        let recorded = udp
+            .inbound()
+            .is_some_and(|inbound| inbound.sent_to(destination).is_some());
+        let owned = Socket::owns_address(*destination.ip()).map_err(rejected_from_errno)?;
+        let reaches_host = egress == SocketEgressVerdict::Permitted || recorded;
+        if !reaches_host && !owned && !self.topology().udp.host_bound.contains_key(&destination) {
+            return Err(PlatformConnectError::Rejected(SocketError::PolicyDenied));
+        }
+        let endpoint = self.udp_endpoint().map_err(unchanged)?;
+        loop {
+            match endpoint.socket.connect(destination) {
+                Ok(()) => break,
+                Err(Errno::INTR) => {}
+                Err(error) => return Err(rejected_from_errno(error)),
+            }
+        }
+        let local_address = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        let read_shutdown = self.read_shutdown;
+        // As the host connects the socket, it both moves it to the local address that the connect
+        // fixed and lets in only the peer's datagrams. A lookup sees both changes or neither.
+        let (dropped, head_kept) = {
+            let mut topology = self.topology();
+            if local_address != bound {
+                topology
+                    .udp
+                    .move_host_binding(bound, local_address, self.id())
+                    .map_err(indeterminate)?;
+            }
+            let mut inbox = self.inbox();
+            let head_from_peer = inbox
+                .udp
+                .queue
+                .front()
+                .is_some_and(|datagram| datagram.source_address == destination);
+            let dropped = inbox.udp.reset_keeping_peer(destination, read_shutdown);
+            let head_kept = head_from_peer && inbox.udp.has_queued_datagrams();
+            drop(topology);
+            inbox.publish();
+            (dropped, head_kept)
+        };
+        drop(dropped);
+        let udp = self.udp_state_mut().map_err(indeterminate)?;
+        // The connect receives nothing, so a peeked datagram stays first while it stays queued. The
+        // drain below unpins a host datagram that the socket no longer accepts.
+        if udp.peeked_origin == Some(UdpReceiveOrigin::Internal) && !head_kept {
+            udp.peeked_origin = None;
+        }
+        udp.host_local_address = Some(local_address);
+        self.udp_endpoint_mut()
+            .map_err(indeterminate)?
+            .guest_local_address = local_address;
+        self.guest_local_address = Some(local_address);
+        // If the host's connect fixed no local IP, in-memory datagrams use the destination's IP as
+        // their source. That IP is one of the host's own whenever one of the provider's sockets
+        // receives them.
+        let source = if local_address.ip().is_unspecified() {
+            *destination.ip()
+        } else {
+            *local_address.ip()
+        };
+        self.clear_udp_external_peers().map_err(indeterminate)?;
+        self.connection_status = SocketConnectionStatus::Connected;
+        let udp = self.udp_state_mut().map_err(indeterminate)?;
+        udp.host_peer = Some(HostUdpPeer {
+            address: destination,
+            owned,
+            source,
+            reaches_host,
+            sent_through_host: false,
+        });
+        // The host queued datagrams from other senders before the connect.
+        self.drain_rejected_external_datagrams()
+            .map_err(indeterminate)?;
+        self.rearm_udp_endpoint_and_publish()
+            .map_err(indeterminate)?;
+        Ok(SocketConnectionStatus::Connected)
+    }
+
+    /// Sends a datagram from a host-addressed socket to `destination`, or to its connected peer if
+    /// `None`. The first case that applies decides:
+    ///
+    /// - If one of the provider's sockets would receive the datagram, it is delivered in memory to
+    ///   the one the host would pick (see [`Self::deliver_host_addressed_udp`]). Its source is the
+    ///   sender's local address; for a sender bound at the wildcard address, the IP is the source
+    ///   IP of the host's route to `destination`.
+    /// - If `egress` permits `destination`, or the socket may reply to it, the datagram goes out
+    ///   through the socket's host socket. A send to the connected peer without a destination
+    ///   instead goes out if the connect let the peer through, and the host socket sends it
+    ///   without a destination too, as a native connected socket would.
+    /// - If `destination` is one of the host's own addresses, policy keeps the datagram from the
+    ///   host's programs, and none of the provider's sockets receives it. It is dropped, as the
+    ///   host drops a datagram to a port where nothing is bound, and the send succeeds unless the
+    ///   host socket has an error to report first. A socket connected to `destination` then gets
+    ///   a pending connection-refused error, as the host would report.
+    /// - Otherwise policy denies the send.
+    ///
+    /// Whether `destination` is one of the host's own addresses, and the route's source IP, need
+    /// host lookups. Each runs outside `topology`'s lock, only when its answer is needed, and the
+    /// bindings are checked again afterwards. For the connected peer, the answers that the
+    /// connect looked up are reused.
+    pub(super) fn send_host_addressed_udp(
+        &mut self,
+        data: RawParts<'_>,
+        destination: Option<SocketAddrV4>,
+        egress: SocketEgressVerdict,
+    ) -> BrokerResult<SocketOutcome<usize>> {
+        let udp = self.udp_state()?;
+        let local_address = udp.host_local_address.ok_or(BrokerError::Internal)?;
+        let connected = udp.host_peer;
+        let to_connected_peer = destination.is_none();
+        let (destination, peer, permitted) = match destination {
+            // A send to the connected peer without a destination has the verdict that the connect
+            // received. One that names its destination has its caller's verdict, even if that is
+            // the peer.
+            None => match connected {
+                Some(peer) => (peer.address, Some(peer), peer.reaches_host),
+                None => return Ok(SocketOutcome::Failed(SocketError::NotConnected)),
+            },
+            Some(requested) => {
+                let destination = match SocketAddressing::Host.normalize_destination(requested) {
+                    Ok(destination) => destination,
+                    Err(error) => return Ok(SocketOutcome::Failed(error)),
+                };
+                (
+                    destination,
+                    connected.filter(|peer| peer.address == destination),
+                    egress == SocketEgressVerdict::Permitted,
+                )
+            }
+        };
+        let reaches_host = permitted
+            || udp
+                .inbound()
+                .is_some_and(|inbound| inbound.sent_to(destination).is_some());
+        let mut owned = peer.map(|peer| peer.owned);
+        let mut source = match peer {
+            Some(peer) => Some(peer.source),
+            None => Some(*local_address.ip()).filter(|ip| !ip.is_unspecified()),
+        };
+        if let Some(outcome) =
+            self.deliver_host_addressed_udp(data, destination, &mut owned, &mut source)?
+        {
+            return Ok(outcome);
+        }
+        if reaches_host {
+            // From now on, an unconnected socket accepts the destination's replies, and a connected
+            // one its peer's, if the destination is its peer. A send to the connected peer without
+            // a destination goes out without one too, to the peer that the host socket's connect
+            // fixed.
+            let outcome = if to_connected_peer {
+                self.send_external_udp(data, destination, true)?
+            } else {
+                self.send_to_external_udp(data, destination, connected.is_none())?
+            };
+            if peer.is_some()
+                && matches!(outcome, SocketOutcome::Completed(_))
+                && let Some(peer) = self.udp_state_mut()?.host_peer.as_mut()
+            {
+                peer.sent_through_host = true;
+            }
+            return Ok(outcome);
+        }
+        let owned = match owned {
+            Some(owned) => owned,
+            None => match Socket::owns_address(*destination.ip()) {
+                Ok(owned) => owned,
+                Err(error) => {
+                    return host_addressed_error_from_errno(error).map(SocketOutcome::Failed);
+                }
+            },
+        };
+        if !owned {
+            return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+        }
+        if let Some(error) = self.take_host_udp_endpoint_error()? {
+            return Ok(SocketOutcome::Failed(error));
+        }
+        self.refuse_udp_peer(destination)?;
+        Ok(SocketOutcome::Completed(data.len()))
+    }
+
+    /// Delivers a datagram from a host-addressed socket to `destination` within the provider, if
+    /// one of the provider's sockets receives it, and returns the send's outcome; returns `None`
+    /// if none does. The receiver is the socket that [`UdpTopology::host_receiver`] finds.
+    ///
+    /// `owned` and `source` are whether `destination` is one of the host's own addresses, and the
+    /// source IP of the datagram, if known. The host lookups that find them out update them.
+    ///
+    /// The send first reports an error that the socket's host socket holds, as a send through the
+    /// host socket would. A receiver that closes, or connects elsewhere, before the datagram
+    /// reaches it leaves the datagram to the next socket that the host would pick. After a few
+    /// such receivers, the datagram is lost, as on a network.
+    fn deliver_host_addressed_udp(
+        &mut self,
+        data: RawParts<'_>,
+        destination: SocketAddrV4,
+        owned: &mut Option<bool>,
+        source: &mut Option<Ipv4Addr>,
+    ) -> BrokerResult<Option<SocketOutcome<usize>>> {
+        let local_port = self
+            .udp_state()?
+            .host_local_address
+            .ok_or(BrokerError::Internal)?
+            .port();
+        for _ in 0..MAX_UDP_HOST_DELIVERY_ATTEMPTS {
+            let receiver = loop {
+                let needs_source = {
+                    let topology = self.topology();
+                    let source_address = source.map(|ip| SocketAddrV4::new(ip, local_port));
+                    match topology
+                        .udp
+                        .host_receiver(destination, *owned, source_address)
+                    {
+                        HostUdpReceiver::Unbound => return Ok(None),
+                        HostUdpReceiver::OwnershipUnknown => false,
+                        HostUdpReceiver::SourceUnknown => true,
+                        HostUdpReceiver::Bound(binding) => {
+                            let sender = topology
+                                .processes
+                                .get(&self.process_key())
+                                .ok_or(BrokerError::Internal)?;
+                            break (
+                                Arc::clone(&binding.inbox),
+                                Arc::clone(&binding.counters),
+                                Arc::clone(&sender.udp_counters),
+                            );
+                        }
+                    }
+                };
+                let looked_up = if needs_source {
+                    // If the host cannot tell the route's source, or the route has no source of
+                    // its own, the datagram comes from the destination's IP, which is one of the
+                    // host's own: no socket but the provider's sees the datagram.
+                    Socket::preferred_source_for(destination).map(|preferred| {
+                        let preferred = preferred.filter(|ip| !ip.is_unspecified());
+                        *source = Some(preferred.unwrap_or(*destination.ip()));
+                    })
+                } else {
+                    Socket::owns_address(*destination.ip()).map(|own| *owned = Some(own))
+                };
+                if let Err(error) = looked_up {
+                    return host_addressed_error_from_errno(error)
+                        .map(|error| Some(SocketOutcome::Failed(error)));
+                }
+            };
+            if let Some(error) = self.take_host_udp_endpoint_error()? {
+                return Ok(Some(SocketOutcome::Failed(error)));
+            }
+            let (inbox, counters, sender) = receiver;
+            let source_address =
+                SocketAddrV4::new(source.ok_or(BrokerError::Internal)?, local_port);
+            if self.deliver_internal_udp(&inbox, counters, sender, source_address, data)? {
+                break;
+            }
+        }
+        Ok(Some(SocketOutcome::Completed(data.len())))
+    }
+
+    /// Takes the error that a host-addressed socket's host socket holds for it, so that a datagram
+    /// that does not go through the host socket reports it first, as one through it would.
+    pub(super) fn take_host_udp_endpoint_error(&mut self) -> BrokerResult<Option<SocketError>> {
+        let endpoint = self.udp_state()?.native_endpoint.as_ref();
+        if endpoint.is_none_or(|endpoint| !endpoint.error.is_pending()) {
+            return Ok(None);
+        }
+        let error = self.take_udp_error()?;
+        if let Err(rearm_error) = self.rearm_udp_endpoint() {
+            if let Some(error) = error {
+                self.record_udp_endpoint_error(error)?;
+            }
+            let _ = self.publish_udp_readiness();
+            return Err(rearm_error);
+        }
+        // The error is already taken; ignore a failure to recompute readiness.
+        let _ = self.publish_udp_readiness();
+        Ok(error)
+    }
+
+    /// Sets a host-addressed socket's `SO_REUSEADDR`, which its host socket takes too, if bound.
+    pub(super) fn set_udp_socket_option(&mut self, value: SocketOptionValue) -> BrokerResult<()> {
+        let SocketOptionValue::ReuseAddress(value) = value else {
+            return Err(BrokerError::UnsupportedOperation);
+        };
+        if !self.core().host_addressed() {
+            return Err(BrokerError::UnsupportedOperation);
+        }
+        if let Some(endpoint) = &self.udp_state()?.native_endpoint {
+            endpoint
+                .socket
+                .set_reuse_address(value)
+                .map_err(broker_error_from_errno)?;
+        }
+        self.udp_state_mut()?.reuse_address = value;
+        Ok(())
+    }
+
+    pub(super) fn get_udp_socket_option(
+        &self,
+        name: SocketOptionName,
+    ) -> BrokerResult<SocketOptionValue> {
+        if name != SocketOptionName::ReuseAddress || !self.core().host_addressed() {
+            return Err(BrokerError::UnsupportedOperation);
+        }
+        Ok(SocketOptionValue::ReuseAddress(
+            self.udp_state()?.reuse_address,
+        ))
+    }
+}
+
 impl ProviderCore {
+    /// The host address of a datagram's external destination: the destination itself with host
+    /// addressing, where the guest addresses the host's network directly.
+    fn udp_host_destination(&self, external_destination: SocketAddrV4) -> SocketAddrV4 {
+        if self.host_addressed() {
+            external_destination
+        } else {
+            host_socket_destination(external_destination)
+        }
+    }
+
     fn allocate_udp_event_token(&self) -> BrokerResult<u64> {
         self.next_udp_event_token
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |token| {
@@ -1934,6 +2681,15 @@ impl ProviderCore {
 
     pub(super) fn udp_native_event_token_count(&self) -> usize {
         read_lock(&self.registry).udp_tokens.len()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn udp_event_tokens(&self) -> Vec<u64> {
+        read_lock(&self.registry)
+            .udp_tokens
+            .keys()
+            .copied()
+            .collect()
     }
 
     pub(super) fn udp_queued_datagram_count(&self) -> usize {

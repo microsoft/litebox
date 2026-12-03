@@ -622,6 +622,7 @@ struct TestSocketState {
     connect_destinations: StdMutex<std::vec::Vec<SocketAddrV4>>,
     connect_source_addresses: StdMutex<std::vec::Vec<Option<SocketAddrV4>>>,
     send_destinations: StdMutex<std::vec::Vec<Option<SocketAddrV4>>>,
+    send_egresses: StdMutex<std::vec::Vec<SocketEgressVerdict>>,
     send_calls: AtomicUsize,
     receive_calls: AtomicUsize,
     receive_from_calls: AtomicUsize,
@@ -666,6 +667,7 @@ struct TestSocketState {
     refuse_next_connect: core::sync::atomic::AtomicBool,
     /// What `local_address` reports next, instead of the socket's address.
     connect_local_addresses: StdMutex<std::collections::VecDeque<Option<SocketAddrV4>>>,
+    local_address_block: StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     /// The local address and peer lease of the next host connection accepted.
     next_host_accept: StdMutex<Option<(SocketAddrV4, GuestSourceLease)>>,
 }
@@ -1188,7 +1190,13 @@ impl PlatformSocket for TestPlatformSocket {
         data: &dyn WriteBuffer,
         _flags: SendFlags,
         destination: Option<SocketAddrV4>,
+        egress: SocketEgressVerdict,
     ) -> Result<SocketOutcome<usize>> {
+        self.state.send_egresses.lock().unwrap().push(egress);
+        // The test platform serves no destination that policy denies.
+        if egress == SocketEgressVerdict::ServedOnly {
+            return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+        }
         self.state.send_calls.fetch_add(1, Ordering::Relaxed);
         self.state
             .send_destinations
@@ -1258,7 +1266,7 @@ impl PlatformSocket for TestPlatformSocket {
         Ok(SocketOutcome::Completed(()))
     }
 
-    fn set_tcp_option(&self, value: SocketOptionValue) -> Result<()> {
+    fn set_transport_option(&self, value: SocketOptionValue) -> Result<()> {
         self.state.tcp_option_sets.lock().unwrap().push(value);
         let mut options = self.tcp_options.lock().unwrap();
         match value {
@@ -1275,7 +1283,7 @@ impl PlatformSocket for TestPlatformSocket {
         Ok(())
     }
 
-    fn get_tcp_option(&self, name: SocketOptionName) -> Result<SocketOptionValue> {
+    fn get_transport_option(&self, name: SocketOptionName) -> Result<SocketOptionValue> {
         let options = self.tcp_options.lock().unwrap();
         match name {
             SocketOptionName::NoDelay => Ok(SocketOptionValue::NoDelay(options.no_delay)),
@@ -1290,13 +1298,19 @@ impl PlatformSocket for TestPlatformSocket {
     }
 
     fn local_address(&self) -> Result<Option<SocketAddrV4>> {
-        Ok(self
+        let address = self
             .state
             .connect_local_addresses
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(*self.guest_local_address.lock().unwrap()))
+            .unwrap_or(*self.guest_local_address.lock().unwrap());
+        let local_address_block = self.state.local_address_block.lock().unwrap().take();
+        if let Some((started, release)) = local_address_block {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        Ok(address)
     }
 
     fn status(&self) -> Result<PlatformSocketStatus> {
@@ -1619,22 +1633,99 @@ fn host_connect_passes_egress_and_lets_the_platform_bind() {
 }
 
 #[test]
-fn host_addressing_refuses_sockets_other_than_tcp() {
+fn host_datagrams_bind_on_the_host_and_pass_egress_to_the_platform() {
     let provider = Arc::new(TestSocketProvider::host());
-    let broker = test_broker(Arc::clone(&provider) as Arc<dyn SocketProvider>);
+    // A host destination may have an address that the isolated network
+    // reserves.
+    let external = SocketAddrV4::new(Ipv4Addr::new(240, 0, 0, 1), 53);
+    let policy = crate::SocketPolicy::guest_network()
+        .with_udp_destination_rules(&[destination_rule(*external.ip(), external.port())])
+        .unwrap();
+    let broker = test_broker_with_policy(Arc::clone(&provider) as Arc<dyn SocketProvider>, &policy);
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let socket = create(
+        &process,
+        create_udp_request(),
+        Arc::new(TestReadinessSink::default()),
+    )
+    .unwrap();
 
+    // The transport implements ReuseAddress.
     assert_eq!(
-        create(
-            &process,
-            create_udp_request(),
-            Arc::new(TestReadinessSink::default())
-        ),
-        Err(BrokerError::UnsupportedOperation)
+        set_option(&process, socket, SocketOptionValue::ReuseAddress(true)),
+        Ok(())
     );
-    assert!(provider.state.creates.lock().unwrap().is_empty());
+    assert_eq!(
+        provider.state.tcp_option_sets.lock().unwrap().as_slice(),
+        [SocketOptionValue::ReuseAddress(true)]
+    );
+
+    // Host addressing exempts no internal destination, and a destination the
+    // rules deny may still be served, so an unbound socket binds on the host
+    // and the platform decides.
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 8080);
+    assert_eq!(
+        send_to(&process, socket, b"x", SendFlags::NONE, Some(guest)),
+        Ok(SocketOutcome::Failed(SocketError::PolicyDenied))
+    );
+    let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 50_001);
+    assert_eq!(
+        provider.state.binds.lock().unwrap().as_slice(),
+        [SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)]
+    );
+    assert_eq!(get_name(&process, socket, false), Ok(Some(wildcard)));
+    assert_eq!(
+        send_to(&process, socket, b"x", SendFlags::NONE, Some(external)),
+        Ok(SocketOutcome::Completed(1))
+    );
+    assert_eq!(
+        provider.state.send_egresses.lock().unwrap().as_slice(),
+        [
+            SocketEgressVerdict::ServedOnly,
+            SocketEgressVerdict::Permitted
+        ]
+    );
+
+    // The host chooses the source of a connected socket, which the socket
+    // adopts at the connect, and status reports.
+    let host_local = SocketAddrV4::new(HOST_CONNECT_SOURCE, wildcard.port());
+    provider.report_connect_address_once(Some(host_local));
+    assert_eq!(
+        connect(&process, socket, external),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+    );
+    assert_eq!(get_name(&process, socket, false), Ok(Some(host_local)));
+    provider
+        .state
+        .status_responses
+        .lock()
+        .unwrap()
+        .push_back(PlatformSocketStatus {
+            status: SocketConnectionStatus::Connected,
+            local_address: Some(host_local),
+            pending_error: None,
+        });
+    assert_eq!(get_name(&process, socket, false), Ok(Some(host_local)));
+
+    // So may the peer that the socket receives from.
+    provider.return_next_datagram_receive(
+        &[7],
+        Ok(SocketOutcome::Completed(PlatformDatagramReceive {
+            received: 1,
+            datagram_length: 1,
+            source_address: external,
+        })),
+    );
+    assert_eq!(
+        receive_data_from(&process, socket, 1, ReceiveFromFlags::NONE),
+        Ok(SocketOutcome::Completed(DatagramData {
+            data: vec![7],
+            datagram_length: 1,
+            source_address: external,
+        }))
+    );
 }
 
 #[test]
@@ -3783,7 +3874,7 @@ fn check_udp_socket_operations(broker: &TestBroker, provider: &TestSocketProvide
         status(&process, handle),
         Ok(PlatformSocketStatus {
             status: SocketConnectionStatus::Failed(SocketError::Other),
-            local_address: Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 49152)),
+            local_address: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152)),
             pending_error: None,
         })
     );
@@ -4372,6 +4463,144 @@ fn read_shutdown_reports_pending_udp_error_during_reconnect() {
     });
 }
 
+#[test]
+fn udp_state_waits_for_connect() {
+    let provider = Arc::new(TestSocketProvider::default());
+    // A wildcard binding sends to loopback from loopback.
+    check_udp_state_waits_for_connect(
+        &provider,
+        &provider.state.connect_block,
+        Ipv4Addr::LOCALHOST,
+    );
+}
+
+#[test]
+fn udp_state_waits_for_host_source() {
+    let provider = Arc::new(TestSocketProvider::host());
+    // Core reads the source the host chose after the platform connect returns.
+    provider.report_connect_address_once(Some(SocketAddrV4::new(
+        HOST_CONNECT_SOURCE,
+        UDP_CONNECT_TEST_PORT,
+    )));
+    check_udp_state_waits_for_connect(
+        &provider,
+        &provider.state.local_address_block,
+        HOST_CONNECT_SOURCE,
+    );
+}
+
+#[test]
+fn udp_send_reports_an_error_queued_while_it_waits_for_connect() {
+    let provider = Arc::new(TestSocketProvider::default());
+    let broker = test_broker(provider.clone());
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let handle = create(
+        &process,
+        create_udp_request(),
+        Arc::new(TestReadinessSink::default()),
+    )
+    .unwrap();
+    let object = process
+        .authorized_object(handle, ObjectRights::WRITE)
+        .unwrap();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *provider.state.connect_block.lock().unwrap() = Some((started_tx, release_rx));
+    std::thread::scope(|scope| {
+        let connecting = scope.spawn(|| connect(&process, handle, loopback_address()));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let send = scope.spawn(|| send_to(&process, handle, b"x", SendFlags::NONE, None));
+        std::thread::sleep(Duration::from_millis(100));
+        // A concurrent query moves the transport's error to the socket's queue.
+        *provider.state.status_responses.lock().unwrap() =
+            std::collections::VecDeque::from([PlatformSocketStatus {
+                status: SocketConnectionStatus::Unconnected,
+                local_address: None,
+                pending_error: Some(SocketError::ConnectionRefused),
+            }]);
+        refresh(&object, true);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            connecting.join().unwrap(),
+            Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+        );
+        assert_eq!(
+            send.join().unwrap(),
+            Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
+        );
+    });
+    assert_eq!(provider.state.send_calls.load(Ordering::Relaxed), 0);
+}
+
+const UDP_CONNECT_TEST_PORT: u16 = 40_000;
+
+/// Checks that while a UDP connect pauses at `block`, after it reaches the
+/// platform, reads of the socket's connection state wait for core to record
+/// the connect, and then see the peer and a local address at `source`.
+fn check_udp_state_waits_for_connect(
+    provider: &Arc<TestSocketProvider>,
+    block: &StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    source: Ipv4Addr,
+) {
+    let broker = test_broker(provider.clone());
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let handle = create(
+        &process,
+        create_udp_request(),
+        Arc::new(TestReadinessSink::default()),
+    )
+    .unwrap();
+    let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, UDP_CONNECT_TEST_PORT);
+    assert_eq!(
+        bind(&process, handle, wildcard),
+        Ok(SocketOutcome::Completed(wildcard))
+    );
+    let peer = loopback_address();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *block.lock().unwrap() = Some((started_tx, release_rx));
+    std::thread::scope(|scope| {
+        let connecting = scope.spawn(|| connect(&process, handle, peer));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let check = scope.spawn(|| check_connect(&process, handle));
+        let peer_name = scope.spawn(|| get_name(&process, handle, true));
+        let local_name = scope.spawn(|| get_name(&process, handle, false));
+        let send = scope.spawn(|| send_to(&process, handle, b"x", SendFlags::NONE, None));
+        let read_shutdown = scope.spawn(|| shutdown(&process, handle, ShutdownMode::Read));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!check.is_finished());
+        assert!(!peer_name.is_finished());
+        assert!(!local_name.is_finished());
+        assert!(!send.is_finished());
+        assert!(!read_shutdown.is_finished());
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            connecting.join().unwrap(),
+            Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+        );
+        assert_eq!(
+            check.join().unwrap(),
+            Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+        );
+        assert_eq!(peer_name.join().unwrap(), Ok(Some(peer)));
+        assert_eq!(
+            local_name.join().unwrap(),
+            Ok(Some(SocketAddrV4::new(source, UDP_CONNECT_TEST_PORT)))
+        );
+        assert_eq!(send.join().unwrap(), Ok(SocketOutcome::Completed(1)));
+        assert_eq!(
+            read_shutdown.join().unwrap(),
+            Ok(SocketOutcome::Completed(()))
+        );
+    });
+}
+
 fn check_concurrent_udp_status_does_not_regress_connection(
     broker: &TestBroker,
     provider: &TestSocketProvider,
@@ -4387,18 +4616,12 @@ fn check_concurrent_udp_status_does_not_regress_connection(
         Arc::new(TestReadinessSink::default()),
     )
     .unwrap();
-    *provider.state.status_responses.lock().unwrap() = std::collections::VecDeque::from([
-        PlatformSocketStatus {
+    *provider.state.status_responses.lock().unwrap() =
+        std::collections::VecDeque::from([PlatformSocketStatus {
             status: SocketConnectionStatus::Unconnected,
             local_address: None,
             pending_error: None,
-        },
-        PlatformSocketStatus {
-            status: SocketConnectionStatus::Connected,
-            local_address: None,
-            pending_error: None,
-        },
-    ]);
+        }]);
     let (started_tx, started_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *provider.state.status_block.lock().unwrap() = Some((started_tx, release_rx));
@@ -4417,13 +4640,25 @@ fn check_concurrent_udp_status_does_not_regress_connection(
         .unwrap()
         .last()
         .expect("automatic UDP bind was not recorded");
+    // The connect bound the socket at a wildcard address after the status
+    // query started, so the retry refines the local address.
+    let refined_local_address =
+        SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 4), local_address.port());
+    *provider.state.status_responses.lock().unwrap() =
+        std::collections::VecDeque::from([PlatformSocketStatus {
+            status: SocketConnectionStatus::Connected,
+            local_address: Some(refined_local_address),
+            pending_error: None,
+        }]);
     release_tx.send(()).unwrap();
     let stale = in_flight.join().unwrap();
     assert_eq!(stale.status, SocketConnectionStatus::Connected);
-    assert_eq!(stale.local_address, Some(local_address));
+    assert_eq!(stale.local_address, Some(refined_local_address));
     assert_eq!(stale.pending_error, None);
+    // The connect records the loopback source of the wildcard binding.
+    let connected_local_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_address.port());
 
-    let next_local_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_address.port());
+    let next_local_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), local_address.port());
     let stale_local_address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), local_address.port());
     *provider.state.status_responses.lock().unwrap() = std::collections::VecDeque::from([
         PlatformSocketStatus {
@@ -4454,7 +4689,10 @@ fn check_concurrent_udp_status_does_not_regress_connection(
         status_with_error.pending_error,
         Some(SocketError::ConnectionRefused)
     );
-    assert_eq!(status_with_error.local_address, Some(local_address));
+    assert_eq!(
+        status_with_error.local_address,
+        Some(connected_local_address)
+    );
     assert_eq!(
         provider.state.status_calls.load(Ordering::Relaxed),
         status_calls + 1
