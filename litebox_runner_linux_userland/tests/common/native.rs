@@ -10,10 +10,13 @@
 //! namespace whose first process only waits for it. The program keeps the user's ID, which the
 //! namespace maps to itself. When the program exits, the namespace ends with its first process,
 //! which kills anything the program left running. An IPC namespace of its own likewise keeps the
-//! program's SysV IPC objects apart from other runs' and frees them when it ends.
+//! program's SysV IPC objects apart from other runs' and frees them when it ends, and a mount
+//! namespace of its own keeps mounts made for it, such as [`Native::with_read_only_dir`]'s, off
+//! the host.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, Read as _, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -35,11 +38,22 @@ impl Native {
     /// Prepares to run `program`, or returns `None`, after reporting why, if the host doesn't let
     /// unprivileged users create the namespaces it runs in (see [`namespaces_available`]).
     pub(crate) fn new(program: &Path) -> Option<Self> {
-        if !namespaces_available() {
+        Self::isolated(program, None)
+    }
+
+    /// Like [`Self::new`], but the program sees `directory` read-only, through a read-only bind
+    /// mount in a mount namespace of its own.
+    pub(crate) fn with_read_only_dir(program: &Path, directory: &Path) -> Option<Self> {
+        let directory = CString::new(directory.as_os_str().as_bytes()).unwrap();
+        Self::isolated(program, Some(directory))
+    }
+
+    fn isolated(program: &Path, read_only: Option<CString>) -> Option<Self> {
+        if !namespaces_available(read_only.clone()) {
             return None;
         }
         println!("Running `{}` natively", program.display());
-        let mut command = isolated(program);
+        let mut command = isolated(program, read_only);
         // Use a short absolute path even in deep worktrees or when the host's TMPDIR is long:
         // Unix socket fixtures include TMPDIR in sockaddr_un.sun_path.
         let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -80,11 +94,12 @@ impl Native {
     }
 }
 
-/// Returns whether the host lets unprivileged users create the user, PID and IPC namespaces a
-/// program runs in, after reporting why not if it doesn't. Panics if it doesn't under CI, which
-/// must, or if running a program fails for any other reason.
-fn namespaces_available() -> bool {
-    let error = match isolated("true").status() {
+/// Returns whether the host lets unprivileged users create the user, PID, IPC and mount namespaces
+/// a program runs in, and the read-only bind mount of `read_only` if given, after reporting why not
+/// if it doesn't. Panics if it doesn't under CI, which must, or if running a program fails for any
+/// other reason.
+fn namespaces_available(read_only: Option<CString>) -> bool {
+    let error = match isolated("true", read_only).status() {
         Ok(status) if status.success() => return true,
         Ok(status) => panic!("failed to run `true` natively: {status}"),
         Err(error) => error,
@@ -100,15 +115,16 @@ fn namespaces_available() -> bool {
     );
     assert!(
         std::env::var_os("CI").is_none(),
-        "CI runner must let unprivileged users create user, PID and IPC namespaces: {error}"
+        "CI runner must let unprivileged users create user, PID, IPC and mount namespaces: {error}"
     );
-    eprintln!("skipped: no unprivileged user, PID and IPC namespaces: {error}");
+    eprintln!("skipped: no unprivileged user, PID, IPC and mount namespaces: {error}");
     false
 }
 
 /// Returns a command that runs `program` natively, in namespaces of its own, as the second process
-/// of its PID namespace. The command's exit status is the program's.
-fn isolated(program: impl AsRef<OsStr>) -> Command {
+/// of its PID namespace, with `read_only`, if given, bind-mounted read-only in a mount namespace of
+/// its own. The command's exit status is the program's.
+fn isolated(program: impl AsRef<OsStr>, read_only: Option<CString>) -> Command {
     // SAFETY: `getuid` and `getgid` cannot fail.
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     // The child may not allocate, so the maps are formatted here.
@@ -119,18 +135,31 @@ fn isolated(program: impl AsRef<OsStr>) -> Command {
     // SAFETY: `isolate` only makes async-signal-safe system calls and allocates nothing, and the
     // processes it forks never return from it, except the one that goes on to run the program.
     unsafe {
-        command.pre_exec(move || isolate(parent, uid_map.as_bytes(), gid_map.as_bytes()));
+        command.pre_exec(move || {
+            isolate(
+                parent,
+                uid_map.as_bytes(),
+                gid_map.as_bytes(),
+                read_only.as_deref(),
+            )
+        });
     }
     command
 }
 
-/// Forks the first process of new user, PID and IPC namespaces, mapping the user and group IDs in
-/// `uid_map` and `gid_map` in them, and has it fork the process that returns to run the program.
+/// Forks the first process of new user, PID, IPC and mount namespaces, mapping the user and group
+/// IDs in `uid_map` and `gid_map` in them, bind-mounting `read_only` read-only if given, and has it
+/// fork the process that returns to run the program.
 /// PID 1 relays the wait status to the outer supervisor, which exits as the program does.
 ///
 /// This process, which stays in the user namespace of the test, writes the maps: Ubuntu's
 /// `kernel.apparmor_restrict_unprivileged_userns` denies a process in a new namespace that right.
-fn isolate(parent: u32, uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
+fn isolate(
+    parent: u32,
+    uid_map: &[u8],
+    gid_map: &[u8],
+    read_only: Option<&CStr>,
+) -> io::Result<()> {
     // Ends the namespace if the test running the program ends early, e.g. on a timeout.
     // SAFETY: setting the parent-death signal affects only this process.
     check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) })?;
@@ -140,7 +169,8 @@ fn isolate(parent: u32, uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
     }
     let (mut mapper, mut init) = UnixStream::pair()?;
     let [status_reader, status_writer] = pipe()?;
-    let first = fork(libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWIPC)?;
+    let first =
+        fork(libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWNS)?;
     if first != 0 {
         drop(init);
         // SAFETY: this process no longer needs the descriptors.
@@ -192,6 +222,9 @@ fn isolate(parent: u32, uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
     init.write_all(&[0])?;
     init.read_exact(&mut [0])?;
     drop(init);
+    if let Some(directory) = read_only {
+        bind_read_only(directory)?;
+    }
     // SAFETY: this process no longer needs the descriptor.
     unsafe { libc::close(status_reader) };
     let program = match fork(0) {
@@ -242,6 +275,48 @@ fn isolate(parent: u32, uid_map: &[u8], gid_map: &[u8]) -> io::Result<()> {
             }
         }
     }
+}
+
+/// Bind-mounts `directory` onto itself read-only, in the mount namespace this process owns.
+fn bind_read_only(directory: &CStr) -> io::Result<()> {
+    let path = directory.as_ptr();
+    // SAFETY: `path` is a NUL-terminated string, and the other pointers may be null.
+    check(unsafe {
+        libc::mount(
+            path,
+            path,
+            core::ptr::null(),
+            libc::MS_BIND,
+            core::ptr::null(),
+        )
+    })?;
+    let mut status = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string, and `status` has room for the result.
+    check(unsafe { libc::statvfs(path, status.as_mut_ptr()) })?;
+    // SAFETY: `statvfs` succeeded, so it initialized `status`.
+    let flags = unsafe { status.assume_init() }.f_flag;
+    // A remount in a user namespace must keep the flags the mount was locked with.
+    let locked = [
+        (libc::ST_NOSUID, libc::MS_NOSUID),
+        (libc::ST_NODEV, libc::MS_NODEV),
+        (libc::ST_NOEXEC, libc::MS_NOEXEC),
+        (libc::ST_NOATIME, libc::MS_NOATIME),
+        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+        (libc::ST_RELATIME, libc::MS_RELATIME),
+    ]
+    .into_iter()
+    .filter(|&(st, _)| flags & st != 0)
+    .fold(0, |locked, (_, ms)| locked | ms);
+    // SAFETY: as for the bind mount above.
+    check(unsafe {
+        libc::mount(
+            core::ptr::null(),
+            path,
+            core::ptr::null(),
+            libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | locked,
+            core::ptr::null(),
+        )
+    })
 }
 
 fn pipe() -> io::Result<[libc::c_int; 2]> {

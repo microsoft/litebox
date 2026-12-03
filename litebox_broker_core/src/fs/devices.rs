@@ -729,6 +729,10 @@ impl Backend for Devices {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
+    fn chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<(), ChmodError> {
+        Err(ChmodError::ReadOnlyFileSystem)
+    }
+
     fn chown(
         &self,
         _h: ResolvedTarget<'_>,

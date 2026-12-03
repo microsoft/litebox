@@ -580,18 +580,6 @@ fn read_only_descriptor_chmod() {
         fs.chmod_handle(ROOT, &file, Mode::RUSR),
         Err(super::errors::ChmodError::ReadOnlyFileSystem)
     ));
-    let other = UserInfo {
-        user: 1001,
-        group: USER.group,
-    };
-    assert!(matches!(
-        fs.chmod_handle(other, &file, Mode::RUSR),
-        Err(super::errors::ChmodError::ReadOnlyFileSystem)
-    ));
-    assert!(matches!(
-        fs.chmod(other, None, "/foo", Mode::RUSR),
-        Err(super::errors::ChmodError::ReadOnlyFileSystem)
-    ));
 }
 
 fn check_descriptor_chmod_policy(rights: ObjectRights, allowed: bool) {

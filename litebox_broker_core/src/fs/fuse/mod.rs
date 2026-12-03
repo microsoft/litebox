@@ -1052,6 +1052,21 @@ where
         Ok(())
     }
 
+    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<(), ChmodError> {
+        let (node, fh) = Self::handle_parts(h);
+        let mut attr = client::SetAttr {
+            valid: abi::fattr::MODE,
+            mode: host_mode(mode),
+            ..Default::default()
+        };
+        if let Some(fh) = fh {
+            attr.valid |= abi::fattr::FH;
+            attr.fh = fh;
+        }
+        self.setattr(node, attr)?;
+        Ok(())
+    }
+
     fn chmod(&self, target: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
         let node = Self::target_node(target);
         self.setattr(

@@ -976,6 +976,34 @@ fn test_nine_p_deep_path_walk() {
     assert_eq!(status.size, 12);
 }
 
+/// Whatever becomes of a renamed open file's mode, the file its name now names must not change.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_nine_p_descriptor_chmod_spares_a_replacement() {
+    let server = DiodServer::start();
+    let fs = connect_9p(&server);
+    let export = server.export_path();
+    std::fs::write(export.join("file"), b"data").unwrap();
+    let file = fs
+        .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.chmod_handle(USER, &file, Mode::RUSR).unwrap();
+    let host_mode = |name: &str| {
+        let metadata = std::fs::metadata(export.join(name)).unwrap();
+        std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777
+    };
+    assert_eq!(host_mode("file"), 0o400);
+    fs.rename(USER, None, "/file", None, "/renamed").unwrap();
+    std::fs::write(export.join("file"), b"replacement").unwrap();
+    std::fs::set_permissions(
+        export.join("file"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let _ = fs.chmod_handle(USER, &file, Mode::RUSR | Mode::WUSR | Mode::XUSR);
+    assert_eq!(host_mode("file"), 0o600);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn test_nine_p_chmod() {

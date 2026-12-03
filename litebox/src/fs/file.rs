@@ -663,8 +663,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
     }
 
     /// Changes permissions on this open object as `user`.
-    ///
-    /// Reports [`ChmodError::NotSupported`] when the broker cannot reach the open object.
     pub fn chmod(&self, user: UserInfo, mode: Mode) -> Result<(), ChmodError> {
         self.broker
             .chmod_handle(self.handle, user, mode & Mode::SUPPORTED)?

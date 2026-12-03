@@ -1812,6 +1812,38 @@ fn test_fuse_setuid_and_setgid_bits_are_dropped() {
     h.finish();
 }
 
+/// A descriptor's mode change reaches the object it holds, not whatever its name now names.
+#[test]
+fn test_fuse_descriptor_chmod_follows_the_open_object() {
+    let h = Harness::new();
+    let fs = &h.fs;
+    std::fs::write(h.host_path("file"), b"data").unwrap();
+    std::fs::create_dir(h.host_path("dir")).unwrap();
+    let file = fs
+        .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let dir = fs
+        .open(USER, None, "/dir", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.rename(USER, None, "/file", None, "/renamed").unwrap();
+    fs.rename(USER, None, "/dir", None, "/moved").unwrap();
+    std::fs::write(h.host_path("file"), b"replacement").unwrap();
+    std::fs::set_permissions(h.host_path("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    fs.chmod_handle(USER, &file, Mode::RUSR).unwrap();
+    fs.chmod_handle(USER, &dir, Mode::RUSR | Mode::XUSR)
+        .unwrap();
+    let host_mode = |path| {
+        let metadata = std::fs::metadata(h.host_path(path)).unwrap();
+        metadata.permissions().mode() & 0o7777
+    };
+    assert_eq!(
+        (host_mode("renamed"), host_mode("moved"), host_mode("file")),
+        (0o400, 0o500, 0o600)
+    );
+    drop((file, dir));
+    h.finish();
+}
+
 /// A file opened as not seekable (`FOPEN_NONSEEKABLE`) cannot be seeked, but is read and written
 /// at its position, which transfers of several requests continue from each one's end.
 #[test]

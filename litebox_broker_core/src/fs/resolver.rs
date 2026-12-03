@@ -104,26 +104,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 }
 
-/// Who authorizes metadata changes on an open object, captured when it is opened.
-#[derive(Clone, Copy)]
-enum MetadataAuthority {
-    /// The backend enforces its own permissions.
-    Backend,
-    /// The resolver checks ownership, and rejects changes on a read-only filesystem.
-    Resolver { read_only_fs: bool },
-}
-
-impl From<&PermissionCheck> for MetadataAuthority {
-    fn from(permissions: &PermissionCheck) -> Self {
-        match permissions {
-            PermissionCheck::ByBackend => Self::Backend,
-            PermissionCheck::ByResolver(permissions) => Self::Resolver {
-                read_only_fs: permissions.on_read_only_fs,
-            },
-        }
-    }
-}
-
 /// Credentials and caller identity for a pathname operation. Standalone resolvers may use
 /// [`UserInfo`] alone when there is no broker process.
 #[derive(Clone, Copy)]
@@ -806,21 +786,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let write_allowed = access_mode == OFlags::WRONLY || access_mode == OFlags::RDWR;
         let append_mode = flags.contains(OFlags::APPEND);
         let nonblocking = flags.contains(OFlags::NONBLOCK);
-        let entry = |handle, metadata_authority, seek_behavior, path: ResolvedPath| ResolverEntry {
-            handle,
-            _backend: core::marker::PhantomData,
-            read_allowed,
-            write_allowed,
-            position: 0,
-            directory_after_name: None,
-            append_mode,
-            nonblocking,
-            path_only,
-            metadata_authority,
-            seek_behavior,
-            name: path,
-            controlling_terminal: None,
-        };
+        let entry =
+            |handle, permissions_by_backend, seek_behavior, path: ResolvedPath| ResolverEntry {
+                handle,
+                _backend: core::marker::PhantomData,
+                read_allowed,
+                write_allowed,
+                position: 0,
+                directory_after_name: None,
+                append_mode,
+                nonblocking,
+                path_only,
+                permissions_by_backend,
+                seek_behavior,
+                name: path,
+                controlling_terminal: None,
+            };
 
         let resolution = self
             .final_resolution(&context, &path, walked)
@@ -830,7 +811,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 Err(OpenError::AlreadyExists)
             }
             Resolution::Found(ResolvedTarget::Dir(dir)) => {
-                let authority = MetadataAuthority::from(&dir.permissions);
+                let by_backend = matches!(dir.permissions, PermissionCheck::ByBackend);
                 // XXX(jayb): non-read, non-PATH dir opens check search instead of read (#884/#888
                 // workaround); Linux returns EISDIR for write opens.
                 if !path_only
@@ -845,7 +826,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 }
                 Ok(entry(
                     Handle::Dir(self.backend.open_dir(dir, flags)?),
-                    authority,
+                    by_backend,
                     SeekBehavior::NonSeekable,
                     path,
                 ))
@@ -876,10 +857,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         return Err(OpenError::AccessNotAllowed);
                     }
                 }
-                let authority = MetadataAuthority::from(&file.permissions);
+                let by_backend = matches!(file.permissions, PermissionCheck::ByBackend);
                 let file = self.backend.open_file(file, flags)?;
                 let seek_behavior = self.backend.seek_behavior(&file);
-                Ok(entry(Handle::File(file), authority, seek_behavior, path))
+                Ok(entry(Handle::File(file), by_backend, seek_behavior, path))
             }
             Resolution::MissingFinal { parent } if flags.contains(OFlags::CREAT) => {
                 let Some(name) = path.components.last() else {
@@ -896,7 +877,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     OpenError::ReadOnlyFileSystem,
                     OpenError::NoWritePerms,
                 )?;
-                let authority = MetadataAuthority::from(&parent.permissions);
+                let by_backend = matches!(parent.permissions, PermissionCheck::ByBackend);
                 let file = self.backend.create_file_at(
                     parent,
                     name,
@@ -906,7 +887,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     },
                 )?;
                 let seek_behavior = self.backend.seek_behavior(&file);
-                Ok(entry(Handle::File(file), authority, seek_behavior, path))
+                Ok(entry(Handle::File(file), by_backend, seek_behavior, path))
             }
             Resolution::MissingFinal { .. } => Err(PathError::NoSuchFileOrDirectory.into()),
         }
@@ -1148,8 +1129,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// Change permissions on the object held by an open descriptor.
-    ///
-    /// Read-only descriptors are accepted; path-only descriptors are not.
     pub fn chmod_handle<'a>(
         &self,
         context: impl Into<Context<'a>>,
@@ -1160,23 +1139,16 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if entry.path_only {
             return Err(ChmodError::PathOnly);
         }
-        match entry.metadata_authority {
-            MetadataAuthority::Backend => {}
-            // Like Linux, which checks the mount before ownership.
-            MetadataAuthority::Resolver { read_only_fs: true } => {
-                return Err(ChmodError::ReadOnlyFileSystem);
-            }
-            MetadataAuthority::Resolver {
-                read_only_fs: false,
-            } => {
-                let owner = self
-                    .backend
-                    .status(context.caller, entry.handle.as_ref())
-                    .map_err(|_| ChmodError::Io)?
-                    .owner;
-                if !Self::owns_or_root(&context, owner) {
-                    return Err(ChmodError::NotTheOwner);
-                }
+        // TODO: Linux checks for a read-only mount before ownership, so a non-owner gets EROFS
+        // there, where this (like `chmod` and `chown`) reports EPERM.
+        if !entry.permissions_by_backend {
+            let owner = self
+                .backend
+                .status(context.caller, entry.handle.as_ref())
+                .map_err(|_| ChmodError::Io)?
+                .owner;
+            if !Self::owns_or_root(&context, owner) {
+                return Err(ChmodError::NotTheOwner);
             }
         }
         match self.backend.chmod_handle(entry.handle.as_ref(), mode) {
@@ -1198,12 +1170,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .walk_to_open_object(context, entry)
             .map_err(chmod_walk_error)?
             .ok_or(ChmodError::Unsupported)?;
-        Self::authorize_metadata_change(
-            context,
-            &target,
-            ChmodError::ReadOnlyFileSystem,
-            ChmodError::NotTheOwner,
-        )?;
+        if !Self::may_change_metadata(context, &target) {
+            return Err(ChmodError::NotTheOwner);
+        }
         self.backend.chmod(target, mode)
     }
 
@@ -1221,30 +1190,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             return true;
         };
         Self::owns_or_root(context, permissions.owner)
-    }
-
-    /// Authorizes an ownership-gated metadata change, checking the mount before ownership like
-    /// Linux.
-    fn authorize_metadata_change<E>(
-        context: &Context,
-        target: &ResolvedTarget<'_>,
-        read_only: E,
-        not_owner: E,
-    ) -> Result<(), E> {
-        let permissions = match target {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
-        };
-        if let PermissionCheck::ByResolver(permissions) = permissions
-            && permissions.on_read_only_fs
-        {
-            return Err(read_only);
-        }
-        if Self::may_change_metadata(context, target) {
-            Ok(())
-        } else {
-            Err(not_owner)
-        }
     }
 
     fn authorize_set_times(
@@ -1363,12 +1308,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let target = self
             .resolve_target(&context, &path, walked)
             .map_err(walk_error_or(ChmodError::Io))?;
-        Self::authorize_metadata_change(
-            &context,
-            &target,
-            ChmodError::ReadOnlyFileSystem,
-            ChmodError::NotTheOwner,
-        )?;
+        if !Self::may_change_metadata(&context, &target) {
+            return Err(ChmodError::NotTheOwner);
+        }
         self.backend.chmod(target, mode)
     }
 
@@ -1388,12 +1330,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let target = self
             .resolve_target(&context, &path, walked)
             .map_err(walk_error_or(ChownError::Io))?;
-        Self::authorize_metadata_change(
-            &context,
-            &target,
-            ChownError::ReadOnlyFileSystem,
-            ChownError::NotTheOwner,
-        )?;
+        if !Self::may_change_metadata(&context, &target) {
+            return Err(ChownError::NotTheOwner);
+        }
         self.backend.chown(target, user, group)
     }
 
@@ -1947,7 +1886,7 @@ pub struct ResolverEntry<Backend: super::backend::Backend> {
     /// Whether reads and writes that would block fail instead of waiting.
     nonblocking: bool,
     path_only: bool,
-    metadata_authority: MetadataAuthority,
+    permissions_by_backend: bool,
     seek_behavior: SeekBehavior,
     /// Symlink-expanded location of the opened object, relative to the directory it was opened
     /// from (or to the root), as resolved when it was opened. Backend operations that need a

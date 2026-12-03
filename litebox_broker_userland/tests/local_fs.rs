@@ -96,9 +96,10 @@ fn descriptor_chmod_survives_rename_and_unlink() {
     );
 }
 
-#[cfg(unix)]
+// Other hosts name a held directory by its path, which they reject once it is stale.
+#[cfg(target_os = "linux")]
 #[test]
-fn descriptor_chmod_directory_and_read_only_mount() {
+fn descriptor_chmod_follows_a_renamed_and_removed_directory() {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir(temp.path().join("directory")).unwrap();
     let resolver = Resolver::<TestPlatform, _>::new(backend(temp.path()));
@@ -117,7 +118,12 @@ fn descriptor_chmod_directory_and_read_only_mount() {
             .mode,
         Mode::RUSR | Mode::XUSR
     );
+}
 
+#[cfg(unix)]
+#[test]
+fn descriptor_chmod_on_read_only_mount() {
+    let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("file"), b"data").unwrap();
     let read_only = Resolver::<TestPlatform, _>::new(ReadOnly::new(backend(temp.path())));
     let open = read_only
