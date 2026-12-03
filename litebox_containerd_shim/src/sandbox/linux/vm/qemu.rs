@@ -71,7 +71,7 @@ pub(super) fn command(command: &mut Command, vm: &Vm) {
         let mut chardev = OsString::from(format!("socket,id=fs{index},path="));
         chardev.push(option_value(socket.as_os_str()));
         let mut device = OsString::from(format!("vhost-user-fs-pci,chardev=fs{index},tag="));
-        device.push(option_value(OsStr::new(tag)));
+        device.push(tag);
         command
             .arg("-chardev")
             .arg(chardev)

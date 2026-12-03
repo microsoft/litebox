@@ -5,10 +5,9 @@
 //! ([`cloud_hypervisor`]), which boots the guest service as process 1. The guardian runs the VMM,
 //! whose pid is the broker's, its daemons, and a `virtiofsd` for each directory bind.
 //!
-//! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive and the `policy`,
-//! the egress rules (see `litebox_broker_vm_kernel`'s docs). The VM serves one directory bind at
-//! most for now, as a virtio-fs device whose tag is its guest path, which the kernel keeps
-//! read-only; `virtiofsd` runs without its sandbox, which needs user namespaces, as the broker's
+//! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy`, the
+//! egress rules, and the `binds` (see `litebox_broker_vm_kernel`'s docs). The VM serves one
+//! directory bind at most for now, as a virtio-fs device, which the kernel keeps read-only; `virtiofsd` runs without its sandbox, which needs user namespaces, as the broker's
 //! user. The VM publishes no ports yet. The VMM's stdout is the kernel's log, and its stderr the
 //! processes' output. The vhost-user daemons map the guest's memory: `virtiofsd`, QEMU's
 //! `vhost-device-vsock`, and Cloud Hypervisor's passt, which faces remote peers.
@@ -54,8 +53,6 @@ fn kernel_command_line() -> String {
 const KERNEL: &str = "litebox_runner_vm_kernel";
 const RUNNER: &str = "litebox_runner_linux_on_vm_userland";
 const VIRTIOFSD: &str = "virtiofsd";
-/// The longest tag of a virtio-fs device (`virtio_fs_config`'s).
-const MAX_TAG: usize = 36;
 /// Guest RAM besides the payload's without a memory limit.
 const DEFAULT_MEMORY_MIB: u64 = 2048;
 /// Guest RAM besides a memory limit's and the payload's, for the kernel and the guest service.
@@ -141,8 +138,8 @@ struct Vm<'a> {
     cpus: usize,
     /// Whether the guest has a network device: with egress rules only.
     network: bool,
-    /// The directory binds' guest paths, their virtio-fs tags, and their `virtiofsd`s' sockets.
-    shares: Vec<(&'a str, PathBuf)>,
+    /// The directory binds' virtio-fs tags, and their `virtiofsd`s' sockets.
+    shares: Vec<(String, PathBuf)>,
 }
 
 /// Adds the guardian's arguments for the VM of `vmm` to `command`, packing the payload first: the
@@ -165,16 +162,6 @@ pub fn guardian_arguments(
             binds.len()
         )));
     }
-    if let Some(bind) = binds.iter().find(|bind| bind.destination.len() > MAX_TAG) {
-        return Err(unsupported(format!(
-            "the directory bind at {} is too deep for the VM, whose share is mounted at its \
-             virtio-fs tag, of at most {MAX_TAG} bytes",
-            bind.destination
-        )));
-    }
-    if vmm == Vmm::CloudHypervisor {
-        cloud_hypervisor::check_binds(binds)?;
-    }
     let virtiofsd = std::env::var_os("LITEBOX_VIRTIOFSD").unwrap_or_else(|| VIRTIOFSD.into());
     let kernel = program("LITEBOX_VM_KERNEL", KERNEL);
     if !kernel.is_file() {
@@ -185,7 +172,12 @@ pub fn guardian_arguments(
     }
     let runner = program("LITEBOX_VM_RUNNER", RUNNER);
     let policy = policy(&plan.egress);
-    let payload_size = pack_payload(state, archive, &runner, policy.as_bytes())?;
+    let tag = |index: usize| format!("virtiofs{index}");
+    let mut kernel_binds = Vec::new();
+    for (index, bind) in binds.iter().enumerate() {
+        add_bind(&mut kernel_binds, &tag(index), "/", &bind.destination);
+    }
+    let payload_size = pack_payload(state, archive, &runner, policy.as_bytes(), &kernel_binds)?;
     let host_cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let vm = Vm {
         state,
@@ -194,10 +186,7 @@ pub fn guardian_arguments(
         cpus: cpus(plan.resources.cpus, host_cpus),
         network: !policy.is_empty(),
         shares: (binds.iter().enumerate())
-            .map(|(index, bind)| {
-                let socket = state.device_socket(&format!("virtiofs{index}"));
-                (bind.destination.as_str(), socket)
-            })
+            .map(|(index, _)| (tag(index), state.device_socket(&tag(index))))
             .collect(),
     };
     command.env("PATH", search_path()?);
@@ -234,6 +223,15 @@ fn policy(egress: &Egress) -> String {
     policy
 }
 
+/// Adds to the payload's `binds` (see `litebox_broker_vm_kernel`'s docs) the `directory` of the
+/// share `tag` at `destination`: each ended by a NUL, which no path holds.
+fn add_bind(binds: &mut Vec<u8>, tag: &str, directory: &str, destination: &str) {
+    for field in [tag, directory, destination] {
+        binds.extend(field.as_bytes());
+        binds.push(0);
+    }
+}
+
 /// The guest RAM, in MiB, for the memory limit `limit` and a payload of `payload` bytes.
 fn memory_mib(limit: Option<u64>, payload: u64) -> u64 {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
@@ -251,9 +249,15 @@ fn memory_mib(limit: Option<u64>, payload: u64) -> u64 {
     memory.min(MAX_MEMORY_MIB)
 }
 
-/// Packs the payload of `state`, with `policy`, and removes the root archive, read from `archive`.
-/// Returns the payload's size.
-fn pack_payload(state: &StateDir, mut archive: File, runner: &Path, policy: &[u8]) -> Result<u64> {
+/// Packs the payload of `state`, with `policy` and `binds`, and removes the root archive, read from
+/// `archive`. Returns the payload's size.
+fn pack_payload(
+    state: &StateDir,
+    mut archive: File,
+    runner: &Path,
+    policy: &[u8],
+    binds: &[u8],
+) -> Result<u64> {
     let path = state.payload();
     let failed = |error: io::Error| internal(format!("cannot write {}: {error}", path.display()));
     let unreadable = |source: &Path, error: io::Error| {
@@ -284,8 +288,10 @@ fn pack_payload(state: &StateDir, mut archive: File, runner: &Path, policy: &[u8
             .len();
         append_file(&mut writer, name, Box::new(file), size).map_err(failed)?;
     }
-    let size = u64::try_from(policy.len()).expect("small");
-    append_file(&mut writer, "policy", Box::new(policy), size).map_err(failed)?;
+    for (name, content) in [("policy", policy), ("binds", binds)] {
+        let size = u64::try_from(content.len()).expect("small");
+        append_file(&mut writer, name, Box::new(content), size).map_err(failed)?;
+    }
     let file = finish(writer).map_err(failed)?;
     if let Err(error) = std::fs::remove_file(state.archive()) {
         log::warn!("cannot remove the packed root archive: {error}");
@@ -312,7 +318,9 @@ mod tests {
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
 
-    use super::{MAX_CPUS, MAX_MEMORY_MIB, StateDir, cpus, memory_mib, pack_payload, policy};
+    use super::{
+        MAX_CPUS, MAX_MEMORY_MIB, StateDir, add_bind, cpus, memory_mib, pack_payload, policy,
+    };
 
     /// A state directory below `root`, the runner, and an archive written there, open.
     fn packing(root: &Path) -> (StateDir, std::path::PathBuf, File) {
@@ -340,7 +348,7 @@ mod tests {
         std::fs::write(&secret, "secret").unwrap();
         std::fs::remove_file(state.archive()).unwrap();
         std::os::unix::fs::symlink(&secret, state.archive()).unwrap();
-        pack_payload(&state, archive, &runner, b"").unwrap();
+        pack_payload(&state, archive, &runner, b"", b"").unwrap();
         let payload = std::fs::read(state.payload()).unwrap();
         let holds = |bytes: &[u8]| payload.windows(bytes.len()).any(|window| window == bytes);
         assert!(holds(b"archive") && holds(b"RUNNER") && !holds(b"secret"));
@@ -356,8 +364,17 @@ mod tests {
         let victim = dir.path().join("victim");
         std::fs::write(&victim, "victim").unwrap();
         std::os::unix::fs::symlink(&victim, state.payload()).unwrap();
-        assert!(pack_payload(&state, archive, &runner, b"").is_err());
+        assert!(pack_payload(&state, archive, &runner, b"", b"").is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+    }
+
+    /// As `litebox_broker_vm_kernel`'s `share::parse` reads them: any name but NUL's.
+    #[test]
+    fn binds_hold_spaces_and_line_breaks() {
+        let mut binds = Vec::new();
+        add_bind(&mut binds, "a", "/", "/mnt/all");
+        add_bind(&mut binds, "b", "/team data", "/a\nb");
+        assert_eq!(binds, b"a\0/\0/mnt/all\0b\0/team data\0/a\nb\0");
     }
 
     #[test]

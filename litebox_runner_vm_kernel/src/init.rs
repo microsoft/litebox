@@ -42,6 +42,10 @@ pub const RUNNER: &str = "linux-runner.elf";
 /// it, sockets reach only the guest network.
 pub const POLICY: &str = "policy";
 
+/// The payload's `binds` (see `litebox_broker_vm_kernel`'s docs): the
+/// directories of the virtio-fs devices' exports that processes see.
+pub const BINDS: &str = "binds";
+
 /// Why init did not run to completion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunError {

@@ -2227,12 +2227,13 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
             serde_json::json!({"io.litebox.egress.udp": "10.0.0.1/8:53"}),
             Code::INVALID_ARGUMENT,
         ),
+        // No path holds a NUL.
+        (
+            "mounts",
+            serde_json::json!([{"destination": "/a\0b", "type": "bind", "source": data, "options": ["ro"]}]),
+            Code::INVALID_ARGUMENT,
+        ),
     ];
-    if backend == Backend::CloudHypervisor {
-        // A comma separates its options.
-        let bind = serde_json::json!({"destination": "/a,b", "type": "bind", "source": data, "options": ["ro"]});
-        cases.push(("mounts", serde_json::json!([bind]), Code::UNIMPLEMENTED));
-    }
     if backend != Backend::Userland {
         // The VM publishes no ports yet.
         cases.push((
@@ -2240,16 +2241,11 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
             serde_json::json!({"io.litebox.publish.tcp": "127.0.0.1:20881:80"}),
             Code::UNIMPLEMENTED,
         ));
-        // One directory bind at most, at a guest path of at most 36 bytes, its virtio-fs tag.
+        // One directory bind at most.
         let bind = |destination: &str| serde_json::json!({"destination": destination, "type": "bind", "source": data, "options": ["ro"]});
         cases.push((
             "mounts",
             serde_json::json!([bind("/first"), bind("/second")]),
-            Code::UNIMPLEMENTED,
-        ));
-        cases.push((
-            "mounts",
-            serde_json::json!([bind("/a/directory/bind/beyond/thirty-six/bytes")]),
             Code::UNIMPLEMENTED,
         ));
     }

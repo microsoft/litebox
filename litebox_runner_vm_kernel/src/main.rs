@@ -12,8 +12,8 @@
 //! device, if there is one, their sockets reach the VM's network device, if
 //! there is one, as the payload's `policy` allows ([`init::POLICY`]), and
 //! their vsock sockets the host through the VM's socket device, if there is
-//! one; programs also see the host directories of virtio-fs devices,
-//! read-only, at their tags ([`devices`]).
+//! one; programs also see directories of the virtio-fs devices' exports,
+//! read-only, where the payload's `binds` puts them ([`init::BINDS`]).
 //!
 //! Every CPU runs the processes ([`litebox_shim_vm_kernel::sched`],
 //! [`cpu_main`]).
@@ -43,7 +43,7 @@ use alloc::vec::Vec;
 use core::panic::PanicInfo;
 use litebox_bootloader::Kernel;
 use litebox_broker_protocol::process::PidNamespaceOptions;
-use litebox_broker_vm_kernel::policy;
+use litebox_broker_vm_kernel::{policy, share};
 use litebox_common_vm_abi::program::ExitStatus;
 use litebox_hal::{power, serial, serial_println};
 use litebox_platform_vm_kernel::VmKernel;
@@ -97,12 +97,25 @@ fn kernel_main(kernel: Kernel) -> ! {
         .map_or_else(litebox_broker_core::SocketPolicy::guest_network, |text| {
             policy::parse(text).unwrap_or_else(|error| panic!("{}: {error}", init::POLICY))
         });
+    let mut binds = payload.file(init::BINDS).map_or_else(Vec::new, |text| {
+        share::parse(text).unwrap_or_else(|error| panic!("{}: {error}", init::BINDS))
+    });
+    let shares: Vec<share::Share> = (devices.shares().into_iter())
+        .map(|(tag, transport)| share::Share {
+            binds: binds.extract_if(.., |bind| bind.tag == tag).collect(),
+            tag,
+            transport,
+        })
+        .collect();
+    if let Some(bind) = binds.first() {
+        panic!("{}: no virtio-fs device is {:?}", init::BINDS, bind.tag);
+    }
     // Before any broker thread exists: a share's connection (FUSE's init) halts.
     let broker = litebox_broker_vm_kernel::Broker::new(litebox_broker_vm_kernel::Config {
         platform: kernel.platform,
         console: devices,
         root: payload.file("rootfs.tar"),
-        shares: devices.shares(),
+        shares,
         network: devices.network(),
         socket_policy,
         vsock: devices.vsock(),

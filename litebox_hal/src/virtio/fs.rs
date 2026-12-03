@@ -8,11 +8,13 @@
 //! ```text
 //! -object memory-backend-memfd,id=mem,size=2G,share=on -machine memory-backend=mem
 //! -chardev socket,id=fs0,path=/tmp/fs.sock
-//! -device vhost-user-fs-pci,chardev=fs0,tag=/mnt/host
+//! -device vhost-user-fs-pci,chardev=fs0,tag=share
 //! ```
 //!
 //! or Cloud Hypervisor's `--memory size=2G,shared=on --fs
-//! tag=/mnt/host,socket=/tmp/fs.sock` (the daemon accesses the guest's RAM).
+//! tag=share,socket=/tmp/fs.sock` (the daemon accesses the guest's RAM). The
+//! VM kernel mounts the directories that its payload's `binds` names by the
+//! tag, e.g., `share`, `/` and `/mnt/host` for all of it at `/mnt/host`.
 //!
 //! A request is a chain laid out as Linux's driver lays it out: its header
 //! and arguments, its payload (a `FUSE_WRITE`'s data) if any, room for the

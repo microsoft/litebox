@@ -56,6 +56,22 @@
 //! destination beyond the guest network; at most
 //! [`litebox_broker_core::MAX_DESTINATION_RULES`] a protocol. Empty lines are
 //! ignored; others are rejected.
+//!
+//! # `binds`
+//!
+//! The directories of [`Config::shares`]' exports mounted read-only
+//! ([`share::parse`]): for each, a tag, a directory and a path, each ended by
+//! a NUL, which no path holds, so that they hold any other character, e.g.,
+//! with `\0` for NUL:
+//!
+//! ```text
+//! share\0/0\0/data\0share\0/\0/mnt/host\0
+//! ```
+//!
+//! mounts the share `share`'s `/0` at `/data`, and all of it at `/mnt/host`.
+//! The paths are absolute and normalized, the latter neither `/` nor in
+//! `/dev` or `/proc`, which the broker serves, and each bind's own. Without
+//! `binds`, no share is mounted.
 
 #![cfg(target_arch = "x86_64")]
 #![no_std]
@@ -148,7 +164,7 @@ pub struct Config {
     pub console: &'static dyn stdio::Console,
     /// A tar, the root's read-only lower layer, e.g., a Linux program's files.
     pub root: Option<&'static [u8]>,
-    /// Host directories, each mounted read-only at its path.
+    /// Host directories, whose binds are each mounted read-only at its path.
     pub shares: Vec<share::Share>,
     /// The network sockets reach beyond the guest, if any.
     pub network: Option<&'static dyn Network>,
@@ -218,7 +234,7 @@ impl Broker {
     ///
     /// # Panics
     ///
-    /// Without a hardware CSPRNG, on a second call, or if a share cannot be
+    /// Without a hardware CSPRNG, on a second call, or if a bind cannot be
     /// mounted.
     pub fn new(config: Config) -> Self {
         let deadline = Arc::new(PublishedDeadline::new());

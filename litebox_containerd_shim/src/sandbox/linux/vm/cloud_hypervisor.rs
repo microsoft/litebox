@@ -12,8 +12,7 @@ use std::process::Command;
 use litebox_broker_core::socket::{GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS};
 
 use super::{GUEST_CID, Vm};
-use crate::spec::Bind;
-use crate::{Result, error, unsupported};
+use crate::{Result, error};
 
 const CLOUD_HYPERVISOR: &str = "cloud-hypervisor";
 const PASST: &str = "passt";
@@ -31,19 +30,6 @@ pub(super) fn check() -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Fails if Cloud Hypervisor cannot take the tags of `binds`: one with a comma, which separates its
-/// options.
-pub(super) fn check_binds(binds: &[Bind]) -> Result<()> {
-    match binds.iter().find(|bind| bind.destination.contains(',')) {
-        Some(bind) => Err(unsupported(format!(
-            "Cloud Hypervisor cannot take the directory bind at {}, whose virtio-fs tag would \
-             hold a comma",
-            bind.destination
-        ))),
-        None => Ok(()),
-    }
 }
 
 /// Adds passt, the network device of `vm` if it has one, to the guardian's arguments `command`.
