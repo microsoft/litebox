@@ -344,7 +344,7 @@ fn exchange_secrets(platform: &'static Platform, request_pa: u64) -> i64 {
     let vtl1 = LvbsVtl1Gate::mint(platform);
     let result = vtl1
         .set_platform_root_key(&request.prk)
-        .and_then(|()| vtl1.set_crng_seed(&request.idks_seed));
+        .and_then(|()| vtl1.set_crng_seed(&request.crng_seed));
     if let Err(error) = result {
         return vsm_error_to_errno(error).as_neg().into();
     }

@@ -37,7 +37,7 @@ pub const IDKS_PUB_MAX_LEN: usize = 120;
 #[repr(C)]
 pub struct ExchangeSecretsRequest {
     pub prk: [u8; PRK_LEN],
-    pub idks_seed: [u8; CRNG_SEED_LEN],
+    pub crng_seed: [u8; CRNG_SEED_LEN],
     pub key_alg_variant: u32,
     pub ringbuffer_pa: u64,
     pub ringbuffer_size: u64,
