@@ -1006,6 +1006,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getgroups { .. }
                     | SyscallRequest::Getresuid { .. }
                     | SyscallRequest::Getresgid { .. }
+                    // Only requests that change no ID succeed, such as `POSIX_SPAWN_RESETIDS`.
+                    | SyscallRequest::SetUserIds { .. }
+                    | SyscallRequest::SetGroupIds { .. }
                     | SyscallRequest::Setpgid { .. }
                     | SyscallRequest::Getpgid { .. }
                     | SyscallRequest::Getpgrp
@@ -1766,6 +1769,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::Getgid => Ok(self.sys_getgid() as usize),
             SyscallRequest::Geteuid => Ok(self.sys_geteuid() as usize),
             SyscallRequest::Getegid => Ok(self.sys_getegid() as usize),
+            SyscallRequest::SetUserIds { ids } => syscall!(sys_set_user_ids(ids)),
+            SyscallRequest::SetGroupIds { ids } => syscall!(sys_set_group_ids(ids)),
             SyscallRequest::Getresuid { ruid, euid, suid } => {
                 let credentials = &self.credentials;
                 Self::sys_getres_ids(credentials.uid, credentials.euid, [ruid, euid, suid])

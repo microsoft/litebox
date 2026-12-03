@@ -63,14 +63,15 @@ int main(void) {
     }
     failures += wait_for(bad_args_child, "bad_args", EINVAL);
 
-    // A vfork child reads the IDs it shares with its parent, as `posix_spawn` does for make's jobs
-    // with `POSIX_SPAWN_RESETIDS`.
+    // A vfork child reads the IDs it shares with its parent and resets its effective IDs to them,
+    // as `posix_spawn` does for make's jobs with `POSIX_SPAWN_RESETIDS`.
     uid_t uid = getuid(), euid = geteuid();
     gid_t gid = getgid(), egid = getegid();
     pid_t ids_child = vfork();
     if (ids_child == 0) {
         int same = getuid() == uid && geteuid() == euid && getgid() == gid &&
-                   getegid() == egid && getgroups(0, NULL) >= 0;
+                   getegid() == egid && getgroups(0, NULL) >= 0 &&
+                   setresuid(-1, uid, -1) == 0 && setresgid(-1, gid, -1) == 0;
         _exit(same ? 40 : 1);
     }
     if (ids_child < 0) {
