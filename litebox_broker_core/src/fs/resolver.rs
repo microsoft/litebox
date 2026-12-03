@@ -1280,9 +1280,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 let new_position = base
                     .checked_add_signed(offset)
                     .ok_or(SeekError::InvalidOffset)?;
-                // TODO(jayb): Linux allows regular files to seek past EOF, while some backends or
-                // file types may not. Model that distinction instead of using one resolver rule.
-                if new_position > file_len {
+                // Regular files may be positioned past their end, where reads find nothing and
+                // writes fill the gap with zeros. Positions stay within signed offsets.
+                if isize::try_from(new_position).is_err() {
                     return Err(SeekError::InvalidOffset);
                 }
                 entry.position = new_position;

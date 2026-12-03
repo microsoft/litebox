@@ -1963,6 +1963,40 @@ mod in_mem {
         assert_eq!(&buf2[..n2], b"Xbcdef12");
     }
 
+    #[test]
+    fn seek_past_end_reads_nothing_and_writes_leave_a_hole() {
+        let fs = in_mem_fs();
+        world_writable_root(&fs);
+        let mut fd = fs
+            .open(
+                USER,
+                None,
+                "/holes",
+                OFlags::CREAT | OFlags::RDWR,
+                Mode::RWXU,
+            )
+            .expect("open failed");
+        fs.write(&mut fd, b"ab", None).expect("write failed");
+
+        assert_eq!(
+            fs.seek(&mut fd, 5, SeekWhence::RelativeToEnd)
+                .expect("seek past the end"),
+            7
+        );
+        let mut buf = [0xffu8; 16];
+        assert_eq!(fs.read(&mut fd, &mut buf, None).expect("read failed"), 0);
+        fs.write(&mut fd, b"z", None).expect("write past the end");
+
+        fs.seek(&mut fd, 0, SeekWhence::RelativeToBeginning)
+            .expect("rewind failed");
+        let n = fs.read(&mut fd, &mut buf, None).expect("read failed");
+        assert_eq!(&buf[..n], b"ab\0\0\0\0\0z");
+        assert!(matches!(
+            fs.seek(&mut fd, -1, SeekWhence::RelativeToBeginning),
+            Err(crate::fs::errors::SeekError::InvalidOffset)
+        ));
+    }
+
     /// Create `path` holding `data`, as the unprivileged user.
     fn create_with_content(fs: &InMemFs, path: &str, data: &[u8]) {
         let mut fd = fs
