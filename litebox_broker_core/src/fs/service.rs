@@ -1536,8 +1536,8 @@ pub fn mount_in_mem(process: &BrokerProcess, path: &str, user: FileUser) -> Resu
 /// root is its view's, so the old root is gone at once.
 ///
 /// Fails with `NotOwner` unless `user` is root, `NotSupported` unless `target` names the root,
-/// `InvalidArgument` unless `source` names the root of a mount other than `/` or if the caller
-/// has other threads, and `Busy` if other processes share the caller's view.
+/// `InvalidArgument` unless `source` names the root of a mount other than `/`, and `Busy` if other
+/// processes share the caller's view.
 pub fn move_mount(
     process: &BrokerProcess,
     source: &str,
@@ -2413,16 +2413,6 @@ mod tests {
                 )
                 .unwrap()
         };
-        let threaded = alone();
-        for _ in 0..2 {
-            threaded.create_thread().unwrap();
-        }
-        assert_eq!(
-            move_to_root(&threaded, "/c", "/", user),
-            Ok(Err(FileError::InvalidArgument)),
-            "another thread could change the mount namespace meanwhile"
-        );
-
         let mover = alone();
         let old_root = open(
             &mover,
@@ -2480,6 +2470,69 @@ mod tests {
             path_status(&owner, None, "/c/inner", user, true).map(|r| r.map(|_| ())),
             Ok(Ok(())),
             "other mount namespaces are unchanged"
+        );
+    }
+
+    #[test]
+    fn a_process_joining_a_mount_view_starts_at_its_root() {
+        use litebox_broker_protocol::process::JoinNamespacesRequest;
+
+        let fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(
+            crate::fs::composer::Composer::<TestPlatform>::builder()
+                .mount("/", InMem::<TestPlatform>::new)
+                .build()
+                .unwrap(),
+        ));
+        let (broker, owner, _, sink) = broker_with_root_anchor(Arc::clone(&fs));
+        let user = FileUser::ROOT;
+        assert_eq!(mkdir(&owner, None, "/c", user, FileMode::RWXU), Ok(Ok(())));
+        assert_eq!(mount_in_mem(&owner, "/c", user), Ok(Ok(())));
+        for path in ["/c/inner", "/c/other"] {
+            assert_eq!(mkdir(&owner, None, path, user, FileMode::RWXU), Ok(Ok(())));
+        }
+        let alone = || {
+            let process = broker
+                .core
+                .create_process(
+                    CallerCredential::Unauthenticated,
+                    &broker.pid_namespace,
+                    &fs.copy_mount_view().unwrap(),
+                    &broker.job,
+                    broker.host_names.clone(),
+                    None,
+                )
+                .unwrap();
+            process.complete_start().unwrap();
+            process
+        };
+        let source = alone();
+        assert_eq!(move_mount(&source, "/c", "/", user), Ok(Ok(())));
+        let join = |process: &BrokerProcess| {
+            let handle = process
+                .open_process_handle(source.id(), FileOpenFlags::NONE, &sink)
+                .unwrap();
+            process.join_namespaces(JoinNamespacesRequest {
+                source: handle,
+                children_pid_namespace: false,
+                mount_view: true,
+            })
+        };
+
+        let joiner = alone();
+        assert_eq!(
+            chdir(&joiner, None, PathAnchor::None, "/c/inner", user),
+            Ok(Ok(()))
+        );
+        join(&joiner).unwrap();
+        assert_eq!(getcwd(&joiner, None), Ok(Ok("/".into())));
+        let status = |path| path_status(&joiner, None, path, user, true).map(|r| r.map(|_| ()));
+        assert_eq!(status("/inner"), Ok(Ok(())));
+        assert_eq!(status("/c"), Ok(Err(FileError::NoSuchFileOrDirectory)));
+        // The two share the view now, so neither can move its root.
+        assert_eq!(mount_in_mem(&joiner, "/other", user), Ok(Ok(())));
+        assert_eq!(
+            move_mount(&source, "/other", "/", user),
+            Ok(Err(FileError::Busy))
         );
     }
 

@@ -80,6 +80,8 @@ pub enum ProcessError {
 pub struct NamespacesToJoin {
     /// Its PID namespace, for this process's later children.
     pub children_pid_namespace: bool,
+    /// Its mount view, whose root becomes this process's working directory.
+    pub mount_view: bool,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
@@ -149,11 +151,13 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         }
         let NamespacesToJoin {
             children_pid_namespace,
+            mount_view,
         } = namespaces;
         broker
             .join_namespaces(JoinNamespacesRequest {
                 source: source.handle(),
                 children_pid_namespace,
+                mount_view,
             })
             .map_err(join_error)
     }

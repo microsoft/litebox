@@ -562,6 +562,12 @@ impl MountMember {
     }
 }
 
+impl Clone for MountMember {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.0))
+    }
+}
+
 impl Drop for MountMember {
     fn drop(&mut self) {
         if let Some(members) = self.0.members() {
@@ -574,8 +580,12 @@ struct BrokerProcessState {
     status: ProcessStatus,
     /// The file service through which this process opens files and resolves paths.
     /// `create_namespaces` may replace it with a copy that has a private mount view,
-    /// [`crate::fs::move_mount`] with a view of one of its mounts, and teardown clears
-    /// it. Open files keep the service that opened them.
+    /// `join_namespaces` with another process's, [`crate::fs::move_mount`] with a view of one of
+    /// its mounts, and teardown clears it. Open files keep the service that opened them.
+    ///
+    /// XXX: The first three are only for a single-threaded process, which the shim checks, since
+    /// the broker doesn't order them against the process's other requests (e.g., `chdir`, mounts,
+    /// forks). Allowing more threads needs that ordering.
     fs: Option<MountMember>,
     /// Final termination status reported by the running process.
     reported_exit_status: Option<ProcessExitStatus>,
@@ -858,6 +868,15 @@ impl BrokerProcess {
         &self.core
     }
 
+    fn mount_member(&self) -> Result<MountMember> {
+        let state = self.state.lock();
+        // A pending child whose creator dies is marked failed before it stops being pending.
+        if !self.namespaces_joinable(&state) || self.is_pending() {
+            return Err(BrokerError::PeerClosed);
+        }
+        state.fs.clone().ok_or(BrokerError::PeerClosed)
+    }
+
     pub(crate) fn file_service(&self) -> Result<Arc<dyn FileService>> {
         self.state
             .lock()
@@ -1053,7 +1072,9 @@ impl BrokerProcess {
     /// refers to, all of them or none. A joined PID namespace replaces the one
     /// this process's later children go into; joining its own resets that. As
     /// in Linux, an ended namespace can be joined, though no child can then be
-    /// created in it. Joining charges no namespace quota.
+    /// created in it. Joining charges no namespace quota. A joined mount view
+    /// replaces this process's, and its root becomes the working directory; a
+    /// process handle is all it takes.
     ///
     /// A request selecting no namespace only checks the source.
     ///
@@ -1066,6 +1087,8 @@ impl BrokerProcess {
     /// - For a PID namespace, `InvalidArgument` unless it is this process's or
     ///   nested in it, and `PeerClosed` if it is nested and has no recorded
     ///   first process yet.
+    /// - For a mount view, `PeerClosed` while the source's creator hasn't started
+    ///   it, since the creator may still replace the source's view.
     pub fn join_namespaces(&self, request: JoinNamespacesRequest) -> Result<JoinedNamespaces> {
         let source = self.process_handle_target(request.source)?;
         if !source.has_joinable_namespaces() {
@@ -1091,12 +1114,25 @@ impl BrokerProcess {
         } else {
             None
         };
+        let joined_mount_view = if request.mount_view {
+            // Taken under the source's state lock, so that a move of a mount onto the source's
+            // root (see `replace_mount_view`) either counts this process or has happened.
+            Some(source.mount_member()?)
+        } else {
+            None
+        };
         // Held only to drop after the guards, declared later, as `source` does.
         let mut _replaced = None;
+        let mut _replaced_mount_view = None;
+        let mut _replaced_cwd = None;
         let children_pid_namespace_nested = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             if !self.accepts_operations(&state) {
                 return Err(BrokerError::PeerClosed);
+            }
+            if let Some(view) = joined_mount_view {
+                _replaced_mount_view = state.fs.replace(view);
+                _replaced_cwd = self.fs_state.cwd.lock().take();
             }
             // Last, since its lock may not nest another.
             let mut children_namespace = self.children_namespace.lock();
@@ -1329,6 +1365,14 @@ impl BrokerProcess {
         })?;
         let _in_flight = InFlight(&child.pending_fd_calls);
         f(&child)
+    }
+
+    /// Whether this process's creator hasn't started it yet, and so may still replace its
+    /// namespaces.
+    fn is_pending(&self) -> bool {
+        self.pending_fd_access
+            .as_ref()
+            .is_some_and(|(_, active)| active.load(Ordering::Acquire))
     }
 
     fn revoke_pending_fd_access(&self) {
@@ -1984,8 +2028,11 @@ impl BrokerProcess {
     /// none once its runner reports its exit status, which it does after all
     /// guest threads exited, though it stays running until host teardown.
     fn has_joinable_namespaces(&self) -> bool {
-        let state = self.state.lock();
-        self.is_active(&state)
+        self.namespaces_joinable(&self.state.lock())
+    }
+
+    fn namespaces_joinable(&self, state: &BrokerProcessState) -> bool {
+        self.is_active(state)
             && matches!(
                 state.status,
                 ProcessStatus::Starting | ProcessStatus::Running
@@ -3256,18 +3303,12 @@ impl BrokerProcess {
     }
 
     /// Replaces `current`, this process's file service, with `view`, and its working directory
-    /// with the new root. Fails with `InvalidArgument` if this process has other threads, which
-    /// could change either meanwhile, and `Busy` if other processes share `current`.
+    /// with the new root. Fails with `Busy` if other processes share `current`.
     pub(crate) fn replace_mount_view(
         &self,
         current: &Arc<dyn FileService>,
         view: Arc<dyn FileService>,
     ) -> Result<crate::fs::FileResult<()>> {
-        // XXX: The Linux shim keeps the initial thread until the process exits, so a process whose
-        // initial thread exited and that has one other thread counts as multithreaded here.
-        if self.threads.lock().len() > 1 {
-            return Ok(Err(FileError::InvalidArgument));
-        }
         let view = MountMember::new(view);
         let (replaced, cwd) = {
             // A process the host creates with `current` later keeps it unchanged.

@@ -685,6 +685,7 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Process(ProcessRequest::JoinNamespaces(JoinNamespacesRequest {
             source: handle,
             children_pid_namespace: true,
+            mount_view: true,
         })),
         BrokerOperation::Process(ProcessRequest::DuplicateObjectsToChild(
             DuplicateObjectsToChildRequest {
