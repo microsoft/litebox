@@ -161,9 +161,9 @@ pub enum GateKind {
     /// reload, which completes the gate. The rewriter relocates only integer
     /// and FP loads and stores, integer computations, `lui`, moves and
     /// conversions from integer to FP registers, and moves and
-    /// classifications from FP to integer registers. It rejects control
-    /// transfers, AMOs, CSR accesses, and FP comparisons and conversions to
-    /// integers, that use gp.
+    /// classifications from FP to integer registers. It refuses any control
+    /// transfer, atomic (LR, SC or AMO), CSR access, FP comparison or
+    /// conversion from FP to integer that uses gp.
     Gp { word: u32, fields: &'static [u32] },
 }
 
@@ -224,17 +224,19 @@ pub enum Neighbor {
 const C_NOP: u16 = 0x0001;
 
 /// Appends the gate for a compressed [`GateKind::Gp`] site whose gate a `c.j`
-/// cannot reach, with its compressed `neighbor`, to `gates`, which will be
-/// loaded at `base`. `window` is the four bytes at `pc` that hold both
-/// instructions; it is overwritten with a `jal` to the trampoline, which runs
-/// the neighbor, padded with a `c.nop`, before the gate (for
+/// cannot reach to `gates`, which will be loaded at `base`, moving one
+/// compressed neighbor of the site, on the `neighbor` side, into the
+/// trampoline. `window` is the four bytes at `pc` that hold the site and its
+/// neighbor; it is overwritten with a `jal` to the trampoline, which runs the
+/// neighbor, padded with a `c.nop`, before the gate (for
 /// [`Neighbor::Before`]) or after it (for [`Neighbor::After`]) and then
 /// returns to `pc + 4`.
 ///
 /// The neighbor must be a compressed instruction that falls through and has
-/// no gp operand. A signal it raises, or one that interrupts it, reports its
-/// trampoline pc, so it must not depend on its pc either, as a control
-/// transfer does. Nothing may jump to the second half of `window`.
+/// no gp operand. It runs at a different address, in the trampoline, so it
+/// must not depend on its pc, as a control transfer does; a signal it raises,
+/// or one that interrupts it, reports that trampoline pc. Nothing may jump to
+/// the second half of `window`.
 ///
 /// # Errors
 /// Fails, before appending anything, if the gate would not be 4-byte aligned,
@@ -244,7 +246,7 @@ const C_NOP: u16 = 0x0001;
 /// of range or an address overflows.
 ///
 /// # Panics
-/// Panics if `fields` names all of t0, t1 and t2, as [`emit`] does.
+/// Panics if `kind`'s `fields` name all of t0, t1 and t2, as [`emit`] does.
 pub fn emit_widened(
     window: &mut [u8; 4],
     pc: u64,
@@ -295,8 +297,8 @@ pub fn emit_widened(
     Ok(())
 }
 
-/// The address of the next gate in `gates`, which recovery requires to be
-/// 4-byte aligned.
+/// The address where the next gate appended to `gates` will start. Fails if
+/// it is not 4-byte aligned, as recovery requires.
 fn gate_start(base: u64, gates: &[u8]) -> Result<u64> {
     let start = checked_add(base, gates.len() as u64, "RV64 gate")?;
     if !start.is_multiple_of(4) {
@@ -308,8 +310,8 @@ fn gate_start(base: u64, gates: &[u8]) -> Result<u64> {
 }
 
 /// Appends the gate for the instruction at `pc` to `gates`, which will be
-/// loaded at `base`, returning to `next`, or falling through to the word after
-/// the gate for `None`.
+/// loaded at `base`. The gate jumps back to `next`, or, for `None`, to the
+/// word right after the gate.
 fn append(
     kind: GateKind,
     pc: u64,

@@ -29,10 +29,10 @@
 //!   `sd r, GUEST_GP(gp)` if it writes gp.
 //!
 //! A compressed site whose gate is out of `c.j` range is widened by
-//! [`gate::emit_widened`]: the site and a compressed neighbor become a
-//! `jal x0` to the trampoline, which runs the neighbor, padded with `c.nop`,
-//! before or after the gate and then returns to the instruction after the
-//! pair:
+//! [`gate::emit_widened`]: the site and a compressed instruction next to it
+//! are replaced together by one `jal x0` to the trampoline. The trampoline
+//! runs that neighbor, padded to 4 bytes with `c.nop`, before or after the
+//! gate, then jumps back to the instruction after the pair:
 //!
 //! ```text
 //! neighbor before the site:       neighbor after the site:

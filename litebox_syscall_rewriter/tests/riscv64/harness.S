@@ -21,6 +21,8 @@ _start:
     ld t1, GUEST_GP(gp)
     bne t1, a3, fail
     la t1, output
+    # The guest's FP copy of the word below, plus 0x20 from its AMO and 1
+    # from its LR/SC loop.
     ld t2, 8(t1)
     li t3, 0x0000007300000094
     bne t2, t3, fail

@@ -50,9 +50,10 @@ fn executes_rewritten_gp_tls_and_ecall() {
     let original = fs::read(dir.join("guest.elf")).unwrap();
     let hooked = hook_syscalls_in_elf(&original, None).unwrap();
     assert_eq!(hook_syscalls_in_elf(&hooked, None).unwrap(), hooked);
-    // An absolute symbol may name the first site, even with bit 0 set, which
-    // then cannot be widened over the instruction before it, and the gp site
-    // after it is no neighbor either.
+    // An absolute symbol at the first site, with bit 0 set as a `jalr` target
+    // may have, makes the site a jump target, so it cannot absorb the
+    // instruction before it. The instruction after it is another gp site, so
+    // rewriting fails.
     run(
         dir,
         link,

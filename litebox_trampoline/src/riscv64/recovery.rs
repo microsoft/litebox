@@ -32,13 +32,15 @@
 //! the guest's scratch register and nothing else the gate has changed.
 //!
 //! A widened site's neighbor runs in the trampoline in a word that starts
-//! with a compressed instruction, so it never starts a gate: a context
-//! interrupted there, or at the `jal` that follows it after a gate, is guest
-//! code and stays unchanged. A widened gate always restarts at its first
-//! instruction.
-//! If the neighbor precedes it, `next - 4` is the guest's `jal` to the
-//! neighbor, not to the gate, and the gate is out of reach of a `c.j` at
-//! `next - 2`; if the neighbor follows it, `next - 4` is the gate's own
+//! with a compressed instruction, so recovery never mistakes it for a gate,
+//! which starts with a 4-byte `sd`. A context interrupted at the neighbor, or
+//! at the `jal` after the neighbor when it follows the gate, is guest code,
+//! and recovery leaves it unchanged. A widened gate always restarts at its
+//! first instruction, because no instruction just before its `next` jumps to
+//! it. If the neighbor precedes the site, `next - 4` is the guest's `jal` to
+//! the neighbor, not to the gate, and the gate is out of reach of a `c.j` at
+//! `next - 2`. If the neighbor follows the site, the gate's `next` is the
+//! neighbor's word in the trampoline, so `next - 4` is the gate's own
 //! `jal x0, 4`, whose upper half is not a `c.j`.
 //!
 //! An `ecall` gate is at its reload only after the runtime has completed the
@@ -675,18 +677,21 @@ mod tests {
         }
     }
 
-    /// `c.addi a1, 1` and its expansion: the neighbor widened sites absorb.
+    /// `c.addi a1, 1` and its expansion: the neighbor that widened sites in
+    /// these tests absorb.
     const C_ADDI_A1: [u8; 2] = [0x85, 0x05];
     const ADDI_A1: u32 = i_type(1, 11, 0, 11, 0x13);
     /// A trampoline out of `c.j` reach of [`CODE`].
     const FAR: usize = CODE + 0x1000;
 
-    /// Widens every compressed case with a neighbor on either side, and with a
-    /// following neighbor also within `c.j` reach of its gate, and checks
-    /// the context at every instruction it runs: in the gate it canonicalizes
-    /// to the gate's first instruction or to `next`, and elsewhere, including
-    /// the neighbor and the jump back in the trampoline, it is guest code.
-    /// Resuming it must reach the same guest context as the original pair.
+    /// Widens every compressed case three ways: with the neighbor before the
+    /// site, with the neighbor after it, and with the neighbor after it and
+    /// the gate within `c.j` reach. Interrupts the pair at every instruction
+    /// it runs and checks that recovery maps a context in the gate to the
+    /// gate's first instruction or to `next`, and leaves any other context
+    /// unchanged, including at the neighbor and the jump back in the
+    /// trampoline. Resuming must reach the same guest context as running the
+    /// original pair.
     #[test]
     fn widened_sites_resume_equivalently_at_every_instruction() {
         let compressed = cases().into_iter().filter(|case| case.bytes.len() == 2);

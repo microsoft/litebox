@@ -4,8 +4,9 @@
 .text
 .global _start
 _start:
-    # Out of C.J reach of the gates, each compressed gp site is widened over
-    # the instruction before it, or else the one after it. The architecture
+    # These compressed gp sites are out of C.J reach of the gates, so each is
+    # widened: the first over the instruction before it, and the second, which
+    # follows a gp site, over the instruction after it. The architecture
     # change puts a mapping symbol between the first site and its neighbor.
     c.li a5, 2
     .option arch, +zba
