@@ -103,7 +103,10 @@ impl Inner {
         // Safety: the kernel holds no references into user memory.
         unsafe { platform.switch_address_space(address_space) }
             .expect("a freshly cloned address space is registered");
-        let mappings = self.mappings.duplicate();
+        let mappings = self.mappings.duplicate().inspect_err(|_| {
+            // Safety: nothing references the clone's memory, and it never ran.
+            unsafe { release_address_space(platform, address_space) };
+        })?;
         // `Replace`: the duplicated record lists the broker's memory, which
         // the clone does not map.
         let broker = pin_broker_memory(platform, address_space, &mappings, Placement::Replace)

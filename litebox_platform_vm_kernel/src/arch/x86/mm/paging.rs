@@ -53,16 +53,73 @@ const USER_PML4_END: usize = (1 << PAGE_TABLE_LEVEL_BITS) / 2;
 /// CPUs may still use, to flush once (Linux's `mmu_gather` range): present
 /// leaves that lost a permission, or were revoked (e.g., to map another frame
 /// once flushed).
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Stale(Option<x86_64::structures::paging::page::PageRange<Size4KiB>>);
 
 impl Stale {
     fn add(&mut self, page: Page<Size4KiB>) {
+        self.join(Stale(Some(Page::range(page, page + 1))));
+    }
+
+    fn join(&mut self, other: Stale) {
+        let Some(added) = other.0 else {
+            return;
+        };
         self.0 = Some(match self.0 {
-            Some(pages) => Page::range(pages.start.min(page), pages.end.max(page + 1)),
-            None => Page::range(page, page + 1),
+            Some(pages) => Page::range(pages.start.min(added.start), pages.end.max(added.end)),
+            None => added,
         });
     }
+}
+
+/// The leaves shrinks took out whose shootdowns are under way: other changes
+/// of the table flush them too, so that none returns while a CPU may still
+/// use one (see [`X64PageTable::zap_shmem_leaves`]).
+#[derive(Default)]
+struct Zapping {
+    pages: Stale,
+    /// Batches taken out and not yet shot down.
+    batches: usize,
+}
+
+/// Leaves a shrink took out of a table, at most [`Zapped::CAPACITY`]: their
+/// frames are released only once no CPU caches them
+/// ([`X64PageTable::release_zapped`]).
+#[derive(Default)]
+pub(crate) struct Zapped {
+    pages: Stale,
+    leaves: ArrayVec<PageTableEntry, { Zapped::CAPACITY }>,
+}
+
+impl Zapped {
+    pub(crate) const CAPACITY: usize = 64;
+}
+
+fn page_range(range: &Range<usize>) -> x86_64::structures::paging::page::PageRange<Size4KiB> {
+    Page::range(
+        Page::containing_address(VirtAddr::new(range.start as u64)),
+        Page::containing_address(VirtAddr::new(range.end as u64)),
+    )
+}
+
+/// The memory's page index at `page`, where its byte 0 maps at `base`.
+fn shmem_index(page: Page<Size4KiB>, base: usize) -> u64 {
+    let address: usize = page.start_address().as_u64().trunc();
+    address.wrapping_sub(base) as u64 / Size4KiB::SIZE
+}
+
+/// The part of `range`, where the memory's byte 0 maps at `base`, that maps
+/// its pages `indexes`.
+fn clip(range: Range<usize>, base: usize, indexes: &Range<u64>) -> Option<Range<usize>> {
+    let first = range.start.wrapping_sub(base) as u64 / Size4KiB::SIZE;
+    let pages = (range.end - range.start) as u64 / Size4KiB::SIZE;
+    let low = first.max(indexes.start);
+    let high = first.saturating_add(pages).min(indexes.end);
+    let at = |index: u64| {
+        let offset: usize = ((index - first) * Size4KiB::SIZE).trunc();
+        range.start + offset
+    };
+    (low < high).then(|| at(low)..at(high))
 }
 
 /// Whether a leaf's flags changing from `old` to `new` may leave a stale
@@ -117,15 +174,26 @@ fn leaf_entry<M: MemoryProvider>(mut table: &mut PageTable, page: Page<Size4KiB>
 /// A huge page that [`for_each_leaf`] met, which no user table maps: a bug.
 struct HugePage;
 
-/// Calls `f` with each of the first `limit` pages of `pages` that have a leaf
-/// entry, and that entry, leaving the rest in `pages`. Skips the spans of
-/// absent tables whole, so it takes time that follows the tables, not the
-/// range (e.g., a whole address space with little mapped). Stops at a huge
-/// page, which it leaves first in `pages`.
+/// Calls `f` with each page of `pages` that has a leaf entry, and that entry,
+/// for at most `limit` steps (a leaf, or the span of an absent table, skipped
+/// whole), leaving the rest in `pages`. Stops at a huge page, which it leaves
+/// first in `pages`.
 fn for_each_leaf<M: MemoryProvider>(
     p4: &mut PageTable,
     pages: &mut x86_64::structures::paging::page::PageRange<Size4KiB>,
     limit: usize,
+    f: impl FnMut(Page<Size4KiB>, &mut PageTableEntry),
+) -> Result<(), HugePage> {
+    let mut steps = 0;
+    for_each_leaf_counted::<M>(p4, pages, limit, &mut steps, f)
+}
+
+/// [`for_each_leaf`], adding the steps it took to `steps`.
+fn for_each_leaf_counted<M: MemoryProvider>(
+    p4: &mut PageTable,
+    pages: &mut x86_64::structures::paging::page::PageRange<Size4KiB>,
+    limit: usize,
+    steps: &mut usize,
     mut f: impl FnMut(Page<Size4KiB>, &mut PageTableEntry),
 ) -> Result<(), HugePage> {
     let mut leaves = 0;
@@ -139,14 +207,20 @@ fn for_each_leaf<M: MemoryProvider>(
             }
             Walk::Absent(next) if next < pages.end.start_address().as_u64() => {
                 pages.start = Page::containing_address(VirtAddr::new(next));
+                leaves += 1;
             }
-            Walk::Absent(_) => pages.start = pages.end,
+            Walk::Absent(_) => {
+                pages.start = pages.end;
+                leaves += 1;
+            }
             Walk::Huge => {
                 litebox_util_log::error!(addr:? = page.start_address(); "BUG: a huge page in a user range");
+                *steps += leaves;
                 return Err(HugePage);
             }
         }
     }
+    *steps += leaves;
     Ok(())
 }
 
@@ -320,6 +394,8 @@ pub(crate) struct X64PageTable<'a, M: MemoryProvider, const ALIGN: usize> {
     /// The ranges of [`Self::pin`] and [`Self::pin_lazily`]: their frames are
     /// never shared.
     pinned: KernelMutex<Vec<Range<usize>>>,
+    /// Taken under `inner`.
+    zapping: KernelMutex<Zapping>,
 }
 
 struct FrameMapping<M: MemoryProvider> {
@@ -463,8 +539,8 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         range: PageRange<ALIGN>,
         options: UnmapOptions,
     ) -> Result<(), page_mgmt::DeallocationError> {
-        /// Leaf entries walked per hold of `inner` (not counting the spans of
-        /// absent tables, skipped whole), so leaves freed per batch.
+        /// Steps (leaf entries, or spans of absent tables skipped whole)
+        /// walked per hold of `inner`, so at most the leaves freed per batch.
         const UNMAP_BATCH: usize = 512;
         if range.is_empty() {
             return Ok(());
@@ -482,8 +558,11 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             let mut rest = Page::range(start, end);
             let mut revoked = Ok(());
             while revoked.is_ok() && !rest.is_empty() {
+                let mut inner = self.inner.lock();
+                // A shrink's leaves taken out here may still be cached.
+                stale.join(self.zapping.lock().pages);
                 revoked = for_each_leaf::<M>(
-                    self.inner.lock().level_4_table_mut(),
+                    inner.level_4_table_mut(),
                     &mut rest,
                     UNMAP_BATCH,
                     |page, entry| {
@@ -565,8 +644,11 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         f: impl FnOnce(&mut MappedPageTable<'_, FrameMapping<M>>, &mut Stale) -> R,
     ) -> R {
         let mut stale = Stale::default();
-        // The guard drops at the end of the statement.
-        let result = f(&mut self.inner.lock(), &mut stale);
+        let mut inner = self.inner.lock();
+        let result = f(&mut inner, &mut stale);
+        // A shrink's leaves taken out here may still be cached.
+        stale.join(self.zapping.lock().pages);
+        drop(inner);
         self.flush(stale);
         result
     }
@@ -722,16 +804,18 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     }
 
     /// Maps every user leaf of `self` but those of pinned ranges (see
-    /// [`Self::pin`]) in `dst`, which has none. Pinned ranges are the
+    /// [`Self::pin`]) and of shared memory ([`SHMEM`]) in `dst`, which has
+    /// none. Shared memory faults back in, as Linux's `vma_needs_copy` skips
+    /// shared file mappings, once `dst` is attached to it: a leaf copied
+    /// before could escape a shrink. Pinned ranges are the
     /// kernel's (e.g., a broker control ring), and `dst`'s owner maps its own.
     /// Any other frame is shared: both leaves map it, [`SHARED`] ones as they
     /// are, and the rest [`COW`] (and so not writable). A P1 table at a time.
     ///
     /// # Errors
     ///
-    /// `OutOfMemory`, for frames of `dst`'s page tables, or for a frame of
-    /// shared memory whose count is at its maximum; `dst` then maps only some
-    /// of the leaves, which dropping it releases.
+    /// `OutOfMemory`, for frames of `dst`'s page tables; `dst` then maps only
+    /// some of the leaves, which dropping it releases.
     pub(crate) fn clone_user_mappings(&self, dst: &Self) -> Result<(), page_mgmt::AllocationError> {
         let pinned = self.pinned.lock().clone();
         // The leaves made read-only may be cached writable.
@@ -762,7 +846,9 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                         };
                         let cloned = |p1_index, entry: &PageTableEntry| {
                             let addr = address(p1_index);
-                            !(entry.is_unused() || pinned.iter().any(|range| range.contains(&addr)))
+                            !(entry.is_unused()
+                                || entry.flags().contains(SHMEM)
+                                || pinned.iter().any(|range| range.contains(&addr)))
                         };
                         let Some(first) = p1.iter().enumerate().position(|(i, e)| cloned(i, e))
                         else {
@@ -786,19 +872,10 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                             // this module does.
                             let count = unsafe { M::share_count(frame) };
                             // Relaxed: nothing reaches `dst` before it is
-                            // registered. A table maps a frame once at most,
-                            // and owns a frame of RAM itself, so only shared
-                            // memory, which it may map at many addresses, can
-                            // overflow.
-                            if entry.flags().contains(SHMEM) {
-                                count
-                                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
-                                        c.checked_add(1)
-                                    })
-                                    .map_err(|_| page_mgmt::AllocationError::OutOfMemory)?;
-                            } else {
-                                count.fetch_add(1, Ordering::Relaxed);
-                            }
+                            // registered. No overflow: shared memory skipped,
+                            // a table maps a frame once at most, and owns a
+                            // frame of RAM itself.
+                            count.fetch_add(1, Ordering::Relaxed);
                             copy[p1_index].set_addr(entry.addr(), flags);
                             // Only those made read-only: shared memory's keep
                             // their flags, and those already read-only only
@@ -892,6 +969,96 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                     MapToError::PageAlreadyMapped(_) => unreachable!("checked above"),
                 }
             }
+        }
+    }
+
+    /// Takes the [`SHMEM`] leaves of the memory's pages `indexes` in `views`
+    /// (ascending ranges, each with where the memory's byte 0 maps) that
+    /// `removed` accepts out into `zapped`, as Linux's `unmap_mapping_range`
+    /// zaps them, recording them as [`Zapping`] until [`Self::release_zapped`].
+    /// Walks from `from`, a step per view and per [`for_each_leaf`] step, until
+    /// `zapped` is full or `budget` steps; returns where to resume.
+    pub(crate) fn zap_shmem_leaves(
+        &self,
+        views: impl Iterator<Item = (Range<usize>, usize)>,
+        indexes: &Range<u64>,
+        removed: impl Fn(u64, PhysFrame) -> bool,
+        from: usize,
+        mut budget: usize,
+        zapped: &mut Zapped,
+    ) -> Option<usize> {
+        let mut inner = self.inner.lock();
+        let mut resume = None;
+        for (range, base) in views {
+            if range.end <= from {
+                continue;
+            }
+            if budget == 0 || zapped.leaves.is_full() {
+                resume = Some(range.start.max(from));
+                break;
+            }
+            budget -= 1;
+            let Some(clipped) = clip(range.start.max(from)..range.end, base, indexes) else {
+                continue;
+            };
+            let mut pages = page_range(&clipped);
+            // Rounds of at most the slots left, as a step takes at most one.
+            let mut walk = Ok(());
+            while walk.is_ok() && !pages.is_empty() {
+                let limit = budget.min(zapped.leaves.remaining_capacity());
+                if limit == 0 {
+                    break;
+                }
+                let mut steps = 0;
+                // Huge pages are never in user tables (the walk logs one).
+                walk = for_each_leaf_counted::<M>(
+                    inner.level_4_table_mut(),
+                    &mut pages,
+                    limit,
+                    &mut steps,
+                    |page, entry| {
+                        let flags = entry.flags();
+                        let frame = PhysFrame::containing_address(entry.addr());
+                        if flags.contains(SHMEM) && removed(shmem_index(page, base), frame) {
+                            zapped.leaves.push(entry.clone());
+                            entry.set_unused();
+                            zapped.pages.add(page);
+                        }
+                    },
+                );
+                budget = budget.saturating_sub(steps);
+            }
+            if walk.is_ok() && !pages.is_empty() {
+                resume = Some(pages.start.start_address().as_u64().trunc());
+                break;
+            }
+        }
+        if zapped.pages.0.is_some() {
+            let mut zapping = self.zapping.lock();
+            zapping.pages.join(zapped.pages);
+            zapping.batches += 1;
+        }
+        resume
+    }
+
+    /// Shoots down the leaves of `zapped`, then releases their frames: holding
+    /// no lock.
+    pub(crate) fn release_zapped(&self, zapped: Zapped) {
+        if zapped.pages.0.is_none() {
+            return;
+        }
+        self.flush(zapped.pages);
+        {
+            let mut zapping = self.zapping.lock();
+            zapping.batches -= 1;
+            if zapping.batches == 0 {
+                zapping.pages = Stale::default();
+            }
+        }
+        for entry in zapped.leaves {
+            let frame = PhysFrame::containing_address(entry.addr());
+            // Safety: taken out of the table, and flushed.
+            unsafe { release_user_frame::<M>(frame, entry.flags()) };
         }
     }
 
@@ -1168,6 +1335,7 @@ impl<M: MemoryProvider, const ALIGN: usize> PageTableImpl<ALIGN> for X64PageTabl
             p4: frame,
             cpus: tlb::Cpus::default(),
             pinned: KernelMutex::new(Vec::new()),
+            zapping: KernelMutex::new(Zapping::default()),
         }
     }
 

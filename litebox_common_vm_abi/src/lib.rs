@@ -106,8 +106,8 @@
 //! Shared memory is memory whose pages every mapping shares, as Linux's
 //! shmem; a process gets it as an [object](crate#objects). Pages fault in
 //! lazily. A fault at or past the end is an exception with
-//! [`UpcallFlags::BUS_ERROR`] (`SIGBUS`); pages mapped before a shrink stay
-//! mapped. W^X holds per mapping only, as on Linux: shared memory may be
+//! [`UpcallFlags::BUS_ERROR`] (`SIGBUS`), also on pages mapped before a
+//! shrink. W^X holds per mapping only, as on Linux: shared memory may be
 //! mapped writable at one address and executable at another (e.g., by .NET's
 //! JIT or libffi's closures). W^X mitigates exploits of the guest's programs;
 //! it is no boundary (see [Trust](crate#trust)).

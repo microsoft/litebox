@@ -157,6 +157,52 @@ pub unsafe fn set_local(word: usize) {
         .set(word);
 }
 
+/// The running thread is neither preempted nor moved to another CPU until
+/// this drops, with interrupts enabled (Linux's `preempt_disable`), e.g., to
+/// wait for a TLB shootdown on a per-CPU request. A no-op outside a thread.
+#[must_use = "the thread is pinned until this drops"]
+pub(crate) struct Pinned {
+    thread: Option<StackRef>,
+    _cpu: PhantomData<*const ()>,
+}
+
+pub(crate) fn pin() -> Pinned {
+    // Before `init`, the per-CPU variables may not be installed.
+    let thread = KTHREADS.base_table.get().and_then(|_| current());
+    if let Some(thread) = thread {
+        // The interrupt handler reads it (see `decide`): with interrupts off,
+        // which also orders it before what the pin covers.
+        let pinned = &thread.control().pinned;
+        x86_64::instructions::interrupts::without_interrupts(|| pinned.set(pinned.get() + 1));
+    }
+    Pinned {
+        thread,
+        _cpu: PhantomData,
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        let Some(thread) = self.thread else {
+            return;
+        };
+        let control = thread.control();
+        let enabled = x86_64::instructions::interrupts::are_enabled();
+        // As in `pin`.
+        let deferred = x86_64::instructions::interrupts::without_interrupts(|| {
+            control.pinned.set(control.pinned.get() - 1);
+            if control.pinned.get() == 0 && enabled {
+                control.deferred.take()
+            } else {
+                None
+            }
+        });
+        if let Some(point) = deferred {
+            check(point);
+        }
+    }
+}
+
 pub(crate) fn begin_section(enabled: bool) -> bool {
     // Before `init`, the per-CPU variables may not be installed.
     if KTHREADS.base_table.get().is_none() {
@@ -213,6 +259,8 @@ impl Stack {
                 deadline: Cell::new(None),
                 local: Cell::new(0),
                 sections: Cell::new(Sections::default()),
+                pinned: Cell::new(0),
+                deferred: Cell::new(None),
                 waker: Arc::default(),
                 slept_after: Cell::new(0),
                 flushed: AtomicU64::new(crate::cpu::current().bit()),
@@ -266,6 +314,8 @@ impl Kthread {
         control.deadline.set(None);
         control.local.set(0);
         control.sections.set(Sections::default());
+        control.pinned.set(0);
+        control.deferred.set(None);
         control.state.set(State::New);
         control.rsp.set(initial_rsp(stack.0.0.as_ptr() as usize));
         KTHREADS.live.fetch_add(1, Ordering::SeqCst);
@@ -340,8 +390,12 @@ pub fn safe_point() {
     if !x86_64::instructions::interrupts::are_enabled() {
         return;
     }
+    check(Point::SafePoint);
+}
+
+fn check(point: Point) {
     with_this_cpu(|pcv| {
-        if decide(pcv, Point::SafePoint) {
+        if decide(pcv, point) {
             stop(State::Preempted, None);
         }
     });
@@ -383,7 +437,14 @@ fn decide(pcv: &PerCpuVariables, point: Point) -> bool {
     let Some(preemption) = KTHREADS.preemption.get() else {
         return false;
     };
-    debug_assert!(current().is_some(), "only a thread is checked");
+    let thread = current().expect("only a thread is checked");
+    let control = thread.control();
+    if control.pinned.get() > 0 {
+        if control.deferred.get() != Some(Point::Interrupt) {
+            control.deferred.set(Some(point));
+        }
+        return false;
+    }
     pcv.kthread.checking.set(true);
     let check = preemption.check(point, pcv.kthread.slice_end.get());
     pcv.kthread.checking.set(false);
@@ -549,6 +610,10 @@ struct Control {
     deadline: Cell<Option<Instant>>,
     local: Cell<usize>,
     sections: Cell<Sections>,
+    pinned: Cell<usize>,
+    /// The preemption check skipped while pinned, to replay as it ends: an
+    /// interrupt's, if any (it also rearms the timer it spent).
+    deferred: Cell<Option<Point>>,
     waker: Arc<Waker>,
     slept_after: Cell<u64>,
     flushed: AtomicU64,

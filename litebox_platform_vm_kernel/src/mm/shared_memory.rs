@@ -3,24 +3,29 @@
 
 //! Shared memory, as Linux's shmem backs memfds, tmpfs files, and System V
 //! segments: a [`Memfd`] reads, writes, and resizes it; address spaces fault
-//! its pages in ([`SharedMemory::populate`]). Its frames are owned by the
-//! memory and by every leaf that maps them (see
+//! its pages in ([`SharedMemoryAttachment::populate`]). Its frames are owned
+//! by the memory and by every leaf that maps them (see
 //! `MemoryProvider::share_count`).
 //!
-//! Unlike Linux, a shrink only gives up the memory's pages past the new end:
-//! pages already mapped stay mapped, holding their frames, until unmapped.
+//! Address spaces attach to the memory they map and record where (views, as
+//! Linux's `i_mmap`), so that a shrink zaps their leaves past the end, as
+//! `unmap_mapping_range`: it takes them out, shoots down their translations,
+//! and only then releases their frames, before it returns.
 //!
 //! Locks: the memory's, then a page table's. Copies to
 //! and from the memory hold none: only a shrink frees a frame while the memory
 //! lives, and the [`Memfd`], which shrinks, is exclusive for writes.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
+use core::ops::Range;
 use core::ptr::NonNull;
 use litebox::utils::TruncateExt as _;
 use litebox_common_linux::{
     PAGE_SIZE,
+    errno::Errno,
     vmem::{PageFaultError, VmFlags},
 };
 use litebox_platform::buffer::{RawBytes, ReadBuffer, WriteBuffer};
@@ -28,11 +33,11 @@ use x86_64::structures::paging::FrameDeallocator as _;
 
 use super::MemoryProvider;
 use super::pgtable::{PageTableAllocator, SHARED};
-use crate::VmKernel;
-use crate::arch::mm::paging::{X64PageTable, release_user_frame, vmflags_to_pteflags};
+use crate::arch::mm::paging::{X64PageTable, Zapped, release_user_frame, vmflags_to_pteflags};
 use crate::arch::{Page, PageFaultErrorCode, PageTableFlags, PhysFrame, Size4KiB, VirtAddr};
 use crate::kthread::{self, WaitQueue};
-use crate::preempt::KernelMutex;
+use crate::preempt::{KernelMutex, NoPreempt};
+use crate::{AddressSpaceId, VmKernel};
 
 mod pages;
 
@@ -180,17 +185,178 @@ impl Drop for Reaper {
     }
 }
 
+type Table<M> = X64PageTable<'static, M, PAGE_SIZE>;
+
+/// Whether `range` is user pages, and, with `base`, maps the memory's pages
+/// in order: from an offset that does not wrap within it.
+fn check_view(range: &Range<usize>, base: Option<usize>) -> Result<(), ViewError> {
+    let user_pages = range.start < range.end
+        && range.start.is_multiple_of(PAGE_SIZE)
+        && range.end.is_multiple_of(PAGE_SIZE)
+        && range.start >= crate::USER_ADDR_MIN
+        && range.end <= crate::USER_ADDR_MAX;
+    let in_order = base.is_none_or(|base| {
+        range
+            .start
+            .wrapping_sub(base)
+            .checked_add(range.end - range.start)
+            .is_some()
+    });
+    (user_pages && in_order)
+        .then_some(())
+        .ok_or(ViewError::Invalid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewError {
+    /// Not user pages, or not mapping the memory's pages in order.
+    Invalid,
+    NoMemory,
+}
+
+/// Where an address space maps the memory: ascending, disjoint ranges, each
+/// with where the memory's byte 0 maps (wrapping). A vector, so that room is
+/// reserved fallibly: an insertion adds at most two entries, a removal one.
+#[derive(Default)]
+struct Views(Vec<(Range<usize>, usize)>);
+
+impl Views {
+    fn reserve(&mut self, additional: usize) -> Result<(), ViewError> {
+        self.0
+            .try_reserve(additional)
+            .map_err(|_| ViewError::NoMemory)
+    }
+
+    /// The first that ends past `address`.
+    fn first_past(&self, address: usize) -> usize {
+        self.0.partition_point(|(range, _)| range.end <= address)
+    }
+
+    fn get(&self, address: usize) -> Option<usize> {
+        let (range, base) = self.0.get(self.first_past(address))?;
+        (range.start <= address).then_some(*base)
+    }
+
+    fn from(&self, address: usize) -> impl Iterator<Item = (Range<usize>, usize)> + '_ {
+        self.0[self.first_past(address)..].iter().cloned()
+    }
+
+    /// The views overlapping `range`, and their parts outside it.
+    fn overlapping(
+        &self,
+        range: &Range<usize>,
+    ) -> (Range<usize>, ArrayVec<(Range<usize>, usize), 2>) {
+        let first = self.first_past(range.start);
+        let last = self.0.partition_point(|(r, _)| r.start < range.end);
+        let mut kept = ArrayVec::new();
+        if first >= last {
+            return (first..first, kept);
+        }
+        let (head, base) = &self.0[first];
+        if head.start < range.start {
+            kept.push((head.start..range.start, *base));
+        }
+        let (tail, base) = &self.0[last - 1];
+        if tail.end > range.end {
+            kept.push((range.end..tail.end, *base));
+        }
+        (first..last, kept)
+    }
+
+    /// Without room, fails changing nothing. Reserves no more than it adds, so
+    /// that changes adding as many as reserved succeed.
+    fn remove(&mut self, range: &Range<usize>) -> Result<(), ViewError> {
+        let (overlapping, kept) = self.overlapping(range);
+        self.reserve(kept.len().saturating_sub(overlapping.len()))?;
+        let first = overlapping.start;
+        self.0.drain(overlapping);
+        for (at, view) in (first..).zip(kept) {
+            self.0.insert(at, view);
+        }
+        Ok(())
+    }
+
+    /// As [`Self::remove`].
+    fn insert(&mut self, range: Range<usize>, base: usize) -> Result<(), ViewError> {
+        let (overlapping, kept) = self.overlapping(&range);
+        self.reserve((kept.len() + 1).saturating_sub(overlapping.len()))?;
+        self.remove(&range)?;
+        let at = self.first_past(range.start);
+        self.0.insert(at, (range, base));
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 pub(crate) struct Shmem<M: MemoryProvider> {
-    state: KernelMutex<State>,
+    state: KernelMutex<State<M>>,
     reaper: Option<(Arc<Reaper>, Box<Detached>)>,
     _provider: core::marker::PhantomData<M>,
 }
 
-struct State {
+struct State<M: MemoryProvider> {
     size: u64,
     /// Pages without a frame are zeros.
     frames: Pages,
+    /// By table (see [`Mapper::key`]), so that a shrink resumes past those
+    /// it walked whichever come and go.
+    mappers: Vec<Mapper<M>>,
+    /// Where attaches look for mappers whose table is gone next.
+    pruning: usize,
+    shrinks: u64,
 }
+
+struct Mapper<M: MemoryProvider> {
+    table: Weak<Table<M>>,
+    attachments: usize,
+    views: Views,
+    /// The last shrink done zapping its leaves, and where the next resumes:
+    /// a shrink works in batches, between which mappers come and go.
+    zapped: u64,
+    resume: usize,
+}
+
+impl<M: MemoryProvider> State<M> {
+    /// Where the mapper of the table at `key` is, or would be.
+    fn find(&self, key: usize) -> Result<usize, usize> {
+        self.mappers.binary_search_by_key(&key, Mapper::key)
+    }
+
+    fn mapper_mut(&mut self, table: &Weak<Table<M>>) -> Option<&mut Mapper<M>> {
+        let at = self.find(table.as_ptr().addr()).ok()?;
+        Some(&mut self.mappers[at])
+    }
+
+    /// Drops up to [`PRUNED`] mappers whose table is gone, from where the last
+    /// call stopped.
+    fn prune(&mut self) {
+        for _ in 0..PRUNED {
+            let at = self.mappers.partition_point(|m| m.key() < self.pruning);
+            let Some(mapper) = self.mappers.get(at).or(self.mappers.first()) else {
+                return;
+            };
+            self.pruning = mapper.key() + 1;
+            if mapper.table.strong_count() == 0 {
+                let at = if at < self.mappers.len() { at } else { 0 };
+                self.mappers.remove(at);
+            }
+        }
+    }
+}
+
+impl<M: MemoryProvider> Mapper<M> {
+    /// Its table's address, unique: the weak reference keeps it allocated.
+    fn key(&self) -> usize {
+        self.table.as_ptr().addr()
+    }
+}
+
+/// Mappers an attach checks for a gone table: more than it adds, so that those
+/// of ended processes do not pile up.
+const PRUNED: usize = 2;
 
 impl<M: MemoryProvider> Shmem<M> {
     pub(crate) fn new(reaper: Option<Arc<Reaper>>) -> Self {
@@ -198,6 +364,9 @@ impl<M: MemoryProvider> Shmem<M> {
             state: KernelMutex::new(State {
                 size: 0,
                 frames: Pages::new(),
+                mappers: Vec::new(),
+                pruning: 0,
+                shrinks: 0,
             }),
             reaper: reaper.map(|reaper| (reaper, Box::new(Detached::new::<M>()))),
             _provider: core::marker::PhantomData,
@@ -209,7 +378,7 @@ impl<M: MemoryProvider> Shmem<M> {
     }
 
     /// The frame at `index`, and whether it is new.
-    fn frame(state: &mut State, index: u64) -> Option<(PhysFrame, bool)> {
+    fn frame(state: &mut State<M>, index: u64) -> Option<(PhysFrame, bool)> {
         if let Some(frame) = state.frames.get(index) {
             return Some((frame, false));
         }
@@ -322,7 +491,10 @@ impl<M: MemoryProvider> Shmem<M> {
     }
 
     /// As `ftruncate`. Truncating to the same size also zeroes the last page
-    /// past the end, which a writable mapping may have dirtied.
+    /// past the end, which a writable mapping may have dirtied. A shrink takes
+    /// the leaves past the end out of every address space, and shoots down
+    /// their translations before it returns: so it holds no spin lock, nor
+    /// runs in an interrupt handler.
     ///
     /// # Safety
     ///
@@ -331,9 +503,10 @@ impl<M: MemoryProvider> Shmem<M> {
         if len > MAX_SIZE {
             return Err(SharedMemoryError::TooLarge);
         }
-        {
+        let (shrink, old) = {
             let mut state = self.state.lock();
-            if len > state.size {
+            let old = state.size;
+            if len > old {
                 state.size = len;
                 return Ok(());
             }
@@ -346,8 +519,14 @@ impl<M: MemoryProvider> Shmem<M> {
                 unsafe { Self::bytes(frame, within, PAGE_SIZE - within) }
                     .copy_from_slice(&ZEROS[within..]);
             }
+            state.shrinks += 1;
+            (state.shrinks, old)
+        };
+        let (end, old_end) = (len.div_ceil(PAGE), old.div_ceil(PAGE));
+        if end < old_end {
+            self.zap(shrink, end, old_end);
         }
-        let mut next = Some(len.div_ceil(PAGE));
+        let mut next = Some(end);
         while let Some(start) = next {
             let mut batch = ArrayVec::<PhysFrame, RELEASE_BATCH>::new();
             next = self
@@ -355,18 +534,158 @@ impl<M: MemoryProvider> Shmem<M> {
                 .lock()
                 .frames
                 .take_from(start, &mut batch, VISIT_BATCH);
-            // Safety: taken from the memory.
+            // Safety: taken from the memory, whose leaves past the end are
+            // zapped.
             unsafe { release_frames::<M>(batch) };
         }
         Ok(())
     }
 
+    /// Zaps every mapper's leaves of the memory's pages `end..old_end`, as
+    /// shrink `shrink` removes them, before it gives up their frames: the zap
+    /// finds leaves by the memory's frames.
+    fn zap(&self, shrink: u64, end: u64, old_end: u64) {
+        // The mappers' keys from which to go on.
+        let mut next = 0;
+        loop {
+            let mut zapped = Zapped::default();
+            let mut state = self.state.lock();
+            let State {
+                frames, mappers, ..
+            } = &mut *state;
+            let mut at = mappers.partition_point(|m| m.key() < next);
+            let mut budget = VISIT_BATCH;
+            // A step for each skipped: attached since it began, or whose table
+            // is gone.
+            while budget > 0
+                && let Some(mapper) = mappers.get(at)
+            {
+                if mapper.zapped == shrink {
+                    at += 1;
+                } else if mapper.table.strong_count() == 0 {
+                    mappers.remove(at);
+                } else {
+                    break;
+                }
+                budget -= 1;
+            }
+            let Some(mapper) = mappers.get_mut(at) else {
+                break;
+            };
+            next = mapper.key();
+            let Some(table) = mapper.table.upgrade().filter(|_| budget > 0) else {
+                continue;
+            };
+            let removed = |index, frame| index >= end && frames.get(index) == Some(frame);
+            let from = mapper.resume;
+            let resume = table.zap_shmem_leaves(
+                mapper.views.from(from),
+                &(end..old_end),
+                removed,
+                from,
+                budget,
+                &mut zapped,
+            );
+            mapper.resume = resume.unwrap_or(0);
+            if resume.is_none() {
+                mapper.zapped = shrink;
+                next += 1;
+            }
+            drop(state);
+            // Without the memory's lock: a shootdown holds no spin lock, and
+            // this may be the table's last reference.
+            table.release_zapped(zapped);
+            drop(table);
+        }
+    }
+
+    pub(crate) fn attach(&self, table: &Arc<Table<M>>) -> Result<(), SharedMemoryError> {
+        let mut state = self.state.lock();
+        // Those a table left with views as it died.
+        state.prune();
+        let at = match state.find(Arc::as_ptr(table).addr()) {
+            Ok(at) => {
+                state.mappers[at].attachments += 1;
+                return Ok(());
+            }
+            Err(at) => at,
+        };
+        state
+            .mappers
+            .try_reserve(1)
+            .map_err(|_| SharedMemoryError::NoMemory)?;
+        // Nothing to zap in a shrink under way: faults past the end fail.
+        let zapped = state.shrinks;
+        state.mappers.insert(
+            at,
+            Mapper {
+                table: Arc::downgrade(table),
+                attachments: 1,
+                views: Views::default(),
+                zapped,
+                resume: 0,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn detach(&self, table: &Weak<Table<M>>) {
+        let mut state = self.state.lock();
+        if let Ok(at) = state.find(table.as_ptr().addr()) {
+            let mapper = &mut state.mappers[at];
+            mapper.attachments -= 1;
+            // Kept while it has views, so that shrinks still find its leaves.
+            if mapper.attachments == 0 && mapper.views.is_empty() {
+                state.mappers.remove(at);
+            }
+        }
+    }
+
+    /// Records that `table` maps the memory over `range`, its byte 0 at
+    /// `base`. Only user pages: a shrink walks the views under one address
+    /// space's lock.
+    pub(crate) fn add_view(
+        &self,
+        table: &Weak<Table<M>>,
+        range: Range<usize>,
+        base: usize,
+    ) -> Result<(), ViewError> {
+        check_view(&range, Some(base))?;
+        match self.state.lock().mapper_mut(table) {
+            Some(mapper) => mapper.views.insert(range, base),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn reserve_views(
+        &self,
+        table: &Weak<Table<M>>,
+        additional: usize,
+    ) -> Result<(), ViewError> {
+        match self.state.lock().mapper_mut(table) {
+            Some(mapper) => mapper.views.reserve(additional),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn remove_view(
+        &self,
+        table: &Weak<Table<M>>,
+        range: Range<usize>,
+    ) -> Result<(), ViewError> {
+        check_view(&range, None)?;
+        match self.state.lock().mapper_mut(table) {
+            Some(mapper) => mapper.views.remove(&range),
+            None => Ok(()),
+        }
+    }
+
     /// # Safety
     ///
     /// As for [`X64PageTable::map_shmem_frame`].
-    pub(crate) unsafe fn populate<const ALIGN: usize>(
+    pub(crate) unsafe fn populate(
         &self,
-        table: &X64PageTable<'_, M, ALIGN>,
+        table: &Table<M>,
         page: Page<Size4KiB>,
         offset: u64,
         flags: PageTableFlags,
@@ -378,6 +697,15 @@ impl<M: MemoryProvider> Shmem<M> {
         }
         let index = offset / PAGE;
         let mut state = self.state.lock();
+        // Only where a shrink finds it.
+        let address: usize = page.start_address().as_u64().trunc();
+        let base = address.wrapping_sub(offset.trunc());
+        let viewed = state
+            .find(core::ptr::from_ref(table).addr())
+            .is_ok_and(|at| state.mappers[at].views.get(address) == Some(base));
+        if !viewed {
+            return Err(SharedMemoryFault::AccessDenied);
+        }
         if index >= state.size.div_ceil(PAGE) {
             return Err(SharedMemoryFault::BeyondEnd);
         }
@@ -428,11 +756,68 @@ impl<M: MemoryProvider> Drop for Shmem<M> {
     }
 }
 
-pub struct SharedMemory(Shmem<VmKernel>);
+pub struct SharedMemory {
+    shmem: Shmem<VmKernel>,
+}
 
 impl SharedMemory {
-    /// Maps the page at `address` of the current address space to the
-    /// memory's page at `offset`, for a fault with `error_code`.
+    /// Attaches `address_space`, before it maps the memory, so that shrinks
+    /// zap its leaves.
+    pub fn attach(
+        self: &Arc<Self>,
+        platform: &VmKernel,
+        address_space: AddressSpaceId,
+    ) -> Result<SharedMemoryAttachment, Errno> {
+        if address_space == AddressSpaceId::KERNEL {
+            return Err(Errno::EINVAL);
+        }
+        let table = {
+            // So that no holder of the registry's lock is preempted.
+            let _section = NoPreempt::new();
+            Arc::clone(
+                platform
+                    .page_table_manager
+                    .task_page_tables
+                    .read()
+                    .get(&address_space)
+                    .ok_or(Errno::ENOENT)?,
+            )
+        };
+        self.shmem.attach(&table).map_err(|_| Errno::ENOMEM)?;
+        Ok(SharedMemoryAttachment {
+            memory: Arc::clone(self),
+            table: Arc::downgrade(&table),
+        })
+    }
+}
+
+/// Detaches when dropped.
+pub struct SharedMemoryAttachment {
+    memory: Arc<SharedMemory>,
+    table: Weak<Table<VmKernel>>,
+}
+
+impl SharedMemoryAttachment {
+    /// Records that the address space maps the memory over `range`, its byte 0
+    /// at `base`: before any page of it is mapped there.
+    pub fn map_view(&self, range: Range<usize>, base: usize) -> Result<(), ViewError> {
+        self.memory.shmem.add_view(&self.table, range, base)
+    }
+
+    /// Room for `additional` changes of the views, so that those succeed.
+    pub fn reserve_views(&self, additional: usize) -> Result<(), ViewError> {
+        self.memory.shmem.reserve_views(&self.table, 2 * additional)
+    }
+
+    /// Once no leaf of it is left in `range`. Without room, it changes nothing:
+    /// a view left over only makes shrinks look there in vain.
+    pub fn unmap_view(&self, range: Range<usize>) -> Result<(), ViewError> {
+        self.memory.shmem.remove_view(&self.table, range)
+    }
+
+    /// Maps the page at `address` of the current address space, which must be
+    /// the attachment's, to the memory's page at `offset`, for a fault with
+    /// `error_code`: where a view of it maps that page there.
     ///
     /// # Safety
     ///
@@ -454,9 +839,12 @@ impl SharedMemory {
         let write = PageFaultErrorCode::from_bits_truncate(error_code)
             .contains(PageFaultErrorCode::CAUSED_BY_WRITE);
         let table = platform.page_table_manager.current_page_table();
+        if !core::ptr::eq(&raw const *table, self.table.as_ptr()) {
+            return Err(SharedMemoryFault::AccessDenied);
+        }
         // Safety: forwarded.
         unsafe {
-            self.0.populate(
+            self.memory.shmem.populate(
                 &table,
                 page,
                 offset,
@@ -467,23 +855,33 @@ impl SharedMemory {
     }
 }
 
+impl Drop for SharedMemoryAttachment {
+    fn drop(&mut self) {
+        self.memory.shmem.detach(&self.table);
+    }
+}
+
 /// The memory's handle for `pread`, `pwrite`, and `ftruncate`. Once it drops,
 /// the size is fixed.
-pub struct Memfd(Arc<SharedMemory>);
+pub struct Memfd {
+    memory: Arc<SharedMemory>,
+}
 
 impl Memfd {
     #[must_use]
     pub fn create(reaper: &Arc<Reaper>) -> Self {
         let shmem = Shmem::new(Some(Arc::clone(reaper)));
-        Self(Arc::new(SharedMemory(shmem)))
+        Self {
+            memory: Arc::new(SharedMemory { shmem }),
+        }
     }
 
     pub fn memory(&self) -> &Arc<SharedMemory> {
-        &self.0
+        &self.memory
     }
 
     pub fn len(&self) -> u64 {
-        self.0.0.len()
+        self.memory.shmem.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -498,7 +896,7 @@ impl Memfd {
         buffer: &mut dyn ReadBuffer,
     ) -> Result<usize, SharedMemoryError> {
         // Safety: only `set_len`, which takes `&mut self`, shrinks.
-        unsafe { self.0.0.read_at(offset, buffer) }
+        unsafe { self.memory.shmem.read_at(offset, buffer) }
     }
 
     /// As `pwrite`: a short write changes no byte it does not report written.
@@ -508,13 +906,15 @@ impl Memfd {
         data: &dyn WriteBuffer,
     ) -> Result<usize, SharedMemoryError> {
         // Safety: as above.
-        unsafe { self.0.0.write_at(offset, data) }
+        unsafe { self.memory.shmem.write_at(offset, data) }
     }
 
-    /// As `ftruncate`, but pages already mapped stay mapped (see the
-    /// [module](self) docs).
+    /// As `ftruncate`: a shrink returns once no CPU can reach the pages past
+    /// the end. It waits for other CPUs to flush their translations, so the
+    /// caller holds no spin lock (e.g., a `KernelMutex`), nor is an interrupt
+    /// handler.
     pub fn set_len(&mut self, len: u64) -> Result<(), SharedMemoryError> {
         // Safety: exclusive.
-        unsafe { self.0.0.set_len(len) }
+        unsafe { self.memory.shmem.set_len(len) }
     }
 }
