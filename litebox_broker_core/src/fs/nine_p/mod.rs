@@ -857,9 +857,8 @@ where
     }
 
     fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: super::Mode) -> Result<bool, ChmodError> {
-        // TODO: chmod the held fid directly for servers guaranteeing object-bound Tsetattr; diod
-        // uses a path.
-        Ok(false)
+        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+        Err(ChmodError::NotSupported)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {

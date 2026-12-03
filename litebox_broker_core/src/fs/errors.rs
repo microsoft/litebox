@@ -146,6 +146,8 @@ pub enum MapSharedError {
 /// [`super::resolver::Resolver::chmod_handle`]
 #[derive(Error, Debug)]
 pub enum ChmodError {
+    #[error("operation not supported")]
+    NotSupported,
     #[error("the handle is path-only")]
     PathOnly,
     #[error(

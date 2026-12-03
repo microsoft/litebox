@@ -1019,58 +1019,6 @@ fn test_nine_p_chmod() {
     );
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn test_nine_p_descriptor_chmod() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let server = DiodServer::start();
-    let fs = connect_9p(&server);
-    let host_mode = |name: &str| {
-        std::fs::metadata(server.export_path().join(name))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o7777
-    };
-
-    let file = fs
-        .open(
-            USER,
-            None,
-            "/original",
-            OFlags::CREAT | OFlags::RDONLY,
-            Mode::RWXU,
-        )
-        .unwrap();
-    fs.chmod_handle(USER, &file, Mode::RUSR).unwrap();
-    assert_eq!(host_mode("original"), 0o400);
-
-    fs.mkdir(USER, None, "/directory", Mode::RWXU).unwrap();
-    let directory = fs
-        .open(USER, None, "/directory", OFlags::RDONLY, Mode::empty())
-        .unwrap();
-    fs.chmod_handle(USER, &directory, Mode::RUSR | Mode::XUSR)
-        .unwrap();
-    assert_eq!(host_mode("directory"), 0o500);
-
-    // diod binds fids to paths, so the change must never land on an object replacing the held
-    // one at its name.
-    fs.rename(USER, None, "/original", None, "/renamed")
-        .unwrap();
-    drop(
-        fs.open(
-            USER,
-            None,
-            "/original",
-            OFlags::CREAT | OFlags::RDWR,
-            Mode::RWXU,
-        )
-        .unwrap(),
-    );
-    let _ = fs.chmod_handle(USER, &file, Mode::WUSR);
-    assert_eq!(host_mode("original"), 0o700);
-}
-
 #[test]
 fn test_nine_p_chown() {
     let server = DiodServer::start();
