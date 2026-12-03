@@ -42,6 +42,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     clock,
                 }),
                 flags.contains(TfdFlags::CLOEXEC),
+                Errno::ENOMEM,
             )?
             .0
             .number)
