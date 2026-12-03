@@ -170,6 +170,8 @@ impl From<crate::platform::page_mgmt::SharedObjectReceiveError> for SharedObject
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChmodError {
+    #[error("operation not supported")]
+    NotSupported,
     #[error("the descriptor is path-only")]
     PathOnly,
     #[error("fd has been closed already")]

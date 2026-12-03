@@ -786,22 +786,21 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let write_allowed = access_mode == OFlags::WRONLY || access_mode == OFlags::RDWR;
         let append_mode = flags.contains(OFlags::APPEND);
         let nonblocking = flags.contains(OFlags::NONBLOCK);
-        let entry =
-            |handle, permissions_by_backend, seek_behavior, path: ResolvedPath| ResolverEntry {
-                handle,
-                _backend: core::marker::PhantomData,
-                read_allowed,
-                write_allowed,
-                position: 0,
-                directory_after_name: None,
-                append_mode,
-                nonblocking,
-                path_only,
-                permissions_by_backend,
-                seek_behavior,
-                name: path,
-                controlling_terminal: None,
-            };
+        let entry = |handle, permission_check, seek_behavior, path: ResolvedPath| ResolverEntry {
+            handle,
+            _backend: core::marker::PhantomData,
+            read_allowed,
+            write_allowed,
+            position: 0,
+            directory_after_name: None,
+            append_mode,
+            nonblocking,
+            path_only,
+            permission_check,
+            seek_behavior,
+            name: path,
+            controlling_terminal: None,
+        };
 
         let resolution = self
             .final_resolution(&context, &path, walked)
@@ -811,7 +810,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 Err(OpenError::AlreadyExists)
             }
             Resolution::Found(ResolvedTarget::Dir(dir)) => {
-                let by_backend = matches!(dir.permissions, PermissionCheck::ByBackend);
+                let permission_check = OpenPermissionCheck::from(&dir.permissions);
                 // XXX(jayb): non-read, non-PATH dir opens check search instead of read (#884/#888
                 // workaround); Linux returns EISDIR for write opens.
                 if !path_only
@@ -826,7 +825,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 }
                 Ok(entry(
                     Handle::Dir(self.backend.open_dir(dir, flags)?),
-                    by_backend,
+                    permission_check,
                     SeekBehavior::NonSeekable,
                     path,
                 ))
@@ -857,10 +856,15 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         return Err(OpenError::AccessNotAllowed);
                     }
                 }
-                let by_backend = matches!(file.permissions, PermissionCheck::ByBackend);
+                let permission_check = OpenPermissionCheck::from(&file.permissions);
                 let file = self.backend.open_file(file, flags)?;
                 let seek_behavior = self.backend.seek_behavior(&file);
-                Ok(entry(Handle::File(file), by_backend, seek_behavior, path))
+                Ok(entry(
+                    Handle::File(file),
+                    permission_check,
+                    seek_behavior,
+                    path,
+                ))
             }
             Resolution::MissingFinal { parent } if flags.contains(OFlags::CREAT) => {
                 let Some(name) = path.components.last() else {
@@ -877,7 +881,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     OpenError::ReadOnlyFileSystem,
                     OpenError::NoWritePerms,
                 )?;
-                let by_backend = matches!(parent.permissions, PermissionCheck::ByBackend);
+                let permission_check = OpenPermissionCheck::from(&parent.permissions);
                 let file = self.backend.create_file_at(
                     parent,
                     name,
@@ -887,7 +891,12 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     },
                 )?;
                 let seek_behavior = self.backend.seek_behavior(&file);
-                Ok(entry(Handle::File(file), by_backend, seek_behavior, path))
+                Ok(entry(
+                    Handle::File(file),
+                    permission_check,
+                    seek_behavior,
+                    path,
+                ))
             }
             Resolution::MissingFinal { .. } => Err(PathError::NoSuchFileOrDirectory.into()),
         }
@@ -1139,16 +1148,18 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if entry.path_only {
             return Err(ChmodError::PathOnly);
         }
-        // TODO: Linux checks for a read-only mount before ownership, so a non-owner gets EROFS
-        // there, where this (like `chmod` and `chown`) reports EPERM.
-        if !entry.permissions_by_backend {
-            let owner = self
-                .backend
-                .status(context.caller, entry.handle.as_ref())
-                .map_err(|_| ChmodError::Io)?
-                .owner;
-            if !Self::owns_or_root(&context, owner) {
-                return Err(ChmodError::NotTheOwner);
+        match entry.permission_check {
+            OpenPermissionCheck::ReadOnly => return Err(ChmodError::ReadOnlyFileSystem),
+            OpenPermissionCheck::ByBackend => {}
+            OpenPermissionCheck::ByResolver => {
+                let owner = self
+                    .backend
+                    .status(context.caller, entry.handle.as_ref())
+                    .map_err(|_| ChmodError::Io)?
+                    .owner;
+                if !Self::owns_or_root(&context, owner) {
+                    return Err(ChmodError::NotTheOwner);
+                }
             }
         }
         if self.backend.chmod_handle(entry.handle.as_ref(), mode)? {
@@ -1170,6 +1181,15 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let target = self
             .walk_to_open_object(context, entry)
             .map_err(open_object_walk_error(ChmodError::Io))?;
+        self.chmod_target(context, target, mode)
+    }
+
+    fn chmod_target(
+        &self,
+        context: &Context,
+        target: ResolvedTarget<'_>,
+        mode: Mode,
+    ) -> Result<(), ChmodError> {
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
@@ -1311,10 +1331,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let target = self
             .resolve_target(&context, &path, walked)
             .map_err(walk_error_or(ChmodError::Io))?;
-        if !Self::may_change_metadata(&context, &target) {
-            return Err(ChmodError::NotTheOwner);
-        }
-        self.backend.chmod(target, mode)
+        self.chmod_target(&context, target, mode)
     }
 
     /// Change the owner of a file.
@@ -1872,6 +1889,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 }
 
+enum OpenPermissionCheck {
+    ByBackend,
+    ByResolver,
+    ReadOnly,
+}
+
+impl From<&PermissionCheck> for OpenPermissionCheck {
+    fn from(check: &PermissionCheck) -> Self {
+        match check {
+            PermissionCheck::ByBackend => Self::ByBackend,
+            PermissionCheck::ByResolver(info) if info.on_read_only_fs => Self::ReadOnly,
+            PermissionCheck::ByResolver(_) => Self::ByResolver,
+        }
+    }
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "resolver fd entries carry independent descriptor flags"
@@ -1889,7 +1922,7 @@ pub struct ResolverEntry<Backend: super::backend::Backend> {
     /// Whether reads and writes that would block fail instead of waiting.
     nonblocking: bool,
     path_only: bool,
-    permissions_by_backend: bool,
+    permission_check: OpenPermissionCheck,
     seek_behavior: SeekBehavior,
     /// Symlink-expanded location of the opened object, relative to the directory it was opened
     /// from (or to the root), as resolved when it was opened. Backend operations that need a

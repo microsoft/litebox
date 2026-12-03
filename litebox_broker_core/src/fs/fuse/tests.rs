@@ -355,8 +355,17 @@ impl Server {
                     ));
                 }
                 if valid & MODE != 0 {
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-                        .map_err(errno)?;
+                    let permissions = std::fs::Permissions::from_mode(mode);
+                    if valid & FH == 0 {
+                        std::fs::set_permissions(path, permissions)
+                    } else {
+                        match self.opens.get(&fh) {
+                            Some(OpenState::File(file)) => file.set_permissions(permissions),
+                            Some(OpenState::Dir(dir)) => std::fs::set_permissions(dir, permissions),
+                            None => return Err(EBADF),
+                        }
+                    }
+                    .map_err(errno)?;
                 }
                 if valid & SIZE != 0 {
                     if valid & FH == 0 {
@@ -395,7 +404,13 @@ impl Server {
                         .and_then(|file| file.set_times(times))
                         .map_err(errno)?;
                 }
-                Ok(self.attr_out(&std::fs::symlink_metadata(path).map_err(errno)?))
+                let metadata = match (valid & FH != 0, self.opens.get(&fh)) {
+                    (true, Some(OpenState::File(file))) => file.metadata(),
+                    (true, Some(OpenState::Dir(dir))) => std::fs::symlink_metadata(dir),
+                    (true, None) => return Err(EBADF),
+                    (false, _) => std::fs::symlink_metadata(path),
+                };
+                Ok(self.attr_out(&metadata.map_err(errno)?))
             }
             Opcode::Readlink => Ok(std::fs::read_link(path)
                 .map_err(errno)?
@@ -1840,6 +1855,14 @@ fn test_fuse_descriptor_chmod_follows_the_open_object() {
         (host_mode("renamed"), host_mode("moved"), host_mode("file")),
         (0o400, 0o500, 0o600)
     );
+    let held = File::open(h.host_path("renamed")).unwrap();
+    std::fs::remove_file(h.host_path("renamed")).unwrap();
+    fs.chmod_handle(USER, &file, Mode::WUSR).unwrap();
+    assert_eq!(
+        held.metadata().unwrap().permissions().mode() & 0o7777,
+        0o200
+    );
+    assert_eq!(host_mode("file"), 0o600);
     drop((file, dir));
     h.finish();
 }

@@ -224,6 +224,7 @@ impl From<litebox::fs::errors::ChmodError> for Errno {
     fn from(value: litebox::fs::errors::ChmodError) -> Self {
         match value {
             litebox::fs::errors::ChmodError::NotTheOwner => Errno::EPERM,
+            litebox::fs::errors::ChmodError::NotSupported => Errno::EOPNOTSUPP,
             litebox::fs::errors::ChmodError::PathOnly
             | litebox::fs::errors::ChmodError::ClosedFd => Errno::EBADF,
             litebox::fs::errors::ChmodError::ReadOnlyFileSystem => Errno::EROFS,

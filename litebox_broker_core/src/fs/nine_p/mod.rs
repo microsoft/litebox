@@ -173,16 +173,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
         self.verified_held_attr(&dir.fid, dir.qid_path, mask)
     }
 
-    fn set_mode(&self, fid: &OwnedFid<Platform, T>, mode: super::Mode) -> Result<(), ChmodError> {
-        let stat = fcall::SetAttr {
-            mode: mode.bits().into(),
-            ..Default::default()
-        };
-        Ok(self
-            .client
-            .setattr(&fid.fid, fcall::SetattrMask::MODE, stat)?)
-    }
-
     /// [`Backend::dir_path`](super::backend::Backend::dir_path) of `dir`, whose attributes
     /// [`Self::verified_held_dir_attr`] returned as `attr`.
     fn path_of_held_dir(
@@ -866,12 +856,9 @@ where
             .map_err(Into::into)
     }
 
-    fn chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
-        let (fid, qid_path) = Self::held_fid(h);
-        self.verified_held_attr(fid, qid_path, fcall::GetattrMask::NLINK)
-            .map_err(|_| ChmodError::Io)?;
-        self.set_mode(fid, mode)?;
-        Ok(true)
+    fn chmod_handle(&self, _h: HandleRef<'_>, _mode: super::Mode) -> Result<bool, ChmodError> {
+        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+        Err(ChmodError::NotSupported)
     }
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
@@ -879,7 +866,13 @@ where
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
             ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
         };
-        self.set_mode(&fid, mode)
+        let stat = fcall::SetAttr {
+            mode: mode.bits().into(),
+            ..Default::default()
+        };
+        Ok(self
+            .client
+            .setattr(&fid.fid, fcall::SetattrMask::MODE, stat)?)
     }
 
     fn chown(

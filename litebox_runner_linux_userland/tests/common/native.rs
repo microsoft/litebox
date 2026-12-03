@@ -94,15 +94,17 @@ impl Native {
     }
 }
 
-/// Returns whether the host lets unprivileged users create the user, PID, IPC and mount namespaces
-/// a program runs in, and then bind-mount `read_only` read-only in them if given, after reporting
+/// Returns whether the host lets unprivileged users create the namespaces a program runs in
+/// and bind-mount `read_only` read-only if given, after reporting
 /// why not if it doesn't. Panics if it doesn't under CI, which must, or if running a program fails
 /// for any other reason.
 fn namespaces_available(read_only: Option<CString>) -> bool {
-    isolation_works(None, "user, PID, IPC and mount namespaces")
-        && read_only.is_none_or(|read_only| {
-            isolation_works(Some(read_only), "read-only bind mounts in those namespaces")
-        })
+    let feature = if read_only.is_some() {
+        "read-only bind mounts in a private mount namespace"
+    } else {
+        "user, PID and IPC namespaces"
+    };
+    isolation_works(read_only, feature)
 }
 
 /// Returns whether `true` runs natively with `read_only` bind-mounted, reporting that the host
@@ -156,7 +158,7 @@ fn isolated_command(program: impl AsRef<OsStr>, read_only: Option<CString>) -> C
     command
 }
 
-/// Forks the first process of new user, PID, IPC and mount namespaces, mapping the user and group
+/// Forks the first process of new user, PID and IPC namespaces, mapping the user and group
 /// IDs in `uid_map` and `gid_map` in them, bind-mounting `read_only` read-only if given, and has it
 /// fork the process that returns to run the program.
 /// PID 1 relays the wait status to the outer supervisor, which exits as the program does.
@@ -178,8 +180,11 @@ fn isolate(
     }
     let (mut mapper, mut init) = UnixStream::pair()?;
     let [status_reader, status_writer] = pipe()?;
-    let first =
-        fork(libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWIPC | libc::CLONE_NEWNS)?;
+    let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWIPC;
+    if read_only.is_some() {
+        flags |= libc::CLONE_NEWNS;
+    }
+    let first = fork(flags)?;
     if first != 0 {
         drop(init);
         // SAFETY: this process no longer needs the descriptors.

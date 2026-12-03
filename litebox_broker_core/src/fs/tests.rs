@@ -568,7 +568,7 @@ fn read_only_descriptor_chmod() {
         .open(ROOT, None, "/", OFlags::RDONLY, Mode::empty())
         .unwrap();
     assert!(matches!(
-        fs.chmod_handle(ROOT, &directory, Mode::RUSR),
+        fs.chmod_handle(UserInfo { user: 1001, ..USER }, &directory, Mode::RUSR),
         Err(super::errors::ChmodError::ReadOnlyFileSystem)
     ));
     let file = fs

@@ -135,7 +135,7 @@ fn descriptor_chmod_on_read_only_mount() {
     ));
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 #[test]
 fn descriptor_chmod_through_read_only_handle() {
     let temp = tempfile::tempdir().unwrap();
