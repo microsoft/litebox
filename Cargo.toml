@@ -135,6 +135,13 @@ default-members = [
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+
+[workspace.dependencies]
+# Keep these publications compatible with the release in dev_tools/install_verus.
+vstd = { version = "=0.0.0-2026-11-29-0413", features = ["alloc", "allow_panic"], default-features = false }
+
 # Retain workspace file/line backtraces, but omit locals/types and dependency
 # debug info to reduce development build artifact sizes.
 # Set CARGO_PROFILE_DEV_DEBUG=2 for full debug info in workspace crates.
