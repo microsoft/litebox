@@ -29,7 +29,8 @@ use crate::{Result, internal, invalid, unsupported};
 /// runs as guest root to create the containers' PID namespaces, and so, until it can switch to the
 /// OCI user, does every container process (see [`crate::spec::process`]).
 pub const GUEST_ID: u16 = 0;
-/// Where the archive holds the guest service, the broker's root process.
+/// Where the archive holds the guest service, the broker's root process, outside the container's
+/// root file system.
 pub const GUEST_SERVICE_PATH: &str = "/.litebox/guest-service";
 /// A directory the shim creates, with the mode runc's `MkdirAll` gives it.
 const NEW_DIRECTORY: Node = Node::Directory { mode: 0o755 };
@@ -66,11 +67,13 @@ enum Image {
     Archive(File),
 }
 
-/// The guest's file system, by path relative to `/`.
+/// The container's root file system, by path relative to its `/`.
 #[derive(Debug)]
 pub struct RootFs {
     nodes: BTreeMap<String, Node>,
     image: Image,
+    /// The host's guest service, which the archive holds beside the container's root.
+    guest_service: PathBuf,
     /// The directory binds, read-only, which the broker serves (`--mount-ro`), at their resolved
     /// destinations: relative to `/` while `build` runs, absolute once it returns.
     pub binds: Vec<Bind>,
@@ -317,20 +320,11 @@ impl RootFs {
         let mut fs = Self {
             nodes,
             image,
+            guest_service: guest_service.to_owned(),
             binds: Vec::new(),
             cwd: String::new(),
             passwd: Vec::new(),
         };
-        fs.remove_below(".litebox");
-        fs.nodes.insert(".litebox".to_owned(), NEW_DIRECTORY);
-        let source = Source::Host(guest_service.to_owned());
-        fs.nodes.insert(
-            GUEST_SERVICE_PATH[1..].to_owned(),
-            Node::File {
-                source,
-                mode: 0o755,
-            },
-        );
         let mut bound = Vec::with_capacity(binds.len());
         for bind in binds {
             bound.push(fs.bind(bind)?);
@@ -482,7 +476,6 @@ impl RootFs {
             )));
         }
         let reserved = resolved.is_empty()
-            || is_at_or_below(&resolved, ".litebox")
             || SERVED_PATHS
                 .iter()
                 .any(|served| is_at_or_below(&resolved, &served[1..]));
@@ -589,9 +582,11 @@ impl RootFs {
         Ok((Box::new(file), metadata.len()))
     }
 
-    /// Writes the archive to `output`: every node, parents first (`/` itself is not archived).
-    /// Returns it open for reading too, as `output` may name another file once written.
-    pub fn write_archive(&self, output: &Path) -> Result<File> {
+    /// Writes a pod's archive of this container alone to `output`: the guest service at
+    /// [`GUEST_SERVICE_PATH`], and every node below `root`, the container's root (see
+    /// `litebox_guest_service_protocol::container_root`), parents first. Returns it open for
+    /// reading too, as `output` may name another file once written.
+    pub fn write_archive(&self, output: &Path, root: &str) -> Result<File> {
         let failed =
             |error: io::Error| internal(format!("cannot write {}: {error}", output.display()));
         let file = host::create(output).map_err(failed)?;
@@ -599,9 +594,25 @@ impl RootFs {
         // An image's hard links write their content once, under the first name; the broker still
         // gives each name an inode of its own, with its target's mode.
         let mut payloads = HashMap::new();
-        for (path, node) in &self.nodes {
+        let guest_service = Node::File {
+            source: Source::Host(self.guest_service.clone()),
+            mode: 0o755,
+        };
+        let root = root.trim_start_matches('/');
+        // The root and its parents have entries of their own, which the broker requires of a root.
+        let directories = (root.match_indices('/').map(|(end, _)| &root[..end]))
+            .chain([root])
+            .map(|path| (path.to_owned(), &NEW_DIRECTORY));
+        let nodes = [
+            (".litebox".to_owned(), &NEW_DIRECTORY),
+            (GUEST_SERVICE_PATH[1..].to_owned(), &guest_service),
+        ]
+        .into_iter()
+        .chain(directories)
+        .chain((self.nodes.iter()).map(|(path, node)| (format!("{root}/{path}"), node)));
+        for (path, node) in nodes {
             let mut entry = EntryBuilder::new_gnu();
-            entry.path(path);
+            entry.path(&path);
             let empty = || Box::new(io::empty());
             let payload = match node {
                 Node::File {
@@ -610,7 +621,7 @@ impl RootFs {
                 } => Some((*offset, *mode)),
                 _ => None,
             };
-            let first = payload.and_then(|payload| payloads.get(&payload).copied());
+            let first = payload.and_then(|payload| payloads.get(&payload).cloned());
             let (entry_type, mode, content, size): (_, _, Box<dyn Read>, _) = match (node, first) {
                 (Node::Directory { mode }, _) => (EntryType::Directory, *mode, empty(), 0),
                 (Node::Symlink(target), _) => {
@@ -618,13 +629,13 @@ impl RootFs {
                     (EntryType::Symlink, 0o777, empty(), 0)
                 }
                 (Node::File { mode, .. }, Some(first)) => {
-                    entry.link_name(first);
+                    entry.link_name(&first);
                     (EntryType::Link, *mode, empty(), 0)
                 }
                 (Node::File { source, mode }, None) => match self.open(source) {
                     Ok((content, size)) => {
                         if let Some(payload) = payload {
-                            payloads.insert(payload, path.as_str());
+                            payloads.insert(payload, path.clone());
                         }
                         (EntryType::Regular, *mode, content, size)
                     }
@@ -868,28 +879,35 @@ mod tests {
         assert_eq!(fs.cwd, "/usr/bin/work");
         assert_eq!(home(&fs.passwd, 0), "/root");
         let output = dir.path().join("rootfs.tar");
-        fs.write_archive(&output).unwrap();
+        fs.write_archive(&output, "/run/c/rootfs").unwrap();
+        let at = |path: &str| format!("run/c/rootfs/{path}");
+        let below = |path: &str, entry_type, mode, content: &[u8]| {
+            entry(&at(path), entry_type, mode, content)
+        };
         assert_eq!(
             entries(&std::fs::read(&output).unwrap()),
             [
                 entry(".litebox", Directory, 0o755, b""),
                 entry(".litebox/guest-service", Regular, 0o755, b"guest"),
-                link("bin", Symlink, "usr/bin"),
-                entry("dev", Directory, 0o755, b""),
-                entry("etc", Directory, 0o755, b""),
-                entry("etc/passwd", Regular, 0o644, passwd),
-                entry("old", Regular, 0o600, b"new"),
-                entry("usr", Directory, 0o700, b""),
-                entry("usr/bin", Directory, 0o755, b""),
-                entry("usr/bin/again", Regular, 0o755, b"tool"),
+                entry("run", Directory, 0o755, b""),
+                entry("run/c", Directory, 0o755, b""),
+                entry("run/c/rootfs", Directory, 0o755, b""),
+                link(&at("bin"), Symlink, "usr/bin"),
+                below("dev", Directory, 0o755, b""),
+                below("etc", Directory, 0o755, b""),
+                below("etc/passwd", Regular, 0o644, passwd),
+                below("old", Regular, 0o600, b"new"),
+                below("usr", Directory, 0o700, b""),
+                below("usr/bin", Directory, 0o755, b""),
+                below("usr/bin/again", Regular, 0o755, b"tool"),
                 (
-                    "usr/bin/tool".to_owned(),
+                    at("usr/bin/tool"),
                     Link,
                     0o755,
-                    Some("usr/bin/again".to_owned()),
+                    Some(at("usr/bin/again")),
                     Vec::new()
                 ),
-                entry("usr/bin/work", Directory, 0o755, b""),
+                below("usr/bin/work", Directory, 0o755, b""),
             ]
         );
     }
@@ -929,7 +947,7 @@ mod tests {
         let fs = RootFs::build(&image, &guest, &[bind], "/", &Network::Daemon).unwrap();
         std::fs::remove_file(&source).unwrap();
         let Err(crate::ttrpc::Error::RpcStatus(status)) =
-            fs.write_archive(&dir.path().join("rootfs.tar"))
+            fs.write_archive(&dir.path().join("rootfs.tar"), "/run/c/rootfs")
         else {
             panic!("a file bind that cannot be read was left out");
         };
@@ -940,19 +958,11 @@ mod tests {
     fn binds_cannot_resolve_to_reserved_paths() {
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("image.tar");
-        let image_entries = [
-            link("svc", EntryType::Symlink, "/.litebox"),
-            link("up", EntryType::Symlink, "../.."),
-        ];
+        let image_entries = [link("up", EntryType::Symlink, "../..")];
         std::fs::write(&image, archive(&image_entries)).unwrap();
         let (file, data) = (dir.path().join("file"), dir.path().to_owned());
         std::fs::write(&file, "x").unwrap();
-        for (source, at) in [
-            (&file, "/svc/guest-service"),
-            (&data, "/up"),
-            (&file, "/.litebox/x"),
-            (&data, "/proc/x"),
-        ] {
+        for (source, at) in [(&data, "/up"), (&data, "/proc/x")] {
             let bind = Bind {
                 source: source.clone(),
                 destination: at.to_owned(),
@@ -1054,9 +1064,9 @@ mod tests {
         let resolv_conf = |binds: &[Bind], lookup: Lookup, output: &str| {
             let fs = RootFs::build(&image, &guest, binds, "/", &lookup).unwrap();
             let output = dir.path().join(output);
-            fs.write_archive(&output).unwrap();
+            fs.write_archive(&output, "/r").unwrap();
             let entries = entries(&std::fs::read(&output).unwrap());
-            let entry = (entries.into_iter()).find(|entry| entry.0 == "etc/resolv.conf");
+            let entry = (entries.into_iter()).find(|entry| entry.0 == "r/etc/resolv.conf");
             let (_, entry_type, mode, _, content) = entry.expect("no /etc/resolv.conf");
             (entry_type, mode, String::from_utf8(content).unwrap())
         };

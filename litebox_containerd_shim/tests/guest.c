@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -63,8 +64,19 @@ static int signals(void) {
     sigaction(SIGWINCH, &action, NULL);
     struct winsize size = {0};
     ioctl(0, TIOCGWINSZ, &size);
-    printf("tty=%d%d%d foreground=%d size=%dx%d\n", isatty(0), isatty(1), isatty(2),
-           tcgetpgrp(0) == getpgrp(), size.ws_row, size.ws_col);
+    // Whether its terminal's name, as `/proc/self/fd/0` reports it, is that of its terminal: what
+    // musl's `ttyname` checks, unlike glibc's, which falls back to searching `/dev/pts`.
+    char name[256];
+    ssize_t length = readlink("/proc/self/fd/0", name, sizeof name - 1);
+    struct stat named_status, status;
+    int named = length > 0 && (name[length] = 0, stat(name, &named_status) == 0) &&
+                fstat(0, &status) == 0 && named_status.st_dev == status.st_dev &&
+                named_status.st_ino == status.st_ino;
+    // Descriptors other than its standard streams that are terminals, which would keep it open.
+    int others = 0;
+    for (int fd = 3; fd < 64; fd++) others += isatty(fd);
+    printf("tty=%d%d%d named=%d others=%d foreground=%d size=%dx%d\n", isatty(0), isatty(1),
+           isatty(2), named, others, tcgetpgrp(0) == getpgrp(), size.ws_row, size.ws_col);
     fflush(stdout);
     return cat();
 }
@@ -87,6 +99,23 @@ int main(int argc, char **argv) {
         for (;;) pause();
     }
     if (strcmp(mode, "signals") == 0) return signals();
+    // Reports whether it sees the guest service's files or the containers' directory, which its
+    // root hides, and whether `..` leads out of `/`; then, with argv[2], waits for signals.
+    if (strcmp(mode, "root") == 0) {
+        struct stat root, parent;
+        if (stat("/", &root) < 0 || stat("/..", &parent) < 0) {
+            perror("stat");
+            return 1;
+        }
+        int up = root.st_dev != parent.st_dev || root.st_ino != parent.st_ino;
+        printf("litebox=%d containers=%d up=%d\n", access("/.litebox", F_OK) == 0,
+               access("/run/containers", F_OK) == 0, up);
+        fflush(stdout);
+        if (argc > 2) {
+            for (;;) pause();
+        }
+        return 0;
+    }
     // Sends the signal argv[3] to the process argv[2], as its PID namespace numbers it.
     if (strcmp(mode, "kill") == 0 && argc > 3) return kill(atoi(argv[2]), atoi(argv[3])) != 0;
     // Prints its PID and its parent's, as its PID namespace numbers them; then exits with

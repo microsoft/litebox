@@ -3,14 +3,13 @@
 
 //! Spawning processes, their standard streams, and waiting for them.
 
-use std::ffi::{CString, c_char, c_int, c_uint};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use litebox_guest_service_protocol::guest_service::Process;
@@ -42,15 +41,17 @@ pub struct Streams {
 /// The ends of its standard streams that a process gets.
 pub enum ChildStdio {
     Pipes([OwnedFd; 3]),
-    /// The path of a terminal's subsidiary.
-    Terminal(PathBuf),
+    /// The name of a terminal's subsidiary, as the process sees it, which it opens once in its
+    /// namespaces, so that the name its descriptors report is its own (`ttyname`).
+    Terminal(CString),
 }
 
 impl Streams {
-    /// New pipes, or a new terminal if `process` asks for one.
-    pub fn new(process: &Process) -> Result<(Self, ChildStdio), ttrpc::Error> {
+    /// New pipes, or a new terminal of `dev`'s if `process` asks for one: the `/dev` the process
+    /// sees, whose terminals its own can be reopened by name.
+    pub fn new(process: &Process, dev: &Path) -> Result<(Self, ChildStdio), ttrpc::Error> {
         if process.terminal {
-            return open_terminal(process)
+            return open_terminal(process, dev)
                 .map_err(|error| os_error("cannot open a terminal", &error));
         }
         let pipe = |host_reads: bool| -> io::Result<(File, OwnedFd)> {
@@ -89,12 +90,12 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn open_terminal(process: &Process) -> io::Result<(Streams, ChildStdio)> {
+fn open_terminal(process: &Process, dev: &Path) -> io::Result<(Streams, ChildStdio)> {
     let manager = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open("/dev/ptmx")?;
+        .open(dev.join("ptmx"))?;
     let unlocked: c_int = 0;
     let mut index: c_uint = 0;
     // SAFETY: TIOCSPTLCK reads an int, and TIOCGPTN writes an unsigned int, at valid pointers.
@@ -104,7 +105,7 @@ fn open_terminal(process: &Process) -> io::Result<(Streams, ChildStdio)> {
         return Err(io::Error::last_os_error());
     }
     set_window_size(&manager, process.rows, process.columns)?;
-    let subsidiary = PathBuf::from(format!("/dev/pts/{index}"));
+    let subsidiary = CString::new(format!("/dev/pts/{index}")).map_err(io::Error::other)?;
     let streams = Streams {
         stdin: Some(manager.try_clone()?),
         stdout: manager,
@@ -151,52 +152,34 @@ pub async fn when_ready<T>(
     }
 }
 
-/// Resolves `program` as `execvp` does, relative to `cwd`, to an executable file.
-fn resolve(program: &str, env: &[String], cwd: &str) -> Option<PathBuf> {
-    let cwd = Path::new(cwd);
-    // As the guest service's user, as `execve` would check.
-    let executable = |path: &PathBuf| {
-        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `c_path` is a NUL-terminated string.
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-            && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
-    };
-    if program.contains('/') {
-        return Some(cwd.join(program)).filter(executable);
-    }
-    let search = env
-        .iter()
-        .find_map(|var| var.strip_prefix("PATH="))
-        .unwrap_or(DEFAULT_PATH);
-    search
-        .split(':')
-        .map(|directory| cwd.join(directory).join(program))
-        .find(executable)
-}
-
 /// The steps of the child that can fail, as it reports them.
-const STAGES: [&str; 9] = [
+const STAGES: [&str; 12] = [
     "setsid",
     "setting the controlling terminal",
     "redirecting stdio",
     "chdir",
     "execve",
-    "joining the PID namespace",
+    "joining the namespaces",
     "clone",
     "handing the process over",
     "waiting to run",
+    "making mounts private",
+    "entering the container's root",
+    "looking up the program",
 ];
 
-/// The PID namespace of a spawned process.
+/// The stage that fails when no executable file is found for the program.
+const LOOKUP: u8 = 11;
+
+/// The namespaces of a spawned process.
 #[derive(Clone, Copy, Debug)]
-pub enum PidNamespace<'a> {
+pub enum Namespaces<'a> {
     /// The guest service's.
     Shared,
-    /// A new one, of which the process is the first, its init: only root may create it.
-    New,
-    /// That of the process a pidfd refers to: only root may join it.
+    /// New PID and mount namespaces, of which the process is the first, its init, with the mount
+    /// at `root` moved onto `/`: only guest root may create them.
+    New { root: &'a CStr },
+    /// Those of the process a pidfd refers to: only guest root may join them.
     Of(BorrowedFd<'a>),
 }
 
@@ -208,28 +191,28 @@ pub struct Spawned {
     pub pidfd: OwnedFd,
 }
 
-/// Forks and execs `process` with `stdio` in a session of its own, in the PID namespace
-/// `namespace`, and returns it once `execve` succeeded; a child that failed is reaped. Every
+/// Forks and execs `process` with `stdio` in a session of its own, in `namespaces`, and returns it
+/// once `execve` succeeded; a child that failed is reaped. Every
 /// descriptor of the guest service is close-on-exec, so the process gets only its stdio.
 ///
-/// To join a namespace, which LiteBox allows only a single-threaded process, a forked helper
-/// joins it, then creates the process as its sibling, the guest service's child, as runc's
+/// To join namespaces, which LiteBox allows only a single-threaded process, a forked helper
+/// joins them, then creates the process as its sibling, the guest service's child, as runc's
 /// `nsexec` does. The helper hands its pidfd over before it runs, so that it runs only once the
 /// guest service can name it.
 pub fn spawn(
     process: &Process,
     stdio: &ChildStdio,
-    namespace: PidNamespace<'_>,
+    namespaces: Namespaces<'_>,
 ) -> Result<Spawned, ttrpc::Error> {
-    spawn_with(process, stdio, namespace, false)
+    spawn_with(process, stdio, namespaces, false)
 }
 
-/// As [`spawn`]; with `lose_handoff`, for tests, which can't join a PID namespace without root, a
+/// As [`spawn`]; with `lose_handoff`, for tests, which can't join namespaces without root, a
 /// helper skips joining and loses its process before handing it over.
 fn spawn_with(
     process: &Process,
     stdio: &ChildStdio,
-    namespace: PidNamespace<'_>,
+    namespaces: Namespaces<'_>,
     lose_handoff: bool,
 ) -> Result<Spawned, ttrpc::Error> {
     let invalid = |what: &str| status(Code::INVALID_ARGUMENT, format!("{what} holds a NUL byte"));
@@ -237,13 +220,6 @@ fn spawn_with(
         .args
         .first()
         .ok_or_else(|| status(Code::INVALID_ARGUMENT, "no args"))?;
-    let path = resolve(program, &process.env, &process.cwd).ok_or_else(|| {
-        status(
-            Code::NOT_FOUND,
-            format!("{program:?}: executable file not found"),
-        )
-    })?;
-    let path = CString::new(path.into_os_string().into_vec()).map_err(|_| invalid("the path"))?;
     let strings = |values: &[String], what| {
         values
             .iter()
@@ -254,6 +230,23 @@ fn spawn_with(
         strings(&process.args, "args")?,
         strings(&process.env, "env")?,
     );
+    // As `execvp` looks for it, but in the child, where paths and symlinks are the container's.
+    let search = (!program.contains('/'))
+        .then(|| {
+            let search = (process.env.iter())
+                .find_map(|var| var.strip_prefix("PATH="))
+                .unwrap_or(DEFAULT_PATH);
+            CString::new(search).map_err(|_| invalid("env"))
+        })
+        .transpose()?;
+    let program_string = CString::new(program.as_bytes()).map_err(|_| invalid("args"))?;
+    // Room for the longest candidate, which the child builds each candidate in.
+    let longest = (search.iter())
+        .flat_map(|search| search.to_bytes().split(|&byte| byte == b':'))
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    let mut scratch = vec![0_u8; longest + program.len() + 2];
     let cwd = CString::new(process.cwd.as_bytes()).map_err(|_| invalid("cwd"))?;
     let pointers = |strings: &[CString]| -> Vec<*const c_char> {
         strings
@@ -265,28 +258,26 @@ fn spawn_with(
     let (argv, envp) = (pointers(&arg_strings), pointers(&env_strings));
     let (fds, terminal) = match stdio {
         ChildStdio::Pipes(fds) => (fds.each_ref().map(AsRawFd::as_raw_fd), None),
-        ChildStdio::Terminal(path) => {
-            let terminal = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NOCTTY)
-                .open(path)
-                .map_err(|error| os_error("cannot open the terminal", &error))?;
-            ([terminal.as_raw_fd(); 3], Some(terminal))
-        }
+        ChildStdio::Terminal(name) => ([-1; 3], Some(name.as_c_str())),
     };
     let (mut report, report_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
     let exec = Exec {
-        path: &path,
+        program: &program_string,
+        search: search.as_deref(),
+        scratch: scratch.as_mut_ptr(),
+        root: match namespaces {
+            Namespaces::New { root } => Some(root),
+            _ => None,
+        },
         argv: &argv,
         envp: &envp,
         cwd: &cwd,
         fds,
-        terminal: terminal.is_some(),
+        terminal,
         report: report_writer.as_raw_fd(),
     };
-    let (pid, pidfd) = match namespace {
-        PidNamespace::Of(init) => {
+    let (pid, pidfd) = match namespaces {
+        Namespaces::Of(init) => {
             let (go, mut go_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
             let (socket, helper_socket) =
                 UnixStream::pair().map_err(|error| os_error("socketpair", &error))?;
@@ -324,9 +315,9 @@ fn spawn_with(
                 Err(error) => return Err(os_error("receiving the process's pidfd", &error)),
             }
         }
-        PidNamespace::Shared | PidNamespace::New => {
-            let new_namespace = match namespace {
-                PidNamespace::New => libc::CLONE_NEWPID,
+        Namespaces::Shared | Namespaces::New { .. } => {
+            let new_namespace = match namespaces {
+                Namespaces::New { .. } => libc::CLONE_NEWPID | libc::CLONE_NEWNS,
                 _ => 0,
             };
             let mut pidfd: c_int = -1;
@@ -362,6 +353,10 @@ fn spawn_with(
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     }
     match *failure {
+        [LOOKUP, ..] => Err(status(
+            Code::NOT_FOUND,
+            format!("{program:?}: executable file not found"),
+        )),
         [stage, e0, e1, e2, e3, ..] => Err(os_error(
             STAGES.get(usize::from(stage)).copied().unwrap_or("setup"),
             &io::Error::from_raw_os_error(i32::from_ne_bytes([e0, e1, e2, e3])),
@@ -372,12 +367,19 @@ fn spawn_with(
 
 /// What the forked child execs, prepared before the fork.
 struct Exec<'a> {
-    path: &'a CString,
+    program: &'a CStr,
+    /// The directories to look for `program` in, as `PATH` lists them, unless it names a path.
+    search: Option<&'a CStr>,
+    /// Room for any candidate (see [`find_program`]).
+    scratch: *mut u8,
+    /// The mount to move onto `/` first, for a container's init.
+    root: Option<&'a CStr>,
     argv: &'a [*const c_char],
     envp: &'a [*const c_char],
     cwd: &'a CString,
+    /// The pipes to make its standard streams, unless it gets the terminal `terminal`.
     fds: [RawFd; 3],
-    terminal: bool,
+    terminal: Option<&'a CStr>,
     /// Where a failed stage is reported.
     report: RawFd,
 }
@@ -529,7 +531,7 @@ fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
     unsafe {
         // So that the process sees the end of `go` if the guest service drops its end.
         libc::close(handoff.go_writer);
-        if !handoff.lose && libc::setns(init, libc::CLONE_NEWPID) < 0 {
+        if !handoff.lose && libc::setns(init, libc::CLONE_NEWPID | libc::CLONE_NEWNS) < 0 {
             fail(exec.report, 5);
         }
         let mut pidfd: c_int = -1;
@@ -562,7 +564,10 @@ fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
 /// The forked child: async-signal-safe calls only.
 fn child(exec: &Exec<'_>) -> ! {
     let &Exec {
-        path,
+        program,
+        search,
+        scratch,
+        root,
         argv,
         envp,
         cwd,
@@ -577,14 +582,6 @@ fn child(exec: &Exec<'_>) -> ! {
         if libc::setsid() < 0 {
             fail(0);
         }
-        if terminal && libc::ioctl(fds[0], libc::TIOCSCTTY, 0) < 0 {
-            fail(1);
-        }
-        for (target, fd) in fds.into_iter().enumerate() {
-            if libc::dup2(fd, c_int::try_from(target).unwrap_or_default()) < 0 {
-                fail(2);
-            }
-        }
         // The guest service ignores `SIGPIPE`, as Rust programs do, which `execve` would keep.
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = libc::SIG_DFL;
@@ -592,12 +589,110 @@ fn child(exec: &Exec<'_>) -> ! {
         let mut empty: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&raw mut empty);
         libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+        if let Some(root) = root {
+            let private = libc::MS_REC | libc::MS_PRIVATE;
+            if libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                private,
+                std::ptr::null(),
+            ) < 0
+            {
+                fail(9);
+            }
+            let flags = libc::MS_MOVE;
+            if libc::mount(
+                root.as_ptr(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            ) < 0
+            {
+                fail(10);
+            }
+        }
+        // In its namespaces, where the terminal's name is its own.
+        let fds = match terminal {
+            Some(name) => {
+                let fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+                if fd < 0 {
+                    fail(2);
+                }
+                if libc::ioctl(fd, libc::TIOCSCTTY, 0) < 0 {
+                    fail(1);
+                }
+                [fd; 3]
+            }
+            None => fds,
+        };
+        for (target, fd) in fds.into_iter().enumerate() {
+            if libc::dup2(fd, c_int::try_from(target).unwrap_or_default()) < 0 {
+                fail(2);
+            }
+        }
+        // The pipes close on `execve`; the terminal, opened here, must not stay open as well.
+        if terminal.is_some() && fds[0] > libc::STDERR_FILENO {
+            libc::close(fds[0]);
+        }
         if libc::chdir(cwd.as_ptr()) < 0 {
             fail(3);
         }
-        libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+        let Some(path) = find_program(program, search, scratch) else {
+            *libc::__errno_location() = libc::ENOENT;
+            self::fail(report, LOOKUP)
+        };
+        libc::execve(path, argv.as_ptr(), envp.as_ptr());
         fail(4)
     }
+}
+
+/// The first candidate for `program` in `search`'s directories, or `program` itself without them,
+/// that is an executable regular file, as `execve` would check it. Candidates are built in
+/// `scratch`, which has room for any. Async-signal-safe.
+///
+/// # Safety
+///
+/// `scratch` must be writable for the longest candidate and its NUL.
+unsafe fn find_program(
+    program: &CStr,
+    search: Option<&CStr>,
+    scratch: *mut u8,
+) -> Option<*const c_char> {
+    let executable = |path: *const c_char| {
+        // SAFETY: `path` is NUL-terminated, and `status` is written by `stat` only.
+        unsafe {
+            let mut status: libc::stat = std::mem::zeroed();
+            libc::stat(path, &raw mut status) == 0
+                && status.st_mode & libc::S_IFMT == libc::S_IFREG
+                && libc::access(path, libc::X_OK) == 0
+        }
+    };
+    let Some(search) = search else {
+        return executable(program.as_ptr()).then_some(program.as_ptr());
+    };
+    for directory in search.to_bytes().split(|&byte| byte == b':') {
+        let mut length = 0;
+        let mut push = |bytes: &[u8]| {
+            // SAFETY: the caller ensures room for any candidate, which these bytes make up.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), scratch.add(length), bytes.len());
+            };
+            length += bytes.len();
+        };
+        // An empty directory is the working directory.
+        if !directory.is_empty() {
+            push(directory);
+            push(b"/");
+        }
+        push(program.to_bytes());
+        push(&[0]);
+        if executable(scratch.cast()) {
+            return Some(scratch.cast());
+        }
+    }
+    None
 }
 
 /// How a process ended.
@@ -691,8 +786,7 @@ mod tests {
     use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
 
     use super::{
-        ChildStdio, ExitStatus, PidNamespace, Streams, resolve, signal, spawn, spawn_with, wait,
-        when_ready,
+        ChildStdio, ExitStatus, Namespaces, Streams, signal, spawn, spawn_with, wait, when_ready,
     };
 
     fn write(path: &Path, content: &str, mode: u32) {
@@ -720,37 +814,45 @@ mod tests {
 
     /// The code and message of a spawn that fails.
     fn failure(process: &Process) -> (Code, String) {
-        let (_streams, child) = Streams::new(process).unwrap();
-        match spawn(process, &child, PidNamespace::Shared) {
+        let (_streams, child) = Streams::new(process, Path::new("/dev")).unwrap();
+        match spawn(process, &child, Namespaces::Shared) {
             Err(ttrpc::Error::RpcStatus(status)) => (status.code(), status.message),
             other => panic!("{other:?}"),
         }
     }
 
     #[test]
-    fn programs_resolve_as_execvp_finds_them() {
+    fn a_program_found_but_not_executable_is_passed_over() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path();
         std::fs::create_dir(cwd.join("a")).unwrap();
         std::fs::create_dir(cwd.join("b")).unwrap();
-        // Not executable: the search goes on.
-        write(&cwd.join("a/program"), "", 0o644);
-        write(&cwd.join("b/program"), "", 0o755);
-        let (env, found) = (["PATH=/no/such:a:b".to_owned()], cwd.join("b/program"));
-        let cwd = cwd.to_str().unwrap();
-        assert_eq!(resolve("program", &env, cwd), Some(found.clone()));
-        // A path is not searched.
-        assert_eq!(resolve("b/program", &[], cwd), Some(found.clone()));
-        assert_eq!(resolve(found.to_str().unwrap(), &[], "/"), Some(found));
-        assert_eq!(resolve("a/program", &env, cwd), None);
-        assert_eq!(resolve("missing", &env, cwd), None);
+        empty_executable(&cwd.join("a/program"));
+        std::fs::set_permissions(
+            cwd.join("a/program"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/bin/true", cwd.join("b/program")).unwrap();
+        let mut found = process(&["program"], cwd.to_str().unwrap());
+        found.env = vec!["PATH=/no/such:a:b".to_owned()];
+        let (_streams, child) = Streams::new(&found, Path::new("/dev")).unwrap();
+        let spawned = spawn(&found, &child, Namespaces::Shared).unwrap();
+        assert_eq!(
+            wait(spawned.pid, true).unwrap(),
+            Some((spawned.pid, ExitStatus::Exited { code: 0 }))
+        );
+
+        found.env = vec!["PATH=a".to_owned()];
+        let (code, message) = failure(&found);
+        assert_eq!(code, Code::NOT_FOUND, "{message}");
     }
 
     #[test]
     fn a_process_runs_in_a_session_of_its_own() {
         let process = process(&["sh", "-c", "read line; exit 3"], "/");
-        let (mut streams, child) = Streams::new(&process).unwrap();
-        let pid = spawn(&process, &child, PidNamespace::Shared).unwrap().pid;
+        let (mut streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let pid = spawn(&process, &child, Namespaces::Shared).unwrap().pid;
         // `state ppid pgrp session ...`, while it waits for its input.
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let fields: Vec<&str> = stat.rsplit_once(") ").unwrap().1.split(' ').collect();
@@ -770,8 +872,8 @@ mod tests {
         };
         for (script, exit_status) in [("exit 134", exited), ("kill -ABRT $$", signaled)] {
             let process = process(&["sh", "-c", script], "/");
-            let (_streams, child) = Streams::new(&process).unwrap();
-            let pid = spawn(&process, &child, PidNamespace::Shared).unwrap().pid;
+            let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+            let pid = spawn(&process, &child, Namespaces::Shared).unwrap().pid;
             assert_eq!(
                 wait(pid, true).unwrap(),
                 Some((pid, exit_status)),
@@ -787,8 +889,8 @@ mod tests {
     #[test]
     fn a_spawned_process_is_signaled_through_its_pidfd() {
         let process = process(&["sh", "-c", "read line"], "/");
-        let (_streams, child) = Streams::new(&process).unwrap();
-        let spawned = spawn(&process, &child, PidNamespace::Shared).unwrap();
+        let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let spawned = spawn(&process, &child, Namespaces::Shared).unwrap();
         let pidfd = spawned.pidfd;
         signal(&pidfd, libc::SIGKILL).unwrap();
         let killed = ExitStatus::Signaled {
@@ -810,14 +912,14 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_joins_a_pid_namespace_is_a_child_of_the_caller() {
-        // This process's own namespace, which only root may join.
+    fn a_process_that_joins_namespaces_is_a_child_of_the_caller() {
+        // This process's own namespaces, which only root may join.
         let own = own_pidfd();
         let process = process(&["sh", "-c", "exit 4"], "/");
-        let (_streams, child) = Streams::new(&process).unwrap();
+        let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
         let denied = std::io::Error::from_raw_os_error(libc::EPERM);
-        let denied = format!("joining the PID namespace: {denied}");
-        match spawn(&process, &child, PidNamespace::Of(own.as_fd())) {
+        let denied = format!("joining the namespaces: {denied}");
+        match spawn(&process, &child, Namespaces::Of(own.as_fd())) {
             // The helper's sibling.
             Ok(spawned) => {
                 let exited = ExitStatus::Exited { code: 4 };
@@ -841,8 +943,8 @@ mod tests {
         let ran = dir.path().join("ran");
         let script = format!("touch {}", ran.display());
         let process = process(&["sh", "-c", &script], "/");
-        let (_streams, child) = Streams::new(&process).unwrap();
-        let spawned = spawn_with(&process, &child, PidNamespace::Of(own.as_fd()), true);
+        let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let spawned = spawn_with(&process, &child, Namespaces::Of(own.as_fd()), true);
         let Err(ttrpc::Error::RpcStatus(status)) = spawned else {
             panic!("{spawned:?}")
         };
@@ -870,6 +972,23 @@ mod tests {
             message.starts_with("execve: Exec format error"),
             "{message}"
         );
+        // Found, but not run: no missing program, though `execve` fails with `ENOENT`.
+        write(
+            &dir.path().join("script"),
+            "#!/no/such/interpreter\n",
+            0o755,
+        );
+        let script = process(&["./script"], dir.path().to_str().unwrap());
+        // Another test's child, forked before it execs, may hold the script open for writing.
+        let (code, message) = (0..100)
+            .map(|_| failure(&script))
+            .find(|(_, message)| !message.contains("Text file busy"))
+            .unwrap();
+        assert_eq!(code, Code::INTERNAL);
+        assert!(
+            message.starts_with("execve: No such file or directory"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -878,10 +997,11 @@ mod tests {
             terminal: true,
             ..Default::default()
         };
-        let (streams, child) = Streams::new(&process).unwrap();
-        let ChildStdio::Terminal(path) = child else {
+        let (streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let ChildStdio::Terminal(name) = child else {
             panic!("no terminal")
         };
+        let path = std::ffi::OsStr::from_bytes(name.as_bytes()).to_owned();
         let open = || {
             OpenOptions::new()
                 .read(true)

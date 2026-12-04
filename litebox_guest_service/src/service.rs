@@ -4,9 +4,11 @@
 //! The guest service's processes, and its ttrpc service.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 
@@ -17,13 +19,14 @@ use litebox_guest_service_protocol::guest_service::{
     WaitProcessResponse, WriteStreamRequest, WriteStreamResponse,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc_async::GuestService;
+use litebox_guest_service_protocol::{container_root, is_valid_container_id};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{oneshot, watch};
 use ttrpc::Code;
 use ttrpc::r#async::TtrpcContext;
 
-use crate::process::{self, ChildStdio, ExitStatus, PidNamespace, Spawned, Streams, status};
+use crate::process::{self, ChildStdio, ExitStatus, Namespaces, Spawned, Streams, status};
 
 /// How long the end of the container may take to kill and reap every other guest process.
 const KILL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -173,8 +176,8 @@ type Launch = Box<dyn FnOnce(&Shared) + Send>;
 
 struct Shared {
     table: Mutex<Table>,
-    /// The PID namespace of a container's init process.
-    container_namespace: PidNamespace<'static>,
+    /// Whether each container's processes get PID and mount namespaces of their own.
+    own_namespaces: bool,
     /// Held by a launch from its checks to its pid's registration, and by the reaper from its
     /// lookup of a pid to the exit's record: the reaper finds every launched process, and the end
     /// of the container kills none before its `execve`, which would pass for started. Taken
@@ -183,14 +186,13 @@ struct Shared {
 }
 
 impl Service {
-    /// Gives each container's init process `container_namespace`.
-    pub fn new(
-        runtime: tokio::runtime::Handle,
-        container_namespace: PidNamespace<'static>,
-    ) -> io::Result<Self> {
+    /// Gives each container's processes PID and mount namespaces of their own if
+    /// `own_namespaces`, with the container's root file system (see
+    /// [`litebox_guest_service_protocol::container_root`]) as their root.
+    pub fn new(runtime: tokio::runtime::Handle, own_namespaces: bool) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             table: Mutex::default(),
-            container_namespace,
+            own_namespaces,
             launching: Mutex::default(),
         });
         let (launches, queue) = mpsc::channel::<Launch>();
@@ -351,14 +353,30 @@ impl Shared {
         }
     }
 
+    /// The `/dev` the container's processes see, whose terminals they can reopen by name.
+    fn dev(&self, container_id: &str) -> PathBuf {
+        if self.own_namespaces {
+            Path::new(&container_root(container_id)).join("dev")
+        } else {
+            PathBuf::from("/dev")
+        }
+    }
+
     fn start_init(
         &self,
         container_id: &str,
         process: &Process,
         child: &ChildStdio,
     ) -> ttrpc::Result<()> {
+        let root = CString::new(container_root(container_id))
+            .map_err(|_| status(Code::INVALID_ARGUMENT, "the container ID holds a NUL byte"))?;
+        let namespaces = if self.own_namespaces {
+            Namespaces::New { root: &root }
+        } else {
+            Namespaces::Shared
+        };
         let _launching = self.launching();
-        let spawned = process::spawn(process, child, self.container_namespace);
+        let spawned = process::spawn(process, child, namespaces);
         let mut table = self.lock();
         let container = table.container(container_id)?;
         let init = container.get("")?;
@@ -389,7 +407,7 @@ impl Shared {
         exec_id: String,
         process: &Process,
     ) -> ttrpc::Result<()> {
-        let (streams, child) = Streams::new(process)?;
+        let (streams, child) = Streams::new(process, &self.dev(container_id))?;
         let mut entry = Entry::new(streams, process.terminal)?;
         let _launching = self.launching();
         let init = {
@@ -397,18 +415,19 @@ impl Shared {
             let container = table.container(container_id)?;
             // The container may have ended since the request's check.
             container.check_exec(&exec_id)?;
-            // Into the init's PID namespace, if it has one of its own.
-            match self.container_namespace {
-                PidNamespace::New => (container.get("")?.pidfd.as_ref())
+            // Into the init's namespaces, if it has its own.
+            if self.own_namespaces {
+                (container.get("")?.pidfd.as_ref())
                     .map(OwnedFd::try_clone)
                     .transpose()
-                    .map_err(|error| status(Code::INTERNAL, format!("dup: {error}")))?,
-                _ => None,
+                    .map_err(|error| status(Code::INTERNAL, format!("dup: {error}")))?
+            } else {
+                None
             }
         };
         let namespace = init
             .as_ref()
-            .map_or(PidNamespace::Shared, |init| PidNamespace::Of(init.as_fd()));
+            .map_or(Namespaces::Shared, |init| Namespaces::Of(init.as_fd()));
         let Spawned { pid, pidfd } = process::spawn(process, &child, namespace)?;
         entry.pid = Some(pid);
         entry.pidfd = Some(pidfd);
@@ -434,14 +453,18 @@ impl GuestService for Service {
             .process
             .into_option()
             .ok_or_else(|| status(Code::INVALID_ARGUMENT, "no process"))?;
-        if request.container_id.is_empty() {
-            return Err(status(Code::INVALID_ARGUMENT, "no container ID"));
+        let id = &request.container_id;
+        if !is_valid_container_id(id) {
+            return Err(status(
+                Code::INVALID_ARGUMENT,
+                format!("invalid container ID {id:?}"),
+            ));
         }
         let mut table = self.lock();
         if table.containers.contains_key(&request.container_id) {
             return Err(status(Code::ALREADY_EXISTS, "the container exists"));
         }
-        let (streams, child) = Streams::new(&process)?;
+        let (streams, child) = Streams::new(&process, &self.shared.dev(&request.container_id))?;
         let mut entry = Entry::new(streams, process.terminal)?;
         entry.pending = Some((process, child));
         let mut container = Container::default();
@@ -694,7 +717,6 @@ mod tests {
 
     use super::Service;
     use crate::process::ExitStatus;
-    use crate::process::PidNamespace;
 
     const CONTAINER: &str = "c";
 
@@ -814,9 +836,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // Not root: the containers share the guest service's PID namespace.
-            let namespace = PidNamespace::Shared;
-            let service = Service::new(tokio::runtime::Handle::current(), namespace).unwrap();
+            // Not root: the containers share the guest service's namespaces.
+            let service = Service::new(tokio::runtime::Handle::current(), false).unwrap();
             let mut server = Server::new()
                 .bind(&address)
                 .unwrap()
@@ -928,9 +949,12 @@ mod tests {
             let again = create_request("a", echo());
             let again = client.create_container(deadline(), &again).await;
             assert_eq!(code(again), Code::ALREADY_EXISTS);
-            let unnamed = create_request("", echo());
-            let unnamed = client.create_container(deadline(), &unnamed).await;
-            assert_eq!(code(unnamed), Code::INVALID_ARGUMENT);
+            // An ID names its root file system's directory.
+            for invalid in ["", ".", "..", "a/b", "a\0b"] {
+                let invalid = create_request(invalid, echo());
+                let invalid = client.create_container(deadline(), &invalid).await;
+                assert_eq!(code(invalid), Code::INVALID_ARGUMENT);
+            }
             client
                 .start_container(deadline(), &start_request("a"))
                 .await
