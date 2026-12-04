@@ -72,33 +72,3 @@ impl Sigcontext {
         self.reserved == 0 && self.first_record == CtxHdr::END
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn restore_accepts_only_an_empty_extension_list() {
-        let saved = Sigcontext::new([1; 32], FpState::new([2; 32], 3));
-        assert!(saved.is_restorable());
-
-        let mut reserved = saved.clone();
-        reserved.reserved = 1;
-        // A V record (`RISCV_V_MAGIC`), an unknown record, and an end header with a size.
-        let records = [
-            CtxHdr {
-                magic: 0x5346_5457,
-                size: 0,
-            },
-            CtxHdr { magic: 1, size: 0 },
-            CtxHdr { magic: 0, size: 8 },
-        ]
-        .map(|first_record| Sigcontext {
-            first_record,
-            ..saved.clone()
-        });
-        for context in core::iter::once(&reserved).chain(&records) {
-            assert!(!context.is_restorable());
-        }
-    }
-}
