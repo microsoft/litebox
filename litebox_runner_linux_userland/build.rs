@@ -23,6 +23,7 @@ const DEDICATED_C_TESTS: &[&str] = &[
     "inherited_ignored_signals.c",
     "mount.c",
     "pid_namespace.c",
+    "pod_rootfs.c",
     "root_init.c",
     "sigreturn.c",
     "sigreturn_simd.c",

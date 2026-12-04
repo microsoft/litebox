@@ -38,6 +38,7 @@ pub(super) fn run(
     let limits = BrokerCoreLimits::DEFAULT;
     let fs = super::create_file_service::<WindowsSyncPrimitivesProvider>(
         args.fs_initial_files.as_deref(),
+        args.pod_archive,
         &args.mounts,
         &args.read_only_mounts,
         limits.max_shared_files,

@@ -1,5 +1,17 @@
 [
   {
+    "name": "pod_rootfs",
+    "argv": [
+      "/hosted/pod_rootfs"
+    ],
+    "as_init": true,
+    "kernel_args": "litebox.pod_archive=1 litebox.guest_uid=0 litebox.guest_gid=0",
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "pod root file system ok"
+    ]
+  },
+  {
     "name": "root_init_as_init",
     "argv": [
       "/hosted/root_init"

@@ -53,8 +53,9 @@
 #   hosted: each program of hosted_gating.txt must exit 0.
 #   hosted_dedicated: the runs in hosted_dedicated.json.
 #   hosted_init: a boot each of hosted_init.json's programs, as litebox.init:
-#     an ordinary process 1 (debug kernels only) unless `as_init`; its console
-#     must contain `expect_console_contains`, or be `expect_console`.
+#     an ordinary process 1 (debug kernels only) unless `as_init`, with
+#     `kernel_args`, if any; its console must contain
+#     `expect_console_contains`, or be `expect_console`.
 #   hosted_unlisted: a boot each, with a timeout of UNLISTED_TIMEOUT, of the
 #     programs in none of these files or hosted_skipped.json (known bad), but
 #     build.rs's dedicated and helpers: new ones, for CI not to gate on.
@@ -316,6 +317,7 @@ for entry in init:
     statuses = [statuses] if isinstance(statuses, str) else statuses
     good = all(re.fullmatch(r"(exited|signaled) \d+", status) for status in statuses)
     good &= all("\0" not in arg for arg in argv)
+    good &= re.fullmatch(r"[\w.=, ]*", entry.get("kernel_args", "")) is not None
     if not (re.fullmatch(r"\w+", name) and argv and statuses and good):
         sys.exit(f"error: {init_path}: a bad entry {entry}")
     path = argv[0]
@@ -324,6 +326,7 @@ for entry in init:
         args = "".join(f"{arg}\0" for arg in argv)
         (work / "rootfs" / path[1:]).with_suffix(".args").write_text(args)
     boots.append(f"{name} {int(entry.get('as_init', False))} {path} {'|'.join(statuses)}\n")
+    (work / "hosted_init" / f"{name}.kernel_args").write_text(entry.get("kernel_args", ""))
     contains = "".join(f"{text}\n" for text in entry.get("expect_console_contains", []))
     (work / "hosted_init" / f"{name}.contains").write_text(contains)
     if "expect_console" in entry:
@@ -478,6 +481,14 @@ if [[ $hosted -ne 0 ]]; then
     : >"$WORK/held/held/lower/entry"
     tar --format=ustar --owner=1000 --group=1000 --no-recursion -rf "$WORK/rootfs.tar" \
         -C "$WORK/held" held held/lower held/lower/entry
+    # For pod_rootfs.c: a container's root file system, on its own with litebox.pod_archive=1.
+    pod=run/containers/a/rootfs
+    mkdir -p "$WORK/pod/$pod/etc" "$WORK/pod/$pod/data"
+    : >"$WORK/pod/$pod/etc/marker"
+    chmod 0751 "$WORK/pod/$pod"
+    chmod 0777 "$WORK/pod/$pod/data"
+    tar --format=ustar --owner=0 --group=0 --no-recursion -rf "$WORK/rootfs.tar" \
+        -C "$WORK/pod" "$pod" "$pod/etc" "$pod/etc/marker" "$pod/data"
 fi
 
 # Packs test $1's payload, with the root $2, as $WORK/$1.tar: the userland
@@ -828,6 +839,8 @@ for test in "${tests[@]}"; do
             pack_payload "hosted_init.$name" "$WORK/rootfs.tar"
             kernel_args="litebox.init=$path"
             [[ $as_init -ne 0 ]] || kernel_args+=" litebox.root_process_as_init=0"
+            extra=$(<"$WORK/hosted_init/$name.kernel_args")
+            [[ -z $extra ]] || kernel_args+=" $extra"
             check=check_hosted_init
             # The kernel reports any other status as a failure.
             [[ $expected_status == "exited 0" ]] || guest_failure_expected=1
