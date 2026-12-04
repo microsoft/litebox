@@ -47,7 +47,7 @@ use oci_spec::runtime::Spec;
 
 use crate::Backend;
 use crate::hooks::Hooks;
-use crate::rootfs::RootFs;
+use crate::rootfs::{RootFs, WritableBinds};
 #[cfg(unix)]
 use crate::sandbox::RootMount;
 use crate::sandbox::{Broker, BrokerNetwork, Images, StateDir, Volumes, remove_leftovers};
@@ -512,6 +512,7 @@ fn build_root<T>(
     guest_service: &Path,
     network: Option<&spec::Network>,
     addressing: SocketAddressing,
+    writable: WritableBinds,
     write: impl FnOnce(&RootFs) -> Result<T>,
 ) -> Result<(RootFs, T)> {
     let bundle = Path::new(&request.bundle);
@@ -533,6 +534,7 @@ fn build_root<T>(
         &plan.process.cwd,
         network.unwrap_or(&plan.network),
         addressing,
+        writable,
     )?;
     // The working directory as runc resolves it in the image.
     plan.process.cwd.clone_from(&fs.cwd);
@@ -789,10 +791,21 @@ impl Inner {
         let built = (|| {
             // The guest service makes it the container's root.
             let root = container_root(&request.id);
-            let (fs, archive) =
-                build_root(request, &mut plan, &guest_service, None, addressing, |fs| {
-                    fs.write_archive(&state_dir.archive(), &root)
-                })?;
+            // The broker's host files are path-based on Windows: a guest that renames entries could
+            // make them follow a host link.
+            #[cfg(windows)]
+            let writable = WritableBinds::Refused("is not supported on Windows yet");
+            #[cfg(target_os = "linux")]
+            let writable = WritableBinds::Taken(state_dir.broker_user());
+            let (fs, archive) = build_root(
+                request,
+                &mut plan,
+                &guest_service,
+                None,
+                addressing,
+                writable,
+                |fs| fs.write_archive(&state_dir.archive(), &root),
+            )?;
             let mut binds: Vec<Bind> = (fs.binds.iter())
                 .map(|bind| Bind {
                     destination: format!("{root}{}", bind.destination),
@@ -920,6 +933,9 @@ impl Inner {
                 .map_err(|error| internal(format!("cannot create the image {name}: {error}")))?;
             fs.write_image(file, &name)
         };
+        // Its volumes are the sandbox's broker's, which serves them read-only.
+        let writable =
+            WritableBinds::Refused("is not supported in a pod's application container yet");
         // On the sandbox's network.
         let built = build_root(
             request,
@@ -927,6 +943,7 @@ impl Inner {
             &guest_service,
             Some(&network),
             addressing,
+            writable,
             write,
         );
         let created = built.and_then(|(fs, _)| {

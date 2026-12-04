@@ -1478,7 +1478,8 @@ fn share_with_container_user(directory: &Path) {
 }
 
 /// A later directory bind covers those at or below it, as a later mount does, but none nests in
-/// another: the broker's mount paths are case-sensitive, unlike Windows names.
+/// another, the broker's mount paths being case-sensitive, unlike Windows names, and none is
+/// writable.
 #[test]
 #[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
 fn directory_binds_cover_but_do_not_nest() {
@@ -1509,6 +1510,11 @@ fn directory_binds_cover_but_do_not_nest() {
         serde_json::json!({"destination": destination, "type": "bind", "source": source, "options": ["rbind", "ro"]})
     };
     let config = std::fs::read(shim.bundle.join("config.json")).unwrap();
+    let mut writable = bind("/srv/other", "other");
+    writable["options"] = serde_json::json!(["rbind"]);
+    shim.configure(|spec| spec["mounts"].as_array_mut().unwrap().push(writable));
+    assert_eq!(code(&shim.create().unwrap_err()), Code::UNIMPLEMENTED);
+    std::fs::write(shim.bundle.join("config.json"), &config).unwrap();
     let nested = [
         bind("/srv/other", "other"),
         bind("/srv/other/nested", "nested"),
