@@ -848,13 +848,15 @@ fn thread_start(
     exit_guard: guest_threads::ThreadExitGuard,
 ) {
     let shim = init_thread.init();
+    // Dropping the shim stops counting this guest thread, which lets a native fork proceed, so
+    // the exit guard must be dropped first for that fork to wait for the rest of the thread's exit.
+    // Declared after the shim, the guard is also dropped first if the thread unwinds.
+    let exit_guard = exit_guard;
     run_thread_inner(
         shim.as_ref(),
         &mut ctx,
         GuestVectorStateMode::Inherited(vector_state),
     );
-    // Dropping the shim stops counting this guest thread, which lets a native fork proceed, so
-    // the exit guard must be dropped first for that fork to wait for the rest of the thread's exit.
     drop(exit_guard);
     drop(shim);
     // TODO: have syscall_callback return if we need to terminate the process.

@@ -31,12 +31,23 @@ impl GuestThreads {
         self: &Arc<Self>,
         body: impl FnOnce(ThreadExitGuard) + Send + 'static,
     ) -> std::io::Result<()> {
+        self.spawn_with(std::thread::Builder::new(), body)
+    }
+
+    fn spawn_with(
+        self: &Arc<Self>,
+        builder: std::thread::Builder,
+        body: impl FnOnce(ThreadExitGuard) + Send + 'static,
+    ) -> std::io::Result<()> {
         let (handle_tx, handle_rx) = mpsc::sync_channel(1);
-        let exit_guard = ThreadExitGuard {
-            threads: Arc::clone(self),
-            handle: handle_rx,
-        };
-        let handle = std::thread::Builder::new().spawn(move || body(exit_guard))?;
+        let threads = Arc::clone(self);
+        let handle = builder.spawn(move || {
+            // The guard is built on the new thread so that a failed spawn does not leave it waiting for a handle.
+            body(ThreadExitGuard {
+                threads,
+                handle: handle_rx,
+            });
+        })?;
         handle_tx
             .send(handle)
             .expect("a guest thread drops its guard only once it has its handle");
@@ -164,6 +175,14 @@ mod tests {
         });
 
         threads.join_exiting();
+        assert!(threads.lock().is_empty());
+    }
+
+    #[test]
+    fn failed_spawn_returns_error() {
+        let threads = GuestThreads::new();
+        let unmappable_stack = std::thread::Builder::new().stack_size(1 << 60);
+        assert!(threads.spawn_with(unmappable_stack, drop).is_err());
         assert!(threads.lock().is_empty());
     }
 }
