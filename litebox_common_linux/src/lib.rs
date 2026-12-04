@@ -3755,6 +3755,16 @@ pub enum SyscallRequest {
         size: i32,
         list: UserPtrMut<u32>,
     },
+    Getresuid {
+        ruid: UserPtrMut<u32>,
+        euid: UserPtrMut<u32>,
+        suid: UserPtrMut<u32>,
+    },
+    Getresgid {
+        rgid: UserPtrMut<u32>,
+        egid: UserPtrMut<u32>,
+        sgid: UserPtrMut<u32>,
+    },
     Sysinfo {
         buf: UserPtrMut<Sysinfo>,
     },
@@ -4244,6 +4254,8 @@ impl SyscallRequest {
             Sysno::geteuid => SyscallRequest::Geteuid,
             Sysno::getegid => SyscallRequest::Getegid,
             Sysno::getgroups => sys_req!(Getgroups { size, list:* }),
+            Sysno::getresuid => sys_req!(Getresuid { ruid:*, euid:*, suid:* }),
+            Sysno::getresgid => sys_req!(Getresgid { rgid:*, egid:*, sgid:* }),
             Sysno::epoll_ctl => sys_req!(EpollCtl { epfd, op:?, fd, event:* }),
             #[cfg(target_arch = "x86_64")]
             Sysno::epoll_wait => {

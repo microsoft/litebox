@@ -63,6 +63,22 @@ int main(void) {
     }
     failures += wait_for(bad_args_child, "bad_args", EINVAL);
 
+    // A vfork child reads the IDs it shares with its parent, as `posix_spawn` does for make's jobs
+    // with `POSIX_SPAWN_RESETIDS`.
+    uid_t uid = getuid(), euid = geteuid();
+    gid_t gid = getgid(), egid = getegid();
+    pid_t ids_child = vfork();
+    if (ids_child == 0) {
+        int same = getuid() == uid && geteuid() == euid && getgid() == gid &&
+                   getegid() == egid && getgroups(0, NULL) >= 0;
+        _exit(same ? 40 : 1);
+    }
+    if (ids_child < 0) {
+        perror("vfork");
+        return 7;
+    }
+    failures += wait_for(ids_child, "ids", 40);
+
     // Cancel an alarm before vfork, as busybox httpd does before running a CGI program.
     alarm(60);
     if (alarm(0) == 0) {

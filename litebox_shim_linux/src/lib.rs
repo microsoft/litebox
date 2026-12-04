@@ -998,6 +998,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getpid
                     | SyscallRequest::Getppid
                     | SyscallRequest::Gettid
+                    // The child shares its parent's credentials until it calls `execve`.
+                    | SyscallRequest::Getuid
+                    | SyscallRequest::Geteuid
+                    | SyscallRequest::Getgid
+                    | SyscallRequest::Getegid
+                    | SyscallRequest::Getgroups { .. }
+                    | SyscallRequest::Getresuid { .. }
+                    | SyscallRequest::Getresgid { .. }
                     | SyscallRequest::Setpgid { .. }
                     | SyscallRequest::Getpgid { .. }
                     | SyscallRequest::Getpgrp
@@ -1749,6 +1757,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::Getgid => Ok(self.sys_getgid() as usize),
             SyscallRequest::Geteuid => Ok(self.sys_geteuid() as usize),
             SyscallRequest::Getegid => Ok(self.sys_getegid() as usize),
+            SyscallRequest::Getresuid { ruid, euid, suid } => {
+                let credentials = &self.credentials;
+                Self::sys_getres_ids(credentials.uid, credentials.euid, [ruid, euid, suid])
+            }
+            SyscallRequest::Getresgid { rgid, egid, sgid } => {
+                let credentials = &self.credentials;
+                Self::sys_getres_ids(credentials.gid, credentials.egid, [rgid, egid, sgid])
+            }
             SyscallRequest::Getgroups { size, list } => {
                 // Supplementary groups are not tracked yet, so report just the real group ID, as
                 // a login does for a user with no other memberships.
