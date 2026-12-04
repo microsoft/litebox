@@ -26,7 +26,7 @@ impl ProcessProvider for crate::LinuxUserland {
         &self,
     ) -> core::result::Result<ProviderForkResult<ClonedProcess>, ForkError<Error>> {
         // The caller paused the other guest threads, so no other thread retires until the clone.
-        self.guest_threads.join_exited();
+        self.guest_threads.join_retired();
         // SAFETY: The caller guarantees quiescence and a clone-safe child bootstrap, and no host
         // thread of an exited guest thread remains to hold a lock the clone would copy.
         match unsafe { fork_process() } {

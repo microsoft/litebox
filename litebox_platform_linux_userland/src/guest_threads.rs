@@ -23,7 +23,7 @@ pub(crate) struct GuestThreads {
 struct State {
     running: HashMap<ThreadId, Running>,
     /// Threads past their body, which only their joiner knows to have fully exited.
-    finished: Vec<JoinHandle<()>>,
+    awaiting_join: Vec<JoinHandle<()>>,
 }
 
 struct Running {
@@ -67,7 +67,7 @@ impl GuestThreads {
     }
 
     /// Marks the calling thread, which [`Self::spawn`] started, as exiting, so that
-    /// [`Self::join_exited`] waits for it from now on.
+    /// [`Self::join_retired`] waits for it from now on.
     pub(crate) fn retire_current(&self) {
         let id = std::thread::current().id();
         if let Some(running) = self.lock().running.get_mut(&id) {
@@ -77,35 +77,32 @@ impl GuestThreads {
 
     /// Joins every thread that retired, including those still running their body, so that none
     /// is still exiting.
-    ///
-    /// This does not wait on guest code: a retired thread no longer counts as a guest thread, and
-    /// what remains of its exit only frees host resources.
-    pub(crate) fn join_exited(&self) {
+    pub(crate) fn join_retired(&self) {
         let mut state = self.lock();
         let retired: Vec<ThreadId> = state
             .running
             .iter()
             .filter_map(|(&id, running)| running.retired.then_some(id))
             .collect();
-        let mut exited = core::mem::take(&mut state.finished);
+        let mut exiting = core::mem::take(&mut state.awaiting_join);
         for id in retired {
             // A thread whose handle is taken finds itself gone when it finishes.
-            exited.extend(state.running.remove(&id).map(|running| running.handle));
+            exiting.extend(state.running.remove(&id).map(|running| running.handle));
         }
         drop(state);
-        join_all(exited);
+        join_all(exiting);
     }
 
     /// Records that the calling thread finished its body, and joins the threads that finished
     /// before it, so that at most one finished thread at a time awaits joining. Does nothing if
-    /// [`Self::join_exited`] took its handle.
+    /// [`Self::join_retired`] took its handle.
     fn finish_current(&self) {
         let id = std::thread::current().id();
         let mut state = self.lock();
         let Some(running) = state.running.remove(&id) else {
             return;
         };
-        let earlier = core::mem::replace(&mut state.finished, vec![running.handle]);
+        let earlier = core::mem::replace(&mut state.awaiting_join, vec![running.handle]);
         drop(state);
         join_all(earlier);
     }
@@ -133,8 +130,15 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    /// Yields until `condition` holds of the state.
+    fn wait_for(threads: &GuestThreads, condition: impl Fn(&State) -> bool) {
+        while !condition(&threads.lock()) {
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
-    fn join_exited_waits_only_for_retired_threads() {
+    fn join_retired_waits_only_for_retired_threads() {
         let threads = GuestThreads::new();
         let (running_tx, running_rx) = mpsc::channel::<()>();
         let (release_running, running_released) = mpsc::channel::<()>();
@@ -146,40 +150,64 @@ mod tests {
             .unwrap();
         running_rx.recv().unwrap();
         // A thread that has not retired, as one paused for the fork, does not hold it up.
-        threads.join_exited();
+        threads.join_retired();
 
-        let (retired_tx, retired_rx) = mpsc::channel::<()>();
+        let (retired_tx, retired_rx) = mpsc::channel::<ThreadId>();
         let (release_retired, retired_released) = mpsc::channel::<()>();
+        let captured = Arc::new(());
         threads
-            .spawn(move |threads| {
-                threads.retire_current();
-                retired_tx.send(()).unwrap();
-                retired_released.recv().unwrap();
+            .spawn({
+                let captured = Arc::clone(&captured);
+                move |threads| {
+                    threads.retire_current();
+                    retired_tx.send(std::thread::current().id()).unwrap();
+                    retired_released.recv().unwrap();
+                    drop(captured);
+                }
             })
             .unwrap();
-        retired_rx.recv().unwrap();
+        let retired = retired_rx.recv().unwrap();
         let (joined_tx, joined_rx) = mpsc::channel::<()>();
         let joiner = {
             let threads = Arc::clone(&threads);
             std::thread::spawn(move || {
-                threads.join_exited();
+                threads.join_retired();
                 joined_tx.send(()).unwrap();
             })
         };
+        // Once the joiner has taken the retired thread's handle, it must stay in the join.
+        wait_for(&threads, |state| !state.running.contains_key(&retired));
         assert_eq!(
-            joined_rx.recv_timeout(Duration::from_millis(10)),
+            joined_rx.recv_timeout(Duration::from_millis(100)),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
 
         release_retired.send(()).unwrap();
         joined_rx.recv().unwrap();
         joiner.join().unwrap();
+        assert_eq!(Arc::strong_count(&captured), 1);
         {
             let state = threads.lock();
-            assert!(state.finished.is_empty());
+            assert!(state.awaiting_join.is_empty());
             assert!(state.running.values().all(|running| !running.retired));
         }
 
         release_running.send(()).unwrap();
+    }
+
+    #[test]
+    fn join_retired_joins_threads_past_their_body() {
+        let threads = GuestThreads::new();
+        threads.spawn(GuestThreads::retire_current).unwrap();
+        threads
+            .spawn(|_| panic!("a guest thread's body unwinds without retiring"))
+            .unwrap();
+        // Each thread finishes even if its body unwinds, and the second joins the first.
+        wait_for(&threads, |state| {
+            state.running.is_empty() && state.awaiting_join.len() == 1
+        });
+
+        threads.join_retired();
+        assert!(threads.lock().awaiting_join.is_empty());
     }
 }
