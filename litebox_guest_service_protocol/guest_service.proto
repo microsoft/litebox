@@ -4,12 +4,14 @@
 // The protocol between the LiteBox guest service and the containerd shim: ttrpc over protobuf,
 // modelled on Kata Containers' agent API (`agent.proto`), with only what the shim uses.
 //
-// The guest service runs one container at a time for now. As root, it starts a container's init
-// process in a PID namespace of its own, which its exec processes join. A process is named by its
-// container's ID and its exec ID: the empty one for the container's init process, and for an exec
-// process one that the shim never reuses in the container. Failures are answered with ttrpc
-// statuses. A request whose deadline passes is answered `DEADLINE_EXCEEDED`, but may still take
-// effect: `StartContainer` and `ExecProcess` go on to start their process.
+// The guest service runs as guest root, over a pod's archive, one container at a time for now. It
+// starts a container's init process in PID and mount namespaces of its own, which its exec
+// processes join, with the container's root file system in the guest's,
+// `/run/containers/<ID>/rootfs`, as their root. A process is named by its container's ID and its
+// exec ID: the empty one for the container's init process, and for an exec process one that the
+// shim never reuses in the container. Failures are answered with ttrpc statuses. A request whose
+// deadline passes is answered `DEADLINE_EXCEEDED`, but may still take effect: `StartContainer` and
+// `ExecProcess` go on to start their process.
 //
 // Lifecycle: `CreateContainer` prepares a container's init process, and the first `StartContainer`
 // launches it: later ones fail with `FAILED_PRECONDITION`. `ExecProcess` runs an exec process at

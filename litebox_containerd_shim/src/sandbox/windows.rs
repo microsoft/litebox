@@ -660,6 +660,7 @@ fn size_u32<T>() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use litebox_guest_service_protocol::ContainerId;
     use windows_sys::Win32::Foundation::{ERROR_NOT_READY, ERROR_SHARING_VIOLATION, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -672,7 +673,7 @@ mod tests {
     #[test]
     fn a_state_directory_is_created_and_shared_with_the_container_user() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = StateDir::at(dir.path().join("s"), "ns", "c");
+        let mut state = StateDir::at(dir.path().join("s"), "ns", ContainerId::new("c").unwrap());
         state.create(Backend::Userland).unwrap();
         let archive = File::options()
             .read(true)
@@ -725,7 +726,7 @@ mod tests {
         let root = dir.path().join("root");
         // Elevated, `create_dir_all` would make the Administrators its owner.
         private_root(&root).unwrap();
-        let state = StateDir::at(root, "ns", "c");
+        let state = StateDir::at(root, "ns", ContainerId::new("c").unwrap());
         let path = layers_record(&state);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let scratch = dir.path().join("scratch");
@@ -748,7 +749,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         private_root(&root).unwrap();
-        let state = StateDir::at(root.clone(), "ns", "c");
+        let state = StateDir::at(root.clone(), "ns", ContainerId::new("c").unwrap());
         let record = layers_record(&state);
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         let scratch = dir.path().join("scratch");

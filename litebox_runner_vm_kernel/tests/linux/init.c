@@ -1,10 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Checks that every run (see init.json) is a child of process 1, the guest
-// service, leads its own session and process group, and that an orphan of
-// its descendants becomes process 1's child. It prints each check, and exits
-// 0 only if all hold.
+// Checks that every run (see init.json) is a child of the guest service,
+// outside the container's PID namespace (its parent is 0), leads its own
+// session and process group, and that an orphan of its descendants becomes
+// the child of process 1, the container's init. It prints each check, and
+// exits 0 only if all hold.
 //
 // The orphan comes from a chain of spawned processes: this one starts a
 // child ("middle <fd>"), which starts the orphan ("orphan <fd> <parent>")
@@ -80,5 +81,5 @@ int main(int argc, char **argv) {
     int childless = wait(NULL) == -1 && errno == ECHILD;
     printf("parent %d\nleader %d\nprocess 1 adopted the orphan %d\nno children %d\n", parent,
            leader, adopted, childless);
-    return parent == 1 && leader && adopted && childless ? 0 : 1;
+    return parent == 0 && leader && adopted && childless ? 0 : 1;
 }

@@ -38,6 +38,7 @@ use litebox_guest_service_protocol::guest_service::{
     WaitProcessRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
+use litebox_guest_service_protocol::{ContainerId, container_root};
 use oci_spec::runtime::Spec;
 
 use crate::Backend;
@@ -46,6 +47,7 @@ use crate::rootfs::RootFs;
 #[cfg(unix)]
 use crate::sandbox::RootMount;
 use crate::sandbox::{Broker, StateDir, remove_leftovers};
+use crate::spec::Bind;
 use crate::stdio::{GuestId, Host, Logger, Pumps};
 use crate::{Result, error, internal, invalid, spec, unsupported};
 
@@ -189,7 +191,9 @@ fn delete_by_cleaner(namespace: &str, id: &str, bundle: &str) -> std::result::Re
 /// and runs the `poststop` hooks of a container whose `Create` began, after removing its state. A
 /// live daemon's locked state is left to its own cleanup.
 fn delete(namespace: &str, id: &str, bundle: &str) -> std::result::Result<(), String> {
-    let mut state_dir = StateDir::new(namespace, id);
+    let container_id =
+        ContainerId::new(id).ok_or_else(|| format!("invalid container ID {id:?}"))?;
+    let mut state_dir = StateDir::new(namespace, container_id);
     let dead = state_dir.try_lock();
     // Read first: should this outlast the action, the next action finds the state locked, and
     // containerd then removes the bundle.
@@ -474,6 +478,9 @@ impl Inner {
     }
 
     fn create(self: &Arc<Self>, request: &CreateTaskRequest) -> Result<CreateTaskResponse> {
+        // Before it names any of the host's directories.
+        let id = ContainerId::new(&request.id)
+            .ok_or_else(|| invalid(format!("invalid container ID {:?}", request.id)))?;
         let _lifecycle = self.lock_lifecycle();
         if self.lock().is_some() {
             return Err(error(
@@ -513,7 +520,7 @@ impl Inner {
             request.terminal,
         );
         let host = Host::open(&io, &request.id, &self.namespace)?;
-        let mut state_dir = StateDir::new(&self.namespace, &request.id);
+        let mut state_dir = StateDir::new(&self.namespace, id);
         state_dir.create(self.backend)?;
         let built = (|| {
             // On Windows, the mounts are the container's layers, not the guest's root.
@@ -537,13 +544,20 @@ impl Inner {
             // The working directory as runc resolves it in the image.
             plan.process.cwd.clone_from(&fs.cwd);
             set_home(&mut plan.process, &fs.passwd, plan.uid);
-            let archive = fs.write_archive(&state_dir.archive())?;
+            // The guest service makes it the container's root.
+            let root = container_root(&request.id);
+            let archive = fs.write_archive(&state_dir.archive(), &root)?;
+            let binds: Vec<Bind> = (fs.binds.iter())
+                .map(|bind| Bind {
+                    destination: format!("{root}{}", bind.destination),
+                    ..bind.clone()
+                })
+                .collect();
             #[cfg(unix)]
             drop(mounted);
             let inner = Arc::clone(self);
             let exited = move || inner.broker_exited();
-            let broker =
-                Broker::spawn(self.backend, &state_dir, archive, &fs.binds, &plan, exited)?;
+            let broker = Broker::spawn(self.backend, &state_dir, archive, &binds, &plan, exited)?;
             Ok::<_, crate::ttrpc::Error>((fs, broker))
         })();
         let (fs, broker) = built.inspect_err(|_| state_dir.remove())?;

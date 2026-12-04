@@ -26,3 +26,57 @@ pub mod guest_service_ttrpc_async {
 
 /// The guest's vsock port on which the guest service serves ttrpc.
 pub const GUEST_SERVICE_PORT: u32 = 1024;
+
+/// Where the guest's file system holds the root file system of the container `id`, which the guest
+/// service makes the root of the container's processes.
+#[must_use]
+pub fn container_root(id: &str) -> String {
+    format!("/run/containers/{id}/rootfs")
+}
+
+/// A container ID that names a directory, on the host and in the guest, as a single path
+/// component: containerd's identifier grammar (ASCII letters and digits, joined by single `.`, `_`
+/// or `-`, at most 76 bytes), which containerd enforces before the shim sees an ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContainerId<'a>(&'a str);
+
+impl<'a> ContainerId<'a> {
+    /// The longest ID containerd accepts.
+    pub const MAX_LENGTH: usize = 76;
+
+    /// `id`, if it is a valid container ID.
+    #[must_use]
+    pub fn new(id: &'a str) -> Option<Self> {
+        let valid = id.len() <= Self::MAX_LENGTH
+            && id
+                .split(['.', '_', '-'])
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()));
+        valid.then_some(Self(id))
+    }
+
+    #[must_use]
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContainerId;
+
+    #[test]
+    fn container_ids_are_containerd_s_identifiers() {
+        let longest = "a".repeat(ContainerId::MAX_LENGTH);
+        for valid in ["c", "a.b", "a_b-c.d", "Con1", "CON", "aux", &longest] {
+            assert!(ContainerId::new(valid).is_some(), "{valid:?}");
+        }
+        let long = "a".repeat(ContainerId::MAX_LENGTH + 1);
+        let invalid = [
+            "", ".", "..", "...", "a/b", "/a", "../a", "a\0b", "a b", "a..b", ".a", "a-", &long,
+            "a\\b", "..\\a", "C:", "a:stream", "a*", "a?", "a\"",
+        ];
+        for invalid in invalid {
+            assert!(ContainerId::new(invalid).is_none(), "{invalid:?}");
+        }
+    }
+}

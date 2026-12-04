@@ -46,16 +46,13 @@ pub fn run() -> ! {
         .enable_time()
         .build()
         .unwrap_or_else(|error| fail(format!("cannot start the runtime: {error}")));
-    // Only root may create PID namespaces.
+    // Only root may create the containers' namespaces.
     // SAFETY: geteuid has no preconditions.
-    let container_namespace = if unsafe { libc::geteuid() } == 0 {
-        process::PidNamespace::New
-    } else {
-        log!("not root: the containers share the guest service's PID namespace");
-        process::PidNamespace::Shared
-    };
+    if unsafe { libc::geteuid() } != 0 {
+        fail("not guest root, which the containers' namespaces need");
+    }
     // Every thread starts now, so that none can fail to start later.
-    let service = service::Service::new(runtime.handle().clone(), container_namespace)
+    let service = service::Service::new(runtime.handle().clone())
         .and_then(|service| {
             let reaper = service.clone();
             std::thread::Builder::new()

@@ -208,6 +208,7 @@ on_both_backends! {
     kills_reach_their_process,
     the_init_is_the_first_process_of_a_pid_namespace_of_its_own,
     an_exec_process_signals_the_init_as_process_1,
+    a_container_s_processes_see_only_its_root_file_system,
     without_mount_privilege_root_file_system_mounts_fail_create,
     a_created_container_is_deleted_with_its_broker,
     hooks_run_on_the_host_with_the_state,
@@ -595,7 +596,12 @@ impl Shim {
 
     /// The shim's `delete` action, as containerd runs it, with its output piped.
     fn delete_action_command(&self) -> Command {
-        let mut command = shim_command(self.backend);
+        self.delete_action_command_of("c")
+    }
+
+    /// [`Self::delete_action_command`] for the container `id`.
+    fn delete_action_command_of(&self, id: &str) -> Command {
+        let mut command = shim_command_of(self.backend, id);
         command
             .arg("-bundle")
             .arg(&self.bundle)
@@ -669,9 +675,14 @@ impl Drop for Shim {
 
 /// `backend`'s shim command, with the flags that containerd always passes.
 fn shim_command(backend: Backend) -> Command {
+    shim_command_of(backend, "c")
+}
+
+/// [`shim_command`] for the container `id`.
+fn shim_command_of(backend: Backend, id: &str) -> Command {
     let mut command = Command::new(backend.shim());
     let address = "/run/containerd/containerd.sock";
-    command.args(["-namespace", NAMESPACE, "-id", "c", "-address", address]);
+    command.args(["-namespace", NAMESPACE, "-id", id, "-address", address]);
     command
 }
 
@@ -945,7 +956,10 @@ fn a_terminal_init_takes_a_resize_before_start(backend: Backend) {
     let pid = shim.create_with("", true).unwrap();
     shim.resize("", 123, 45);
     shim.start("").unwrap();
-    shim.wait_output("c.out", "tty=111 foreground=1 size=45x123\r\n");
+    shim.wait_output(
+        "c.out",
+        "tty=111 named=1 others=0 foreground=1 size=45x123\r\n",
+    );
     shim.kill_and_finish(pid);
 }
 
@@ -958,7 +972,10 @@ fn terminals_take_input_resizes_and_interrupts(backend: Backend) {
     let pid = shim.create_with(&stdin, true).unwrap();
     shim.start("").unwrap();
     // Output processing turns each newline into CR LF.
-    shim.wait_output("c.out", "tty=111 foreground=1 size=24x80\r\n");
+    shim.wait_output(
+        "c.out",
+        "tty=111 named=1 others=0 foreground=1 size=24x80\r\n",
+    );
     let mut input = std::fs::OpenOptions::new()
         .write(true)
         .open(&stdin)
@@ -972,7 +989,10 @@ fn terminals_take_input_resizes_and_interrupts(backend: Backend) {
     // An exec process's terminal is its own.
     shim.exec("e1", &["guest", "signals"], "", true).unwrap();
     shim.start("e1").unwrap();
-    shim.wait_output("e1.out", "tty=111 foreground=1 size=0x0\r\n");
+    shim.wait_output(
+        "e1.out",
+        "tty=111 named=1 others=0 foreground=1 size=0x0\r\n",
+    );
     shim.resize("e1", 9, 8);
     shim.wait_output("e1.out", "resized 8x9\r\n");
     shim.kill("e1", 15, false).unwrap();
@@ -1032,6 +1052,21 @@ fn the_init_is_the_first_process_of_a_pid_namespace_of_its_own(backend: Backend)
     assert_eq!(shim.wait(""), 137);
     assert_eq!(shim.wait("e2"), 137);
     shim.delete("e2").unwrap();
+    shim.finish(pid);
+}
+
+fn a_container_s_processes_see_only_its_root_file_system(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let hidden = "litebox=0 containers=0 up=0\n";
+    shim.wait_output("c.out", hidden);
+    // An exec process joins the init's root.
+    let (status, output) = shim.run("e1", &["guest", "root"]);
+    assert_eq!(status, 0);
+    assert!(output.ends_with(hidden), "{output}");
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
     shim.finish(pid);
 }
 
@@ -2352,6 +2387,52 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         assert_eq!(failed, expected, "{field}: {value}");
         std::fs::write(shim.bundle.join("config.json"), &config).unwrap();
     }
+    // An ID names the container's state directory: one of this namespace's, before anything is
+    // touched.
+    let namespace = shim.state_dir().with_file_name("");
+    let others = [namespace.join("other"), namespace.join("../other")];
+    for other in &others {
+        std::fs::create_dir_all(other).unwrap();
+        std::fs::write(other.join("mark"), "").unwrap();
+    }
+    let invalid = [
+        "",
+        ".",
+        "..",
+        "../other",
+        "c/../other",
+        "c\0",
+        "..\\other",
+        "C:",
+    ];
+    for id in invalid {
+        let refused = shim
+            .create_by(|request| id.clone_into(&mut request.id))
+            .unwrap_err();
+        assert_eq!(code(&refused), Code::INVALID_ARGUMENT, "{id:?}");
+    }
+    // As does the `delete` action, which no `Create` need precede.
+    for id in ["../other", "c/../other"] {
+        let output = shim.delete_action_command_of(id).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("invalid container ID"),
+            "{stderr}"
+        );
+    }
+    for other in &others {
+        assert!(other.join("mark").exists());
+        std::fs::remove_dir_all(other).unwrap();
+    }
+    assert!(!shim.state_dir().exists());
+    // Any of containerd's IDs, a Windows device name too, names state that is cleaned up.
+    let earlier = namespace.join("aux");
+    std::fs::create_dir(&earlier).unwrap();
+    std::fs::write(earlier.join("mark"), "").unwrap();
+    let output = shim.delete_action_command_of("aux").output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!earlier.exists());
     // Not supported, as in Kata Containers: checkpoints.
     let refused = shim
         .create_by(|request| request.checkpoint = shim.path("checkpoint"))

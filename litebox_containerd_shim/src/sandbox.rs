@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use containerd_shim::protos::ttrpc;
 #[cfg(unix)]
 use containerd_shim::protos::types::mount::Mount;
-use litebox_guest_service_protocol::GUEST_SERVICE_PORT;
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
+use litebox_guest_service_protocol::{ContainerId, GUEST_SERVICE_PORT};
 
 #[cfg(target_os = "linux")]
 use self::linux::{
@@ -87,15 +87,15 @@ pub struct StateDir {
 
 impl StateDir {
     /// The state root is `LITEBOX_SHIM_STATE_ROOT`, or the platform's default.
-    pub fn new(namespace: &str, id: &str) -> Self {
+    pub fn new(namespace: &str, id: ContainerId<'_>) -> Self {
         let root = std::env::var_os("LITEBOX_SHIM_STATE_ROOT")
             .map_or_else(default_state_root, PathBuf::from);
         Self::at(root, namespace, id)
     }
 
-    fn at(root: PathBuf, namespace: &str, id: &str) -> Self {
-        let path = root.join(namespace).join(id);
-        let sockets = socket_dir(&root, namespace, id);
+    fn at(root: PathBuf, namespace: &str, id: ContainerId<'_>) -> Self {
+        let path = root.join(namespace).join(id.as_str());
+        let sockets = socket_dir(&root, namespace, id.as_str());
         let socket_root = socket_root(&root);
         let mut roots = vec![root];
         if !socket_root.starts_with(&roots[0]) {
@@ -394,6 +394,8 @@ fn broker_arguments(
     .map(OsString::from)
     .into();
     arguments.extend([bridge.into(), "--fs-initial-files".into(), archive.into()]);
+    // The container's root file system is a file system of its own, which the guest service moves.
+    arguments.push("--pod-archive".into());
     // Guest root, which may create the containers' PID namespaces.
     for option in ["--guest-uid", "--guest-gid"] {
         arguments.extend([option.into(), GUEST_ID.to_string().into()]);
@@ -587,7 +589,7 @@ mod tests {
         let root = dir.path().join("root");
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let state = super::StateDir::at(root, "ns", "c");
+        let state = super::StateDir::at(root, "ns", super::ContainerId::new("c").unwrap());
         std::fs::create_dir_all(state.share()).unwrap();
         state.clear();
         state.remove();
@@ -601,7 +603,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         super::private_root(&root).unwrap();
-        let state = super::StateDir::at(root, "ns", "c");
+        let state = super::StateDir::at(root, "ns", super::ContainerId::new("c").unwrap());
         for stale in ["file", "symlink", "directory"] {
             std::fs::create_dir_all(&state.path).unwrap();
             match stale {

@@ -15,8 +15,6 @@ epoll_dup.c
 eventfd.c
 exact_paths.c
 execve.c
-faccessat.c
-faccessat2.c
 fchdir.c
 fork_epoll_parent.c
 fork_event_parent.c

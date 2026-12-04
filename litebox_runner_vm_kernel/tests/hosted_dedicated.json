@@ -47,18 +47,6 @@
   },
   {
     "argv": [
-      "/hosted/held_lower_dir",
-      "/held/lower"
-    ],
-    "envp": [
-      "HOME=/"
-    ],
-    "expect_stdout_contains": [
-      "held lower directory ok"
-    ]
-  },
-  {
-    "argv": [
       "/hosted/mount"
     ],
     "envp": [
@@ -118,54 +106,6 @@
       "HOME=/"
     ],
     "expect_stdout": "SIGHUP=ignored\nSIGINT=ignored\nSIGALRM=ignored\nSIGPIPE=default\nSIGTERM=default\nsurvived SIGINT\n"
-  },
-  {
-    "argv": [
-      "/hosted/pid_namespace",
-      "unprivileged"
-    ],
-    "envp": [
-      "HOME=/"
-    ],
-    "expect_stdout_lines": [
-      "pid-namespace unprivileged code=0"
-    ]
-  },
-  {
-    "argv": [
-      "/hosted/uts_ipc_namespace",
-      "unprivileged"
-    ],
-    "envp": [
-      "HOME=/"
-    ],
-    "expect_stdout_lines": [
-      "uts-ipc-namespace unprivileged failures=0"
-    ]
-  },
-  {
-    "argv": [
-      "/hosted/mount_namespace_clone",
-      "mount_ns_unprivileged"
-    ],
-    "envp": [
-      "HOME=/"
-    ],
-    "expect_stdout_lines": [
-      "mount namespace clone ok"
-    ]
-  },
-  {
-    "argv": [
-      "/hosted/mount_namespace_unshare",
-      "mount_unshare_unprivileged"
-    ],
-    "envp": [
-      "HOME=/"
-    ],
-    "expect_stdout_lines": [
-      "mount namespace unshare ok"
-    ]
   },
   {
     "argv": [

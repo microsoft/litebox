@@ -12,7 +12,7 @@ use std::os::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{NEW_DIRECTORY, Node, Source, check_depth, components, join};
+use super::{NEW_DIRECTORY, Node, Source, check_depth, components, directory_mode, join};
 use crate::spec::SERVED_PATHS;
 use crate::{Result, internal};
 
@@ -21,10 +21,12 @@ pub(super) struct Directory(OwnedFd);
 
 impl Directory {
     /// Indexes the image directory `root` into `nodes`.
-    pub(super) fn scan(root: File, nodes: &mut BTreeMap<String, Node>) -> Result<Self> {
+    /// Also returns the root's mode.
+    pub(super) fn scan(root: File, nodes: &mut BTreeMap<String, Node>) -> Result<(Self, u32)> {
         let root = OwnedFd::from(root);
+        let status = rustix::fs::fstat(&root).map_err(errno("cannot read the image"))?;
         scan_at(nodes, "", &root)?;
-        Ok(Self(root))
+        Ok((Self(root), directory_mode(status.st_mode)))
     }
 
     /// Opens the image's file at the relative `path`.
@@ -86,10 +88,7 @@ fn scan_at(nodes: &mut BTreeMap<String, Node>, path: &str, directory: &OwnedFd) 
         };
         match FileType::from_raw_mode(status.st_mode) {
             FileType::Directory => {
-                // The guest user owns everything, and LiteBox holds it to the owner bits, even as
-                // root, which Linux does not: RHEL-family images ship `/root` 0550 and `/usr/bin`
-                // 0555.
-                let mode = (status.st_mode & 0o777) | 0o700;
+                let mode = directory_mode(status.st_mode);
                 nodes.insert(child, Node::Directory { mode });
                 subdirectories.push(name.to_owned());
             }
@@ -170,6 +169,7 @@ mod tests {
         for (path, mode) in modes {
             chmod(&image.join(path), mode);
         }
+        chmod(&image, 0o750);
         let resolv = dir.path().join("resolv");
         std::fs::write(&resolv, "nameserver 192.0.2.1\n").unwrap();
         chmod(&resolv, 0o604);
@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(fs.cwd, "/usr/new");
         assert_eq!(fs.binds[0].destination, "/usr/bin/data");
         let archive = dir.path().join("rootfs.tar");
-        fs.write_archive(&archive).unwrap();
+        fs.write_archive(&archive, "/run/c/rootfs").unwrap();
         let mode = std::fs::metadata(&archive).unwrap().mode();
         assert_eq!(mode & 0o777, 0o600);
         let data = std::fs::read(&archive).unwrap();
@@ -206,17 +206,22 @@ mod tests {
             entries.push((text(&entry.path), entry.entry_type, entry.mode, target));
             offset += consumed + usize::try_from(entry.size.next_multiple_of(512)).unwrap();
         }
-        let node = |path: &str, entry_type, mode| (path.to_owned(), entry_type, mode, None);
+        let at = |path: &str| format!("run/c/rootfs/{path}");
+        let outside = |path: &str, entry_type, mode| (path.to_owned(), entry_type, mode, None);
+        let node = |path: &str, entry_type, mode| (at(path), entry_type, mode, None);
         let link = |path: &str, target: &str| {
             let target = Some(target.to_owned());
-            (path.to_owned(), EntryType::Symlink, 0o777, target)
+            (at(path), EntryType::Symlink, 0o777, target)
         };
         let (directory, file) = (EntryType::Directory, EntryType::Regular);
         assert_eq!(
             entries,
             [
-                node(".litebox", directory, 0o755),
-                node(".litebox/guest-service", file, 0o755),
+                outside(".litebox", directory, 0o755),
+                outside(".litebox/guest-service", file, 0o755),
+                outside("run", directory, 0o755),
+                outside("run/c", directory, 0o755),
+                outside("run/c/rootfs", directory, 0o750),
                 link("bin", "usr/bin"),
                 node("empty", directory, 0o700),
                 link("etc", "usr/etc"),
