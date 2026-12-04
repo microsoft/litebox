@@ -19,6 +19,9 @@ use crate::{ShimPlatform, Task, UserPtr, UserPtrMut, syscalls::file::File};
 /// whenever a file mapping becomes executable, including through `mprotect`.
 pub(super) const PATCH_PRE_PATCHED_ON_MPROTECT_EXEC: bool = true;
 
+/// Pre-patched AArch64 trampolines start with the syscall entry point's slot.
+pub(super) const PRE_PATCHED_CALLBACK_SLOT: bool = true;
+
 /// AArch64-specific per-file patch state.
 #[derive(Default)]
 pub(super) struct ArchPatchState {

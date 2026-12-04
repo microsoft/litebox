@@ -7,8 +7,9 @@
 //! instructions jump to a per-file trampoline that enters LiteBox. Pre-patched
 //! binaries carry their trampoline in the file; for unpatched binaries the
 //! trampoline is generated at runtime, falling back to traps when it cannot
-//! be placed within branch reach. Architecture specifics live in the `x86_64`
-//! and `aarch64` submodules.
+//! be placed within branch reach. RISC-V has no runtime rewriter, so only its
+//! pre-patched binaries can run. Architecture specifics live in the `x86_64`,
+//! `aarch64`, and `riscv64` submodules.
 //!
 //! Host-shared executable mappings are not rewritten; their code must not issue
 //! syscalls directly.
@@ -41,11 +42,15 @@ use rangemap::RangeSet;
 // the same interface, consumed below through `arch`.
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64 as arch;
+#[cfg(target_arch = "riscv64")]
+use riscv64 as arch;
 #[cfg(target_arch = "x86_64")]
 use x86_64 as arch;
 
@@ -967,7 +972,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Maps a pre-patched binary's trampoline from the file at its required
-    /// address, writes the syscall entry point, finalizes it, and protects it RX.
+    /// address, writes the syscall entry point into its callback slot if it has
+    /// one, finalizes it, and protects it RX.
     ///
     /// Does nothing if the trampoline is already mapped or empty. On failure,
     /// the partially set-up trampoline is unmapped and `ENOMEM` is returned.
@@ -1021,8 +1027,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::ENOMEM);
         }
 
-        // Write syscall entry point to the first 8 bytes.
-        if tramp_data.len() >= 8 {
+        // Write syscall entry point to the callback slot in the first 8 bytes.
+        if arch::PRE_PATCHED_CALLBACK_SLOT && tramp_data.len() >= 8 {
             tramp_data[..8].copy_from_slice(&syscall_entry.to_le_bytes());
         }
 
@@ -1063,13 +1069,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Patch an executable segment in-place after it has been mapped.
     ///
     /// For pre-patched binaries: maps the trampoline from the file and writes
-    /// the syscall entry point.
+    /// the syscall entry point into its callback slot, if it has one.
     /// For unpatched binaries: calls `patch_code_segment()` to rewrite syscall
     /// instructions and places the generated stubs in the trampoline region.
     ///
-    /// Returns an error when a pre-patched binary's trampoline cannot be set
-    /// up, the segment or trampoline cannot be made writable (e.g. part of it
-    /// is unmapped), or the caller-selected code permissions cannot be restored.
+    /// Returns an error when the file's trampoline is unusable (partly unmapped
+    /// on AArch64, or absent for an unpatched RISC-V file), a pre-patched
+    /// binary's trampoline cannot be set up, the segment or trampoline cannot be
+    /// made writable (e.g. part of it is unmapped), or the caller-selected code
+    /// permissions cannot be restored.
     fn maybe_patch_exec_segment(
         &self,
         mapped_addr: UserPtrMut<u8>,
@@ -1499,6 +1507,8 @@ mod tests {
                 .expect("test file should open"),
         )
         .expect("file descriptor should fit i32");
+        // RISC-V never rewrites code at runtime.
+        #[cfg(not(target_arch = "riscv64"))]
         task.global.elf_patch_cache.lock().insert(
             elf_patch_key(&task, fd),
             runtime_patch_state(RangeSet::new(), 0, true),
@@ -1604,6 +1614,8 @@ mod tests {
         let machine = object::elf::EM_X86_64;
         #[cfg(target_arch = "aarch64")]
         let machine = object::elf::EM_AARCH64;
+        #[cfg(target_arch = "riscv64")]
+        let machine = object::elf::EM_RISCV;
         let page = u64::try_from(PAGE_SIZE).unwrap();
         let load_size = u64::try_from(load_size).unwrap();
         let mut elf = alloc::vec::Vec::new();
@@ -1824,6 +1836,38 @@ mod tests {
         }
     }
 
+    /// RISC-V has no load-time rewriter, so the code of an ELF that was not
+    /// rewritten ahead of time cannot become executable.
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn unrewritten_code_cannot_become_executable() {
+        let task = init_platform();
+        let fd = open_test_file(&task, "/unrewritten-mapping", &minimal_dyn_elf());
+        let before = task.global.mm.mappings();
+        assert!(matches!(
+            task.do_mmap_file(
+                None,
+                PAGE_SIZE,
+                ProtFlags::PROT_READ_EXEC,
+                MapFlags::MAP_PRIVATE,
+                fd,
+                0,
+            ),
+            Err(Errno::ENOMEM)
+        ));
+        assert_eq!(task.global.mm.mappings(), before);
+
+        let address = map_file_at_offset_zero(&task, fd, ProtFlags::PROT_READ);
+        assert_eq!(
+            task.sys_mprotect(address, PAGE_SIZE, ProtFlags::PROT_READ_EXEC),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(
+            mapping_permissions(&task, address),
+            MemoryRegionPermissions::READ
+        );
+    }
+
     #[test]
     fn readonly_mappings_track_complete_load_span_without_allocating_trampoline() {
         let task = init_platform();
@@ -1867,6 +1911,9 @@ mod tests {
             let capacity = super::arch::RUNTIME_TRAMPOLINE_SIZE;
             #[cfg(target_arch = "aarch64")]
             let capacity = PAGE_SIZE;
+            // RISC-V code is rewritten only ahead of time.
+            #[cfg(target_arch = "riscv64")]
+            let capacity = 0usize;
             assert_eq!(
                 state.trampoline_capacity,
                 capacity.next_multiple_of(PAGE_SIZE)

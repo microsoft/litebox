@@ -1924,7 +1924,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             st_size: 0,
             #[cfg(target_arch = "x86_64")]
             st_blksize: blksize,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             st_blksize: {
                 // The asm-generic ABI uses signed `st_blksize`.
                 let blksize: u32 = blksize.trunc();
