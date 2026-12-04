@@ -1186,6 +1186,7 @@ mod tests {
             .join_namespaces(JoinNamespacesRequest {
                 source,
                 children_pid_namespace: true,
+                mount_view: false,
             })
             .map(|joined| joined.children_pid_namespace_nested)
     }
@@ -1222,6 +1223,31 @@ mod tests {
         let child = root.take_child_process(identity.process_id).unwrap();
         child.complete_start().unwrap();
         assert_eq!(join(&child, inherited), Err(BrokerError::InvalidArgument));
+    }
+
+    #[test]
+    fn a_mount_view_cannot_be_joined_before_its_creator_starts_it() {
+        let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
+        let identity = root
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap();
+        let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        let handle = root
+            .open_process_handle(identity.process_id, FileOpenFlags::NONE, &sink)
+            .unwrap();
+        let join_mount_view = || {
+            root.join_namespaces(JoinNamespacesRequest {
+                source: handle,
+                children_pid_namespace: false,
+                mount_view: true,
+            })
+        };
+        assert_eq!(join_mount_view(), Err(BrokerError::PeerClosed));
+        let child = root.take_child_process(identity.process_id).unwrap();
+        assert!(join_mount_view().is_ok());
+        // Nor once it failed to start, though no longer pending.
+        child.discard(BrokerError::Internal);
+        assert_eq!(join_mount_view(), Err(BrokerError::PeerClosed));
     }
 
     #[test]

@@ -1191,8 +1191,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(0)
     }
 
-    /// Handles syscall `setns`. Only a pidfd with `CLONE_NEWPID` is supported; LiteBox has no
-    /// namespace files.
+    /// Handles syscall `setns`. Only a pidfd with `CLONE_NEWPID`, `CLONE_NEWNS`, or both is
+    /// supported; LiteBox has no namespace files. As in Linux, joining a mount namespace resets the
+    /// working directory to its root.
     ///
     /// Unlike Linux:
     /// - As in `sys_unshare`, it fails in a `vfork` child, whose requests are made as its
@@ -1223,7 +1224,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if nstype.is_empty() || nstype.intersects(!SETNS_PIDFD_FLAGS) {
             return Err(Errno::EINVAL);
         }
-        if nstype.bits() != CloneFlags::NEWPID.bits() {
+        if nstype.intersects(!(CloneFlags::NEWPID | CloneFlags::NEWNS)) {
             log_unsupported!("setns with flags {:?}", nstype);
             return Err(Errno::EINVAL);
         }
@@ -1258,7 +1259,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(errno);
         }
         let joined = join(NamespacesToJoin {
-            children_pid_namespace: true,
+            children_pid_namespace: nstype.contains(CloneFlags::NEWPID),
+            mount_view: nstype.contains(CloneFlags::NEWNS),
         })?;
         self.thread
             .process

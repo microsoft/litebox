@@ -17,6 +17,7 @@ const DEDICATED_C_TESTS: &[&str] = &[
     "held_lower_dir.c",
     "mount_move_root.c",
     "mount_namespace_clone.c",
+    "mount_namespace_setns.c",
     "mount_namespace_unshare.c",
     "native_tp.c",
     "inherited_ignored_signals.c",

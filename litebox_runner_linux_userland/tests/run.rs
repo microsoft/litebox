@@ -326,6 +326,28 @@ fn a_mount_moved_onto_the_root_hides_the_old_root() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn setns_joins_a_process_s_mount_namespace() {
+    let target = common::compile(
+        "./tests/mount_namespace_setns.c",
+        "mount_namespace_setns",
+        true,
+        false,
+    );
+    for (name, uid) in [("mount_setns", 0), ("mount_setns_unprivileged", 1000)] {
+        let mut runner = Runner::new(&target, name);
+        runner.allow_process_duplication().guest_uid(uid).arg(name);
+        let output = String::from_utf8(runner.output()).unwrap();
+        assert!(
+            output
+                .lines()
+                .any(|line| line == "mount namespace setns ok"),
+            "{output}"
+        );
+    }
+}
+
 include!(concat!(env!("OUT_DIR"), "/c_tests.rs"));
 
 /// The program that C tests of the `with_exec_child` kind execute.

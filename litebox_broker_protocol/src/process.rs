@@ -66,6 +66,8 @@ wire_struct! {
         /// Make the caller's future children go into the source's own PID namespace, which must
         /// be the caller's or nested in it.
         pub children_pid_namespace: bool,
+        /// Make the source's mount view the caller's, with its root as the working directory.
+        pub mount_view: bool,
     }
 }
 
