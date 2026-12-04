@@ -845,7 +845,7 @@ fn thread_start(
     >,
     mut ctx: litebox_common_linux::PtRegs,
     vector_state: Box<litebox_common_linux::GuestVectorState>,
-    threads: &guest_threads::GuestThreads,
+    exit_guard: guest_threads::ThreadExitGuard,
 ) {
     let shim = init_thread.init();
     run_thread_inner(
@@ -854,8 +854,8 @@ fn thread_start(
         GuestVectorStateMode::Inherited(vector_state),
     );
     // Dropping the shim stops counting this guest thread, which lets a native fork proceed, so
-    // the thread must retire first for that fork to wait for the rest of its exit.
-    threads.retire_current();
+    // the exit guard must be dropped first for that fork to wait for the rest of the thread's exit.
+    drop(exit_guard);
     drop(shim);
     // TODO: have syscall_callback return if we need to terminate the process.
     // We should return this value to the caller so load_program can return it
@@ -1027,7 +1027,7 @@ impl litebox::platform::ThreadProvider for LinuxUserland {
         let vector_state =
             Box::new(litebox::platform::GuestVectorStateProvider::get_guest_vector_state(self));
         self.guest_threads
-            .spawn(move |threads| thread_start(init_thread, ctx, vector_state, threads))
+            .spawn(move |exit_guard| thread_start(init_thread, ctx, vector_state, exit_guard))
     }
 
     fn current_thread(&self) -> Self::ThreadHandle {

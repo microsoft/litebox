@@ -3,108 +3,73 @@
 
 //! Host threads that run guest threads, tracked so that a native process clone never copies one
 //! partway through exiting.
-//!
-//! A guest thread stops counting as part of its process when its shim is dropped, yet its host
-//! thread goes on to free memory, run thread-local destructors and let glibc release its stack,
-//! taking allocator and thread-library locks. A clone copies those locks but not the thread, so one
-//! taken at that instant stays held in the child, whose next allocation or thread start then
-//! blocks forever. Each guest thread retires before its shim is dropped, and a native fork joins
-//! every retired thread before cloning.
 
-use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{JoinHandle, ThreadId};
+use std::thread::JoinHandle;
 
 pub(crate) struct GuestThreads {
-    state: Mutex<State>,
-}
-
-#[derive(Default)]
-struct State {
-    running: HashMap<ThreadId, Running>,
-    /// Threads past their body, which only their joiner knows to have fully exited.
-    awaiting_join: Vec<JoinHandle<()>>,
-}
-
-struct Running {
-    handle: JoinHandle<()>,
-    retired: bool,
+    /// Threads whose guard was dropped, some possibly still running.
+    exiting: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl GuestThreads {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State::default()),
+            exiting: Mutex::new(Vec::new()),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
-        // Every update leaves the state consistent, even one a panic interrupted.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        // Every update leaves the list consistent, even one a panic interrupted.
+        self.exiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Spawns a host thread running `body`, which must call [`Self::retire_current`] before it
-    /// stops counting as a guest thread.
+    /// Spawns a host thread running `body`, which must drop its [`ThreadExitGuard`] before it stops
+    /// counting as a guest thread. The guard is dropped anyway if `body` returns or unwinds.
     pub(crate) fn spawn(
         self: &Arc<Self>,
-        body: impl FnOnce(&Self) + Send + 'static,
+        body: impl FnOnce(ThreadExitGuard) + Send + 'static,
     ) -> std::io::Result<()> {
-        let threads = Arc::clone(self);
-        // Held until the handle is recorded, which the new thread looks up when it retires.
-        let mut state = self.lock();
-        let handle = std::thread::Builder::new().spawn(move || {
-            let _finish = Finish(&threads);
-            body(&threads);
-        })?;
-        state.running.insert(
-            handle.thread().id(),
-            Running {
-                handle,
-                retired: false,
-            },
-        );
+        let (handle_tx, handle_rx) = mpsc::sync_channel(1);
+        let exit_guard = ThreadExitGuard {
+            threads: Arc::clone(self),
+            handle: handle_rx,
+        };
+        let handle = std::thread::Builder::new().spawn(move || body(exit_guard))?;
+        handle_tx
+            .send(handle)
+            .expect("a guest thread drops its guard only once it has its handle");
         Ok(())
     }
 
-    /// Marks the calling thread, which [`Self::spawn`] started, as exiting, so that
-    /// [`Self::join_retired`] waits for it from now on.
-    pub(crate) fn retire_current(&self) {
-        let id = std::thread::current().id();
-        if let Some(running) = self.lock().running.get_mut(&id) {
-            running.retired = true;
-        }
-    }
-
-    /// Joins every thread that retired, including those still running their body, so that none
-    /// is still exiting.
-    pub(crate) fn join_retired(&self) {
-        let mut state = self.lock();
-        let retired: Vec<ThreadId> = state
-            .running
-            .iter()
-            .filter_map(|(&id, running)| running.retired.then_some(id))
-            .collect();
-        let mut exiting = core::mem::take(&mut state.awaiting_join);
-        for id in retired {
-            // A thread whose handle is taken finds itself gone when it finishes.
-            exiting.extend(state.running.remove(&id).map(|running| running.handle));
-        }
-        drop(state);
+    /// Joins every thread whose guard was dropped, including those still running, so that none is
+    /// still exiting.
+    pub(crate) fn join_exiting(&self) {
+        let exiting = core::mem::take(&mut *self.lock());
         join_all(exiting);
     }
+}
 
-    /// Records that the calling thread finished its body, and joins the threads that finished
-    /// before it, so that at most one finished thread at a time awaits joining. Does nothing if
-    /// [`Self::join_retired`] took its handle.
-    fn finish_current(&self) {
-        let id = std::thread::current().id();
-        let mut state = self.lock();
-        let Some(running) = state.running.remove(&id) else {
-            return;
+/// Marks the end of a guest thread on its host thread.
+pub(crate) struct ThreadExitGuard {
+    threads: Arc<GuestThreads>,
+    handle: Receiver<JoinHandle<()>>,
+}
+
+impl Drop for ThreadExitGuard {
+    fn drop(&mut self) {
+        let handle = self
+            .handle
+            .recv()
+            .expect("the spawner sends a guest thread its handle");
+        let finished = {
+            let mut exiting = self.threads.lock();
+            let finished = exiting.extract_if(.., |t| t.is_finished()).collect();
+            exiting.push(handle);
+            finished
         };
-        let earlier = core::mem::replace(&mut state.awaiting_join, vec![running.handle]);
-        drop(state);
-        join_all(earlier);
+        join_all(finished);
     }
 }
 
@@ -115,99 +80,90 @@ fn join_all(threads: Vec<JoinHandle<()>>) {
     }
 }
 
-/// Finishes a thread [`GuestThreads::spawn`] started, even if its body unwinds.
-struct Finish<'a>(&'a GuestThreads);
-
-impl Drop for Finish<'_> {
-    fn drop(&mut self) {
-        self.0.finish_current();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
     use std::time::Duration;
 
-    /// Yields until `condition` holds of the state.
-    fn wait_for(threads: &GuestThreads, condition: impl Fn(&State) -> bool) {
+    /// Yields until `condition` holds of the exiting threads.
+    fn wait_for(threads: &GuestThreads, condition: impl Fn(&[JoinHandle<()>]) -> bool) {
         while !condition(&threads.lock()) {
             std::thread::yield_now();
         }
     }
 
     #[test]
-    fn join_retired_waits_only_for_retired_threads() {
+    fn join_exiting_waits_only_for_exiting_threads() {
         let threads = GuestThreads::new();
         let (running_tx, running_rx) = mpsc::channel::<()>();
         let (release_running, running_released) = mpsc::channel::<()>();
         threads
-            .spawn(move |_| {
+            .spawn(move |_exit_guard| {
                 running_tx.send(()).unwrap();
                 running_released.recv().unwrap();
             })
             .unwrap();
         running_rx.recv().unwrap();
-        // A thread that has not retired, as one paused for the fork, does not hold it up.
-        threads.join_retired();
+        // A thread that has not dropped its guard, as one paused for the fork, does not hold it up.
+        threads.join_exiting();
 
-        let (retired_tx, retired_rx) = mpsc::channel::<ThreadId>();
-        let (release_retired, retired_released) = mpsc::channel::<()>();
+        let (exiting_tx, exiting_rx) = mpsc::channel::<()>();
+        let (release_exiting, exiting_released) = mpsc::channel::<()>();
         let captured = Arc::new(());
         threads
             .spawn({
                 let captured = Arc::clone(&captured);
-                move |threads| {
-                    threads.retire_current();
-                    retired_tx.send(std::thread::current().id()).unwrap();
-                    retired_released.recv().unwrap();
+                move |exit_guard| {
+                    drop(exit_guard);
+                    exiting_tx.send(()).unwrap();
+                    exiting_released.recv().unwrap();
                     drop(captured);
                 }
             })
             .unwrap();
-        let retired = retired_rx.recv().unwrap();
+        exiting_rx.recv().unwrap();
         let (joined_tx, joined_rx) = mpsc::channel::<()>();
         let joiner = {
             let threads = Arc::clone(&threads);
             std::thread::spawn(move || {
-                threads.join_retired();
+                threads.join_exiting();
                 joined_tx.send(()).unwrap();
             })
         };
-        // Once the joiner has taken the retired thread's handle, it must stay in the join.
-        wait_for(&threads, |state| !state.running.contains_key(&retired));
+        // Once the joiner has taken the exiting thread's handle, it must stay in the join.
+        wait_for(&threads, <[_]>::is_empty);
         assert_eq!(
             joined_rx.recv_timeout(Duration::from_millis(100)),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
 
-        release_retired.send(()).unwrap();
+        release_exiting.send(()).unwrap();
         joined_rx.recv().unwrap();
         joiner.join().unwrap();
         assert_eq!(Arc::strong_count(&captured), 1);
-        {
-            let state = threads.lock();
-            assert!(state.awaiting_join.is_empty());
-            assert!(state.running.values().all(|running| !running.retired));
-        }
 
         release_running.send(()).unwrap();
     }
 
     #[test]
-    fn join_retired_joins_threads_past_their_body() {
+    fn dropping_guard_joins_finished_threads() {
         let threads = GuestThreads::new();
-        threads.spawn(GuestThreads::retire_current).unwrap();
         threads
-            .spawn(|_| panic!("a guest thread's body unwinds without retiring"))
+            .spawn(|_exit_guard| panic!("a guest thread's body unwinds without dropping its guard"))
             .unwrap();
-        // Each thread finishes even if its body unwinds, and the second joins the first.
-        wait_for(&threads, |state| {
-            state.running.is_empty() && state.awaiting_join.len() == 1
+        // The guard is dropped even though its body unwinds.
+        wait_for(&threads, |exiting| {
+            exiting.len() == 1 && exiting[0].is_finished()
+        });
+        let first = threads.lock()[0].thread().id();
+
+        threads.spawn(drop).unwrap();
+        // The second thread joins the first as it drops its guard.
+        wait_for(&threads, |exiting| {
+            exiting.len() == 1 && exiting[0].thread().id() != first
         });
 
-        threads.join_retired();
-        assert!(threads.lock().awaiting_join.is_empty());
+        threads.join_exiting();
+        assert!(threads.lock().is_empty());
     }
 }
