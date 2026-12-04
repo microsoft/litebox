@@ -24,6 +24,7 @@ use litebox::event::polling::{Pollee, TryOpError};
 use litebox::event::wait::WaitError;
 use litebox::event::{Events, IOPollable as _};
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use litebox::platform::ArchSpecificRegister;
 use litebox::platform::RawConstPointer as _;
 use litebox::platform::TimerHandle;
@@ -390,28 +391,22 @@ impl<Platform: ShimPlatform> ThreadState<Platform> {
 
     /// Prepares the initial thread of a process duplicated by `fork` to return zero from the
     /// `fork` with the rest of `registers`, `vector_state`, and `thread_pointer` as its thread
-    /// pointer (the FS base on x86-64, `TPIDR_EL0` on AArch64), storing its thread ID at
-    /// `set_child_tid` and clearing `clear_child_tid` when it exits, unless they are zero.
+    /// pointer (the FS base on x86-64, `TPIDR_EL0` on AArch64, `tp` on RISC-V), storing its
+    /// thread ID at `set_child_tid` and clearing `clear_child_tid` when it exits, unless they are
+    /// zero.
     pub(crate) fn set_forked_init_state(
         &self,
         mut registers: litebox_common_linux::PtRegs,
-        vector_state: litebox_common_linux::GuestVectorState,
+        vector_state: Box<litebox_common_linux::GuestVectorState>,
         thread_pointer: usize,
         set_child_tid: usize,
         clear_child_tid: usize,
     ) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            registers.rax = 0;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            registers.regs[0] = 0;
-        }
+        registers.set_syscall_result(0);
         let user_ptr = |address: usize| (address != 0).then(|| UserPtrMut::from_usize(address));
         self.init_state.set(ThreadInitState::Forked {
             registers: Box::new(registers),
-            vector_state: Box::new(vector_state),
+            vector_state,
             thread_pointer,
             set_child_tid: user_ptr(set_child_tid),
         });
@@ -563,7 +558,9 @@ pub(crate) struct ProcessState<Platform: ShimPlatform> {
     pub(crate) limits: ResourceLimits<Platform>,
     /// Process-wide alarm timer.
     pub(crate) alarm_timer: Mutex<Platform, Alarm<Platform>>,
-    #[cfg(target_arch = "aarch64")]
+    /// The page whose code returns from a signal handler, which a handler returns to without
+    /// `SA_RESTORER`.
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub(crate) sigreturn_trampoline: Mutex<Platform, Option<usize>>,
     /// The broker thread created with this process, held until the process ends to keep the broker
     /// from giving its ID to another of this process's threads.
@@ -700,7 +697,7 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
                 handle: None,
                 deadline: None,
             }),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             sigreturn_trampoline: Mutex::new(None),
             initial_thread,
         }
@@ -1686,7 +1683,8 @@ fn sve_set_vl_status(
 
 const ROBUST_LIST_LIMIT: isize = 2048;
 
-/// The register holding a thread's thread pointer, which `fork` copies to the child.
+/// The register holding a thread's thread pointer, which `fork` copies to the child. RISC-V
+/// keeps its thread pointer, `tp`, in `PtRegs` instead.
 #[cfg(target_arch = "x86_64")]
 const THREAD_POINTER_REGISTER: ArchSpecificRegister = ArchSpecificRegister::FsBase;
 #[cfg(target_arch = "aarch64")]
@@ -2031,10 +2029,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             vector_state: self.global.platform.get_guest_vector_state(),
             #[cfg(target_arch = "aarch64")]
             sve_vl_inherit: self.thread.sve_vl_inherit.get(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             thread_pointer: self
                 .global
                 .platform
                 .get_arch_specific_register(&THREAD_POINTER_REGISTER)?,
+            #[cfg(target_arch = "riscv64")]
+            thread_pointer: ctx.tp,
             syscall_entry_point: self.global.platform.get_syscall_entry_point(),
             set_child_tid,
             clear_child_tid,
@@ -2268,14 +2269,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .expect("broker process IDs must fit Linux pid_t")
             });
         let mut parent_context = ctx.clone();
-        #[cfg(target_arch = "x86_64")]
-        {
-            parent_context.rax = child_pid.cast_unsigned() as usize;
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            parent_context.regs[0] = child_pid.cast_unsigned() as usize;
-        }
+        parent_context.set_syscall_result(child_pid.cast_unsigned() as usize);
         let child_files =
             super::file::FilesState::from_broker(&self.global, Some(child.identity().process_id))?;
         let resource_limits = self.thread.process.limits.get();
@@ -2542,6 +2536,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let valid = litebox::arch::x86_64::is_valid_user_fs_base(addr);
             #[cfg(target_arch = "aarch64")]
             let valid = litebox_common_linux::arch::is_valid_user_tls_base(addr);
+            // Like Linux, RISC-V takes any `tp`: it is an ordinary guest register.
+            #[cfg(target_arch = "riscv64")]
+            let valid = true;
             if !valid {
                 return Err(Errno::EPERM);
             }
@@ -2559,7 +2556,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .get_arch_specific_register(&ArchSpecificRegister::TpidrEl0)
                 .map_err(|_| Errno::EPERM)?,
         });
-        #[cfg(target_arch = "x86_64")]
+        // RISC-V threads inherit `tp` with the rest of the registers.
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         let tls_value = explicit_tls;
         let tls: Option<ThreadLocalDescriptor> = tls_value.map(UserPtrMut::from_usize);
 
@@ -4211,7 +4209,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.set_child_reaping(reaps_children);
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             *self.process().sigreturn_trampoline.lock() = None;
         }
@@ -4219,23 +4217,22 @@ impl<Platform: ShimPlatform> Task<Platform> {
         unsafe { self.global.mm.release_memory() }.expect("failed to release memory mappings");
         self.release_ended_sysv(self.global.mm.take_sysv_attachments());
 
-        // AArch64 patch state contains addresses from the discarded image.
+        // AArch64 and RISC-V patch state contains addresses from the discarded image.
         // TODO: clear x86-64 patch state here too; it also contains addresses
         // from the discarded image.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         self.global.elf_patch_cache.lock().clear();
 
-        // TODO: on AArch64, clear the platform's cached outbound stub and PC
-        // here. They address the discarded image, but the core platform API
-        // exposes no address-space-reset hook for transition metadata.
+        // TODO: on AArch64 and RISC-V, clear the platform's cached syscall
+        // return path (AArch64's outbound stub, RISC-V's gate continuation)
+        // and PC here. They address the discarded image, but the core platform
+        // API exposes no address-space-reset hook for transition metadata.
 
-        #[cfg(target_arch = "x86_64")]
-        let tls_reg = ArchSpecificRegister::FsBase;
-        #[cfg(target_arch = "aarch64")]
-        let tls_reg = ArchSpecificRegister::TpidrEl0;
+        // RISC-V's `tp` is cleared with the other registers when the new image starts.
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         self.global
             .platform
-            .set_arch_specific_register(&tls_reg, 0)
+            .set_arch_specific_register(&THREAD_POINTER_REGISTER, 0)
             .expect("failed to clear guest TLS on execve");
 
         self.load_program(loader, argv_vec, envp_vec)
@@ -4283,7 +4280,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match self.thread.init_state.take() {
             ThreadInitState::None => {}
             ThreadInitState::NewProcess(load_info) => {
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
                 self.global
                     .platform
                     .set_guest_vector_state(&litebox_common_linux::GuestVectorState::default());
@@ -4328,6 +4325,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         unused2: 0,
                     };
                 }
+                #[cfg(target_arch = "riscv64")]
+                {
+                    // Every other register, including `tp`, starts zeroed.
+                    *ctx = litebox_common_linux::PtRegs {
+                        pc: load_info.entry_point,
+                        sp: load_info.user_stack_top,
+                        ..Default::default()
+                    };
+                }
             }
             ThreadInitState::NewThread {
                 tls,
@@ -4338,14 +4344,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if let Some(stack) = stack {
                     ctx.set_stack_pointer(stack);
                 }
-                #[cfg(target_arch = "x86_64")]
-                {
-                    ctx.rax = 0;
-                }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    ctx.regs[0] = 0;
-                }
+                ctx.set_syscall_result(0);
 
                 // Set the TLS for the new thread.
                 if let Some(tls) = tls {
@@ -4364,6 +4363,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             )
                             .expect("failed to set guest TLS for the new thread");
                     }
+                    #[cfg(target_arch = "riscv64")]
+                    {
+                        ctx.tp = tls.as_usize();
+                    }
                 }
 
                 if let Some(child_tid_ptr) = set_child_tid {
@@ -4379,10 +4382,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
             } => {
                 *ctx = *registers;
                 self.global.platform.set_guest_vector_state(&vector_state);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 self.global
                     .platform
                     .set_arch_specific_register(&THREAD_POINTER_REGISTER, thread_pointer)
                     .expect("failed to restore the forked thread's thread pointer");
+                #[cfg(target_arch = "riscv64")]
+                {
+                    ctx.tp = thread_pointer;
+                }
                 if let Some(child_tid_ptr) = set_child_tid {
                     let _ = child_tid_ptr.write_at_offset::<Platform>(0, self.tid());
                 }
@@ -4882,20 +4890,13 @@ mod tests {
 
     #[test]
     fn processing_signals_that_restores_temporary_mask_takes_unnotified_broker_signal() {
-        use litebox_common_linux::signal::{SaFlags, SigAction, SigSet, Signal};
+        use litebox_common_linux::signal::{SigSet, Signal};
 
         const HANDLER: usize = 0x1000;
         let signal = Signal::SIGUSR1;
         // SIGCHLD, ignored by default, interrupts a call whose temporary mask blocks `signal`.
         run_with_unwatched_signals(SigSet::empty().with(Signal::SIGCHLD), |task| {
-            let act = SigAction {
-                sigaction: HANDLER,
-                flags: SaFlags::RESTORER,
-                #[cfg(target_pointer_width = "64")]
-                __pad: 0,
-                restorer: 0,
-                mask: SigSet::empty(),
-            };
+            let act = handler_action(HANDLER);
             task.sys_rt_sigaction(
                 signal,
                 Some(UserPtr::from_ptr(&raw const act)),
@@ -5700,20 +5701,13 @@ mod tests {
     #[cfg(all(target_os = "linux", debug_assertions))]
     #[test]
     fn test_sigint_with_custom_handler() {
-        use litebox_common_linux::signal::{SaFlags, SigAction, SigSet, Signal};
+        use litebox_common_linux::signal::{SigSet, Signal};
         use litebox_common_linux::{ClockId, TimerFlags, Timespec};
 
         let callback_addr = 0x1000usize; // dummy non-null address for the callback
         let task = crate::syscalls::tests::init_platform();
         <crate::syscalls::tests::TestPlatform as litebox::platform::ThreadProvider>::run_test_thread(|| {
-            let act = SigAction {
-                sigaction: callback_addr,
-                flags: SaFlags::RESTORER,
-                #[cfg(target_pointer_width = "64")]
-                __pad: 0,
-                restorer: 0,
-                mask: SigSet::empty(),
-            };
+            let act = handler_action(callback_addr);
             let act_ptr = UserPtr::from_ptr(&raw const act);
             task.sys_rt_sigaction(
                 Signal::SIGINT,
@@ -5756,7 +5750,7 @@ mod tests {
             let mut stack = [0u8; 2 * litebox_common_linux::PAGE_SIZE];
              #[cfg(target_arch = "x86_64")]
              let mut regs = litebox_common_linux::PtRegs { rsp: stack.as_mut_ptr() as usize + stack.len(), ..Default::default() };
-             #[cfg(target_arch = "aarch64")]
+             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
              let mut regs = litebox_common_linux::PtRegs { sp: stack.as_mut_ptr() as usize + stack.len(), ..Default::default() };
              task.process_signals(&mut regs, None);
             assert_eq!(
@@ -6077,6 +6071,17 @@ mod tests {
         });
     }
 
+    /// Returns an action that runs `handler`, with a null `SA_RESTORER` where the ABI has one.
+    fn handler_action(handler: usize) -> litebox_common_linux::signal::SigAction {
+        use zerocopy::FromZeros as _;
+        litebox_common_linux::signal::SigAction {
+            sigaction: handler,
+            #[cfg(not(target_arch = "riscv64"))]
+            flags: litebox_common_linux::signal::SaFlags::RESTORER,
+            ..litebox_common_linux::signal::SigAction::new_zeroed()
+        }
+    }
+
     const SYSCALL_RETURN_IP: usize = 0x5000;
     const SYSCALL_ARG0: usize = 7;
 
@@ -6107,6 +6112,14 @@ mod tests {
             regs.regs[0] = eintr;
             regs
         };
+        #[cfg(target_arch = "riscv64")]
+        let regs = litebox_common_linux::PtRegs {
+            pc: SYSCALL_RETURN_IP,
+            sp,
+            a0: eintr,
+            orig_a0: SYSCALL_ARG0,
+            ..Default::default()
+        };
         regs
     }
 
@@ -6116,6 +6129,8 @@ mod tests {
         return (regs.rip, regs.rax);
         #[cfg(target_arch = "aarch64")]
         return (regs.pc, regs.regs[0]);
+        #[cfg(target_arch = "riscv64")]
+        return (regs.pc, regs.a0);
     }
 
     /// Returns the number of the syscall the guest issues with `regs`.
@@ -6124,14 +6139,17 @@ mod tests {
         return regs.rax;
         #[cfg(target_arch = "aarch64")]
         return regs.regs[8];
+        #[cfg(target_arch = "riscv64")]
+        return regs.a7;
     }
 
     /// Returns the registers of a syscall that restarts. The test platforms enter syscalls through
-    /// the rewriter's trampolines: x86-64's 6-byte `JMP [RIP + disp32]` or AArch64's 4-byte `B`.
+    /// the rewriter's trampolines: x86-64's 6-byte `JMP [RIP + disp32]`, AArch64's 4-byte `B` or
+    /// RV64's 4-byte `jal`.
     fn restarted_state() -> (usize, usize) {
         #[cfg(target_arch = "x86_64")]
         let (entry_len, reissued) = (6, 0); // read
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let (entry_len, reissued) = (4, SYSCALL_ARG0);
         (SYSCALL_RETURN_IP - entry_len, reissued)
     }
@@ -6270,20 +6288,13 @@ mod tests {
     fn test_signal_unblocked_by_restored_mask_is_delivered_before_reissue() {
         use crate::syscalls::signal::SyscallRestart;
         use litebox_common_linux::errno::Errno;
-        use litebox_common_linux::signal::{SaFlags, SigAction, SigSet, Signal};
+        use litebox_common_linux::signal::{SigSet, Signal};
 
         const HANDLER: usize = 0x1000;
 
         let task = crate::syscalls::tests::init_platform();
         <crate::syscalls::tests::TestPlatform as litebox::platform::ThreadProvider>::run_test_thread(|| {
-            let act = SigAction {
-                sigaction: HANDLER,
-                flags: SaFlags::RESTORER,
-                #[cfg(target_pointer_width = "64")]
-                __pad: 0,
-                restorer: 0,
-                mask: SigSet::empty(),
-            };
+            let act = handler_action(HANDLER);
             task.sys_rt_sigaction(
                 Signal::SIGUSR2,
                 Some(UserPtr::from_ptr(&raw const act)),

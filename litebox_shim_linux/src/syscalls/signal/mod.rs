@@ -5,12 +5,16 @@
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(target_arch = "riscv64")]
+mod riscv64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64 as arch;
 pub(crate) use arch::max_signal_frame_size;
+#[cfg(target_arch = "riscv64")]
+use riscv64 as arch;
 #[cfg(target_arch = "x86_64")]
 use x86_64 as arch;
 
@@ -80,6 +84,8 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
                 fault_address: 0,
                 #[cfg(target_arch = "aarch64")]
                 esr: 0,
+                #[cfg(target_arch = "riscv64")]
+                fault_address: 0,
                 kernel_mode: false,
                 bus_error: false,
             }),
@@ -304,10 +310,7 @@ impl SignalHandlersInner {
                 } else {
                     SIG_DFL
                 },
-                restorer: 0,
-                flags: SaFlags::empty(),
-                mask: SigSet::empty(),
-                __pad: 0,
+                ..SigAction::new_zeroed()
             };
         }
     }
@@ -341,10 +344,7 @@ impl<Platform: ShimPlatform> SignalHandlers<Platform> {
                 handlers: core::array::from_fn(|i| Handler {
                     action: SigAction {
                         sigaction: SIG_DFL,
-                        restorer: 0,
-                        flags: SaFlags::empty(),
-                        mask: SigSet::empty(),
-                        __pad: 0,
+                        ..SigAction::new_zeroed()
                     },
                     immutable: i == SignalHandlersInner::sig_index(Signal::SIGKILL)
                         || i == SignalHandlersInner::sig_index(Signal::SIGSTOP),
@@ -782,7 +782,7 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
         } else {
             litebox_trampoline::aarch64::SVC_FRAME_BYTES as usize
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         let frame_prefix = 0;
         let frame_start = frame_addr.checked_sub(frame_prefix).ok_or(DeliverFault)?;
 
@@ -1435,11 +1435,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn set_test_signal_action(&self, signal: Signal, sigaction: usize) {
         let action = SigAction {
             sigaction,
-            flags: SaFlags::empty(),
-            #[cfg(target_pointer_width = "64")]
-            __pad: 0,
-            restorer: 0,
-            mask: SigSet::empty(),
+            ..SigAction::new_zeroed()
         };
         self.sys_rt_sigaction(
             signal,
@@ -1779,10 +1775,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.signals.set_signal_mask(blocked);
             handler.action = SigAction {
                 sigaction: SIG_DFL,
-                restorer: 0,
-                flags: SaFlags::empty(),
-                mask: SigSet::empty(),
-                __pad: 0,
+                ..SigAction::new_zeroed()
             };
             // Don't allow further changes to this action.
             handler.immutable = true;
@@ -1828,6 +1821,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             // Data aborts and unknown exception classes map to SIGSEGV.
             _ => (Signal::SIGSEGV, info.fault_address),
+        };
+        // Like Linux, only page faults report the faulting address; other
+        // exceptions report the faulting instruction's.
+        #[cfg(target_arch = "riscv64")]
+        let (signal, fault_address) = match info.exception {
+            Exception::INSTRUCTION_PAGE_FAULT
+            | Exception::LOAD_PAGE_FAULT
+            | Exception::STORE_PAGE_FAULT => (Signal::SIGSEGV, info.fault_address),
+            Exception::ILLEGAL_INSTRUCTION => (Signal::SIGILL, arch::pc(ctx)),
+            Exception::BREAKPOINT => (Signal::SIGTRAP, arch::pc(ctx)),
+            Exception::INSTRUCTION_ADDRESS_MISALIGNED
+            | Exception::LOAD_ADDRESS_MISALIGNED
+            | Exception::STORE_ADDRESS_MISALIGNED => (Signal::SIGBUS, arch::pc(ctx)),
+            // Access faults and unknown exceptions map to SIGSEGV.
+            _ => (Signal::SIGSEGV, arch::pc(ctx)),
         };
         // See `ExceptionInfo::bus_error`.
         let signal = if signal == Signal::SIGSEGV && info.bus_error {
