@@ -164,6 +164,10 @@ pub struct Config {
     pub console: &'static dyn stdio::Console,
     /// A tar, the root's read-only lower layer, e.g., a Linux program's files.
     pub root: Option<&'static [u8]>,
+    /// Whether `root` is a pod's archive, whose containers' root file systems to serve each as a
+    /// file system of its own, as the userland broker's `--pod-archive` does (see
+    /// [`litebox_broker_core::fs::tar_ro::TarRo::container_roots`]).
+    pub pod_archive: bool,
     /// Host directories, whose binds are each mounted read-only at its path.
     pub shares: Vec<share::Share>,
     /// The network sockets reach beyond the guest, if any.
@@ -263,6 +267,7 @@ impl Broker {
         });
         let (core, pid_namespace, fs) = providers::core(
             config.root,
+            config.pod_archive,
             config.shares,
             stdio.clone(),
             timers.clone(),

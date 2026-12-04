@@ -45,10 +45,13 @@ impl RandomProvider for HardwareRandom {
 /// If a bind cannot be mounted, as `--mount` fails userland's broker.
 fn file_service(
     root: Option<&'static [u8]>,
+    pod_archive: bool,
     shares: Vec<Share>,
     stdio: Arc<dyn StdioProvider>,
     random: Arc<dyn RandomProvider>,
 ) -> Arc<dyn FileService> {
+    let devices = |allocator| Devices::new(allocator, Arc::clone(&stdio), Arc::clone(&random));
+    let mut containers = Vec::new();
     let mut composer = Composer::<VmKernel>::builder();
     if let Some(root) = root {
         composer = composer.mount_nestable("/", |allocators| {
@@ -56,16 +59,27 @@ fn file_service(
                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
                 owner: UserInfo::ROOT,
             };
-            Overlay::<VmKernel>::new(
-                InMem::<VmKernel>::new_initialized([("/tmp", tmp)], allocators.next()),
-                TarRo::new(root.into(), allocators.next()),
-                allocators.next(),
-            )
+            let upper = InMem::<VmKernel>::new_initialized([("/tmp", tmp)], allocators.next());
+            let tar = TarRo::new(root.into(), allocators.next());
+            if pod_archive {
+                containers = tar.container_roots();
+            }
+            Overlay::<VmKernel>::new(upper, tar, allocators.next())
         });
     }
-    composer = composer
-        .mount("/proc", ProcFs::new)
-        .mount("/dev", |allocator| Devices::new(allocator, stdio, random));
+    composer = composer.mount("/proc", ProcFs::new).mount("/dev", devices);
+    for (path, tar) in containers {
+        // Only what the containerd shim put in the archive, with the root's mode and owner too.
+        let (mode, owner) = tar.root_mode_and_owner();
+        composer = composer
+            .mount_nestable(&path, |allocators| {
+                let root = InitialNode::Directory { mode, owner };
+                let upper = InMem::<VmKernel>::new_initialized([("/", root)], allocators.next());
+                Overlay::<VmKernel>::new(upper, tar, allocators.next())
+            })
+            .mount(&alloc::format!("{path}/proc"), ProcFs::new)
+            .mount(&alloc::format!("{path}/dev"), devices);
+    }
     for Share {
         tag,
         transport,
@@ -124,6 +138,7 @@ pub(crate) fn seed() -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn core(
     root: Option<&'static [u8]>,
+    pod_archive: bool,
     shares: Vec<Share>,
     stdio: Arc<dyn StdioProvider>,
     timers: Arc<dyn TimerProvider>,
@@ -153,6 +168,6 @@ pub(crate) fn core(
     .unwrap_or_else(|error| panic!("broker core: {error:?}"));
     let pid_namespace = PidNamespace::with_options(&core, pid_namespace)
         .unwrap_or_else(|error| panic!("PID namespace: {error:?}"));
-    let fs = file_service(root, shares, stdio, random);
+    let fs = file_service(root, pod_archive, shares, stdio, random);
     (core, Arc::new(pid_namespace), fs)
 }

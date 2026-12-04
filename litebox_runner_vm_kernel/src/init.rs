@@ -26,6 +26,10 @@ pub const DEFAULT_PATH: &str = "/.litebox/guest-service";
 pub const GUEST_UID_KEY: &str = "litebox.guest_uid";
 pub const GUEST_GID_KEY: &str = "litebox.guest_gid";
 
+/// The command line's key that, set to `1`, makes `rootfs.tar` a pod's archive (see
+/// `litebox_broker_vm_kernel::Config::pod_archive`).
+pub const POD_ARCHIVE_KEY: &str = "litebox.pod_archive";
+
 /// The command line's key that, set to `0`, runs init as an ordinary process, which other
 /// processes can kill.
 #[cfg(debug_assertions)]

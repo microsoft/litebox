@@ -25,6 +25,7 @@
 //! ```
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 use hashbrown::HashMap;
@@ -54,7 +55,9 @@ const BLOCK_SIZE: u64 = 0;
 
 /// A [`super::backend::Backend`] that stores all files in-memory, via a read-only `.tar` file.
 pub struct TarRo {
-    tar_index: TarIndex,
+    tar_index: Arc<TarIndex>,
+    /// The directory shown as the root.
+    root: usize,
 }
 
 impl TarRo {
@@ -84,8 +87,57 @@ impl TarRo {
         inode_allocator: InodeAllocator,
     ) -> Self {
         Self {
-            tar_index: TarIndex::new(tar_data, inode_allocator),
+            tar_index: Arc::new(TarIndex::new(tar_data, inode_allocator)),
+            root: 0,
         }
+    }
+
+    /// The containers' root file systems in a pod's archive, which are its directories
+    /// `run/containers/<ID>/rootfs`, each a backend of that directory alone, by path. They share
+    /// this backend's index of the archive, and with it its files' inode numbers.
+    ///
+    /// Each root needs an archive entry of its own, for its mode and owner; one without is skipped.
+    #[must_use]
+    pub fn container_roots(&self) -> Vec<(String, Self)> {
+        let dirs = &self.tar_index.dirs;
+        let dir = |dir: usize, name: &str| match dirs[dir].children.get(name) {
+            Some(IndexedChild::Dir(child)) => Some(*child),
+            _ => None,
+        };
+        let Some(containers) = dir(self.root, "run").and_then(|run| dir(run, "containers")) else {
+            return Vec::new();
+        };
+        let mut roots: Vec<_> = dirs[containers]
+            .children
+            .iter()
+            .filter_map(|(id, child)| {
+                let IndexedChild::Dir(container) = child else {
+                    return None;
+                };
+                let Some(root) = dir(*container, "rootfs").filter(|&root| dirs[root].archived)
+                else {
+                    litebox_util_log::warn!(
+                        id = id.as_str();
+                        "skipping a container without a root directory entry"
+                    );
+                    return None;
+                };
+                let backend = Self {
+                    tar_index: Arc::clone(&self.tar_index),
+                    root,
+                };
+                Some((alloc::format!("/run/containers/{id}/rootfs"), backend))
+            })
+            .collect();
+        roots.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        roots
+    }
+
+    /// The mode and owner of the root.
+    #[must_use]
+    pub fn root_mode_and_owner(&self) -> (Mode, UserInfo) {
+        let root = &self.tar_index.dirs[self.root];
+        (root.mode, root.owner.unwrap_or(DEFAULT_DIRECTORY_OWNER))
     }
 }
 
@@ -108,7 +160,7 @@ impl super::backend::BackendHandles for TarRo {
 
 impl super::backend::Backend for TarRo {
     fn root(&self, _caller: Caller<'_>) -> Result<ResolvedDir<'_>, WalkError> {
-        Ok(self.resolved_dir(TarRoDirHandle { idx: 0 }))
+        Ok(self.resolved_dir(TarRoDirHandle { idx: self.root }))
     }
 
     fn resolve<'a>(
@@ -199,7 +251,7 @@ impl super::backend::Backend for TarRo {
     ) -> Result<Option<Vec<String>>, WalkError> {
         let dirs = &self.tar_index.dirs;
         super::backend::name_by_walking_up(dir.get_typed::<Self>().idx, |&child| {
-            let Some(parent) = dirs[child].parent else {
+            let Some(parent) = dirs[child].parent.filter(|_| child != self.root) else {
                 return Ok(None);
             };
             let name = dirs[parent]
@@ -219,8 +271,10 @@ impl super::backend::Backend for TarRo {
         _caller: Caller<'_>,
         dir: &DirHandle,
     ) -> Result<Option<DirHandle>, WalkError> {
-        Ok(self.tar_index.dirs[dir.get_typed::<Self>().idx]
+        let dir = dir.get_typed::<Self>().idx;
+        Ok(self.tar_index.dirs[dir]
             .parent
+            .filter(|_| dir != self.root)
             .map(|idx| DirHandle::from_typed::<Self>(TarRoDirHandle { idx })))
     }
 
@@ -458,6 +512,8 @@ struct IndexedDir {
     mode: Mode,
     /// Set by the directory's own archive entry, or else by the first entry beneath it.
     owner: Option<UserInfo>,
+    /// Whether the directory has an archive entry of its own, rather than only entries beneath it.
+    archived: bool,
     node_info: NodeInfo,
     children: HashMap<String, IndexedChild>,
 }
@@ -473,6 +529,7 @@ impl IndexedDir {
             times: None,
             mode: DEFAULT_DIR_MODE,
             owner,
+            archived: false,
             node_info: inode_allocator.next(),
             children: HashMap::new(),
         }
@@ -546,6 +603,7 @@ impl TarIndex {
                 self.dirs[dir].times = times;
                 self.dirs[dir].mode = mode;
                 self.dirs[dir].owner = Some(owner);
+                self.dirs[dir].archived = true;
                 return;
             }
             EntryType::Regular | EntryType::Continuous => {

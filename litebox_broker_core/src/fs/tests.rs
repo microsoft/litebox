@@ -2612,6 +2612,54 @@ mod tar_ro {
     }
 
     #[test]
+    fn a_pod_s_container_roots_hold_only_their_directories() {
+        let tar = build_tar(
+            ExtensionMode::Gnu,
+            &[
+                ArchiveEntry::file("guest", 0o755, b"guest"),
+                ArchiveEntry::dir("run/containers/a/rootfs", 0o750, u64::from(USER.user)),
+                ArchiveEntry::file("run/containers/a/rootfs/etc/data", 0o644, b"a"),
+                ArchiveEntry::hard_link(
+                    "run/containers/a/rootfs/alias",
+                    "run/containers/a/rootfs/etc/data",
+                ),
+                ArchiveEntry::dir("run/containers/b/rootfs", 0o755, u64::from(ROOT.user)),
+                ArchiveEntry::file("run/containers/b/rootfs/data", 0o644, b"b"),
+                // A root without an entry of its own, whose mode and owner are unknown.
+                ArchiveEntry::file("run/containers/e/rootfs/data", 0o644, b"e"),
+                ArchiveEntry::file("run/containers/c/rootfs", 0o644, b"not a directory"),
+                ArchiveEntry::file("run/containers/d/other", 0o644, b"d"),
+            ],
+        );
+        let mut roots = TarRo::new(tar, InodeAllocators::new().next()).container_roots();
+        assert_eq!(
+            roots
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["/run/containers/a/rootfs", "/run/containers/b/rootfs"]
+        );
+
+        let (_, a) = roots.remove(0);
+        assert_eq!(
+            a.root_mode_and_owner(),
+            (Mode::from_bits(0o750).unwrap(), USER)
+        );
+        let fs = Resolver::<TestPlatform, _>::new(a);
+        assert_eq!(read_path(&fs, "/etc/data").1, b"a");
+        assert_eq!(read_path(&fs, "/alias").1, b"a");
+        for path in ["/guest", "/../guest", "/run"] {
+            assert!(
+                matches!(
+                    fs.file_status(USER, None, path, false),
+                    Err(FileStatusError::PathError(PathError::NoSuchFileOrDirectory))
+                ),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn directory_entries_set_mode_and_owner() {
         let root = u64::from(ROOT.user);
         let fs = tar_ro_fs(build_tar(

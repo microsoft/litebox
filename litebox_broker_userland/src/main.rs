@@ -16,6 +16,7 @@ use clap::Parser;
 use litebox_broker_core::fs::FileService;
 use litebox_broker_core::fs::composer::Composer;
 use litebox_broker_core::fs::in_mem::{InMem, InitialNode};
+use litebox_broker_core::fs::inode_allocator::InodeAllocators;
 use litebox_broker_core::fs::overlay::Overlay;
 use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_broker_core::fs::resolver::Resolver;
@@ -251,6 +252,10 @@ struct CliArgs {
     /// broker runs.
     #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     fs_initial_files: Option<PathBuf>,
+    /// Treat `--fs-initial-files` as a pod's archive: serve each container's root file system in
+    /// it, `/run/containers/<ID>/rootfs`, as a file system of its own.
+    #[arg(long, requires_all = ["unstable", "fs_initial_files"])]
+    pod_archive: bool,
     /// Mount a host directory at a guest path, with read/write access governed by host
     /// permissions (see `--mount-ro` for read-only access).
     ///
@@ -388,6 +393,7 @@ fn create_pid_namespace(
 
 fn create_file_service<Platform>(
     initial_files: Option<&Path>,
+    pod_archive: bool,
     mounts: &[MountSpec],
     read_only_mounts: &[MountSpec],
     max_shared_files: usize,
@@ -400,10 +406,6 @@ where
         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
         owner,
     };
-    let entries = vec![
-        ("/tmp".to_owned(), writable_directory(UserInfo::ROOT)),
-        ("/registry".to_owned(), writable_directory(UserInfo::ROOT)),
-    ];
 
     let tar_data = match initial_files {
         Some(path) => {
@@ -419,34 +421,62 @@ where
         }
         None => Cow::Borrowed(EMPTY_TAR_FILE),
     };
+    // One limit (`BrokerCoreLimits::max_shared_files`) bounds the host resources of every
+    // guest's files. Mapped files keep their slots until deleted, so one guest can use them
+    // all up and make other guests' mappings fail as out of memory (see
+    // `InMem::with_shared_memory`). Zero keeps every file in broker memory.
+    let shared_memory = litebox_broker_userland::shared_objects::host_memory_provider()
+        .filter(|_| max_shared_files != 0)
+        .map(|provider| (provider, Arc::new(SharedFileLimit::new(max_shared_files))));
+    let in_mem = |entries: Vec<(String, InitialNode)>, allocators: &InodeAllocators| {
+        let in_mem = InMem::<Platform>::new_initialized(entries, allocators.next());
+        match &shared_memory {
+            Some((provider, limit)) => {
+                in_mem.with_shared_memory(Arc::clone(provider), Arc::clone(limit))
+            }
+            None => in_mem,
+        }
+    };
+    let devices = |allocator| {
+        litebox_broker_core::fs::devices::Devices::new(
+            allocator,
+            Arc::clone(&stdio) as Arc<dyn litebox_broker_core::stdio::StdioProvider>,
+            Arc::new(UserlandRandomProvider),
+        )
+    };
+    let mut containers = Vec::new();
     let mut builder = Composer::<Platform>::builder()
         .mount_nestable("/", |allocators| {
-            let in_mem = InMem::<Platform>::new_initialized(entries, allocators.next());
-            // One limit (`BrokerCoreLimits::max_shared_files`) bounds the host resources of every
-            // guest's files. Mapped files keep their slots until deleted, so one guest can use them
-            // all up and make other guests' mappings fail as out of memory (see
-            // `InMem::with_shared_memory`). Zero keeps every file in broker memory.
-            let provider = litebox_broker_userland::shared_objects::host_memory_provider()
-                .filter(|_| max_shared_files != 0);
-            let in_mem = match provider {
-                Some(provider) => in_mem
-                    .with_shared_memory(provider, Arc::new(SharedFileLimit::new(max_shared_files))),
-                None => in_mem,
-            };
-            Overlay::<Platform>::new(
-                in_mem,
-                TarRo::new(tar_data, allocators.next()),
-                allocators.next(),
-            )
+            let upper = in_mem(
+                vec![
+                    ("/tmp".to_owned(), writable_directory(UserInfo::ROOT)),
+                    ("/registry".to_owned(), writable_directory(UserInfo::ROOT)),
+                ],
+                allocators,
+            );
+            let tar = TarRo::new(tar_data, allocators.next());
+            if pod_archive {
+                containers = tar.container_roots();
+            }
+            Overlay::<Platform>::new(upper, tar, allocators.next())
         })
         .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
-        .mount("/dev", |allocator| {
-            litebox_broker_core::fs::devices::Devices::new(
-                allocator,
-                stdio,
-                Arc::new(UserlandRandomProvider),
+        .mount("/dev", devices);
+    for (root, tar) in containers {
+        // Only what the containerd shim put in the archive, with the root's mode and owner too.
+        let (mode, owner) = tar.root_mode_and_owner();
+        builder = builder
+            .mount_nestable(&root, |allocators| {
+                let root = InitialNode::Directory { mode, owner };
+                let upper = in_mem(vec![("/".to_owned(), root)], allocators);
+                Overlay::<Platform>::new(upper, tar, allocators.next())
+            })
+            .mount(
+                &format!("{root}/proc"),
+                litebox_broker_core::fs::procfs::ProcFs::new,
             )
-        });
+            .mount(&format!("{root}/dev"), devices);
+    }
     let mounts = mounts
         .iter()
         .map(|mount| (mount, false))
@@ -746,6 +776,7 @@ mod cli_tests {
         .unwrap();
         let fs = create_file_service::<Platform>(
             None,
+            false,
             &args.mounts,
             &args.read_only_mounts,
             litebox_broker_core::BrokerCoreLimits::DEFAULT.max_shared_files,

@@ -348,6 +348,35 @@ fn setns_joins_a_process_s_mount_namespace() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pod_s_container_root_file_system_is_a_mount_of_its_own() {
+    let target = common::compile("./tests/pod_rootfs.c", "pod_rootfs", true, false);
+    let output = Runner::new(&target, "pod_rootfs")
+        .use_userland_broker()
+        // With `--unstable`, which this passes.
+        .allow_process_duplication()
+        .broker_arg("--pod-archive")
+        .guest_uid(0)
+        .with_fs_path(|root| {
+            use std::os::unix::fs::PermissionsExt as _;
+            let rootfs = root.join("run/containers/a/rootfs");
+            std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+            std::fs::write(rootfs.join("etc/marker"), b"").unwrap();
+            // The harness's archive is the host user's, so guest root writes only here.
+            std::fs::create_dir(rootfs.join("data")).unwrap();
+            std::fs::set_permissions(rootfs.join("data"), std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o751)).unwrap();
+        })
+        .output();
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.lines().any(|line| line == "pod root file system ok"),
+        "{output}"
+    );
+}
+
 include!(concat!(env!("OUT_DIR"), "/c_tests.rs"));
 
 /// The program that C tests of the `with_exec_child` kind execute.
