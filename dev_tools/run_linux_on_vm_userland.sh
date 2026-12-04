@@ -618,16 +618,17 @@ pack_payload() {
         payload+=(policy)
     fi
     if [[ $1 == virtiofs || $1 == *.virtiofs ]]; then
-        # All of the share at /mnt/host, and its dir/sub at /mnt/sub, in the
-        # container's root if any: a tag, a directory and a path each, each
-        # ended by a NUL.
+        # All of the share at /mnt/host, read-only, but its rw, writable, in the
+        # container's root if any: a tag, a directory, a path and ro or rw
+        # each, each ended by a NUL.
         local at=
         [[ $2 != "$WORK/container.tar" ]] || at=/$CONTAINER_ROOT
-        printf 'share\0/\0%s/mnt/host\0share\0/dir/sub\0%s/mnt/sub\0' "$at" "$at" >"$WORK/$1/binds"
+        printf 'share\0/\0%s/mnt/host\0ro\0share\0/rw\0%s/mnt/host/rw\0rw\0' "$at" "$at" \
+            >"$WORK/$1/binds"
         payload+=(binds)
     elif [[ $1 == image ]]; then
         # The guest service's, not the container's.
-        printf 'share\0/\0/run/images\0' >"$WORK/$1/binds"
+        printf 'share\0/\0/run/images\0ro\0' >"$WORK/$1/binds"
         payload+=(binds)
     fi
     tar --format=ustar -cf "$WORK/$1.tar" -C "$WORK/$1" "${payload[@]}"
@@ -673,7 +674,9 @@ fill_share() {
     ln -s greeting.txt "$dir/link.txt"
     ln -s . "$dir/self"
     ln -s /mnt/host/greeting.txt "$dir/abs.txt"
-    mkdir -p "$dir/dir/sub" "$dir/many"
+    mkdir -p "$dir/dir/sub" "$dir/many" "$dir/rw"
+    echo rw >"$dir/rw/marker"
+    ln "$dir/rw/marker" "$dir/locked"
     echo deep >"$dir/dir/sub/deep.txt"
     echo parent >"$dir/dir/marker"
     echo child >"$dir/dir/sub/marker"

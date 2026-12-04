@@ -85,6 +85,7 @@ pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
             SHARE_TAG,
             &format!("/{directory}"),
             &bind.destination,
+            !bind.read_only,
         );
     }
     Ok(kernel_binds)
@@ -131,7 +132,14 @@ fn kernel_binds(
                     format!("{}/{relative}", bind.destination),
                 )
             };
-            add_bind(&mut kernel_binds, SHARE_TAG, &directory, &destination);
+            let writable = !bind.read_only;
+            add_bind(
+                &mut kernel_binds,
+                SHARE_TAG,
+                &directory,
+                &destination,
+                writable,
+            );
         }
     }
     Ok(kernel_binds)
@@ -283,7 +291,7 @@ mod tests {
         let is_dir = |point: &Path| point != Path::new("/run/lbx/share/0/f");
         let binds = kernel_binds(&mounts, &[30], std::slice::from_ref(&bind), is_dir).unwrap();
         // Not the file's.
-        assert_eq!(binds, b"share\0/0\0/data\0share\0/0/m\0/data/m\0");
+        assert_eq!(binds, b"share\0/0\0/data\0ro\0share\0/0/m\0/data/m\0ro\0");
         assert!(kernel_binds(&mounts, &[40], &[bind], is_dir).is_err());
     }
 

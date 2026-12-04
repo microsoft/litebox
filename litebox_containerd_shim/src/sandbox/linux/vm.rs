@@ -224,9 +224,10 @@ fn policy(egress: &Egress) -> String {
 }
 
 /// Adds to the payload's `binds` (see `litebox_broker_vm_kernel`'s docs) the `directory` of the
-/// share `tag` at `destination`: each ended by a NUL, which no path holds.
-fn add_bind(binds: &mut Vec<u8>, tag: &str, directory: &str, destination: &str) {
-    for field in [tag, directory, destination] {
+/// share `tag` at `destination`: each field ended by a NUL, which no path holds.
+fn add_bind(binds: &mut Vec<u8>, tag: &str, directory: &str, destination: &str, writable: bool) {
+    let mode = if writable { "rw" } else { "ro" };
+    for field in [tag, directory, destination, mode] {
         binds.extend(field.as_bytes());
         binds.push(0);
     }
@@ -373,9 +374,9 @@ mod tests {
     #[test]
     fn binds_hold_spaces_and_line_breaks() {
         let mut binds = Vec::new();
-        add_bind(&mut binds, "a", "/", "/mnt/all");
-        add_bind(&mut binds, "b", "/team data", "/a\nb");
-        assert_eq!(binds, b"a\0/\0/mnt/all\0b\0/team data\0/a\nb\0");
+        add_bind(&mut binds, "a", "/", "/mnt/all", false);
+        add_bind(&mut binds, "b", "/team data", "/a\nb", true);
+        assert_eq!(binds, b"a\0/\0/mnt/all\0ro\0b\0/team data\0/a\nb\0rw\0");
     }
 
     #[test]

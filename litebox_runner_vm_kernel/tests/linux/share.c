@@ -1,17 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// The host directory read-only at /mnt/host, and its dir/sub at /mnt/sub, over
-// one virtio-fs device (the virtiofs test). Reads files, through symlinks too (abs.txt's absolute target
-// resolves from the guest's root, not the share's) and from a directory's
-// descriptor (dir/sub's `../marker` is dir's), and big.bin, larger than a
-// request carries;
-// lists many/, more than a FUSE_READDIR reply (64 KiB) holds, and stats 200 of
-// its files, more than a batch of FUSE forgets. /mnt/sub has a device of its
-// own, and its `..` is the guest's /mnt, but its files' `flock`s contend with
-// those through /mnt/host. Also checks a modification
-// time and that the FIFO is hidden, as special files are.
-// Writing, creating, and removing fail with EROFS, but, as on a Linux
+// The host directory read-only at /mnt/host, but its rw writable, over one
+// virtio-fs device (the virtiofs test). Reads files, through symlinks too
+// (abs.txt's absolute target resolves from the guest's root, not the share's)
+// and from a directory's descriptor (dir/sub's `../marker` is dir's), and
+// big.bin, larger than a request carries; lists many/, more than a FUSE_READDIR
+// reply (64 KiB) holds, and stats 200 of its files, more than a batch of FUSE
+// forgets. rw has a device of its own, and its `..` is /mnt/host; `flock`s on
+// its marker contend with those through locked, a hard link to it; a file
+// created there, and rw itself, sync, and rw neither truncates nor is created.
+// Also checks a modification time and that the FIFO is hidden, as special files
+// are. Writing, creating, and removing fail with EROFS, but, as on a Linux
 // read-only mount, creating an existing name fails with EEXIST first, and
 // opening an existing file read-only with O_CREAT succeeds. Last, binds dir at
 // /bound.
@@ -151,26 +151,35 @@ int main(void) {
         return 1;
 
     struct stat bound, whole;
-    if (cat("/mnt/sub/deep.txt") != 0 || cat("/mnt/sub/../host/greeting.txt") != 0) return 1;
-    if (stat("/mnt/sub", &bound) != 0 || stat("/mnt/host/dir/sub", &whole) != 0)
-        return fail("stat /mnt/sub");
-    if (bound.st_ino != whole.st_ino || bound.st_dev == whole.st_dev) {
-        fprintf(stderr, "/mnt/sub: dev %llu ino %llu; dir/sub: dev %llu ino %llu\n",
-                (unsigned long long)bound.st_dev, (unsigned long long)bound.st_ino,
-                (unsigned long long)whole.st_dev, (unsigned long long)whole.st_ino);
+    if (cat("/mnt/host/rw/marker") != 0 || cat("/mnt/host/rw/../greeting.txt") != 0) return 1;
+    if (stat("/mnt/host/rw", &bound) != 0 || stat("/mnt/host", &whole) != 0)
+        return fail("stat /mnt/host/rw");
+    if (bound.st_dev == whole.st_dev) {
+        fprintf(stderr, "/mnt/host/rw: dev %llu, as /mnt/host's\n", (unsigned long long)bound.st_dev);
         return 1;
     }
-    printf("/mnt/sub apart\n");
-    int held = open("/mnt/sub/deep.txt", O_RDONLY);
-    int other = open("/mnt/host/dir/sub/deep.txt", O_RDONLY);
-    if (held < 0 || other < 0) return fail("open deep.txt");
-    if (flock(held, LOCK_EX | LOCK_NB) != 0) return fail("flock /mnt/sub/deep.txt");
-    if (!fails_with(flock(other, LOCK_EX | LOCK_NB), EWOULDBLOCK, "flock dir/sub/deep.txt"))
-        return 1;
+    printf("rw apart\n");
+    int held = open("/mnt/host/rw/marker", O_RDONLY);
+    int other = open("/mnt/host/locked", O_RDONLY);
+    if (held < 0 || other < 0) return fail("open marker");
+    if (flock(held, LOCK_EX | LOCK_NB) != 0) return fail("flock rw/marker");
+    if (!fails_with(flock(other, LOCK_EX | LOCK_NB), EWOULDBLOCK, "flock locked")) return 1;
     close(held);
-    if (flock(other, LOCK_EX | LOCK_NB) != 0) return fail("flock dir/sub/deep.txt");
+    if (flock(other, LOCK_EX | LOCK_NB) != 0) return fail("flock locked");
     close(other);
     printf("locks contend\n");
+    if (!fails_with(open("/mnt/host/rw", O_RDONLY | O_TRUNC), EISDIR, "truncate rw") ||
+        !fails_with(open("/mnt/host/rw", O_RDONLY | O_CREAT, 0644), EISDIR, "create rw"))
+        return 1;
+    FILE *created = fopen("/mnt/host/rw/new", "wx");
+    if (!created || fputs("written\n", created) < 0 || fflush(created) != 0 ||
+        fsync(fileno(created)) != 0 || fdatasync(fileno(created)) != 0 || fclose(created) != 0)
+        return fail("create and sync /mnt/host/rw/new");
+    int rw = open("/mnt/host/rw", O_RDONLY | O_DIRECTORY);
+    if (rw < 0 || fsync(rw) != 0 || close(rw) != 0) return fail("sync /mnt/host/rw");
+    if (cat("/mnt/host/rw/new") != 0) return 1;
+    if (unlink("/mnt/host/rw/new") != 0) return fail("unlink /mnt/host/rw/new");
+    printf("writable\n");
 
     struct stat st;
     if (stat("/mnt/host/dir/sub", &st) != 0) return fail("stat dir/sub");
@@ -244,7 +253,7 @@ int main(void) {
     // Bound at runtime, as the guest service binds a pod's volumes: a share of its own, whose `..`
     // is the guest's /, and read-only as its source. Only root binds.
     if (geteuid() != 0) {
-        if (!fails_with(mount("/mnt/host/dir", "/mnt/sub", NULL, MS_BIND, NULL), EPERM, "bind"))
+        if (!fails_with(mount("/mnt/host/dir", "/mnt", NULL, MS_BIND, NULL), EPERM, "bind"))
             return 1;
         printf("bound\n");
         return 0;
