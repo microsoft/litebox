@@ -509,6 +509,12 @@ pub(crate) trait BrokerControl: SegmentControl {
         reset_offset: bool,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
+    fn sync_file(
+        &self,
+        handle: ObjectHandle,
+        data_only: bool,
+    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
+
     fn lock_file(
         &self,
         handle: ObjectHandle,
@@ -1862,6 +1868,14 @@ where
         reset_offset: bool,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         self.request(|local| local.truncate_file(handle, length, reset_offset))
+    }
+
+    fn sync_file(
+        &self,
+        handle: ObjectHandle,
+        data_only: bool,
+    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
+        self.request(|local| local.sync_file(handle, data_only))
     }
 
     fn lock_file(

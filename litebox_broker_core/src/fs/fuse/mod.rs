@@ -30,7 +30,7 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use litebox_platform::buffer::{Fault, ReadBuffer, WriteBuffer};
@@ -837,6 +837,12 @@ where
                 ..Default::default()
             },
         )?;
+        Ok(())
+    }
+
+    // XXX: The client does not speak `FUSE_FSYNC`/`FUSE_FSYNCDIR` yet, so this relies on the
+    // server's own write-back and always succeeds.
+    fn sync(&self, _h: HandleRef<'_>, _data_only: bool) -> Result<(), SyncError> {
         Ok(())
     }
 

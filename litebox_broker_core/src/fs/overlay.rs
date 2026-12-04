@@ -33,8 +33,8 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, TruncateError,
-    UnlinkError, WalkError, WriteError,
+    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
+    TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::errors::{open_to_walk_error, walk_error_or};
 use super::inode_allocator::InodeAllocator;
@@ -1502,6 +1502,22 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         match &file.layer {
             OverlayFileLayer::Upper(handle) => self.upper.truncate(handle, length),
             OverlayFileLayer::Lower { .. } => Err(TruncateError::NotForWriting),
+        }
+    }
+
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        match h {
+            HandleRef::File(handle) => self
+                .with_file(handle.get_typed::<Self>(), |_, backend, handle| {
+                    backend.sync(HandleRef::File(handle), data_only)
+                }),
+            // XXX: This syncs the layer the directory was opened in, which misses an upper copy
+            // made after the open.
+            HandleRef::Dir(handle) => {
+                let (layer, handle) = &handle.get_typed::<Self>().backing;
+                self.layer_backend(*layer)
+                    .sync(HandleRef::Dir(handle), data_only)
+            }
         }
     }
 

@@ -23,7 +23,7 @@ use super::backend::Caller;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError, SymlinkError,
-    TruncateError, UnlinkError, WalkError, WriteError,
+    SyncError, TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::resolver::{Context, DirAnchor, Resolver, ResolverEntry};
 use super::shared_storage::{SharedFileMapping, SharedMapping};
@@ -119,6 +119,7 @@ trait OpenFile: Send + Sync {
     fn write(&self, input: &dyn WriteBuffer, offset: Option<u64>) -> ServiceResult<usize>;
     fn seek(&self, offset: i64, whence: FileSeekWhence) -> ServiceResult<u64>;
     fn truncate(&self, length: u64, reset_offset: bool) -> ServiceResult<()>;
+    fn sync(&self, data_only: bool) -> ServiceResult<()>;
     fn map_shared(&self) -> ServiceResult<SharedMapping>;
     fn lock(self: Arc<Self>, operation: FileLockOperation) -> ServiceResult<()>;
     fn read_directory(
@@ -682,6 +683,14 @@ where
         Ok(truncate.map_err(file_truncate_error))
     }
 
+    fn sync(&self, data_only: bool) -> ServiceResult<()> {
+        let entry = self.entry.read();
+        Ok(self
+            .resolver
+            .sync(&entry, data_only)
+            .map_err(file_sync_error))
+    }
+
     fn map_shared(&self) -> ServiceResult<SharedMapping> {
         let entry = self.entry.read();
         Ok(self
@@ -1027,6 +1036,16 @@ pub fn truncate(
 ) -> Result<FileResult<()>> {
     let file = file(process, handle, ObjectRights::WRITE)?;
     file.state.truncate(length, reset_offset)
+}
+
+/// Flushes a broker-owned open file or directory to stable storage, whatever its access mode.
+pub fn sync(
+    process: &BrokerProcess,
+    handle: ObjectHandle,
+    data_only: bool,
+) -> Result<FileResult<()>> {
+    let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+    file.state.sync(data_only)
 }
 
 /// Returns the host shared object holding a broker-owned open file's contents, so that the
@@ -1728,6 +1747,14 @@ fn file_map_shared_error(error: MapSharedError) -> FileError {
         MapSharedError::Unsupported => FileError::NoSuchDevice,
         MapSharedError::NoMemory => FileError::NoSpace,
         MapSharedError::Io => FileError::Io,
+    }
+}
+
+fn file_sync_error(error: SyncError) -> FileError {
+    match error {
+        SyncError::PathOnly => FileError::PathOnly,
+        SyncError::Unsupported => FileError::NotSupported,
+        SyncError::Io => FileError::Io,
     }
 }
 

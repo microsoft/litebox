@@ -10,7 +10,7 @@ use crate::fs::{
     MountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
     ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
     ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, SyncFileRequest,
     TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
     WriteFileResponse,
 };
@@ -261,6 +261,7 @@ impl BrokerOperation {
             | Self::File(
                 FileRequest::Seek(_)
                 | FileRequest::Truncate(_)
+                | FileRequest::Sync(_)
                 | FileRequest::Lock(_)
                 | FileRequest::ChmodHandle(_)
                 | FileRequest::HandleStatus(_)
@@ -1155,6 +1156,8 @@ wire_enum! {
         SetProcessExecutable(ObjectHandle),
         /// Change mode bits on an open object.
         ChmodHandle(ChmodHandleRequest),
+        /// Flush an open object to stable storage.
+        Sync(SyncFileRequest),
     }
 }
 
@@ -1220,6 +1223,8 @@ wire_enum! {
         SetProcessExecutable,
         /// Open-object mode change completed.
         ChmodHandle,
+        /// Flush to stable storage completed.
+        Sync,
     }
 }
 

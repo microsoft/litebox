@@ -235,6 +235,19 @@ impl From<litebox::fs::errors::ChmodError> for Errno {
     }
 }
 
+impl From<litebox::fs::errors::SyncError> for Errno {
+    fn from(value: litebox::fs::errors::SyncError) -> Self {
+        match value {
+            litebox::fs::errors::SyncError::ClosedFd | litebox::fs::errors::SyncError::PathOnly => {
+                Errno::EBADF
+            }
+            // Linux's answer for objects without an `fsync` file operation.
+            litebox::fs::errors::SyncError::NotSupported => Errno::EINVAL,
+            _ => Errno::EIO,
+        }
+    }
+}
+
 impl From<litebox::fs::errors::ChownError> for Errno {
     fn from(value: litebox::fs::errors::ChownError) -> Self {
         match value {

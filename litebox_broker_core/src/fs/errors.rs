@@ -124,6 +124,17 @@ pub enum TruncateError {
     Io,
 }
 
+/// Possible errors from `Resolver::sync` and [`super::backend::Backend::sync`]
+#[derive(Error, Debug)]
+pub enum SyncError {
+    #[error("the handle is open only for path-based operations")]
+    PathOnly,
+    #[error("the object does not support synchronization to storage")]
+    Unsupported,
+    #[error("I/O error")]
+    Io,
+}
+
 /// Possible errors from [`super::resolver::Resolver::map_shared`] and
 /// [`super::backend::Backend::map_shared`]
 #[derive(Error, Debug)]

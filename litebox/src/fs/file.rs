@@ -31,8 +31,8 @@ use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use super::errors::{
     ChmodError, ChownError, FilePathError, FileStatusError, IsTerminalError, LockError, MkdirError,
     OpenError, PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError,
-    SetTimesError, SharedObjectError, StatusFlagsError, SymlinkError, TerminalControlError,
-    TruncateError, UnlinkError, WalkError, WriteError,
+    SetTimesError, SharedObjectError, StatusFlagsError, SymlinkError, SyncError,
+    TerminalControlError, TruncateError, UnlinkError, WalkError, WriteError,
 };
 
 /// A file's host shared object, as returned by [`File::request_shared_object`].
@@ -594,6 +594,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .map_err(TruncateError::from)
     }
 
+    /// Flushes this open file or directory to stable storage. With `data_only`, metadata not
+    /// needed to read the data back may be left unflushed.
+    pub fn sync(&self, data_only: bool) -> Result<(), SyncError> {
+        self.broker
+            .sync_file(self.handle, data_only)?
+            .map_err(SyncError::from)
+    }
+
     /// Attempts to change the advisory whole-file lock shared by every reference to this open
     /// description, failing with [`LockError::WouldBlock`] on contention.
     pub fn try_lock(&self, operation: FileLockOperation) -> Result<(), LockError> {
@@ -930,6 +938,12 @@ impl From<BrokerControlError> for TruncateError {
     }
 }
 
+impl From<BrokerControlError> for SyncError {
+    fn from(error: BrokerControlError) -> Self {
+        broker_fd_error(error, Self::ClosedFd, Self::PathOnly, Self::Io)
+    }
+}
+
 impl From<BrokerControlError> for SharedObjectError {
     fn from(error: BrokerControlError) -> Self {
         broker_fd_error(error, Self::ClosedFd, Self::NotForReading, Self::Io)
@@ -1090,6 +1104,16 @@ impl From<FileError> for TruncateError {
             FileError::IsTerminalDevice => Self::IsTerminalDevice,
             FileError::Busy => Self::Busy,
             FileError::NoSpace => Self::NoSpace,
+            _ => Self::Io,
+        }
+    }
+}
+
+impl From<FileError> for SyncError {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::PathOnly => Self::PathOnly,
+            FileError::NotSupported => Self::NotSupported,
             _ => Self::Io,
         }
     }

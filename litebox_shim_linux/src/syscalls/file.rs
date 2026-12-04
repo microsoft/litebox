@@ -968,6 +968,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
         )
     }
 
+    /// Handle syscalls `fsync` and `fdatasync`.
+    ///
+    /// Like Linux, objects with no backing storage fail with `EINVAL`, and `O_PATH` descriptors
+    /// fail with `EBADF`.
+    pub(crate) fn sys_fsync(&self, fd: i32, data_only: bool) -> Result<(), Errno> {
+        let Some(fd) = self.fd(fd)?.into_typed() else {
+            // Broker-only descriptors are eventfds and timerfds.
+            return Err(Errno::EINVAL);
+        };
+        let file = fd.file_only(Errno::EINVAL)?;
+        self.global.with_file(file, |file| {
+            file.file().sync(data_only).map_err(Errno::from)
+        })
+    }
+
     /// Handle syscall `mknodat` — create a filesystem node.
     pub(crate) fn sys_mknodat(
         &self,

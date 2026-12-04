@@ -541,6 +541,17 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// Flushes an open file's or directory's modified state to stable storage.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SyncFileRequest {
+        /// Broker-owned file or directory handle.
+        pub handle: ObjectHandle,
+        /// Whether only the data, and the metadata needed to retrieve it, must be flushed.
+        pub data_only: bool,
+    }
+}
+
+wire_struct! {
     /// Requests the host shared object holding an open regular file's contents, so that the caller
     /// can map it as a `MAP_SHARED` file mapping.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

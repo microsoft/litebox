@@ -17,8 +17,9 @@ use crate::fs::{
     OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
     RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetFileTimes,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest,
-    TruncateFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, SyncFileRequest,
+    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, PipeRequest, PipeResponse,
@@ -362,6 +363,10 @@ fn request_codec_round_trips_all_variants() {
             handle,
             length: 4096,
             reset_offset: true,
+        })),
+        BrokerOperation::File(FileRequest::Sync(SyncFileRequest {
+            handle,
+            data_only: true,
         })),
         BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
             handle,
@@ -1442,6 +1447,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::Write(WriteFileResponse { written: 17 })),
         BrokerResult::File(FileResponse::Seek(SeekFileResponse { offset: 19 })),
         BrokerResult::File(FileResponse::Truncate),
+        BrokerResult::File(FileResponse::Sync),
         BrokerResult::File(FileResponse::ReadDirectory(ReadDirectoryResponse {
             length: 23,
             first_index: 28,

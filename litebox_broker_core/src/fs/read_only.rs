@@ -25,7 +25,7 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::shared_storage::SharedFile;
@@ -186,6 +186,10 @@ impl<B: Backend> Backend for ReadOnly<B> {
 
     fn truncate(&self, _h: &FileHandle, _length: usize) -> Result<(), TruncateError> {
         Err(TruncateError::NotForWriting)
+    }
+
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        self.inner.sync(h, data_only)
     }
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
