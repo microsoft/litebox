@@ -34,11 +34,12 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
     HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest, LockFileRequest,
-    MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, OpenFileRequest, OpenFileResponse,
-    PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest, ReadFileResponse,
-    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetTimesFileRequest, SymlinkFileRequest, TerminalControlFileRequest, TruncateFileRequest,
-    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, MoveMountFileRequest,
+    OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
+    ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
+    SeekFileRequest, SeekFileResponse, SetTimesFileRequest, SymlinkFileRequest,
+    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -1061,6 +1062,22 @@ fn handle_file_request<Memory: SharedMemory>(
                     .map_err(RequestFailure::from)?
                 {
                     Ok(()) => FileResponse::Mount,
+                    Err(error) => FileResponse::Failed(error),
+                },
+            )
+        }
+        FileRequest::MoveMount(MoveMountFileRequest {
+            paths,
+            source_path_length,
+            user,
+        }) => {
+            let data = read_shared_buffer(shared_buffers, paths, SHARED_BUFFER_SLOT_SIZE)?;
+            let (source, target) = split_file_paths(&data, source_path_length)?;
+            Ok(
+                match litebox_broker_core::fs::move_mount(process, source, target, user)
+                    .map_err(RequestFailure::from)?
+                {
+                    Ok(()) => FileResponse::MoveMount,
                     Err(error) => FileResponse::Failed(error),
                 },
             )
@@ -3343,6 +3360,27 @@ mod tests {
                     BrokerOperation::File(FileRequest::Mount(MountFileRequest {
                         path,
                         user: ROOT
+                    })),
+                    &shared_buffers,
+                ),
+                BrokerResult::File(expected)
+            );
+        }
+        // Once the mount is the root, `/mount` is gone.
+        shared_buffers
+            .write(SharedBufferSlotIndex(1), b"/mount/")
+            .unwrap();
+        for expected in [
+            FileResponse::MoveMount,
+            FileResponse::Failed(FileError::NoSuchFileOrDirectory),
+        ] {
+            assert_eq!(
+                handle_test_request_with_buffers(
+                    &process,
+                    BrokerOperation::File(FileRequest::MoveMount(MoveMountFileRequest {
+                        paths: single_slot_sequence(1, 7),
+                        source_path_length: 6,
+                        user: ROOT,
                     })),
                     &shared_buffers,
                 ),

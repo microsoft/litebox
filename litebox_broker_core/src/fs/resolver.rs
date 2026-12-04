@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
+use core::sync::atomic::AtomicUsize;
 
 use litebox_broker_protocol::fs::FileLockOperation;
 
@@ -44,6 +45,8 @@ pub struct Resolver<Platform: RawSyncPrimitivesProvider, Backend: super::backend
 {
     backend: Backend,
     flocks: Arc<super::flock::FlockTable<Platform>>,
+    /// Processes whose mount namespace this view is.
+    pub(super) members: AtomicUsize,
     _sync: PhantomData<fn() -> Platform>,
 }
 
@@ -56,6 +59,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Self {
             backend,
             flocks: Arc::new(super::flock::FlockTable::new()),
+            members: AtomicUsize::new(0),
             _sync: PhantomData,
         }
     }
@@ -75,6 +79,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Some(Resolver {
             backend: self.composer()?.copy_mount_view(),
             flocks: Arc::clone(&self.flocks),
+            members: AtomicUsize::new(0),
             _sync: PhantomData,
         })
     }
@@ -286,6 +291,55 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 MountError::Busy => FileError::Busy,
                 MountError::NoSpace => FileError::NoSpace,
             })
+    }
+
+    /// Calls `install` with a new view rooted at the mount whose root the absolute path `source`
+    /// names (see [`Composer::rerooted_view`]) if the absolute path `target` names the root. The
+    /// mount lock is held throughout, so no mount, `mkdir`, `rmdir`, or `rename` in a related view
+    /// interleaves.
+    pub(super) fn with_rerooted_view<'a, T>(
+        &self,
+        context: impl Into<Context<'a>>,
+        source: &str,
+        target: &str,
+        install: impl FnOnce(Resolver<Platform, Composer<Platform>>) -> T,
+    ) -> Result<T, litebox_broker_protocol::fs::FileError> {
+        use super::service::{file_open_error, file_walk_error};
+        use litebox_broker_protocol::fs::FileError;
+
+        let composer = self.composer().ok_or(FileError::NotSupported)?;
+        let context = context.into();
+        if context.acting_user().user != UserInfo::ROOT.user {
+            return Err(FileError::NotOwner);
+        }
+        let _mount_lock = composer.mount_lock.lock();
+        // Walked from the root, so that the routes the handles record identify them.
+        let open = |path: &str| {
+            let (path, walked) = self
+                .resolve_path(&context, None, path, true, false)
+                .map_err(file_walk_error)?;
+            let ResolvedTarget::Dir(dir) = self
+                .resolve_target(&context, &path, walked)
+                .map_err(file_walk_error)?
+            else {
+                return Err(FileError::NotDirectory);
+            };
+            self.backend
+                .open_dir(dir, OFlags::PATH)
+                .map_err(file_open_error)
+        };
+        if !Composer::<Platform>::is_root(&open(target)?) {
+            return Err(FileError::NotSupported);
+        }
+        let backend = composer
+            .rerooted_view(&open(source)?)
+            .ok_or(FileError::InvalidArgument)?;
+        Ok(install(Resolver {
+            backend,
+            flocks: Arc::clone(&self.flocks),
+            members: AtomicUsize::new(0),
+            _sync: PhantomData,
+        }))
     }
 
     /// Resolve `path` from `anchor` (or the root) to normalized components, following symbolic

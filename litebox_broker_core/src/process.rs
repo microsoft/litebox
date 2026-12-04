@@ -20,7 +20,7 @@ use crate::socket::SocketAccount;
 use crate::{BrokerCore, BrokerError, Result};
 use hashbrown::HashMap;
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileOpenFlags, FileStatusFlags, SetStatusFlagsRequest,
+    FileAccessMode, FileError, FileOpenFlags, FileStatusFlags, SetStatusFlagsRequest,
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -544,12 +544,39 @@ impl ObjectEntry {
     }
 }
 
+/// A process's membership of its mount view, which the view counts.
+struct MountMember(Arc<dyn FileService>);
+
+impl MountMember {
+    fn new(fs: Arc<dyn FileService>) -> Self {
+        if let Some(members) = fs.members() {
+            members.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(fs)
+    }
+
+    fn is_alone(&self) -> bool {
+        self.0
+            .members()
+            .is_some_and(|members| members.load(Ordering::Acquire) == 1)
+    }
+}
+
+impl Drop for MountMember {
+    fn drop(&mut self) {
+        if let Some(members) = self.0.members() {
+            members.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 struct BrokerProcessState {
     status: ProcessStatus,
     /// The file service through which this process opens files and resolves paths.
-    /// `create_namespaces` may replace it with a copy that has a private mount view, and
-    /// teardown clears it. Open files keep the service that opened them.
-    fs: Option<Arc<dyn FileService>>,
+    /// `create_namespaces` may replace it with a copy that has a private mount view,
+    /// [`crate::fs::move_mount`] with a view of one of its mounts, and teardown clears
+    /// it. Open files keep the service that opened them.
+    fs: Option<MountMember>,
     /// Final termination status reported by the running process.
     reported_exit_status: Option<ProcessExitStatus>,
     /// Child retained until this process requests startup.
@@ -698,7 +725,7 @@ impl BrokerProcess {
             }),
             state: Mutex::new(BrokerProcessState {
                 status: ProcessStatus::Starting,
-                fs: Some(fs),
+                fs: Some(MountMember::new(fs)),
                 reported_exit_status: None,
                 pending_child_process: None,
                 retirement: ProcessRetirement::Active { abnormal: false },
@@ -832,7 +859,12 @@ impl BrokerProcess {
     }
 
     pub(crate) fn file_service(&self) -> Result<Arc<dyn FileService>> {
-        self.state.lock().fs.clone().ok_or(BrokerError::PeerClosed)
+        self.state
+            .lock()
+            .fs
+            .as_ref()
+            .map(|fs| Arc::clone(&fs.0))
+            .ok_or(BrokerError::PeerClosed)
     }
 
     /// Creates one child of this process and its initial thread, with IDs in
@@ -965,7 +997,7 @@ impl BrokerProcess {
                 && !target_state
                     .fs
                     .as_ref()
-                    .is_some_and(|fs| Arc::ptr_eq(fs, current))
+                    .is_some_and(|fs| Arc::ptr_eq(&fs.0, current))
             {
                 continue;
             }
@@ -992,7 +1024,7 @@ impl BrokerProcess {
             // Leaving the loop releases the locks before the replaced file service drops.
             break fs_copy
                 .take()
-                .and_then(|(_, copy)| target_state.fs.replace(copy));
+                .and_then(|(_, copy)| target_state.fs.replace(MountMember::new(copy)));
         };
         drop(replaced_fs);
         Ok(())
@@ -3221,6 +3253,41 @@ impl BrokerProcess {
             ObjectRights::WAIT | ObjectRights::WRITE,
         )?;
         object::set_status_flags(&object, request.mask, request.flags)
+    }
+
+    /// Replaces `current`, this process's file service, with `view`, and its working directory
+    /// with the new root. Fails with `InvalidArgument` if this process has other threads, which
+    /// could change either meanwhile, and `Busy` if other processes share `current`.
+    pub(crate) fn replace_mount_view(
+        &self,
+        current: &Arc<dyn FileService>,
+        view: Arc<dyn FileService>,
+    ) -> Result<crate::fs::FileResult<()>> {
+        // XXX: The Linux shim keeps the initial thread until the process exits, so a process whose
+        // initial thread exited and that has one other thread counts as multithreaded here.
+        if self.threads.lock().len() > 1 {
+            return Ok(Err(FileError::InvalidArgument));
+        }
+        let view = MountMember::new(view);
+        let (replaced, cwd) = {
+            // A process the host creates with `current` later keeps it unchanged.
+            let mut state = self.state.lock();
+            if !(self.awaits_startup(&state) || self.accepts_operations(&state)) {
+                return Err(BrokerError::PeerClosed);
+            }
+            if !state
+                .fs
+                .as_ref()
+                .is_some_and(|fs| Arc::ptr_eq(&fs.0, current) && fs.is_alone())
+            {
+                return Ok(Err(FileError::Busy));
+            }
+            (state.fs.replace(view), self.fs_state.cwd.lock().take())
+        };
+        // Dropped outside this process's locks, but maybe under the view's mount lock.
+        drop(replaced);
+        drop(cwd);
+        Ok(Ok(()))
     }
 
     pub(crate) fn replace_cwd(&self, dir: crate::fs::File, pending: bool) -> Result<()> {

@@ -1127,19 +1127,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     syscall!(sys_mkdirat(dirfd, path, mode))
                 }),
             SyscallRequest::Mount {
-                source: _,
+                source,
                 target,
                 filesystemtype,
                 mountflags,
                 data,
             } => {
-                // XXX(jayb): tmpfs options (size=, mode=, ...) unsupported; Linux accepts them.
-                if let Some(data) = data
-                    && data.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)? != 0
-                {
-                    log_unsupported!("tmpfs mount options");
-                    return Err(Errno::EINVAL);
-                }
+                // Like Linux, read the options whether or not the operation uses them.
+                let options = match data {
+                    Some(data) => data.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)? != 0,
+                    None => false,
+                };
                 let target = target.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
                 let filesystemtype = filesystemtype
                     .map(|filesystemtype| {
@@ -1150,8 +1148,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             .map_err(|_| Errno::EINVAL)
                     })
                     .transpose()?;
+                // Only a move uses the source, which must then be UTF-8.
+                let source = source
+                    .map(|source| source.to_cstring::<Platform>().ok_or(Errno::EFAULT))
+                    .transpose()?
+                    .and_then(|source| source.into_string().ok());
                 let target = target.to_str().map_err(|_| Errno::EINVAL)?;
-                syscall!(sys_mount(target, filesystemtype.as_deref(), mountflags))
+                syscall!(sys_mount(
+                    source.as_deref(),
+                    target,
+                    filesystemtype.as_deref(),
+                    mountflags,
+                    options
+                ))
             }
             SyscallRequest::Symlinkat {
                 target,

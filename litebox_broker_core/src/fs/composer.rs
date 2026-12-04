@@ -88,27 +88,53 @@ pub struct ComposerBuilder<Platform: RawSyncPrimitivesProvider> {
     _sync: PhantomData<fn() -> Platform>,
 }
 
-/// A mounted backend.
+/// A backend mounted at a path in one or more views.
 struct Mount {
     path: Vec<String>,
+    shared: Arc<MountedBackend>,
+}
+
+/// What all mounts of one backend share, in any view and at any path.
+struct MountedBackend {
     backend: Box<dyn Backend>,
-    /// Mount points on this backend, from any related view. A live one keeps its directory and
-    /// ancestors from being removed or renamed.
+    /// Mount points on this backend, relative to its root, from any related view. A live one
+    /// keeps its directory and ancestors from being removed or renamed.
     points: spin::Mutex<Vec<(Vec<String>, Weak<Mount>)>>,
-    /// Returns a unit of the runtime mount budget when the last view drops this mount; `None`
-    /// for startup mounts.
+    /// Returns a unit of the runtime mount budget when the last view drops this backend's
+    /// mounts; `None` for startup mounts.
     _slot: Option<RuntimeMountSlot>,
 }
 
 impl Mount {
-    fn pin(&self, mount: &Arc<Mount>) {
-        let mut points = self.points.lock();
-        points.retain(|(_, point)| point.strong_count() != 0);
-        points.push((mount.path.clone(), Arc::downgrade(mount)));
+    fn new(path: Vec<String>, backend: Box<dyn Backend>, slot: Option<RuntimeMountSlot>) -> Self {
+        Self {
+            path,
+            shared: Arc::new(MountedBackend {
+                backend,
+                points: spin::Mutex::default(),
+                _slot: slot,
+            }),
+        }
     }
 
+    fn backend(&self) -> &dyn Backend {
+        self.shared.backend.as_ref()
+    }
+
+    fn pin(&self, mount: &Arc<Mount>) {
+        let point = mount.path[self.path.len()..].to_vec();
+        let mut points = self.shared.points.lock();
+        points.retain(|(_, point)| point.strong_count() != 0);
+        points.push((point, Arc::downgrade(mount)));
+    }
+
+    /// Whether a live mount point lies at or below `path`, in this mount's view.
     fn protects(&self, path: &[String]) -> bool {
-        self.points
+        let Some(path) = path.strip_prefix(self.path.as_slice()) else {
+            return false;
+        };
+        self.shared
+            .points
             .lock()
             .iter()
             .any(|(point, mount)| mount.strong_count() != 0 && point.starts_with(path))
@@ -122,7 +148,7 @@ impl Mount {
             .and_then(|suffix| suffix.first())
             .is_some_and(|name| {
                 ProcFs::caller_relative_name(name)
-                    && (&*self.backend as &dyn core::any::Any).is::<ProcFs>()
+                    && (self.backend() as &dyn core::any::Any).is::<ProcFs>()
             })
     }
 }
@@ -193,6 +219,91 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         }
     }
 
+    /// Whether `dir`, opened by a walk from the root, is the root.
+    pub(super) fn is_root(dir: &DirHandle) -> bool {
+        match &dir.get_typed::<Self>().inner {
+            ComposerDirHandleInner::Virtual { path }
+            | ComposerDirHandleInner::Mounted { path, .. } => path.is_empty(),
+        }
+    }
+
+    /// A new view of the mount whose root is `dir`, opened by a walk from the root, and of the
+    /// mounts below it, with that mount at `/`. The mounts share their backends, mount points, and
+    /// budget with this view's, but not their handles (see [`Self::shares_handle`]). `None` unless
+    /// `dir` is the root of a mount other than `/`.
+    pub(super) fn rerooted_view(&self, dir: &DirHandle) -> Option<Self> {
+        let ComposerDirHandleInner::Mounted {
+            path, mount_index, ..
+        } = &dir.get_typed::<Self>().inner
+        else {
+            return None;
+        };
+        let mount = self.initialized_mount(*mount_index);
+        // A walk from the root records the route it takes, which is a mount's path only where
+        // the walk entered that mount, at its root.
+        if path.is_empty() || *path != mount.path {
+            return None;
+        }
+        Some(self.view_below(&mount.path))
+    }
+
+    /// See [`Self::rerooted_view`].
+    fn view_below(&self, root: &[String]) -> Self {
+        let state = self.state.read();
+        let mounts: Vec<Arc<Mount>> = state
+            .mounts
+            .iter()
+            .filter(|mount| mount.path.starts_with(root))
+            .map(|mount| {
+                Arc::new(Mount {
+                    path: mount.path[root.len()..].to_vec(),
+                    shared: Arc::clone(&mount.shared),
+                })
+            })
+            .collect();
+        for mount in &mounts {
+            if let Some(parent) = mounts
+                .iter()
+                .filter(|other| {
+                    other.path.len() < mount.path.len() && mount.path.starts_with(&other.path)
+                })
+                .max_by_key(|other| other.path.len())
+            {
+                parent.pin(mount);
+            }
+        }
+        let mut virtual_dirs: Vec<VirtualDir> = vec![];
+        for mount in &mounts {
+            for len in 0..mount.path.len() {
+                let path = &mount.path[..len];
+                if virtual_dirs.iter().any(|dir| dir.path == path) {
+                    continue;
+                }
+                // The same directory keeps its inode number.
+                let node_info = state
+                    .virtual_dirs
+                    .iter()
+                    .find(|dir| dir.path.strip_prefix(root) == Some(path))
+                    .map_or_else(
+                        || self.resources.virtual_dir_allocator.next(),
+                        |dir| dir.node_info,
+                    );
+                virtual_dirs.push(VirtualDir {
+                    path: path.to_vec(),
+                    node_info,
+                });
+            }
+        }
+        Self {
+            state: RwLock::new(MountState {
+                mounts,
+                virtual_dirs,
+            }),
+            resources: Arc::clone(&self.resources),
+            mount_lock: Arc::clone(&self.mount_lock),
+        }
+    }
+
     /// Whether `handle`, produced by `other`, names the same object in this view, so walks
     /// may start from it here. This holds if both views contain the mount the handle came from
     /// or, for a synthesized directory, if both are related views with the same one at its path.
@@ -243,12 +354,11 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             return Err(MountError::Busy);
         }
         let slot = RuntimeMountSlot::reserve(&self.resources)?;
-        let mount = Mount {
+        let mount = Mount::new(
             path,
-            backend: Box::new(make(self.resources.allocators.next())),
-            points: spin::Mutex::default(),
-            _slot: Some(slot),
-        };
+            Box::new(make(self.resources.allocators.next())),
+            Some(slot),
+        );
         if state.mounts.iter().any(|other| {
             other.has_caller_relative_ancestor(&mount.path)
                 || mount.has_caller_relative_ancestor(&other.path)
@@ -355,12 +465,7 @@ impl<Platform: RawSyncPrimitivesProvider> ComposerBuilder<Platform> {
         for (raw, backend) in self.mounts {
             let path = parse_mount_path(&raw).map_err(|_| BuildError::InvalidMountPath)?;
             paths.push(path.clone());
-            mounts.push(Mount {
-                path,
-                backend,
-                points: spin::Mutex::default(),
-                _slot: None,
-            });
+            mounts.push(Mount::new(path, backend, None));
         }
 
         let sorted_paths = {
@@ -460,7 +565,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     }
 
     fn backend(&self, index: usize) -> &dyn Backend {
-        self.initialized_mount(index).backend.as_ref()
+        self.initialized_mount(index).backend()
     }
 
     /// Namespace location of a directory inside `mount`, used to find mount crossings below it,
@@ -478,7 +583,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         if !self.needs_current_route(mount) {
             return Ok(None);
         }
-        Self::route_from_backend_path(mount, mount.backend.dir_path(caller, dir))
+        Self::route_from_backend_path(mount, mount.backend().dir_path(caller, dir))
     }
 
     fn has_nested_mount(&self, mount: &Mount) -> bool {
@@ -490,6 +595,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     fn needs_current_route(&self, mount: &Mount) -> bool {
         self.has_nested_mount(mount)
             || mount
+                .shared
                 .points
                 .lock()
                 .iter()
@@ -605,7 +711,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     ) -> Result<Option<(usize, ResolvedDir<'_>)>, WalkError> {
         self.initialized_mounts()
             .find(|(_, mount)| mount.path == path)
-            .map(|(index, mount)| mount.backend.root(caller).map(|root| (index, root)))
+            .map(|(index, mount)| mount.backend().root(caller).map(|root| (index, root)))
             .transpose()
     }
 
@@ -989,10 +1095,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 // Take the route and the walk from one snapshot, so a concurrent rename cannot
                 // make them disagree.
                 let (handle, route) = if self.needs_current_route(mount) {
-                    let (handle, name) = mount.backend.walking_dir_with_path(handle)?;
+                    let (handle, name) = mount.backend().walking_dir_with_path(handle)?;
                     (handle, Self::route_from_backend_path(mount, name)?)
                 } else {
-                    (mount.backend.walking_dir_at(handle)?, None)
+                    (mount.backend().walking_dir_at(handle)?, None)
                 };
                 let path = route.unwrap_or_else(|| path.clone());
                 Ok(self.resolved_dir(
@@ -1020,7 +1126,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 ..
             } => {
                 let mount = self.initialized_mount(*mount_index);
-                let Some(suffix) = mount.backend.dir_path(caller, handle)? else {
+                let Some(suffix) = mount.backend().dir_path(caller, handle)? else {
                     return Ok(None);
                 };
                 let mut path = mount.path.clone();
@@ -1052,7 +1158,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 handle,
             } => {
                 let mount = self.initialized_mount(*mount_index);
-                if let Some(parent) = mount.backend.parent_dir(caller, handle)? {
+                if let Some(parent) = mount.backend().parent_dir(caller, handle)? {
                     let named = self.current_route(caller, mount, &parent)?;
                     // Like Linux, `..` onto a covered directory lands on the mount covering it.
                     // Only a route the backend named can identify that directory; an approximated
@@ -1180,7 +1286,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                     .current_route(caller, mount, &handle)
                     .map_err(|_| ReadDirError::Io)?
                     .unwrap_or(path);
-                let entries = mount.backend.list_dir_at(caller, handle)?;
+                let entries = mount.backend().list_dir_at(caller, handle)?;
                 Ok(self.merge_mount_children(entries, &path))
             }
         }
@@ -1863,7 +1969,7 @@ mod tests {
             for _ in 0..128 {
                 original.root(Caller::default()).unwrap();
                 for (_, mount) in composer.initialized_mounts() {
-                    mount.backend.root(Caller::default()).unwrap();
+                    mount.backend().root(Caller::default()).unwrap();
                 }
             }
         });
@@ -1986,6 +2092,112 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_rerooted_view_holds_only_the_mount_and_those_below_it() {
+        let dir = |path| {
+            (
+                path,
+                InitialNode::Directory {
+                    mode: Mode::RWXU,
+                    owner: UserInfo::ROOT,
+                },
+            )
+        };
+        let composer = Composer::<TestPlatform>::builder()
+            .mount("/", |allocator| {
+                InMem::<TestPlatform>::new_initialized([dir("/secret")], allocator)
+            })
+            .mount("/c/rootfs", |allocator| {
+                InMem::<TestPlatform>::new_initialized([dir("/data"), dir("/proc")], allocator)
+            })
+            .build()
+            .unwrap();
+        composer
+            .mount("/c/rootfs/proc", InMem::<TestPlatform>::new)
+            .unwrap();
+        // Mounts are keyed by path, so a later mount at `/c` hides neither `/c/rootfs` nor
+        // `/c/rootfs/proc`, in this view or the new one.
+        composer.mount("/c", InMem::<TestPlatform>::new).unwrap();
+        let open = |view: &Composer<TestPlatform>, components: &[&str]| {
+            let Resolution::Found(ResolvedTarget::Dir(dir)) = view
+                .resolve(
+                    Caller::default(),
+                    view.root(Caller::default()).unwrap(),
+                    components,
+                    &|_| Ok(()),
+                )
+                .unwrap()
+            else {
+                panic!("expected directory");
+            };
+            view.open_dir(dir, OFlags::RDONLY).unwrap()
+        };
+        assert!(Composer::<TestPlatform>::is_root(&open(&composer, &[])));
+        assert!(!Composer::<TestPlatform>::is_root(&open(&composer, &["c"])));
+        let rerooted = |components: &[&str]| composer.rerooted_view(&open(&composer, components));
+        for components in [&[][..], &["c", "rootfs", "data"][..]] {
+            assert!(rerooted(components).is_none(), "{components:?}");
+        }
+        let view = rerooted(&["c", "rootfs"]).unwrap();
+
+        let found = |view: &Composer<TestPlatform>, components: &[&str]| {
+            matches!(
+                view.resolve(
+                    Caller::default(),
+                    view.root(Caller::default()).unwrap(),
+                    components,
+                    &|_| Ok(()),
+                ),
+                Ok(Resolution::Found(_))
+            )
+        };
+        for (components, expected) in [
+            (&["data"][..], true),
+            (&["proc"][..], true),
+            (&["secret"][..], false),
+            (&["c"][..], false),
+        ] {
+            assert_eq!(found(&view, components), expected, "{components:?}");
+        }
+        let mut names: Vec<_> = view
+            .list_dir_at(Caller::default(), open(&view, &[]))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["data", "proc"]);
+        let root = open(&view, &[]);
+        assert!(view.parent_dir(Caller::default(), &root).unwrap().is_none());
+
+        // Handles work only in the view they come from and its copies.
+        let old_root = open(&composer, &["c", "rootfs"]);
+        assert!(!view.shares_handle(&composer, HandleRef::Dir(&old_root)));
+        assert!(!composer.shares_handle(&view, HandleRef::Dir(&root)));
+        assert!(
+            view.copy_mount_view()
+                .shares_handle(&view, HandleRef::Dir(&root))
+        );
+
+        // A mount point in the new view pins its directory in the old one.
+        view.mount("/data", InMem::<TestPlatform>::new).unwrap();
+        let Resolution::Found(ResolvedTarget::Dir(rootfs)) = composer
+            .resolve(
+                Caller::default(),
+                composer.root(Caller::default()).unwrap(),
+                &["c", "rootfs"],
+                &|_| Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!("expected directory");
+        };
+        assert!(matches!(
+            composer.rmdir_at(rootfs, "data"),
+            Err(RmdirError::Busy)
+        ));
     }
 
     #[test]

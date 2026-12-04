@@ -11,11 +11,11 @@ use litebox_broker_protocol::fs::{
     FileLockOperation, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence, FileStatus,
     FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
     LockFileRequest, MAX_FILE_TRANSFER_SIZE, MapFileRequest, MapFileResponse, MkdirFileRequest,
-    MountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
-    RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
-    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
-    try_decode_directory_entries,
+    MountFileRequest, MoveMountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest,
+    SymlinkFileRequest, TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest,
+    WriteFileRequest, try_decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
@@ -570,6 +570,39 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             FileResponse::Mount => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected file mount response: {response:?}"),
+        }
+    }
+
+    /// Moves a mount; see [`MoveMountFileRequest`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the buffer sequence is inconsistent or the broker returns
+    /// a response for another file operation.
+    pub fn move_mount(
+        &self,
+        paths_buffer: SharedBufferSequence,
+        source: &str,
+        target: &str,
+        user: FileUser,
+    ) -> Result<FileOperationResult<()>, Channel::Error> {
+        let length = source
+            .len()
+            .checked_add(target.len())
+            .ok_or(BrokerLocalError::Broker(ErrorCode::ResourceExhausted))?;
+        self.validate_file_buffer(paths_buffer, length, SHARED_BUFFER_SLOT_SIZE)?;
+        let source_path_length = u32::try_from(source.len())
+            .map_err(|_| BrokerLocalError::Broker(ErrorCode::ResourceExhausted))?;
+        self.write_shared_buffer_at(paths_buffer, 0, source.as_bytes());
+        self.write_shared_buffer_at(paths_buffer, source.len(), target.as_bytes());
+        match self.request_file(FileRequest::MoveMount(MoveMountFileRequest {
+            paths: paths_buffer,
+            source_path_length,
+            user,
+        }))? {
+            FileResponse::MoveMount => Ok(Ok(())),
+            FileResponse::Failed(error) => Ok(Err(error)),
+            response => panic!("broker returned unexpected mount move response: {response:?}"),
         }
     }
 

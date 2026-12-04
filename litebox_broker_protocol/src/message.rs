@@ -7,10 +7,10 @@ use crate::fs::{
     ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
     FileStatus, FileStatusFlags, FileUser, HandleFilePathRequest, HandleFileStatusRequest,
     IsTerminalFileRequest, LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest,
-    MountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
-    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    MountFileRequest, MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor,
+    PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest,
+    ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
+    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
     TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
     WriteFileResponse,
 };
@@ -169,6 +169,7 @@ impl BrokerOperation {
                 | FileRequest::Rename(RenameFileRequest { paths: buffer, .. })
                 | FileRequest::Mkdir(MkdirFileRequest { path: buffer, .. })
                 | FileRequest::Mount(MountFileRequest { path: buffer, .. })
+                | FileRequest::MoveMount(MoveMountFileRequest { paths: buffer, .. })
                 | FileRequest::Chdir { path: buffer, .. }
                 | FileRequest::GetCwd { buffer, .. }
                 | FileRequest::Rmdir(RmdirFileRequest { path: buffer, .. })
@@ -1155,6 +1156,8 @@ wire_enum! {
         SetProcessExecutable(ObjectHandle),
         /// Change mode bits on an open object.
         ChmodHandle(ChmodHandleRequest),
+        /// Move a mount; see [`MoveMountFileRequest`].
+        MoveMount(MoveMountFileRequest),
     }
 }
 
@@ -1220,6 +1223,8 @@ wire_enum! {
         SetProcessExecutable,
         /// Open-object mode change completed.
         ChmodHandle,
+        /// Mount moved.
+        MoveMount,
     }
 }
 

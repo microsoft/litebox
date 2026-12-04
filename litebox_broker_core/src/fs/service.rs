@@ -5,6 +5,7 @@
 
 use alloc::{string::String, sync::Arc};
 use core::any::Any;
+use core::sync::atomic::AtomicUsize;
 
 use litebox_broker_protocol::fs::{
     DirectoryReadMode, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
@@ -144,8 +145,8 @@ struct ResolverFile<Platform: RawSyncPrimitivesProvider, Backend: super::backend
 
 mod private {
     use super::{
-        Any, Arc, BrokerError, Context, File, FileAccessMode, FileMode, FileOpenFlags, FileStatus,
-        ServiceResult, String, TerminalEndpoint,
+        Any, Arc, AtomicUsize, BrokerError, Context, File, FileAccessMode, FileMode, FileOpenFlags,
+        FileStatus, ServiceResult, String, TerminalEndpoint,
     };
 
     // `Any` lets an open file find whether the service of the process using it is a view of its own.
@@ -250,6 +251,22 @@ mod private {
 
         fn mount_in_mem(&self, _path: &str, _context: Context<'_>) -> ServiceResult<()> {
             Err(BrokerError::UnsupportedOperation)
+        }
+
+        /// See `Resolver::with_rerooted_view`.
+        fn with_rerooted_view(
+            &self,
+            _source: &str,
+            _target: &str,
+            _context: Context<'_>,
+            _install: &mut dyn FnMut(Arc<dyn super::FileService>) -> ServiceResult<()>,
+        ) -> ServiceResult<()> {
+            Err(BrokerError::UnsupportedOperation)
+        }
+
+        /// The processes whose mount view this is, if counted.
+        fn members(&self) -> Option<&AtomicUsize> {
+            None
         }
 
         fn symlink(
@@ -489,6 +506,23 @@ where
 
     fn mount_in_mem(&self, path: &str, context: Context<'_>) -> ServiceResult<()> {
         Ok(Resolver::mount_in_mem(self, context, path))
+    }
+
+    fn with_rerooted_view(
+        &self,
+        source: &str,
+        target: &str,
+        context: Context<'_>,
+        install: &mut dyn FnMut(Arc<dyn FileService>) -> ServiceResult<()>,
+    ) -> ServiceResult<()> {
+        Resolver::with_rerooted_view(self, context, source, target, |view| {
+            install(Arc::new(view))
+        })
+        .unwrap_or_else(|error| Ok(Err(error)))
+    }
+
+    fn members(&self) -> Option<&AtomicUsize> {
+        Some(&self.members)
     }
 
     fn symlink(
@@ -1492,6 +1526,39 @@ pub fn mount_in_mem(process: &BrokerProcess, path: &str, user: FileUser) -> Resu
         .mount_in_mem(path, Context::new(user, Caller::new(process)))
 }
 
+/// Moves the mount whose root the absolute path `source` names to the absolute path `target`, as
+/// Linux's `mount(source, target, NULL, MS_MOVE, NULL)`. Only a move onto the root is supported,
+/// for the caller only: it gets a view of that mount and the mounts below it, and the new root as
+/// its working directory.
+///
+/// In Linux, the moved mount only covers the old root, which stays each process's root until it
+/// calls `chroot(".")`, and reachable until `pivot_root` and an unmount remove it. Here, a process's
+/// root is its view's, so the old root is gone at once.
+///
+/// Fails with `NotOwner` unless `user` is root, `NotSupported` unless `target` names the root,
+/// `InvalidArgument` unless `source` names the root of a mount other than `/` or if the caller
+/// has other threads, and `Busy` if other processes share the caller's view.
+pub fn move_mount(
+    process: &BrokerProcess,
+    source: &str,
+    target: &str,
+    user: FileUser,
+) -> Result<FileResult<()>> {
+    process.require_object_rights(ObjectRights::WRITE)?;
+    for path in [source, target] {
+        if let Err(error) = validate_path(PathAnchor::None, path) {
+            return Ok(Err(error));
+        }
+    }
+    let fs = process.file_service()?;
+    fs.with_rerooted_view(
+        source,
+        target,
+        Context::new(user, Caller::new(process)),
+        &mut |view| process.replace_mount_view(&fs, view),
+    )
+}
+
 /// Creates a symbolic link storing `target` without resolving it, resolving a relative
 /// `linkpath` from `directory`. `directory` must be given exactly when `linkpath` is relative.
 pub fn symlink(
@@ -1652,7 +1719,7 @@ fn file_path_error(error: PathError) -> FileError {
     }
 }
 
-fn file_open_error(error: OpenError) -> FileError {
+pub(super) fn file_open_error(error: OpenError) -> FileError {
     match error {
         OpenError::AccessNotAllowed => FileError::AccessNotAllowed,
         OpenError::NoWritePerms => FileError::NoWritePermissions,
@@ -2302,6 +2369,117 @@ mod tests {
         assert_eq!(
             path_status(&owner, None, "/x", user, true),
             Ok(Err(FileError::NoSuchFileOrDirectory))
+        );
+    }
+
+    #[test]
+    fn a_mount_moved_onto_the_root_is_all_its_mover_sees() {
+        let fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(
+            crate::fs::composer::Composer::<TestPlatform>::builder()
+                .mount("/", InMem::<TestPlatform>::new)
+                .build()
+                .unwrap(),
+        ));
+        let (broker, owner, _, sink) = broker_with_root_anchor(Arc::clone(&fs));
+        let user = FileUser::ROOT;
+        for path in ["/c", "/c/inner"] {
+            assert_eq!(mkdir(&owner, None, path, user, FileMode::RWXU), Ok(Ok(())));
+            assert_eq!(mount_in_mem(&owner, path, user), Ok(Ok(())));
+        }
+        assert_eq!(
+            mkdir(&owner, None, "/c/plain", user, FileMode::RWXU),
+            Ok(Ok(()))
+        );
+        let move_to_root = move_mount;
+        let _sharer = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        assert_eq!(
+            move_to_root(&owner, "/c", "/", user),
+            Ok(Err(FileError::Busy)),
+            "another process shares the mount namespace"
+        );
+
+        let alone = || {
+            broker
+                .core
+                .create_process(
+                    CallerCredential::Unauthenticated,
+                    &broker.pid_namespace,
+                    &fs.copy_mount_view().unwrap(),
+                    &broker.job,
+                    broker.host_names.clone(),
+                    None,
+                )
+                .unwrap()
+        };
+        let threaded = alone();
+        for _ in 0..2 {
+            threaded.create_thread().unwrap();
+        }
+        assert_eq!(
+            move_to_root(&threaded, "/c", "/", user),
+            Ok(Err(FileError::InvalidArgument)),
+            "another thread could change the mount namespace meanwhile"
+        );
+
+        let mover = alone();
+        let old_root = open(
+            &mover,
+            None,
+            "/",
+            user,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::PATH,
+            FileMode::default(),
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            chdir(&mover, None, PathAnchor::None, "/c/inner", user),
+            Ok(Ok(()))
+        );
+        let other = FileUser {
+            user: 1000,
+            group: 1000,
+        };
+        for (source, target, user, error) in [
+            ("/c", "/", other, FileError::NotOwner),
+            ("/c", "/c/inner", user, FileError::NotSupported),
+            ("/c", "/missing", user, FileError::NoSuchFileOrDirectory),
+            ("/c/missing", "/", user, FileError::NoSuchFileOrDirectory),
+            ("/", "/", user, FileError::InvalidArgument),
+            ("/c/plain", "/", user, FileError::InvalidArgument),
+            ("c", "/", user, FileError::InvalidPathname),
+        ] {
+            assert_eq!(
+                move_to_root(&mover, source, target, user),
+                Ok(Err(error)),
+                "{source} onto {target}"
+            );
+        }
+        // The endpoints are the directories the paths resolve to.
+        assert_eq!(
+            move_to_root(&mover, "/c/inner/..", "/c/inner/../..", user),
+            Ok(Ok(()))
+        );
+
+        assert_eq!(getcwd(&mover, None), Ok(Ok("/".into())));
+        let status = |path| path_status(&mover, None, path, user, true).map(|r| r.map(|_| ()));
+        assert_eq!(status("/inner"), Ok(Ok(())));
+        assert_eq!(status("/c"), Ok(Err(FileError::NoSuchFileOrDirectory)));
+        assert_eq!(status("/.."), Ok(Ok(())));
+        assert_eq!(status("/../inner"), Ok(Ok(())));
+        assert_eq!(
+            path_status(&mover, Some(old_root), "c", user, true).map(|r| r.map(|_| ())),
+            Err(BrokerError::InvalidRights),
+            "a handle from the old root names nothing in the new one"
+        );
+        assert_eq!(
+            path_status(&owner, None, "/c/inner", user, true).map(|r| r.map(|_| ())),
+            Ok(Ok(())),
+            "other mount namespaces are unchanged"
         );
     }
 
