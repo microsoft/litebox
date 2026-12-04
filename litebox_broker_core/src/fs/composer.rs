@@ -706,6 +706,13 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         Self::route_from_backend_path(mount, mount.backend().dir_path(caller, dir))
     }
 
+    /// Whether a mount nested in `mount` is above `route`, or, if `at`, at it: the directory
+    /// `route` names in `mount` is no longer reachable by it, so it places no mount.
+    fn covered(&self, mount: &Mount, route: &[String], at: bool) -> bool {
+        (self.nested_mounts(mount))
+            .any(|other| route.starts_with(&other.path) && (at || other.path.len() < route.len()))
+    }
+
     fn has_nested_mount(&self, mount: &Mount) -> bool {
         self.nested_mounts(mount).next().is_some()
     }
@@ -744,7 +751,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         let mut route = mount.path.clone();
         match backend_path {
             Ok(Some(path)) => route.extend(path),
-            // XXX: A backend that can't name the directory (e.g., FUSE) leaves a recorded route
+            // XXX: A backend that can't name the directory (e.g., 9P) leaves a recorded route
             // that a rename may have made stale, so a mount point or pin below it can be missed;
             // fixing this needs dentry-keyed mounts (see `mount`).
             Ok(None) => return Ok(None),
@@ -1253,10 +1260,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 // A later mount may cover this path, making it unreachable by name (e.g., a handle
                 // to /mnt/data/dir after /mnt/data becomes a mount point). Report no name, so callers
                 // fall back to the recorded name instead of treating the directory as removed.
-                if self
-                    .nested_mounts(mount)
-                    .any(|other| path.starts_with(&other.path))
-                {
+                if self.covered(mount, &path, true) {
                     return Ok(None);
                 }
                 Ok(Some(path))
@@ -1278,7 +1282,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
             } => {
                 let mount = self.initialized_mount(*mount_index);
                 if let Some(parent) = mount.backend().parent_dir(caller, handle)? {
-                    let named = self.current_route(caller, mount, &parent)?;
+                    let named = (self.current_route(caller, mount, &parent)?)
+                        .filter(|route| !self.covered(mount, route, false));
                     // Like Linux, `..` onto a covered directory lands on the mount covering it.
                     // Only a route the backend named can identify that directory; an approximated
                     // one may be stale.
