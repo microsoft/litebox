@@ -5,11 +5,15 @@
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64::Sigcontext;
+#[cfg(target_arch = "riscv64")]
+use riscv64::Sigcontext;
 #[cfg(target_arch = "x86_64")]
 use x86_64::Sigcontext;
 
@@ -341,8 +345,8 @@ pub struct Ucontext {
     pub sigmask: SigSet,
 }
 
-/// On aarch64, the `uc_sigmask` field comes before `uc_mcontext`.
-#[cfg(target_arch = "aarch64")]
+/// On aarch64 and riscv64, the `uc_sigmask` field comes before `uc_mcontext`.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 #[repr(C)]
 #[derive(Clone, FromBytes, IntoBytes)]
 #[allow(clippy::pub_underscore_fields)]
