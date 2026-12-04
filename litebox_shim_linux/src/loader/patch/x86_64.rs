@@ -19,6 +19,9 @@ pub(super) const RUNTIME_TRAMPOLINE_SIZE: usize =
 /// is populated only when mapped executable, never by `mprotect`.
 pub(super) const PATCH_PRE_PATCHED_ON_MPROTECT_EXEC: bool = false;
 
+/// Pre-patched x86-64 trampolines start with the syscall entry point's slot.
+pub(super) const PRE_PATCHED_CALLBACK_SLOT: bool = true;
+
 /// x86-64 keeps no extra per-file patch state.
 #[derive(Default)]
 pub(super) struct ArchPatchState {}

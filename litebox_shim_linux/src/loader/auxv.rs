@@ -131,6 +131,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
             aux.insert(AuxKey::AT_HWCAP2, hwcaps.hwcap2.trunc());
         }
 
+        // One bit per single-letter extension of RV64GC, which LiteBox itself requires. V stays
+        // hidden: LiteBox saves only the F and D registers across context switches and signals.
+        #[cfg(target_arch = "riscv64")]
+        aux.insert(
+            AuxKey::AT_HWCAP,
+            b"imafdc"
+                .iter()
+                .fold(0, |hwcap, letter| hwcap | 1 << (letter - b'a')),
+        );
+
         aux
     }
 }

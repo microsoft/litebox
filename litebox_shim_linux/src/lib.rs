@@ -765,7 +765,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
         thread.sve_vl_inherit.set(sve_vl_inherit);
         thread.set_forked_init_state(
             registers,
-            vector_state,
+            alloc::boxed::Box::new(vector_state),
             thread_pointer,
             set_child_tid,
             clear_child_tid,
