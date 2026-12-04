@@ -58,7 +58,7 @@ impl ProcessProvider for VmUserland {
     type ProcessError = Status;
 
     /// See the [module](self) docs.
-    unsafe fn fork_process(&self) -> Result<ForkResult<ClonedProcess>, ForkError<Status>> {
+    unsafe fn fork_process() -> Result<ForkResult<ClonedProcess>, ForkError<Status>> {
         // In the order other paths take them: the heap's under either of the
         // others, which are never taken together. The timers' and the heap's
         // are spin locks, but the kernel resumes the caller first (see

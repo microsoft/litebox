@@ -1,188 +1,266 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Host threads that run guest threads, tracked so that a native process clone never copies one
-//! partway through exiting.
+//! Spawned guest workers, tracked through host thread exit for native fork.
 
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-pub(crate) struct GuestThreads {
-    /// Threads whose guard was dropped, some possibly still running.
-    exiting: Mutex<Vec<JoinHandle<()>>>,
+type ExitingWorkers = Arc<Mutex<Vec<JoinHandle<()>>>>;
+
+#[derive(Default)]
+pub(super) struct GuestThreads {
+    exiting: ExitingWorkers,
+    initial_exit: Mutex<()>,
+}
+
+fn join_workers(workers: Vec<JoinHandle<()>>) {
+    for worker in workers {
+        // A thread that panicked has exited all the same.
+        let _ = worker.join();
+    }
 }
 
 impl GuestThreads {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            exiting: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
-        // Every update leaves the list consistent, even one a panic interrupted.
-        self.exiting.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Spawns a host thread running `body`, which must drop its [`ThreadExitGuard`] before it stops
-    /// counting as a guest thread. The guard is dropped anyway if `body` returns or unwinds.
-    pub(crate) fn spawn(
-        self: &Arc<Self>,
+    pub(super) fn spawn(
+        &self,
         body: impl FnOnce(ThreadExitGuard) + Send + 'static,
     ) -> std::io::Result<()> {
         self.spawn_with(std::thread::Builder::new(), body)
     }
 
     fn spawn_with(
-        self: &Arc<Self>,
+        &self,
         builder: std::thread::Builder,
         body: impl FnOnce(ThreadExitGuard) + Send + 'static,
     ) -> std::io::Result<()> {
-        let (handle_tx, handle_rx) = mpsc::sync_channel(1);
-        let threads = Arc::clone(self);
-        let handle = builder.spawn(move || {
-            // The guard is built on the new thread so that a failed spawn does not leave it waiting for a handle.
-            body(ThreadExitGuard {
-                threads,
-                handle: handle_rx,
-            });
-        })?;
-        handle_tx
-            .send(handle)
-            .expect("a guest thread drops its guard only once it has its handle");
+        let finished = self
+            .exiting
+            .lock()
+            .unwrap()
+            .extract_if(.., |worker| worker.is_finished())
+            .collect();
+        // The spawning guest cannot pause for a fork until these joins finish.
+        join_workers(finished);
+        let exiting = Arc::clone(&self.exiting);
+        let (sender, handle) = mpsc::sync_channel(1);
+        let worker = builder.spawn(move || body(ThreadExitGuard { exiting, handle }))?;
+        sender
+            .send(worker)
+            .expect("the exit guard receives its worker handle before dropping");
         Ok(())
     }
 
-    /// Joins every thread whose guard was dropped, including those still running, so that none is
-    /// still exiting.
-    pub(crate) fn join_exiting(&self) {
-        let exiting = core::mem::take(&mut *self.lock());
-        join_all(exiting);
+    pub(super) fn with_initial<T, R>(&self, shim: T, run: impl FnOnce(&T) -> R) -> R {
+        struct Initial<'a, T>(&'a Mutex<()>, Option<T>);
+        impl<T> Drop for Initial<'_, T> {
+            fn drop(&mut self) {
+                let _exit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(self.1.take());
+            }
+        }
+        let initial = Initial(&self.initial_exit, Some(shim));
+        run(initial.1.as_ref().unwrap())
+    }
+
+    pub(super) fn join_exiting(&self) {
+        drop(
+            self.initial_exit
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let exiting = std::mem::take(&mut *self.exiting.lock().unwrap());
+        join_workers(exiting);
     }
 }
 
-/// Marks the end of a guest thread on its host thread.
-pub(crate) struct ThreadExitGuard {
-    threads: Arc<GuestThreads>,
+pub(super) struct ThreadExitGuard {
+    exiting: ExitingWorkers,
     handle: Receiver<JoinHandle<()>>,
+}
+
+impl ThreadExitGuard {
+    pub(super) fn with_shim<T>(self, shim: T, run: impl FnOnce(&T)) {
+        // Dropping the shim stops counting this guest thread, which lets a native fork proceed, so
+        // the exit guard must be dropped first for that fork to wait for the rest of the thread's exit.
+        // Declared after the shim, the guard is also dropped first if the thread unwinds.
+        let _exit_guard = self;
+        run(&shim);
+    }
 }
 
 impl Drop for ThreadExitGuard {
     fn drop(&mut self) {
-        let handle = self
+        let worker = self
             .handle
             .recv()
-            .expect("the spawner sends a guest thread its handle");
-        let finished = {
-            let mut exiting = self.threads.lock();
-            let finished = exiting.extract_if(.., |t| t.is_finished()).collect();
-            exiting.push(handle);
-            finished
-        };
-        join_all(finished);
-    }
-}
-
-fn join_all(threads: Vec<JoinHandle<()>>) {
-    for thread in threads {
-        // A thread that panicked has exited all the same.
-        let _ = thread.join();
+            .expect("the spawner sends the worker handle");
+        self.exiting.lock().unwrap().push(worker);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::Sender;
     use std::time::Duration;
 
-    /// Yields until `condition` holds of the exiting threads.
-    fn wait_for(threads: &GuestThreads, condition: impl Fn(&[JoinHandle<()>]) -> bool) {
-        while !condition(&threads.lock()) {
-            std::thread::yield_now();
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
+    struct Teardown(Sender<()>, Receiver<()>, Sender<()>);
+    impl Drop for Teardown {
+        fn drop(&mut self) {
+            if self.0.send(()).is_ok() && self.1.recv_timeout(WATCHDOG).is_ok() {
+                let _ = self.2.send(());
+            }
         }
     }
 
     #[test]
-    fn join_exiting_waits_only_for_exiting_threads() {
-        let threads = GuestThreads::new();
-        let (running_tx, running_rx) = mpsc::channel::<()>();
-        let (release_running, running_released) = mpsc::channel::<()>();
-        threads
-            .spawn(move |_exit_guard| {
-                running_tx.send(()).unwrap();
-                running_released.recv().unwrap();
-            })
-            .unwrap();
-        running_rx.recv().unwrap();
-        // A thread that has not dropped its guard, as one paused for the fork, does not hold it up.
+    fn publishes_before_shim_drop() {
+        struct Shim(ExitingWorkers, Sender<bool>);
+        impl Drop for Shim {
+            fn drop(&mut self) {
+                let id = std::thread::current().id();
+                self.1
+                    .send(
+                        self.0
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .any(|worker| worker.thread().id() == id),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let threads = GuestThreads::default();
+        for unwind in [false, true] {
+            let (published, outcome) = mpsc::channel();
+            let shim = Shim(Arc::clone(&threads.exiting), published);
+            threads
+                .spawn(move |guard| guard.with_shim(shim, |_| assert!(!unwind, "unwind guest")))
+                .unwrap();
+            assert!(outcome.recv_timeout(WATCHDOG).unwrap());
+        }
         threads.join_exiting();
-
-        let (exiting_tx, exiting_rx) = mpsc::channel::<()>();
-        let (release_exiting, exiting_released) = mpsc::channel::<()>();
-        let captured = Arc::new(());
-        threads
-            .spawn({
-                let captured = Arc::clone(&captured);
-                move |exit_guard| {
-                    drop(exit_guard);
-                    exiting_tx.send(()).unwrap();
-                    exiting_released.recv().unwrap();
-                    drop(captured);
-                }
-            })
-            .unwrap();
-        exiting_rx.recv().unwrap();
-        let (joined_tx, joined_rx) = mpsc::channel::<()>();
-        let joiner = {
-            let threads = Arc::clone(&threads);
-            std::thread::spawn(move || {
-                threads.join_exiting();
-                joined_tx.send(()).unwrap();
-            })
-        };
-        // Once the joiner has taken the exiting thread's handle, it must stay in the join.
-        wait_for(&threads, <[_]>::is_empty);
-        assert_eq!(
-            joined_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
-
-        release_exiting.send(()).unwrap();
-        joined_rx.recv().unwrap();
-        joiner.join().unwrap();
-        assert_eq!(Arc::strong_count(&captured), 1);
-
-        release_running.send(()).unwrap();
     }
 
     #[test]
-    fn dropping_guard_joins_finished_threads() {
-        let threads = GuestThreads::new();
+    fn joins_through_tls_teardown_before_fork_and_spawn() {
+        for before_spawn in [false, true] {
+            check_tls_teardown(before_spawn);
+        }
+    }
+
+    fn check_tls_teardown(before_spawn: bool) {
+        unsafe extern "C" fn finish(value: *mut libc::c_void) {
+            // SAFETY: Each worker transfers exactly one Box<Teardown> to this key.
+            drop(unsafe { Box::from_raw(value.cast::<Teardown>()) });
+        }
+        let mut key = 0;
+        // SAFETY: The output is writable and the destructor accepts this key's values.
+        assert_eq!(
+            unsafe { libc::pthread_key_create(&raw mut key, Some(finish)) },
+            0
+        );
+        let threads = Arc::new(GuestThreads::default());
+        let (entered, entering) = mpsc::channel();
+        let (finished, finishing) = mpsc::channel();
+        let mut releases = Vec::new();
+        let mut starts = Vec::new();
+        for _ in 0..3 {
+            let (start, go) = mpsc::channel();
+            starts.push(start);
+            let (release, wait) = mpsc::channel();
+            releases.push(release);
+            let teardown = Box::new(Teardown(entered.clone(), wait, finished.clone()));
+            threads
+                .spawn(move |_guard| {
+                    go.recv_timeout(WATCHDOG).unwrap();
+                    // SAFETY: The key is live until all workers are joined. Its destructor
+                    // takes ownership of the box when this worker exits.
+                    assert_eq!(
+                        unsafe { libc::pthread_setspecific(key, Box::into_raw(teardown).cast()) },
+                        0
+                    );
+                })
+                .unwrap();
+        }
+        for start in starts {
+            start.send(()).unwrap();
+        }
+        for _ in &releases {
+            entering.recv_timeout(WATCHDOG).unwrap();
+        }
+        let (ready, waiting) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let registry = Arc::clone(&threads);
+        std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            if before_spawn {
+                registry
+                    .spawn(move |_guard| done.send(finishing.try_iter().count()).unwrap())
+                    .unwrap();
+            } else {
+                registry.join_exiting();
+                done.send(finishing.try_iter().count()).unwrap();
+            }
+        });
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        assert_eq!(result.recv_timeout(WATCHDOG).unwrap(), 3);
+        // SAFETY: All workers have completed their TLS destructors and no longer use the key.
+        assert_eq!(unsafe { libc::pthread_key_delete(key) }, 0);
+    }
+
+    #[test]
+    fn waits_for_initial_teardown_not_running_workers() {
+        let threads = Arc::new(GuestThreads::default());
+        let (release_worker, worker) = mpsc::channel();
         threads
-            .spawn(|_exit_guard| panic!("a guest thread's body unwinds without dropping its guard"))
+            .spawn(move |_guard| worker.recv_timeout(WATCHDOG).unwrap())
             .unwrap();
-        // The guard is dropped even though its body unwinds.
-        wait_for(&threads, |exiting| {
-            exiting.len() == 1 && exiting[0].is_finished()
+        let (entered, entering) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let (finished, finishing) = mpsc::channel();
+        let initial = Arc::clone(&threads);
+        std::thread::spawn(move || initial.with_initial(Teardown(entered, wait, finished), |_| {}));
+        entering.recv_timeout(WATCHDOG).unwrap();
+        assert!(threads.initial_exit.try_lock().is_err());
+        let (ready, waiting) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            threads.join_exiting();
+            done.send(finishing.try_recv()).unwrap();
         });
-        let first = threads.lock()[0].thread().id();
-
-        threads.spawn(drop).unwrap();
-        // The second thread joins the first as it drops its guard.
-        wait_for(&threads, |exiting| {
-            exiting.len() == 1 && exiting[0].thread().id() != first
-        });
-
-        threads.join_exiting();
-        assert!(threads.lock().is_empty());
+        waiting.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(
+            result.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(()).unwrap();
+        result.recv_timeout(WATCHDOG).unwrap().unwrap();
+        release_worker.send(()).unwrap();
     }
 
     #[test]
     fn failed_spawn_returns_error() {
-        let threads = GuestThreads::new();
-        let unmappable_stack = std::thread::Builder::new().stack_size(1 << 60);
-        assert!(threads.spawn_with(unmappable_stack, drop).is_err());
-        assert!(threads.lock().is_empty());
+        let (sent, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let threads = GuestThreads::default();
+            let unmappable_stack = std::thread::Builder::new().stack_size(1 << 60);
+            sent.send(threads.spawn_with(unmappable_stack, drop))
+                .unwrap();
+        });
+        assert!(result.recv_timeout(WATCHDOG).unwrap().is_err());
     }
 }

@@ -476,12 +476,12 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
         make_runner: impl FnOnce(Arc<MemoryManager<Platform>>) -> Runner,
     ) -> Self
     where
-        Platform: litebox::platform::ProcessProvider + Sync + 'static,
+        Platform: litebox::platform::ProcessProvider + 'static,
         Runner: syscalls::process::ForkRunner<Platform>,
     {
         let runner = make_runner(Arc::clone(&self.memory_manager));
         // SAFETY: The caller guarantees the runner's clone-safety contract.
-        let launcher = unsafe { ForkLauncher::new(self.platform, runner) };
+        let launcher = unsafe { ForkLauncher::new::<Platform>(runner) };
         self.with_fork_launcher(launcher)
     }
 

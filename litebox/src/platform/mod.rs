@@ -61,6 +61,10 @@ pub trait ThreadProvider: RawPointerProvider {
         >,
     ) -> Result<(), Self::ThreadSpawnError>;
 
+    /// Waits for exited guests' host teardown that must finish before cloning the process.
+    /// Does not wait for running guests, which the caller keeps paused.
+    fn wait_for_thread_teardown(&self) {}
+
     /// Returns a handle to the current thread, which can be used to interrupt
     /// it later.
     ///
@@ -155,9 +159,8 @@ pub trait ProcessProvider {
     /// Implementations hold the guard from [`crate::sync::hold_for_fork`] across the clone
     /// itself, taking it after any tracked locks of their own and dropping it before taking or
     /// releasing a tracked lock again.
-    unsafe fn fork_process(
-        &self,
-    ) -> Result<ForkResult<Self::ProcessHandle>, ForkError<Self::ProcessError>> {
+    unsafe fn fork_process()
+    -> Result<ForkResult<Self::ProcessHandle>, ForkError<Self::ProcessError>> {
         Err(ForkError::Unsupported)
     }
 

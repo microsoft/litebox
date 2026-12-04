@@ -22,13 +22,9 @@ impl ProcessProvider for crate::LinuxUserland {
     type ProcessHandle = ClonedProcess;
     type ProcessError = Error;
 
-    unsafe fn fork_process(
-        &self,
-    ) -> core::result::Result<ProviderForkResult<ClonedProcess>, ForkError<Error>> {
-        // The caller paused the other guest threads, so none starts exiting until the clone.
-        self.guest_threads.join_exiting();
-        // SAFETY: The caller guarantees quiescence and a clone-safe child bootstrap, and no host
-        // thread of an exited guest thread remains to hold a lock the clone would copy.
+    unsafe fn fork_process()
+    -> core::result::Result<ProviderForkResult<ClonedProcess>, ForkError<Error>> {
+        // SAFETY: The caller guarantees quiescence and a clone-safe child bootstrap.
         match unsafe { fork_process() } {
             Ok(ForkResult::Parent {
                 process_id,
