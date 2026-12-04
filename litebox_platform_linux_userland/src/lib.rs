@@ -39,6 +39,7 @@ extern crate alloc;
 #[cfg_attr(target_arch = "x86_64", path = "x86_64.rs")]
 #[cfg_attr(target_arch = "riscv64", path = "riscv64.rs")]
 mod arch;
+mod guest_threads;
 mod page_mgmt;
 pub mod process;
 pub mod shared_objects;
@@ -84,6 +85,8 @@ pub struct LinuxUserland {
     /// filter forbids, as when the host clock source has no vDSO support. Set on the first failed
     /// read rather than probed up front, so hosts with a usable vDSO pay nothing.
     vdso_clock_needs_syscall: AtomicBool,
+    /// The host threads running this process's guest threads.
+    guest_threads: std::sync::Arc<guest_threads::GuestThreads>,
 }
 
 type BrokerClockReader = Box<dyn Fn() -> Option<(Duration, Duration)> + Send + Sync>;
@@ -125,6 +128,7 @@ impl LinuxUserland {
             shared_objects: std::sync::OnceLock::new(),
             broker_clocks: std::sync::OnceLock::new(),
             vdso_clock_needs_syscall: AtomicBool::new(false),
+            guest_threads: guest_threads::GuestThreads::new(),
         };
         Box::leak(Box::new(platform))
     }
@@ -149,6 +153,7 @@ impl LinuxUserland {
             shared_objects: std::sync::OnceLock::new(),
             broker_clocks: std::sync::OnceLock::new(),
             vdso_clock_needs_syscall: AtomicBool::new(false),
+            guest_threads: guest_threads::GuestThreads::new(),
         }))
     }
 
@@ -840,6 +845,7 @@ fn thread_start(
     >,
     mut ctx: litebox_common_linux::PtRegs,
     vector_state: Box<litebox_common_linux::GuestVectorState>,
+    threads: &guest_threads::GuestThreads,
 ) {
     let shim = init_thread.init();
     run_thread_inner(
@@ -847,6 +853,10 @@ fn thread_start(
         &mut ctx,
         GuestVectorStateMode::Inherited(vector_state),
     );
+    // Dropping the shim stops counting this guest thread, which lets a native fork proceed, so
+    // the thread must retire first for that fork to wait for the rest of its exit.
+    threads.retire_current();
+    drop(shim);
     // TODO: have syscall_callback return if we need to terminate the process.
     // We should return this value to the caller so load_program can return it
     // to the user.
@@ -1016,11 +1026,8 @@ impl litebox::platform::ThreadProvider for LinuxUserland {
         let ctx = ctx.clone();
         let vector_state =
             Box::new(litebox::platform::GuestVectorStateProvider::get_guest_vector_state(self));
-        // TODO: do we need to wait for the handle in the main thread?
-        let _handle = std::thread::Builder::new()
-            .spawn(move || thread_start(init_thread, ctx, vector_state))?;
-
-        Ok(())
+        self.guest_threads
+            .spawn(move |threads| thread_start(init_thread, ctx, vector_state, threads))
     }
 
     fn current_thread(&self) -> Self::ThreadHandle {

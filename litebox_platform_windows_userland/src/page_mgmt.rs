@@ -1438,7 +1438,7 @@ mod tests {
             (private_base as *mut u32).write_volatile(13);
         }
         // SAFETY: The child only accesses inherited mappings and exits without runtime teardown.
-        match unsafe { <Provider as ProcessProvider>::fork_process() }.unwrap() {
+        match unsafe { <Provider as ProcessProvider>::fork_process(platform) }.unwrap() {
             ForkResult::Child => {
                 // Splitting the inherited view requires the inherited section.
                 // SAFETY: The child's copies of the mappings have no other users in the child.

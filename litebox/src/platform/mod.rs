@@ -155,8 +155,9 @@ pub trait ProcessProvider {
     /// Implementations hold the guard from [`crate::sync::hold_for_fork`] across the clone
     /// itself, taking it after any tracked locks of their own and dropping it before taking or
     /// releasing a tracked lock again.
-    unsafe fn fork_process()
-    -> Result<ForkResult<Self::ProcessHandle>, ForkError<Self::ProcessError>> {
+    unsafe fn fork_process(
+        &self,
+    ) -> Result<ForkResult<Self::ProcessHandle>, ForkError<Self::ProcessError>> {
         Err(ForkError::Unsupported)
     }
 

@@ -130,12 +130,12 @@ pub trait ForkRunner<Platform: ProcessProvider>: Send + Sync + 'static {
     unsafe fn run_child(&self, channel: Self::ControlChannel) -> !;
 }
 
-struct RunnerLauncher<Platform, Runner> {
+struct RunnerLauncher<Platform: 'static, Runner> {
+    platform: &'static Platform,
     runner: Runner,
-    _platform: core::marker::PhantomData<fn() -> Platform>,
 }
 
-impl<Platform: ProcessProvider, Runner: ForkRunner<Platform>> StartRunner
+impl<Platform: ProcessProvider + Sync, Runner: ForkRunner<Platform>> StartRunner
     for RunnerLauncher<Platform, Runner>
 {
     unsafe fn start(
@@ -148,7 +148,7 @@ impl<Platform: ProcessProvider, Runner: ForkRunner<Platform>> StartRunner
         // the clone so the child never inherits a lock one of them held mid-update.
         // SAFETY: The caller keeps sibling guest threads paused. ForkLauncher::new guarantees
         // a clone-safe runner whose child bootstrap never returns or unwinds.
-        match unsafe { Platform::fork_process() } {
+        match unsafe { self.platform.fork_process() } {
             Ok(ForkResult::Parent(process)) => {
                 let descriptor = self
                     .runner
@@ -194,7 +194,8 @@ pub struct ForkLauncher {
 }
 
 impl ForkLauncher {
-    /// Creates a launcher using the runner's transport and bootstrap operations.
+    /// Creates a launcher that clones processes with `platform`, using the runner's transport and
+    /// bootstrap operations.
     ///
     /// The parent encodes the child runner's descriptor and resumes a suspended child before the
     /// broker adopts it. The child receives its copy of the control channel and the runner's
@@ -206,14 +207,12 @@ impl ForkLauncher {
     /// [`ForkRunner::run_child`] immediately after [`ProcessProvider::fork_process`], with
     /// only the calling thread present. The bootstrap must rebuild the child's runtime state and
     /// must neither return nor unwind through the copied shim task.
-    pub unsafe fn new<Platform: ProcessProvider + 'static>(
+    pub unsafe fn new<Platform: ProcessProvider + Sync + 'static>(
+        platform: &'static Platform,
         runner: impl ForkRunner<Platform>,
     ) -> Self {
         Self {
-            runner: Box::new(RunnerLauncher::<Platform, _> {
-                runner,
-                _platform: core::marker::PhantomData,
-            }),
+            runner: Box::new(RunnerLauncher { platform, runner }),
         }
     }
 
@@ -6752,7 +6751,7 @@ mod fork_tests {
         type ProcessHandle = MockHandle;
         type ProcessError = ProcessError;
 
-        unsafe fn fork_process() -> Result<ForkResult<MockHandle>, ForkError<ProcessError>> {
+        unsafe fn fork_process(&self) -> Result<ForkResult<MockHandle>, ForkError<ProcessError>> {
             record(Stage::Fork).map_err(ForkError::Failed)?;
             if STATE.with_borrow(|state| state.unsupported) {
                 Err(ForkError::Unsupported)
@@ -6860,7 +6859,7 @@ mod fork_tests {
 
     fn launcher() -> ForkLauncher {
         // SAFETY: The mock platform never creates a child, so the bootstrap cannot run.
-        unsafe { ForkLauncher::new::<MockPlatform>(MockRunner { channel: 456 }) }
+        unsafe { ForkLauncher::new(&MockPlatform, MockRunner { channel: 456 }) }
     }
 
     pub(super) fn failing_launcher(unsupported: bool) -> ForkLauncher {
