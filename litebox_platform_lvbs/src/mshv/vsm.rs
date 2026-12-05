@@ -797,8 +797,12 @@ impl Vtl1Gate for LvbsVtl1Gate {
                 .map_err(|_| VsmError::Vtl0CopyFailed)
         });
         match result {
-            // Set once: keep the first key.
-            Ok(()) | Err(crate::vault::InstallError::AlreadyInstalled) => Ok(()),
+            // Set once: keep the first key. Every installer waits until
+            // SymCrypt is bound to the PRK before reporting success.
+            Ok(()) | Err(crate::vault::InstallError::AlreadyInstalled) => {
+                crate::host::lvbs_impl::init_crypto();
+                Ok(())
+            }
             Err(crate::vault::InstallError::OutOfMemory) => Err(VsmError::OutOfMemory),
             Err(crate::vault::InstallError::Fill(e)) => Err(e),
         }

@@ -35,6 +35,7 @@ fn ratchet_globals() -> Result<()> {
         &[
             ("dev_bench/", 1),
             ("litebox/", 10),
+            ("litebox_crypto/", 14),
             ("litebox_platform_linux_kernel/", 5),
             ("litebox_platform_linux_userland/", 6),
             ("litebox_platform_lvbs/", 25),

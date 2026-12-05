@@ -223,10 +223,11 @@ unsafe fn apply_relocations() {
 /// | 14              | `VTL1_REMAP_PDPT_PAGE`  | PDPT for the high-canonical PML4 entry|
 /// | 15              | `VTL1_REMAP_PDE_PAGE`   | PDE pointing to PTE pages 5–12        |
 /// | 16              | `VTL1_VAULT_START_PAGE` | Vault PRK                             |
-/// | 17–80 (debug)   |                         | Vault stacks (4 slots × 16 pages)     |
-/// | 17–32 (release) |                         | Vault stacks (4 slots × 4 pages)      |
+/// | 17–96 (debug)   |                         | Vault slots (4 × (16 stack + 4 scratch)) |
+/// | 17–48 (release) |                         | Vault slots (4 × (4 stack + 4 scratch))  |
 ///
-/// Stack ranges are for the default 4 slots; the `vault-slots-*` features add
+/// Each slot holds a private stack followed by a private SymCrypt scratch
+/// arena. Ranges are for the default 4 slots; the `vault-slots-*` features add
 /// slots. Vault pages are cleared during boot and excluded from the Phase 2
 /// mapping and allocator; only the vault page tables map them.
 ///

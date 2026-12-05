@@ -9,6 +9,7 @@ description = "HEKI service for LiteBox: VTL0 kernel integrity protection policy
 [dependencies]
 litebox = { path = "../litebox/", version = "0.1.0" }
 litebox_common_lvbs = { path = "../litebox_common_lvbs/", version = "0.1.0" }
+litebox_crypto = { path = "../litebox_crypto/", version = "0.1.0" }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
 log = { version = "0.4", default-features = false }
@@ -23,8 +24,7 @@ thiserror = { version = "2.0.6", default-features = false }
 once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
 elf = { version = "0.8.0", default-features = false }
 cms = { version = "0.2.3", default-features = false, features = ["alloc"] }
-rsa = { version = "0.9.10", default-features = false }
-sha2 = { version = "0.10.9", default-features = false, features = ["oid"] }
+pkcs1 = { version = "0.7.5", default-features = false }
 x509-cert = { version = "0.2.5", default-features = false }
 const-oid = { version = "0.9.6", default-features = false, features = ["db"] }
 authenticode = { version = "0.4.3", default-features = false, features = ["object"] }
@@ -33,3 +33,9 @@ digest = { version = "0.10.7", default-features = false }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# RustCrypto only to generate test keys, certificates, and signatures on demand.
+rsa = { version = "0.9.10", features = ["sha2"] }
+sha2 = { version = "0.10", default-features = false, features = ["oid"] }
+x509-cert = { version = "0.2.5", features = ["builder"] }

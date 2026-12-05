@@ -14,8 +14,13 @@
 //! - Boot reserves the PRK and stack pages outside the normal kernel mapping
 //!   and allocator. Only the vault page tables map them.
 //! - Shim callbacks (KDFs and computations) run on the vault stack, which is
-//!   wiped on exit, derived keys included. Caller-saved GPRs and VTL1 extended
-//!   state (x87/SSE) are overwritten too.
+//!   wiped on exit, derived keys included. SymCrypt scratch memory (key
+//!   objects, temporaries) comes from a per-slot arena, mapped only in the
+//!   vault and wiped on exit like the stack; it never touches the kernel heap.
+//!   SymCrypt's internal randomness (ECDSA nonces, blinding) comes from a
+//!   private DRBG in that arena, not from the global DRBG.
+//!   Caller-saved GPRs and VTL1 extended state (x87/SSE) are overwritten too;
+//!   SymCrypt is restricted to SSE (see `litebox_crypto::init`).
 //! - Entry: IBPB, STIBP, SSBD, RSB stuffing; vault dispatch uses retpolines.
 //!   Exit: `VERW`, L1D flush (best-effort eviction if unavailable), IBPB.
 //!   Retpolines do not replace SRSO microcode; eviction is not a guaranteed flush.
@@ -48,7 +53,8 @@ use crate::host::per_cpu_variables::{
 };
 use crate::mm::MemoryProvider;
 use crate::mshv::vtl1_mem_layout::{
-    VTL1_VAULT_SLOTS, VTL1_VAULT_STACK_PAGES, get_memory_base_address, vault_frame_range,
+    VTL1_VAULT_SCRATCH_PAGES, VTL1_VAULT_SLOTS, VTL1_VAULT_STACK_PAGES, get_memory_base_address,
+    vault_frame_range,
 };
 use crate::{PageTableManager, mm};
 use alloc::boxed::Box;
@@ -86,6 +92,10 @@ const VAULT_STACK_SIZE: usize = VAULT_STACK_PAGES * PAGE_SIZE;
 /// Each slot maps its own stack here. Unmapped guard pages surround it.
 const VAULT_STACK_BOTTOM: u64 = VAULT_BASE + 2 * PAGE_SIZE as u64;
 const VAULT_STACK_TOP: u64 = VAULT_STACK_BOTTOM + VAULT_STACK_SIZE as u64;
+/// SymCrypt scratch arena, above the stack with an unmapped guard page between.
+const VAULT_SCRATCH_PAGES: usize = VTL1_VAULT_SCRATCH_PAGES;
+const VAULT_SCRATCH_SIZE: usize = VAULT_SCRATCH_PAGES * PAGE_SIZE;
+const VAULT_SCRATCH_BOTTOM: u64 = VAULT_STACK_TOP + PAGE_SIZE as u64;
 /// Initial stack pointer: 16-byte aligned, below the dispatch word.
 const VAULT_STACK_ENTRY: u64 = VAULT_STACK_TOP - 16;
 // Dispatch word at the top of the slot's stack: private to the entry and wiped
@@ -214,11 +224,16 @@ fn build_vault<E>(
         .try_reserve_exact(VAULT_SLOTS)
         .map_err(|_| InstallError::OutOfMemory)?;
     for slot in 0..VAULT_SLOTS {
-        let first = prk_frame + 1 + u64::try_from(slot * VAULT_STACK_PAGES).unwrap();
+        let first = prk_frame
+            + 1
+            + u64::try_from(slot * (VAULT_STACK_PAGES + VAULT_SCRATCH_PAGES)).unwrap();
         let stack_frames =
             core::array::from_fn::<_, VAULT_STACK_PAGES, _>(|i| first + u64::try_from(i).unwrap());
-        let page_table =
-            build_page_table(manager, prk_frame, &stack_frames).ok_or(InstallError::OutOfMemory)?;
+        let scratch_frames = core::array::from_fn::<_, VAULT_SCRATCH_PAGES, _>(|i| {
+            first + u64::try_from(VAULT_STACK_PAGES + i).unwrap()
+        });
+        let page_table = build_page_table(manager, prk_frame, &stack_frames, &scratch_frames)
+            .ok_or(InstallError::OutOfMemory)?;
         slots.push(Slot {
             p4: page_table.get_physical_frame().start_address().as_u64(),
             page_table,
@@ -251,11 +266,12 @@ fn build_vault<E>(
     Ok(vault)
 }
 
-/// Shared kernel PML4 entries plus private PRK and stack mappings.
+/// Shared kernel PML4 entries plus private PRK, stack, and scratch mappings.
 fn build_page_table(
     manager: &PageTableManager,
     prk_frame: PhysFrame<Size4KiB>,
     stack_frames: &[PhysFrame<Size4KiB>],
+    scratch_frames: &[PhysFrame<Size4KiB>],
 ) -> Option<mm::PageTable<PAGE_SIZE>> {
     // Safety: allocates a fresh, empty top-level table.
     let pt = unsafe { mm::PageTable::<PAGE_SIZE>::new_top_level() }?;
@@ -268,6 +284,8 @@ fn build_page_table(
         .ok()?;
     pt.map_non_contiguous_phys_frames(stack_frames, VirtAddr::new(VAULT_STACK_BOTTOM), rw)
         .ok()?;
+    pt.map_non_contiguous_phys_frames(scratch_frames, VirtAddr::new(VAULT_SCRATCH_BOTTOM), rw)
+        .ok()?;
     // On failure, dropping `pt` frees private tables, not the reserved frames.
     Some(pt)
 }
@@ -275,7 +293,9 @@ fn build_page_table(
 /// Run `f` with the PRK inside the vault.
 ///
 /// User/vmap memory is unmapped in the vault. `ctx` must be kernel-resident.
-/// `f` must not take locks or re-enter the vault, to avoid deadlock.
+/// `f` must not re-enter the vault or take locks whose holders may wait for
+/// the vault, to avoid deadlock. (SymCrypt's DRBG lock is fine: its holders
+/// never enter the vault.)
 pub(crate) fn with_prk<C>(ctx: &mut C, f: fn(&[u8; PRK_LEN], &mut C)) -> Result<(), NotInstalled> {
     struct Call<'a, C> {
         ctx: &'a mut C,
@@ -532,6 +552,9 @@ pub(crate) fn abort_on_panic(location: Option<&Location<'_>>) {
             "movabs rdi, {stack_bottom}",
             "mov ecx, {stack_qwords}",
             "rep stosq",
+            "movabs rdi, {scratch_bottom}",
+            "mov ecx, {scratch_qwords}",
+            "rep stosq",
             "mov cr3, r13",
             XRSTOR_VTL1_ASM!({user_xsave_area_off}, {xsave_mask_lo_off}, {xsave_mask_hi_off}, {user_xsaved_off}),
             "xor eax, eax",
@@ -556,6 +579,8 @@ pub(crate) fn abort_on_panic(location: Option<&Location<'_>>) {
             double_fault_stack_qwords = const DOUBLE_FAULT_STACK_SIZE / 8,
             stack_bottom = const VAULT_STACK_BOTTOM.cast_signed(),
             stack_qwords = const VAULT_STACK_SIZE / 8,
+            scratch_bottom = const VAULT_SCRATCH_BOTTOM.cast_signed(),
+            scratch_qwords = const VAULT_SCRATCH_SIZE / 8,
             user_xsave_area_off = const PerCpuVariablesAsm::vtl1_user_xsave_area_addr_offset(),
             xsave_mask_lo_off = const PerCpuVariablesAsm::vtl1_xsave_mask_lo_offset(),
             xsave_mask_hi_off = const PerCpuVariablesAsm::vtl1_xsave_mask_hi_offset(),
@@ -592,6 +617,137 @@ fn evict_l1d(buffer: Option<&[u8]>) {
             core::arch::asm!("lfence", options(nostack, preserves_flags));
         }
     }
+}
+
+/// SymCrypt hooks for the vault. Inside a vault window:
+///
+/// - Scratch allocations come from the slot's arena (vault-only mapping,
+///   wiped on exit) instead of the kernel heap, which every kernel context maps.
+/// - SymCrypt's internal randomness (ECDSA nonces, blinding) comes from a
+///   CTR_DRBG whose state lives in the arena, instead of the global DRBG in
+///   the ordinary kernel mapping, whose disclosure would expose nonces.
+///
+/// Outside the vault, both defer to `litebox_crypto`'s defaults.
+pub(crate) const PLATFORM_HOOKS: litebox_crypto::PlatformHooks = litebox_crypto::PlatformHooks {
+    scratch_alloc,
+    scratch_free,
+    random: vault_random,
+};
+
+/// Arena layout: an [`ArenaHeader`] at the bottom, then allocations, each
+/// preceded by an [`ArenaRecord`]. The arena is zero on every vault entry (it
+/// is wiped on exit and cleared at boot), so `top == 0` means empty and
+/// `drbg_ready == 0` means the private DRBG is not instantiated yet.
+#[repr(C)]
+struct ArenaHeader {
+    /// Offset of the end of the most recent allocation.
+    top: usize,
+    drbg_ready: usize,
+    drbg: litebox_crypto::CtrDrbgState,
+}
+
+#[repr(C)]
+struct ArenaRecord {
+    /// `ArenaHeader::top` before this allocation.
+    previous_top: usize,
+    /// Offset of the end of this allocation.
+    end: usize,
+}
+
+const SCRATCH_ALIGN: usize = litebox_crypto::SCRATCH_ALIGN;
+const ARENA_HEADER_SIZE: usize = size_of::<ArenaHeader>().next_multiple_of(SCRATCH_ALIGN);
+const ARENA_RECORD_SIZE: usize = size_of::<ArenaRecord>().next_multiple_of(SCRATCH_ALIGN);
+const _: () =
+    assert!(align_of::<ArenaHeader>() <= PAGE_SIZE && ARENA_HEADER_SIZE < VAULT_SCRATCH_SIZE);
+
+fn in_vault() -> bool {
+    with_per_cpu_variables(|pcv| pcv.pre_vault_cr3.get() != 0)
+}
+
+fn arena_header() -> *mut ArenaHeader {
+    let base: usize = VAULT_SCRATCH_BOTTOM.trunc();
+    base as *mut ArenaHeader
+}
+
+/// Bump allocation; aborts (fatal inside the vault) when the arena is full
+/// rather than falling back to the heap.
+unsafe fn scratch_alloc(size: usize) -> Option<*mut u8> {
+    if !in_vault() {
+        return None;
+    }
+    let base: usize = VAULT_SCRATCH_BOTTOM.trunc();
+    // Safety: inside the vault, the arena is mapped and private to this slot,
+    // which this CPU holds with interrupts disabled.
+    let top = unsafe { &mut (*arena_header()).top };
+    let start = (*top)
+        .max(ARENA_HEADER_SIZE)
+        .next_multiple_of(SCRATCH_ALIGN);
+    let offset = start + ARENA_RECORD_SIZE;
+    let end = offset
+        .checked_add(size)
+        .filter(|&end| end <= VAULT_SCRATCH_SIZE)
+        .unwrap_or_else(|| panic!("vault scratch arena exhausted"));
+    // Safety: `start` is within the arena and aligned for `ArenaRecord`.
+    unsafe {
+        ((base + start) as *mut ArenaRecord).write(ArenaRecord {
+            previous_top: *top,
+            end,
+        });
+    }
+    *top = end;
+    Some((base + offset) as *mut u8)
+}
+
+/// Releases the most recent allocation. SymCrypt frees in LIFO order; anything
+/// else is fatal so a changed allocation pattern cannot leak arena space.
+unsafe fn scratch_free(ptr: *mut u8) -> bool {
+    let base: usize = VAULT_SCRATCH_BOTTOM.trunc();
+    let address = ptr as usize;
+    if !(base + ARENA_HEADER_SIZE..base + VAULT_SCRATCH_SIZE).contains(&address) {
+        return false;
+    }
+    // Safety: `ptr` lies in the arena, so we are inside the vault where it is mapped.
+    let top = unsafe { &mut (*arena_header()).top };
+    // Safety: every arena pointer is preceded by its record.
+    let record = unsafe { ((address - ARENA_RECORD_SIZE) as *const ArenaRecord).read() };
+    assert_eq!(record.end, *top, "vault scratch arena freed out of order");
+    *top = record.previous_top;
+    true
+}
+
+const VAULT_DRBG_LABEL: &[u8] = b"litebox-lvbs-vault-drbg-v1";
+
+/// The vault's private DRBG, instantiated on first use in each vault entry
+/// from fresh RDRAND (256-bit entropy input and 128-bit nonce) with
+/// `label || PRK` as the personalization string, so its output is
+/// unpredictable without both. Its state lives in the arena and is wiped on exit.
+unsafe fn vault_random(buf: &mut [u8]) -> bool {
+    use litebox_crypto::CtrDrbgState;
+    use zeroize::Zeroize as _;
+
+    if !in_vault() {
+        return false;
+    }
+    let header = arena_header();
+    // Safety: inside the vault; the arena header is private to this slot.
+    unsafe {
+        let drbg = &raw mut (*header).drbg;
+        if (*header).drbg_ready == 0 {
+            const ENTROPY_AND_NONCE: usize = 48;
+            let mut seed = [0u8; ENTROPY_AND_NONCE + VAULT_DRBG_LABEL.len() + PRK_LEN];
+            litebox_crypto::entropy(&mut seed[..ENTROPY_AND_NONCE]);
+            seed[ENTROPY_AND_NONCE..][..VAULT_DRBG_LABEL.len()].copy_from_slice(VAULT_DRBG_LABEL);
+            // The PRK page is mapped read-only at `VAULT_PRK_VA` in every slot.
+            seed[ENTROPY_AND_NONCE + VAULT_DRBG_LABEL.len()..]
+                .copy_from_slice(&*(VAULT_PRK_VA as *const [u8; PRK_LEN]));
+            let result = CtrDrbgState::instantiate(drbg, &seed);
+            seed.zeroize();
+            result.expect("vault DRBG instantiation failed");
+            (*header).drbg_ready = 1;
+        }
+        CtrDrbgState::generate(drbg, buf);
+    }
+    true
 }
 
 /// Invoke a shim callback (KDF or computation) through a retpoline.
@@ -704,10 +860,13 @@ unsafe fn trampoline(vault_p4: u64, thunk: unsafe extern "C" fn(*mut u8, *const 
             "mov [rsp], r8",
             "ret",
             "23:",
-            // Wipe the stack.
+            // Wipe the stack and the SymCrypt scratch arena.
             "mov rdi, r15",
             "mov ecx, {stack_qwords}",
             "xor eax, eax",
+            "rep stosq",
+            "movabs rdi, {scratch_bottom}",
+            "mov ecx, {scratch_qwords}",
             "rep stosq",
             // Leave; flushes the vault's non-global TLB entries.
             "mov rsp, r12",
@@ -736,6 +895,8 @@ unsafe fn trampoline(vault_p4: u64, thunk: unsafe extern "C" fn(*mut u8, *const 
             user_xsaved_off = const PerCpuVariablesAsm::vtl1_user_xsaved_offset(),
             verw_sel_off = const PerCpuVariablesAsm::verw_sel_offset(),
             stack_qwords = const VAULT_STACK_SIZE / 8,
+            scratch_bottom = const VAULT_SCRATCH_BOTTOM.cast_signed(),
+            scratch_qwords = const VAULT_SCRATCH_SIZE / 8,
             inout("rdx") vault_p4 => _,
             inout("r8") thunk => _,
             inout("rdi") arg => _,

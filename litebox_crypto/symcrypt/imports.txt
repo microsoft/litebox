@@ -1,0 +1,16 @@
+SymCryptCallbackAcquireMutexFastInproc
+SymCryptCallbackAlloc
+SymCryptCallbackAllocateMutexFastInproc
+SymCryptCallbackFree
+SymCryptCallbackFreeMutexFastInproc
+SymCryptCallbackRandom
+SymCryptCallbackReleaseMutexFastInproc
+__stack_chk_fail
+__stack_chk_guard
+litebox_symcrypt_entropy
+litebox_symcrypt_fatal
+memcmp
+memcpy
+memmove
+memset
+qsort

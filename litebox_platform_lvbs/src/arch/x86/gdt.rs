@@ -3,7 +3,7 @@
 
 //! Global Descriptor Table (GDT) and Task State Segment (TSS)
 
-use crate::host::per_cpu_variables::with_per_cpu_variables;
+use crate::host::per_cpu_variables::{PerCpuVariables, with_per_cpu_variables};
 use alloc::boxed::Box;
 use x86_64::{
     PrivilegeLevel, VirtAddr,
@@ -87,10 +87,15 @@ impl Default for GdtWrapper {
 fn setup_gdt_tss() {
     let double_fault_stack_top = with_per_cpu_variables(|pcv| pcv.asm.get_double_fault_stack_ptr());
     let exception_stack_top = with_per_cpu_variables(|pcv| pcv.asm.get_exception_stack_ptr());
+    let interrupt_stack_top = with_per_cpu_variables(PerCpuVariables::interrupt_stack_top);
 
     let mut tss = Box::new(AlignedTss(TaskStateSegment::new()));
     // TSS.IST1: dedicated stack for double faults
     tss.0.interrupt_stack_table[0] = VirtAddr::new(double_fault_stack_top as u64);
+    // TSS.IST2: interrupts that may arrive in kernel mode and return to it.
+    // Running them on the interrupted stack would overwrite the 128-byte red
+    // zone that SymCrypt's hand-written assembly uses below RSP.
+    tss.0.interrupt_stack_table[1] = VirtAddr::new(interrupt_stack_top);
     // TSS.RSP0: stack loaded by the CPU on Ring 3 -> Ring 0 transition when the IDT
     // entry's IST index is 0. In our setup, all exceptions except for double faults.
     tss.0.privilege_stack_table[0] = VirtAddr::new(exception_stack_top as u64);
