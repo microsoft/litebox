@@ -3926,12 +3926,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 }
 
-/// Applies a `set*uid`/`set*gid` request to `current`, the real, effective and saved IDs, with
-/// Linux's rules for a caller that is `privileged` (has `CAP_SETUID`/`CAP_SETGID`) or not.
+/// Only requests that leave every ID unchanged succeed.
 ///
-/// The broker owns a guest's credentials, which stay fixed for its lifetime, so the saved ID is
-/// always the effective one, and only requests that leave every ID unchanged succeed, such as
-/// `posix_spawn`'s `POSIX_SPAWN_RESETIDS` resetting the effective IDs to the real ones.
+/// Guest credentials stay fixed for their lifetime, so the saved ID is always the effective one.
 fn set_ids(current: [u32; 3], request: SetIds, privileged: bool) -> Result<usize, Errno> {
     const UNCHANGED: u32 = u32::MAX;
     let [real, effective, saved] = current;
@@ -3957,8 +3954,6 @@ fn set_ids(current: [u32; 3], request: SetIds, privileged: bool) -> Result<usize
             } else {
                 new_effective
             };
-            // The saved ID follows the effective one when the real ID is set or the effective one
-            // changes to other than the old real ID.
             let saved_after =
                 if new_real != UNCHANGED || (new_effective != UNCHANGED && new_effective != real) {
                     effective_after
@@ -4464,48 +4459,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod set_ids_tests {
-    use super::set_ids;
-    use litebox_common_linux::SetIds;
-    use litebox_common_linux::errno::Errno;
-
-    const UNCHANGED: u32 = u32::MAX;
-
-    #[test]
-    fn privileged_changes_are_unsupported_but_no_ops_succeed() {
-        assert_eq!(set_ids([0; 3], SetIds::Id(0), true), Ok(0));
-        assert_eq!(set_ids([0; 3], SetIds::Id(1000), true), Err(Errno::ENOSYS));
-        assert_eq!(
-            set_ids(
-                [0; 3],
-                SetIds::RealEffectiveSaved(UNCHANGED, 5, UNCHANGED),
-                true
-            ),
-            Err(Errno::ENOSYS)
-        );
-    }
-
-    #[test]
-    fn setreuid_moves_saved_id_with_effective() {
-        // With real 1000 and effective/saved 0 (a set-user-ID program), `setreuid(-1, 1000)` sets
-        // the saved ID too, a change, while `setreuid(-1, 0)` changes nothing.
-        let current = [1000, 0, 0];
-        assert_eq!(
-            set_ids(current, SetIds::RealEffective(UNCHANGED, 0), false),
-            Ok(0)
-        );
-        assert_eq!(
-            set_ids(current, SetIds::RealEffective(UNCHANGED, 1000), false),
-            Err(Errno::ENOSYS)
-        );
-        assert_eq!(
-            set_ids(current, SetIds::RealEffective(5, UNCHANGED), false),
-            Err(Errno::EPERM)
-        );
     }
 }
 

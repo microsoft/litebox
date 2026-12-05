@@ -1006,7 +1006,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getgroups { .. }
                     | SyscallRequest::Getresuid { .. }
                     | SyscallRequest::Getresgid { .. }
-                    // Only requests that change no ID succeed, such as `POSIX_SPAWN_RESETIDS`.
                     | SyscallRequest::SetUserIds { .. }
                     | SyscallRequest::SetGroupIds { .. }
                     | SyscallRequest::Setpgid { .. }
