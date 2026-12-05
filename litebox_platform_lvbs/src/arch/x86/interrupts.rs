@@ -48,6 +48,13 @@ unsafe extern "C" {
 }
 
 const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+/// IST for vectors that can interrupt kernel code and return to it: they must
+/// not push onto the interrupted stack, where SymCrypt's assembly keeps data
+/// in the red zone below RSP. Vectors that panic in kernel mode, and `#PF`
+/// (which resumes only for user-memory accesses that SymCrypt never makes),
+/// stay on the current stack. In user mode, the stubs copy the frame out of
+/// the IST before anything can re-enable interrupts (`exception_callback`).
+const INTERRUPT_IST_INDEX: u16 = 1;
 
 fn idt() -> &'static InterruptDescriptorTable {
     static IDT_ONCE: Once<InterruptDescriptorTable> = Once::new();
@@ -89,11 +96,14 @@ fn idt() -> &'static InterruptDescriptorTable {
             idt.simd_floating_point
                 .set_handler_addr(VirtAddr::from_ptr(isr_simd_floating_point as *const ()));
             idt.index_mut(HYPERVISOR_CALLBACK_VECTOR)
-                .set_handler_addr(VirtAddr::from_ptr(isr_hyperv_sint as *const ()));
+                .set_handler_addr(VirtAddr::from_ptr(isr_hyperv_sint as *const ()))
+                .set_stack_index(INTERRUPT_IST_INDEX);
             idt.index_mut(STIMER_VECTOR)
-                .set_handler_addr(VirtAddr::from_ptr(isr_stimer as *const ()));
+                .set_handler_addr(VirtAddr::from_ptr(isr_stimer as *const ()))
+                .set_stack_index(INTERRUPT_IST_INDEX);
             idt.index_mut(SPURIOUS_VECTOR)
-                .set_handler_addr(VirtAddr::from_ptr(isr_spurious as *const ()));
+                .set_handler_addr(VirtAddr::from_ptr(isr_spurious as *const ()))
+                .set_stack_index(INTERRUPT_IST_INDEX);
         }
         idt
     })

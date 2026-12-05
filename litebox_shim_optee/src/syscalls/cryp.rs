@@ -4,17 +4,13 @@
 //! Implementation of cryptography related syscalls
 
 use crate::Task;
-use aes::{
-    Aes128, Aes192, Aes256,
-    cipher::{KeyIvInit, StreamCipher, generic_array::GenericArray},
-};
 use alloc::boxed::Box;
-use ctr::Ctr128BE;
 use litebox::platform::RawMutPointer;
 use litebox_common_optee::{
     TeeAlgorithm, TeeAlgorithmClass, TeeCrypStateHandle, TeeObjHandle, TeeObjectInfo,
     TeeObjectType, TeeOperationMode, TeeResult, UteeAttribute,
 };
+use zeroize::Zeroize as _;
 
 use crate::{Cipher, TeeCrypState, TeeObj, UserMutPtr};
 
@@ -189,16 +185,17 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
         if let Some(state_entry) = map.get_mut(&state)
             && let Some(cipher) = state_entry.get_mut_cipher()
         {
-            dst_slice[..src_slice.len()].copy_from_slice(src_slice);
+            let dst = &mut dst_slice[..src_slice.len()];
+            dst.copy_from_slice(src_slice);
             match cipher {
-                Cipher::Aes128Ctr(aes128ctr) => {
-                    aes128ctr.apply_keystream(&mut dst_slice[..src_slice.len()]);
-                }
-                Cipher::Aes192Ctr(aes192ctr) => {
-                    aes192ctr.apply_keystream(&mut dst_slice[..src_slice.len()]);
-                }
-                Cipher::Aes256Ctr(aes256ctr) => {
-                    aes256ctr.apply_keystream(&mut dst_slice[..src_slice.len()]);
+                // SymCrypt computes whole blocks with a 64-bit counter carry;
+                // partial blocks and low-counter wraparound are not supported.
+                Cipher::AesCtr(aes_ctr) => {
+                    if aes_ctr.apply(dst).is_err() {
+                        // Do not leave the unprocessed input behind.
+                        dst.zeroize();
+                        return Err(TeeResult::NotSupported);
+                    }
                 }
             }
             *dst_len = src_slice.len();
@@ -323,24 +320,13 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
 }
 
 fn create_cipher(algo: TeeAlgorithm, key: &[u8], iv: &[u8]) -> Option<Box<Cipher>> {
-    let cipher = match algo {
-        TeeAlgorithm::AesCtr if iv.len() != 16 => None,
-        TeeAlgorithm::AesCtr => match key.len() {
-            16 => Some(Cipher::Aes128Ctr(Ctr128BE::<Aes128>::new(
-                GenericArray::from_slice(key),
-                GenericArray::from_slice(iv),
-            ))),
-            24 => Some(Cipher::Aes192Ctr(Ctr128BE::<Aes192>::new(
-                GenericArray::from_slice(key),
-                GenericArray::from_slice(iv),
-            ))),
-            32 => Some(Cipher::Aes256Ctr(Ctr128BE::<Aes256>::new(
-                GenericArray::from_slice(key),
-                GenericArray::from_slice(iv),
-            ))),
-            _ => None,
-        },
+    match algo {
+        TeeAlgorithm::AesCtr => {
+            let iv: &[u8; 16] = iv.try_into().ok()?;
+            litebox_crypto::AesCtr::new(key, iv)
+                .ok()
+                .map(|cipher| Box::new(Cipher::AesCtr(cipher)))
+        }
         _ => None,
-    };
-    cipher.map(Box::new)
+    }
 }

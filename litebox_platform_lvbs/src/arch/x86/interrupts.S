@@ -16,8 +16,13 @@
  *
  * Stacks (Reference: Intel SDM Vol. 3A, §6.12.1):
  *
- * Unless an IST entry is configured for the vector (i.e., #DF in our case),
- * the CPU selects the stack based on the privilege transition:
+ * Vectors with an IST entry always switch to it: #DF (IST1), and the
+ * interrupts that can arrive in kernel mode and return to it, i.e., STIMER,
+ * the Hyper-V SINT, and spurious (IST2), so they never push onto the
+ * interrupted stack's red zone (used by SymCrypt's assembly). Their user-mode
+ * path copies the frame out in exception_callback with interrupts disabled.
+ * For all other vectors, the CPU selects the stack based on the privilege
+ * transition:
  *
  * - User-mode (CPL change): the CPU loads RSP from TSS.RSP0. We set a
  *   dedicated per-CPU stack for this (gdt.rs). Since RSP0 is always

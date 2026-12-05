@@ -8,7 +8,6 @@ use crate::msg_handler::{ParamOutputs, ShmInfo, TaRequestInfo, client_pta_params
 use crate::{Task, UserConstPtr, UserMutPtr, idk::IdksPta, syscalls::Cleanup};
 use alloc::vec;
 use alloc::vec::Vec;
-use hmac::{Hmac, Mac};
 use litebox::platform::{DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _};
 use litebox::utils::TruncateExt;
 use litebox_common_optee::PAGE_SIZE;
@@ -17,7 +16,6 @@ use litebox_common_optee::{
     TeeOrigin, TeeParamType, TeeResult, TeeUuid, UteeParams,
 };
 use num_enum::TryFromPrimitive;
-use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
 struct SystemPta;
@@ -233,8 +231,6 @@ enum PtaSystemCommandId {
     GetTpmEventLog = PTA_SYSTEM_GET_TPM_EVENT_LOG,
     SuppPluginInvoke = PTA_SYSTEM_SUPP_PLUGIN_INVOKE,
 }
-
-type HmacSha256 = Hmac<Sha256>;
 
 impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     /// Try to mark a non-concurrent PTA as busy, returning a guard that clears
@@ -548,11 +544,9 @@ fn huk_subkey_derive_inner(huk: &[u8], params: KDFParams<'_>) -> Result<(), TeeR
         return Err(TeeResult::BadParameters);
     }
 
-    let mut hmac_bytes = HmacSha256::new_from_slice(huk)
-        .map_err(|_| TeeResult::BadParameters)?
-        .chain_update(params.context)
-        .finalize()
-        .into_bytes();
+    // OP-TEE's `huk_subkey_derive`: HMAC-SHA256(HUK, context), truncated.
+    let mut hmac_bytes =
+        litebox_crypto::hmac_sha256(huk, params.context).map_err(|_| TeeResult::BadParameters)?;
     params.output.copy_from_slice(&hmac_bytes[..subkey_len]);
     hmac_bytes.zeroize();
     Ok(())

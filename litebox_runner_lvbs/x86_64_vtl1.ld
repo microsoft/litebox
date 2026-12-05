@@ -90,6 +90,10 @@ SECTIONS
         *(.gnu.hash*)
         *(.hash)
         *(.note.*)
+        /* Nothing runs constructors; SymCrypt's are stripped when it is
+           packaged and invoked explicitly (`litebox_crypto::init`). */
+        *(.init_array .init_array.* .fini_array .fini_array.*)
+        *(.ctors .ctors.* .dtors .dtors.*)
     }
     .debug :
     {

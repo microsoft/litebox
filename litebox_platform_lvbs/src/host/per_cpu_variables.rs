@@ -24,13 +24,16 @@ use litebox::utils::TruncateExt;
 use litebox_common_lvbs::MAX_CORES;
 use x86_64::VirtAddr;
 
-// Stack sizes plus 4 guard pages fill a buddy block (128 pages debug, 64 release).
+// Stack sizes plus 5 guard pages fill a buddy block (128 pages debug, 64 release).
 pub const DOUBLE_FAULT_STACK_SIZE: usize = 4 * PAGE_SIZE;
 pub const EXCEPTION_STACK_SIZE: usize = 4 * PAGE_SIZE;
+/// IST stack for interrupts that may arrive in kernel mode and return to it
+/// (see `arch::x86::interrupts`). Their handlers are tiny.
+pub const INTERRUPT_STACK_SIZE: usize = PAGE_SIZE;
 #[cfg(debug_assertions)]
-pub const KERNEL_STACK_SIZE: usize = 116 * PAGE_SIZE;
+pub const KERNEL_STACK_SIZE: usize = 114 * PAGE_SIZE;
 #[cfg(not(debug_assertions))]
-pub const KERNEL_STACK_SIZE: usize = 52 * PAGE_SIZE;
+pub const KERNEL_STACK_SIZE: usize = 50 * PAGE_SIZE;
 
 /// Per-CPU VTL1 kernel variables
 #[repr(C, align(4096))]
@@ -89,18 +92,27 @@ struct PerCpuStackArena {
     guard_1: [u8; PAGE_SIZE],
     exception_stack: [u8; EXCEPTION_STACK_SIZE],
     guard_2: [u8; PAGE_SIZE],
-    kernel_stack: [u8; KERNEL_STACK_SIZE],
+    interrupt_stack: [u8; INTERRUPT_STACK_SIZE],
     guard_3: [u8; PAGE_SIZE],
+    kernel_stack: [u8; KERNEL_STACK_SIZE],
+    guard_4: [u8; PAGE_SIZE],
 }
+
+const _: () = assert!(
+    size_of::<PerCpuStackArena>() == if cfg!(debug_assertions) { 128 } else { 64 } * PAGE_SIZE,
+    "per-CPU stacks must fill a buddy block exactly"
+);
 
 const DOUBLE_FAULT_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, double_fault_stack);
 const EXCEPTION_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, exception_stack);
+const INTERRUPT_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, interrupt_stack);
 const KERNEL_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, kernel_stack);
-const STACK_GUARD_OFFSETS: [usize; 4] = [
+const STACK_GUARD_OFFSETS: [usize; 5] = [
     offset_of!(PerCpuStackArena, guard_0),
     offset_of!(PerCpuStackArena, guard_1),
     offset_of!(PerCpuStackArena, guard_2),
     offset_of!(PerCpuStackArena, guard_3),
+    offset_of!(PerCpuStackArena, guard_4),
 ];
 
 /// Address of a leaked raw stack arena.
@@ -155,6 +167,11 @@ impl PerCpuVariables {
 
     pub(crate) fn exception_stack_top(&self) -> u64 {
         (self.stacks.base + EXCEPTION_STACK_OFFSET + EXCEPTION_STACK_SIZE - 1) as u64
+    }
+
+    /// Top of this core's interrupt (IST) stack, 16-byte aligned.
+    pub(crate) fn interrupt_stack_top(&self) -> u64 {
+        ((self.stacks.base + INTERRUPT_STACK_OFFSET + INTERRUPT_STACK_SIZE) as u64) & !0xf
     }
 
     pub(crate) fn hv_vp_assist_page_as_u64(&self) -> u64 {

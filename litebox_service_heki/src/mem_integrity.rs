@@ -21,10 +21,9 @@ use elf::{
 };
 pub(crate) use litebox_common_lvbs::VerificationError;
 use litebox_common_lvbs::{HekiPatch, ModuleSignature, POKE_MAX_OPCODE_SIZE};
+use litebox_crypto::{RsaHash, RsaPublicKey};
 use object::read::pe::PeFile64;
 use rangemap::set::RangeSet;
-use rsa::{RsaPublicKey, pkcs1::DecodeRsaPublicKey, pkcs1v15::Signature, signature::Verifier};
-use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 use x86_64::structures::paging::{PageSize, Size4KiB};
 use x509_cert::{
@@ -377,8 +376,6 @@ pub(crate) fn parse_modinfo(original_elf_data: &[u8]) -> Result<(), KernelElfErr
 /// the signature to it. This function extracts the signature and verifies it using the system certificate which
 /// contains the pubic portion of the build pipeline key. VTL0 does not have access to the private portion.
 ///
-/// Currently, this function is slow because it uses the `sha2` crate with the `force-soft` feature.
-/// We should consider using HW-accelerated SHA-512 in the future (need to save/restore vector registers).
 pub(crate) fn verify_kernel_module_signature(
     signed_module: &[u8],
     certs: &[Certificate],
@@ -405,54 +402,44 @@ pub(crate) fn verify_kernel_module_signature(
             return Err(VerificationError::Unsupported);
         }
     }
-    for cert in certs {
-        let key_info = &cert.tbs_certificate.subject_public_key_info;
-        let Ok(rsa_pubkey) = RsaPublicKey::from_pkcs1_der(key_info.subject_public_key.raw_bytes())
-        else {
-            continue;
-        };
-        let Ok(rsa_verifier) = RsaPkcs1v15Verifier::new(rsa_pubkey, digest_alg) else {
-            continue;
-        };
-        if rsa_verifier.verify(module_data, &signature).is_ok() {
-            return Ok(());
-        }
+    if verify_pkcs1_with_any_cert(certs, digest_alg, module_data, &signature)? {
+        Ok(())
+    } else {
+        Err(VerificationError::AuthenticationFailed)
     }
-    Err(VerificationError::AuthenticationFailed)
 }
 
-// Wrapper for RSA PKCS#1 v1.5 verifier with a specified digest algorithm
-enum RsaPkcs1v15Verifier {
-    RsaSha256(rsa::pkcs1v15::VerifyingKey<Sha256>),
-    RsaSha512(rsa::pkcs1v15::VerifyingKey<Sha512>),
+/// The SymCrypt PKCS#1 v1.5 hash for a CMS digest algorithm, and `data`'s digest.
+fn pkcs1_digest(
+    digest_alg: ObjectIdentifier,
+    data: &[u8],
+) -> Result<(RsaHash, Vec<u8>), VerificationError> {
+    match digest_alg {
+        ID_SHA_256 => Ok((RsaHash::Sha256, litebox_crypto::sha256(data).to_vec())),
+        ID_SHA_512 => Ok((RsaHash::Sha512, litebox_crypto::sha512(data).to_vec())),
+        _ => Err(VerificationError::Unsupported),
+    }
 }
 
-impl RsaPkcs1v15Verifier {
-    fn new(
-        rsa_pubkey: RsaPublicKey,
-        digest_alg: ObjectIdentifier,
-    ) -> Result<Self, VerificationError> {
-        match digest_alg {
-            ID_SHA_256 => Ok(RsaPkcs1v15Verifier::RsaSha256(
-                rsa::pkcs1v15::VerifyingKey::<Sha256>::new(rsa_pubkey),
-            )),
-            ID_SHA_512 => Ok(RsaPkcs1v15Verifier::RsaSha512(
-                rsa::pkcs1v15::VerifyingKey::<Sha512>::new(rsa_pubkey),
-            )),
-            _ => Err(VerificationError::Unsupported),
-        }
-    }
+/// The certificate's RSA public key, if it holds one of at least 2048 bits.
+fn rsa_public_key(cert: &Certificate) -> Option<RsaPublicKey> {
+    let key_info = &cert.tbs_certificate.subject_public_key_info;
+    let key = pkcs1::RsaPublicKey::from_der(key_info.subject_public_key.raw_bytes()).ok()?;
+    RsaPublicKey::from_components(key.modulus.as_bytes(), key.public_exponent.as_bytes()).ok()
+}
 
-    fn verify(&self, data: &[u8], signature: &Signature) -> Result<(), VerificationError> {
-        match self {
-            RsaPkcs1v15Verifier::RsaSha256(verifier) => verifier
-                .verify(data, signature)
-                .map_err(|_| VerificationError::AuthenticationFailed),
-            RsaPkcs1v15Verifier::RsaSha512(verifier) => verifier
-                .verify(data, signature)
-                .map_err(|_| VerificationError::AuthenticationFailed),
-        }
-    }
+/// Whether any certificate's RSA key verifies the PKCS#1 v1.5 `signature` over `data`.
+fn verify_pkcs1_with_any_cert(
+    certs: &[Certificate],
+    digest_alg: ObjectIdentifier,
+    data: &[u8],
+    signature: &[u8],
+) -> Result<bool, VerificationError> {
+    let (hash, digest) = pkcs1_digest(digest_alg, data)?;
+    Ok(certs
+        .iter()
+        .filter_map(rsa_public_key)
+        .any(|key| key.verify_pkcs1(hash, &digest, signature).is_ok()))
 }
 
 /// This function extracts the module data and signature from a signed kernel module.
@@ -495,7 +482,7 @@ fn extract_module_data_and_signature(
 /// along with the digest algorithm and signature algorithm OIDs.
 fn decode_signature(
     signature_der: &[u8],
-) -> Result<(Signature, ObjectIdentifier, ObjectIdentifier), VerificationError> {
+) -> Result<(Vec<u8>, ObjectIdentifier, ObjectIdentifier), VerificationError> {
     let content_info =
         ContentInfo::from_der(signature_der).map_err(|_| VerificationError::InvalidSignature)?;
     let signed_data = SignedData::from_der(
@@ -513,8 +500,7 @@ fn decode_signature(
         .get(0)
         .ok_or(VerificationError::InvalidSignature)?;
 
-    let signature = Signature::try_from(signer_info.signature.as_bytes())
-        .map_err(|_| VerificationError::InvalidSignature)?;
+    let signature = signer_info.signature.as_bytes().to_vec();
     Ok((
         signature,
         signer_info.digest_alg.oid,
@@ -534,8 +520,7 @@ pub(crate) fn verify_kernel_pe_signature(
     // extract the Authenticode signature and its signed attributes from the kernel blob PE
     let authenticode_signature =
         extract_authenticode_signature(kernel_blob).map_err(|_| VerificationError::ParseFailed)?;
-    let signature = Signature::try_from(authenticode_signature.signature())
-        .map_err(|_| VerificationError::InvalidSignature)?;
+    let signature = authenticode_signature.signature();
     let signed_attrs_der = authenticode_signature
         .signer_info()
         .signed_attrs
@@ -552,23 +537,9 @@ pub(crate) fn verify_kernel_pe_signature(
             return Err(VerificationError::Unsupported);
         }
     }
-    let mut signature_verified = false;
-
     // verify the authenticity of the signed attributes using the system certificate
-    for cert in certs {
-        let key_info = &cert.tbs_certificate.subject_public_key_info;
-        let Ok(rsa_pubkey) = RsaPublicKey::from_pkcs1_der(key_info.subject_public_key.raw_bytes())
-        else {
-            continue;
-        };
-        let Ok(rsa_verifier) = RsaPkcs1v15Verifier::new(rsa_pubkey, digest_algorithm_oid) else {
-            continue;
-        };
-        if rsa_verifier.verify(&signed_attrs_der, &signature).is_ok() {
-            signature_verified = true;
-            break;
-        }
-    }
+    let signature_verified =
+        verify_pkcs1_with_any_cert(certs, digest_algorithm_oid, &signed_attrs_der, signature)?;
     // check whether the computed digest matches the one in the Authenticode signature
     let computed_digest = compute_authenticode_digest(kernel_blob, digest_algorithm_oid)?;
     if signature_verified && authenticode_signature.digest() == computed_digest {
@@ -606,27 +577,32 @@ fn compute_authenticode_digest(
 ) -> Result<Vec<u8>, VerificationError> {
     let pe = PeFile64::parse(kernel_blob).map_err(|_| VerificationError::ParseFailed)?;
 
-    if digest_alg == ID_SHA_256 {
-        let mut hasher = AuthenticodeHasher::<Sha256>::default();
-        authenticode_digest(&pe, &mut hasher).map_err(|_| VerificationError::ParseFailed)?;
-        Ok(hasher.hasher.finalize().to_vec())
+    let mut hasher = if digest_alg == ID_SHA_256 {
+        AuthenticodeHasher::Sha256(litebox_crypto::Sha256::new())
     } else if digest_alg == ID_SHA_512 {
-        let mut hasher = AuthenticodeHasher::<Sha512>::default();
-        authenticode_digest(&pe, &mut hasher).map_err(|_| VerificationError::ParseFailed)?;
-        Ok(hasher.hasher.finalize().to_vec())
+        AuthenticodeHasher::Sha512(litebox_crypto::Sha512::new())
     } else {
-        Err(VerificationError::Unsupported)
-    }
+        return Err(VerificationError::Unsupported);
+    };
+    authenticode_digest(&pe, &mut hasher).map_err(|_| VerificationError::ParseFailed)?;
+    Ok(match hasher {
+        AuthenticodeHasher::Sha256(hasher) => hasher.finalize().to_vec(),
+        AuthenticodeHasher::Sha512(hasher) => hasher.finalize().to_vec(),
+    })
 }
 
-#[derive(Default)]
-struct AuthenticodeHasher<T> {
-    hasher: T,
+/// SymCrypt hashing behind the `digest::Update` interface `authenticode` expects.
+enum AuthenticodeHasher {
+    Sha256(litebox_crypto::Sha256),
+    Sha512(litebox_crypto::Sha512),
 }
 
-impl<T: digest::Update> digest::Update for AuthenticodeHasher<T> {
+impl digest::Update for AuthenticodeHasher {
     fn update(&mut self, data: &[u8]) {
-        digest::Update::update(&mut self.hasher, data);
+        match self {
+            Self::Sha256(hasher) => hasher.update(data),
+            Self::Sha512(hasher) => hasher.update(data),
+        }
     }
 }
 
@@ -733,6 +709,157 @@ pub(crate) enum KernelElfError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RustCrypto RNG over `litebox_crypto::entropy`, for test key generation.
+    struct TestRng;
+
+    impl rsa::rand_core::RngCore for TestRng {
+        fn next_u32(&mut self) -> u32 {
+            rsa::rand_core::impls::next_u32_via_fill(self)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            rsa::rand_core::impls::next_u64_via_fill(self)
+        }
+
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            litebox_crypto::entropy(dest);
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    impl rsa::rand_core::CryptoRng for TestRng {}
+
+    /// A fresh 2048-bit key and its self-signed certificate.
+    fn signing_key_and_cert() -> (rsa::RsaPrivateKey, Certificate) {
+        use core::str::FromStr;
+        use x509_cert::{
+            builder::{Builder, CertificateBuilder, Profile},
+            name::Name,
+            serial_number::SerialNumber,
+            spki::SubjectPublicKeyInfoOwned,
+            time::Validity,
+        };
+
+        let key = rsa::RsaPrivateKey::new(&mut TestRng, 2048).unwrap();
+        let spki = SubjectPublicKeyInfoOwned::from_key(key.to_public_key()).unwrap();
+        let cert = CertificateBuilder::new(
+            Profile::Root,
+            SerialNumber::from(1u32),
+            Validity::from_now(core::time::Duration::from_secs(3600)).unwrap(),
+            Name::from_str("CN=LiteBox heki test").unwrap(),
+            spki,
+            &rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone()),
+        )
+        .unwrap()
+        .build::<rsa::pkcs1v15::Signature>()
+        .unwrap();
+        (key, cert)
+    }
+
+    /// A detached CMS `SignedData` over `data` without signed attributes, as
+    /// Linux `sign-file` produces for modules.
+    fn module_signature(
+        key: &rsa::RsaPrivateKey,
+        cert: &Certificate,
+        digest_alg: ObjectIdentifier,
+        data: &[u8],
+    ) -> Vec<u8> {
+        use cms::{
+            cert::IssuerAndSerialNumber,
+            content_info::CmsVersion,
+            signed_data::{EncapsulatedContentInfo, SignerIdentifier, SignerInfo, SignerInfos},
+        };
+        use rsa::signature::{SignatureEncoding, Signer};
+        use x509_cert::{
+            der::{Any, asn1::OctetString, asn1::SetOfVec, oid::db::rfc5911::ID_SIGNED_DATA},
+            spki::AlgorithmIdentifierOwned,
+        };
+
+        let signature = if digest_alg == ID_SHA_256 {
+            rsa::pkcs1v15::SigningKey::<sha2::Sha256>::new(key.clone())
+                .sign(data)
+                .to_vec()
+        } else {
+            rsa::pkcs1v15::SigningKey::<sha2::Sha512>::new(key.clone())
+                .sign(data)
+                .to_vec()
+        };
+        let digest = AlgorithmIdentifierOwned {
+            oid: digest_alg,
+            parameters: None,
+        };
+        let signer = SignerInfo {
+            version: CmsVersion::V1,
+            sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
+                issuer: cert.tbs_certificate.issuer.clone(),
+                serial_number: cert.tbs_certificate.serial_number.clone(),
+            }),
+            digest_alg: digest.clone(),
+            signed_attrs: None,
+            signature_algorithm: AlgorithmIdentifierOwned {
+                oid: RSA_ENCRYPTION,
+                parameters: Some(Any::null()),
+            },
+            signature: OctetString::new(signature).unwrap(),
+            unsigned_attrs: None,
+        };
+        let signed_data = SignedData {
+            version: CmsVersion::V1,
+            digest_algorithms: SetOfVec::try_from(alloc::vec![digest]).unwrap(),
+            encap_content_info: EncapsulatedContentInfo {
+                econtent_type: const_oid::db::rfc5911::ID_DATA,
+                econtent: None,
+            },
+            certificates: None,
+            crls: None,
+            signer_infos: SignerInfos(SetOfVec::try_from(alloc::vec![signer]).unwrap()),
+        };
+        ContentInfo {
+            content_type: ID_SIGNED_DATA,
+            content: Any::encode_from(&signed_data).unwrap(),
+        }
+        .to_der()
+        .unwrap()
+    }
+
+    /// `module_data || signature || struct module_signature || magic`.
+    fn signed_module(data: &[u8], signature: &[u8]) -> Vec<u8> {
+        let mut module = data.to_vec();
+        module.extend_from_slice(signature);
+        // algo, hash, id_type (PKCS#7), signer_len, key_id_len, pad[3], sig_len (BE)
+        module.extend_from_slice(&[0, 0, 2, 0, 0, 0, 0, 0]);
+        module.extend_from_slice(&u32::try_from(signature.len()).unwrap().to_be_bytes());
+        module.extend_from_slice(b"~Module signature appended~\n");
+        module
+    }
+
+    #[test]
+    fn kernel_module_signature_is_verified_with_symcrypt() {
+        let (key, cert) = signing_key_and_cert();
+        let mut data = alloc::vec![0u8; 300];
+        litebox_crypto::entropy(&mut data);
+        for digest_alg in [ID_SHA_256, ID_SHA_512] {
+            let signature = module_signature(&key, &cert, digest_alg, &data);
+            let module = signed_module(&data, &signature);
+            verify_kernel_module_signature(&module, core::slice::from_ref(&cert)).unwrap();
+
+            let mut tampered = module.clone();
+            tampered[0] ^= 1;
+            assert!(matches!(
+                verify_kernel_module_signature(&tampered, core::slice::from_ref(&cert)),
+                Err(VerificationError::AuthenticationFailed)
+            ));
+            assert!(matches!(
+                verify_kernel_module_signature(&module, &[]),
+                Err(VerificationError::AuthenticationFailed)
+            ));
+        }
+    }
 
     fn patch(pa: [u64; 2], code: &[u8]) -> HekiPatch {
         let mut patch = HekiPatch::default();

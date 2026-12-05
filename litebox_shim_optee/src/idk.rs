@@ -6,8 +6,6 @@ use crate::{
     NormalWorldMutPtr, TA_DIGEST_LEN, TaDigest, Task, UserConstPtr, UserMutPtr, syscalls::Cleanup,
 };
 use alloc::vec::Vec;
-use ecdsa::hazmat::{SignPrimitive as _, bits2field};
-use hmac::{Hmac, Mac};
 use litebox::{
     platform::{
         ComputeParams, DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _,
@@ -18,22 +16,20 @@ use litebox::{
 use litebox_common_linux::errno::Errno;
 use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{TaFlags, TeeParamType, TeeResult, TeeUuid, UteeParams};
+use litebox_crypto::p384;
 use num_enum::TryFromPrimitive;
-use p384::{
-    NistP384, NonZeroScalar, PublicKey, ecdsa::Signature, elliptic_curve::sec1::ToEncodedPoint,
-};
-use sha2::{Digest, Sha384};
 use spin::Once;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-const IDENTITY_SIGNING_KEY_LABEL: &[u8] = b"litebox-optee-idks-v1";
+const IDENTITY_SIGNING_KEY_LABEL: &[u8] = b"litebox-optee-idks-v2";
 const IDENTITY_SIGNING_PRIVATE_KEY_LEN: usize = 48;
 const IDENTITY_SIGNING_PUBLIC_KEY_LEN: usize = 97;
 const SHA384_DIGEST_LEN: usize = 48;
+/// HKDF output fed to `SymCryptEckeyDerive` (which needs 48..=256 bytes).
+const IDENTITY_SIGNING_KEY_SEED_LEN: usize = 64;
 const KEY_ALGORITHM_MASK: u64 = 0xff00;
 const KEY_VARIANT_MASK: u64 = 0xff;
 const KEY_ALGORITHM_VALUE_MASK: u64 = KEY_ALGORITHM_MASK | KEY_VARIANT_MASK;
-const MAX_KEYGEN_ATTEMPT: u32 = 256;
 const IDKS_ENDORSEMENT_DATA_MAX_SIZE: usize = 1024 * 1024;
 const IDKS_ENDORSEMENT_MAGIC: &[u8; 4] = b"IDKS";
 const IDKS_ENDORSEMENT_VERSION: u32 = 1;
@@ -285,7 +281,7 @@ fn endorse_data_with<Platform: crate::OpteeShimPlatform>(
     endorsement_data: &[u8],
 ) -> Result<[u8; IDKS_ENDORSEMENT_SIGNATURE_LEN], Errno> {
     // Hash here to keep the platform callback short.
-    let digest: [u8; SHA384_DIGEST_LEN] = Sha384::digest(endorsement_data).into();
+    let digest: [u8; SHA384_DIGEST_LEN] = litebox_crypto::sha384(endorsement_data);
     let mut signature = [0u8; IDKS_ENDORSEMENT_SIGNATURE_LEN];
     compute_with_identity_signing_key(platform, identity_signing_op, &digest, &mut signature)?;
     Ok(signature)
@@ -426,66 +422,44 @@ fn get_identity_signing_public_key<Platform: crate::OpteeShimPlatform>(
 }
 
 // The callbacks below follow the `DerivedKeyProvider::derive_key` callback rules.
+// They run inside the LVBS vault: SymCrypt's scratch memory comes from the
+// vault arena, and the derived key stays on the vault stack.
 
-/// KDF for IDK_S. `context`: label. `output`: the first valid P-384 scalar of
-/// HMAC-SHA384(root_key, label || ctr).
+/// KDF for IDK_S. `context`: label. `output`: the P-384 private scalar that
+/// `SymCryptEckeyDerive` derives from HKDF-SHA384(ikm = root_key, info = label).
 fn identity_signing_key_kdf(root_key: &[u8], params: KDFParams<'_>) -> Result<(), Errno> {
-    if params.output.len() != IDENTITY_SIGNING_PRIVATE_KEY_LEN {
-        return Err(Errno::EINVAL);
-    }
-    for ctr in 0..MAX_KEYGEN_ATTEMPT {
-        let mut bytes = Hmac::<Sha384>::new_from_slice(root_key)
-            .map_err(|_| Errno::EINVAL)?
-            .chain_update(params.context)
-            .chain_update(ctr.to_le_bytes())
-            .finalize()
-            .into_bytes();
-        // Rejects zero and scalars not below the curve order.
-        let valid = NonZeroScalar::try_from(&bytes[..]).is_ok();
-        if valid {
-            params.output.copy_from_slice(&bytes);
-        }
-        bytes.zeroize();
-        if valid {
-            return Ok(());
-        }
-    }
-    Err(Errno::EIO)
+    let output: &mut [u8; IDENTITY_SIGNING_PRIVATE_KEY_LEN] =
+        params.output.try_into().map_err(|_| Errno::EINVAL)?;
+    let mut seed = Zeroizing::new([0u8; IDENTITY_SIGNING_KEY_SEED_LEN]);
+    litebox_crypto::hkdf(
+        litebox_crypto::HkdfHash::Sha384,
+        root_key,
+        &[],
+        params.context,
+        &mut *seed,
+    )
+    .map_err(|_| Errno::EIO)?;
+    p384::derive_private_key(&*seed, output).map_err(|_| Errno::EIO)
 }
 
 /// `key`: IDK_S. `output`: uncompressed SEC1 public key.
 fn identity_signing_public_key_op(key: &[u8], params: ComputeParams<'_>) -> Result<(), Errno> {
-    if params.output.len() != IDENTITY_SIGNING_PUBLIC_KEY_LEN {
-        return Err(Errno::EINVAL);
-    }
-    let secret = identity_signing_key(key)?;
-    params.output.copy_from_slice(
-        PublicKey::from_secret_scalar(&secret)
-            .to_encoded_point(false)
-            .as_bytes(),
-    );
+    let output: &mut [u8; IDENTITY_SIGNING_PUBLIC_KEY_LEN] =
+        params.output.try_into().map_err(|_| Errno::EINVAL)?;
+    let mut public = [0u8; p384::PUBLIC_KEY_LEN];
+    p384::public_key(key, &mut public).map_err(|_| Errno::EINVAL)?;
+    output[0] = 0x04; // SEC1 uncompressed point
+    output[1..].copy_from_slice(&public);
     Ok(())
 }
 
 /// `key`: IDK_S. `input`: SHA-384 digest. `output`: raw big-endian `r || s`.
+/// Randomized ECDSA; the nonce comes from SymCrypt's DRBG.
 fn identity_signing_op(key: &[u8], params: ComputeParams<'_>) -> Result<(), Errno> {
-    if params.output.len() != IDKS_ENDORSEMENT_SIGNATURE_LEN {
-        return Err(Errno::EINVAL);
-    }
-    // Same signature as `SigningKey::sign_prehash`, but signing with the scalar directly
-    // skips the public-key computation that constructing a `SigningKey` performs.
-    let z = bits2field::<NistP384>(params.input).map_err(|_| Errno::EINVAL)?;
-    let (signature, _): (Signature, _) = identity_signing_key(key)?
-        .try_sign_prehashed_rfc6979::<Sha384>(&z, &[])
-        .map_err(|_| Errno::EINVAL)?;
-    params.output.copy_from_slice(&signature.to_bytes());
-    Ok(())
-}
-
-fn identity_signing_key(key: &[u8]) -> Result<Zeroizing<NonZeroScalar>, Errno> {
-    NonZeroScalar::try_from(key)
-        .map(Zeroizing::new)
-        .map_err(|_| Errno::EINVAL)
+    let digest: &[u8; SHA384_DIGEST_LEN] = params.input.try_into().map_err(|_| Errno::EINVAL)?;
+    let output: &mut [u8; IDKS_ENDORSEMENT_SIGNATURE_LEN] =
+        params.output.try_into().map_err(|_| Errno::EINVAL)?;
+    p384::sign(key, digest, output).map_err(|_| Errno::EINVAL)
 }
 
 #[cfg(test)]
@@ -555,7 +529,7 @@ mod tests {
 
     #[test]
     fn pta_endorsement_uses_global_certificate_and_reports_output_size() {
-        use p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+        use ::p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
         for (cert, ta_dynamic) in [
             (TEST_CERT, false),
@@ -721,16 +695,14 @@ mod tests {
             key
         };
         let key = derive(&[0x42; 32], IDENTITY_SIGNING_KEY_LABEL);
+        assert_eq!(key, derive(&[0x42; 32], IDENTITY_SIGNING_KEY_LABEL));
         assert_ne!(key, derive(&[0x43; 32], IDENTITY_SIGNING_KEY_LABEL));
         assert_ne!(key, derive(&[0x42; 32], b"other-label"));
     }
 
     #[test]
     fn endorsement_signature_covers_input_report_and_signature_params() {
-        use p384::ecdsa::{
-            Signature, SigningKey, VerifyingKey,
-            signature::{Verifier, hazmat::PrehashSigner},
-        };
+        use ::p384::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 
         let mut key = [0u8; IDENTITY_SIGNING_PRIVATE_KEY_LEN];
         identity_signing_key_kdf(
@@ -760,23 +732,27 @@ mod tests {
             },
         )
         .unwrap();
-        let digest = Sha384::digest(&endorsement);
-        let mut signature = [0u8; IDKS_ENDORSEMENT_SIGNATURE_LEN];
-        identity_signing_op(
-            &key,
-            ComputeParams {
-                input: &digest,
-                output: &mut signature,
-            },
-        )
-        .unwrap();
-        // Matches `SigningKey::sign_prehash` with the same scalar.
-        let signing_key = SigningKey::from(*identity_signing_key(&key).unwrap());
-        let expected: Signature = signing_key.sign_prehash(&digest).unwrap();
-        assert_eq!(signature[..], expected.to_bytes()[..]);
+        let digest = litebox_crypto::sha384(&endorsement);
+        let sign = || {
+            let mut signature = [0u8; IDKS_ENDORSEMENT_SIGNATURE_LEN];
+            identity_signing_op(
+                &key,
+                ComputeParams {
+                    input: &digest,
+                    output: &mut signature,
+                },
+            )
+            .unwrap();
+            signature
+        };
+        let raw_signature = sign();
+        // ECDSA is randomized; both signatures verify.
+        assert_ne!(raw_signature, sign());
+        let raw_public_key: &[u8; p384::PUBLIC_KEY_LEN] = public_key[1..].try_into().unwrap();
+        p384::verify(raw_public_key, &digest, &raw_signature).unwrap();
+        // Cross-check with an independent implementation.
         let verifying_key = VerifyingKey::from_sec1_bytes(&public_key).unwrap();
-        assert_eq!(&verifying_key, signing_key.verifying_key());
-        let signature = Signature::from_slice(&signature).unwrap();
+        let signature = Signature::from_slice(&raw_signature).unwrap();
         verifying_key.verify(&endorsement, &signature).unwrap();
 
         let metadata_start = b"TA data".len();

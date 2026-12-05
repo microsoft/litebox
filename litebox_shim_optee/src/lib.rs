@@ -9,13 +9,11 @@
 extern crate alloc;
 
 use crate::syscalls::pta::PseudoTa;
-use aes::{Aes128, Aes192, Aes256};
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     cell::{Cell, RefCell},
     ops::Deref,
 };
-use ctr::Ctr128BE;
 use hashbrown::{HashMap, HashSet};
 use litebox::{
     LiteBox,
@@ -32,7 +30,6 @@ use litebox_common_optee::{
     TeeIdentity, TeeLogin, TeeObjHandle, TeeObjectInfo, TeeObjectType, TeeOperationMode, TeeResult,
     TeeUuid, UteeAttribute,
 };
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zerocopy::FromBytes;
 use zeroize::Zeroizing;
@@ -416,7 +413,7 @@ impl<Platform: OpteeShimPlatform> OpteeShim<Platform> {
                 .ok_or(ElfLoaderError::OpenError(Errno::ENOENT))?
                 .map_elf(TaImage::Embedded),
         };
-        let ta_digest = Sha256::digest(&*ta.elf).into();
+        let ta_digest = litebox_crypto::sha256(&ta.elf);
         let entrypoints = crate::OpteeShimEntrypoints {
             _not_send: core::marker::PhantomData,
             task: Task {
@@ -1397,13 +1394,10 @@ impl TeeCrypState {
     }
 }
 
-#[allow(clippy::enum_variant_names)]
 #[non_exhaustive]
 #[derive(Clone)]
 pub(crate) enum Cipher {
-    Aes128Ctr(Ctr128BE<Aes128>),
-    Aes192Ctr(Ctr128BE<Aes192>),
-    Aes256Ctr(Ctr128BE<Aes256>),
+    AesCtr(litebox_crypto::AesCtr),
 }
 
 /// A data structure to manage `TeeCrypState` per handle.
@@ -1613,22 +1607,32 @@ fn embedded_ta_uuid_map() -> &'static TaUuidMap {
     EMBEDDED_TA_UUID_MAP.get_or_init(|| alloc::boxed::Box::new(TaUuidMap::new()))
 }
 
-struct TaVerifyKey(rsa::RsaPublicKey);
+/// `rsaEncryption` (RFC 8017, appendix A.1).
+const RSA_ENCRYPTION_OID: x509_cert::der::oid::ObjectIdentifier =
+    x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+
+struct TaVerifyKey(litebox_crypto::RsaPublicKey);
 
 impl TaVerifyKey {
+    /// Parse the RSA public key (at least 2048 bits) from a DER X.509 certificate.
     fn from_der(der: &[u8]) -> Result<Self, SignedTaError> {
-        use x509_cert::{
-            Certificate,
-            der::{Decode, referenced::OwnedToRef},
-        };
+        use x509_cert::{Certificate, der::Decode};
 
         let certificate =
             Certificate::from_der(der).map_err(|_| SignedTaError::InvalidCertificateDer)?;
-        rsa::RsaPublicKey::try_from(
-            certificate
-                .tbs_certificate
-                .subject_public_key_info
-                .owned_to_ref(),
+        let spki = &certificate.tbs_certificate.subject_public_key_info;
+        if spki.algorithm.oid != RSA_ENCRYPTION_OID {
+            return Err(SignedTaError::InvalidCertificatePublicKey);
+        }
+        let key_der = spki
+            .subject_public_key
+            .as_bytes()
+            .ok_or(SignedTaError::InvalidCertificatePublicKey)?;
+        let key = pkcs1::RsaPublicKey::from_der(key_der)
+            .map_err(|_| SignedTaError::InvalidCertificatePublicKey)?;
+        litebox_crypto::RsaPublicKey::from_components(
+            key.modulus.as_bytes(),
+            key.public_exponent.as_bytes(),
         )
         .map(Self)
         .map_err(|_| SignedTaError::InvalidCertificatePublicKey)
@@ -1639,7 +1643,7 @@ impl TaVerifyKey {
 enum SignedTaError {
     #[error("invalid X.509 certificate DER")]
     InvalidCertificateDer,
-    #[error("X.509 certificate does not contain a valid RSA public key")]
+    #[error("X.509 certificate does not contain a valid RSA public key of at least 2048 bits")]
     InvalidCertificatePublicKey,
     #[error("invalid signed TA file")]
     InvalidFile,
@@ -1660,8 +1664,6 @@ enum SignedTaError {
         signed_uuid: TeeUuid,
         elf_uuid: TeeUuid,
     },
-    #[error("invalid PSS signature")]
-    InvalidPssSignature,
     #[error("signature verification failed")]
     SignatureVerificationFailed,
     #[error("unsupported TA signature algorithm: {0:#x}")]
@@ -1700,7 +1702,7 @@ fn parse_and_verify_ta<'a>(
     if signed_header.img_type != SHDR_BOOTSTRAP_TA {
         return Err(SignedTaError::UnsupportedImageType);
     }
-    let expected_hash_size = <Sha256 as Digest>::output_size();
+    let expected_hash_size = litebox_crypto::Sha256::OUTPUT_LEN;
     if signed_header.hash_size as usize != expected_hash_size {
         return Err(SignedTaError::InvalidHashSize {
             actual: signed_header.hash_size as usize,
@@ -1731,7 +1733,7 @@ fn parse_and_verify_ta<'a>(
     let hash = &ta_data[header_size..sig_offset];
     let uuid_and_version = &ta_data[uuid_offset..img_offset];
     let img = &ta_data[img_offset..end];
-    let mut hasher = Sha256::new();
+    let mut hasher = litebox_crypto::Sha256::new();
     hasher.update(&ta_data[..header_size]);
     hasher.update(uuid_and_version);
     hasher.update(img);
@@ -1767,22 +1769,16 @@ fn parse_and_verify_ta<'a>(
 }
 
 fn verify_shdr_signature(
-    message_digest: &[u8],
+    message_digest: &[u8; 32],
     signature: &[u8],
     algorithm: u32,
-    rsa_public_key: &rsa::RsaPublicKey,
+    rsa_public_key: &litebox_crypto::RsaPublicKey,
 ) -> Result<(), SignedTaError> {
-    use rsa::signature::hazmat::PrehashVerifier;
-
     match algorithm {
-        TEE_ALG_RSASSA_PKCS1_PSS_MGF1_SHA256 => {
-            let verifying_key = rsa::pss::VerifyingKey::<Sha256>::new(rsa_public_key.clone());
-            let signature = rsa::pss::Signature::try_from(signature)
-                .map_err(|_| SignedTaError::InvalidPssSignature)?;
-            verifying_key
-                .verify_prehash(message_digest, &signature)
-                .map_err(|_| SignedTaError::SignatureVerificationFailed)
-        }
+        // Any salt length is accepted, like OP-TEE's verifier.
+        TEE_ALG_RSASSA_PKCS1_PSS_MGF1_SHA256 => rsa_public_key
+            .verify_pss_sha256(message_digest, signature)
+            .map_err(|_| SignedTaError::SignatureVerificationFailed),
         _ => Err(SignedTaError::UnsupportedAlgorithm(algorithm)),
     }
 }
@@ -2004,6 +2000,7 @@ mod dynamic_ta_tests {
         rand_core::{CryptoRng, RngCore, impls},
         traits::PublicKeyParts,
     };
+    use sha2::{Digest, Sha256};
     use x509_cert::{
         builder::{Builder, CertificateBuilder, Profile},
         der::Encode,
@@ -2072,11 +2069,8 @@ mod dynamic_ta_tests {
         assert!(shim.0.verify_dynamic_ta(&uuid, signed_like).is_none());
     }
 
-    #[test]
-    fn signed_ta_requires_valid_signature_certificate_and_matching_uuid() {
-        let builder = crate::syscalls::tests::shim_builder();
-        let mut rng = TestRng(builder.platform);
-        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+    /// A self-signed certificate for `private_key`, as DER.
+    fn self_signed_cert(private_key: &RsaPrivateKey, rng: &mut TestRng) -> &'static [u8] {
         let public_key_der = private_key.to_public_key().to_public_key_der().unwrap();
         let public_key = SubjectPublicKeyInfoOwned::try_from(public_key_der.as_bytes()).unwrap();
         let certificate = CertificateBuilder::new(
@@ -2088,9 +2082,34 @@ mod dynamic_ta_tests {
             &SigningKey::<Sha256>::new(private_key.clone()),
         )
         .unwrap()
-        .build_with_rng(&mut rng)
+        .build_with_rng(rng)
         .unwrap();
-        let cert = Box::leak(certificate.to_der().unwrap().into_boxed_slice());
+        Box::leak(certificate.to_der().unwrap().into_boxed_slice())
+    }
+
+    #[test]
+    fn rejects_rsa_signing_keys_below_2048_bits() {
+        let builder = crate::syscalls::tests::shim_builder();
+        let mut rng = TestRng(builder.platform);
+        let weak_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        assert_eq!(weak_key.size(), 128);
+        let cert = self_signed_cert(&weak_key, &mut rng);
+        assert!(
+            builder
+                .with_ta_signing_cert(cert)
+                .build()
+                .0
+                .ta_signing_key
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn signed_ta_requires_valid_signature_certificate_and_matching_uuid() {
+        let builder = crate::syscalls::tests::shim_builder();
+        let mut rng = TestRng(builder.platform);
+        let private_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let cert = self_signed_cert(&private_key, &mut rng);
         let uuid = litebox_common_optee::parse_ta_head(HELLO_TA).unwrap().uuid;
         let svn = 7u32;
         let header = Shdr {
