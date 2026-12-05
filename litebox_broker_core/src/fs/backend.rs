@@ -387,12 +387,21 @@ pub struct ResolvedDir<'a> {
     raw: ErasedResolved<'a, DirKind>,
 }
 
+/// Distinguishes magic links during resolution without adding a wire-level file type.
+// XXX: Instead, let following a link yield either path text or a held object (an fd's open file,
+// a cwd), and continue the walk from that object; this enum and its ENOENT checks then go away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResolvedFileKind {
+    Typed(FileType),
+    /// A symlink whose readlink text is not a path to walk.
+    MagicLink,
+}
+
 /// A resolved, unopened non-directory target, including permission metadata for authorization.
 pub struct ResolvedFile<'a> {
     /// How permissions on this target should be checked.
     pub permissions: PermissionCheck,
-    /// Lets the resolver detect symlinks, which it (not the backend) expands.
-    pub file_type: FileType,
+    kind: ResolvedFileKind,
     raw: ErasedResolved<'a, FileKind>,
 }
 
@@ -553,10 +562,31 @@ impl<'a> ResolvedFile<'a> {
         permissions: PermissionCheck,
         file_type: FileType,
     ) -> Self {
+        Self::from_typed_kind::<B>(handle, permissions, ResolvedFileKind::Typed(file_type))
+    }
+
+    pub(super) fn from_typed_kind<B: BackendHandles + 'static>(
+        handle: B::ResolvedFile<'a>,
+        permissions: PermissionCheck,
+        kind: ResolvedFileKind,
+    ) -> Self {
         Self {
             permissions,
-            file_type,
+            kind,
             raw: ErasedResolved::new::<B>(handle),
+        }
+    }
+
+    pub(super) fn kind(&self) -> ResolvedFileKind {
+        self.kind
+    }
+
+    /// The file type reported to callers, including magic links as symlinks.
+    #[must_use]
+    pub fn file_type(&self) -> FileType {
+        match self.kind {
+            ResolvedFileKind::Typed(file_type) => file_type,
+            ResolvedFileKind::MagicLink => FileType::SymbolicLink,
         }
     }
 

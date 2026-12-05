@@ -889,6 +889,15 @@ fn pid_namespaces_number_and_end_with_their_first_process() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn proc_fd_lists_live_descriptors() {
+    let program = common::compile("./tests/proc_fd.c", "proc_fd", true, false);
+    let mut runner = Runner::new(&program, "proc_fd");
+    runner.allow_process_duplication();
+    assert_eq!(runner.output(), b"proc fd ok\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn only_root_creates_uts_and_ipc_namespaces() {
     let program = common::compile(
         "./tests/uts_ipc_namespace.c",
@@ -2591,7 +2600,10 @@ try:
     os.chdir("/tmp")
     os.umask(0o027)
     sh = lambda command, **kwargs: subprocess.run(["/bin/sh", "-c", command], **kwargs)
-    print("run", sh("exit 7").returncode)
+    probe_fd = os.open("/dev/null", os.O_RDONLY)
+    os.set_inheritable(probe_fd, True)
+    print("run", sh(f"test ! -L /proc/self/fd/{probe_fd} && exit 7").returncode)
+    os.close(probe_fd)
     print("capture", sh("pwd; umask", capture_output=True, text=True).stdout.split())
     print("cwd", sh("pwd", cwd="/", capture_output=True, text=True).stdout.strip())
     print("system", os.waitstatus_to_exitcode(os.system("exit 5")))

@@ -112,11 +112,6 @@ impl<Platform: ShimPlatform> File<Platform> {
         Ok(self.file.status()?)
     }
 
-    /// The current name of a directory, or the name a file was opened by.
-    fn path(&self) -> Result<String, Errno> {
-        Ok(self.file.path()?)
-    }
-
     /// Controls the shared terminal, waiting interruptibly for output-draining operations.
     pub(crate) fn terminal_control(
         &self,
@@ -536,8 +531,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Rewrites a relative lookup that lexically spells a `/proc/self/fd/` entry to its absolute
     /// name, which [`Self::proc_self_fd`] then reaches as an absolute path would.
     fn absolutize_proc_self_fd(&self, path: LookupPath<Platform>) -> LookupPath<Platform> {
-        // Skip the broker round trip unless `path` itself spells `fd/`; this assumes no directory
-        // named `/proc/self/fd` (or below it) exists.
+        // Skip the broker round trip unless `path` itself spells `fd/`.
         if path.path.starts_with('/') || !path.path.contains("fd/") {
             return path;
         }
@@ -676,8 +670,22 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mode: Mode,
     ) -> Result<u32, Errno> {
         let path = self.lookup_path_at(dirfd, pathname)?;
+        let pending_child = self.pending_fd_child();
         let mut options = flags - OFlags::CLOEXEC;
-        if self.pending_fd_child().is_some() {
+        if pending_child.is_some() {
+            // Fail at open: CPython falls back to closing fds individually only if opening the
+            // directory fails, not getdents.
+            // XXX: Resolve procfs against the child once it can make filesystem requests as itself.
+            if path.path.starts_with('/')
+                && path
+                    .path
+                    .split('/')
+                    .filter(|part| !matches!(*part, "" | "."))
+                    .eq(["proc", "self", "fd"])
+            {
+                log_unsupported!("opening /proc/self/fd in a vfork child");
+                return Err(Errno::ENOENT);
+            }
             options |= OFlags::NOCTTY;
         }
         let (access, options) = file_open_options(options)?;
@@ -687,7 +695,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .global
             .litebox
             .open_fd(
-                self.pending_fd_child(),
+                pending_child,
                 &self.fs_context(),
                 path.anchor(self),
                 &path.path,
@@ -1909,37 +1917,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         )
     }
 
-    /// Read the target of a symbolic link. A relative `path` resolves from `dir`.
-    fn do_readlink(&self, dir: DirectoryAnchor<'_, Platform>, path: &str) -> Result<String, Errno> {
-        if let Some(fd) = self.proc_self_fd(path) {
-            // Like Linux, a non-file descriptor names its kind; the inode numbers match `fstat`.
-            // XXX: a removed directory fails with ENOENT; Linux names it "<path> (deleted)".
-            let fd = match fd? {
-                Fd::Typed(fd) => fd,
-                Fd::Broker(info) => {
-                    return Ok(match info.kind {
-                        FdKind::Event => "anon_inode:[eventfd]",
-                        FdKind::Timer => "anon_inode:[timerfd]",
-                        FdKind::PipeRead | FdKind::PipeWrite => "pipe:[0]",
-                        _ => unreachable!("descriptor has a typed view"),
-                    }
-                    .into());
-                }
-            };
-            return fd.dispatch(
-                |fd| self.global.with_file(fd, File::path),
-                |_fd| Ok("socket:[0]".into()),
-                |_fd| Ok("anon_inode:[eventpoll]".into()),
-                |_fd| Ok("socket:[0]".into()),
-                |_fd| Ok("socket:[0]".into()),
-                |_fd| Ok("anon_inode:[pidfd]".into()),
-            );
-        }
-
-        let context = self.fs_context();
-        Ok(self.global.litebox.read_link_file(&context, dir, path)?)
-    }
-
     /// Handle syscall `readlinkat`
     pub fn sys_readlinkat(
         &self,
@@ -1947,8 +1924,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         pathname: &str,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
-        let pathname = self.absolutize_proc_self_fd(self.lookup_path_at(dirfd, pathname)?);
-        let path = self.do_readlink(pathname.anchor(self), &pathname.path)?;
+        let pathname = self.lookup_path_at(dirfd, pathname)?;
+        // XXX: The broker resolves `/proc/self/fd` against the parent in a vfork child, so this
+        // reports the parent's descriptors rather than the child's pending table.
+        let path = self.global.litebox.read_link_file(
+            &self.fs_context(),
+            pathname.anchor(self),
+            &pathname.path,
+        )?;
         let bytes = path.as_bytes();
         let min_len = core::cmp::min(buf.len(), bytes.len());
         buf[..min_len].copy_from_slice(&bytes[..min_len]);
@@ -2015,8 +1998,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     where
         T: TryFrom<FileStatus, Error = Errno> + From<FileStat>,
     {
-        // The shim, not the file system, serves `/proc/self/fd/<fd>`; following it reaches the open
-        // descriptor itself.
+        // XXX: Remove this once broker procfs can follow fd links to the open descriptor.
         if follow_symlink && let Some(fd) = self.proc_self_fd(pathname) {
             return self.do_stat(&fd?);
         }
@@ -2079,7 +2061,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => self.do_stat(&self.fd(fd)?),
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
-                let path = self.absolutize_proc_self_fd(self.lookup_relative(fd, path)?);
+                let path = self.lookup_relative(fd, path)?;
+                let path = if follow_symlink {
+                    self.absolutize_proc_self_fd(path)
+                } else {
+                    path
+                };
                 self.do_path_stat(path.anchor(self), &path.path, follow_symlink)
             }
         }

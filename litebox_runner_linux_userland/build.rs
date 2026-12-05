@@ -24,6 +24,7 @@ const DEDICATED_C_TESTS: &[&str] = &[
     "mount.c",
     "pid_namespace.c",
     "pod_rootfs.c",
+    "proc_fd.c",
     "root_init.c",
     "sigreturn.c",
     "sigreturn_simd.c",

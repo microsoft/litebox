@@ -28,7 +28,7 @@ use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
         Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, PermissionCheck,
-        PermissionInfo, Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
+        PermissionInfo, Resolution, ResolvedDir, ResolvedFileKind, ResolvedTarget, SeekBehavior,
     },
 };
 use super::{SeekWhence, UserInfo};
@@ -454,11 +454,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     }
                 }
                 Resolution::Found(ResolvedTarget::File(file))
-                    if file.file_type == FileType::SymbolicLink =>
+                    if file.file_type() == FileType::SymbolicLink =>
                 {
                     if final_component && !follow_final && !require_directory {
                         walked = Some(Resolution::Found(ResolvedTarget::File(file)));
                         break;
+                    }
+                    if file.kind() == ResolvedFileKind::MagicLink {
+                        return Err(PathError::NoSuchFileOrDirectory.into());
                     }
                     // TODO(jayb): add a resolved-file read_link to avoid re-resolving the parent.
                     drop(file);
@@ -600,7 +603,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let is_link = matches!(
             self.final_resolution(&context, &path, walked)?,
             Resolution::Found(ResolvedTarget::File(file))
-                if file.file_type == FileType::SymbolicLink
+                if file.file_type() == FileType::SymbolicLink
         );
         if !is_link {
             return Err(PathError::InvalidPathname.into());
@@ -860,6 +863,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .final_resolution(&context, &path, walked)
             .map_err(OpenError::from)?;
         match resolution {
+            Resolution::Found(ResolvedTarget::File(file))
+                if file.kind() == ResolvedFileKind::MagicLink =>
+            {
+                Err(PathError::NoSuchFileOrDirectory.into())
+            }
             Resolution::Found(_) if flags.contains(OFlags::CREAT | OFlags::EXCL) => {
                 Err(OpenError::AlreadyExists)
             }
@@ -885,7 +893,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 ))
             }
             Resolution::Found(ResolvedTarget::File(file)) => {
-                if file.file_type == FileType::SymbolicLink
+                if file.file_type() == FileType::SymbolicLink
                     && !flags.contains(OFlags::PATH | OFlags::NOFOLLOW)
                 {
                     return Err(if flags.contains(OFlags::DIRECTORY) {

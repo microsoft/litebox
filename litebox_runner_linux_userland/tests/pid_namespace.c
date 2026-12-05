@@ -159,7 +159,7 @@ static void check_procfs_in_child(int proc) {
     CHECK(fchdir(own) == 0);
     CHECK(getcwd(path, sizeof path) && strcmp(path, "/proc/1") == 0);
     CHECK(readlinkat(own, "../self", path, sizeof path) == 1 && path[0] == '1');
-    CHECK(fstatat(own, "fd", &status, 0) == -1 && errno == ENOENT);
+    CHECK(fstatat(own, "fd", &status, 0) == 0 && S_ISDIR(status.st_mode));
     close(own);
     CHECK(chdir("..") == 0);
     CHECK(getcwd(path, sizeof path) && strcmp(path, "/proc") == 0);
