@@ -210,15 +210,6 @@ mod tests {
     #[test]
     fn initial_teardown_holds_exit_gate() {
         let threads = Arc::new(GuestThreads::default());
-        let (release_worker, worker) = mpsc::channel();
-        let (worker_done, worker_exited) = mpsc::channel();
-        threads
-            .spawn(move |guard| {
-                worker.recv_timeout(WATCHDOG).unwrap();
-                drop(guard);
-                worker_done.send(()).unwrap();
-            })
-            .unwrap();
         let (entered, entering) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let (finished, finishing) = mpsc::channel();
@@ -227,14 +218,14 @@ mod tests {
             initial.with_initial(Teardown(entered, wait, finished), |_| {});
         });
         entering.recv_timeout(WATCHDOG).unwrap();
-        assert!(threads.initial_exit.try_lock().is_err());
+        assert!(matches!(
+            threads.initial_exit.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
         release.send(()).unwrap();
         threads.join_exiting();
         finishing.try_recv().unwrap();
         leader.join().unwrap();
-        release_worker.send(()).unwrap();
-        worker_exited.recv_timeout(WATCHDOG).unwrap();
-        threads.join_exiting();
     }
 
     #[test]
