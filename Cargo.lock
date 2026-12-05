@@ -879,33 +879,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
-name = "env_filter"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bf3c259d255ca70051b30e2e95b5446cdb8949ac4cd22c0d7fd634d89f568e2"
-dependencies = [
- "log",
- "regex",
-]
-
-[[package]]
 name = "env_home"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7f84e12ccf0a7ddc17a6c41c93326024c42920d7ee630d04950e6926645c0fe"
-
-[[package]]
-name = "env_logger"
-version = "0.11.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13c863f0904021b108aa8b2f55046443e6b1ebde8fd4a15c399893aae4fa069f"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "jiff",
- "log",
-]
 
 [[package]]
 name = "equator"
@@ -1688,30 +1665,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a5f13b858c8d314ee3e8f639011f7ccefe71f97f96e50151fb991f267928e2c"
 
 [[package]]
-name = "jiff"
-version = "0.2.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e67e8da4c49d6d9909fe03361f9b620f58898859f5c7aded68351e85e71ecf50"
-dependencies = [
- "jiff-static",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-static"
-version = "0.2.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0c84ee7f197eca9a86c6fd6cb771e55eb991632f15f2bc3ca6ec838929e6e78"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.106",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.91"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2182,16 +2135,13 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "bindgen",
- "bitflags 2.13.1",
  "litebox",
  "litebox_common_linux",
  "litebox_platform",
  "litebox_util_log",
  "paste",
- "rangemap",
  "spin 0.9.8",
  "syscalls",
- "thiserror 2.0.17",
  "x86_64",
  "zerocopy",
 ]
@@ -2201,7 +2151,6 @@ name = "litebox_platform_linux_userland"
 version = "0.1.0"
 dependencies = [
  "arrayvec",
- "cfg-if 1.0.3",
  "libc",
  "litebox",
  "litebox_broker_transport_linux_userland",
@@ -2210,7 +2159,6 @@ dependencies = [
  "litebox_trampoline",
  "litebox_util_log",
  "seccompiler",
- "spin 0.9.8",
  "syscalls",
  "zerocopy",
 ]
@@ -2232,7 +2180,6 @@ dependencies = [
  "litebox_util_log",
  "modular-bitfield",
  "num_enum",
- "once_cell",
  "rangemap",
  "raw-cpuid",
  "sha2",
@@ -2548,7 +2495,6 @@ dependencies = [
  "litebox_platform_linux_userland",
  "litebox_shim_windows",
  "litebox_util_log",
- "tar",
  "tracing-subscriber",
 ]
 
@@ -2753,11 +2699,9 @@ dependencies = [
 name = "litebox_util_log"
 version = "0.1.0"
 dependencies = [
- "env_logger",
  "litebox_util_log_macros",
  "log",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3321,21 +3265,6 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
-
-[[package]]
-name = "portable-atomic"
-version = "1.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f84267b20a16ea918e43c6a88433c2d54fa145c92a811b5b047ccbe153674483"
-
-[[package]]
-name = "portable-atomic-util"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8a2f0d8d040d7848a709caf78912debcc3f33ee4b3cac47d73d1e1069e83507"
-dependencies = [
- "portable-atomic",
-]
 
 [[package]]
 name = "potential_utf"

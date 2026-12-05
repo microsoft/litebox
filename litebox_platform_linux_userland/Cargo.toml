@@ -9,12 +9,10 @@ description = "A LiteBox platform for running LiteBox on userland Linux"
 [dependencies]
 litebox_trampoline = { path = "../litebox_trampoline", version = "0.1.0" }
 arrayvec = { version = "0.7.6", default-features = false }
-cfg-if = "1.0.0"
 libc = { version = "0.2.169", default-features = false }
 litebox = { path = "../litebox/", version = "0.1.0" }
 litebox_common_linux = { path = "../litebox_common_linux", version = "0.1.0" }
 litebox_platform = { path = "../litebox_platform", version = "0.1.0" }
-spin = "0.9.8"
 syscalls = { version = "0.6", default-features = false }
 zerocopy = { version = "0.8", default-features = false }
 seccompiler = { version = "0.5.0" }

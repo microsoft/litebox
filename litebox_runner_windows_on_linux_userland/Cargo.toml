@@ -16,7 +16,6 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 litebox_common_windows = { version = "0.1.0", path = "../litebox_common_windows" }
-tar = "0.4"
 
 [lints]
 workspace = true
