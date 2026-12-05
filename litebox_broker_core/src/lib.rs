@@ -408,6 +408,8 @@ pub struct BrokerCore {
     pub(crate) segments: segment::SegmentService,
     /// The next [`PidNamespaceId`](pid_namespace::PidNamespaceId) to allocate.
     pub(crate) next_pid_namespace_id: AtomicU64,
+    /// The next fd slot id, which procfs numbers fd links by.
+    pub(crate) next_fd_slot_id: AtomicU64,
     /// PID namespaces that processes have created and that still exist.
     pub(crate) pid_namespaces: Arc<AtomicUsize>,
     /// Number of processes registered in any PID namespace.
@@ -472,6 +474,7 @@ impl BrokerCore {
             next_process_key: AtomicU64::new(1),
             segments,
             next_pid_namespace_id: AtomicU64::new(1),
+            next_fd_slot_id: AtomicU64::new(1),
             pid_namespaces: Arc::new(AtomicUsize::new(0)),
             live_processes: AtomicUsize::new(0),
             process_tree_lock: Arc::new(Mutex::new(())),

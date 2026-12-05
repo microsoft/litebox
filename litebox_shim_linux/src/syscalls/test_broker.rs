@@ -142,6 +142,7 @@ fn test_broker(limits: BrokerCoreLimits) -> &'static TestBroker {
                     Arc::new(FailingRandomProvider),
                 )
             })
+            .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
             .build()
             .expect("the test filesystem must be valid");
         #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]

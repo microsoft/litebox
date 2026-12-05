@@ -996,7 +996,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                         }
                         Resolution::Found(ResolvedTarget::File(file))
                             if relation == MountRelation::AncestorOfMount
-                                && file.file_type != FileType::SymbolicLink =>
+                                && file.file_type() != FileType::SymbolicLink =>
                         {
                             // TODO(jayb): files shadowed by a deeper mount return indexed ENOENT
                             // (never MissingFinal) so open/create can't touch them; symlinks still
@@ -1011,17 +1011,16 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                                 });
                             }
                             let permissions = handle.permissions.clone();
-                            let file_type = handle.file_type;
-                            return Ok(Resolution::Found(ResolvedTarget::File(
-                                ResolvedFile::from_typed::<Self>(
-                                    ComposerResolvedFile {
-                                        mount_index,
-                                        target: ResolvedTarget::File(handle),
-                                    },
-                                    permissions,
-                                    file_type,
-                                ),
-                            )));
+                            let kind = handle.kind();
+                            let file = ResolvedFile::from_typed_kind::<Self>(
+                                ComposerResolvedFile {
+                                    mount_index,
+                                    target: ResolvedTarget::File(handle),
+                                },
+                                permissions,
+                                kind,
+                            );
+                            return Ok(Resolution::Found(ResolvedTarget::File(file)));
                         }
                         Resolution::MissingFinal { .. }
                             if relation == MountRelation::AncestorOfMount =>

@@ -4,6 +4,7 @@
 //! Per-process descriptor numbers and descriptor flags.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
@@ -22,6 +23,14 @@ use crate::object::{self, ObjectEntry, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
 use crate::{BrokerError, BrokerProcess, Result};
 
+/// A fresh `Slot::id`, unique across the broker so that any procfs mount can use it.
+fn fresh_slot_id(process: &BrokerProcess) -> u64 {
+    process
+        .core()
+        .next_fd_slot_id
+        .fetch_add(1, Ordering::Relaxed)
+}
+
 /// One descriptor number in a process's table: either an installed file or a reservation.
 #[derive(Clone, Copy)]
 struct Slot {
@@ -35,6 +44,9 @@ struct Slot {
     /// the failed syscall installed it. 0 (never a real revision) marks slots that cannot be
     /// rolled back: reservations and slots inherited across fork.
     installed: u64,
+    /// Identifies this installation of a file at `number`, for procfs inode numbers; a new file
+    /// at the same number gets a new id. 0 while only reserved.
+    id: u64,
 }
 
 impl Slot {
@@ -218,6 +230,7 @@ impl<const N: usize> PendingFds<N> {
             let (handle, kind) = objects[i];
             table.slots[index].file = Some((handle, kind));
             table.slots[index].installed = installed;
+            table.slots[index].id = fresh_slot_id(target);
             FdInfo {
                 number,
                 handle,
@@ -279,6 +292,7 @@ impl BrokerProcess {
                     file: None,
                     cloexec,
                     installed: 0,
+                    id: 0,
                 },
             );
             *number = next;
@@ -295,6 +309,22 @@ impl BrokerProcess {
         table.slots[table.installed(number)?]
             .info()
             .ok_or(BrokerError::Internal)
+    }
+
+    /// Installed descriptor numbers with their slot ids.
+    pub(crate) fn open_fds(&self) -> Vec<(u32, u64)> {
+        let table = self.files.0.lock();
+        table
+            .slots
+            .iter()
+            .filter(|slot| slot.file.is_some())
+            .map(|slot| (slot.number, slot.id))
+            .collect()
+    }
+
+    pub(crate) fn fd_slot_id(&self, number: u32) -> Result<u64> {
+        let table = self.files.0.lock();
+        Ok(table.slots[table.installed(number)?].id)
     }
 
     /// Copies installed descriptors and duplicates each unique object handle into `child`.
@@ -326,6 +356,7 @@ impl BrokerProcess {
                 .binary_search_by_key(&handle.0, |key| key.0)
                 .unwrap()];
             slot.installed = 0;
+            slot.id = fresh_slot_id(self);
         }
         child.files.0.lock().slots = slots;
         Ok(())
@@ -376,6 +407,7 @@ impl BrokerProcess {
             file: source.file,
             cloexec,
             installed: table.changed(),
+            id: fresh_slot_id(self),
         };
         let released = if replace {
             let old = core::mem::replace(&mut table.slots[index], slot)

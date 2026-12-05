@@ -1262,9 +1262,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     error: PathError::ComponentNotADirectory.into(),
                 });
             }
-            let file_type = entry.entry.file_type;
             let (layer, backend, parent) = self.entry_layer(&resolved, &entry).map_err(fail)?;
-            let Resolution::Found(target @ ResolvedTarget::File(_)) = backend
+            let Resolution::Found(ResolvedTarget::File(file)) = backend
                 .resolve(Caller::default(), parent, &[name], &|_| Ok(()))
                 .map_err(|mut error| {
                     error.component = error.component.map(|component| component + index);
@@ -1273,6 +1272,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             else {
                 return Err(fail(WalkError::Io));
             };
+            let kind = file.kind();
+            let target = ResolvedTarget::File(file);
             let status = backend
                 .resolved_status(Caller::default(), &target)
                 .map_err(file_status_to_open_error)
@@ -1283,19 +1284,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 owner: status.owner,
                 on_read_only_fs: false,
             });
-            return Ok(Resolution::Found(ResolvedTarget::File(
-                ResolvedFile::from_typed::<Self>(
-                    OverlayResolvedFile {
-                        parent: path,
-                        name: String::from(*name),
-                        layer,
-                        target,
-                        locked,
-                    },
-                    permissions,
-                    file_type,
-                ),
-            )));
+            let file = ResolvedFile::from_typed_kind::<Self>(
+                OverlayResolvedFile {
+                    parent: path,
+                    name: String::from(*name),
+                    layer,
+                    target,
+                    locked,
+                },
+                permissions,
+                kind,
+            );
+            return Ok(Resolution::Found(ResolvedTarget::File(file)));
         }
         Ok(Resolution::Found(ResolvedTarget::Dir(current)))
     }
@@ -2039,7 +2039,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
 
     fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
         if let ResolvedTarget::File(file) = &h
-            && file.file_type == FileType::SymbolicLink
+            && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChmodError::IsSymlink);
         }
@@ -2058,7 +2058,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         group: Option<u16>,
     ) -> Result<(), ChownError> {
         if let ResolvedTarget::File(file) = &h
-            && file.file_type == FileType::SymbolicLink
+            && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChownError::IsSymlink);
         }

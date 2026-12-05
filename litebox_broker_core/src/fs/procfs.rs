@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Read-only process directories with `self` and per-process `cwd`, `exe`, and `root` symlinks.
+//! Read-only process directories with links to process state and open descriptors.
 
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
@@ -9,14 +9,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use hashbrown::HashMap;
-use litebox_broker_protocol::{ProcessId, fs::FileError};
+use litebox_broker_protocol::{ProcessId, fd::FdKind, fs::FileError};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
-    SeekBehavior,
+    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedFileKind,
+    ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -46,6 +46,16 @@ struct ProcessInodes {
     cwd: NodeInfo,
     exe: NodeInfo,
     root: NodeInfo,
+    fd_dir: NodeInfo,
+}
+
+/// Fd links are numbered by broker-wide slot id in the top half of this mount's inode space, which
+/// the mount's own allocator never reaches.
+fn fd_inode(fd_dir: NodeInfo, slot_id: u64) -> NodeInfo {
+    NodeInfo {
+        ino: 1 << 63 | slot_id,
+        ..fd_dir
+    }
 }
 
 impl ProcessInodes {
@@ -92,6 +102,8 @@ pub enum Symlink {
     SelfLink,
     /// A link in a process's directory.
     Process(Weak<BrokerProcess>, ProcessLink),
+    /// A descriptor number in a process's fd table.
+    Fd(Weak<BrokerProcess>, u32),
 }
 
 /// Identity of a procfs directory, including the process's lifetime rather than just its PID.
@@ -101,6 +113,8 @@ pub enum Directory {
     Root,
     /// A process directory. The handle does not keep the process alive.
     Process(Weak<BrokerProcess>),
+    /// The process's descriptor directory, without holding the process alive.
+    Fds(Weak<BrokerProcess>),
 }
 
 impl Directory {
@@ -121,6 +135,18 @@ impl Directory {
             .ok_or(PathError::NoSuchFileOrDirectory)?;
         Ok((process, pid))
     }
+
+    fn own_process(
+        process: &Weak<BrokerProcess>,
+        caller: Caller<'_>,
+    ) -> Result<Arc<BrokerProcess>, PathError> {
+        let process = Self::live_process(process)?;
+        // XXX: Use a ptrace-style access check for another process's descriptors.
+        if process.key() != requester(caller)?.key() {
+            return Err(PathError::NoSearchPerms);
+        }
+        Ok(process)
+    }
 }
 
 fn requester(caller: Caller<'_>) -> Result<&BrokerProcess, PathError> {
@@ -133,6 +159,14 @@ fn parse_pid(name: &str) -> Option<ProcessId> {
         return None;
     }
     name.parse().ok().map(ProcessId)
+}
+
+fn parse_fd(name: &str) -> Option<u32> {
+    if name == "0" || name.starts_with(|c| matches!(c, '1'..='9')) {
+        name.parse().ok()
+    } else {
+        None
+    }
 }
 
 fn permissions(mode: Mode) -> PermissionCheck {
@@ -184,6 +218,7 @@ impl ProcFs {
             cwd: self.allocator.next(),
             exe: self.allocator.next(),
             root: self.allocator.next(),
+            fd_dir: self.allocator.next(),
         };
         inodes.insert(key, (Arc::downgrade(process), nodes));
         nodes
@@ -195,6 +230,11 @@ impl ProcFs {
             Directory::Process(process) => {
                 let process = Directory::live_process(process)?;
                 self.process_inodes(&process).dir
+            }
+            // Like Linux, access is checked when the fd directory is looked up, not on a held handle.
+            Directory::Fds(process) => {
+                let process = Directory::live_process(process)?;
+                self.process_inodes(&process).fd_dir
             }
         };
         Ok(FileStatus {
@@ -213,20 +253,30 @@ impl ProcFs {
         caller: Caller<'_>,
         link: &Symlink,
     ) -> Result<FileStatus, FileStatusError> {
-        let (node_info, size) = match link {
+        let (node_info, size, mode) = match link {
             Symlink::SelfLink => (
                 self.self_link,
                 requester(caller)?.id().0.to_string().len() as u64,
+                LINK_MODE,
             ),
             Symlink::Process(process, link) => (
                 self.process_inodes(&Directory::live_process(process)?)
                     .link(*link),
                 0,
+                LINK_MODE,
             ),
+            Symlink::Fd(process, number) => {
+                let process = Directory::own_process(process, caller)?;
+                let id = process
+                    .fd_slot_id(*number)
+                    .map_err(|_| PathError::NoSuchFileOrDirectory)?;
+                let fd_dir = self.process_inodes(&process).fd_dir;
+                (fd_inode(fd_dir, id), 0, Mode::RWXU)
+            }
         };
         Ok(FileStatus {
             file_type: FileType::SymbolicLink,
-            mode: LINK_MODE,
+            mode,
             size,
             owner: UserInfo::ROOT,
             node_info,
@@ -284,8 +334,20 @@ impl Backend for ProcFs {
                 Directory::Process(target) => {
                     Directory::visible_process(target, caller)
                         .map_err(|error| fail(error.into()))?;
-                    // XXX: Add fd/ and other process entries when the broker can supply their data.
+                    if name == "fd" {
+                        Directory::own_process(target, caller)
+                            .map_err(|error| fail(error.into()))?;
+                        current = Self::resolved_dir(Directory::Fds(target.clone()));
+                        continue;
+                    }
                     ProcessLink::from_name(name).map(|link| Symlink::Process(target.clone(), link))
+                }
+                Directory::Fds(target) => {
+                    let process = Directory::own_process(target, caller)
+                        .map_err(|error| fail(error.into()))?;
+                    parse_fd(name)
+                        .filter(|&number| process.fd_info(number).is_ok())
+                        .map(|number| Symlink::Fd(target.clone(), number))
                 }
             };
             if let Some(link) = link {
@@ -295,13 +357,13 @@ impl Backend for ProcFs {
                         error: PathError::ComponentNotADirectory.into(),
                     });
                 }
-                return Ok(Resolution::Found(ResolvedTarget::File(
-                    ResolvedFile::from_typed::<Self>(
-                        link,
-                        permissions(LINK_MODE),
-                        FileType::SymbolicLink,
-                    ),
-                )));
+                let (kind, mode) = match link {
+                    // XXX: Following or opening fd links should jump to the underlying open file.
+                    Symlink::Fd(..) => (ResolvedFileKind::MagicLink, Mode::RWXU),
+                    _ => (ResolvedFileKind::Typed(FileType::SymbolicLink), LINK_MODE),
+                };
+                let file = ResolvedFile::from_typed_kind::<Self>(link, permissions(mode), kind);
+                return Ok(Resolution::Found(ResolvedTarget::File(file)));
             }
             return if index + 1 == components.len() {
                 Ok(Resolution::MissingFinal { parent: current })
@@ -319,8 +381,10 @@ impl Backend for ProcFs {
         name: &str,
     ) -> Result<String, WalkError> {
         let dir = dir.get_typed::<Self>();
-        match (dir, ProcessLink::from_name(name)) {
-            (Directory::Root, _) if name == "self" => Ok(requester(caller)?.id().0.to_string()),
+        let path = match (dir, ProcessLink::from_name(name)) {
+            (Directory::Root, _) if name == "self" => {
+                return Ok(requester(caller)?.id().0.to_string());
+            }
             (Directory::Process(target), Some(link)) => {
                 let (target, _) = Directory::visible_process(target, caller)?;
                 let process = requester(caller)?;
@@ -330,23 +394,44 @@ impl Backend for ProcFs {
                 }
                 // XXX: Following these links should jump to the held file (as for fd/N), not
                 // re-walk the path text.
-                let path = match link {
+                // XXX: Linux shows "<path> (deleted)" for a removed cwd or executable.
+                match link {
                     ProcessLink::Cwd => super::service::cwd_path(&target, caller),
                     ProcessLink::Exe => super::service::executable_path(&target, caller),
                     // XXX: Report the process's own root once the broker supports chroot.
                     ProcessLink::Root => Ok(Ok(String::from("/"))),
-                };
-                match path {
-                    Ok(Ok(path)) => Ok(path),
-                    // XXX: Linux shows "<path> (deleted)" for a removed cwd or executable.
-                    Ok(Err(FileError::NoSuchFileOrDirectory)) => {
-                        Err(PathError::NoSuchFileOrDirectory.into())
-                    }
-                    Ok(Err(FileError::NoSearchPermissions)) => Err(PathError::NoSearchPerms.into()),
-                    _ => Err(WalkError::Io),
                 }
             }
-            _ => Err(PathError::NoSuchFileOrDirectory.into()),
+            (Directory::Fds(target), _) => {
+                let target = Directory::own_process(target, caller)?;
+                let fd = parse_fd(name)
+                    .and_then(|number| target.fd_info(number).ok())
+                    .ok_or(PathError::NoSuchFileOrDirectory)?;
+                let label = match fd.kind {
+                    FdKind::File => None,
+                    FdKind::PipeRead | FdKind::PipeWrite => Some("pipe:[0]"),
+                    FdKind::Unix(_) | FdKind::Inet(_) | FdKind::Vsock => Some("socket:[0]"),
+                    FdKind::Event => Some("anon_inode:[eventfd]"),
+                    FdKind::Epoll => Some("anon_inode:[eventpoll]"),
+                    FdKind::Timer => Some("anon_inode:[timerfd]"),
+                    FdKind::Pidfd => Some("anon_inode:[pidfd]"),
+                };
+                if let Some(label) = label {
+                    return Ok(String::from(label));
+                }
+                // XXX: Linux appends " (deleted)" to removed files. The broker's path lookup also
+                // uses the open-time basename for non-directories, even after a rename.
+                super::service::handle_path(&target, fd.handle)
+            }
+            _ => return Err(PathError::NoSuchFileOrDirectory.into()),
+        };
+        match path {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(FileError::NoSuchFileOrDirectory)) | Err(crate::BrokerError::UnknownObject) => {
+                Err(PathError::NoSuchFileOrDirectory.into())
+            }
+            Ok(Err(FileError::NoSearchPermissions)) => Err(PathError::NoSearchPerms.into()),
+            _ => Err(WalkError::Io),
         }
     }
 
@@ -359,7 +444,7 @@ impl Backend for ProcFs {
 
     fn walking_dir_at<'a>(&'a self, dir: &DirHandle) -> Result<ResolvedDir<'a>, WalkError> {
         let dir = dir.get_typed::<Self>();
-        if let Directory::Process(process) = dir {
+        if let Directory::Process(process) | Directory::Fds(process) = dir {
             Directory::live_process(process)?;
         }
         Ok(Self::resolved_dir(dir.clone()))
@@ -370,14 +455,19 @@ impl Backend for ProcFs {
         caller: Caller<'_>,
         dir: &DirHandle,
     ) -> Result<Option<Vec<String>>, WalkError> {
-        Ok(match dir.get_typed::<Self>() {
+        let dir = dir.get_typed::<Self>();
+        Ok(match dir {
             Directory::Root => Some(Vec::new()),
             Directory::Process(p) if caller.process().is_some() => {
                 let (_, pid) = Directory::visible_process(p, caller)?;
                 Some(vec![pid.0.to_string()])
             }
+            Directory::Fds(p) if caller.process().is_some() => {
+                let process = Directory::own_process(p, caller)?;
+                Some(vec![process.id().0.to_string(), String::from("fd")])
+            }
             // A contextless walking snapshot cannot name a PID directory.
-            Directory::Process(_) => None,
+            Directory::Process(_) | Directory::Fds(_) => None,
         })
     }
 
@@ -391,6 +481,12 @@ impl Backend for ProcFs {
             Directory::Process(p) => {
                 Directory::visible_process(p, caller)?;
                 Ok(Some(DirHandle::from_typed::<Self>(Directory::Root)))
+            }
+            Directory::Fds(p) => {
+                Directory::own_process(p, caller)?;
+                Ok(Some(DirHandle::from_typed::<Self>(Directory::Process(
+                    p.clone(),
+                ))))
             }
         }
     }
@@ -409,18 +505,39 @@ impl Backend for ProcFs {
         caller: Caller<'_>,
         handle: DirHandle,
     ) -> Result<Vec<DirEntry>, ReadDirError> {
-        if let Directory::Process(p) = handle.get_typed::<Self>() {
-            let (process, _) =
-                Directory::visible_process(p, caller).map_err(|_| ReadDirError::Removed)?;
-            let inodes = self.process_inodes(&process);
-            return Ok(ProcessLink::ALL
-                .into_iter()
-                .map(|link| DirEntry {
-                    name: String::from(link.name()),
-                    file_type: FileType::SymbolicLink,
-                    ino_info: Some(inodes.link(link)),
-                })
-                .collect());
+        match handle.get_typed::<Self>() {
+            Directory::Process(p) => {
+                let (process, _) =
+                    Directory::visible_process(p, caller).map_err(|_| ReadDirError::Removed)?;
+                let inodes = self.process_inodes(&process);
+                return Ok(ProcessLink::ALL
+                    .into_iter()
+                    .map(|link| DirEntry {
+                        name: String::from(link.name()),
+                        file_type: FileType::SymbolicLink,
+                        ino_info: Some(inodes.link(link)),
+                    })
+                    .chain(core::iter::once(DirEntry {
+                        name: String::from("fd"),
+                        file_type: FileType::Directory,
+                        ino_info: Some(inodes.fd_dir),
+                    }))
+                    .collect());
+            }
+            Directory::Fds(p) => {
+                let process = Directory::live_process(p).map_err(|_| ReadDirError::Removed)?;
+                let inodes = self.process_inodes(&process);
+                return Ok(process
+                    .open_fds()
+                    .into_iter()
+                    .map(|(number, id)| DirEntry {
+                        name: number.to_string(),
+                        file_type: FileType::SymbolicLink,
+                        ino_info: Some(fd_inode(inodes.fd_dir, id)),
+                    })
+                    .collect());
+            }
+            Directory::Root => {}
         }
         let Some(process) = caller.process() else {
             return Ok(Vec::new());

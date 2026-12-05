@@ -138,7 +138,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
     }
 
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError> {
-        if matches!(file.file_type, FileType::CharacterDevice)
+        if matches!(file.file_type(), FileType::CharacterDevice)
             && flags.intersects(OFlags::WRONLY | OFlags::RDWR)
         {
             unimplemented!("writable device open on a read-only filesystem");
