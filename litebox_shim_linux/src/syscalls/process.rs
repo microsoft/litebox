@@ -49,7 +49,7 @@ use litebox_common_linux::{
     Rusage, SchedParam, TimeParam, Tms, WaitIdType, WaitOptions, clock_ticks, errno::Errno,
     program_startup::LinuxProgramStartup,
 };
-use litebox_common_linux::{OFlags, ProtFlags};
+use litebox_common_linux::{OFlags, ProtFlags, SetIds};
 use litebox_common_linux::{
     PAGE_SIZE,
     vmem::{CreatePagesFlags, MappingError},
@@ -3896,20 +3896,91 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.credentials.egid
     }
 
+    /// Handle syscalls `setuid`, `setreuid` and `setresuid`.
+    pub(crate) fn sys_set_user_ids(&self, ids: SetIds) -> Result<usize, Errno> {
+        let credentials = &self.credentials;
+        let current = [credentials.uid, credentials.euid, credentials.euid];
+        set_ids(current, ids, credentials.euid == 0)
+    }
+
+    /// Handle syscalls `setgid`, `setregid` and `setresgid`.
+    pub(crate) fn sys_set_group_ids(&self, ids: SetIds) -> Result<usize, Errno> {
+        let credentials = &self.credentials;
+        let current = [credentials.gid, credentials.egid, credentials.egid];
+        set_ids(current, ids, credentials.euid == 0)
+    }
+
     /// Handle syscalls `getresuid` and `getresgid`, given the IDs to report.
     pub(crate) fn sys_getres_ids(
         real: u32,
         effective: u32,
         pointers: [UserPtrMut<u32>; 3],
     ) -> Result<usize, Errno> {
-        // Guest credentials stay fixed for the guest's lifetime, so the saved ID is the effective
-        // one.
+        // The saved ID is the effective one; see `set_ids`.
         for (pointer, id) in pointers.into_iter().zip([real, effective, effective]) {
             pointer
                 .write_at_offset::<Platform>(0, id)
                 .ok_or(Errno::EFAULT)?;
         }
         Ok(0)
+    }
+}
+
+/// Only requests that leave every ID unchanged succeed.
+///
+/// Guest credentials stay fixed for their lifetime, so the saved ID is always the effective one.
+fn set_ids(current: [u32; 3], request: SetIds, privileged: bool) -> Result<usize, Errno> {
+    const UNCHANGED: u32 = u32::MAX;
+    let [real, effective, saved] = current;
+    let held = |id: u32| id == UNCHANGED || id == real || id == effective || id == saved;
+    let new = match request {
+        SetIds::Id(UNCHANGED) => return Err(Errno::EINVAL),
+        SetIds::Id(id) if privileged => [id; 3],
+        SetIds::Id(id) if id == real || id == saved => [real, id, saved],
+        SetIds::Id(_) => return Err(Errno::EPERM),
+        SetIds::RealEffective(new_real, new_effective) => {
+            if !privileged
+                && (![UNCHANGED, real, effective].contains(&new_real) || !held(new_effective))
+            {
+                return Err(Errno::EPERM);
+            }
+            let real_after = if new_real == UNCHANGED {
+                real
+            } else {
+                new_real
+            };
+            let effective_after = if new_effective == UNCHANGED {
+                effective
+            } else {
+                new_effective
+            };
+            let saved_after =
+                if new_real != UNCHANGED || (new_effective != UNCHANGED && new_effective != real) {
+                    effective_after
+                } else {
+                    saved
+                };
+            [real_after, effective_after, saved_after]
+        }
+        SetIds::RealEffectiveSaved(new_real, new_effective, new_saved) => {
+            let requested = [new_real, new_effective, new_saved];
+            if !privileged && !requested.into_iter().all(held) {
+                return Err(Errno::EPERM);
+            }
+            core::array::from_fn(|i| {
+                if requested[i] == UNCHANGED {
+                    current[i]
+                } else {
+                    requested[i]
+                }
+            })
+        }
+    };
+    if new == current {
+        Ok(0)
+    } else {
+        log_unsupported!("changing IDs {current:?} to {new:?}");
+        Err(Errno::ENOSYS)
     }
 }
 
