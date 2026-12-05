@@ -35,8 +35,6 @@ impl<const ALIGN: usize> ProcessProvider for crate::WindowsUserland<ALIGN> {
 
     unsafe fn fork_process()
     -> core::result::Result<ProviderForkResult<ClonedProcess>, ForkError<Error>> {
-        // TODO: Join the host threads of exited guest threads before cloning, as the Linux
-        // userland platform does.
         // SAFETY: The caller guarantees quiescence and a clone-safe child bootstrap.
         match unsafe { fork_process() } {
             Ok(ForkResult::Parent { process, thread }) => {

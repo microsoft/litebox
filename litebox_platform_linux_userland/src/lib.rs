@@ -85,7 +85,6 @@ pub struct LinuxUserland {
     /// filter forbids, as when the host clock source has no vDSO support. Set on the first failed
     /// read rather than probed up front, so hosts with a usable vDSO pay nothing.
     vdso_clock_needs_syscall: AtomicBool,
-    /// The host threads running this process's guest threads.
     guest_threads: guest_threads::GuestThreads,
 }
 

@@ -15,18 +15,10 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "helpers.h"
 
 #define BUFFER_SIZE (4 * 1024 * 1024)
 #define ALARM_SECONDS 3600
-
-// Forks by system call, bypassing glibc. AArch64 has no `fork`, so use `clone(SIGCHLD)`.
-static pid_t raw_fork(void) {
-#ifdef SYS_fork
-    return (pid_t)syscall(SYS_fork);
-#else
-    return (pid_t)syscall(SYS_clone, SIGCHLD, 0, NULL, NULL, 0);
-#endif
-}
 
 static int global_value = 1;
 static volatile sig_atomic_t usr1_count;

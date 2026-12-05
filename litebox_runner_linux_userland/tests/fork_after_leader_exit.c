@@ -4,40 +4,42 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "helpers.h"
+
+static pthread_t leader;
+static int *shared;
 
 static void *fork_after_leader_exit(void *arg) {
-    if (pthread_join(*(pthread_t *)arg, NULL) != 0) {
+    (void)arg;
+    if (pthread_join(leader, NULL) != 0) {
         _exit(2);
     }
-#ifdef SYS_fork
-    pid_t child = (pid_t)syscall(SYS_fork);
-#else
-    pid_t child = (pid_t)syscall(SYS_clone, SIGCHLD, 0, NULL, NULL, 0);
-#endif
+    pid_t child = raw_fork();
     if (child < 0) {
         _exit(3);
     }
     if (child == 0) {
+        *shared = 7;
         _exit(7);
     }
-    int status;
-    pid_t waited;
-    do {
-        waited = waitpid(child, &status, 0);
-    } while (waited < 0 && errno == EINTR);
-    _exit(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 7 ? 0 : 4);
+    int code = reap(child, 1);
+    _exit(code == 7 && *shared == 7 ? 0 : 4);
 }
 
 int main(void) {
-    static pthread_t leader;
-    leader = pthread_self();
-    pthread_t worker;
-    if (pthread_create(&worker, NULL, fork_after_leader_exit, &leader) != 0) {
+    shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) {
         return 1;
     }
-    alarm(30);
+    leader = pthread_self();
+    pthread_t worker;
+    if (pthread_create(&worker, NULL, fork_after_leader_exit, NULL) != 0) {
+        return 1;
+    }
     pthread_exit(NULL);
 }

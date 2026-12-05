@@ -611,9 +611,10 @@ fn run_program(
     #[cfg(feature = "lock_tracing")]
     litebox::sync::start_recording();
 
+    let platform = shim.platform();
     // SAFETY: The loaded program provides the guest entrypoints and initializes the context.
     unsafe {
-        shim.platform().run_initial_thread(
+        platform.run_initial_thread(
             program.entrypoints,
             &mut litebox_common_linux::PtRegs::default(),
         );
