@@ -1,5 +1,5 @@
-/* Copyright (c) Microsoft Corporation.
-   Licensed under the MIT license. */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
 
 /* Declarations only: the subset of <stdlib.h> that SymCrypt's OP-TEE flavor
    includes. LiteBox never links `aligned_alloc`/`free` (the callbacks object

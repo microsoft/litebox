@@ -9,8 +9,8 @@
 //! - `LITEBOX_SYMCRYPT_SRC`: path to the release tarball (verified against the pin).
 //!   Without it, the pinned tarball is downloaded with `curl`.
 //! - `LITEBOX_SYMCRYPT_CC` / `LITEBOX_SYMCRYPT_CXX`: C/C++ compilers (default
-//!   `clang`/`clang++`). Clang is required: SymCrypt's Release build adds
-//!   speculative load hardening, which this build switches to a kernel-safe mode.
+//!   `cc`/`c++`). GCC and Clang are supported. With Clang, SymCrypt's Release
+//!   build adds speculative load hardening (switched to a kernel-safe mode).
 //! - `LITEBOX_SYMCRYPT_KEEP_DEBUG`: keep SymCrypt debug info in the object.
 
 use std::env;
@@ -25,7 +25,7 @@ const SYMCRYPT_COMMIT_TIMESTAMP: &str = "2026-08-05T21:48:57Z";
 const SYMCRYPT_TARBALL_SHA256: &str =
     "cbbe6f67b8a4ddb228be79b442daba8d298d743582c32d8233d190fdf7545473";
 
-/// Compiler flags added to SymCrypt's own.
+/// Compiler flags added to SymCrypt's own, for both GCC and Clang.
 const SYMCRYPT_C_FLAGS: &[&str] = &[
     "-ffreestanding",
     "-mno-red-zone",
@@ -33,13 +33,28 @@ const SYMCRYPT_C_FLAGS: &[&str] = &[
     "-fdata-sections",
     // Mirrors the workspace's `-Cjump-tables=no` (Spectre v1).
     "-fno-jump-tables",
-    // Hardware indirect-branch mitigations are not assumed (Spectre v2).
-    "-mretpoline",
     // The default canary lives at `%fs:0x28`, which is user-controlled in the
     // VTL1 kernel; use the global `__stack_chk_guard` instead.
     "-mstack-protector-guard=global",
-    // SymCrypt's CMake adds this only for gcc.
+    // SymCrypt's CMake adds this only for GCC.
     "-fstack-clash-protection",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    // SymCrypt forces `-Werror`; do not let compiler upgrades break the build.
+    "-Wno-error",
+];
+
+/// Retpolines: hardware indirect-branch mitigations are not assumed (Spectre v2).
+const GCC_C_FLAGS: &[&str] = &[
+    "-mindirect-branch=thunk-inline",
+    "-mindirect-branch-register",
+    // Distribution GCCs enable CET by default, which conflicts with
+    // `-mindirect-branch`; VTL1 does not use CET.
+    "-fcf-protection=none",
+];
+
+const CLANG_C_FLAGS: &[&str] = &[
+    "-mretpoline",
     // SymCrypt's Clang Release build enables speculative load hardening
     // (`-x86-speculative-load-hardening`). Its default mode carries the
     // misspeculation predicate in RSP's high bits, which assumes a low-half
@@ -48,11 +63,19 @@ const SYMCRYPT_C_FLAGS: &[&str] = &[
     // edges instead and never touches RSP.
     "-mllvm",
     "-x86-slh-lfence",
-    "-fno-asynchronous-unwind-tables",
-    "-fno-unwind-tables",
-    // SymCrypt forces `-Werror`; do not let compiler upgrades break the build.
-    "-Wno-error",
 ];
+
+/// Compiler-specific flags, chosen by the compiler's predefined macros.
+fn compiler_flags(cc: &str) -> &'static [&'static str] {
+    let macros = run(Command::new(cc).args(["-dM", "-E", "-x", "c", "/dev/null"]));
+    if macros.contains("#define __clang__ ") {
+        CLANG_C_FLAGS
+    } else if macros.contains("#define __GNUC__ ") {
+        GCC_C_FLAGS
+    } else {
+        panic!("unsupported SymCrypt compiler {cc}: neither GCC nor Clang");
+    }
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -109,11 +132,11 @@ fn build_object(symcrypt_dir: &Path, out_dir: &Path, exports: &[String]) -> Path
         .arg(&src)
         .arg("--strip-components=1"));
 
-    let cc = env::var("LITEBOX_SYMCRYPT_CC").unwrap_or_else(|_| "clang".into());
-    let cxx = env::var("LITEBOX_SYMCRYPT_CXX").unwrap_or_else(|_| "clang++".into());
+    let cc = env::var("LITEBOX_SYMCRYPT_CC").unwrap_or_else(|_| "cc".into());
+    let cxx = env::var("LITEBOX_SYMCRYPT_CXX").unwrap_or_else(|_| "c++".into());
     let build = out_dir.join("symcrypt-build");
     let _ = fs::remove_dir_all(&build);
-    let c_flags = SYMCRYPT_C_FLAGS.join(" ");
+    let c_flags = [SYMCRYPT_C_FLAGS, compiler_flags(&cc)].concat().join(" ");
     run(Command::new("cmake")
         .arg("-S")
         .arg(&src)

@@ -424,23 +424,23 @@ fn platform_random_hook_supplies_ecdsa_randomness() {
 fn ctr_drbg_is_deterministic_per_seed() {
     init();
     let generate = |seed: &[u8]| {
-        let mut state = core::mem::MaybeUninit::<CtrDrbgState>::uninit();
+        let mut state = CtrDrbgState::zeroed();
         let mut out = [0u8; 80];
         // Safety: `state` stays in place on this stack frame until uninstantiated.
         unsafe {
-            CtrDrbgState::instantiate(state.as_mut_ptr(), seed).unwrap();
-            CtrDrbgState::generate(state.as_mut_ptr(), &mut out[..48]);
-            CtrDrbgState::generate(state.as_mut_ptr(), &mut out[48..]);
-            CtrDrbgState::uninstantiate(state.as_mut_ptr());
+            CtrDrbgState::instantiate(&raw mut state, seed).unwrap();
+            CtrDrbgState::generate(&raw mut state, &mut out[..48]);
+            CtrDrbgState::generate(&raw mut state, &mut out[48..]);
+            CtrDrbgState::uninstantiate(&raw mut state);
         }
         out
     };
     assert_eq!(generate(&[1; 48]), generate(&[1; 48]));
     assert_ne!(generate(&[1; 48]), generate(&[2; 48]));
-    let mut state = core::mem::MaybeUninit::<CtrDrbgState>::uninit();
+    let mut state = CtrDrbgState::zeroed();
     // Safety: as above; rejected before SymCrypt touches `state`.
     unsafe {
-        assert!(CtrDrbgState::instantiate(state.as_mut_ptr(), &[1; 47]).is_err());
+        assert!(CtrDrbgState::instantiate(&raw mut state, &[1; 47]).is_err());
     }
 }
 

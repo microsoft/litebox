@@ -13,12 +13,11 @@ spin = { version = "0.10.0", default-features = false, features = ["once", "spin
 zeroize = { version = "1.8", default-features = false }
 
 # Hosted builds (e.g., the Linux-userland runner) use OS entropy: RDRAND is
-# optional on x86_64, and a hosted process can fork.
+# optional on x86_64.
 [target.'cfg(not(target_os = "none"))'.dependencies]
 getrandom = "0.3.4"
 
 [dev-dependencies]
-libc = "0.2.177"
 # RustCrypto only as an independent test oracle (signing, cross-checks).
 p384 = { version = "0.13.1", default-features = false, features = ["ecdsa"] }
 rsa = { version = "0.9.10", features = ["sha2"] }

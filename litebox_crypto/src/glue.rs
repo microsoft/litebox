@@ -143,7 +143,6 @@ const DRBG_CACHE_BYPASS_LEN: usize = 128;
 /// output cache: cached bytes would survive `SymCryptProvideEntropy`, so
 /// output generated before a platform binding could be returned after it.
 pub(crate) fn global_random(buf: &mut [u8]) {
-    hosted::reseed_after_fork();
     if buf.len() >= DRBG_CACHE_BYPASS_LEN {
         // Safety: valid writable buffer.
         unsafe { ffi::SymCryptRandom(buf.as_mut_ptr(), buf.len()) };
@@ -266,65 +265,13 @@ mod hosted {
             chunk.copy_from_slice(&rdrand64().to_le_bytes()[..chunk.len()]);
         }
     }
-
-    /// The kernel never forks.
-    pub(super) fn reseed_after_fork() {}
-
-    pub(super) fn note_pid() {}
 }
 
 #[cfg(not(target_os = "none"))]
 mod hosted {
-    use core::sync::atomic::{AtomicI64, Ordering};
-
     pub(super) fn entropy(buf: &mut [u8]) {
         getrandom::fill(buf).expect("OS entropy source failed");
     }
-
-    #[cfg(unix)]
-    fn current_pid() -> i64 {
-        unsafe extern "C" {
-            fn getpid() -> i32;
-        }
-        // Safety: `getpid` has no preconditions.
-        i64::from(unsafe { getpid() })
-    }
-
-    #[cfg(not(unix))]
-    fn current_pid() -> i64 {
-        0
-    }
-
-    /// Process that last used the DRBG.
-    static OWNER_PID: AtomicI64 = AtomicI64::new(0);
-    static RESEED: spin::mutex::SpinMutex<()> = spin::mutex::SpinMutex::new(());
-
-    pub(super) fn note_pid() {
-        OWNER_PID.store(current_pid(), Ordering::Release);
-    }
-
-    /// SymCrypt's OP-TEE module has no fork detection: a forked child would
-    /// continue the parent's DRBG stream. Before any output in a new process,
-    /// mix fresh OS entropy into the child's copy of the state.
-    pub(super) fn reseed_after_fork() {
-        let pid = current_pid();
-        if OWNER_PID.load(Ordering::Acquire) == pid {
-            return;
-        }
-        let _guard = RESEED.lock();
-        if OWNER_PID.load(Ordering::Acquire) != pid {
-            let mut fresh = [0u8; 32];
-            entropy(&mut fresh);
-            // Safety: valid buffer.
-            unsafe { crate::ffi::SymCryptProvideEntropy(fresh.as_ptr(), fresh.len()) };
-            zeroize::Zeroize::zeroize(&mut fresh);
-            OWNER_PID.store(pid, Ordering::Release);
-        }
-    }
-}
-
-pub(crate) fn note_pid() {
-    hosted::note_pid();
 }
 
 /// SymCrypt's entropy source (its `TEE_GenerateRandom` import, renamed during

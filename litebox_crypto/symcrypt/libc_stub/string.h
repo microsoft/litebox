@@ -1,5 +1,5 @@
-/* Copyright (c) Microsoft Corporation.
-   Licensed under the MIT license. */
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
 
 /* Declarations only: the subset of <string.h> that SymCrypt's OP-TEE flavor
    includes. Provided by `compiler_builtins` (kernel) or the host libc. */

@@ -13,6 +13,11 @@ use crate::{Error, ffi};
 pub struct CtrDrbgState(ffi::RngAesState);
 
 impl CtrDrbgState {
+    /// Storage for a DRBG that has not been instantiated yet.
+    pub const fn zeroed() -> Self {
+        Self(ffi::RngAesState([0; 96]))
+    }
+
     /// Seed material bounds (`entropy || nonce || personalization`).
     pub const MIN_SEED_LEN: usize = 48;
     pub const MAX_SEED_LEN: usize = 256;

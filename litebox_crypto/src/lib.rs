@@ -86,7 +86,6 @@ pub fn init() {
                     | ffi::SYMCRYPT_CPU_FEATURE_SAVEYMM_NOFAIL
                     | ffi::SYMCRYPT_CPU_FEATURE_SAVEZMM_NOFAIL;
         }
-        glue::note_pid();
         let mut discard = [0u8; 128];
         glue::global_random(&mut discard);
         ecc::init();
