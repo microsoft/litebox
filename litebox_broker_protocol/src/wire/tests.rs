@@ -22,16 +22,11 @@ use crate::fs::{
     WriteFileResponse,
 };
 use crate::message::{
-    BrokerOperation, BrokerResult, FileRequest, FileResponse, PipeRequest, PipeResponse,
-    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
-    ReadinessNotification, ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest,
-    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
-    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
-    UnixSocketResponse,
-};
-use crate::pipe::{
-    CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
-    WritePipeResponse,
+    BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
+    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification,
+    ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest, SegmentResponse,
+    SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest,
+    SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -206,14 +201,19 @@ fn request_codec_round_trips_all_variants() {
         }),
         fd(FdOperation::TimerGet(3)),
         fd(FdOperation::Io {
-            file: FdIoTarget::Number(3),
-            buffer: largest_sequence,
-            write: false
+            file: FdIoTarget::Number {
+                fd: 3,
+                handle: ObjectHandle(u64::MAX)
+            },
+            buffer: sequence(2, 32),
+            write: false,
+            more: false,
         }),
         fd(FdOperation::Io {
             file: FdIoTarget::Retry(u64::MAX),
-            buffer: largest_sequence,
-            write: true
+            buffer: sequence(15, SHARED_BUFFER_SLOT_SIZE),
+            write: true,
+            more: true,
         }),
         fd(FdOperation::CancelIo(u64::MAX)),
         fd(FdOperation::Poll(3)),
@@ -317,19 +317,14 @@ fn request_codec_round_trips_all_variants() {
             },
         )),
         BrokerOperation::Signal(SignalRequest::Take(TakeSignalRequest { handle })),
-        BrokerOperation::Pipe(PipeRequest::Create(CreatePipeRequest {
-            capacity: 4096,
-            atomic_write_size: 512,
-            flags: FileOpenFlags::STATUS,
-        })),
-        BrokerOperation::Pipe(PipeRequest::Read(ReadPipeRequest {
-            handle,
-            buffer: sequence(2, 32),
-        })),
-        BrokerOperation::Pipe(PipeRequest::Write(WritePipeRequest {
-            handle,
-            buffer: sequence(15, 3),
-        })),
+        fd(FdOperation::Create {
+            object: FdCreate::Pipe {
+                capacity: 4096,
+                atomic_write_size: 512,
+                flags: FileOpenFlags::STATUS,
+            },
+            cloexec: true,
+        }),
         BrokerOperation::FillRandom(sequence(7, 256)),
         BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: PathAnchor::Object(handle),
@@ -1221,6 +1216,10 @@ fn response_codec_round_trips_all_variants() {
             retry: u64::MAX,
             transferred: 16
         }),
+        BrokerResult::Fd(FdResponse::Continue {
+            retry: u64::MAX,
+            transferred: SHARED_BUFFER_SLOT_SIZE
+        }),
         BrokerResult::Fd(FdResponse::Done),
         BrokerResult::Fd(FdResponse::Status(FileStatusFlags {
             access: FileAccessMode::ReadWrite,
@@ -1370,12 +1369,19 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::ProcessGroup(ProcessGroupResponse::Failed(
             ProcessGroupError::NotInSession
         )),
-        BrokerResult::Pipe(PipeResponse::Create(CreatePipeResponse {
-            read_handle: handle,
-            write_handle: ObjectHandle(14)
+        BrokerResult::Fd(FdResponse::Stat(FileStatus {
+            file_type: FileType::Fifo,
+            mode: FileMode::RUSR,
+            size: 0,
+            owner: FileUser::ROOT,
+            node_info: FileNodeInfo {
+                dev: 0,
+                ino: 0,
+                rdev: None
+            },
+            blksize: 4096,
+            times: None,
         })),
-        BrokerResult::Pipe(PipeResponse::Read(ReadPipeResponse { read: 3 })),
-        BrokerResult::Pipe(PipeResponse::Write(WritePipeResponse { written: 3 })),
         BrokerResult::Socket(SocketResponse::Create(CreateSocketResponse { handle })),
         BrokerResult::Socket(SocketResponse::Bind(BindSocketResponse {
             local_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152)
@@ -1838,12 +1844,19 @@ fn decode_rejects_malformed_request_frames() {
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::Io {
-                file: FdIoTarget::Number(3),
+                file: FdIoTarget::Number {
+                    fd: 3,
+                    handle: ObjectHandle(7),
+                },
                 buffer: sequence(0, 8),
                 write: false,
+                more: false,
             },
         }),
     });
+    let mut invalid_more = unknown_fd_io_target.clone();
+    *invalid_more.last_mut().unwrap() = 0xff;
+    assert_eq!(decode_request(&invalid_more), Err(WireError::InvalidTag));
     unknown_fd_io_target[12] = 0xff;
     assert_eq!(
         decode_request(&unknown_fd_io_target),
@@ -2518,9 +2531,11 @@ fn decode_rejects_malformed_socket_request_frames() {
 
 #[test]
 fn decode_rejects_malformed_socket_response_frames() {
-    let mut unknown_response = Vec::from([1]);
-    unknown_response.extend_from_slice(&TEST_REQUEST_ID.0.to_le_bytes());
-    unknown_response.extend_from_slice(&[6, 0xff]);
+    let mut unknown_response = encode_response(&BrokerResponse {
+        request_id: TEST_REQUEST_ID,
+        result: BrokerResult::Socket(SocketResponse::Shutdown),
+    });
+    *unknown_response.last_mut().unwrap() = 0xff;
     assert_eq!(
         decode_response(&unknown_response),
         Err(WireError::InvalidTag)

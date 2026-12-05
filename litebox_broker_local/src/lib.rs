@@ -23,7 +23,6 @@ extern crate std;
 mod error;
 mod fd;
 mod fs;
-mod pipe;
 mod process;
 mod process_group;
 mod random;

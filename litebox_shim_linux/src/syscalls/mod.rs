@@ -12,7 +12,6 @@ pub(crate) mod misc;
 pub(crate) mod mm;
 pub(crate) mod net;
 pub(crate) mod pidfd;
-pub(crate) mod pipe;
 pub mod process;
 mod shm;
 pub(crate) mod timerfd;

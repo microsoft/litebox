@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use litebox_broker_local::BrokerLocal;
-use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{
+    FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
+};
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::process::{AllocateChildRequest, ProcessStartupData};
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -56,7 +58,7 @@ fn main() {
 fn create_eventfd<Channel: LocalCallChannel>(
     local: &BrokerLocal<Channel>,
     initial_count: u64,
-) -> u32
+) -> FdInfo
 where
     Channel::Error: std::fmt::Debug,
 {
@@ -76,7 +78,7 @@ where
     let FdResponse::Installed { first, .. } = response else {
         panic!("unexpected eventfd response: {response:?}");
     };
-    first.number
+    first
 }
 
 fn run_parent_test() {
@@ -412,7 +414,7 @@ fn run_fake_runner(args: &[OsString]) {
     start.wait();
     let mut concurrent_fds = callers
         .into_iter()
-        .map(|caller| caller.join().unwrap())
+        .map(|caller| caller.join().unwrap().number)
         .collect::<Vec<_>>();
     concurrent_fds.sort_unstable();
     concurrent_fds.dedup();
@@ -423,7 +425,7 @@ fn run_fake_runner(args: &[OsString]) {
         local
             .fd_request(FdRequest {
                 pending_child: None,
-                operation: FdOperation::Poll(fd),
+                operation: FdOperation::Poll(fd.number),
             })
             .unwrap()
     };
@@ -433,9 +435,13 @@ fn run_fake_runner(args: &[OsString]) {
         local
             .fd_io(
                 None,
-                FdIoTarget::Number(fd),
+                FdIoTarget::Number {
+                    fd: fd.number,
+                    handle: fd.handle
+                },
                 buffer,
                 true,
+                false,
                 &mut 1u64.to_ne_bytes()
             )
             .unwrap(),
@@ -446,30 +452,65 @@ fn run_fake_runner(args: &[OsString]) {
         FdResponse::Readiness(ReadinessFlags::READ | ReadinessFlags::WRITE)
     );
 
-    let pipe = local.create_pipe(64, 16, FileOpenFlags::NONE).unwrap();
-    let data = b"shared pipe data";
-    let write_buffer =
-        SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], data.len().try_into().unwrap())
-            .unwrap();
+    let FdResponse::Installed {
+        first: reader,
+        second: Some(writer),
+        ..
+    } = local
+        .fd_request(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::Pipe {
+                    capacity: 64,
+                    atomic_write_size: 16,
+                    flags: FileOpenFlags::NONBLOCKING,
+                },
+                cloexec: false,
+            },
+        })
+        .unwrap()
+    else {
+        panic!("expected a pipe pair")
+    };
+    let mut data = *b"shared pipe data";
+    let len = data.len().try_into().unwrap();
+    let write_buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], len).unwrap();
+    // Even with more data to send, nonblocking I/O must not retain the open file.
     assert_eq!(
         local
-            .write_pipe(pipe.write_handle, write_buffer, data)
-            .unwrap(),
-        data.len()
-    );
-    let mut received = [0; 16];
-    let read = local
-        .read_pipe(
-            pipe.read_handle,
-            SharedBufferSequence::new(
-                &[SharedBufferSlotIndex(1)],
-                received.len().try_into().unwrap(),
+            .fd_io(
+                None,
+                FdIoTarget::Number {
+                    fd: writer.number,
+                    handle: writer.handle
+                },
+                write_buffer,
+                true,
+                true,
+                &mut data
             )
             .unwrap(),
-            &mut received,
-        )
-        .unwrap();
-    assert_eq!(&received[..read], data);
+        FdResponse::Io(len)
+    );
+    let mut received = [0; 16];
+    let read_buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], len).unwrap();
+    assert_eq!(
+        local
+            .fd_io(
+                None,
+                FdIoTarget::Number {
+                    fd: reader.number,
+                    handle: reader.handle
+                },
+                read_buffer,
+                false,
+                false,
+                &mut received
+            )
+            .unwrap(),
+        FdResponse::Io(len)
+    );
+    assert_eq!(received, data);
     drop(local);
 }
 

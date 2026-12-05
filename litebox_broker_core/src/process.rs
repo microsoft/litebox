@@ -6347,24 +6347,30 @@ mod tests {
                 &readiness,
             )
             .unwrap();
-        let read_fd = FdIoTarget::Number(reader.number);
-        let write_fd = FdIoTarget::Number(writer.number);
+        let read_fd = FdIoTarget::Number {
+            fd: reader.number,
+            handle: reader.handle,
+        };
+        let write_fd = FdIoTarget::Number {
+            fd: writer.number,
+            handle: writer.handle,
+        };
         let mut bytes = 1u64.to_ne_bytes();
         assert_eq!(
-            target.fd_io(read_fd, &mut bytes[..], true),
+            target.fd_io(read_fd, &mut bytes[..], true, false),
             Err(BrokerError::InvalidRights)
         );
         assert_eq!(
-            target.fd_io(write_fd, &mut bytes[..], false),
+            target.fd_io(write_fd, &mut bytes[..], false, false),
             Err(BrokerError::InvalidRights)
         );
         assert_eq!(
-            target.fd_io(write_fd, &mut bytes[..], true),
+            target.fd_io(write_fd, &mut bytes[..], true, false),
             Ok(FdResponse::Io(8))
         );
         bytes.fill(0);
         assert_eq!(
-            target.fd_io(read_fd, &mut bytes[..], false),
+            target.fd_io(read_fd, &mut bytes[..], false, false),
             Ok(FdResponse::Io(8))
         );
         assert_eq!(u64::from_ne_bytes(bytes), 1);

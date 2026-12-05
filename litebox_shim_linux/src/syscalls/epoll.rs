@@ -31,7 +31,6 @@ use super::{
     file::{FileFd, FilesState, linux_status_flags, status_flags_change},
     inet::InetSocketFd,
     pidfd::PidfdFd,
-    pipe::PipeFd,
     unix::UnixSocketFd,
     vsock::VsockSocketFd,
 };
@@ -54,7 +53,6 @@ pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
     Epoll(Arc<EpollFd<Platform>>),
     File(Arc<FileFd<Platform>>),
     Inet(Arc<InetSocketFd<Platform>>),
-    Pipe(Arc<PipeFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
     Broker(FdInfo),
     Vsock(Arc<VsockSocketFd<Platform>>),
@@ -71,7 +69,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
         Ok(match fd {
             AnyTypedFd::File(fd) => Self::File(fd),
             AnyTypedFd::Inet(fd) => Self::Inet(fd),
-            AnyTypedFd::Pipe(fd) => Self::Pipe(fd),
             AnyTypedFd::Epoll(fd) => Self::Epoll(fd),
             AnyTypedFd::Unix(fd) => Self::Unix(fd),
             AnyTypedFd::Vsock(fd) => Self::Vsock(fd),
@@ -98,7 +95,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
             Self::Epoll(fd) => poll(&**fd, observer),
             Self::File(fd) => poll(&**fd, observer),
             Self::Inet(fd) => poll(&**fd, observer),
-            Self::Pipe(fd) => poll(&**fd, observer),
             Self::Unix(fd) => poll(&**fd, observer),
             Self::Broker(info) => {
                 if let Some(observer) = observer {
@@ -132,9 +128,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
         match self {
             EpollDescriptor::File(fd) => {
                 global.with_file(fd, |file| f(&ReadinessTarget::File(file.file())))
-            }
-            EpollDescriptor::Pipe(fd) => {
-                global.with_pipe_end(fd, |pipe| f(&ReadinessTarget::Pipe(pipe.pipe_end())))
             }
             EpollDescriptor::Broker(info) => f(&ReadinessTarget::Installed(info.handle)),
             EpollDescriptor::Unix(fd) => global.with_unix_socket(fd, |socket| {

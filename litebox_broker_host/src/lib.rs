@@ -43,15 +43,11 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
-    FileRequest, FileResponse, PipeRequest, PipeResponse, ProcessGroupRequest,
-    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessQueueRequest,
-    ReadinessQueueResponse, SegmentRequest, SegmentResponse, SharedFutexRequest,
-    SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest, SocketResponse,
-    ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse, VsockSocketRequest,
-    VsockSocketResponse,
-};
-use litebox_broker_protocol::pipe::{
-    CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE, ReadPipeResponse, WritePipeResponse,
+    FileRequest, FileResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
+    ProcessResponse, ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest,
+    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
+    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
+    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
 };
 use litebox_broker_protocol::process::{
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
@@ -521,9 +517,6 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::Process(request) => {
             handle_process_request(process, request, shared_buffers, readiness_sink)
                 .map(BrokerResult::Process)
-        }
-        BrokerOperation::Pipe(request) => {
-            handle_pipe_request(process, request, shared_buffers).map(BrokerResult::Pipe)
         }
         BrokerOperation::ReadClocks => {
             let (monotonic, realtime) = litebox_broker_core::timer::read_clocks(process);
@@ -1872,50 +1865,6 @@ fn handle_vsock_socket_request<Memory: SharedMemory>(
     })
 }
 
-fn handle_pipe_request<Memory: SharedMemory>(
-    process: &BrokerProcess,
-    request: PipeRequest,
-    shared_buffers: &SharedBufferPool<Memory>,
-) -> RequestResult<PipeResponse> {
-    match request {
-        PipeRequest::Create(request) => litebox_broker_core::pipe::create(
-            process,
-            request.capacity,
-            request.atomic_write_size,
-            request.flags,
-        )
-        .map(|(read_handle, write_handle)| {
-            PipeResponse::Create(CreatePipeResponse {
-                read_handle,
-                write_handle,
-            })
-        })
-        .map_err(RequestFailure::from),
-        PipeRequest::Read(request) => {
-            let mut output = shared_buffer(shared_buffers, request.buffer, MAX_PIPE_TRANSFER_SIZE)?;
-            let read = litebox_broker_core::pipe::read(process, request.handle, &mut output)
-                .map_err(RequestFailure::from)?;
-            Ok(PipeResponse::Read(ReadPipeResponse {
-                read: read
-                    .try_into()
-                    .map_err(|_| RequestFailure::Abort(ErrorCode::ResourceExhausted))?,
-            }))
-        }
-        PipeRequest::Write(request) => {
-            let data = shared_buffer(shared_buffers, request.buffer, MAX_PIPE_TRANSFER_SIZE)?;
-            litebox_broker_core::pipe::write(process, request.handle, &data)
-                .map_err(RequestFailure::from)
-                .and_then(|written| {
-                    Ok(PipeResponse::Write(WritePipeResponse {
-                        written: written
-                            .try_into()
-                            .map_err(|_| RequestFailure::Abort(ErrorCode::ResourceExhausted))?,
-                    }))
-                })
-        }
-    }
-}
-
 fn handle_unix_socket_request<Memory: SharedMemory>(
     process: &BrokerProcess,
     request: UnixSocketRequest,
@@ -2419,7 +2368,9 @@ mod tests {
     };
     use litebox_broker_core::{ObjectRights, PolicyEngine, SocketPolicy, VsockPolicy};
     use litebox_broker_protocol::ObjectKind;
-    use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
+    use litebox_broker_protocol::fd::{
+        FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
+    };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags, FileTimeUpdate,
         FileTimestamp, FileTimestamps, FileType, FileUser, OpenFileRequest, ReadDirectoryRequest,
@@ -2427,7 +2378,6 @@ mod tests {
         decode_directory_entries,
     };
     use litebox_broker_protocol::message::BrokerHandshakeRequest;
-    use litebox_broker_protocol::pipe::{CreatePipeRequest, ReadPipeRequest, WritePipeRequest};
     use litebox_broker_protocol::process::AllocateChildRequest;
     use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
     use litebox_broker_protocol::shared_buffer::{
@@ -2871,7 +2821,6 @@ mod tests {
         use litebox_broker_protocol::fd::{
             DupTarget, FD_LIST_STRIDE, FdCreate, FdInfo, FdOperation, FdRequest, FdResponse,
         };
-        use litebox_broker_protocol::pipe::CreatePipeRequest;
         use litebox_broker_protocol::process::{ResourceKind, ResourceLimit};
         use litebox_broker_protocol::readiness::ReadinessFlags;
 
@@ -2894,11 +2843,11 @@ mod tests {
             result => panic!("expected a descriptor response, got {result:?}"),
         };
         let pipe = || FdOperation::Create {
-            object: FdCreate::Pipe(CreatePipeRequest {
+            object: FdCreate::Pipe {
                 capacity: 4096,
                 atomic_write_size: 4096,
                 flags: FileOpenFlags::NONE,
-            }),
+            },
             cloexec: false,
         };
         parent
@@ -3955,7 +3904,7 @@ mod tests {
         else {
             panic!("eventfd creation failed");
         };
-        let fd = FdIoTarget::Number(first.number);
+        let fd = io_target(first);
         let io = |file, length, write| {
             request(BrokerOperation::Fd(FdRequest {
                 pending_child: None,
@@ -3963,6 +3912,7 @@ mod tests {
                     file,
                     buffer: single_slot_sequence(0, length),
                     write,
+                    more: false,
                 },
             }))
         };
@@ -4001,12 +3951,7 @@ mod tests {
                 protocol_version: BROKER_PROTOCOL_VERSION,
             }))]),
             std::vec::Vec::from([
-                Ok(HostReceive::Message(BrokerOperation::Pipe(
-                    PipeRequest::Read(ReadPipeRequest {
-                        handle: ObjectHandle(u64::MAX),
-                        buffer: single_slot_sequence(0, 1),
-                    }),
-                ))),
+                Ok(HostReceive::Message(read_request(0, 0).operation)),
                 Ok(HostReceive::Message(create_eventfd_operation(0))),
                 Ok(HostReceive::PeerClosed),
             ]),
@@ -4027,10 +3972,7 @@ mod tests {
     }
 
     fn test_channel_aborts_on_stale_shared_buffer_request(broker: &TestBroker) {
-        let stale_request = BrokerOperation::Pipe(PipeRequest::Read(ReadPipeRequest {
-            handle: ObjectHandle(u64::MAX),
-            buffer: single_slot_sequence(0, 1),
-        }));
+        let stale_request = read_request(0, 0).operation;
         let mut channel = FakeHostControlChannel::new(
             std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
@@ -4057,13 +3999,7 @@ mod tests {
             std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
                 protocol_version: BROKER_PROTOCOL_VERSION,
             }))]),
-            std::vec::Vec::from([Ok(HostReceive::Message(BrokerOperation::Pipe(
-                PipeRequest::Create(CreatePipeRequest {
-                    capacity: 64,
-                    atomic_write_size: 16,
-                    flags: FileOpenFlags::NONE,
-                }),
-            )))]),
+            std::vec::Vec::from([Ok(HostReceive::Message(create_pipe_operation()))]),
         );
         channel.enqueue_write_request_after_pipe_create = true;
         assert!(matches!(
@@ -4078,7 +4014,10 @@ mod tests {
         assert_eq!(channel.results.len(), 1);
         assert!(matches!(
             channel.results[0],
-            BrokerResult::Pipe(PipeResponse::Create(_))
+            BrokerResult::Fd(FdResponse::Installed {
+                second: Some(_),
+                ..
+            })
         ));
     }
 
@@ -4253,13 +4192,14 @@ mod tests {
                 file,
                 buffer: single_slot_sequence(0, 8),
                 write: false,
+                more: false,
             })
         };
         let BrokerResult::Fd(FdResponse::WouldBlock {
             object,
             retry,
             transferred: 0,
-        }) = read(FdIoTarget::Number(fd))
+        }) = read(io_target(first))
         else {
             panic!("expected a blocked timerfd read");
         };
@@ -4321,52 +4261,84 @@ mod tests {
         shared_buffers
             .write(SharedBufferSlotIndex(1), &[9])
             .unwrap();
-        let created = handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Pipe(PipeRequest::Create(CreatePipeRequest {
-                capacity: 64,
-                atomic_write_size: 16,
-                flags: FileOpenFlags::NONE,
-            })),
-            &shared_buffers,
-        );
-        let BrokerResult::Pipe(PipeResponse::Create(response)) = created else {
+        let request =
+            |operation| handle_test_request_with_buffers(&process, operation, &shared_buffers);
+        let BrokerResult::Fd(FdResponse::Installed {
+            first: reader,
+            second: Some(writer),
+            ..
+        }) = request(create_pipe_operation())
+        else {
             panic!("expected successful pipe creation");
         };
+        let read_target = io_target(reader);
+        let write_target = io_target(writer);
+        assert_eq!(
+            request(fd_io_operation(read_target, 4, 6, false, true)),
+            BrokerResult::Error(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            request(fd_io_operation(write_target, 2, 0, true, true)),
+            BrokerResult::Error(ErrorCode::InvalidArgument)
+        );
 
         shared_buffers
             .write(SharedBufferSlotIndex(2), &[1, 2, 3])
             .unwrap();
-        let write = handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Pipe(PipeRequest::Write(WritePipeRequest {
-                handle: response.write_handle,
-                buffer: single_slot_sequence(2, 3),
+        let BrokerResult::Fd(FdResponse::Continue {
+            retry,
+            transferred: 3,
+        }) = request(fd_io_operation(write_target, 2, 3, true, true))
+        else {
+            panic!("expected a pipe write continuation");
+        };
+        assert!(matches!(
+            request(BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::Close(writer.number),
             })),
-            &shared_buffers,
+            BrokerResult::Fd(FdResponse::Changed(_))
+        ));
+        let BrokerResult::Fd(FdResponse::Installed {
+            first: replacement, ..
+        }) = request(create_eventfd_operation(7))
+        else {
+            panic!("expected a replacement descriptor");
+        };
+        assert_eq!(replacement.number, writer.number);
+        shared_buffers
+            .write(SharedBufferSlotIndex(2), &1u64.to_ne_bytes())
+            .unwrap();
+        assert_eq!(
+            request(fd_io_operation(write_target, 2, 8, true, false)),
+            BrokerResult::Error(ErrorCode::UnknownObject)
         );
         assert_eq!(
-            write,
-            BrokerResult::Pipe(PipeResponse::Write(WritePipeResponse { written: 3 }))
+            request(fd_io_operation(io_target(replacement), 2, 8, false, false)),
+            BrokerResult::Fd(FdResponse::Io(8))
         );
+        let mut count = [0; 8];
+        shared_buffers
+            .read(SharedBufferSlotIndex(2), &mut count)
+            .unwrap();
+        assert_eq!(u64::from_ne_bytes(count), 7);
 
-        let read = handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Pipe(PipeRequest::Read(ReadPipeRequest {
-                handle: response.read_handle,
-                buffer: single_slot_sequence(4, 3),
-            })),
-            &shared_buffers,
+        shared_buffers
+            .write(SharedBufferSlotIndex(3), &[4, 5, 6])
+            .unwrap();
+        assert_eq!(
+            request(fd_io_operation(FdIoTarget::Retry(retry), 3, 3, true, false)),
+            BrokerResult::Fd(FdResponse::Io(3))
         );
         assert_eq!(
-            read,
-            BrokerResult::Pipe(PipeResponse::Read(ReadPipeResponse { read: 3 }))
+            request(fd_io_operation(read_target, 4, 6, false, false)),
+            BrokerResult::Fd(FdResponse::Io(6))
         );
-        let mut data = [0; 3];
+        let mut data = [0; 6];
         shared_buffers
             .read(SharedBufferSlotIndex(4), &mut data)
             .unwrap();
-        assert_eq!(data, [1, 2, 3]);
+        assert_eq!(data, [1, 2, 3, 4, 5, 6]);
         let mut second_slot = [0];
         shared_buffers
             .read(SharedBufferSlotIndex(1), &mut second_slot)
@@ -4505,18 +4477,14 @@ mod tests {
         // A send stages the handles of the objects it carries after the
         // address, and a receive gets the receiver's handles after the
         // name's room.
-        let BrokerResult::Pipe(PipeResponse::Create(carried)) = handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Pipe(PipeRequest::Create(CreatePipeRequest {
-                capacity: 64,
-                atomic_write_size: 16,
-                flags: FileOpenFlags::NONE,
-            })),
-            &shared_buffers,
-        ) else {
+        let BrokerResult::Fd(FdResponse::Installed {
+            second: Some(carried),
+            ..
+        }) = handle_test_request_with_buffers(&process, create_pipe_operation(), &shared_buffers)
+        else {
             panic!("expected pipe creation");
         };
-        let mut staged = carried.write_handle.encode().to_vec();
+        let mut staged = carried.handle.encode().to_vec();
         staged.push(6);
         assert_eq!(
             request(BrokerOperation::UnixSocket(UnixSocketRequest::Send(
@@ -4551,7 +4519,7 @@ mod tests {
             .unwrap();
         assert_eq!(encoded[0], 6);
         let object = TransferredObject::decode(encoded[8..].try_into().unwrap()).unwrap();
-        assert_ne!(object.handle, carried.write_handle);
+        assert_ne!(object.handle, carried.handle);
         assert_eq!(object.kind, ObjectKind::PipeWriteEnd);
         assert_eq!(
             complete_request(handle_request(
@@ -5031,24 +4999,33 @@ mod tests {
         };
         let shared_buffers = Arc::new(SharedBufferPool::new(memory, SHARED_BUFFER_LAYOUT).unwrap());
         let association = test_association(broker, Arc::clone(&shared_buffers));
-        let (_, first_write_handle) =
-            litebox_broker_core::pipe::create(&association.process, 64, 16, FileOpenFlags::NONE)
-                .unwrap();
-        let (_, second_write_handle) =
-            litebox_broker_core::pipe::create(&association.process, 64, 16, FileOpenFlags::NONE)
-                .unwrap();
+        let writer = || {
+            let BrokerResult::Fd(FdResponse::Installed {
+                second: Some(writer),
+                ..
+            }) = handle_test_request_with_buffers(
+                &association.process,
+                create_pipe_operation(),
+                &shared_buffers,
+            )
+            else {
+                panic!("expected pipe creation");
+            };
+            writer
+        };
+        let first_writer = writer();
+        let second_writer = writer();
 
         std::thread::scope(|scope| {
             let first_association = &association;
             let first = scope.spawn(move || {
                 first_association
-                    .execute_request(write_request(1, 0, first_write_handle), |_| Ok::<_, ()>(()))
+                    .execute_request(write_request(1, 0, first_writer), |_| Ok::<_, ()>(()))
             });
             let second_association = &association;
             let second = scope.spawn(move || {
-                second_association.execute_request(write_request(2, 1, second_write_handle), |_| {
-                    Ok::<_, ()>(())
-                })
+                second_association
+                    .execute_request(write_request(2, 1, second_writer), |_| Ok::<_, ()>(()))
             });
 
             let entered = [
@@ -5177,23 +5154,60 @@ mod tests {
     }
 
     fn read_request(request_id: u64, slot_index: u32) -> BrokerRequest {
+        let file = FdIoTarget::Number {
+            fd: u32::MAX,
+            handle: ObjectHandle(u64::MAX),
+        };
         BrokerRequest {
             request_id: RequestId(request_id),
-            operation: BrokerOperation::Pipe(PipeRequest::Read(ReadPipeRequest {
-                handle: ObjectHandle(u64::MAX),
-                buffer: single_slot_sequence(slot_index, 1),
-            })),
+            operation: fd_io_operation(file, slot_index, 1, false, false),
         }
     }
 
-    fn write_request(request_id: u64, slot_index: u32, handle: ObjectHandle) -> BrokerRequest {
+    fn write_request(request_id: u64, slot_index: u32, fd: FdInfo) -> BrokerRequest {
         BrokerRequest {
             request_id: RequestId(request_id),
-            operation: BrokerOperation::Pipe(PipeRequest::Write(WritePipeRequest {
-                handle,
-                buffer: single_slot_sequence(slot_index, 1),
-            })),
+            operation: fd_io_operation(io_target(fd), slot_index, 1, true, false),
         }
+    }
+
+    fn io_target(info: FdInfo) -> FdIoTarget {
+        FdIoTarget::Number {
+            fd: info.number,
+            handle: info.handle,
+        }
+    }
+
+    fn fd_io_operation(
+        file: FdIoTarget,
+        slot_index: u32,
+        len: u32,
+        write: bool,
+        more: bool,
+    ) -> BrokerOperation {
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Io {
+                file,
+                buffer: single_slot_sequence(slot_index, len),
+                write,
+                more,
+            },
+        })
+    }
+
+    fn create_pipe_operation() -> BrokerOperation {
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::Pipe {
+                    capacity: 64,
+                    atomic_write_size: 16,
+                    flags: FileOpenFlags::NONE,
+                },
+                cloexec: false,
+            },
+        })
     }
 
     fn create_eventfd_operation(initial_count: u64) -> BrokerOperation {
@@ -5523,15 +5537,14 @@ mod tests {
             }
             let result = &response.result;
             if self.enqueue_write_request_after_pipe_create
-                && let BrokerResult::Pipe(PipeResponse::Create(response)) = result
+                && let BrokerResult::Fd(FdResponse::Installed {
+                    second: Some(writer),
+                    ..
+                }) = result
             {
-                self.operations
-                    .push(Ok(HostReceive::Message(BrokerOperation::Pipe(
-                        PipeRequest::Write(WritePipeRequest {
-                            handle: response.write_handle,
-                            buffer: single_slot_sequence(0, 1),
-                        }),
-                    ))));
+                self.operations.push(Ok(HostReceive::Message(
+                    write_request(0, 0, *writer).operation,
+                )));
                 self.operations.push(Ok(HostReceive::PeerClosed));
             }
             self.results.push(result.clone());

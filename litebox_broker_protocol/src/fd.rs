@@ -6,7 +6,6 @@
 use core::net::SocketAddrV4;
 
 use crate::fs::{FileError, FileOpenFlags, FileStatus, FileStatusFlags, OpenFileRequest};
-use crate::pipe::CreatePipeRequest;
 use crate::process::OpenProcessHandleRequest;
 use crate::readiness::ReadinessFlags;
 use crate::shared_buffer::{
@@ -98,7 +97,7 @@ wire_enum! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FdCreate {
         Open(OpenFileRequest),
-        Pipe(CreatePipeRequest),
+        Pipe { capacity: u64, atomic_write_size: u64, flags: FileOpenFlags },
         Inet(CreateSocketRequest),
         Unix(CreateUnixSocketRequest),
         UnixPair(CreateUnixSocketRequest),
@@ -119,9 +118,9 @@ wire_enum! {
     /// Looks up a descriptor number or resumes I/O on the previously resolved open file.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdIoTarget {
-        /// Start I/O on the open file currently installed at this descriptor number.
-        Number(u32),
-        /// Resume I/O on the retained open file using the ID from `FdResponse::WouldBlock`.
+        /// Start I/O only if this descriptor number still refers to the expected open file.
+        Number { fd: u32, handle: ObjectHandle },
+        /// Resume I/O using the ID from `FdResponse::WouldBlock` or `FdResponse::Continue`.
         Retry(u64),
     }
 }
@@ -142,7 +141,9 @@ wire_enum! {
         /// Counter reads return one native-endian u64. Eventfd writes contain one native-endian
         /// u64 per staged iovec (one for `write`), applied in order. If a word blocks, the
         /// `WouldBlock` reply counts the bytes already applied; retry with only the remaining words.
-        Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool },
+        /// Pipe I/O transfers at most one slot. `more` marks a nonempty pipe write window
+        /// followed by more data; a blocking write then retains the file across windows.
+        Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
         CancelIo(u64),
         Stat(u32),
         GetStatus(u32),
@@ -192,5 +193,7 @@ wire_enum! {
         Status(FileStatusFlags),
         Timer(TimerSpec),
         Readiness(ReadinessFlags),
+        /// The entire window was accepted. Send the next window without waiting for readiness.
+        Continue { retry: u64, transferred: u32 },
     }
 }

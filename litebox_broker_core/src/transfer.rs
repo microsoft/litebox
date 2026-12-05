@@ -42,7 +42,7 @@ pub fn bounce_buffer(length: usize) -> Result<Vec<u8>> {
 pub fn copy_from_queue(
     queue: &VecDeque<u8>,
     range: Range<usize>,
-    destination: &mut dyn ReadBuffer,
+    destination: &mut (impl ReadBuffer + ?Sized),
 ) -> Result<()> {
     let (front, back) = queue.as_slices();
     let split = front.len();
@@ -65,7 +65,7 @@ pub fn copy_from_queue(
 pub fn take_from_queue(
     queue: &mut VecDeque<u8>,
     length: usize,
-    destination: &mut dyn ReadBuffer,
+    destination: &mut (impl ReadBuffer + ?Sized),
 ) -> Result<()> {
     copy_from_queue(queue, 0..length, destination)?;
     queue.drain(..length);
@@ -81,7 +81,7 @@ pub fn take_from_queue(
 pub fn append_to_queue(
     queue: &mut VecDeque<u8>,
     length: usize,
-    source: &dyn WriteBuffer,
+    source: &(impl WriteBuffer + ?Sized),
 ) -> Result<()> {
     queue
         .try_reserve(length)

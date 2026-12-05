@@ -8,6 +8,7 @@ use alloc::{sync::Arc, vec::Vec};
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
     DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, MAX_FD_ENTRIES,
+    MAX_FD_IO_SIZE,
 };
 use litebox_broker_protocol::fs::{
     FileMode, FileNodeInfo, FileOpenFlags, FileStatus, FileType, FileUser,
@@ -65,7 +66,7 @@ struct Table {
     closed: bool,
     /// Last issued retry ID. Starts at 0; IDs are never reused within this table.
     next_retry: u64,
-    /// Open files kept alive by blocked I/O, keyed by retry ID until retried or canceled.
+    /// Open files retained between I/O attempts, keyed by retry ID until retried or canceled.
     blocked: Vec<(u64, OpenFile)>,
 }
 
@@ -522,19 +523,53 @@ impl BrokerProcess {
         target: FdIoTarget,
         buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
         write: bool,
+        more: bool,
     ) -> Result<FdResponse> {
         const WORD_SIZE: u32 = u64::BITS / 8;
         let file = {
             let mut table = self.files.0.lock();
             match target {
-                FdIoTarget::Number(fd) => self.open_fd_locked(&table, fd)?,
+                FdIoTarget::Number { fd, handle } => {
+                    let file = self.open_fd_locked(&table, fd)?;
+                    if file.identity != handle {
+                        return Err(BrokerError::UnknownObject);
+                    }
+                    file
+                }
                 FdIoTarget::Retry(retry) => table.take_retry(retry)?,
             }
         };
         let len = u32::try_from(buffer.len()).map_err(|_| BrokerError::InvalidArgument)?;
+        if len > MAX_FD_IO_SIZE || (more && (!write || len == 0)) {
+            return Err(BrokerError::InvalidArgument);
+        }
         let mut transferred = 0;
         let result = (|| {
             let mut object = file.object.write();
+            if let ObjectEntry::Pipe(pipe) = &*object {
+                file.require(if write {
+                    ObjectRights::WRITE
+                } else {
+                    ObjectRights::WAIT
+                })?;
+                if write {
+                    transferred = u32::try_from(pipe.write(buffer)?)
+                        .map_err(|_| BrokerError::InvalidArgument)?;
+                    if !pipe.nonblocking() {
+                        if transferred < len {
+                            return Err(BrokerError::WouldBlock);
+                        }
+                        return Ok(more);
+                    }
+                } else {
+                    transferred = u32::try_from(pipe.read(buffer)?)
+                        .map_err(|_| BrokerError::InvalidArgument)?;
+                }
+                return Ok(false);
+            }
+            if more {
+                return Err(BrokerError::InvalidArgument);
+            }
             if write {
                 let event = match &mut *object {
                     ObjectEntry::Event(event) => event,
@@ -565,10 +600,10 @@ impl BrokerProcess {
                 buffer.copy_from_slice_at(0, &value.to_ne_bytes())?;
                 transferred = WORD_SIZE;
             }
-            Ok(())
+            Ok(false)
         })();
         let result = match result {
-            Err(BrokerError::WouldBlock) => (|| {
+            Ok(true) | Err(BrokerError::WouldBlock) => (|| {
                 let mut table = self.files.0.lock();
                 if table.closed {
                     return Err(BrokerError::PeerClosed);
@@ -587,15 +622,19 @@ impl BrokerProcess {
                 table.next_retry = retry;
                 let object = file.identity;
                 table.blocked.push((retry, file));
-                Ok(FdResponse::WouldBlock {
-                    object,
-                    retry,
-                    transferred,
+                Ok(if result == Ok(true) {
+                    FdResponse::Continue { retry, transferred }
+                } else {
+                    FdResponse::WouldBlock {
+                        object,
+                        retry,
+                        transferred,
+                    }
                 })
             })(),
-            result => result.map(|()| FdResponse::Io(transferred)),
+            result => result.map(|_| FdResponse::Io(transferred)),
         };
-        // Words already applied must be reported even if the rest of the write fails.
+        // Report bytes already transferred even if the attempt cannot continue.
         match result {
             Err(_) if transferred != 0 => Ok(FdResponse::Io(transferred)),
             result => result,
@@ -609,19 +648,27 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Returns synthesized metadata for an eventfd or timerfd.
+    /// Returns synthesized metadata for a pipe, eventfd or timerfd.
     pub fn fd_stat(&self, fd: u32) -> Result<FileStatus> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-        if !matches!(
-            *file.object.read(),
-            ObjectEntry::Event(_) | ObjectEntry::Timer(_)
-        ) {
-            return Err(BrokerError::UnsupportedOperation);
-        }
+        let (file_type, mode) = match &*file.object.read() {
+            ObjectEntry::Pipe(pipe) => (
+                FileType::Fifo,
+                if pipe.is_read_end() {
+                    FileMode::RUSR
+                } else {
+                    FileMode::WUSR
+                },
+            ),
+            ObjectEntry::Event(_) | ObjectEntry::Timer(_) => {
+                (FileType::AnonymousInode, FileMode::RUSR | FileMode::WUSR)
+            }
+            _ => return Err(BrokerError::UnsupportedOperation),
+        };
         // XXX: Assign real inode identities and ownership to these objects.
         Ok(FileStatus {
-            file_type: FileType::AnonymousInode,
-            mode: FileMode::RUSR | FileMode::WUSR,
+            file_type,
+            mode,
             size: 0,
             owner: FileUser::ROOT,
             node_info: FileNodeInfo {

@@ -24,7 +24,6 @@ pub mod error;
 pub mod fd;
 pub mod fs;
 pub mod message;
-pub mod pipe;
 pub mod process;
 pub mod process_group;
 #[cfg(verus_only)]

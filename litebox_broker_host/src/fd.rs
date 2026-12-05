@@ -13,11 +13,10 @@ use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
 
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
-    PipeRequest, PipeResponse, ProcessRequest, ProcessResponse, ReadinessQueueRequest,
-    ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool, SharedBufferSequence,
-    SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest, UnixSocketResponse,
-    VsockSocketRequest, VsockSocketResponse, handle_pipe_request, handle_request,
-    handle_unix_socket_request, write_shared_buffer,
+    ProcessRequest, ProcessResponse, ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink,
+    RequestResult, SharedBufferPool, SharedBufferSequence, SharedMemory, SocketRequest,
+    SocketResponse, UnixSocketRequest, UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
+    handle_request, handle_unix_socket_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -83,9 +82,10 @@ pub(super) fn handle<Memory: SharedMemory>(
                 file,
                 buffer,
                 write,
+                more,
             } => {
                 let mut buffer = super::shared_buffer(buffers, buffer, MAX_FD_IO_SIZE)?;
-                target.fd_io(file, &mut buffer, write)?
+                target.fd_io(file, &mut buffer, write, more)?
             }
             FdOperation::CancelIo(retry) => {
                 target.cancel_fd_io(retry)?;
@@ -152,19 +152,18 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::File(FileRequest::Open(request)),
             FdKind::File,
         ),
-        FdCreate::Pipe(request) => {
+        FdCreate::Pipe {
+            capacity,
+            atomic_write_size,
+            flags,
+        } => {
             let pending = target.reserve_fds::<2>(cloexec)?;
-            let response = handle_pipe_request(process, PipeRequest::Create(request), buffers)?;
-            let PipeResponse::Create(response) = response else {
-                unreachable!()
-            };
+            let (read, write) =
+                litebox_broker_core::pipe::create(process, capacity, atomic_write_size, flags)?;
             let ([first, second], revision) = pending.install(
                 process,
                 target,
-                [
-                    (response.read_handle, FdKind::PipeRead),
-                    (response.write_handle, FdKind::PipeWrite),
-                ],
+                [(read, FdKind::PipeRead), (write, FdKind::PipeWrite)],
                 readiness,
             )?;
             return Ok(FdResponse::Installed {
