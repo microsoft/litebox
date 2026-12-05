@@ -37,6 +37,14 @@
         }                                                                     \
     } while (0)
 
+static inline pid_t raw_fork(void) {
+#ifdef SYS_fork
+    return (pid_t)syscall(SYS_fork);
+#else
+    return (pid_t)syscall(SYS_clone, SIGCHLD, 0, NULL, NULL, 0);
+#endif
+}
+
 static inline long itimer_value_us(const struct itimerval *iv) {
     return (long)iv->it_value.tv_sec * 1000000L + (long)iv->it_value.tv_usec;
 }

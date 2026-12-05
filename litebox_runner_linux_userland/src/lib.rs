@@ -611,8 +611,10 @@ fn run_program(
     #[cfg(feature = "lock_tracing")]
     litebox::sync::start_recording();
 
+    let platform = shim.platform();
+    // SAFETY: The loaded program provides the guest entrypoints and initializes the context.
     unsafe {
-        litebox_platform_linux_userland::run_thread(
+        platform.run_initial_thread(
             program.entrypoints,
             &mut litebox_common_linux::PtRegs::default(),
         );
@@ -620,6 +622,7 @@ fn run_program(
     // The guest's other threads may outlive its first thread, which ran here, so the host must
     // deliver guest signals (e.g., an alarm's) to them rather than to this thread.
     litebox_platform_linux_userland::with_guest_signals_blocked(|| {
+        let exit_status = program.process.wait_for_exit_status();
         #[cfg(feature = "lock_tracing")]
         {
             litebox::sync::stop_recording();
@@ -637,9 +640,7 @@ fn run_program(
         // The shell exit code cannot tell a signal death from an exit with code
         // 128+signal, so report the guest status for the parent to observe. If the
         // report fails, the broker falls back to the runner's host exit status.
-        let _ = shim
-            .litebox()
-            .report_exit_status(program.process.wait_for_exit_status());
+        let _ = shim.litebox().report_exit_status(exit_status);
         program.process.wait_for_unix_shell_exit_code()
     })
 }

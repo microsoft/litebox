@@ -226,8 +226,9 @@ impl ForkLauncher {
     ///
     /// # Safety
     ///
-    /// All other relevant guest threads must remain paused until this call returns. The startup
-    /// payload must describe the calling thread and its process's current, stable guest state.
+    /// All other relevant guest threads must remain paused until this call returns. Exited
+    /// threads' host state must be quiescent for cloning. The startup payload must describe the
+    /// calling thread and its process's current, stable guest state.
     /// Any memory state retained by the runner must describe the same process and have no held
     /// locks or users that survive only in the copied runtime.
     pub unsafe fn start(
@@ -2077,6 +2078,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let payload = startup
                 .encode()
                 .expect("the startup fit with placeholder handles");
+            self.global.platform.wait_for_thread_teardown();
             // SAFETY: Sibling guest threads remain paused, and the payload snapshots this
             // calling thread and the stable process state.
             match unsafe { launcher.start(child, &payload) } {
