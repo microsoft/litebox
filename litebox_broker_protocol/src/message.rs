@@ -14,10 +14,6 @@ use crate::fs::{
     TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
     WriteFileResponse,
 };
-use crate::pipe::{
-    CreatePipeRequest, CreatePipeResponse, ReadPipeRequest, ReadPipeResponse, WritePipeRequest,
-    WritePipeResponse,
-};
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
@@ -95,8 +91,6 @@ wire_enum! {
         GetStatusFlags(ObjectHandle),
         /// Change status flags of a broker-owned object.
         SetStatusFlags(SetStatusFlagsRequest),
-        /// Pipe object request family.
-        Pipe(PipeRequest),
         /// Socket object request family.
         Socket(SocketRequest),
         /// Fill a shared buffer with cryptographically secure random bytes.
@@ -146,10 +140,6 @@ impl BrokerOperation {
                     },
                 ..
             })
-            | Self::Pipe(
-                PipeRequest::Read(ReadPipeRequest { buffer, .. })
-                | PipeRequest::Write(WritePipeRequest { buffer, .. }),
-            )
             | Self::Socket(
                 SocketRequest::Send(SendSocketRequest { buffer, .. })
                 | SocketRequest::SendTo(SendToSocketRequest { buffer, .. })
@@ -244,7 +234,6 @@ impl BrokerOperation {
                 | ProcessRequest::GetParentExitSignal(_)
                 | ProcessRequest::SetParentExitSignal(_),
             )
-            | Self::Pipe(PipeRequest::Create(_))
             | Self::Socket(
                 SocketRequest::Create(_)
                 | SocketRequest::Connect(_)
@@ -596,19 +585,6 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Broker-owned pipe object request.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum PipeRequest {
-        /// Create a broker-owned byte pipe.
-        Create(CreatePipeRequest),
-        /// Read bytes from a pipe.
-        Read(ReadPipeRequest),
-        /// Write bytes to a pipe.
-        Write(WritePipeRequest),
-    }
-}
-
-wire_enum! {
     /// Broker-owned Unix socket request.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum UnixSocketRequest {
@@ -692,8 +668,6 @@ wire_enum! {
         StatusFlags(FileStatusFlags),
         /// Status flags of a broker-owned object were changed.
         StatusFlagsSet,
-        /// Pipe object response family.
-        Pipe(PipeResponse),
         /// Socket object response family.
         Socket(SocketResponse),
         /// The requested shared buffer was filled with random bytes.
@@ -899,19 +873,6 @@ wire_enum! {
         Sent,
         /// Take operation response.
         Take(SignalEvent),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned pipe object response.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum PipeResponse {
-        /// Create operation response.
-        Create(CreatePipeResponse),
-        /// Read operation response.
-        Read(ReadPipeResponse),
-        /// Write operation response.
-        Write(WritePipeResponse),
     }
 }
 

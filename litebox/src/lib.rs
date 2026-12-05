@@ -23,7 +23,6 @@ pub mod fs;
 pub mod guest_fd;
 pub mod inet_socket;
 pub mod mm;
-pub mod pipes;
 pub mod platform;
 pub mod process;
 pub mod random;

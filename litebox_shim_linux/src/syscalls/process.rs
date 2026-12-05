@@ -3,11 +3,11 @@
 
 //! Process/thread related syscalls.
 
-use crate::syscalls::file::AnyTypedFd;
 use crate::syscalls::signal::{
     PendingSignals, SignalHandlersInner, SignalState, child_termination, siginfo_child,
     siginfo_kill_from, siginfo_tkill_from,
 };
+use crate::syscalls::{fd_cache::Fd, file::AnyTypedFd};
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
@@ -31,6 +31,7 @@ use litebox::platform::{ForkError, ForkResult, ProcessHandle, ProcessProvider};
 use litebox::process::{NamespacesToJoin, PendingChild, Process, ProcessError};
 use litebox::sync::{Mutex, RwLock};
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::fd::FdKind;
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions,
@@ -1208,10 +1209,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// namespaces to join, where Linux fails with `ESRCH`. The broker doesn't learn of the
     /// leader's exit, since the shim keeps its initial broker thread until the process ends.
     pub(crate) fn sys_setns(&self, fd: i32, nstype: CloneFlags) -> Result<usize, Errno> {
-        let pidfd = match self.typed_fd(fd)? {
-            AnyTypedFd::Pidfd(pidfd) => pidfd,
+        let pidfd = match self.fd(fd)? {
+            Fd::Typed(AnyTypedFd::Pidfd(pidfd)) => pidfd,
+            Fd::Broker(info) if matches!(info.kind, FdKind::Event | FdKind::Timer) => {
+                return Err(Errno::EBADF);
+            }
             // Linux's `setns` doesn't look up `O_PATH` descriptors.
-            AnyTypedFd::File(file)
+            Fd::Typed(AnyTypedFd::File(file))
                 if self
                     .global
                     .with_file(&file, super::file::File::access_mode)?

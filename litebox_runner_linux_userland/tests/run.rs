@@ -1637,7 +1637,7 @@ console.log(content);
 
     pipe_runner.broker_socket(&control_socket_path).run();
     // Each close of a pipe end reaches the broker, including the duplicate writer.
-    assert_eq!(broker_thread.next_close_object_count(), 11);
+    assert_eq!(broker_thread.next_close_object_count(), 19);
 
     urandom_runner
         .broker_socket(&control_socket_path)

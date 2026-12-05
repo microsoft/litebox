@@ -34,6 +34,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         file: FdIoTarget,
         buffer: SharedBufferSequence,
         write: bool,
+        more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, Channel::Error> {
         if write && !bytes.is_empty() {
@@ -45,15 +46,24 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 file,
                 buffer,
                 write,
+                more,
             },
         })?;
         let count = match response {
-            FdResponse::Io(count)
-            | FdResponse::WouldBlock {
-                transferred: count, ..
-            } => count as usize,
-            _ => 0,
+            FdResponse::Io(count) => count as usize,
+            FdResponse::WouldBlock { transferred, .. } if (transferred as usize) < bytes.len() => {
+                transferred as usize
+            }
+            FdResponse::Continue { transferred, .. }
+                if write && more && transferred as usize == bytes.len() =>
+            {
+                transferred as usize
+            }
+            _ => return Err(BrokerLocalError::Broker(ErrorCode::Internal)),
         };
+        if count > bytes.len() {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        }
         if !write && count != 0 {
             self.read_shared_buffer(buffer, &mut bytes[..count]);
         }

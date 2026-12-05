@@ -6,10 +6,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    net::SocketAddrV4,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::net::SocketAddrV4;
 
 use hashbrown::HashMap;
 use litebox_broker_local::{BrokerLocal, ReceivedUnixSocket};
@@ -22,7 +19,6 @@ use litebox_broker_protocol::fs::{
     FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE,
     MapFileResponse, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
-use litebox_broker_protocol::pipe::{CreatePipeResponse, MAX_PIPE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
     HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
@@ -452,25 +448,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         events: &mut [ReadyEvent],
     ) -> core::result::Result<usize, BrokerControlError>;
 
-    fn create_pipe(
-        &self,
-        capacity: u64,
-        atomic_write_size: u64,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<CreatePipeResponse, BrokerControlError>;
-
-    fn read_pipe(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-    ) -> core::result::Result<usize, BrokerControlError>;
-
-    fn write_pipe(
-        &self,
-        handle: ObjectHandle,
-        data: &dyn WriteBuffer,
-    ) -> core::result::Result<usize, BrokerControlError>;
-
     fn open_file(
         &self,
         dir: PathAnchor,
@@ -883,6 +860,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         pending_child: Option<ProcessId>,
         file: FdIoTarget,
         write: bool,
+        more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError>;
 
@@ -917,7 +895,6 @@ pub(crate) trait BrokerControl: SegmentControl {
 
 pub(crate) struct BrokerPollableRegistry<Platform: RawSyncPrimitivesProvider> {
     pollables: Mutex<Platform, HashMap<ObjectHandle, RegisteredPollable<Platform>>>,
-    epoch: AtomicU64,
 }
 
 struct RegisteredPollable<Platform: RawSyncPrimitivesProvider> {
@@ -955,12 +932,7 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     pub(crate) fn new() -> Self {
         Self {
             pollables: Mutex::new(HashMap::new()),
-            epoch: AtomicU64::new(0),
         }
-    }
-
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
     }
 
     pub(crate) fn temporary_pollable(self: &Arc<Self>, handle: ObjectHandle) -> FdPollable<Platform>
@@ -1012,7 +984,6 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     where
         Platform: TimeProvider,
     {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
         let events = readiness_events(readiness);
         let pollee = {
             let mut pollables = self.pollables.lock();
@@ -1037,7 +1008,6 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     where
         Platform: TimeProvider,
     {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
         let pollables = {
             let mut pollables = Vec::new();
             self.pollables.lock().retain(|_, registered| {
@@ -1780,39 +1750,6 @@ where
         self.request(|local| local.take_ready(queue, lease.sequence(), events))
     }
 
-    fn create_pipe(
-        &self,
-        capacity: u64,
-        atomic_write_size: u64,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<CreatePipeResponse, BrokerControlError> {
-        self.request(|local| local.create_pipe(capacity, atomic_write_size, flags))
-    }
-
-    fn read_pipe(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-    ) -> core::result::Result<usize, BrokerControlError> {
-        if data.len() > MAX_PIPE_TRANSFER_SIZE as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let lease = self.acquire_shared_buffer(data.len())?;
-        self.request(|local| local.read_pipe(handle, lease.sequence(), data))
-    }
-
-    fn write_pipe(
-        &self,
-        handle: ObjectHandle,
-        data: &dyn WriteBuffer,
-    ) -> core::result::Result<usize, BrokerControlError> {
-        if data.len() > MAX_PIPE_TRANSFER_SIZE as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let lease = self.acquire_shared_buffer(data.len())?;
-        self.request(|local| local.write_pipe(handle, lease.sequence(), data))
-    }
-
     fn open_file(
         &self,
         dir: PathAnchor,
@@ -2469,10 +2406,11 @@ where
         pending_child: Option<ProcessId>,
         file: FdIoTarget,
         write: bool,
+        more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError> {
         let lease = self.acquire_shared_buffer(bytes.len())?;
-        self.request(|local| local.fd_io(pending_child, file, lease.sequence(), write, bytes))
+        self.request(|local| local.fd_io(pending_child, file, lease.sequence(), write, more, bytes))
     }
 
     fn accept_unix_fd(
@@ -2570,9 +2508,8 @@ mod tests {
     use std::time::Duration;
 
     use litebox_broker_protocol::message::{
-        BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult, PipeRequest, PipeResponse,
+        BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
     };
-    use litebox_broker_protocol::pipe::{ReadPipeResponse, WritePipeResponse};
     use litebox_broker_protocol::shared_buffer::{
         SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SHARED_BUFFER_SLOT_SIZE,
         SharedBufferSequence,
@@ -2583,6 +2520,83 @@ mod tests {
     use litebox_broker_local::test_support::test_broker_local;
 
     use crate::platform::mock::MockPlatform;
+
+    #[test]
+    fn fd_io_observes_only_its_endpoint_before_the_reply() {
+        use crate::event::wait::{WaitError, WaitState};
+        use crate::guest_fd::FdIoError;
+        use litebox_broker_protocol::fd::FdKind;
+        use std::sync::OnceLock;
+
+        struct Channel(Arc<OnceLock<Arc<BrokerPollableRegistry<MockPlatform>>>>);
+
+        impl LocalCallChannel for Channel {
+            type Error = Infallible;
+
+            fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, Self::Error> {
+                let BrokerOperation::Fd(FdRequest { operation, .. }) = request.operation else {
+                    panic!("expected fd operation");
+                };
+                let response = match operation {
+                    FdOperation::Io {
+                        file: FdIoTarget::Number { fd, handle },
+                        write: false,
+                        ..
+                    } => {
+                        let ready = if fd == 1 { handle } else { ObjectHandle(7) };
+                        self.0
+                            .get()
+                            .unwrap()
+                            .notify_readiness(ready, ReadinessFlags::CLOSED);
+                        FdResponse::WouldBlock {
+                            object: handle,
+                            retry: u64::from(fd),
+                            transferred: 0,
+                        }
+                    }
+                    FdOperation::Io {
+                        file: FdIoTarget::Retry(1),
+                        ..
+                    } => FdResponse::Io(0),
+                    FdOperation::CancelIo(2) => FdResponse::Done,
+                    _ => panic!("unexpected fd operation: {operation:?}"),
+                };
+                Ok(BrokerResponse {
+                    request_id: request.request_id,
+                    result: BrokerResult::Fd(response),
+                })
+            }
+        }
+
+        let registry = Arc::new(OnceLock::new());
+        let local = test_broker_local(
+            Channel(Arc::clone(&registry)),
+            Arc::new(TestSharedMemory::new()),
+        );
+        let platform = MockPlatform::new();
+        let litebox = crate::LiteBox::new_with_broker_local(platform, local);
+        assert!(registry.set(litebox.broker_pollable_registry()).is_ok());
+        let wait = WaitState::new(platform);
+        // Observe notifications delivered during the request, without waiting for any later wake.
+        let read = |number, handle| {
+            let fd = FdInfo {
+                number,
+                handle: ObjectHandle(handle),
+                kind: FdKind::PipeRead,
+            };
+            litebox.fd_read(
+                None,
+                fd,
+                &wait.context().with_timeout(Duration::ZERO),
+                &mut [0u8][..],
+            )
+        };
+        assert!(matches!(read(1, 7), Ok(0)));
+        assert!(matches!(
+            read(2, 8),
+            Err(FdIoError::Wait(WaitError::TimedOut))
+        ));
+    }
 
     #[test]
     fn concurrent_pipe_writes_use_distinct_shared_buffer_leases() {
@@ -2600,10 +2614,23 @@ mod tests {
             Arc::new(BrokerPollableRegistry::new()),
         ));
         let first_control = Arc::clone(&control);
-        let first = std::thread::spawn(move || first_control.write_pipe(ObjectHandle(1), b"first"));
+        let first = std::thread::spawn(move || {
+            let mut bytes = *b"first";
+            let file = FdIoTarget::Number {
+                fd: 1,
+                handle: ObjectHandle(1),
+            };
+            first_control.fd_io(None, file, true, false, &mut bytes)
+        });
         let second_control = Arc::clone(&control);
-        let second =
-            std::thread::spawn(move || second_control.write_pipe(ObjectHandle(2), b"second"));
+        let second = std::thread::spawn(move || {
+            let mut bytes = *b"second";
+            let file = FdIoTarget::Number {
+                fd: 2,
+                handle: ObjectHandle(2),
+            };
+            second_control.fd_io(None, file, true, false, &mut bytes)
+        });
 
         let first_observed = observed_receiver
             .recv_timeout(Duration::from_secs(1))
@@ -2623,8 +2650,8 @@ mod tests {
         let (released, available) = &*release;
         *released.lock().unwrap() = true;
         available.notify_all();
-        assert_eq!(first.join().unwrap().unwrap(), 5);
-        assert_eq!(second.join().unwrap().unwrap(), 6);
+        assert_eq!(first.join().unwrap().unwrap(), FdResponse::Io(5));
+        assert_eq!(second.join().unwrap().unwrap(), FdResponse::Io(6));
     }
 
     #[test]
@@ -2642,15 +2669,22 @@ mod tests {
             local,
             Arc::new(BrokerPollableRegistry::new()),
         ));
-        let read = |control: Arc<BrokerLocalControl<MockPlatform, _>>, handle| {
+        let read = |control: Arc<BrokerLocalControl<MockPlatform, _>>, number| {
             let mut data = [0; 3];
-            let read = control.read_pipe(handle, &mut data)?;
-            Ok::<_, BrokerControlError>(data[..read].to_vec())
+            let file = FdIoTarget::Number {
+                fd: number,
+                handle: ObjectHandle(u64::from(number)),
+            };
+            assert_eq!(
+                control.fd_io(None, file, false, false, &mut data).unwrap(),
+                FdResponse::Io(3)
+            );
+            data
         };
         let first_control = Arc::clone(&control);
-        let first = std::thread::spawn(move || read(first_control, ObjectHandle(1)));
+        let first = std::thread::spawn(move || read(first_control, 1));
         let second_control = Arc::clone(&control);
-        let second = std::thread::spawn(move || read(second_control, ObjectHandle(2)));
+        let second = std::thread::spawn(move || read(second_control, 2));
 
         let first_buffer = observed_receiver
             .recv_timeout(Duration::from_secs(1))
@@ -2667,8 +2701,8 @@ mod tests {
         let (released, available) = &*release;
         *released.lock().unwrap() = true;
         available.notify_all();
-        assert_eq!(first.join().unwrap().unwrap(), [1; 3]);
-        assert_eq!(second.join().unwrap().unwrap(), [2; 3]);
+        assert_eq!(first.join().unwrap(), [1; 3]);
+        assert_eq!(second.join().unwrap(), [2; 3]);
     }
 
     #[derive(Clone)]
@@ -2741,23 +2775,32 @@ mod tests {
             &self,
             request: BrokerRequest,
         ) -> core::result::Result<BrokerResponse, Self::Error> {
-            let BrokerOperation::Pipe(PipeRequest::Write(write)) = request.operation else {
+            let BrokerOperation::Fd(FdRequest {
+                operation:
+                    FdOperation::Io {
+                        buffer,
+                        write: true,
+                        more: false,
+                        ..
+                    },
+                ..
+            }) = request.operation
+            else {
                 panic!("unexpected broker request");
             };
-            let descriptor = write
-                .buffer
+            let descriptor = buffer
                 .descriptors(SHARED_BUFFER_LAYOUT)
                 .unwrap()
                 .next()
                 .unwrap();
-            let mut payload = std::vec![0; write.buffer.length() as usize];
+            let mut payload = std::vec![0; buffer.length() as usize];
             self.memory
                 .read(
                     descriptor.slot_index.0 as usize * SHARED_BUFFER_SLOT_SIZE as usize,
                     &mut payload,
                 )
                 .unwrap();
-            self.observed_sender.send((write.buffer, payload)).unwrap();
+            self.observed_sender.send((buffer, payload)).unwrap();
             let (released, available) = &*self.release;
             let mut released = released.lock().unwrap();
             while !*released {
@@ -2765,9 +2808,7 @@ mod tests {
             }
             Ok(BrokerResponse {
                 request_id: request.request_id,
-                result: BrokerResult::Pipe(PipeResponse::Write(WritePipeResponse {
-                    written: write.buffer.length(),
-                })),
+                result: BrokerResult::Fd(FdResponse::Io(buffer.length())),
             })
         }
     }
@@ -2779,15 +2820,21 @@ mod tests {
             &self,
             request: BrokerRequest,
         ) -> core::result::Result<BrokerResponse, Self::Error> {
-            let BrokerOperation::Pipe(PipeRequest::Read(read)) = request.operation else {
+            let BrokerOperation::Fd(FdRequest {
+                operation:
+                    FdOperation::Io {
+                        file: FdIoTarget::Number { fd, .. },
+                        buffer,
+                        write: false,
+                        more: false,
+                    },
+                ..
+            }) = request.operation
+            else {
                 panic!("unexpected broker request");
             };
-            let payload = std::vec![
-                u8::try_from(read.handle.0).unwrap();
-                read.buffer.length() as usize
-            ];
-            let descriptor = read
-                .buffer
+            let payload = std::vec![u8::try_from(fd).unwrap(); buffer.length() as usize];
+            let descriptor = buffer
                 .descriptors(SHARED_BUFFER_LAYOUT)
                 .unwrap()
                 .next()
@@ -2798,7 +2845,7 @@ mod tests {
                     &payload,
                 )
                 .unwrap();
-            self.observed_sender.send(read.buffer).unwrap();
+            self.observed_sender.send(buffer).unwrap();
             let (released, available) = &*self.release;
             let mut released = released.lock().unwrap();
             while !*released {
@@ -2806,9 +2853,7 @@ mod tests {
             }
             Ok(BrokerResponse {
                 request_id: request.request_id,
-                result: BrokerResult::Pipe(PipeResponse::Read(ReadPipeResponse {
-                    read: read.buffer.length(),
-                })),
+                result: BrokerResult::Fd(FdResponse::Io(buffer.length())),
             })
         }
     }

@@ -480,6 +480,7 @@ impl From<FileType> for InodeType {
             FileType::CharacterDevice => InodeType::CharDevice,
             FileType::SymbolicLink => InodeType::SymLink,
             FileType::AnonymousInode => InodeType::Anonymous,
+            FileType::Fifo => InodeType::NamedPipe,
             _ => unimplemented!(),
         }
     }
@@ -513,6 +514,7 @@ impl From<FileType> for DirentType {
             FileType::CharacterDevice => DirentType::CharDevice,
             FileType::SymbolicLink => DirentType::SymLink,
             FileType::AnonymousInode => DirentType::Unknown,
+            FileType::Fifo => DirentType::NamedPipe,
             _ => unimplemented!(),
         }
     }

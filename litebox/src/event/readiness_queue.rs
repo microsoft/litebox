@@ -31,7 +31,6 @@ use crate::{
     },
     fs::{File, errors::StatusFlagsError},
     inet_socket::InetSocket,
-    pipes::PipeEnd,
     process::{Process, ProcessError},
     sync::RawSyncPrimitivesProvider,
     unix_socket::UnixSocket,
@@ -66,8 +65,6 @@ pub enum ReadinessQueueError {
 pub enum ReadinessTarget<'a, Platform: RawSyncPrimitivesProvider + TimeProvider> {
     /// A file, which can be watched only if its reads or writes can block.
     File(&'a File<Platform>),
-    /// A pipe end.
-    Pipe(&'a PipeEnd<Platform>),
     /// A Unix socket.
     UnixSocket(&'a UnixSocket<Platform>),
     /// An IPv4 socket.
@@ -279,7 +276,6 @@ fn with_target_handle<Platform: RawSyncPrimitivesProvider + TimeProvider>(
 ) -> Result<(), ReadinessQueueError> {
     let result = match target {
         ReadinessTarget::File(file) => request(file.handle()),
-        ReadinessTarget::Pipe(pipe) => request(pipe.handle()),
         ReadinessTarget::UnixSocket(socket) => request(socket.handle()),
         ReadinessTarget::InetSocket(socket) => request(socket.handle()),
         ReadinessTarget::VsockSocket(socket) => request(socket.handle()),

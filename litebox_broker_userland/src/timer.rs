@@ -210,7 +210,7 @@ mod tests {
         BrokerError, CallerCredential, ObjectRights, PolicyEngine, Result, timer,
     };
     use litebox_broker_protocol::ObjectHandle;
-    use litebox_broker_protocol::fd::{FdIoTarget, FdKind, FdResponse};
+    use litebox_broker_protocol::fd::{FdInfo, FdIoTarget, FdKind, FdResponse};
     use litebox_broker_protocol::fs::FileOpenFlags;
     use litebox_broker_protocol::readiness::ReadinessFlags;
     use litebox_broker_protocol::timer::{TimerClock, TimerSpec};
@@ -303,16 +303,20 @@ mod tests {
             receiver.recv_timeout(timeout),
             Ok((later.handle, ReadinessFlags::READ))
         );
-        let read = |fd| {
+        let read = |fd: FdInfo| {
             let mut bytes = [0; 8];
+            let file = FdIoTarget::Number {
+                fd: fd.number,
+                handle: fd.handle,
+            };
             assert_eq!(
-                process.fd_io(FdIoTarget::Number(fd), bytes.as_mut_slice(), false)?,
+                process.fd_io(file, bytes.as_mut_slice(), false, false)?,
                 FdResponse::Io(8)
             );
             Ok(u64::from_ne_bytes(bytes))
         };
-        assert_eq!(read(sooner.number), Ok(1));
-        assert_eq!(read(later.number), Ok(1));
-        assert_eq!(read(later.number), Err(BrokerError::NonBlockingWouldBlock));
+        assert_eq!(read(sooner), Ok(1));
+        assert_eq!(read(later), Ok(1));
+        assert_eq!(read(later), Err(BrokerError::NonBlockingWouldBlock));
     }
 }

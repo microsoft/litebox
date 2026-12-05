@@ -7,13 +7,15 @@ use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use litebox_broker_protocol::ObjectHandle;
+use litebox_broker_protocol::fd::MAX_FD_IO_SIZE;
 use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
-use litebox_broker_protocol::pipe::MAX_PIPE_TRANSFER_SIZE;
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::rwlock::RwLock;
 
-use crate::object::{ObjectEntry, ObjectRights, StatusFlags};
+#[cfg(test)]
+use crate::object::ObjectRights;
+use crate::object::{ObjectEntry, StatusFlags};
 use crate::readiness::{ReadinessRegistration, ReadinessWatchers};
 use crate::transfer::{append_to_queue, take_from_queue};
 use crate::{BrokerError, BrokerProcess, Result};
@@ -38,7 +40,7 @@ pub fn create(
     if capacity == 0
         || capacity > MAX_PIPE_CAPACITY
         || atomic_write_size > capacity
-        || atomic_write_size > MAX_PIPE_TRANSFER_SIZE as usize
+        || atomic_write_size > MAX_FD_IO_SIZE as usize
     {
         return Err(BrokerError::ResourceExhausted);
     }
@@ -69,14 +71,12 @@ pub fn create(
 
 /// Reads bytes from a broker-owned pipe into the start of `output`, and
 /// returns how many it read.
-pub fn read(
+#[cfg(test)]
+pub(crate) fn read(
     process: &BrokerProcess,
     handle: ObjectHandle,
     output: &mut dyn ReadBuffer,
 ) -> Result<usize> {
-    if output.len() > MAX_PIPE_TRANSFER_SIZE as usize {
-        return Err(BrokerError::ResourceExhausted);
-    }
     let object = process.authorized_object(handle, ObjectRights::WAIT)?;
     let object = object.read();
     object.as_pipe()?.read(output)
@@ -84,19 +84,18 @@ pub fn read(
 
 /// Writes bytes from the start of `data` to a broker-owned pipe, and returns
 /// how many it wrote.
-pub fn write(
+#[cfg(test)]
+pub(crate) fn write(
     process: &BrokerProcess,
     handle: ObjectHandle,
     data: &dyn WriteBuffer,
 ) -> Result<usize> {
-    if data.len() > MAX_PIPE_TRANSFER_SIZE as usize {
-        return Err(BrokerError::ResourceExhausted);
-    }
     let object = process.authorized_object(handle, ObjectRights::WRITE)?;
     let object = object.read();
     object.as_pipe()?.write(data)
 }
 
+#[cfg(test)]
 impl ObjectEntry {
     fn as_pipe(&self) -> Result<&PipeObject> {
         match self {
@@ -150,7 +149,7 @@ impl PipeObject {
         }
     }
 
-    fn read(&self, output: &mut dyn ReadBuffer) -> Result<usize> {
+    pub(crate) fn read(&self, output: &mut (impl ReadBuffer + ?Sized)) -> Result<usize> {
         if !matches!(self.endpoint, PipeEndpoint::Read) {
             return Err(BrokerError::InvalidRights);
         }
@@ -173,7 +172,11 @@ impl PipeObject {
         Ok(read_len)
     }
 
-    fn write(&self, data: &dyn WriteBuffer) -> Result<usize> {
+    pub(crate) fn nonblocking(&self) -> bool {
+        self.status.nonblocking()
+    }
+
+    pub(crate) fn write(&self, data: &(impl WriteBuffer + ?Sized)) -> Result<usize> {
         if !matches!(self.endpoint, PipeEndpoint::Write) {
             return Err(BrokerError::InvalidRights);
         }

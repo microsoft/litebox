@@ -823,51 +823,6 @@ impl From<litebox::sync::futex::FutexError> for Errno {
     }
 }
 
-impl From<litebox::pipes::errors::ReadError> for Errno {
-    fn from(value: litebox::pipes::errors::ReadError) -> Self {
-        match value {
-            litebox::pipes::errors::ReadError::NotForReading => Errno::EBADF,
-            litebox::pipes::errors::ReadError::WouldBlock => Errno::EWOULDBLOCK,
-            litebox::pipes::errors::ReadError::WaitError(e) => match e {
-                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
-                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
-            },
-            litebox::pipes::errors::ReadError::Io => Errno::EIO,
-            litebox::pipes::errors::ReadError::Fault => Errno::EFAULT,
-            _ => todo!(),
-        }
-    }
-}
-
-impl From<litebox::pipes::errors::WriteError> for Errno {
-    fn from(value: litebox::pipes::errors::WriteError) -> Self {
-        match value {
-            litebox::pipes::errors::WriteError::ReadEndClosed => Errno::EPIPE,
-            litebox::pipes::errors::WriteError::NotForWriting => Errno::EBADF,
-            litebox::pipes::errors::WriteError::WouldBlock => Errno::EWOULDBLOCK,
-            litebox::pipes::errors::WriteError::WaitError(e) => match e {
-                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
-                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
-            },
-            litebox::pipes::errors::WriteError::Io => Errno::EIO,
-            litebox::pipes::errors::WriteError::Fault => Errno::EFAULT,
-            _ => todo!(),
-        }
-    }
-}
-
-impl From<litebox::pipes::errors::CreateError> for Errno {
-    fn from(value: litebox::pipes::errors::CreateError) -> Self {
-        match value {
-            litebox::pipes::errors::CreateError::ResourceExhausted => Errno::ENFILE,
-            litebox::pipes::errors::CreateError::OutOfMemory => Errno::ENOMEM,
-            litebox::pipes::errors::CreateError::PermissionDenied => Errno::EACCES,
-            litebox::pipes::errors::CreateError::Io => Errno::EIO,
-            _ => todo!(),
-        }
-    }
-}
-
 impl From<litebox::unix_socket::errors::UnixSocketError> for Errno {
     fn from(value: litebox::unix_socket::errors::UnixSocketError) -> Self {
         use litebox::unix_socket::errors::UnixSocketError;
