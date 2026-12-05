@@ -35,8 +35,8 @@ use super::host::{
 use super::{
     HookPoint, SocketEntry, SocketInbox, SocketKind, SocketState, SocketTransportState, Topology,
     UserlandSocket, broker_error_from_errno, host_addressed_error_from_errno, lock,
-    republish_own_readiness, reserve_published, set_own_readiness, socket_error_from_errno,
-    socket_operation_error_from_errno, zeroed_vec,
+    rejected_from_errno, republish_own_readiness, reserve_published, set_own_readiness,
+    socket_error_from_errno, socket_operation_error_from_errno, zeroed_vec,
 };
 
 pub(super) struct AcceptedEndpoints {
@@ -3807,15 +3807,6 @@ fn adopt_host_local_address(socket: &mut SocketEntry<'_>) {
         && address.port() != 0
     {
         socket.guest_local_address = Some(address);
-    }
-}
-
-/// Converts the error of a host call that fails before a host-addressed connect starts into the
-/// connect's failure. Such a failure leaves the socket as it was.
-fn rejected_from_errno(error: Errno) -> PlatformConnectError {
-    match host_addressed_error_from_errno(error) {
-        Ok(error) => PlatformConnectError::Rejected(error),
-        Err(error) => PlatformConnectError::PeerUnchanged(error),
     }
 }
 

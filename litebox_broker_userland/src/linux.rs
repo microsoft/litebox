@@ -54,7 +54,6 @@ pub(super) fn run(
     mut args: super::CliArgs,
     stdio: Arc<UserlandStdioProvider>,
 ) -> Result<(), Box<dyn Error>> {
-    super::check_network_arguments(&args)?;
     let uid_map = std::fs::read_to_string("/proc/self/uid_map").ok();
     let root = rustix::process::geteuid().is_root();
     if is_host_root(root, uid_map.as_deref()) {
