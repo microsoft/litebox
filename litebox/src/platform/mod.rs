@@ -62,7 +62,6 @@ pub trait ThreadProvider: RawPointerProvider {
     ) -> Result<(), Self::ThreadSpawnError>;
 
     /// Waits for exited guests' host teardown that must finish before cloning the process.
-    /// Does not wait for running guests, which the caller keeps paused.
     fn wait_for_thread_teardown(&self) {}
 
     /// Returns a handle to the current thread, which can be used to interrupt
