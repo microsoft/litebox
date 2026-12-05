@@ -48,7 +48,10 @@ pub const VSOCK_STARTED: &str = "[litebox] vsock device started";
 /// The VM kernel's command line: the guest service runs as guest root, which may create the
 /// containers' PID namespaces.
 fn kernel_command_line() -> String {
-    format!("litebox.log=info litebox.guest_uid={GUEST_ID} litebox.guest_gid={GUEST_ID}")
+    format!(
+        "litebox.log=info litebox.guest_uid={GUEST_ID} litebox.guest_gid={GUEST_ID} \
+         litebox.pod_archive=1"
+    )
 }
 
 /// The installed names of the VM's kernel, its Linux runner and the virtio-fs daemon.

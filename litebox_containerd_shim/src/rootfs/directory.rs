@@ -190,7 +190,7 @@ mod tests {
         assert_eq!(fs.cwd, "/usr/new");
         assert_eq!(fs.binds[0].destination, "/usr/bin/data");
         let archive = dir.path().join("rootfs.tar");
-        fs.write_archive(&archive).unwrap();
+        fs.write_archive(&archive, "/run/c/rootfs").unwrap();
         let mode = std::fs::metadata(&archive).unwrap().mode();
         assert_eq!(mode & 0o777, 0o600);
         let data = std::fs::read(&archive).unwrap();
@@ -206,17 +206,22 @@ mod tests {
             entries.push((text(&entry.path), entry.entry_type, entry.mode, target));
             offset += consumed + usize::try_from(entry.size.next_multiple_of(512)).unwrap();
         }
-        let node = |path: &str, entry_type, mode| (path.to_owned(), entry_type, mode, None);
+        let at = |path: &str| format!("run/c/rootfs/{path}");
+        let outside = |path: &str, entry_type, mode| (path.to_owned(), entry_type, mode, None);
+        let node = |path: &str, entry_type, mode| (at(path), entry_type, mode, None);
         let link = |path: &str, target: &str| {
             let target = Some(target.to_owned());
-            (path.to_owned(), EntryType::Symlink, 0o777, target)
+            (at(path), EntryType::Symlink, 0o777, target)
         };
         let (directory, file) = (EntryType::Directory, EntryType::Regular);
         assert_eq!(
             entries,
             [
-                node(".litebox", directory, 0o755),
-                node(".litebox/guest-service", file, 0o755),
+                outside(".litebox", directory, 0o755),
+                outside(".litebox/guest-service", file, 0o755),
+                outside("run", directory, 0o755),
+                outside("run/c", directory, 0o755),
+                outside("run/c/rootfs", directory, 0o755),
                 link("bin", "usr/bin"),
                 node("empty", directory, 0o700),
                 link("etc", "usr/etc"),

@@ -38,6 +38,7 @@ use litebox_guest_service_protocol::guest_service::{
     WaitProcessRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
+use litebox_guest_service_protocol::{container_root, is_valid_container_id};
 use oci_spec::runtime::Spec;
 
 use crate::Backend;
@@ -46,6 +47,7 @@ use crate::rootfs::RootFs;
 #[cfg(unix)]
 use crate::sandbox::RootMount;
 use crate::sandbox::{Broker, StateDir, remove_leftovers};
+use crate::spec::Bind;
 use crate::stdio::{GuestId, Host, Logger, Pumps};
 use crate::{Result, error, internal, invalid, spec, unsupported};
 
@@ -474,6 +476,10 @@ impl Inner {
     }
 
     fn create(self: &Arc<Self>, request: &CreateTaskRequest) -> Result<CreateTaskResponse> {
+        // Before it names any of the host's directories.
+        if !is_valid_container_id(&request.id) {
+            return Err(invalid(format!("invalid container ID {:?}", request.id)));
+        }
         let _lifecycle = self.lock_lifecycle();
         if self.lock().is_some() {
             return Err(error(
@@ -537,13 +543,20 @@ impl Inner {
             // The working directory as runc resolves it in the image.
             plan.process.cwd.clone_from(&fs.cwd);
             set_home(&mut plan.process, &fs.passwd, plan.uid);
-            let archive = fs.write_archive(&state_dir.archive())?;
+            // The guest service makes it the container's root.
+            let root = container_root(&request.id);
+            let archive = fs.write_archive(&state_dir.archive(), &root)?;
+            let binds: Vec<Bind> = (fs.binds.iter())
+                .map(|bind| Bind {
+                    destination: format!("{root}{}", bind.destination),
+                    ..bind.clone()
+                })
+                .collect();
             #[cfg(unix)]
             drop(mounted);
             let inner = Arc::clone(self);
             let exited = move || inner.broker_exited();
-            let broker =
-                Broker::spawn(self.backend, &state_dir, archive, &fs.binds, &plan, exited)?;
+            let broker = Broker::spawn(self.backend, &state_dir, archive, &binds, &plan, exited)?;
             Ok::<_, crate::ttrpc::Error>((fs, broker))
         })();
         let (fs, broker) = built.inspect_err(|_| state_dir.remove())?;

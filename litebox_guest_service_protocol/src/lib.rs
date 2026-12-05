@@ -26,3 +26,32 @@ pub mod guest_service_ttrpc_async {
 
 /// The guest's vsock port on which the guest service serves ttrpc.
 pub const GUEST_SERVICE_PORT: u32 = 1024;
+
+/// Where the guest's file system holds the root file system of the container `id`, which the guest
+/// service makes the root of the container's processes.
+#[must_use]
+pub fn container_root(id: &str) -> String {
+    format!("/run/containers/{id}/rootfs")
+}
+
+/// Whether `id` can name a container: a single path component, as it names directories on the host
+/// and in the guest (see [`container_root`]).
+#[must_use]
+pub fn is_valid_container_id(id: &str) -> bool {
+    !(id.is_empty() || id == "." || id == ".." || id.contains(['/', '\0']))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_container_id;
+
+    #[test]
+    fn container_ids_are_single_path_components() {
+        for valid in ["c", "a.b", "...", "a b"] {
+            assert!(is_valid_container_id(valid), "{valid:?}");
+        }
+        for invalid in ["", ".", "..", "a/b", "/a", "../a", "a\0b"] {
+            assert!(!is_valid_container_id(invalid), "{invalid:?}");
+        }
+    }
+}

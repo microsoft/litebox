@@ -394,6 +394,8 @@ fn broker_arguments(
     .map(OsString::from)
     .into();
     arguments.extend([bridge.into(), "--fs-initial-files".into(), archive.into()]);
+    // The container's root file system is a file system of its own, which the guest service moves.
+    arguments.push("--pod-archive".into());
     // Guest root, which may create the containers' PID namespaces.
     for option in ["--guest-uid", "--guest-gid"] {
         arguments.extend([option.into(), GUEST_ID.to_string().into()]);
