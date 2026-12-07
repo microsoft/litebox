@@ -40,7 +40,9 @@ pub use litebox_broker_protocol::fs::{
     FileSeekWhence as SeekWhence, FileStatus, FileTimeUpdate, FileTimestamp, FileTimestamps,
     FileType, FileUser as UserInfo, SetFileTimes,
 };
-pub(crate) use service::{File, handle_terminal, handle_terminal_access, open_without_reference};
+pub(crate) use service::{
+    File, HeldFile, handle_terminal, handle_terminal_access, open_without_reference,
+};
 pub use service::{
     FileResult, FileService, UnsupportedFileService, chdir, chmod, chmod_handle, chown, cwd_status,
     fchdir, getcwd, handle_path, handle_status, is_terminal, lock, map_shared, mkdir, mount_in_mem,

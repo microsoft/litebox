@@ -58,6 +58,8 @@ wire_enum! {
         AnonymousInode,
         /// FIFO (including an anonymous pipe).
         Fifo,
+        /// Socket.
+        Socket,
     }
 }
 
@@ -1046,6 +1048,7 @@ pub(crate) const fn file_type_raw(file_type: FileType) -> u8 {
         FileType::SymbolicLink => 3,
         FileType::AnonymousInode => 4,
         FileType::Fifo => 5,
+        FileType::Socket => 6,
     }
 }
 
@@ -1057,6 +1060,7 @@ pub(crate) const fn file_type_from_raw(raw: u8) -> Option<FileType> {
         3 => Some(FileType::SymbolicLink),
         4 => Some(FileType::AnonymousInode),
         5 => Some(FileType::Fifo),
+        6 => Some(FileType::Socket),
         _ => None,
     }
 }

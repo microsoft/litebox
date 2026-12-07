@@ -25,8 +25,8 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, FileHandle, HandleRef, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -542,6 +542,46 @@ where
     fn resolved_dir<'a>(dir: FuseResolvedDir<Platform, T>) -> ResolvedDir<'a> {
         ResolvedDir::from_typed::<Self>(dir, PermissionCheck::ByBackend)
     }
+
+    fn open_node_file(
+        &self,
+        node: Arc<Node<Platform, T>>,
+        flags: OFlags,
+    ) -> Result<FileHandle, OpenError> {
+        assert_supported_oflags(flags);
+        // As for 9P, `O_NONBLOCK` is ignored.
+        let flags = flags - OFlags::NONBLOCK;
+        if flags.contains(OFlags::DIRECTORY) {
+            return Err(OpenError::PathError(PathError::ComponentNotADirectory));
+        }
+        if flags.contains(OFlags::PATH) {
+            return Ok(FileHandle::from_typed::<Self>(FuseFileHandle {
+                node,
+                open: None,
+            }));
+        }
+        let truncate = flags.contains(OFlags::TRUNC);
+        let atomic_o_trunc = self.client.atomic_o_trunc();
+        let mut open_flags = flags;
+        if !atomic_o_trunc {
+            open_flags -= OFlags::TRUNC;
+        }
+        let open = self.open(&node, oflags_to_open(open_flags), false)?;
+        if truncate && !atomic_o_trunc {
+            // By node, not through the handle, which may be read-only (`O_RDONLY | O_TRUNC`).
+            self.setattr(
+                &node,
+                client::SetAttr {
+                    valid: abi::fattr::SIZE,
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(FileHandle::from_typed::<Self>(FuseFileHandle {
+            node,
+            open: Some(open),
+        }))
+    }
 }
 
 impl<Platform, T> super::backend::Backend for Fuse<Platform, T>
@@ -643,6 +683,15 @@ where
         String::from_utf8(target).map_err(|_| PathError::InvalidPathname.into())
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
+    }
+
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
         assert_supported_oflags(flags);
         let node = dir.into_typed::<Self>().node;
@@ -697,40 +746,11 @@ where
     }
 
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError> {
-        assert_supported_oflags(flags);
-        // As for 9P, `O_NONBLOCK` is ignored.
-        let flags = flags - OFlags::NONBLOCK;
-        if flags.contains(OFlags::DIRECTORY) {
-            return Err(OpenError::PathError(PathError::ComponentNotADirectory));
-        }
-        let FuseResolvedFile { node, .. } = file.into_typed::<Self>();
-        if flags.contains(OFlags::PATH) {
-            return Ok(FileHandle::from_typed::<Self>(FuseFileHandle {
-                node,
-                open: None,
-            }));
-        }
-        let truncate = flags.contains(OFlags::TRUNC);
-        let atomic_o_trunc = self.client.atomic_o_trunc();
-        let mut open_flags = flags;
-        if !atomic_o_trunc {
-            open_flags -= OFlags::TRUNC;
-        }
-        let open = self.open(&node, oflags_to_open(open_flags), false)?;
-        if truncate && !atomic_o_trunc {
-            // By node, not through the handle, which may be read-only (`O_RDONLY | O_TRUNC`).
-            self.setattr(
-                &node,
-                client::SetAttr {
-                    valid: abi::fattr::SIZE,
-                    ..Default::default()
-                },
-            )?;
-        }
-        Ok(FileHandle::from_typed::<Self>(FuseFileHandle {
-            node,
-            open: Some(open),
-        }))
+        self.open_node_file(file.into_typed::<Self>().node, flags)
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        self.open_node_file(file.into_typed::<Self>().node, flags)
     }
 
     fn list_dir_at(

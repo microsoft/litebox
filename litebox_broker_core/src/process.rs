@@ -178,7 +178,7 @@ struct ProcessReferences {
 
 pub(crate) struct FsState {
     // None is the initial root, which does not need an open reference.
-    pub(crate) cwd: Mutex<Option<crate::fs::File>>,
+    pub(crate) cwd: Mutex<Option<crate::fs::HeldFile>>,
 }
 
 /// One live broker thread of a process. Its process's thread table owns it,
@@ -267,7 +267,7 @@ pub struct BrokerProcess {
     pub(crate) fs_state: Arc<FsState>,
     /// The file of the program image this process runs, if it has loaded one: its creator's until
     /// it loads its own.
-    pub(crate) executable: Mutex<Option<crate::fs::File>>,
+    pub(crate) executable: Mutex<Option<crate::fs::HeldFile>>,
     /// The job that accounts for it: its parent's, for a child.
     pub(crate) job: Arc<Job>,
     /// This process's IDs in its own namespace, [`Self::pid_namespace`], which
@@ -3213,6 +3213,15 @@ impl BrokerProcess {
         handle: ObjectHandle,
         allowed_rights: ObjectRights,
     ) -> Result<Arc<RwLock<ObjectEntry>>> {
+        self.authorized_reference_with_any_rights(handle, allowed_rights)
+            .map(|(object, _)| object)
+    }
+
+    pub(crate) fn authorized_reference_with_any_rights(
+        &self,
+        handle: ObjectHandle,
+        allowed_rights: ObjectRights,
+    ) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
         debug_assert!(!allowed_rights.is_empty());
         let references = self.core.references.read();
         let reference = references.get(&handle).ok_or(BrokerError::UnknownObject)?;
@@ -3222,7 +3231,7 @@ impl BrokerProcess {
         if !reference.rights.intersects(allowed_rights) {
             return Err(BrokerError::InvalidRights);
         }
-        Ok(Arc::clone(&reference.object))
+        Ok((Arc::clone(&reference.object), reference.rights))
     }
 
     fn can_access_reference(&self, reference: &ObjectReference) -> bool {
@@ -3331,19 +3340,19 @@ impl BrokerProcess {
         Ok(Ok(()))
     }
 
-    pub(crate) fn replace_cwd(&self, dir: crate::fs::File, pending: bool) -> Result<()> {
+    pub(crate) fn replace_cwd(&self, dir: crate::fs::HeldFile, pending: bool) -> Result<()> {
         self.replace_held_file(&self.fs_state.cwd, dir, pending)
     }
 
-    pub(crate) fn replace_executable(&self, file: crate::fs::File) -> Result<()> {
+    pub(crate) fn replace_executable(&self, file: crate::fs::HeldFile) -> Result<()> {
         // A process loads its first program before it completes its startup.
         self.replace_held_file(&self.executable, file, false)
     }
 
     fn replace_held_file(
         &self,
-        slot: &Mutex<Option<crate::fs::File>>,
-        file: crate::fs::File,
+        slot: &Mutex<Option<crate::fs::HeldFile>>,
+        file: crate::fs::HeldFile,
         pending: bool,
     ) -> Result<()> {
         let old = {
@@ -3629,6 +3638,10 @@ pub(crate) struct PendingObjectReference<'process> {
 impl PendingObjectReference<'_> {
     pub(crate) const fn handle(&self) -> ObjectHandle {
         self.handle
+    }
+
+    pub(crate) fn restrict_rights(&mut self, rights: ObjectRights) {
+        self.rights &= rights;
     }
 
     pub(crate) fn commit(self, object: ObjectEntry) -> Result<ObjectHandle> {
@@ -6645,7 +6658,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            write_only_random.read(&mut [0], None),
+            write_only_random.file.read(&mut [0], None),
             Ok(Err(FileError::NotForReading))
         );
 
@@ -6662,7 +6675,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            read_only_null.write(&[0], None),
+            read_only_null.file.write(&[0], None),
             Ok(Err(FileError::NotForWriting))
         );
 

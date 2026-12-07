@@ -16,7 +16,7 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, FileTerminal,
-    HandleRef, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
     ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -426,6 +426,15 @@ impl Backend for Devices {
         Err(PathError::InvalidPathname.into())
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
+    }
+
     fn open_dir(&self, dir: ResolvedDir<'_>, _flags: OFlags) -> Result<DirHandle, OpenError> {
         Ok(DirHandle::from_typed::<Self>(dir.into_typed::<Self>()))
     }
@@ -496,6 +505,33 @@ impl Backend for Devices {
         }
 
         Ok(item)
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        if flags.contains(OFlags::PATH) {
+            // XXX: A live PTY handle keeps its endpoint open here. Linux O_PATH pins only the node.
+            return Ok(file);
+        }
+        let target = match &file.get_typed::<Self>().0 {
+            DeviceFile::Device(device) => DeviceResolvedTarget::Device(*device),
+            DeviceFile::Subsidiary {
+                index,
+                file: Some(file),
+            } => DeviceResolvedTarget::Subsidiary {
+                index: *index,
+                pair: Arc::clone(file.endpoint()),
+            },
+            // XXX: A manager or a path-only subsidiary doesn't carry a reopenable device here.
+            _ => return Err(OpenError::NotSupported),
+        };
+        self.open_file(
+            ResolvedFile::from_typed::<Self>(
+                DeviceResolvedFile(target),
+                PermissionCheck::ByBackend,
+                FileType::CharacterDevice,
+            ),
+            flags,
+        )
     }
 
     fn list_dir_at(

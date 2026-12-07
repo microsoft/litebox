@@ -9,13 +9,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use hashbrown::HashMap;
-use litebox_broker_protocol::{ProcessId, fd::FdKind, fs::FileError};
+use litebox_broker_protocol::{ProcessId, fs::FileError};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedFileKind,
+    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
     ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -24,6 +24,7 @@ use super::errors::{
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::inode_allocator::InodeAllocator;
+use super::service::HeldObject;
 use super::{
     DEFAULT_DIRECTORY_SIZE, DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, SetFileTimes,
     UserInfo,
@@ -141,11 +142,23 @@ impl Directory {
         caller: Caller<'_>,
     ) -> Result<Arc<BrokerProcess>, PathError> {
         let process = Self::live_process(process)?;
-        // XXX: Use a ptrace-style access check for another process's descriptors.
+        // XXX: Use a ptrace-style access check for another process's procfs links.
         if process.key() != requester(caller)?.key() {
             return Err(PathError::NoSearchPerms);
         }
         Ok(process)
+    }
+
+    fn held_fd(
+        process: &Weak<BrokerProcess>,
+        caller: Caller<'_>,
+        name: &str,
+    ) -> Result<HeldObject, PathError> {
+        let target = Self::own_process(process, caller)?;
+        let (object, rights) = parse_fd(name)
+            .and_then(|number| target.fd_object(number).ok())
+            .ok_or(PathError::NoSuchFileOrDirectory)?;
+        Ok(HeldObject::from_object(object, rights))
     }
 }
 
@@ -357,12 +370,15 @@ impl Backend for ProcFs {
                         error: PathError::ComponentNotADirectory.into(),
                     });
                 }
-                let (kind, mode) = match link {
-                    // XXX: Following or opening fd links should jump to the underlying open file.
-                    Symlink::Fd(..) => (ResolvedFileKind::MagicLink, Mode::RWXU),
-                    _ => (ResolvedFileKind::Typed(FileType::SymbolicLink), LINK_MODE),
+                let mode = match link {
+                    Symlink::Fd(..) => Mode::RWXU,
+                    _ => LINK_MODE,
                 };
-                let file = ResolvedFile::from_typed_kind::<Self>(link, permissions(mode), kind);
+                let file = ResolvedFile::from_typed::<Self>(
+                    link,
+                    permissions(mode),
+                    FileType::SymbolicLink,
+                );
                 return Ok(Resolution::Found(ResolvedTarget::File(file)));
             }
             return if index + 1 == components.len() {
@@ -386,14 +402,7 @@ impl Backend for ProcFs {
                 return Ok(requester(caller)?.id().0.to_string());
             }
             (Directory::Process(target), Some(link)) => {
-                let (target, _) = Directory::visible_process(target, caller)?;
-                let process = requester(caller)?;
-                // XXX: Use a ptrace-style access check for another process's links.
-                if target.key() != process.key() {
-                    return Err(PathError::NoSearchPerms.into());
-                }
-                // XXX: Following these links should jump to the held file (as for fd/N), not
-                // re-walk the path text.
+                let target = Directory::own_process(target, caller)?;
                 // XXX: Linux shows "<path> (deleted)" for a removed cwd or executable.
                 match link {
                     ProcessLink::Cwd => super::service::cwd_path(&target, caller),
@@ -403,25 +412,9 @@ impl Backend for ProcFs {
                 }
             }
             (Directory::Fds(target), _) => {
-                let target = Directory::own_process(target, caller)?;
-                let fd = parse_fd(name)
-                    .and_then(|number| target.fd_info(number).ok())
-                    .ok_or(PathError::NoSuchFileOrDirectory)?;
-                let label = match fd.kind {
-                    FdKind::File => None,
-                    FdKind::PipeRead | FdKind::PipeWrite => Some("pipe:[0]"),
-                    FdKind::Unix(_) | FdKind::Inet(_) | FdKind::Vsock => Some("socket:[0]"),
-                    FdKind::Event => Some("anon_inode:[eventfd]"),
-                    FdKind::Epoll => Some("anon_inode:[eventpoll]"),
-                    FdKind::Timer => Some("anon_inode:[timerfd]"),
-                    FdKind::Pidfd => Some("anon_inode:[pidfd]"),
-                };
-                if let Some(label) = label {
-                    return Ok(String::from(label));
-                }
                 // XXX: Linux appends " (deleted)" to removed files. The broker's path lookup also
                 // uses the open-time basename for non-directories, even after a rename.
-                super::service::handle_path(&target, fd.handle)
+                Directory::held_fd(target, caller, name)?.path(caller)
             }
             _ => return Err(PathError::NoSuchFileOrDirectory.into()),
         };
@@ -432,6 +425,37 @@ impl Backend for ProcFs {
             }
             Ok(Err(FileError::NoSearchPermissions)) => Err(PathError::NoSearchPerms.into()),
             _ => Err(WalkError::Io),
+        }
+    }
+
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        match (dir.get_typed::<Self>(), ProcessLink::from_name(name)) {
+            (Directory::Process(target), Some(link)) => {
+                let target = Directory::own_process(target, caller)?;
+                Ok(match link {
+                    ProcessLink::Cwd => target.fs_state.cwd.lock().clone().map_or_else(
+                        || LinkTarget::Path(String::from("/")),
+                        |file| LinkTarget::Object(HeldObject::from_file(file)),
+                    ),
+                    ProcessLink::Exe => LinkTarget::Object(HeldObject::from_file(
+                        target
+                            .executable
+                            .lock()
+                            .clone()
+                            .ok_or(PathError::NoSuchFileOrDirectory)?,
+                    )),
+                    ProcessLink::Root => LinkTarget::Path(String::from("/")),
+                })
+            }
+            (Directory::Fds(target), _) => Ok(LinkTarget::Object(Directory::held_fd(
+                target, caller, name,
+            )?)),
+            _ => self.read_link_at(caller, dir, name).map(LinkTarget::Path),
         }
     }
 
@@ -498,6 +522,15 @@ impl Backend for ProcFs {
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError> {
         assert!(flags.contains(OFlags::PATH | OFlags::NOFOLLOW));
         Ok(FileHandle::from_typed::<Self>(file.into_typed::<Self>()))
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        // This handle names the symlink itself, not its target. Linux returns ELOOP when
+        // an fd link lands directly on a symlink and the open is not O_PATH.
+        if !flags.contains(OFlags::PATH) {
+            return Err(PathError::TooManySymlinks.into());
+        }
+        Ok(file)
     }
 
     fn list_dir_at(

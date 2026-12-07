@@ -38,7 +38,7 @@ use super::{DirEntry, FileType};
 use super::{
     Mode, NodeInfo, OFlags, UserInfo,
     backend::{
-        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, PermissionCheck,
+        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck,
         PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
     },
     errors::{
@@ -233,6 +233,15 @@ impl super::backend::Backend for TarRo {
         }
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
+    }
+
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
         if flags.intersects(OFlags::CREAT | OFlags::TRUNC | OFlags::WRONLY | OFlags::RDWR) {
             return Err(OpenError::ReadOnlyFileSystem);
@@ -296,6 +305,13 @@ impl super::backend::Backend for TarRo {
             return Err(OpenError::ReadOnlyFileSystem);
         }
         Ok(FileHandle::from_typed::<Self>(file.into_typed::<Self>()))
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        if flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC) {
+            return Err(OpenError::ReadOnlyFileSystem);
+        }
+        Ok(file)
     }
 
     fn list_dir_at(

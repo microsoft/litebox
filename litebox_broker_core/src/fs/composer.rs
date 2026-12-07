@@ -18,7 +18,7 @@ use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider, RwLock};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
     ResolvedTarget, SeekBehavior,
 };
 use super::errors::open_to_walk_error;
@@ -1011,14 +1011,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                                 });
                             }
                             let permissions = handle.permissions.clone();
-                            let kind = handle.kind();
-                            let file = ResolvedFile::from_typed_kind::<Self>(
+                            let file_type = handle.file_type();
+                            let file = ResolvedFile::from_typed::<Self>(
                                 ComposerResolvedFile {
                                     mount_index,
                                     target: ResolvedTarget::File(handle),
                                 },
                                 permissions,
-                                kind,
+                                file_type,
                             );
                             return Ok(Resolution::Found(ResolvedTarget::File(file)));
                         }
@@ -1249,6 +1249,32 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                     .read_link_at(caller, handle, name)
             }
         }
+    }
+
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        match &dir.get_typed::<Self>().inner {
+            ComposerWalkingDirHandleInner::Mounted {
+                mount_index,
+                target: ResolvedTarget::Dir(dir),
+                ..
+            } => self.backend(*mount_index).follow_link_at(caller, dir, name),
+            _ => Err(PathError::NoSuchFileOrDirectory.into()),
+        }
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        let file = file.into_typed::<Self>();
+        Ok(FileHandle::from_typed::<Self>(ComposerFileHandle {
+            mount_index: file.mount_index,
+            handle: self
+                .backend(file.mount_index)
+                .reopen_file(file.handle, flags)?,
+        }))
     }
 
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError> {

@@ -1133,6 +1133,7 @@ impl From<FileError> for ChownError {
             return error.into();
         }
         match error {
+            FileError::NotSupported => Self::NotSupported,
             FileError::NotOwner => Self::NotTheOwner,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,

@@ -34,6 +34,8 @@ pub enum OpenError {
     NoSuchDevice,
     #[error("no space is left for a new object")]
     NoSpace,
+    #[error("opening the held object is not supported")]
+    NotSupported,
 }
 
 /// Possible errors from [`super::resolver::Resolver::read`]
@@ -355,6 +357,8 @@ pub enum PathError {
     MissingComponent,
     #[error("a component used as a directory in pathname is not, in fact, a directory")]
     ComponentNotADirectory,
+    #[error("operation is not supported for this path target")]
+    NotSupported,
 }
 
 /// Possible errors from a [`super::storage::FileStorage`].

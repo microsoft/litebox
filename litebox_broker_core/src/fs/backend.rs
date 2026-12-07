@@ -133,6 +133,15 @@ pub trait Backend: Send + Sync + Any {
         name: &str,
     ) -> Result<String, WalkError>;
 
+    /// Follow the symlink `name` in `dir`. Unlike `read_link_at`, this can return an object
+    /// directly rather than a pathname to walk.
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError>;
+
     /// Open the already-resolved directory after resolver authorization, validating `flags`.
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError>;
 
@@ -182,6 +191,12 @@ pub trait Backend: Send + Sync + Any {
 
     /// Open the already-resolved file after resolver authorization, validating `flags`.
     fn open_file(&self, file: ResolvedFile<'_>, flags: OFlags) -> Result<FileHandle, OpenError>;
+
+    /// Reopen the object addressed by `file` after resolver authorization. The backend must
+    /// honor the new flags, including any access checks normally done by `open_file`, without
+    /// looking the object up by name. Return [`OpenError::NotSupported`] if the backend cannot
+    /// reopen this object.
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError>;
 
     /// Read directory entries at `dir`.
     fn list_dir_at(
@@ -387,21 +402,19 @@ pub struct ResolvedDir<'a> {
     raw: ErasedResolved<'a, DirKind>,
 }
 
-/// Distinguishes magic links during resolution without adding a wire-level file type.
-// XXX: Instead, let following a link yield either path text or a held object (an fd's open file,
-// a cwd), and continue the walk from that object; this enum and its ENOENT checks then go away.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResolvedFileKind {
-    Typed(FileType),
-    /// A symlink whose readlink text is not a path to walk.
-    MagicLink,
+/// The destination of a followed symlink.
+pub enum LinkTarget {
+    /// A pathname to walk, relative to the link's parent unless absolute.
+    Path(String),
+    /// A held broker object, independent of any path that may name it.
+    Object(super::service::HeldObject),
 }
 
 /// A resolved, unopened non-directory target, including permission metadata for authorization.
 pub struct ResolvedFile<'a> {
     /// How permissions on this target should be checked.
     pub permissions: PermissionCheck,
-    kind: ResolvedFileKind,
+    file_type: FileType,
     raw: ErasedResolved<'a, FileKind>,
 }
 
@@ -562,32 +575,17 @@ impl<'a> ResolvedFile<'a> {
         permissions: PermissionCheck,
         file_type: FileType,
     ) -> Self {
-        Self::from_typed_kind::<B>(handle, permissions, ResolvedFileKind::Typed(file_type))
-    }
-
-    pub(super) fn from_typed_kind<B: BackendHandles + 'static>(
-        handle: B::ResolvedFile<'a>,
-        permissions: PermissionCheck,
-        kind: ResolvedFileKind,
-    ) -> Self {
         Self {
             permissions,
-            kind,
+            file_type,
             raw: ErasedResolved::new::<B>(handle),
         }
     }
 
-    pub(super) fn kind(&self) -> ResolvedFileKind {
-        self.kind
-    }
-
-    /// The file type reported to callers, including magic links as symlinks.
+    /// The file type reported to callers.
     #[must_use]
     pub fn file_type(&self) -> FileType {
-        match self.kind {
-            ResolvedFileKind::Typed(file_type) => file_type,
-            ResolvedFileKind::MagicLink => FileType::SymbolicLink,
-        }
+        self.file_type
     }
 
     /// Borrow the concrete resolved file stored in this handle.
@@ -628,6 +626,17 @@ impl FileHandle {
     pub fn get_typed<B: BackendHandles>(&self) -> &B::FileHandle {
         (&*self.raw as &dyn Any)
             .downcast_ref::<B::FileHandle>()
+            .expect("backend file handle type mismatch")
+    }
+
+    /// Recover the concrete handle stored in this erased handle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the stored handle's concrete type is not `B::FileHandle`.
+    pub fn into_typed<B: BackendHandles>(self) -> B::FileHandle {
+        let raw: Box<dyn Any> = self.raw;
+        *raw.downcast::<B::FileHandle>()
             .expect("backend file handle type mismatch")
     }
 }

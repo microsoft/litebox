@@ -24,14 +24,15 @@ use super::errors::{
     SymlinkError, TruncateError, UnlinkError, WalkError, WriteError, open_object_walk_error,
     walk_error_or,
 };
+use super::service::HeldObject;
+use super::{FileService, SeekWhence, UserInfo};
 use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
-        Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, PermissionCheck,
-        PermissionInfo, Resolution, ResolvedDir, ResolvedFileKind, ResolvedTarget, SeekBehavior,
+        Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
+        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
     },
 };
-use super::{SeekWhence, UserInfo};
 use crate::readiness::ReadinessSource;
 use crate::terminal::TerminalEndpoint;
 
@@ -115,11 +116,39 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 pub struct Context<'a> {
     user_info: UserInfo,
     caller: Caller<'a>,
+    service: Option<&'a dyn FileService>,
 }
 
 impl<'a> Context<'a> {
     pub(super) fn new(user_info: UserInfo, caller: Caller<'a>) -> Self {
-        Self { user_info, caller }
+        Self {
+            user_info,
+            caller,
+            service: None,
+        }
+    }
+
+    pub(super) fn with_service(self, service: &'a dyn FileService) -> Self {
+        Self {
+            service: Some(service),
+            ..self
+        }
+    }
+
+    fn object_anchor(&self, object: &HeldObject) -> Result<WalkAnchor, WalkError> {
+        let held = object
+            .directory()
+            .ok_or(PathError::ComponentNotADirectory)?;
+        if held.rights.is_empty() {
+            return Err(WalkError::Io);
+        }
+        // XXX: Walking a directory not shared with this mount view is not supported.
+        let DirAnchor(anchor) = self
+            .service
+            .ok_or(WalkError::Io)?
+            .object_anchor(&held.file)
+            .map_err(|_| WalkError::Io)?;
+        anchor.ok_or_else(|| PathError::ComponentNotADirectory.into())
     }
 
     pub(super) const fn caller(&self) -> Caller<'a> {
@@ -184,7 +213,19 @@ struct WalkAnchor {
 #[derive(Clone)]
 pub struct DirAnchor(Option<WalkAnchor>);
 
+impl DirAnchor {
+    pub(super) const NON_DIRECTORY: Self = Self(None);
+}
+
+type Walked<'a> = PathOutcome<Option<Resolution<'a>>>;
+
+pub(super) enum PathOutcome<T> {
+    Value(T),
+    Object(HeldObject),
+}
+
 /// Normalized components relative to a held directory, or to root if unanchored.
+#[derive(Clone)]
 struct ResolvedPath {
     anchor: Option<WalkAnchor>,
     components: Vec<String>,
@@ -240,6 +281,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let (path, walked) = self
             .resolve_path(&context, None, path, true, false)
             .map_err(file_walk_error)?;
+        if matches!(walked, Walked::Object(_)) || path.anchor.is_some() {
+            // XXX: Mount insertion still uses an absolute path, not a held mountpoint.
+            return Err(FileError::NotSupported);
+        }
         let ResolvedTarget::Dir(target) = self
             .resolve_target(&context, &path, walked)
             .map_err(file_walk_error)?
@@ -358,7 +403,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         path: &str,
         follow_final: bool,
         allow_missing: bool,
-    ) -> Result<(ResolvedPath, Option<Resolution<'_>>), WalkError> {
+    ) -> Result<(ResolvedPath, Walked<'_>), WalkError> {
         if path.is_empty() {
             return Err(PathError::NoSuchFileOrDirectory.into());
         }
@@ -460,9 +505,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         walked = Some(Resolution::Found(ResolvedTarget::File(file)));
                         break;
                     }
-                    if file.kind() == ResolvedFileKind::MagicLink {
-                        return Err(PathError::NoSuchFileOrDirectory.into());
-                    }
                     // TODO(jayb): add a resolved-file read_link to avoid re-resolving the parent.
                     drop(file);
                     links += 1;
@@ -479,7 +521,31 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     else {
                         return Err(PathError::MissingComponent.into());
                     };
-                    let target = self.backend.read_link_at(context.caller, &parent, &name)?;
+                    let target = self
+                        .backend
+                        .follow_link_at(context.caller, &parent, &name)?;
+                    // The link's parent may hold a backend lock also needed by the destination.
+                    drop(parent);
+                    let target = match target {
+                        LinkTarget::Path(target) => target,
+                        LinkTarget::Object(object) => {
+                            if final_component {
+                                if require_directory && object.directory().is_none() {
+                                    return Err(PathError::ComponentNotADirectory.into());
+                                }
+                                return Ok((
+                                    ResolvedPath {
+                                        anchor,
+                                        components: resolved,
+                                    },
+                                    Walked::Object(object),
+                                ));
+                            }
+                            anchor = Some(context.object_anchor(&object)?);
+                            resolved.clear();
+                            continue;
+                        }
+                    };
                     if target.starts_with('/') {
                         resolved.clear();
                         anchor = None;
@@ -518,7 +584,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 anchor,
                 components: resolved,
             },
-            walked,
+            Walked::Value(walked),
         ))
     }
 
@@ -527,10 +593,21 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         &'a self,
         context: &Context,
         path: &ResolvedPath,
-        walked: Option<Resolution<'a>>,
+        walked: Walked<'a>,
     ) -> Result<Resolution<'a>, WalkError> {
-        if let Some(resolution) = walked {
-            return Ok(resolution);
+        match walked {
+            Walked::Value(Some(resolution)) => return Ok(resolution),
+            Walked::Value(None) => {}
+            Walked::Object(object) => {
+                // XXX: Metadata changes on held non-directories need object-addressed operations.
+                if object.directory().is_none() {
+                    return Err(PathError::NotSupported.into());
+                }
+                let anchor = context.object_anchor(&object)?;
+                return Ok(Resolution::Found(ResolvedTarget::Dir(
+                    self.backend.walking_dir_at(&anchor.dir)?,
+                )));
+            }
         }
         let components: Vec<_> = path.components.iter().map(String::as_str).collect();
         self.resolve_components(context, path.anchor.as_ref(), &components)
@@ -559,6 +636,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         // Entry mutations resolve the parent but retain the final name, so neither a link nor
         // a final `.`/`..` can redirect a removal to an ordinary target directory.
         let (parent_path, walked) = self.resolve_path(context, anchor, parent_path, true, false)?;
+        if let Walked::Object(object) = &walked
+            && object.directory().is_none()
+        {
+            return Err(PathError::ComponentNotADirectory.into());
+        }
         let parent = match self.final_resolution(context, &parent_path, walked)? {
             Resolution::Found(ResolvedTarget::Dir(parent)) => parent,
             Resolution::Found(ResolvedTarget::File(_)) => {
@@ -641,7 +723,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         &'a self,
         context: &Context,
         path: &ResolvedPath,
-        walked: Option<Resolution<'a>>,
+        walked: Walked<'a>,
     ) -> Result<ResolvedTarget<'a>, WalkError> {
         match self.final_resolution(context, path, walked)? {
             Resolution::Found(target) => Ok(target),
@@ -764,7 +846,17 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         mode: Mode,
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
     ) -> Result<ResolverEntry<Backend>, OpenError> {
-        let mut entry = self.open_entry(context.into(), anchor, path, flags, mode)?;
+        match self.open_entry(context.into(), anchor, path, flags, mode)? {
+            PathOutcome::Value(entry) => self.bind_terminal(entry, controlling_terminal),
+            PathOutcome::Object(_) => Err(OpenError::NotSupported),
+        }
+    }
+
+    pub(super) fn bind_terminal(
+        &self,
+        mut entry: ResolverEntry<Backend>,
+        controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
+    ) -> Result<ResolverEntry<Backend>, OpenError> {
         if let Handle::File(file) = &entry.handle
             && !entry.path_only
             && matches!(
@@ -781,14 +873,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Ok(entry)
     }
 
-    fn open_entry(
+    pub(super) fn open_entry(
         &self,
         context: Context<'_>,
         anchor: Option<DirAnchor>,
         path: &str,
-        mut flags: OFlags,
+        flags: OFlags,
         mode: Mode,
-    ) -> Result<ResolverEntry<Backend>, OpenError> {
+    ) -> Result<PathOutcome<ResolverEntry<Backend>>, OpenError> {
         const CURRENTLY_SUPPORTED_OFLAGS: OFlags = OFlags::CREAT
             .union(OFlags::RDONLY)
             .union(OFlags::WRONLY)
@@ -806,13 +898,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if flags.intersects(CURRENTLY_SUPPORTED_OFLAGS.complement()) {
             unimplemented!("{flags:?}")
         }
+        let flags = path_open_flags(flags);
         let path_only = flags.contains(OFlags::PATH);
-        if path_only {
-            // For `PATH`, we restrict what other flags are allowed, so a missing path cannot lead
-            // to a creation, etc.
-            flags &= OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        }
-
         let trailing_create = flags.contains(OFlags::CREAT) && path.ends_with('/');
         if trailing_create
             && !matches!(
@@ -838,36 +925,23 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if trailing_create && !flags.contains(OFlags::EXCL) {
             return Err(OpenError::IsDirectory);
         }
-        let access_mode = flags & (OFlags::WRONLY | OFlags::RDWR);
-        let read_allowed = access_mode == OFlags::RDONLY || access_mode == OFlags::RDWR;
-        let write_allowed = access_mode == OFlags::WRONLY || access_mode == OFlags::RDWR;
-        let append_mode = flags.contains(OFlags::APPEND);
-        let nonblocking = flags.contains(OFlags::NONBLOCK);
-        let entry = |handle, permission_check, seek_behavior, path: ResolvedPath| ResolverEntry {
-            handle,
-            _backend: core::marker::PhantomData,
-            read_allowed,
-            write_allowed,
-            position: 0,
-            directory_after_name: None,
-            append_mode,
-            nonblocking,
-            path_only,
-            permission_check,
-            seek_behavior,
-            name: path,
-            controlling_terminal: None,
+        let (read_allowed, write_allowed) = open_access(flags);
+        if let Walked::Object(object) = walked {
+            return Ok(PathOutcome::Object(object));
+        }
+        let entry = |handle, permission_check, seek_behavior, path| {
+            PathOutcome::Value(ResolverEntry::new(
+                handle,
+                permission_check,
+                seek_behavior,
+                path,
+                flags,
+            ))
         };
-
         let resolution = self
             .final_resolution(&context, &path, walked)
             .map_err(OpenError::from)?;
         match resolution {
-            Resolution::Found(ResolvedTarget::File(file))
-                if file.kind() == ResolvedFileKind::MagicLink =>
-            {
-                Err(PathError::NoSuchFileOrDirectory.into())
-            }
             Resolution::Found(_) if flags.contains(OFlags::CREAT | OFlags::EXCL) => {
                 Err(OpenError::AlreadyExists)
             }
@@ -962,6 +1036,81 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             }
             Resolution::MissingFinal { .. } => Err(PathError::NoSuchFileOrDirectory.into()),
         }
+    }
+
+    /// Reopen by identity. The old access mode is not an authorization for the new open.
+    pub(super) fn reopen(
+        &self,
+        context: Context<'_>,
+        entry: &ResolverEntry<Backend>,
+        flags: OFlags,
+    ) -> Result<ResolverEntry<Backend>, OpenError> {
+        let flags = path_open_flags(flags);
+        let (read, write) = open_access(flags);
+        let write = write || flags.contains(OFlags::TRUNC);
+        if entry.is_directory() {
+            if write || flags.contains(OFlags::CREAT) {
+                return Err(OpenError::IsDirectory);
+            }
+        } else if flags.contains(OFlags::DIRECTORY) {
+            return Err(PathError::ComponentNotADirectory.into());
+        }
+        if !flags.contains(OFlags::PATH) {
+            if write && matches!(entry.permission_check, OpenPermissionCheck::ReadOnlyFs) {
+                return Err(OpenError::ReadOnlyFileSystem);
+            }
+            let check_mode = !matches!(entry.permission_check, OpenPermissionCheck::ByBackend)
+                && context.acting_user().user != UserInfo::ROOT.user;
+            if check_mode || (entry.path_only && !entry.is_directory()) {
+                let status = self
+                    .handle_status(context.caller, entry)
+                    .map_err(|_| OpenError::Io)?;
+                if status.file_type == FileType::SymbolicLink {
+                    return Err(PathError::TooManySymlinks.into());
+                }
+                let permissions = PermissionInfo {
+                    mode: status.mode,
+                    owner: status.owner,
+                    on_read_only_fs: false,
+                };
+                if check_mode
+                    && ((read && !context.can_read(&permissions))
+                        || (write && !context.can_write(&permissions)))
+                {
+                    return Err(OpenError::AccessNotAllowed);
+                }
+            }
+        }
+        let flags = flags - (OFlags::CREAT | OFlags::EXCL | OFlags::NOFOLLOW);
+        let (handle, seek_behavior) = match &entry.handle {
+            Handle::Dir(dir) => {
+                // XXX: A backend that cannot walk a detached directory cannot reopen it yet.
+                let dir = self
+                    .backend
+                    .walking_dir_at(dir)
+                    .map_err(open_object_walk_error(OpenError::NotSupported))?;
+                (
+                    Handle::Dir(self.backend.open_dir(dir, flags)?),
+                    SeekBehavior::NonSeekable,
+                )
+            }
+            Handle::File(file) => {
+                if entry.controlling_terminal.is_some() && !flags.contains(OFlags::PATH) {
+                    // XXX: Reopen the held terminal rather than binding a different session's tty.
+                    return Err(OpenError::NotSupported);
+                }
+                let file = self.backend.reopen_file(file.clone(), flags)?;
+                let seek = self.backend.seek_behavior(&file);
+                (Handle::File(file), seek)
+            }
+        };
+        Ok(ResolverEntry::new(
+            handle,
+            entry.permission_check,
+            seek_behavior,
+            entry.name.clone(),
+            flags,
+        ))
     }
 
     pub(crate) fn read_without_position_update(
@@ -1364,7 +1513,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .backend
             .status(context.caller, entry.handle.as_ref())
             .map_err(|_| WalkError::Io)?;
-        let target = self.resolve_target(context, &entry.name, None)?;
+        let target = self.resolve_target(context, &entry.name, Walked::Value(None))?;
         let resolved = self
             .backend
             .resolved_status(context.caller, &target)
@@ -1785,15 +1934,32 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         path: &str,
         follow_symlinks: bool,
     ) -> Result<super::FileStatus, FileStatusError> {
-        let context = context.into();
+        match self.status_or_held(context.into(), anchor, path, follow_symlinks)? {
+            PathOutcome::Value(status) => Ok(status),
+            PathOutcome::Object(_) => Err(FileStatusError::Io),
+        }
+    }
+
+    pub(super) fn status_or_held(
+        &self,
+        context: Context<'_>,
+        anchor: Option<DirAnchor>,
+        path: &str,
+        follow_symlinks: bool,
+    ) -> Result<PathOutcome<super::FileStatus>, FileStatusError> {
         let (path, walked) = self
             .resolve_path(&context, anchor, path, follow_symlinks, false)
             .map_err(walk_error_or(FileStatusError::Io))?;
+        if let Walked::Object(object) = walked {
+            return Ok(PathOutcome::Object(object));
+        }
         let target = self
             .resolve_target(&context, &path, walked)
             .map_err(walk_error_or(FileStatusError::Io))?;
         // Unlike an O_PATH open, this must not trigger backend open hooks.
-        self.backend.resolved_status(context.caller, &target)
+        self.backend
+            .resolved_status(context.caller, &target)
+            .map(PathOutcome::Value)
     }
 
     /// Returns the current physical name of a directory (or, where the backend cannot name it,
@@ -1949,6 +2115,23 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 }
 
+fn path_open_flags(flags: OFlags) -> OFlags {
+    if flags.contains(OFlags::PATH) {
+        flags & (OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC)
+    } else {
+        flags
+    }
+}
+
+fn open_access(flags: OFlags) -> (bool, bool) {
+    let access = flags & (OFlags::WRONLY | OFlags::RDWR);
+    (
+        access == OFlags::RDONLY || access == OFlags::RDWR,
+        access == OFlags::WRONLY || access == OFlags::RDWR,
+    )
+}
+
+#[derive(Clone, Copy)]
 enum OpenPermissionCheck {
     ByBackend,
     ByResolver,
@@ -2001,6 +2184,31 @@ struct ReopenedTerminal {
 }
 
 impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
+    fn new(
+        handle: Handle,
+        permission_check: OpenPermissionCheck,
+        seek_behavior: SeekBehavior,
+        name: ResolvedPath,
+        flags: OFlags,
+    ) -> Self {
+        let (read_allowed, write_allowed) = open_access(flags);
+        Self {
+            handle,
+            _backend: PhantomData,
+            read_allowed,
+            write_allowed,
+            position: 0,
+            directory_after_name: None,
+            append_mode: flags.contains(OFlags::APPEND),
+            nonblocking: flags.contains(OFlags::NONBLOCK),
+            path_only: flags.contains(OFlags::PATH),
+            permission_check,
+            seek_behavior,
+            name,
+            controlling_terminal: None,
+        }
+    }
+
     /// Captures this entry as the starting point of relative lookups. Relative lookups from the
     /// anchor of a non-directory fail with [`PathError::ComponentNotADirectory`].
     // TODO: this formats the recorded name on every relative lookup although the hint is only
