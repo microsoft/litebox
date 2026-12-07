@@ -3,7 +3,8 @@
 
 use crate::syscalls::pta::PTA_DEFAULT_FLAGS;
 use crate::{
-    NormalWorldMutPtr, TA_DIGEST_LEN, TaDigest, Task, UserConstPtr, UserMutPtr, syscalls::Cleanup,
+    NormalWorldMutPtr, TA_DIGEST_ALGORITHM, TA_DIGEST_LEN, TaDigest, Task, UserConstPtr,
+    UserMutPtr, syscalls::Cleanup,
 };
 use alloc::vec::Vec;
 use ecdsa::hazmat::sign_prehashed_rfc6979;
@@ -54,7 +55,6 @@ const IDKS_DEBUG_FLAG: u8 = 1;
 ))]
 const IDKS_DEBUG_FLAG: u8 = 0;
 const ISOLATION_SOLUTION: &[u8] = b"LVBS";
-const IDKS_TA_DIGEST_ALGORITHM: &[u8] = b"SHA256";
 const IDKS_SIGNATURE_ALGORITHM: &[u8] = b"ECDSA_P384";
 const IDKS_SIGNATURE_HASH_ALGORITHM: &[u8] = b"SHA384";
 const IDKS_SIGNATURE_PARAMS_LEN: usize =
@@ -66,7 +66,7 @@ const IDKS_ENDORSEMENT_METADATA_LEN: usize = IDKS_ENDORSEMENT_MAGIC.len()
     + size_of::<TeeUuid>()
     + size_of::<u32>()
     + size_of::<u32>() // TA digest algorithm length
-    + IDKS_TA_DIGEST_ALGORITHM.len()
+    + TA_DIGEST_ALGORITHM.len()
     + size_of::<u32>() // TA digest length
     + TA_DIGEST_LEN
     + size_of::<u8>() // TA dynamic flag
@@ -227,8 +227,8 @@ fn endorsement_data_len(ta_data_len: usize, ta_signing_cert_len: usize) -> Optio
 /// TA_DATA_LEN. In both layouts, every byte from the beginning of the output through
 /// SIGNATURE_LEN is signed; only SIGNATURE itself is excluded. Integers and UUID are
 /// little endian; lengths are u32 byte counts. Zero certificate length means absent.
-/// Algorithm identifiers are strings without NUL terminators. SIGNATURE is in raw
-/// big-endian.
+/// TA_DIGEST_ALG is a DER AlgorithmIdentifier. The IDK_S signature and hash algorithm
+/// identifiers are strings without NUL terminators. SIGNATURE is in raw big-endian.
 fn build_endorsement_data(
     ta_data: &[u8],
     ta_uuid: &TeeUuid,
@@ -253,12 +253,8 @@ fn build_endorsement_data(
     }
     endorsement.extend_from_slice(&ta_uuid.to_le_bytes());
     endorsement.extend_from_slice(&ta_svn.to_le_bytes());
-    endorsement.extend_from_slice(
-        &u32::try_from(IDKS_TA_DIGEST_ALGORITHM.len())
-            .ok()?
-            .to_le_bytes(),
-    );
-    endorsement.extend_from_slice(IDKS_TA_DIGEST_ALGORITHM);
+    endorsement.extend_from_slice(&u32::try_from(TA_DIGEST_ALGORITHM.len()).ok()?.to_le_bytes());
+    endorsement.extend_from_slice(TA_DIGEST_ALGORITHM);
     endorsement.extend_from_slice(&u32::try_from(ta_digest.len()).ok()?.to_le_bytes());
     endorsement.extend_from_slice(ta_digest);
     endorsement.push(u8::from(ta_dynamic));
@@ -540,8 +536,8 @@ mod tests {
                     }
                     expected.extend_from_slice(&uuid.to_le_bytes());
                     expected.extend_from_slice(&7u32.to_le_bytes());
-                    expected.extend_from_slice(&6u32.to_le_bytes());
-                    expected.extend_from_slice(b"SHA256");
+                    expected.extend_from_slice(&13u32.to_le_bytes());
+                    expected.extend_from_slice(TA_DIGEST_ALGORITHM);
                     expected.extend_from_slice(&32u32.to_le_bytes());
                     expected.extend_from_slice(&digest);
                     expected.push(u8::from(ta_dynamic));
@@ -794,15 +790,15 @@ mod tests {
         let params_start = endorsement.len() - IDKS_SIGNATURE_PARAMS_LEN;
         let cert_start = params_start - TEST_CERT.len();
         for offset in [
-            0,                                                 // TA data
-            metadata_start,                                    // magic
-            metadata_start + 8,                                // observed TA data length
-            metadata_start + 12 + 16 + 4,                      // TA digest algorithm length
-            metadata_start + 12 + 16 + 4 + 4,                  // TA digest algorithm
-            metadata_start + 12 + 16 + 4 + 10,                 // TA digest length
-            metadata_start + 12 + 16 + 4 + 14,                 // TA digest
-            metadata_start + 12 + 16 + 4 + 14 + TA_DIGEST_LEN, // TA dynamic
-            cert_start - 4,                                    // certificate length
+            0,                                                                            // TA data
+            metadata_start,                                                               // magic
+            metadata_start + 8,               // observed TA data length
+            metadata_start + 12 + 16 + 4,     // TA digest algorithm length
+            metadata_start + 12 + 16 + 4 + 4, // TA digest algorithm
+            metadata_start + 12 + 16 + 4 + 4 + TA_DIGEST_ALGORITHM.len(), // TA digest length
+            metadata_start + 12 + 16 + 4 + 8 + TA_DIGEST_ALGORITHM.len(), // TA digest
+            metadata_start + 12 + 16 + 4 + 8 + TA_DIGEST_ALGORITHM.len() + TA_DIGEST_LEN, // TA dynamic
+            cert_start - 4, // certificate length
             cert_start,
             params_start,      // algorithm ID length
             params_start + 4,  // algorithm ID
