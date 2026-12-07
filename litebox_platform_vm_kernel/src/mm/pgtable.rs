@@ -12,13 +12,13 @@ use crate::arch::{
 // A non-present user leaf that still owns the frame stored in its address bits.
 pub(crate) const PROT_NONE: PageTableFlags = PageTableFlags::BIT_9;
 
-// A user leaf whose frame other leaves may map too (see `SHARED_FRAMES`):
+// A user leaf whose frame other leaves may map too (see `MemoryProvider::share_count`):
 // never writable; a write fault copies the frame, or takes it over once no
 // other leaf maps it.
 pub(crate) const COW: PageTableFlags = PageTableFlags::BIT_10;
 
 // A user leaf of shared memory, which clones map writable too instead of copy-on-write (see
-// `SHARED_FRAMES`), as Linux `MAP_SHARED` memory.
+// `MemoryProvider::share_count`), as Linux `MAP_SHARED` memory.
 pub(crate) const SHARED: PageTableFlags = PageTableFlags::BIT_11;
 
 pub(crate) struct PageTableAllocator<M: super::MemoryProvider> {

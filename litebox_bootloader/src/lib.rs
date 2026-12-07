@@ -143,8 +143,8 @@ fn kernel_start(boot_info: impl FnOnce() -> BootInfo) -> ! {
     litebox_util_log::info!(cmdline:% = info.cmdline.as_str(); "boot");
 
     // Only the boot mapping's RAM until the permanent page table maps the
-    // rest (see `kernel_main`), which also keeps the heap below 4 GiB until
-    // then, as `BootConfig::page_allocator` requires.
+    // rest (see `seed_above_boot_mapping`), which also keeps the heap below
+    // 4 GiB until then, as `BootConfig::page_allocator` requires.
     assert!(
         info.mapped_limit.as_u64() <= 1 << 32,
         "the boot mapping extends past 4 GiB"
@@ -170,7 +170,8 @@ fn kernel_start(boot_info: impl FnOnce() -> BootInfo) -> ! {
     let clock = alloc::boxed::Box::leak(alloc::boxed::Box::new(clock));
     // Safety: the front end established the direct and image mappings with
     // IRQs off on one CPU. The heap contains only `ram` above the image and
-    // below `mapped_limit`, which the boot mapping maps; image bounds come
+    // below `mapped_limit`, which the boot mapping maps, and
+    // `seed_above_boot_mapping` adds only the rest of `ram`; image bounds come
     // from the linker, and no live resource needs the boot stack after the
     // handoff.
     unsafe {
@@ -184,17 +185,23 @@ fn kernel_start(boot_info: impl FnOnce() -> BootInfo) -> ! {
                 read_only: to_pa(rodata_start_address())..to_pa(rodata_end_address()),
                 ignored_vectors: &litebox_hal::interrupt::SPURIOUS_VECTORS,
             },
+            seed_above_boot_mapping,
             kernel_main,
         )
     }
 }
 
-fn kernel_main(platform: &'static VmKernel) -> ! {
-    let (boot_info, clock, _) = BOOT.get().expect("boot info captured");
+/// [`VmKernel::boot`]'s `seed`.
+fn seed_above_boot_mapping() {
+    let (boot_info, _, _) = BOOT.get().expect("boot info captured");
     // Safety: the permanent page table maps `BootConfig::ram`, which ends at
     // `ram_end`; `kernel_start` seeded only below `mapped_limit`.
     let bytes = unsafe { seed_heap(boot_info, boot_info.mapped_limit..ram_end(boot_info)) };
     litebox_util_log::info!(mib:% = bytes >> 20; "heap seeded above the boot mapping");
+}
+
+fn kernel_main(platform: &'static VmKernel) -> ! {
+    let (boot_info, clock, _) = BOOT.get().expect("boot info captured");
     for m in &boot_info.modules {
         assert!(
             platform.contains_ram(m.clone()),

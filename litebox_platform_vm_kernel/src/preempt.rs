@@ -122,20 +122,6 @@ impl<T: ?Sized> KernelMutex<T> {
         }
     }
 
-    pub fn lock_in<'a>(&'a self, _section: &'a NoPreempt) -> KernelMutexSectionGuard<'a, T> {
-        #[cfg(all(debug_assertions, not(test)))]
-        let cpu = self.check_owner();
-        let guard = self.inner.lock();
-        #[cfg(all(debug_assertions, not(test)))]
-        self.owner.store(cpu, Ordering::Relaxed);
-        KernelMutexSectionGuard {
-            guard,
-            #[cfg(all(debug_assertions, not(test)))]
-            owner: &self.owner,
-            _section: PhantomData,
-        }
-    }
-
     #[cfg(all(debug_assertions, not(test)))]
     fn check_owner(&self) -> u8 {
         let cpu = u8::try_from(crate::cpu::current().index()).expect("CPU indices fit a byte");
@@ -172,34 +158,6 @@ impl<T: ?Sized> DerefMut for KernelMutexGuard<'_, T> {
 
 #[cfg(all(debug_assertions, not(test)))]
 impl<T: ?Sized> Drop for KernelMutexGuard<'_, T> {
-    fn drop(&mut self) {
-        self.owner.store(NO_OWNER, Ordering::Relaxed);
-    }
-}
-
-pub struct KernelMutexSectionGuard<'a, T: ?Sized> {
-    guard: SpinMutexGuard<'a, T>,
-    #[cfg(all(debug_assertions, not(test)))]
-    owner: &'a AtomicU8,
-    _section: PhantomData<&'a NoPreempt>,
-}
-
-impl<T: ?Sized> Deref for KernelMutexSectionGuard<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.guard
-    }
-}
-
-impl<T: ?Sized> DerefMut for KernelMutexSectionGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.guard
-    }
-}
-
-#[cfg(all(debug_assertions, not(test)))]
-impl<T: ?Sized> Drop for KernelMutexSectionGuard<'_, T> {
     fn drop(&mut self) {
         self.owner.store(NO_OWNER, Ordering::Relaxed);
     }

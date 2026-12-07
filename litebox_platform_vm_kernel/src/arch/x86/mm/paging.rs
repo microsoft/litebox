@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::ops::Range;
 use core::sync::atomic::{Ordering, compiler_fence};
-use hashbrown::HashMap;
 use litebox::mm::page::PageRange;
 use litebox::platform::page_mgmt;
 use litebox::utils::TruncateExt;
@@ -30,7 +29,7 @@ use crate::mm::{
     MemoryProvider,
     pgtable::{COW, PROT_NONE, PageTableAllocator, PageTableImpl, SHARED},
 };
-use crate::preempt::{KernelMutex, KernelMutexGuard, KernelMutexSectionGuard, NoPreempt};
+use crate::preempt::KernelMutex;
 use crate::tlb;
 
 const PAGE_SHIFT: usize = Size4KiB::SIZE.trailing_zeros() as usize;
@@ -149,28 +148,82 @@ fn for_each_leaf<M: MemoryProvider>(
     Ok(())
 }
 
+/// The table that `entry`, of a table of the user slots, points to; `None`
+/// if absent, or a huge page, which no user table maps.
+///
+/// # Safety
+///
+/// `entry` must be of a live table of `M`'s frames whose subtree only the
+/// caller reaches (no other table links the table it points to).
+unsafe fn next_table<M: MemoryProvider>(entry: &mut PageTableEntry) -> Option<&mut PageTable> {
+    if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+        litebox_util_log::error!("BUG: huge pages are not supported");
+        debug_assert!(false, "huge pages are not supported");
+        return None;
+    }
+    let frame = entry.frame().ok()?;
+    // Safety: the caller's; a present entry of a table points to a table.
+    Some(unsafe { &mut *frame_to_pointer::<M>(frame) })
+}
+
+/// The P1 table of the user slots of the table at `p4` at `indices` (P4, P3,
+/// P2), with fresh tables for those missing on the way.
+///
+/// # Safety
+///
+/// `p4` must be a live table of `M`'s frames whose user tables only the
+/// caller reaches until it drops the result (no other table links them).
+///
+/// # Errors
+///
+/// `OutOfMemory`, for a fresh table.
+unsafe fn p1_or_new<M: MemoryProvider>(
+    p4: &mut PageTable,
+    indices: [usize; 3],
+) -> Result<&mut PageTable, page_mgmt::AllocationError> {
+    // ACCESSED and DIRTY are preset in parent entries, so the page walker
+    // never has to set them; it sets a leaf's (see `vmflags_to_pteflags`).
+    let table_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::ACCESSED
+        | PageTableFlags::DIRTY;
+    let mut table = p4;
+    for index in indices {
+        let entry = &mut table[index];
+        if entry.is_unused() {
+            let frame = PageTableAllocator::<M>::allocate_frame()
+                .ok_or(page_mgmt::AllocationError::OutOfMemory)?;
+            entry.set_frame(frame, table_flags);
+        }
+        // Safety: the caller's; a fresh frame is an empty table.
+        table = unsafe { next_table::<M>(entry) }.expect("a user table maps no huge page");
+    }
+    Ok(table)
+}
+
 /// Calls `f` with each leaf entry of the user PML4 slots (below
 /// [`USER_PML4_END`]) and its page.
-fn for_each_user_leaf<'a, M: MemoryProvider>(
-    p4: &'a mut PageTable,
+fn for_each_user_leaf<M: MemoryProvider>(
+    p4: &mut PageTable,
     mut f: impl FnMut(Page<Size4KiB>, &mut PageTableEntry),
 ) {
-    let next = |entry: &PageTableEntry| -> Option<&'a mut PageTable> {
-        if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
-            litebox_util_log::error!("BUG: huge pages are not supported");
-            debug_assert!(false, "huge pages are not supported");
-            return None;
-        }
+    for (p4_index, p4_entry) in p4.iter_mut().enumerate().take(USER_PML4_END) {
         // Safety: a live intermediate table of the page table whose P4 the
         // caller holds exclusively.
-        Some(unsafe { &mut *frame_to_pointer::<M>(entry.frame().ok()?) })
-    };
-    for (p4_index, p4_entry) in p4.iter().enumerate().take(USER_PML4_END) {
-        let Some(p3) = next(p4_entry) else { continue };
-        for (p3_index, p3_entry) in p3.iter().enumerate() {
-            let Some(p2) = next(p3_entry) else { continue };
-            for (p2_index, p2_entry) in p2.iter().enumerate() {
-                let Some(p1) = next(p2_entry) else { continue };
+        let Some(p3) = (unsafe { next_table::<M>(p4_entry) }) else {
+            continue;
+        };
+        for (p3_index, p3_entry) in p3.iter_mut().enumerate() {
+            // Safety: as above.
+            let Some(p2) = (unsafe { next_table::<M>(p3_entry) }) else {
+                continue;
+            };
+            for (p2_index, p2_entry) in p2.iter_mut().enumerate() {
+                // Safety: as above.
+                let Some(p1) = (unsafe { next_table::<M>(p2_entry) }) else {
+                    continue;
+                };
                 for (p1_index, p1_entry) in p1.iter_mut().enumerate() {
                     let address = (p4_index << PML4_SHIFT)
                         | (p3_index << P3_SHIFT)
@@ -185,168 +238,23 @@ fn for_each_user_leaf<'a, M: MemoryProvider>(
     }
 }
 
-/// The frames that more than one user leaf maps, each with [`COW`] or [`SHARED`], and how many
-/// leaves map each. A frame it does not count belongs to its one leaf. Set up at boot, so that no
-/// kernel thread runs the `Once`'s initialization.
-static SHARED_FRAMES: spin::Once<KernelMutex<SharedFrames>> = spin::Once::new();
-
-pub(crate) fn set_up_shared_frames() {
-    SHARED_FRAMES.call_once(Default::default);
-}
-
-/// [`SHARED_FRAMES`], locked.
-pub(crate) fn shared_frames() -> KernelMutexGuard<'static, SharedFrames> {
-    shared_frames_mutex().lock()
-}
-
-fn shared_frames_in(section: &NoPreempt) -> KernelMutexSectionGuard<'_, SharedFrames> {
-    shared_frames_mutex().lock_in(section)
-}
-
-fn shared_frames_mutex() -> &'static KernelMutex<SharedFrames> {
-    // Host tests set it up here.
-    SHARED_FRAMES.call_once(Default::default)
-}
-
-/// Frames per block of [`SharedFrames`]: a page of counts, for 4 MiB of RAM.
-const BLOCK_FRAMES: usize = (1 << PAGE_SHIFT) / size_of::<u32>();
-
-/// Leaf counts by frame number, in blocks of a page: the kernel heap, which
-/// page frames come from too, may have no larger free block. A block lives
-/// only while one of its frames is shared. Room to count a leaf is reserved,
-/// fallibly, before a second leaf maps a frame ([`Self::reserve`]); nothing
-/// else allocates.
-#[derive(Default)]
-pub(crate) struct SharedFrames {
-    /// By frame number divided by [`BLOCK_FRAMES`].
-    blocks: HashMap<u64, Block>,
-}
-
-struct Block {
-    /// How many of its frames are shared.
-    shared: usize,
-    /// By frame number modulo [`BLOCK_FRAMES`]: a shared frame's leaves (at
-    /// least 2), or 0.
-    leaves: Vec<u32>,
-}
-
-impl Block {
-    /// With no frame shared; `None` if the heap is exhausted.
-    fn new() -> Option<Self> {
-        let mut leaves = Vec::new();
-        leaves.try_reserve_exact(BLOCK_FRAMES).ok()?;
-        leaves.resize(BLOCK_FRAMES, 0);
-        Some(Self { shared: 0, leaves })
-    }
-}
-
-/// The key of `frame`'s block in [`SharedFrames`], and its index there.
-fn block_index(frame: PhysFrame) -> (u64, usize) {
-    let number = frame.start_address().as_u64() / Size4KiB::SIZE;
-    let frames = BLOCK_FRAMES as u64;
-    (number / frames, (number % frames).trunc())
-}
-
-impl SharedFrames {
-    /// Whether more than one leaf maps `frame`.
-    fn contains(&self, frame: PhysFrame) -> bool {
-        let (key, index) = block_index(frame);
-        self.blocks
-            .get(&key)
-            .is_some_and(|block| block.leaves[index] != 0)
-    }
-
-    /// Makes room for [`Self::add_leaf`] to count one more leaf of `frame`.
-    /// If `frame` has no block, returns a new one, with room for it in the
-    /// map, which `add_leaf` adds: until then, dropping it frees it.
-    ///
-    /// # Errors
-    ///
-    /// `OutOfMemory` if the heap is exhausted, or `frame`'s count is at its
-    /// maximum.
-    fn reserve(&mut self, frame: PhysFrame) -> Result<Option<Block>, page_mgmt::AllocationError> {
-        let (key, index) = block_index(frame);
-        if let Some(block) = self.blocks.get(&key) {
-            return if block.leaves[index] == u32::MAX {
-                Err(page_mgmt::AllocationError::OutOfMemory)
-            } else {
-                Ok(None)
-            };
-        }
-        self.blocks
-            .try_reserve(1)
-            .map_err(|_| page_mgmt::AllocationError::OutOfMemory)?;
-        Block::new()
-            .map(Some)
-            .ok_or(page_mgmt::AllocationError::OutOfMemory)
-    }
-
-    /// Counts one more leaf of `frame`, with the `room` that [`Self::reserve`]
-    /// made.
-    fn add_leaf(&mut self, frame: PhysFrame, room: Option<Block>) {
-        let (key, index) = block_index(frame);
-        let block = match room {
-            Some(new) => self.blocks.entry(key).or_insert(new),
-            None => self
-                .blocks
-                .get_mut(&key)
-                .expect("a reserved frame has a block"),
-        };
-        let leaves = &mut block.leaves[index];
-        if *leaves == 0 {
-            // Its first leaf, and this one.
-            *leaves = 2;
-            block.shared += 1;
-        } else {
-            *leaves += 1;
-        }
-    }
-
-    /// Counts one leaf of `frame` fewer; false if no other leaf maps it, so
-    /// it was the leaf's alone.
-    fn remove_leaf(&mut self, frame: PhysFrame) -> bool {
-        let (key, index) = block_index(frame);
-        let Some(block) = self.blocks.get_mut(&key) else {
-            return false;
-        };
-        match block.leaves[index] {
-            0 => return false,
-            2 => {
-                block.leaves[index] = 0;
-                block.shared -= 1;
-                if block.shared == 0 {
-                    self.blocks.remove(&key);
-                }
-            }
-            _ => block.leaves[index] -= 1,
-        }
-        true
-    }
-
-    /// How many frames are shared.
-    pub(crate) fn len(&self) -> usize {
-        self.blocks.values().map(|block| block.shared).sum()
-    }
-
-    /// Whether no block is left, as none is once no frame is shared.
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
-    }
-}
-
 /// Releases a user leaf's frame, mapped with `flags`, which the leaf no
 /// longer maps: frees it unless another leaf maps it.
 ///
 /// # Safety
 ///
 /// No access or stale translation through the leaf may remain.
-unsafe fn release_user_frame<M: MemoryProvider>(
-    frame: PhysFrame,
-    flags: PageTableFlags,
-    section: &NoPreempt,
-) {
-    if flags.intersects(COW | SHARED) && shared_frames_in(section).remove_leaf(frame) {
+unsafe fn release_user_frame<M: MemoryProvider>(frame: PhysFrame, flags: PageTableFlags) {
+    // Safety: a leaf's frame, so RAM's, counted as this module does.
+    let count = || unsafe { M::share_count(frame) };
+    // Acquire-release: every leaf's accesses come before the free.
+    if flags.intersects(COW | SHARED)
+        && count()
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+    {
         return;
     }
     // Safety: the leaf was the frame's only one, and the caller guarantees
@@ -605,12 +513,11 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             );
             drop(inner);
             if options.free_frames {
-                let section = NoPreempt::new();
                 for entry in unmapped {
                     let frame = PhysFrame::containing_address(entry.addr());
                     // Safety: unmapped, and flushed (or never used again);
                     // the caller guarantees nothing else uses it.
-                    unsafe { release_user_frame::<M>(frame, entry.flags(), &section) };
+                    unsafe { release_user_frame::<M>(frame, entry.flags()) };
                 }
             }
             removed.map_err(|HugePage| page_mgmt::DeallocationError::Unaligned)?;
@@ -810,86 +717,100 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     /// [`Self::pin`]) in `dst`, which has none. Pinned ranges are the
     /// kernel's (e.g., a broker control ring), and `dst`'s owner maps its own.
     /// Any other frame is shared: both leaves map it, [`SHARED`] ones as they
-    /// are, and the rest [`COW`] (and so not writable).
+    /// are, and the rest [`COW`] (and so not writable). A P1 table at a time.
     ///
     /// # Errors
     ///
-    /// `OutOfMemory`, for frames of `dst`'s page tables or for room in
-    /// [`SHARED_FRAMES`]; `dst` then maps only some of the leaves, which
-    /// dropping it releases.
+    /// `OutOfMemory`, for frames of `dst`'s page tables; `dst` then maps only
+    /// some of the leaves, which dropping it releases.
     pub(crate) fn clone_user_mappings(&self, dst: &Self) -> Result<(), page_mgmt::AllocationError> {
         let pinned = self.pinned.lock().clone();
-        let mut allocator = PageTableAllocator::<M>::new();
-        // ACCESSED and DIRTY are preset in parent entries, so the page walker
-        // never has to set them; it sets a leaf's (see `vmflags_to_pteflags`).
-        let table_flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::USER_ACCESSIBLE
-            | PageTableFlags::ACCESSED
-            | PageTableFlags::DIRTY;
         // The leaves made read-only may be cached writable.
         self.change_leaves(|src, stale| {
             let mut dst = dst.inner.lock();
-            let section = NoPreempt::new();
-            let mut result = Ok(());
-            for_each_user_leaf::<M>(src.level_4_table_mut(), |page, entry| {
-                let addr: usize = page.start_address().as_u64().trunc();
-                if result.is_err()
-                    || entry.is_unused()
-                    || pinned.iter().any(|range| range.contains(&addr))
-                {
-                    return;
-                }
-                let frame = PhysFrame::containing_address(entry.addr());
-                let flags = if entry.flags().contains(SHARED) {
-                    entry.flags()
-                } else {
-                    (entry.flags() | COW) - PageTableFlags::WRITABLE
+            let dst = dst.level_4_table_mut();
+            let p4_entries = src.level_4_table_mut().iter_mut().enumerate();
+            for (p4_index, p4_entry) in p4_entries.take(USER_PML4_END) {
+                // Safety: `src`'s tables, this call's under its lock.
+                let Some(p3) = (unsafe { next_table::<M>(p4_entry) }) else {
+                    continue;
                 };
-                // Per leaf, not across the walk: other CPUs' page faults, unmaps
-                // and teardowns take it too, spinning. From `reserve` to
-                // `add_leaf`, which adds the block `reserve` may make.
-                let mut shared = shared_frames_in(&section);
-                // Room to count it below, before `dst` maps it.
-                let room = match shared.reserve(frame) {
-                    Ok(room) => room,
-                    Err(error) => {
-                        result = Err(error);
-                        return;
+                for (p3_index, p3_entry) in p3.iter_mut().enumerate() {
+                    // Safety: as above.
+                    let Some(p2) = (unsafe { next_table::<M>(p3_entry) }) else {
+                        continue;
+                    };
+                    for (p2_index, p2_entry) in p2.iter_mut().enumerate() {
+                        // Safety: as above.
+                        let Some(p1) = (unsafe { next_table::<M>(p2_entry) }) else {
+                            continue;
+                        };
+                        let address = |p1_index: usize| {
+                            (p4_index << PML4_SHIFT)
+                                | (p3_index << P3_SHIFT)
+                                | (p2_index << P2_SHIFT)
+                                | (p1_index << PAGE_SHIFT)
+                        };
+                        let cloned = |p1_index, entry: &PageTableEntry| {
+                            let addr = address(p1_index);
+                            !(entry.is_unused() || pinned.iter().any(|range| range.contains(&addr)))
+                        };
+                        let Some(first) = p1.iter().enumerate().position(|(i, e)| cloned(i, e))
+                        else {
+                            continue;
+                        };
+                        // Safety: `dst`'s, under its lock: a new table, which
+                        // nothing else reaches until registered, and whose
+                        // tables come from `M`, fresh.
+                        let copy = unsafe { p1_or_new::<M>(dst, [p4_index, p3_index, p2_index]) }?;
+                        for (p1_index, entry) in p1.iter_mut().enumerate().skip(first) {
+                            if !cloned(p1_index, entry) {
+                                continue;
+                            }
+                            let flags = if entry.flags().contains(SHARED) {
+                                entry.flags()
+                            } else {
+                                (entry.flags() | COW) - PageTableFlags::WRITABLE
+                            };
+                            // Relaxed: nothing reaches `dst` before it is
+                            // registered. No overflow: a table maps a frame
+                            // once at most, and owns a frame of RAM itself.
+                            let frame = PhysFrame::containing_address(entry.addr());
+                            // Safety: a leaf's frame, so RAM's, counted as
+                            // this module does.
+                            unsafe { M::share_count(frame) }.fetch_add(1, Ordering::Relaxed);
+                            copy[p1_index].set_addr(entry.addr(), flags);
+                            // Only those made read-only: shared memory's keep
+                            // their flags, and those already read-only only
+                            // gain `COW`, which no CPU uses.
+                            if entry
+                                .flags()
+                                .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
+                                && !flags.contains(PageTableFlags::WRITABLE)
+                            {
+                                let addr = VirtAddr::new(address(p1_index) as u64);
+                                stale.add(Page::containing_address(addr));
+                            }
+                            entry.set_flags(flags);
+                        }
                     }
-                };
-                // Safety: `dst` has no user leaves, and both leaves share the
-                // frame, as COW unless it is shared memory.
-                match unsafe {
-                    dst.map_to_with_table_flags(page, frame, flags, table_flags, &mut allocator)
-                } {
-                    Ok(flush) => flush.ignore(),
-                    Err(MapToError::FrameAllocationFailed) => {
-                        result = Err(page_mgmt::AllocationError::OutOfMemory);
-                        return;
-                    }
-                    Err(error) => panic!("BUG: mapping a leaf in an empty table: {error:?}"),
                 }
-                // Only those made read-only: shared memory's keep their flags, and
-                // those already read-only only gain `COW`, which no CPU uses.
-                if entry
-                    .flags()
-                    .contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE)
-                    && !flags.contains(PageTableFlags::WRITABLE)
-                {
-                    stale.add(page);
-                }
-                entry.set_flags(flags);
-                shared.add_leaf(frame, room);
-            });
-            result
+            }
+            Ok(())
         })
     }
 
     /// Maps `frame_range` at `PA + offset`: frames in `text` RX, in
-    /// `read_only` R/NX, the rest RW/NX. Requires an inactive table. Kernel
+    /// `read_only` R/NX, the rest RW/NX. Requires an inactive table, or
+    /// addresses that nothing mapped before (so no CPU caches them). Kernel
     /// mappings must not demand-fault.
-    pub(crate) fn map_kernel(
+    ///
+    /// # Safety
+    ///
+    /// The frames stay allocated while the mapping lives, and their memory is
+    /// not accessed through this mapping while a reference to it obtained
+    /// through another mapping (e.g., the direct map) lives, or the reverse.
+    pub(crate) unsafe fn map_kernel(
         &self,
         frame_range: PhysFrameRange<Size4KiB>,
         offset: u64,
@@ -917,7 +838,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             } else {
                 PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE
             };
-            // Safety: `frame` is kernel-owned RAM, mapped only here.
+            // Safety: the caller's.
             unsafe {
                 inner.map_to_with_table_flags(page, frame, flags, table_flags, &mut allocator)
             }?
@@ -1069,7 +990,6 @@ impl<M: MemoryProvider, const ALIGN: usize> Drop for X64PageTable<'_, M, ALIGN> 
     fn drop(&mut self) {
         debug_assert!(self.cpus.is_empty(), "a page table dropped in use");
         let mut allocator = PageTableAllocator::<M>::new();
-        let section = NoPreempt::new();
         let mut inner = self.inner.lock();
         for_each_user_leaf::<M>(inner.level_4_table_mut(), |page, entry| {
             let flags = entry.flags();
@@ -1080,7 +1000,7 @@ impl<M: MemoryProvider, const ALIGN: usize> Drop for X64PageTable<'_, M, ALIGN> 
                 let frame = PhysFrame::containing_address(entry.addr());
                 // Safety: the table is being dropped, so nothing reaches the
                 // frame through this leaf anymore.
-                unsafe { release_user_frame::<M>(frame, flags, &section) };
+                unsafe { release_user_frame::<M>(frame, flags) };
             } else if !entry.is_unused() {
                 litebox_util_log::error!("BUG: leaking malformed task leaf during destruction");
                 debug_assert!(false, "malformed task leaf during destruction");
@@ -1184,7 +1104,10 @@ impl<M: MemoryProvider, const ALIGN: usize> PageTableImpl<ALIGN> for X64PageTabl
                     let Walk::Leaf(entry) = leaf_entry::<M>(inner.level_4_table_mut(), page) else {
                         unreachable!("a mapped page has a leaf");
                     };
-                    if shared_frames().contains(frame) {
+                    // Acquire: the other leaves' accesses come before a
+                    // take-over's.
+                    // Safety: a leaf's frame, so RAM's; only read.
+                    if unsafe { M::share_count(frame) }.load(Ordering::Acquire) != 0 {
                         let copy = PageTableAllocator::<M>::allocate_frame()
                             .ok_or(PageFaultError::AllocationFailed)?;
                         // Safety: both frames are whole pages in the kernel
@@ -1291,7 +1214,7 @@ impl<M: MemoryProvider, const ALIGN: usize> PageTableImpl<ALIGN> for X64PageTabl
             drop(inner);
             // Safety: the leaf maps the copy now, and no CPU caches the
             // shared frame through it anymore (flushed).
-            unsafe { release_user_frame::<M>(shared, current, &NoPreempt::new()) };
+            unsafe { release_user_frame::<M>(shared, current) };
         }
         Ok(())
     }

@@ -4,7 +4,10 @@
 //! Memory management
 
 use crate::arch::{PhysAddr, PhysFrame, Size4KiB, VirtAddr};
+use core::sync::atomic::AtomicU32;
+use x86_64::structures::paging::frame::PhysFrameRange;
 use x86_64::structures::paging::page::PageRange;
+use x86_64::structures::paging::{Page, PageSize as _};
 
 pub(crate) mod pgtable;
 
@@ -73,6 +76,58 @@ pub(crate) trait MemoryProvider {
     /// CPU and on `cpus`, which may cache it; the caller meets
     /// [`crate::tlb::shootdown`]'s requirements.
     fn flush_tlb(cpus: &crate::tlb::Cpus, root: PhysFrame, pages: PageRange<Size4KiB>);
+
+    /// How many user leaves map `frame`, but one: 0 while one or none does
+    /// (e.g., as the frame is allocated, and freed).
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be RAM's, its count set up (see [`set_up_share_counts`]),
+    /// and the caller may change it only as the paging code does (see
+    /// `arch::mm::paging`).
+    unsafe fn share_count(frame: PhysFrame) -> &'static AtomicU32;
+}
+
+/// Where the share count of `frame` is (see [`set_up_share_counts`]).
+fn count_address(frame: PhysFrame) -> VirtAddr {
+    let number = frame.start_address().as_u64() / Size4KiB::SIZE;
+    VirtAddr::new(crate::SHARE_COUNTS + number * size_of::<AtomicU32>() as u64)
+}
+
+/// Maps [`MemoryProvider::share_count`]'s counts in `base`, at
+/// [`crate::SHARE_COUNTS`] by frame number, only where `ram` (sorted by
+/// address) is: a zeroed page of counts per 4 MiB of RAM, as Linux's
+/// `vmemmap` maps its page structures. So a count is found by its address.
+///
+/// # Panics
+///
+/// If no frame is left for a page of counts, or one is mapped already.
+pub(crate) fn set_up_share_counts<const ALIGN: usize>(
+    base: &PageTable<ALIGN>,
+    ram: &[PhysFrameRange],
+) {
+    let none = PhysAddr::zero()..PhysAddr::zero();
+    let mut next = Page::<Size4KiB>::containing_address(VirtAddr::new(crate::SHARE_COUNTS));
+    for range in ram.iter().filter(|range| !range.is_empty()) {
+        let first = Page::containing_address(count_address(range.start)).max(next);
+        next = next.max(Page::containing_address(count_address(range.end - 1)) + 1);
+        for page in Page::range(first, next) {
+            let frame = pgtable::PageTableAllocator::<crate::VmKernel>::allocate_frame()
+                .expect("a frame for share counts");
+            // Safety: the frame is never freed. `allocate_frame` zeroed it
+            // through the direct map and keeps no reference to it, and the
+            // counts are accessed only through this mapping.
+            unsafe {
+                base.map_kernel(
+                    PhysFrame::range(frame, frame + 1),
+                    page.start_address().as_u64() - frame.start_address().as_u64(),
+                    &none,
+                    &none,
+                )
+            }
+            .expect("an unmapped page of the share counts");
+        }
+    }
 }
 
 impl MemoryProvider for crate::VmKernel {
@@ -87,6 +142,11 @@ impl MemoryProvider for crate::VmKernel {
 
     fn flush_tlb(cpus: &crate::tlb::Cpus, root: PhysFrame, pages: PageRange<Size4KiB>) {
         crate::tlb::shootdown(cpus, root, pages);
+    }
+
+    unsafe fn share_count(frame: PhysFrame) -> &'static AtomicU32 {
+        // Safety: the caller's: the count is mapped there, zeroed, for good.
+        unsafe { &*count_address(frame).as_ptr() }
     }
 }
 

@@ -31,13 +31,16 @@ struct BootState {
     read_only: Range<PhysAddr>,
     ignored_vectors: Vec<u8>,
     clock: &'static dyn ClockSource,
+    seed: fn(),
     entry: fn(&'static VmKernel) -> !,
 }
 
 impl VmKernel {
     /// Initialize the platform on the boot CPU and call `entry` on its kernel
     /// stack. Configuration slices are copied; no boot-stack references
-    /// survive the handoff.
+    /// survive the handoff. `seed` runs on that stack once the permanent page
+    /// table maps all of `config.ram`, before the frames' share counts are
+    /// mapped from the page allocator, which so may give all of RAM.
     ///
     /// # Safety
     ///
@@ -51,12 +54,13 @@ impl VmKernel {
     /// writes.
     /// No live resource may require unwinding or returning to the boot stack.
     /// Interrupt sources must be masked or listed in `ignored_vectors`.
+    /// `seed` may only give the page allocator more of `config.ram`.
     ///
     /// # Panics
     ///
     /// Panics on a second boot, unsupported CPU features, invalid mappings,
     /// or allocation failure.
-    pub unsafe fn boot(config: BootConfig<'_>, entry: fn(&'static Self) -> !) -> ! {
+    pub unsafe fn boot(config: BootConfig<'_>, seed: fn(), entry: fn(&'static Self) -> !) -> ! {
         // Claim the singleton before changing CPU state.
         mm::set_page_allocator(config.page_allocator);
         // NX and WP: the boot mappings set no NX bits, and nothing writes to
@@ -75,6 +79,7 @@ impl VmKernel {
             read_only: config.read_only,
             ignored_vectors: config.ignored_vectors.to_vec(),
             clock: config.clock,
+            seed,
             entry,
         }));
         // Safety: the stack is fresh and aligned; `state` owns all inputs and
@@ -106,6 +111,8 @@ unsafe extern "C" fn finish_boot(state: *mut BootState) -> ! {
         state.clock,
     );
     init_cpu(Some(&state.ignored_vectors));
+    (state.seed)();
+    platform.map_share_counts();
     let entry = state.entry;
     drop(state);
     entry(platform)
@@ -503,7 +510,12 @@ impl<M: MemoryProvider> TrampolineTable<M> {
         let frame = PhysFrame::containing_address(page);
         let none = PhysAddr::zero()..PhysAddr::zero();
         let code = page..page + PAGE_SIZE as u64;
-        if let Err(e) = table.map_kernel(PhysFrame::range(frame, frame + 1), 0, &code, &none) {
+        // Safety: the trampoline's page stays while the table lives; CPUs run
+        // it through this mapping, and the kernel writes it through the direct
+        // map with raw copies, keeping no reference.
+        let mapped =
+            unsafe { table.map_kernel(PhysFrame::range(frame, frame + 1), 0, &code, &none) };
+        if let Err(e) = mapped {
             panic!("failed to map the CPU trampoline: {e:?}");
         }
         let start = usize::try_from(page.as_u64()).expect("a 64-bit address space");
