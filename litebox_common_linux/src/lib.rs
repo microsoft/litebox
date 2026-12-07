@@ -3139,6 +3139,17 @@ pub enum WaitIdType {
     Pidfd = 3,
 }
 
+/// The IDs a `set*uid` or `set*gid` syscall asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetIds {
+    /// `setuid`/`setgid`.
+    Id(u32),
+    /// `setreuid`/`setregid`: the real and effective IDs.
+    RealEffective(u32, u32),
+    /// `setresuid`/`setresgid`: the real, effective and saved IDs.
+    RealEffectiveSaved(u32, u32, u32),
+}
+
 /// Request to syscall handler
 #[non_exhaustive]
 #[derive(Debug)]
@@ -3757,6 +3768,14 @@ pub enum SyscallRequest {
         size: i32,
         list: UserPtrMut<u32>,
     },
+    /// `setuid`, `setreuid` and `setresuid`.
+    SetUserIds {
+        ids: SetIds,
+    },
+    /// `setgid`, `setregid` and `setresgid`.
+    SetGroupIds {
+        ids: SetIds,
+    },
     Getresuid {
         ruid: UserPtrMut<u32>,
         euid: UserPtrMut<u32>,
@@ -4256,6 +4275,32 @@ impl SyscallRequest {
             Sysno::geteuid => SyscallRequest::Geteuid,
             Sysno::getegid => SyscallRequest::Getegid,
             Sysno::getgroups => sys_req!(Getgroups { size, list:* }),
+            Sysno::setuid => SyscallRequest::SetUserIds {
+                ids: SetIds::Id(ctx.sys_req_arg(0)),
+            },
+            Sysno::setreuid => SyscallRequest::SetUserIds {
+                ids: SetIds::RealEffective(ctx.sys_req_arg(0), ctx.sys_req_arg(1)),
+            },
+            Sysno::setresuid => SyscallRequest::SetUserIds {
+                ids: SetIds::RealEffectiveSaved(
+                    ctx.sys_req_arg(0),
+                    ctx.sys_req_arg(1),
+                    ctx.sys_req_arg(2),
+                ),
+            },
+            Sysno::setgid => SyscallRequest::SetGroupIds {
+                ids: SetIds::Id(ctx.sys_req_arg(0)),
+            },
+            Sysno::setregid => SyscallRequest::SetGroupIds {
+                ids: SetIds::RealEffective(ctx.sys_req_arg(0), ctx.sys_req_arg(1)),
+            },
+            Sysno::setresgid => SyscallRequest::SetGroupIds {
+                ids: SetIds::RealEffectiveSaved(
+                    ctx.sys_req_arg(0),
+                    ctx.sys_req_arg(1),
+                    ctx.sys_req_arg(2),
+                ),
+            },
             Sysno::getresuid => sys_req!(Getresuid { ruid:*, euid:*, suid:* }),
             Sysno::getresgid => sys_req!(Getresgid { rgid:*, egid:*, sgid:* }),
             Sysno::epoll_ctl => sys_req!(EpollCtl { epfd, op:?, fd, event:* }),
