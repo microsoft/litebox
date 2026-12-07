@@ -7,7 +7,7 @@ use crate::{Errno, HostInterface, host::per_cpu_variables::with_per_cpu_variable
 use core::fmt::Write as _;
 use digest::Digest;
 use litebox_common_lvbs::PRK_LEN;
-use rand_core::{RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng};
 use zeroize::Zeroizing;
 
 pub type LvbsLinuxKernel = crate::LinuxKernel<HostLvbsInterface>;

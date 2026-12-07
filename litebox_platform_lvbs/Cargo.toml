@@ -26,12 +26,12 @@ num_enum = { version = "0.7.3", default-features = false }
 once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
 modular-bitfield = { version = "0.12.0", default-features = false }
 hashbrown = "0.15.2"
-sha2 = { version = "0.10.9", default-features = false, features = ["oid"] }
-digest = { version = "0.10.7", default-features = false }
+sha2 = { version = "0.11", default-features = false, features = ["oid"] }
+digest = { version = "0.11", default-features = false }
 aligned-vec = { version = "0.6.4", default-features = false }
 raw-cpuid = "11.6.0"
-rand_chacha = { version = "0.3.1", default-features = false }
-rand_core = { version = "0.6.4", default-features = false }
+rand_chacha = { version = "0.10", default-features = false }
+rand_core = { version = "0.10", default-features = false }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
