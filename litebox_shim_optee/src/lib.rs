@@ -1613,7 +1613,7 @@ fn embedded_ta_uuid_map() -> &'static TaUuidMap {
     EMBEDDED_TA_UUID_MAP.get_or_init(|| alloc::boxed::Box::new(TaUuidMap::new()))
 }
 
-struct TaVerifyKey(rsa::RsaPublicKey);
+struct TaVerifyKey(rsa::PublicKey);
 
 impl TaVerifyKey {
     fn from_der(der: &[u8]) -> Result<Self, SignedTaError> {
@@ -1624,10 +1624,10 @@ impl TaVerifyKey {
 
         let certificate =
             Certificate::from_der(der).map_err(|_| SignedTaError::InvalidCertificateDer)?;
-        rsa::RsaPublicKey::try_from(
+        rsa::PublicKey::try_from(
             certificate
-                .tbs_certificate
-                .subject_public_key_info
+                .tbs_certificate()
+                .subject_public_key_info()
                 .owned_to_ref(),
         )
         .map(Self)
@@ -1770,7 +1770,7 @@ fn verify_shdr_signature(
     message_digest: &[u8],
     signature: &[u8],
     algorithm: u32,
-    rsa_public_key: &rsa::RsaPublicKey,
+    rsa_public_key: &rsa::PublicKey,
 ) -> Result<(), SignedTaError> {
     use rsa::signature::hazmat::PrehashVerifier;
 
@@ -1998,14 +1998,14 @@ mod dynamic_ta_tests {
     use core::{str::FromStr, time::Duration};
     use litebox::platform::CrngProvider;
     use rsa::{
-        RsaPrivateKey,
+        PrivateKey,
         pkcs8::EncodePublicKey,
         pss::SigningKey,
-        rand_core::{CryptoRng, RngCore, impls},
+        rand_core::{TryCryptoRng, TryRng, utils},
         traits::PublicKeyParts,
     };
     use x509_cert::{
-        builder::{Builder, CertificateBuilder, Profile},
+        builder::{Builder, CertificateBuilder, profile::cabf::Root},
         der::Encode,
         name::Name,
         serial_number::SerialNumber,
@@ -2019,26 +2019,24 @@ mod dynamic_ta_tests {
 
     struct TestRng(&'static litebox_platform_linux_userland::LinuxUserland);
 
-    impl RngCore for TestRng {
-        fn next_u32(&mut self) -> u32 {
-            impls::next_u32_via_fill(self)
+    impl TryRng for TestRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            utils::next_word_via_fill(self)
         }
 
-        fn next_u64(&mut self) -> u64 {
-            impls::next_u64_via_fill(self)
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            utils::next_word_via_fill(self)
         }
 
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             self.0.fill_bytes_crng(dest);
-        }
-
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::rand_core::Error> {
-            self.fill_bytes(dest);
             Ok(())
         }
     }
 
-    impl CryptoRng for TestRng {}
+    impl TryCryptoRng for TestRng {}
 
     #[test]
     fn raw_elf_requires_unsigned_feature_and_matching_uuid() {
@@ -2076,19 +2074,21 @@ mod dynamic_ta_tests {
     fn signed_ta_requires_valid_signature_certificate_and_matching_uuid() {
         let builder = crate::syscalls::tests::shim_builder();
         let mut rng = TestRng(builder.platform);
-        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+        let private_key = PrivateKey::new(&mut rng, 1024).unwrap();
         let public_key_der = private_key.to_public_key().to_public_key_der().unwrap();
         let public_key = SubjectPublicKeyInfoOwned::try_from(public_key_der.as_bytes()).unwrap();
         let certificate = CertificateBuilder::new(
-            Profile::Root,
+            Root::new(
+                false,
+                Name::from_str("CN=LiteBox TA Test,O=LiteBox,C=US").unwrap(),
+            )
+            .unwrap(),
             SerialNumber::from(1u32),
             Validity::from_now(Duration::from_hours(24)).unwrap(),
-            Name::from_str("CN=LiteBox TA Test").unwrap(),
             public_key,
-            &SigningKey::<Sha256>::new(private_key.clone()),
         )
         .unwrap()
-        .build_with_rng(&mut rng)
+        .build_with_rng(&SigningKey::<Sha256>::new(private_key.clone()), &mut rng)
         .unwrap();
         let cert = Box::leak(certificate.to_der().unwrap().into_boxed_slice());
         let uuid = litebox_common_optee::parse_ta_head(HELLO_TA).unwrap().uuid;
@@ -2108,7 +2108,7 @@ mod dynamic_ta_tests {
         hasher.update(HELLO_TA);
         let digest = hasher.finalize();
         let signature = private_key
-            .sign_with_rng(&mut rng, rsa::Pss::new::<Sha256>(), &digest)
+            .sign_with_rng(&mut rng, rsa::Pss::<Sha256>::new(), &digest)
             .unwrap();
         let mut signed_ta = header.as_bytes().to_vec();
         signed_ta.extend_from_slice(&digest);
