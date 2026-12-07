@@ -1137,7 +1137,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let read_offset = match seek_behavior {
             SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset.unwrap_or(entry.position)
+                offset_within_signed_range(offset.unwrap_or(entry.position), buf.len())
+                    .ok_or(ReadError::InvalidOffset)?
             }
         };
         let read = self.backend.read(file, buf, read_offset)?;
@@ -1192,16 +1193,18 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
                 if entry.append_mode && offset.is_none() =>
             {
-                usize::try_from(
+                let file_len = usize::try_from(
                     self.backend
                         .status(Caller::default(), HandleRef::File(file))
                         .map_err(|_| WriteError::Io)?
                         .size,
                 )
-                .map_err(|_| WriteError::Io)?
+                .map_err(|_| WriteError::Io)?;
+                offset_within_signed_range(file_len, buf.len()).ok_or(WriteError::InvalidOffset)?
             }
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset.unwrap_or(entry.position)
+                offset_within_signed_range(offset.unwrap_or(entry.position), buf.len())
+                    .ok_or(WriteError::InvalidOffset)?
             }
         };
         let written = self.backend.write(file, buf, write_offset)?;
@@ -1266,22 +1269,23 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             }
             SeekBehavior::ZeroPosition => Ok(0),
             SeekBehavior::PositionBased => {
-                let file_len = self
-                    .backend
-                    .status(Caller::default(), HandleRef::File(file))
-                    .map_err(|_| SeekError::Io)?
-                    .size;
-                let file_len = usize::try_from(file_len).map_err(|_| SeekError::InvalidOffset)?;
                 let base = match whence {
                     SeekWhence::RelativeToBeginning => 0,
                     SeekWhence::RelativeToCurrentOffset => entry.position,
-                    SeekWhence::RelativeToEnd => file_len,
+                    SeekWhence::RelativeToEnd => {
+                        let file_len = self
+                            .backend
+                            .status(Caller::default(), HandleRef::File(file))
+                            .map_err(|_| SeekError::Io)?
+                            .size;
+                        usize::try_from(file_len).map_err(|_| SeekError::InvalidOffset)?
+                    }
                 };
                 let new_position = base
                     .checked_add_signed(offset)
                     .ok_or(SeekError::InvalidOffset)?;
                 // Regular files may be positioned past their end, where reads find nothing and
-                // writes fill the gap with zeros. Positions stay within signed offsets.
+                // writes fill the gap with zeros.
                 if isize::try_from(new_position).is_err() {
                     return Err(SeekError::InvalidOffset);
                 }
@@ -2269,6 +2273,12 @@ impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
         )
     }
+}
+
+/// `offset`, if a `len`-byte access starting there ends within signed file offsets.
+fn offset_within_signed_range(offset: usize, len: usize) -> Option<usize> {
+    let end = offset.checked_add(len)?;
+    isize::try_from(end).is_ok().then_some(offset)
 }
 
 #[cfg(test)]

@@ -116,6 +116,8 @@ impl FileStorageMut for MemoryStorage {
         let data = self.0.to_mut();
         let previous_len = data.len();
         if end > previous_len {
+            data.try_reserve(end - previous_len)
+                .map_err(|_| StorageError::NoSpace)?;
             data.resize(end, 0);
         }
         // XXX(jayb): a fault partway through discards the whole write rather than reporting the
@@ -130,7 +132,12 @@ impl FileStorageMut for MemoryStorage {
     fn set_len(&mut self, len: usize) -> Result<(), StorageError> {
         match &mut self.0 {
             Cow::Borrowed(data) if len <= data.len() => *data = &data[..len],
-            data => data.to_mut().resize(len, 0),
+            data => {
+                let data = data.to_mut();
+                data.try_reserve(len.saturating_sub(data.len()))
+                    .map_err(|_| StorageError::NoSpace)?;
+                data.resize(len, 0);
+            }
         }
         Ok(())
     }

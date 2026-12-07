@@ -8,6 +8,7 @@
 #include "helpers.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -33,6 +34,15 @@ int main(void) {
     errno = 0;
     TEST_ASSERT(lseek(fd, -1, SEEK_SET) == -1 && errno == EINVAL, "negative position");
     TEST_ASSERT(lseek(fd, 0, SEEK_CUR) == 8, "position after a failed seek");
+    errno = 0;
+    TEST_ASSERT(lseek(fd, LLONG_MAX, SEEK_CUR) == -1 && errno == EINVAL, "position overflow");
+    TEST_ASSERT(lseek(fd, 0, SEEK_CUR) == 8, "position after an overflowing seek");
+    errno = 0;
+    TEST_ASSERT(pread(fd, buf, sizeof buf, LLONG_MAX - 8) == -1 && errno == EINVAL,
+                "read past the largest offset");
+    errno = 0;
+    TEST_ASSERT(pwrite(fd, "z", 2, LLONG_MAX - 1) == -1 && errno == EINVAL,
+                "write past the largest offset");
 
     close(fd);
     unlink(path);

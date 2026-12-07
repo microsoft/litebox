@@ -1997,6 +1997,58 @@ mod in_mem {
         ));
     }
 
+    #[test]
+    fn accesses_stay_within_signed_offsets() {
+        use crate::fs::errors::{ReadError, SeekError, TruncateError, WriteError};
+
+        let fs = in_mem_fs();
+        world_writable_root(&fs);
+        let mut fd = fs
+            .open(USER, None, "/far", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
+            .expect("open failed");
+        let max = isize::MAX.cast_unsigned();
+
+        assert_eq!(
+            fs.seek(&mut fd, isize::MAX, SeekWhence::RelativeToBeginning)
+                .expect("seek to the largest offset"),
+            max
+        );
+        assert!(matches!(
+            fs.seek(&mut fd, 1, SeekWhence::RelativeToCurrentOffset),
+            Err(SeekError::InvalidOffset)
+        ));
+        assert_eq!(
+            fs.seek(&mut fd, 0, SeekWhence::RelativeToCurrentOffset)
+                .unwrap(),
+            max
+        );
+
+        let mut buf = [0u8; 2];
+        assert!(matches!(
+            fs.read(&mut fd, &mut buf, None),
+            Err(ReadError::InvalidOffset)
+        ));
+        assert!(matches!(
+            fs.read(&mut fd, &mut buf, Some(max - 1)),
+            Err(ReadError::InvalidOffset)
+        ));
+        assert!(matches!(
+            fs.write(&mut fd, b"z", None),
+            Err(WriteError::InvalidOffset)
+        ));
+
+        // A write or truncation the storage cannot hold fails without crashing the broker.
+        assert!(matches!(
+            fs.write(&mut fd, b"z", Some(max - 1)),
+            Err(WriteError::NoSpace)
+        ));
+        assert!(matches!(
+            fs.truncate(&mut fd, max, false),
+            Err(TruncateError::NoSpace)
+        ));
+        assert_eq!(fs.seek(&mut fd, 0, SeekWhence::RelativeToEnd).unwrap(), 0);
+    }
+
     /// Create `path` holding `data`, as the unprivileged user.
     fn create_with_content(fs: &InMemFs, path: &str, data: &[u8]) {
         let mut fd = fs

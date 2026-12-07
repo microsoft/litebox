@@ -51,6 +51,8 @@ pub enum ReadError {
     Io,
     #[error("no data is available yet")]
     WouldBlock,
+    #[error("the read would extend past the largest file offset")]
+    InvalidOffset,
     /// The broker failed the read itself, such as when copying into the
     /// caller's buffer faulted or it ran out of memory.
     #[error(transparent)]
@@ -78,6 +80,8 @@ pub enum WriteError {
     WouldBlock,
     #[error("no space is left in the file storage")]
     NoSpace,
+    #[error("the write would extend past the largest file offset")]
+    InvalidOffset,
     /// The broker failed the write itself, such as when copying from the
     /// caller's buffer faulted or it ran out of memory.
     #[error(transparent)]
@@ -95,7 +99,7 @@ impl From<Fault> for WriteError {
 pub enum SeekError {
     #[error("fd has been closed already")]
     ClosedFd,
-    #[error("would seek to an invalid (negative or past end) of seekable positions")]
+    #[error("invalid seek offset")]
     InvalidOffset,
     #[error("non-seekable file")]
     NonSeekable,

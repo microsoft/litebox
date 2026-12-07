@@ -53,6 +53,8 @@ pub enum ReadError {
     /// Copying into the buffer faulted; the bytes read are lost.
     #[error("copying into the buffer faulted")]
     Fault,
+    #[error("the read would extend past the largest file offset")]
+    InvalidOffset,
 }
 
 /// Possible errors from [`super::File::write`].
@@ -77,6 +79,8 @@ pub enum WriteError {
     /// The storage holding the file's contents cannot grow to hold the write.
     #[error("no space is left for the file's contents")]
     NoSpace,
+    #[error("the write would extend past the largest file offset")]
+    InvalidOffset,
 }
 
 /// Possible errors from [`super::File::try_lock`].
@@ -103,7 +107,7 @@ pub enum SeekError {
     NotAFile,
     #[error("file descriptor is not open for seeking")]
     NotForSeeking,
-    #[error("would seek to an invalid (negative or past end) of seekable positions")]
+    #[error("invalid seek offset")]
     InvalidOffset,
     #[error("non-seekable file")]
     NonSeekable,
