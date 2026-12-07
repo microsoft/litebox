@@ -15,14 +15,17 @@
 # programs' shared libraries and interpreter, as ldd lists them, and
 # libgcc_s.so.1, at their host paths; as the root has no symbolic links, they
 # are copies of what the links name. The shim patches their syscalls as the
-# programs map them. The root, with the static guest service at
-# /.litebox/guest-service, is packed with the userland runner
-# (linux-runner.elf) into a tar passed as the initrd.
+# programs map them. The root, or for the tests through the guest service a
+# pod archive of it (the static guest service at /.litebox/guest-service, and
+# the root as the container's, at /run/containers/test/rootfs), is packed with
+# the userland runner (linux-runner.elf) into a tar passed as the initrd.
 #
 # A test is litebox_runner_vm_kernel/tests/linux/<test>.json, a programs.json
 # of the host test client (dev_tools/guest_service_test_client), which runs
-# its programs through the guest service, booted as litebox.init, over hybrid
-# vsock ($VHOST_DEVICE_VSOCK), in a container whose init is /container_init.
+# its programs through the guest service, booted as litebox.init and guest
+# root, over hybrid vsock ($VHOST_DEVICE_VSOCK), in a container whose init is
+# /container_init. Programs that must run unprivileged are hosted_init's,
+# whose boots run as uid 1000.
 # <test>.policy.txt, if any, is the payload's `policy`, an init test's too.
 # <test>.input.txt, if any, is the input of its `console_stdin` runs, sent
 # once a run prints a line `ready`. An entry with `min_reflected_syscalls` or
@@ -402,6 +405,13 @@ echo "[*] kernel: $KERNEL"
 echo "[*] userland runner: $USERLAND"
 describe_vm
 
+# The client tests' container's root in their pod archive, for the client's
+# container ID.
+CONTAINER_ROOT=run/containers/test/rootfs
+# Their boots' kernel keys: the guest service, as guest root, gives the
+# container its root.
+CLIENT_KERNEL_ARGS="litebox.pod_archive=1 litebox.guest_uid=0 litebox.guest_gid=0"
+
 # Tests that need a dynamic linker (e.g., dlopen), not built static.
 DYNAMIC_ONLY=(dynamic)
 
@@ -491,6 +501,26 @@ if [[ $hosted -ne 0 ]]; then
         -C "$WORK/pod" "$pod" "$pod/etc" "$pod/etc/marker" "$pod/data"
 fi
 
+# The client tests' pod archive: the guest service, and the root, but
+# hosted_init's pod, as the container's.
+python3 - "$WORK/rootfs.tar" "$WORK/container.tar" "$CONTAINER_ROOT" <<'EOF'
+import sys, tarfile
+
+source, target, root = sys.argv[1:]
+with tarfile.open(source) as flat, tarfile.open(target, "w", format=tarfile.GNU_FORMAT) as pod:
+    parts = root.split("/")
+    for depth in range(1, len(parts) + 1):
+        directory = tarfile.TarInfo("/".join(parts[:depth]))
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+        pod.addfile(directory)
+    for member in flat:
+        if member.name.startswith("run/containers/"):
+            continue
+        if not member.name.startswith(".litebox/"):
+            member.name = f"{root}/{member.name}"
+        pod.addfile(member, flat.extractfile(member) if member.isfile() else None)
+EOF
+
 # Packs test $1's payload, with the root $2, as $WORK/$1.tar: the userland
 # runner, the root, the test's policy, if any, and, with a share, its binds.
 pack_payload() {
@@ -503,9 +533,12 @@ pack_payload() {
         payload+=(policy)
     fi
     if [[ $1 == virtiofs || $1 == *.virtiofs ]]; then
-        # All of the share at /mnt/host, and its dir/sub at /mnt/sub: a tag, a
-        # directory and a path each, each ended by a NUL.
-        printf 'share\0/\0/mnt/host\0share\0/dir/sub\0/mnt/sub\0' >"$WORK/$1/binds"
+        # All of the share at /mnt/host, and its dir/sub at /mnt/sub, in the
+        # container's root if any: a tag, a directory and a path each, each
+        # ended by a NUL.
+        local at=
+        [[ $2 != "$WORK/container.tar" ]] || at=/$CONTAINER_ROOT
+        printf 'share\0/\0%s/mnt/host\0share\0/dir/sub\0%s/mnt/sub\0' "$at" "$at" >"$WORK/$1/binds"
         payload+=(binds)
     fi
     tar --format=ustar -cf "$WORK/$1.tar" -C "$WORK/$1" "${payload[@]}"
@@ -787,6 +820,7 @@ boot() {
 
 # Boots test $test's programs, those of client_args, as boot $1.
 boot_client() {
+    local kernel_args="$CLIENT_KERNEL_ARGS${kernel_args:+ $kernel_args}"
     : >"$WORK/$1.stdout"
     start_vsock "$1"
     [[ ! -f "$TESTS_DIR/$test.input.txt" ]] || client_args+=(--input "$TESTS_DIR/$test.input.txt")
@@ -809,7 +843,7 @@ for test in "${tests[@]}"; do
     kernel_args=
     counted=
     if [[ $test == hosted_unlisted ]]; then
-        pack_payload "$test" "$WORK/rootfs.tar"
+        pack_payload "$test" "$WORK/container.tar"
         passing=()
         for name in "${unbuilt[@]}"; do
             echo "FAIL  hosted_unlisted.$name  (does not build)"
@@ -864,7 +898,7 @@ for test in "${tests[@]}"; do
         boot "$test" "$WORK/$test.tar"
         continue
     fi
-    pack_payload "$test" "$WORK/rootfs.tar"
+    pack_payload "$test" "$WORK/container.tar"
     counts=$("$CLIENT" --counted "$json") || {
         echo "FAIL  $test  (guest_service_test_client --counted failed: $counts)"
         fail=$((fail + 1))

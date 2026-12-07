@@ -525,6 +525,7 @@ impl Broker {
 
 #[cfg(test)]
 mod tests {
+    use litebox_guest_service_protocol::ContainerId;
     use std::path::{Path, PathBuf};
 
     use super::{Deprivileged, choose};
@@ -565,7 +566,11 @@ mod tests {
 
     #[test]
     fn the_sockets_are_below_the_state_root() {
-        let state = StateDir::at(PathBuf::from("/state"), "default", "c");
+        let state = StateDir::at(
+            PathBuf::from("/state"),
+            "default",
+            ContainerId::new("c").unwrap(),
+        );
         assert_eq!(state.roots, [Path::new("/state")]);
         let bridge = "/state/.vsock/633d08cc16cc911b/vsock";
         assert_eq!(state.bridge(), Path::new(bridge));

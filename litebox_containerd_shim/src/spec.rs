@@ -44,7 +44,8 @@ pub struct Plan {
     /// Relative to the bundle unless absolute.
     pub root: PathBuf,
     pub process: Process,
-    /// The user, which selects only `HOME` for now: every guest process runs as guest root.
+    /// The user, which selects only `HOME` for now: every guest process runs as guest root until
+    /// LiteBox supports `setuid` (see `GUEST_ID`).
     pub uid: u32,
     pub binds: Vec<Bind>,
     pub egress: Egress,
