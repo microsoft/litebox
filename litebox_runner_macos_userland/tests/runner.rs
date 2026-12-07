@@ -104,30 +104,21 @@ fn symbol_address(image: &Path, symbol: &str) -> usize {
         .unwrap()
 }
 
-/// Invoke the rewriter CLI and return the path of its .hooked artifact.
+/// Rewrite `input` as the rewriter CLI does with `--target-host macos` and
+/// return the path of its .hooked artifact. In process: concurrent tests'
+/// nested `cargo run`s share the rewriter binary's path, and cargo's build
+/// lock does not cover running it. On macOS every `cargo run` replaces that
+/// binary (cargo copies instead of hard-linking there, rust-lang/cargo#7821),
+/// so a test can find it missing.
 fn rewrite(input: &Path) -> PathBuf {
     let output_path = input.with_extension("hooked");
-    let output = Command::new(env!("CARGO"))
-        .args([
-            "run",
-            "--locked",
-            "-p",
-            "litebox_syscall_rewriter",
-            "--",
-            "--target-host",
-            "macos",
-            "-o",
-        ])
-        .arg(&output_path)
-        .arg(input)
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .output()
-        .expect("failed to run rewriter CLI");
-    assert!(
-        output.status.success(),
-        "rewriter failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let rewritten = litebox_syscall_rewriter::rewrite_binary_with_options(
+        &std::fs::read(input).unwrap(),
+        None,
+        litebox_syscall_rewriter::RewriteOptions::new(litebox_trampoline::TargetHost::MacOs, false),
+    )
+    .unwrap();
+    std::fs::write(&output_path, rewritten).unwrap();
     output_path
 }
 
