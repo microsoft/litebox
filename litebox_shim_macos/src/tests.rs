@@ -184,13 +184,11 @@ pub(crate) fn guest_flags(task: &Task<Platform>, address: usize) -> VmFlags {
 #[test]
 fn shared_cache_installation_rewrites_maps_and_registers_pieces() {
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
-    // Above the host's malloc reservation that covers [64, 448) GiB.
-    let range = 0x70_0000_0000..0x70_0000_0000 + 6 * PAGE_SIZE;
     assert_eq!(
         program.reserve_shared_cache(PAGE_SIZE..2 * PAGE_SIZE),
         Err(SharedCacheInstallError::InvalidCacheRange)
     );
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x170_0000_0000, 6 * PAGE_SIZE, false);
     assert_eq!(
         program.reserve_shared_cache(range.clone()),
         Err(SharedCacheInstallError::AlreadyInstalled)
@@ -341,8 +339,73 @@ fn shared_cache_installation_rewrites_maps_and_registers_pieces() {
 const RX: VmProtection = VmProtection::READ.union(VmProtection::EXECUTE);
 const RW: VmProtection = VmProtection::READ.union(VmProtection::WRITE);
 
-fn install_test_cache(base: usize) -> LoadedProgram<Platform> {
-    install_test_cache_for(task(MacosShimBuilder::new(Platform::new()).build()), base)
+fn install_test_cache(hint: usize) -> (LoadedProgram<Platform>, usize) {
+    install_test_cache_for(
+        task(MacosShimBuilder::new(Platform::new()).build()),
+        hint,
+        false,
+    )
+}
+
+/// Reserve the first free `length`-byte range at or above `hint` as
+/// `program`'s instance range; if `claim_below`, also map the page below it
+/// anonymously, read-only. Hints lie above host malloc (which macOS 27 places
+/// above 448 GiB), with room for task-memory trampolines in branch reach.
+fn reserve_test_cache(
+    program: &LoadedProgram<Platform>,
+    hint: usize,
+    length: usize,
+    claim_below: bool,
+) -> core::ops::Range<usize> {
+    use crate::syscalls::mm::AnonymousPlacement;
+    use litebox_common_macos::shared_cache::HostSharedCache as _;
+
+    let platform = Platform::new();
+    let task = &program.entrypoints.task;
+    let lead = if claim_below { PAGE_SIZE } else { 0 };
+    let refused = |range: core::ops::Range<usize>| {
+        assert!(
+            platform
+                .host_range_occupied(range.start as u64..range.end as u64)
+                .unwrap(),
+            "the host refused a free test range"
+        );
+    };
+    let mut from = hint as u64;
+    for _ in 0..64 {
+        let start = platform
+            .free_host_range(from, (lead + length) as u64, Platform::TASK_ADDR_MAX as u64)
+            .unwrap()
+            .expect("a free test range");
+        from = start + PAGE_SIZE as u64;
+        let below = usize::try_from(start).unwrap();
+        let base = below + lead;
+        if claim_below
+            && task
+                .map_anonymous(
+                    below,
+                    PAGE_SIZE,
+                    AnonymousPlacement::Fixed { replace: false },
+                    VmProtection::READ,
+                    VmProtection::all(),
+                )
+                .is_err()
+        {
+            refused(below..base);
+            continue;
+        }
+        match program.reserve_shared_cache(base..base + length) {
+            Ok(()) => return base..base + length,
+            Err(SharedCacheInstallError::ReservationConflict) => {
+                refused(base..base + length);
+                if claim_below {
+                    task.sys_munmap(below, PAGE_SIZE).unwrap();
+                }
+            }
+            Err(error) => panic!("reserving a test instance: {error:?}"),
+        }
+    }
+    panic!("reserving a test instance: placement conflicts");
 }
 
 fn test_cache_pieces(base: usize) -> [SharedCachePiece<'static>; 5] {
@@ -395,11 +458,17 @@ fn test_cache_pager(base: usize) -> SharedCachePager {
     })
 }
 
-/// Install [`test_cache_pieces`] for `task`, with page 2 as the used gate island.
-pub(crate) fn install_test_cache_for(task: Task<Platform>, base: usize) -> LoadedProgram<Platform> {
+/// Install [`test_cache_pieces`] for `task` at or above `hint`, with page 2
+/// as the used gate island, and return its base; see [`reserve_test_cache`]
+/// for `claim_below`.
+pub(crate) fn install_test_cache_for(
+    task: Task<Platform>,
+    hint: usize,
+    claim_below: bool,
+) -> (LoadedProgram<Platform>, usize) {
     let program = loaded_program(task);
-    let range = base..base + 6 * PAGE_SIZE;
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, hint, 6 * PAGE_SIZE, claim_below);
+    let base = range.start;
     let page = |index: usize| base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE;
     let pieces = test_cache_pieces(base);
     let instructions = 0..PAGE_SIZE;
@@ -417,7 +486,7 @@ pub(crate) fn install_test_cache_for(task: Task<Platform>, base: usize) -> Loade
             pager: Some(test_cache_pager(base)),
         })
         .unwrap();
-    program
+    (program, base)
 }
 
 fn is_site(word: u32) -> bool {
@@ -466,10 +535,9 @@ fn shared_cache_file_views_are_private_views_of_the_cache_files() {
     let header = host.cache.files()[0].mappings()[0].address;
     let header_bytes = host.cache.read_at_address(header, PAGE_SIZE).unwrap();
     let (code_page, file_code) = cache_code_page();
-    let base = 0x7a_0000_0000;
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
-    let range = base..base + 4 * PAGE_SIZE;
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x17a_0000_0000, 4 * PAGE_SIZE, false);
+    let base = range.start;
     let page = |index: usize| base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE;
     let view = |index, address, protection, max_protection| SharedCachePiece {
         range: page(index),
@@ -568,10 +636,9 @@ fn shared_cache_code_views_keep_their_protection_and_islands_split_views() {
     let host = Platform::new().host_shared_cache().unwrap();
     let header = host.cache.files()[0].mappings()[0].address;
     let (code_page, _) = cache_code_page();
-    let base = 0x7d_0000_0000;
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
-    let range = base..base + 4 * PAGE_SIZE;
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x17d_0000_0000, 4 * PAGE_SIZE, false);
+    let base = range.start;
     let page = |index: usize| base + index * PAGE_SIZE..base + (index + 1) * PAGE_SIZE;
     let pieces = [
         SharedCachePiece {
@@ -638,10 +705,9 @@ fn failed_shared_cache_views_fail_installation() {
 
     let host = Platform::new().host_shared_cache().unwrap();
     let outside = host.cache.header().shared_region_start - PAGE_SIZE as u64;
-    let base = 0x7b_0000_0000;
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
-    let range = base..base + PAGE_SIZE;
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x17b_0000_0000, PAGE_SIZE, false);
+    let base = range.start;
     assert_eq!(
         program.install_shared_cache(&SharedCacheLayout {
             range: range.clone(),
@@ -659,10 +725,9 @@ fn failed_shared_cache_views_fail_installation() {
     );
     assert_eq!(read_guest(base, 1), None);
 
-    let base = 0x7c_0000_0000;
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
-    let range = base..base + (160 << 20);
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x17c_0000_0000, 160 << 20, false);
+    let base = range.start;
     let instructions = 0..PAGE_SIZE;
     let far_island = range.end - PAGE_SIZE..range.end;
     assert_eq!(
@@ -699,8 +764,7 @@ fn failed_shared_cache_views_fail_installation() {
 
 #[test]
 fn shared_cache_page_in_uses_the_recorded_protection() {
-    let base = 0x74_0000_0000;
-    let program = install_test_cache(base);
+    let (program, base) = install_test_cache(0x174_0000_0000);
     let task = &program.entrypoints.task;
     let page = base + 4 * PAGE_SIZE..base + 5 * PAGE_SIZE;
     // A whole-range vm_protect over mixed pieces: the copied page changes
@@ -736,10 +800,9 @@ fn shared_cache_page_in_uses_the_recorded_protection() {
 
 #[test]
 fn shared_cache_pages_with_an_invalid_maximum_are_refused() {
-    let base = 0x78_0000_0000;
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
-    let range = base..base + 2 * PAGE_SIZE;
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x178_0000_0000, 2 * PAGE_SIZE, false);
+    let base = range.start;
     let pieces = [SharedCachePiece {
         range: range.clone(),
         backing: SharedCacheBacking::Paged,
@@ -784,11 +847,10 @@ fn shared_cache_pages_with_an_invalid_maximum_are_refused() {
 fn mprotect_across_the_shared_cache_boundary_splits_at_the_instance() {
     use litebox_common_macos::errno::Errno;
 
-    let base = 0x73_0000_0000;
     let program = loaded_program(task(MacosShimBuilder::new(Platform::new()).build()));
     let task = &program.entrypoints.task;
-    let range = base..base + 2 * PAGE_SIZE;
-    program.reserve_shared_cache(range.clone()).unwrap();
+    let range = reserve_test_cache(&program, 0x173_0000_0000, 2 * PAGE_SIZE, true);
+    let base = range.start;
     let data = [0x22u8; 4];
     let pieces = [
         SharedCachePiece {
@@ -814,17 +876,6 @@ fn mprotect_across_the_shared_cache_boundary_splits_at_the_instance() {
         })
         .unwrap();
     let below = base - PAGE_SIZE;
-    assert_eq!(
-        task.map_anonymous(
-            below,
-            PAGE_SIZE,
-            crate::syscalls::mm::AnonymousPlacement::Fixed { replace: false },
-            VmProtection::READ,
-            VmProtection::all(),
-        )
-        .unwrap(),
-        below
-    );
     assert_eq!(task.sys_mprotect(below, 2 * PAGE_SIZE, RW), Ok(()));
     assert!(guest_flags(task, below).contains(VmFlags::VM_WRITE));
     assert!(guest_flags(task, base).contains(VmFlags::VM_WRITE));
@@ -1212,7 +1263,7 @@ fn shared_region_map_and_slide_never_maps_another_cache() {
     assert_eq!(call(&task, &[1, 0x10, 1, 0]), (Errno::EFAULT.raw(), true));
     // With an instance, the region is already mapped: KERN_FAILURE, which
     // _shared_region_map_and_slide converts to EINVAL.
-    let program = install_test_cache(0x75_0000_0000);
+    let (program, _) = install_test_cache(0x175_0000_0000);
     assert_eq!(
         call(&program.entrypoints.task, &[1, files, 1, mappings]),
         (Errno::EINVAL.raw(), true)

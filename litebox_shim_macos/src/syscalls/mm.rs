@@ -2442,8 +2442,11 @@ mod tests {
 
     #[test]
     fn executable_mprotect_across_the_shared_cache_rewrites_task_memory() {
-        let base = 0x74_0000_0000;
-        let program = crate::tests::install_test_cache_for(task_with_file(&macho_image()), base);
+        let (program, base) = crate::tests::install_test_cache_for(
+            task_with_file(&macho_image()),
+            0x174_0000_0000,
+            true,
+        );
         let task = &program.entrypoints.task;
         // Mach-O code right below the instance's rewritten code page (maximum
         // RX): an executable request over both rewrites the task memory part.
