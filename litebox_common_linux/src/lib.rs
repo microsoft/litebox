@@ -3137,8 +3137,7 @@ pub enum WaitIdType {
     Pidfd = 3,
 }
 
-/// The IDs a `set*uid` or `set*gid` syscall asks for, where `u32::MAX` (-1) leaves an ID unchanged
-/// in the forms that take more than one.
+/// The IDs a `set*uid` or `set*gid` syscall asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetIds {
     /// `setuid`/`setgid`.
