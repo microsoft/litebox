@@ -13,18 +13,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "helpers.h"
 
 #define FORKERS 2
 #define FORKS_PER_FORKER 3
-
-// Forks by system call, bypassing glibc. AArch64 has no `fork`, so use `clone(SIGCHLD)`.
-static pid_t raw_fork(void) {
-#ifdef SYS_fork
-    return (pid_t)syscall(SYS_fork);
-#else
-    return (pid_t)syscall(SYS_clone, SIGCHLD, 0, NULL, NULL, 0);
-#endif
-}
 
 static volatile struct {
     unsigned long head;

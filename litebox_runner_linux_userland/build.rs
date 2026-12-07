@@ -49,6 +49,7 @@ const DUPLICATING_C_TESTS: &[&str] = &[
     "auxv_execfn.c",
     "cpu_time_parent.c",
     "ctty_parent.c",
+    "fork_after_leader_exit.c",
     "fork_epoll_parent.c",
     "fork_event_parent.c",
     "fork_flock_parent.c",

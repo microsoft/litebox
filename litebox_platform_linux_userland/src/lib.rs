@@ -39,6 +39,7 @@ extern crate alloc;
 #[cfg_attr(target_arch = "x86_64", path = "x86_64.rs")]
 #[cfg_attr(target_arch = "riscv64", path = "riscv64.rs")]
 mod arch;
+mod guest_threads;
 mod page_mgmt;
 pub mod process;
 pub mod shared_objects;
@@ -84,6 +85,7 @@ pub struct LinuxUserland {
     /// filter forbids, as when the host clock source has no vDSO support. Set on the first failed
     /// read rather than probed up front, so hosts with a usable vDSO pay nothing.
     vdso_clock_needs_syscall: AtomicBool,
+    guest_threads: guest_threads::GuestThreads,
 }
 
 type BrokerClockReader = Box<dyn Fn() -> Option<(Duration, Duration)> + Send + Sync>;
@@ -125,6 +127,7 @@ impl LinuxUserland {
             shared_objects: std::sync::OnceLock::new(),
             broker_clocks: std::sync::OnceLock::new(),
             vdso_clock_needs_syscall: AtomicBool::new(false),
+            guest_threads: guest_threads::GuestThreads::default(),
         };
         Box::leak(Box::new(platform))
     }
@@ -149,6 +152,7 @@ impl LinuxUserland {
             shared_objects: std::sync::OnceLock::new(),
             broker_clocks: std::sync::OnceLock::new(),
             vdso_clock_needs_syscall: AtomicBool::new(false),
+            guest_threads: guest_threads::GuestThreads::default(),
         }))
     }
 
@@ -656,6 +660,21 @@ where
     run_thread_inner(&shim, ctx, GuestVectorStateMode::Fresh);
 }
 
+impl LinuxUserland {
+    /// Runs the initial guest on the calling thread, synchronizing shim teardown with native fork.
+    ///
+    /// # Safety
+    /// The context must be valid guest context.
+    pub unsafe fn run_initial_thread<T>(&self, shim: T, ctx: &mut litebox_common_linux::PtRegs)
+    where
+        T: litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
+    {
+        self.guest_threads.with_initial(shim, |shim| {
+            run_thread_inner(shim, ctx, GuestVectorStateMode::Fresh);
+        });
+    }
+}
+
 /// Run a guest thread using a reference to the shim.
 ///
 /// Unlike `run_thread`, this version takes a reference instead of ownership,
@@ -840,13 +859,15 @@ fn thread_start(
     >,
     mut ctx: litebox_common_linux::PtRegs,
     vector_state: Box<litebox_common_linux::GuestVectorState>,
+    exit_guard: guest_threads::ThreadExitGuard,
 ) {
-    let shim = init_thread.init();
-    run_thread_inner(
-        shim.as_ref(),
-        &mut ctx,
-        GuestVectorStateMode::Inherited(vector_state),
-    );
+    exit_guard.with_shim(init_thread.init(), |shim| {
+        run_thread_inner(
+            shim.as_ref(),
+            &mut ctx,
+            GuestVectorStateMode::Inherited(vector_state),
+        );
+    });
     // TODO: have syscall_callback return if we need to terminate the process.
     // We should return this value to the caller so load_program can return it
     // to the user.
@@ -1016,11 +1037,12 @@ impl litebox::platform::ThreadProvider for LinuxUserland {
         let ctx = ctx.clone();
         let vector_state =
             Box::new(litebox::platform::GuestVectorStateProvider::get_guest_vector_state(self));
-        // TODO: do we need to wait for the handle in the main thread?
-        let _handle = std::thread::Builder::new()
-            .spawn(move || thread_start(init_thread, ctx, vector_state))?;
+        self.guest_threads
+            .spawn(move |exit_guard| thread_start(init_thread, ctx, vector_state, exit_guard))
+    }
 
-        Ok(())
+    fn wait_for_thread_teardown(&self) {
+        self.guest_threads.join_exiting();
     }
 
     fn current_thread(&self) -> Self::ThreadHandle {

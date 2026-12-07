@@ -1253,6 +1253,7 @@ impl<const ALIGN: usize> litebox::platform::GuestVectorStateProvider for Windows
 }
 
 impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<ALIGN> {
+    // TODO: Implement wait_for_thread_teardown and synchronize the runner's initial-thread teardown.
     type ExecutionContext = litebox_common_linux::PtRegs;
     type ThreadSpawnError = std::io::Error;
     type ThreadHandle = ThreadHandle;
@@ -1267,7 +1268,6 @@ impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<A
         let ctx = ctx.clone();
         let guest_xsave_area =
             litebox::platform::GuestVectorStateProvider::get_guest_vector_state(self);
-        // TODO: do we need to wait for the handle in the main thread?
         let _handle = std::thread::Builder::new()
             .spawn(move || thread_start(init_thread, ctx, guest_xsave_area))?;
 
