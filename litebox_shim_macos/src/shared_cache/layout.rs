@@ -7,9 +7,10 @@
 //! ([`HostSharedCache`]); this module lays it out at a guest-private base
 //! `G`:
 //!
-//! - native pages overlapping closure images' `__TEXT` are private views of
-//!   the cache files, rewritten (with any neighbor code sharing a page)
-//!   before they become executable;
+//! - native pages overlapping closure images' `__TEXT`, the objc_msgSend
+//!   copy and selector stubs ending their text mappings, and every
+//!   `TEXT_STUBS` mapping are private views of the cache files, rewritten
+//!   (with any neighbor code sharing a page) before they become executable;
 //! - every other page of a mapping without slide info (other images' text,
 //!   read-only data, `__LINKEDIT`) is a private view of the cache files, like
 //!   XNU's shared region maps them;
@@ -28,12 +29,13 @@
 //! cache images outside the launch set (the closure plus the delay-init links
 //! of its roots); the guest never reads their bytes.
 //!
-//! Only native pages holding closure text are executable: other cache code
-//! faults when called, and other images' `__text` may hold gate islands,
-//! which only enter the shim. Making the whole launch set executable up front
-//! would rewrite about 612 MiB of text instead of about 5 MiB. So images
-//! reached only through a dylib outside the cache, a closure image's
-//! delay-init link, or an `@rpath`-style or alias path are not closure roots.
+//! Only native pages holding closure text or stubs are executable: other
+//! cache code faults when called, and other images' `__text` may hold gate
+//! islands, which only enter the shim. Making the whole launch set
+//! executable up front would rewrite about 612 MiB of text instead of about
+//! 5 MiB. So images reached only through a dylib outside the cache, a
+//! closure image's delay-init link, or an `@rpath`-style or alias path are
+//! not closure roots.
 //!
 //! [`HostSharedCache`]: litebox_common_macos::shared_cache::HostSharedCache
 
@@ -52,14 +54,18 @@ use core::ops::Range;
 use litebox_common_macos::{
     PAGE_SIZE, VmProtection,
     shared_cache::{
-        CacheDependency, CacheFile, CacheImage, CacheMapping, ClosureImage, DYNAMIC_REGION_SIZE,
-        HostCache, HostSharedCache, HostSharedCacheContext as _, HostSharedCacheError,
+        CacheDependency, CacheFile, CacheFileReader, CacheImage, CacheMapping, ClosureImage,
+        DYNAMIC_REGION_SIZE, DyldCacheMappingAndSlideInfo, HostCache, HostSharedCache,
+        HostSharedCacheContext as _, HostSharedCacheError, MappingFlags,
     },
 };
 
 const PAGE: u64 = PAGE_SIZE as u64;
 /// Root of the launch-time initializer closure, with dyld-in-cache.
 const ROOT: &str = "/usr/lib/libSystem.B.dylib";
+/// Install-name prefix of the per-subcache copies of objc_msgSend that
+/// pooled selector stubs branch to.
+const OBJC_MSGSEND_COPY: &str = "/usr/lib/objc/libobjcMsgSend";
 /// Closure code within this distance belongs to one island cluster; well
 /// below the +-128 MiB branch range.
 const CLUSTER_GAP: u64 = 32 << 20;
@@ -172,6 +178,61 @@ impl<'a> GuestCache<'a> {
             .collect()
     }
 
+    /// Selector stubs at the end of the text mappings overlapping `text`, with
+    /// the `__TEXT` of the image before them. Builders that pool images'
+    /// `__objc_stubs` (macOS 27) end each text subcache with its copy of
+    /// objc_msgSend (`libobjcMsgSendN.dylib`), then the stubs that branch to
+    /// it; no load command describes the stubs.
+    fn objc_stub_pools(&self, text: &[Range<u64>]) -> Result<Vec<(Range<u64>, Range<u64>)>> {
+        let mut pools = Vec::new();
+        for mapping in self.mappings() {
+            let range = mapping.address_range();
+            if !text
+                .iter()
+                .any(|run| run.start < range.end && range.start < run.end)
+            {
+                continue;
+            }
+            let images = &self.image_addresses[..self
+                .image_addresses
+                .partition_point(|address| *address < range.end)];
+            let Some(&last) = images.last().filter(|address| **address >= range.start) else {
+                continue;
+            };
+            let index = self
+                .host
+                .cache
+                .image_index_by_address(last)
+                .context("cache image address")?;
+            if !self.host.cache.images()[index]
+                .path
+                .starts_with(OBJC_MSGSEND_COPY)
+            {
+                continue;
+            }
+            let copy = self
+                .host
+                .cache
+                .parse_image(last)?
+                .segment("__TEXT")
+                .with_context(|| alloc::format!("the cache image at {last:#x} has no __TEXT"))?
+                .address_range
+                .clone();
+            let length = range.end.checked_sub(copy.end).with_context(|| {
+                alloc::format!("the objc_msgSend copy at {last:#x} ends past its mapping")
+            })?;
+            let tail = self
+                .host
+                .cache
+                .read_at_address(copy.end, usize::try_from(length)?)?;
+            let stubs = objc_stubs_len(&tail, copy.end, &copy)?;
+            if stubs > 0 {
+                pools.push((copy.clone(), copy.end..copy.end + stubs));
+            }
+        }
+        Ok(pools)
+    }
+
     /// Unslid whole-page island candidates near `cluster`, minus `excluded`,
     /// in address order.
     fn island_candidates(
@@ -274,25 +335,33 @@ fn whole_pages(range: Range<u64>, excluded: &[Range<u64>]) -> Vec<Range<u64>> {
     pages
 }
 
-/// Instruction byte ranges of `images` within `run`, relative to `run.start`.
-fn instruction_ranges(images: &[CacheImage], run: &Range<u64>) -> Result<Vec<Range<usize>>> {
+/// Instruction byte ranges of `images` and of `code` within `run`, relative
+/// to `run.start`.
+fn instruction_ranges(
+    images: &[CacheImage],
+    code: &[Range<u64>],
+    run: &Range<u64>,
+) -> Result<Vec<Range<usize>>> {
+    // Instructions are 4-byte aligned; trailing padding is not code.
+    let clip = |range: &Range<u64>| -> Result<Option<Range<usize>>> {
+        let start = range.start.max(run.start).next_multiple_of(4);
+        let end = range.end.min(run.end) & !3;
+        if start >= end {
+            return Ok(None);
+        }
+        Ok(Some(
+            usize::try_from(start - run.start)?..usize::try_from(end - run.start)?,
+        ))
+    };
     let mut ranges = Vec::new();
+    for range in code {
+        ranges.extend(clip(range)?);
+    }
     for image in images {
         let image_start = ranges.len();
         for segment in &image.segments {
             for section in segment.sections.iter().filter(|s| s.has_instructions()) {
-                let start = section.address_range.start.max(run.start);
-                let end = section.address_range.end.min(run.end);
-                if start < end {
-                    // Instructions are 4-byte aligned; trailing padding is not code.
-                    let start = start.next_multiple_of(4);
-                    let end = end & !3;
-                    if start < end {
-                        ranges.push(
-                            usize::try_from(start - run.start)?..usize::try_from(end - run.start)?,
-                        );
-                    }
-                }
+                ranges.extend(clip(&section.address_range)?);
             }
         }
         // TODO: subtract the marked data from the image's instruction ranges, like the
@@ -310,6 +379,76 @@ fn instruction_ranges(images: &[CacheImage], run: &Range<u64>) -> Result<Vec<Ran
         run.start
     );
     Ok(ranges)
+}
+
+/// Length of the selector stubs that begin `tail`, the bytes at unslid
+/// `address`: 16-byte `adrp x1; add x1, x1, #imm; b <in target>; brk #1`
+/// records, then only zero bytes.
+fn objc_stubs_len(tail: &[u8], address: u64, target: &Range<u64>) -> Result<u64> {
+    let (records, rest) = tail.as_chunks::<16>();
+    let stubs = records
+        .iter()
+        .take_while(|record| record.iter().any(|byte| *byte != 0))
+        .count();
+    for (index, record) in records[..stubs].iter().enumerate() {
+        let words = record.as_chunks::<4>().0;
+        let word = |index: usize| u32::from_le_bytes(words[index]);
+        let stub = address + index as u64 * 16;
+        // B's signed imm26, in instructions, relative to the branch.
+        let branch = (stub + 8).wrapping_add_signed(i64::from((word(2) << 6).cast_signed() >> 4));
+        ensure!(
+            word(0) & 0x9f00_001f == 0x9000_0001
+                && word(1) & 0xffc0_03ff == 0x9100_0021
+                && word(2) & 0xfc00_0000 == 0x1400_0000
+                && target.contains(&branch)
+                && word(3) == 0xd420_0020,
+            "unexpected bytes in the selector stubs at {stub:#x}"
+        );
+    }
+    ensure!(
+        records[stubs..]
+            .iter()
+            .flatten()
+            .chain(rest)
+            .all(|byte| *byte == 0),
+        "data after the selector stubs at {address:#x}"
+    );
+    Ok(stubs as u64 * 16)
+}
+
+/// The unslid native pages of stub code in `file`'s `TEXT_STUBS` `mapping`.
+/// No image describes these stubs (the builder moves the images' stubs
+/// sections there, cache_builder `addStubsChunks`). A mapping at file offset
+/// 0 begins with the file's cache header and mapping tables, which
+/// `SubCache::addCacheHeaderChunk` pads to a page; those pages stay
+/// read-only.
+fn stub_code<R: CacheFileReader>(
+    file: &CacheFile<R>,
+    mapping: &CacheMapping,
+) -> Result<Range<u64>> {
+    let header = file.header();
+    ensure!(
+        header.images.count == 0 && header.subcaches.count == 0,
+        "TEXT_STUBS mapping {:#x} is in a file with images",
+        mapping.address
+    );
+    let header_end = if mapping.file_offset == 0 {
+        // One dyld_cache_mapping_info and one dyld_cache_mapping_and_slide_info per mapping.
+        let count = u64::from(header.mappings_with_slide.count);
+        (u64::from(header.mapping_offset) + count * 32).max(
+            u64::from(header.mappings_with_slide.offset)
+                + count * size_of::<DyldCacheMappingAndSlideInfo>() as u64,
+        )
+    } else {
+        0
+    };
+    let code = mapping.address + header_end.next_multiple_of(PAGE)..mapping.address + mapping.size;
+    ensure!(
+        code.start < code.end,
+        "TEXT_STUBS mapping {:#x} holds no stubs",
+        mapping.address
+    );
+    Ok(code)
 }
 
 /// Whole native pages of `holes` inside `search`, minus `excluded`.
@@ -435,12 +574,21 @@ impl<P: ShimPlatform + HostSharedCache> LoadedProgram<P> {
         let mappings = cache.mappings();
         // TODO: rewrite cache text on first execution, including dependencies reached through
         // non-cache dylibs and delay-init links.
-        let text_runs = page_runs(cache.closure.iter().filter_map(|closure| {
+        let closure_text = page_runs(cache.closure.iter().filter_map(|closure| {
             closure
                 .image
                 .segment("__TEXT")
                 .map(|segment| segment.address_range.clone())
         }));
+        let objc_stub_pools = cache.objc_stub_pools(&closure_text)?;
+        let text_runs = page_runs(
+            closure_text.into_iter().chain(
+                objc_stub_pools
+                    .iter()
+                    .flat_map(|(copy, pool)| [copy.clone(), pool.clone()]),
+            ),
+        );
+        let pools: Vec<Range<u64>> = objc_stub_pools.into_iter().map(|(_, pool)| pool).collect();
         for run in &text_runs {
             let (_, mapping) = cache
                 .host
@@ -452,6 +600,21 @@ impl<P: ShimPlatform + HostSharedCache> LoadedProgram<P> {
                     && mapping.slide_info.is_empty(),
                 "closure text {run:#x?} is not in a text mapping"
             );
+        }
+        let mut stubs = Vec::new();
+        for file in cache.host.cache.files() {
+            for mapping in file.mappings() {
+                if !mapping.flags.contains(MappingFlags::TEXT_STUBS) {
+                    continue;
+                }
+                ensure!(
+                    mapping.initial_protection.contains(VmProtection::EXECUTE)
+                        && mapping.slide_info.is_empty(),
+                    "TEXT_STUBS mapping {:#x} is not text",
+                    mapping.address
+                );
+                stubs.push(stub_code(file, mapping)?);
+            }
         }
         let dynamic_page = header
             .dynamic_data
@@ -465,7 +628,22 @@ impl<P: ShimPlatform + HostSharedCache> LoadedProgram<P> {
                 backing: SharedCacheBacking::FileView(run.start),
                 protection: executable,
                 max_protection: executable,
-                instruction_ranges: Some(instruction_ranges(&cache.images_overlapping(run)?, run)?),
+                instruction_ranges: Some(instruction_ranges(
+                    &cache.images_overlapping(run)?,
+                    &pools,
+                    run,
+                )?),
+            });
+        }
+        for range in stubs.iter().cloned() {
+            let instructions = 0..usize::try_from(range.end - range.start)?;
+            let executable = VmProtection::READ | VmProtection::EXECUTE;
+            overlays.push(Piece {
+                backing: SharedCacheBacking::FileView(range.start),
+                range,
+                protection: executable,
+                max_protection: executable,
+                instruction_ranges: Some(vec![instructions]),
             });
         }
         if let Some(page) = &dynamic_page {
@@ -572,8 +750,10 @@ impl<P: ShimPlatform + HostSharedCache> LoadedProgram<P> {
             .filter(|(_, mapping)| mapping.is_none())
             .map(|(range, _)| range.clone())
             .collect();
-        // Islands must not overwrite the copied DynamicRegion page.
+        // Islands must not overwrite stubs or the copied DynamicRegion page.
+        // Stubs make no syscalls: they need no islands of their own.
         let mut excluded = text_runs.clone();
+        excluded.extend(stubs);
         excluded.extend(dynamic_page);
         let islands = select_islands(&text_runs, |cluster| {
             cache.island_candidates(cluster, &holes, &excluded)
@@ -677,9 +857,92 @@ mod tests {
         ];
         // The marking neighbor contributes no code to `run`.
         assert_eq!(
-            instruction_ranges(&images, &run).unwrap(),
+            instruction_ranges(&images, &[], &run).unwrap(),
             vec![0x100..0x1000]
         );
+        // Other code is clipped to `run` and to whole instructions, and must not
+        // overlap sections.
+        assert_eq!(
+            instruction_ranges(&images[1..], &[0x1002..0x1100, 0x2000..0x3000], &run).unwrap(),
+            vec![0x4..0x100, 0x100..0x1000]
+        );
+        assert!(instruction_ranges(&images[1..], &[0x1004..0x1008, 0x1800..0x1900], &run).is_err());
+    }
+
+    #[test]
+    fn objc_stubs_are_selector_stubs_then_zeros() {
+        // adrp x1; add x1, x1, #0x10; b -0x1000; brk #1
+        let stub = |branch: u32| {
+            [0x9000_0001u32, 0x9100_4021, branch, 0xd420_0020]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let target = 0xf000..0x10000;
+        let mut tail = [stub(0x17ff_fc00), stub(0x17ff_fbfc)].concat();
+        tail.extend([0; 32]);
+        assert_eq!(objc_stubs_len(&tail, 0x10000, &target).unwrap(), 32);
+        assert_eq!(objc_stubs_len(&[0; 16], 0x10000, &target).unwrap(), 0);
+        // A branch outside the copy, other code, or data after the zeros.
+        assert!(objc_stubs_len(&stub(0x1400_0004), 0x10000, &target).is_err());
+        let mut svc = stub(0x17ff_fc00);
+        svc[12..].copy_from_slice(&0xd400_1001u32.to_le_bytes());
+        assert!(objc_stubs_len(&svc, 0x10000, &target).is_err());
+        tail.extend([1; 16]);
+        assert!(objc_stubs_len(&tail, 0x10000, &target).is_err());
+        // A partial record after the stubs must be zero too.
+        let partial = |byte| [stub(0x17ff_fc00), vec![0, 0, 0, byte]].concat();
+        assert_eq!(objc_stubs_len(&partial(0), 0x10000, &target).unwrap(), 16);
+        assert!(objc_stubs_len(&partial(1), 0x10000, &target).is_err());
+    }
+
+    #[test]
+    fn stub_code_skips_the_file_header() {
+        use litebox_common_macos::shared_cache::{
+            HEADER_IMAGES_OFFSET, HEADER_MAPPING_OFFSET, HEADER_MAPPING_WITH_SLIDE_OFFSET,
+        };
+
+        let mut file = vec![0u8; 0x8000];
+        file[..16].copy_from_slice(b"dyld_v1  arm64e\0");
+        let put = |file: &mut Vec<u8>, offset: usize, bytes: &[u8]| {
+            file[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut file, HEADER_MAPPING_OFFSET, &0x238u32.to_le_bytes());
+        put(
+            &mut file,
+            HEADER_MAPPING_WITH_SLIDE_OFFSET,
+            &0x270u32.to_le_bytes(),
+        );
+        put(
+            &mut file,
+            HEADER_MAPPING_WITH_SLIDE_OFFSET + 4,
+            &1u32.to_le_bytes(),
+        );
+        // address, size, file offset, slide info, flags (TEXT_STUBS), max/init RX
+        for (index, value) in [0x1_8800_0000u64, 0x8000, 0, 0, 0, 8].iter().enumerate() {
+            put(&mut file, 0x270 + 8 * index, &value.to_le_bytes());
+        }
+        put(&mut file, 0x2a0, &[5, 0, 0, 0, 5, 0, 0, 0]);
+        let parsed = CacheFile::parse(file.as_slice()).unwrap();
+        let mapping = &parsed.mappings()[0];
+        assert_eq!(
+            stub_code(&parsed, mapping).unwrap(),
+            0x1_8800_4000..0x1_8800_8000
+        );
+        // A mapping past the header is all stubs.
+        let past_header = CacheMapping {
+            file_offset: 0x4000,
+            size: 0x4000,
+            ..mapping.clone()
+        };
+        assert_eq!(
+            stub_code(&parsed, &past_header).unwrap(),
+            0x1_8800_0000..0x1_8800_4000
+        );
+
+        put(&mut file, HEADER_IMAGES_OFFSET + 4, &1u32.to_le_bytes());
+        let with_images = CacheFile::parse(file.as_slice()).unwrap();
+        assert!(stub_code(&with_images, &with_images.mappings()[0]).is_err());
     }
 
     #[test]
@@ -833,6 +1096,27 @@ mod tests {
             // The first page holds a cache file header: never closure text
             // or a gate island.
             let page = usize::try_from(mapping.address + slide).unwrap();
+            if mapping.flags.contains(MappingFlags::TEXT_STUBS) && mapping.file_offset == 0 {
+                // The header page stays read-only; the stubs after it run.
+                assert!(
+                    !state
+                        .mapping_at(page)
+                        .unwrap()
+                        .max_protection
+                        .contains(VmProtection::EXECUTE),
+                    "{:#x}",
+                    mapping.address
+                );
+                assert!(
+                    state
+                        .mapping_at(page + PAGE_SIZE)
+                        .unwrap()
+                        .protection
+                        .contains(VmProtection::EXECUTE),
+                    "{:#x}",
+                    mapping.address
+                );
+            }
             let guest = litebox_common_macos::user_pointers::UserPtr::<u8>::from_usize(page)
                 .to_owned_slice::<MacosUserland>(PAGE_SIZE);
             if mapping.slide_info.is_empty() {

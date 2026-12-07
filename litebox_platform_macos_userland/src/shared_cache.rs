@@ -14,8 +14,8 @@ use std::{
 use litebox_common_macos::PAGE_SIZE;
 use litebox_common_macos::shared_cache::{
     CacheFile, CacheHeader, DYNAMIC_REGION_SIZE, HostCache, HostCachePage,
-    HostSharedCacheContext as _, HostSharedCacheError, MappingFlags, PointerAuthKey, PointerSigner,
-    SharedCache, SlideInfoV5, dynamic_region_cache_path,
+    HostSharedCacheContext as _, HostSharedCacheError, PointerAuthKey, PointerSigner, SharedCache,
+    SlideInfoV5, dynamic_region_cache_path,
 };
 
 use super::{KernReturn, mach_task_self, mach_vm_read_overwrite};
@@ -176,10 +176,6 @@ impl OpenedCache {
                     // Mappings do not overlap, so addresses are unique keys.
                     slide_info.insert(mapping.address, info);
                 }
-                ensure!(
-                    !mapping.flags.contains(MappingFlags::TEXT_STUBS),
-                    "TEXT_STUBS mappings are unsupported"
-                );
             }
         }
         Ok(Self {
