@@ -572,10 +572,10 @@ fn elf_machine(data: &[u8]) -> Option<u16> {
     use object::read::elf::FileHeader;
     if let Ok(header) = object::elf::FileHeader64::<object::Endianness>::parse(data) {
         let endian = header.endian().ok()?;
-        Some(header.e_machine(endian))
+        Some(header.e_machine(endian).0)
     } else if let Ok(header) = object::elf::FileHeader32::<object::Endianness>::parse(data) {
         let endian = header.endian().ok()?;
-        Some(header.e_machine(endian))
+        Some(header.e_machine(endian).0)
     } else {
         None
     }

@@ -134,7 +134,7 @@ pub fn hook_syscalls_in_elf(input_binary: &[u8], trampoline: Option<u64>) -> Res
     // Check the ELF e_type field (bytes 16..18) before doing any work.
     if input_binary.len() >= 18 {
         let e_type = u16::from_le_bytes([input_binary[16], input_binary[17]]);
-        if e_type == object::elf::ET_REL {
+        if e_type == object::elf::ET_REL.0 {
             return Ok(input_binary.to_vec());
         }
     }
@@ -267,16 +267,16 @@ fn text_sections(
     let text_sections: Vec<_> = file
         .sections()
         .filter_map(|s| {
-            let object::SectionFlags::Elf { sh_flags } = s.flags() else {
+            let object::SectionFlags::Elf { sh_flags, .. } = s.flags() else {
                 return None;
             };
             if s.kind() != object::SectionKind::Text {
                 return None;
             }
-            if sh_flags & u64::from(object::elf::SHF_ALLOC) == 0 {
+            if !sh_flags.contains(object::elf::SHF_ALLOC) {
                 return None;
             }
-            if sh_flags & u64::from(object::elf::SHF_EXECINSTR) == 0 {
+            if !sh_flags.contains(object::elf::SHF_EXECINSTR) {
                 return None;
             }
             let (file_offset, size) = s.file_range()?;
@@ -616,7 +616,7 @@ fn fixup_phdr_alignment(buf: &mut [u8]) -> Result<()> {
             break;
         }
         let p_type = u32::from_le_bytes(buf[entry_off..entry_off + 4].try_into().unwrap());
-        if p_type == object::elf::PT_PHDR {
+        if p_type == object::elf::PT_PHDR.0 {
             use core::mem::offset_of;
             use object::elf::ProgramHeader64;
             use object::endian::LittleEndian;

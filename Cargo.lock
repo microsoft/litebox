@@ -131,7 +131,7 @@ dependencies = [
  "const-oid 0.9.6",
  "der 0.7.10",
  "digest",
- "object 0.41.0",
+ "object",
  "spki 0.7.3",
  "x509-cert 0.2.5",
 ]
@@ -1644,7 +1644,7 @@ dependencies = [
  "clap",
  "flate2",
  "litebox_syscall_rewriter",
- "object 0.36.7",
+ "object",
  "oci-client",
  "oci-spec",
  "rayon",
@@ -1829,7 +1829,7 @@ dependencies = [
  "litebox",
  "litebox_common_lvbs",
  "log",
- "object 0.41.0",
+ "object",
  "once_cell",
  "rangemap",
  "rsa",
@@ -1855,7 +1855,7 @@ dependencies = [
  "litebox_platform_windows_userland",
  "litebox_syscall_rewriter",
  "litebox_util_log",
- "object 0.36.7",
+ "object",
  "once_cell",
  "ringbuf",
  "spin 0.9.8",
@@ -1901,7 +1901,7 @@ dependencies = [
  "clap",
  "iced-x86",
  "insta",
- "object 0.36.7",
+ "object",
  "similar",
  "tempfile",
  "thiserror",
@@ -2097,15 +2097,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
-]
-
-[[package]]
-name = "object"
-version = "0.36.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
-dependencies = [
- "memchr",
 ]
 
 [[package]]
