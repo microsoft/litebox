@@ -55,8 +55,15 @@ const IDKS_DEBUG_FLAG: u8 = 1;
 ))]
 const IDKS_DEBUG_FLAG: u8 = 0;
 const ISOLATION_SOLUTION: &[u8] = b"LVBS";
-const IDKS_SIGNATURE_ALGORITHM: &[u8] = b"ECDSA_P384";
-const IDKS_SIGNATURE_HASH_ALGORITHM: &[u8] = b"SHA384";
+/// DER AlgorithmIdentifier for id-ecPublicKey with secp384r1 parameters
+const IDKS_SIGNATURE_ALGORITHM: &[u8; 18] = &[
+    0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04,
+    0x00, 0x22,
+];
+/// DER AlgorithmIdentifier for SHA-384
+const IDKS_SIGNATURE_HASH_ALGORITHM: &[u8; 13] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+];
 const IDKS_SIGNATURE_PARAMS_LEN: usize =
     3 * size_of::<u32>() + IDKS_SIGNATURE_ALGORITHM.len() + IDKS_SIGNATURE_HASH_ALGORITHM.len();
 pub(crate) const IDKS_ENDORSEMENT_SIGNATURE_LEN: usize = 96;
@@ -227,8 +234,8 @@ fn endorsement_data_len(ta_data_len: usize, ta_signing_cert_len: usize) -> Optio
 /// TA_DATA_LEN. In both layouts, every byte from the beginning of the output through
 /// SIGNATURE_LEN is signed; only SIGNATURE itself is excluded. Integers and UUID are
 /// little endian; lengths are u32 byte counts. Zero certificate length means absent.
-/// TA_DIGEST_ALG is a DER AlgorithmIdentifier. The IDK_S signature and hash algorithm
-/// identifiers are strings without NUL terminators. SIGNATURE is in raw big-endian.
+/// TA_DIGEST_ALG, ALG_ID, and HASH_ALG are DER AlgorithmIdentifiers.
+/// SIGNATURE is in raw big-endian.
 fn build_endorsement_data(
     ta_data: &[u8],
     ta_uuid: &TeeUuid,
@@ -545,10 +552,10 @@ mod tests {
                     expected.extend_from_slice(b"LVBS");
                     expected.extend_from_slice(&u32::try_from(cert.len()).unwrap().to_le_bytes());
                     expected.extend_from_slice(cert);
-                    expected.extend_from_slice(&10u32.to_le_bytes());
-                    expected.extend_from_slice(b"ECDSA_P384");
-                    expected.extend_from_slice(&6u32.to_le_bytes());
-                    expected.extend_from_slice(b"SHA384");
+                    expected.extend_from_slice(&18u32.to_le_bytes());
+                    expected.extend_from_slice(IDKS_SIGNATURE_ALGORITHM);
+                    expected.extend_from_slice(&13u32.to_le_bytes());
+                    expected.extend_from_slice(IDKS_SIGNATURE_HASH_ALGORITHM);
                     expected.extend_from_slice(&96u32.to_le_bytes());
                     assert_eq!(endorsement, expected);
                     assert_eq!(
@@ -800,11 +807,11 @@ mod tests {
             metadata_start + 12 + 16 + 4 + 8 + TA_DIGEST_ALGORITHM.len() + TA_DIGEST_LEN, // TA dynamic
             cert_start - 4, // certificate length
             cert_start,
-            params_start,      // algorithm ID length
-            params_start + 4,  // algorithm ID
-            params_start + 14, // hash algorithm length
-            params_start + 18, // hash algorithm
-            params_start + 24, // signature length
+            params_start,                                      // algorithm ID length
+            params_start + 4,                                  // algorithm ID
+            params_start + 4 + IDKS_SIGNATURE_ALGORITHM.len(), // hash algorithm length
+            params_start + 8 + IDKS_SIGNATURE_ALGORITHM.len(), // hash algorithm
+            params_start + 8 + IDKS_SIGNATURE_ALGORITHM.len() + IDKS_SIGNATURE_HASH_ALGORITHM.len(), // signature length
         ] {
             endorsement[offset] ^= 1;
             assert!(verifying_key.verify(&endorsement, &signature).is_err());
