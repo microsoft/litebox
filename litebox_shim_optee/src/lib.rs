@@ -1346,7 +1346,6 @@ impl TeeObjMap {
 /// It has primary and secondary cryptography object and a cipher.
 ///
 /// NOTE: This data structure is unstable and can be changed in the future.
-#[derive(Clone)]
 pub(crate) struct TeeCrypState {
     algo: TeeAlgorithm,
     mode: TeeOperationMode,
@@ -1399,7 +1398,6 @@ impl TeeCrypState {
 
 #[allow(clippy::enum_variant_names)]
 #[non_exhaustive]
-#[derive(Clone)]
 pub(crate) enum Cipher {
     Aes128Ctr(Ctr128BE<Aes128>),
     Aes192Ctr(Ctr128BE<Aes192>),
@@ -1420,12 +1418,12 @@ impl TeeCrypStateMap {
         }
     }
 
-    pub fn allocate(&self, tee_cryp_state: &TeeCrypState) -> Option<TeeCrypStateHandle> {
+    pub fn allocate(&self, tee_cryp_state: TeeCrypState) -> Option<TeeCrypStateHandle> {
         let mut inner = self.inner.lock();
         let handle = TeeCrypStateHandle(next_free_handle(inner.keys().map(|h| h.0).max(), |h| {
             inner.contains_key(&TeeCrypStateHandle(h))
         })?);
-        inner.insert(handle, tee_cryp_state.clone());
+        inner.insert(handle, tee_cryp_state);
         Some(handle)
     }
 
@@ -1452,8 +1450,14 @@ impl TeeCrypStateMap {
         self.inner.lock().contains_key(&handle)
     }
 
-    pub fn get_copy(&self, handle: TeeCrypStateHandle) -> Option<TeeCrypState> {
-        self.inner.lock().get(&handle).cloned()
+    /// Copies everything except the cipher (keystream state must not be duplicated).
+    pub fn get_copy_without_cipher(&self, handle: TeeCrypStateHandle) -> Option<TeeCrypState> {
+        self.inner.lock().get(&handle).map(|s| TeeCrypState {
+            algo: s.algo,
+            mode: s.mode,
+            objs: s.objs,
+            cipher: None,
+        })
     }
 
     pub fn get_mut(
