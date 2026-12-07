@@ -105,8 +105,8 @@ use io_errors::{
 
 use litebox_broker_core::fs::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
-    SeekBehavior,
+    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    ResolvedTarget, SeekBehavior,
 };
 use litebox_broker_core::fs::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -844,6 +844,15 @@ impl Backend for LocalFs {
         Ok(target.into())
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
+    }
+
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
         guard_path_operations!(self, Err(OpenError::Io));
         check_flags(flags)?;
@@ -1045,6 +1054,29 @@ impl Backend for LocalFs {
             readable,
             writable,
         }))
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        #[cfg(target_os = "linux")]
+        {
+            let file = file.into_typed::<Self>();
+            let file_type = file.file_type;
+            let flags = if flags.contains(OFlags::PATH) {
+                flags | OFlags::NOFOLLOW
+            } else {
+                flags
+            };
+            self.open_file(
+                ResolvedFile::from_typed::<Self>(file, PermissionCheck::ByBackend, file_type),
+                flags,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (file, flags);
+            // XXX: Host paths cannot reopen a file safely after it has moved or been replaced.
+            Err(OpenError::NotSupported)
+        }
     }
 
     fn list_dir_at(

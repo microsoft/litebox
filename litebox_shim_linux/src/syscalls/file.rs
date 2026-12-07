@@ -528,32 +528,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(LookupPath { dir, path })
     }
 
-    /// Rewrites a relative lookup that lexically spells a `/proc/self/fd/` entry to its absolute
-    /// name, which [`Self::proc_self_fd`] then reaches as an absolute path would.
-    fn absolutize_proc_self_fd(&self, path: LookupPath<Platform>) -> LookupPath<Platform> {
-        // Skip the broker round trip unless `path` itself spells `fd/`.
-        if path.path.starts_with('/') || !path.path.contains("fd/") {
-            return path;
-        }
-        let dir = match path.dir.as_deref() {
-            Some(dir) => dir.path(),
-            None => self.global.litebox.getcwd(self.pending_cwd_child()),
-        };
-        match dir {
-            Ok(dir) => {
-                let name = name_under(dir, &path.path);
-                if name.starts_with("/proc/self/fd/") {
-                    return LookupPath {
-                        dir: None,
-                        path: name,
-                    };
-                }
-                path
-            }
-            Err(_) => path,
-        }
-    }
-
     /// Names a path for interfaces that require an absolute name, querying the broker for the
     /// working directory's current name if `path` is relative.
     // XXX: Anchor mount and Unix socket requests on Cwd instead of forming an absolute name.
@@ -1901,22 +1875,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    /// The open descriptor named by a `/proc/self/fd/<fd>` path, or `None` for any other path.
-    ///
-    /// Like Linux, a name that is not an open descriptor fails with `ENOENT`.
-    // XXX(jayb): `/proc/self/fd/<fd>` should be backed by the file system rather than handled here.
-    fn proc_self_fd(&self, path: &str) -> Option<Result<Fd<Platform>, Errno>> {
-        let name = path.strip_prefix("/proc/self/fd/")?;
-        Some(
-            name.bytes()
-                .all(|byte| byte.is_ascii_digit())
-                .then(|| name.parse::<i32>().ok())
-                .flatten()
-                .and_then(|fd| self.fd(fd).ok())
-                .ok_or(Errno::ENOENT),
-        )
-    }
-
     /// Handle syscall `readlinkat`
     pub fn sys_readlinkat(
         &self,
@@ -1981,7 +1939,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd.dispatch(
             |fd| T::try_from(self.global.with_file(fd, File::status)?),
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
-            |_fd| Ok(T::from(synthetic(rw_user_mode, 0))),
+            |_fd| Ok(T::from(synthetic(rw_user_mode, 4096))),
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
             |_fd| Ok(T::from(synthetic(rw_user_mode, 4096))),
@@ -1998,10 +1956,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     where
         T: TryFrom<FileStatus, Error = Errno> + From<FileStat>,
     {
-        // XXX: Remove this once broker procfs can follow fd links to the open descriptor.
-        if follow_symlink && let Some(fd) = self.proc_self_fd(pathname) {
-            return self.do_stat(&fd?);
-        }
+        // XXX: The broker resolves `/proc/self/fd` against the parent in a vfork child, so
+        // pathname stats see the parent's descriptors rather than the child's pending table.
         let status = self.global.litebox.path_file_status(
             &self.fs_context(),
             dir,
@@ -2062,11 +2018,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
                 let path = self.lookup_relative(fd, path)?;
-                let path = if follow_symlink {
-                    self.absolutize_proc_self_fd(path)
-                } else {
-                    path
-                };
                 self.do_path_stat(path.anchor(self), &path.path, follow_symlink)
             }
         }

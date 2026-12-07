@@ -11,9 +11,7 @@ use litebox_broker_protocol::fd::{
     DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, MAX_FD_ENTRIES,
     MAX_FD_IO_SIZE,
 };
-use litebox_broker_protocol::fs::{
-    FileMode, FileNodeInfo, FileOpenFlags, FileStatus, FileType, FileUser,
-};
+use litebox_broker_protocol::fs::{FileOpenFlags, FileStatus};
 use litebox_broker_protocol::process::ResourceKind;
 use litebox_broker_protocol::timer::TimerSetting;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -680,37 +678,16 @@ impl BrokerProcess {
         Ok(())
     }
 
-    /// Returns synthesized metadata for a pipe, eventfd or timerfd.
-    pub fn fd_stat(&self, fd: u32) -> Result<FileStatus> {
+    /// Captures the object in a descriptor slot before it can be closed or replaced.
+    pub(crate) fn fd_object(&self, fd: u32) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-        let (file_type, mode) = match &*file.object.read() {
-            ObjectEntry::Pipe(pipe) => (
-                FileType::Fifo,
-                if pipe.is_read_end() {
-                    FileMode::RUSR
-                } else {
-                    FileMode::WUSR
-                },
-            ),
-            ObjectEntry::Event(_) | ObjectEntry::Timer(_) => {
-                (FileType::AnonymousInode, FileMode::RUSR | FileMode::WUSR)
-            }
-            _ => return Err(BrokerError::UnsupportedOperation),
-        };
-        // XXX: Assign real inode identities and ownership to these objects.
-        Ok(FileStatus {
-            file_type,
-            mode,
-            size: 0,
-            owner: FileUser::ROOT,
-            node_info: FileNodeInfo {
-                dev: 0,
-                ino: 0,
-                rdev: None,
-            },
-            blksize: 4096,
-            times: None,
-        })
+        Ok((file.object, file.rights))
+    }
+
+    /// Returns synthesized metadata for broker descriptors without a backing filesystem.
+    pub fn fd_stat(&self, fd: u32) -> Result<FileStatus> {
+        let (object, _) = self.fd_object(fd)?;
+        object.read().non_file_status()
     }
 
     /// Queries or changes the open file's status flags.

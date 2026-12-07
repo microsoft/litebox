@@ -7,7 +7,10 @@ use alloc::sync::Arc;
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::ObjectKind;
-use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
+use litebox_broker_protocol::fs::{
+    FileAccessMode, FileMode, FileNodeInfo, FileOpenFlags, FileStatus, FileStatusFlags, FileType,
+    FileUser,
+};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use spin::rwlock::RwLock;
 
@@ -72,6 +75,55 @@ pub(crate) enum ObjectEntry {
 // block, so adding a kind does not touch other kinds' operations. Only
 // operations that depend on every kind match exhaustively here.
 impl ObjectEntry {
+    /// Synthesized metadata for objects that do not have a filesystem inode.
+    pub(crate) fn non_file_status(&self) -> Result<FileStatus> {
+        let (file_type, mode) = match self {
+            Self::Pipe(pipe) => (
+                FileType::Fifo,
+                if pipe.is_read_end() {
+                    FileMode::RUSR
+                } else {
+                    FileMode::WUSR
+                },
+            ),
+            Self::UnixSocket(_) | Self::Socket(_) | Self::VsockSocket(_) => (
+                FileType::Socket,
+                FileMode::RWXU | FileMode::RWXG | FileMode::RWXO,
+            ),
+            Self::Event(_) | Self::Timer(_) | Self::ReadinessQueue(_) | Self::Process(_) => {
+                (FileType::AnonymousInode, FileMode::RUSR | FileMode::WUSR)
+            }
+            _ => return Err(BrokerError::UnsupportedOperation),
+        };
+        // XXX: Assign real inode identities and ownership to these objects.
+        Ok(FileStatus {
+            file_type,
+            mode,
+            size: 0,
+            owner: FileUser::ROOT,
+            node_info: FileNodeInfo {
+                dev: 0,
+                ino: 0,
+                rdev: None,
+            },
+            blksize: 4096,
+            times: None,
+        })
+    }
+
+    /// The procfs link text for a descriptor without a backing filesystem.
+    pub(crate) fn non_file_path(&self) -> Result<&'static str> {
+        Ok(match self {
+            Self::Pipe(_) => "pipe:[0]",
+            Self::UnixSocket(_) | Self::Socket(_) | Self::VsockSocket(_) => "socket:[0]",
+            Self::Event(_) => "anon_inode:[eventfd]",
+            Self::Timer(_) => "anon_inode:[timerfd]",
+            Self::ReadinessQueue(_) => "anon_inode:[eventpoll]",
+            Self::Process(_) => "anon_inode:[pidfd]",
+            _ => return Err(BrokerError::UnsupportedOperation),
+        })
+    }
+
     /// Returns whether references to this object may be duplicated into
     /// another process.
     ///

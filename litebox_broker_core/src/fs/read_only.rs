@@ -20,7 +20,7 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
     Backend, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle, FileTerminal,
-    HandleRef, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
     ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -98,6 +98,15 @@ impl<B: Backend> Backend for ReadOnly<B> {
         self.inner.read_link_at(caller, dir, name)
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.inner.follow_link_at(caller, dir, name)
+    }
+
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
         self.inner.open_dir(dir, read_only_flags(flags)?)
     }
@@ -144,6 +153,10 @@ impl<B: Backend> Backend for ReadOnly<B> {
             unimplemented!("writable device open on a read-only filesystem");
         }
         self.inner.open_file(file, read_only_flags(flags)?)
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        self.inner.reopen_file(file, read_only_flags(flags)?)
     }
 
     fn list_dir_at(

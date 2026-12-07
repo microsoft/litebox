@@ -193,6 +193,8 @@ pub enum ChmodError {
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChownError {
+    #[error("operation not supported")]
+    NotSupported,
     #[error(
         "the effective UID does not match the owner of the file, \
          and the process is not privileged"

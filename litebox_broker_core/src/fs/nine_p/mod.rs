@@ -20,8 +20,8 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo,
+    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -496,6 +496,15 @@ where
         String::from_utf8(target).map_err(|_| PathError::InvalidPathname.into())
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
+    }
+
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
         assert_supported_oflags(flags);
         let NinePWalkingDirHandle { fid, qid_path } = dir.into_typed::<Self>();
@@ -597,6 +606,11 @@ where
             fid,
             qid_path,
         }))
+    }
+
+    fn reopen_file(&self, _file: FileHandle, _flags: OFlags) -> Result<FileHandle, OpenError> {
+        // XXX: Keep an unopened fid alongside the opened fid so Twalk can clone it for a reopen.
+        Err(OpenError::NotSupported)
     }
 
     fn list_dir_at(

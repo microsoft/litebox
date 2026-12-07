@@ -14,7 +14,8 @@ use litebox_platform::sync;
 
 use super::backend::Caller;
 use super::backend::{
-    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    ResolvedTarget,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -451,6 +452,15 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         }
     }
 
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ResolvedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
+    }
+
     fn open_dir(
         &self,
         dir: ResolvedDir<'_>,
@@ -534,11 +544,21 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         file: ResolvedFile<'_>,
         flags: super::OFlags,
     ) -> Result<super::backend::FileHandle, OpenError> {
+        self.reopen_file(
+            super::backend::FileHandle::from_typed::<Self>(file.into_typed::<Self>()),
+            flags,
+        )
+    }
+
+    fn reopen_file(
+        &self,
+        handle: super::backend::FileHandle,
+        flags: super::OFlags,
+    ) -> Result<super::backend::FileHandle, OpenError> {
         assert_supported_oflags(flags);
         if flags.contains(super::OFlags::DIRECTORY) {
             return Err(PathError::ComponentNotADirectory.into());
         }
-        let handle = super::backend::FileHandle::from_typed::<Self>(file.into_typed::<Self>());
         if flags.contains(super::OFlags::TRUNC) && !flags.contains(super::OFlags::PATH) {
             // Linux truncates whenever the open succeeds, regardless of the access mode (an
             // `O_RDONLY|O_TRUNC` open of a writable file does truncate it); `O_PATH` opens ignore

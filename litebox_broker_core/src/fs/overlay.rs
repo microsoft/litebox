@@ -28,8 +28,8 @@ use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, PermissionCheck, PermissionInfo, Resolution, ResolvedDir as ScopedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir as ScopedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -1272,7 +1272,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             else {
                 return Err(fail(WalkError::Io));
             };
-            let kind = file.kind();
+            let file_type = file.file_type();
             let target = ResolvedTarget::File(file);
             let status = backend
                 .resolved_status(Caller::default(), &target)
@@ -1284,7 +1284,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 owner: status.owner,
                 on_read_only_fs: false,
             });
-            let file = ResolvedFile::from_typed_kind::<Self>(
+            let file = ResolvedFile::from_typed::<Self>(
                 OverlayResolvedFile {
                     parent: path,
                     name: String::from(*name),
@@ -1293,7 +1293,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     locked,
                 },
                 permissions,
-                kind,
+                file_type,
             );
             return Ok(Resolution::Found(ResolvedTarget::File(file)));
         }
@@ -1313,6 +1313,17 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             .ok_or(PathError::NoSuchFileOrDirectory)?;
         let (_, backend, parent) = self.entry_layer(resolved, &entry)?;
         backend.read_link_at(Caller::default(), &parent, name)
+    }
+
+    fn follow_link_at(
+        &self,
+        caller: Caller<'_>,
+        dir: &ScopedDir<'_>,
+        name: &str,
+    ) -> Result<LinkTarget, WalkError> {
+        // XXX: Layers are accessed with the default caller, so a magic-link backend (e.g., procfs) as
+        // a layer is unsupported; this yields only path text.
+        self.read_link_at(caller, dir, name).map(LinkTarget::Path)
     }
 
     fn open_dir(&self, dir: ScopedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
@@ -1436,6 +1447,33 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             };
             OverlayFileLayer::Upper(self.upper.open_file(file, flags)?)
         };
+        Ok(FileHandle::from_typed::<Self>(OverlayFile { layer }))
+    }
+
+    fn reopen_file(&self, file: FileHandle, flags: OFlags) -> Result<FileHandle, OpenError> {
+        let _namespace = self.namespace.lock();
+        let file = file.into_typed::<Self>();
+        let layer = self.with_file(&file, |layer, backend, handle| {
+            if let Some(layer) = layer {
+                if flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC) {
+                    // XXX: Copying up a held lower file for writing needs its current overlay
+                    // entry (if it still has one), not its open-time name.
+                    return Err(OpenError::NotSupported);
+                }
+                let OverlayFileLayer::Lower { node, .. } = file.layer else {
+                    unreachable!()
+                };
+                Ok(OverlayFileLayer::Lower {
+                    layer,
+                    handle: backend.reopen_file(handle.clone(), flags - OFlags::APPEND)?,
+                    node,
+                })
+            } else {
+                Ok(OverlayFileLayer::Upper(
+                    backend.reopen_file(handle.clone(), flags)?,
+                ))
+            }
+        })?;
         Ok(FileHandle::from_typed::<Self>(OverlayFile { layer }))
     }
 
