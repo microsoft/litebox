@@ -123,9 +123,13 @@ fn compute_file_summary(path: &Path) -> std::io::Result<String> {
 }
 
 fn compute_string_hash(content: &str) -> String {
+    use std::fmt::Write as _;
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hasher.finalize().iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 fn get_cache_path(output_path: &Path) -> PathBuf {

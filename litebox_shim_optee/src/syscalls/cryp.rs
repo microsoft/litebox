@@ -6,7 +6,7 @@
 use crate::Task;
 use aes::{
     Aes128, Aes192, Aes256,
-    cipher::{KeyIvInit, StreamCipher, generic_array::GenericArray},
+    cipher::{KeyIvInit, StreamCipher},
 };
 use alloc::boxed::Box;
 use ctr::Ctr128BE;
@@ -66,7 +66,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
         );
 
         let handle = tee_cryp_state_map
-            .allocate(&cryp_state)
+            .allocate(cryp_state)
             .ok_or(TeeResult::OutOfMemory)?;
         if state.write_at_offset(0, handle).is_none() {
             tee_cryp_state_map.remove(handle);
@@ -86,7 +86,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     pub(crate) fn sys_cryp_state_free(&self, state: TeeCrypStateHandle) -> Result<(), TeeResult> {
         let tee_cryp_state_map = &self.tee_cryp_state_map;
         let tee_obj_map = &self.tee_obj_map;
-        if let Some(cryp_state) = tee_cryp_state_map.get_copy(state) {
+        if let Some(cryp_state) = tee_cryp_state_map.get_copy_without_cipher(state) {
             if let Some(handle) = cryp_state.get_object_handle(true) {
                 tee_obj_map.remove(handle);
             }
@@ -105,7 +105,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     ) -> Result<(), TeeResult> {
         let tee_cryp_state_map = &self.tee_cryp_state_map;
         let tee_obj_map = &self.tee_obj_map;
-        if let Some(cryp_state) = tee_cryp_state_map.get_copy(state)
+        if let Some(cryp_state) = tee_cryp_state_map.get_copy_without_cipher(state)
             && let Some(handle) = cryp_state.get_object_handle(true)
             && tee_obj_map.exists(handle)
         {
@@ -326,18 +326,15 @@ fn create_cipher(algo: TeeAlgorithm, key: &[u8], iv: &[u8]) -> Option<Box<Cipher
     let cipher = match algo {
         TeeAlgorithm::AesCtr if iv.len() != 16 => None,
         TeeAlgorithm::AesCtr => match key.len() {
-            16 => Some(Cipher::Aes128Ctr(Ctr128BE::<Aes128>::new(
-                GenericArray::from_slice(key),
-                GenericArray::from_slice(iv),
-            ))),
-            24 => Some(Cipher::Aes192Ctr(Ctr128BE::<Aes192>::new(
-                GenericArray::from_slice(key),
-                GenericArray::from_slice(iv),
-            ))),
-            32 => Some(Cipher::Aes256Ctr(Ctr128BE::<Aes256>::new(
-                GenericArray::from_slice(key),
-                GenericArray::from_slice(iv),
-            ))),
+            16 => Ctr128BE::<Aes128>::new_from_slices(key, iv)
+                .ok()
+                .map(Cipher::Aes128Ctr),
+            24 => Ctr128BE::<Aes192>::new_from_slices(key, iv)
+                .ok()
+                .map(Cipher::Aes192Ctr),
+            32 => Ctr128BE::<Aes256>::new_from_slices(key, iv)
+                .ok()
+                .map(Cipher::Aes256Ctr),
             _ => None,
         },
         _ => None,
