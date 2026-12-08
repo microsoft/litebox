@@ -8,7 +8,8 @@
 use alloc::vec::Vec;
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::string::String;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -88,6 +89,8 @@ struct Config {
     open_flags: u32,
     /// The inode number of a file reported as a character device, which the server cannot make.
     char_device: Option<u64>,
+    /// How many more unlinks succeed before the rest fail with `EIO`.
+    unlink_budget: Option<usize>,
     /// Changes the replies of these lengths.
     tamper: Option<(&'static [usize], Tamper)>,
 }
@@ -104,6 +107,7 @@ impl Default for Config {
             readdir_cookies: ReaddirCookies::Indices,
             open_flags: 0,
             char_device: None,
+            unlink_budget: None,
             tamper: None,
         }
     }
@@ -128,11 +132,30 @@ struct NodeState {
     /// Device and inode numbers.
     object: (u64, u64),
     nlookup: u64,
+    directory: Option<File>,
+}
+
+impl NodeState {
+    fn new(path: PathBuf, metadata: &Metadata) -> Self {
+        let directory = metadata.is_dir().then(|| {
+            File::options()
+                .read(true)
+                .custom_flags(OFlags::PATH.bits().cast_signed())
+                .open(&path)
+                .unwrap()
+        });
+        Self {
+            path,
+            object: (metadata.dev(), metadata.ino()),
+            nlookup: 1,
+            directory,
+        }
+    }
 }
 
 enum OpenState {
     File(File),
-    Dir(PathBuf),
+    Dir { path: PathBuf, file: File },
 }
 
 struct Server {
@@ -162,11 +185,7 @@ impl Server {
     fn shared(config: Config) -> Arc<Mutex<Self>> {
         let export_dir = tempfile::tempdir().expect("failed to create temp dir");
         let metadata = std::fs::metadata(export_dir.path()).unwrap();
-        let root = NodeState {
-            path: export_dir.path().to_path_buf(),
-            object: (metadata.dev(), metadata.ino()),
-            nlookup: 1,
-        };
+        let root = NodeState::new(export_dir.path().to_path_buf(), &metadata);
         Arc::new(Mutex::new(Self {
             config,
             export_dir,
@@ -252,7 +271,7 @@ impl Server {
             Ok(self.init(&mut r))
         } else if self.nodes.contains_key(&nodeid) {
             let path = self.locate(nodeid);
-            self.dispatch(opcode, &path, &mut r, room)
+            self.dispatch(opcode, nodeid, &path, &mut r, room)
         } else {
             self.violations
                 .push(std::format!("{opcode:?} on unknown node {nodeid}"));
@@ -272,6 +291,7 @@ impl Server {
     fn dispatch(
         &mut self,
         opcode: Opcode,
+        nodeid: u64,
         path: &Path,
         r: &mut Reader<'_>,
         room: usize,
@@ -363,8 +383,9 @@ impl Server {
                     let permissions = std::fs::Permissions::from_mode(mode);
                     match held {
                         None => std::fs::set_permissions(path, permissions),
-                        Some(OpenState::File(file)) => file.set_permissions(permissions),
-                        Some(OpenState::Dir(dir)) => std::fs::set_permissions(dir, permissions),
+                        Some(OpenState::File(file) | OpenState::Dir { file, .. }) => {
+                            file.set_permissions(permissions)
+                        }
                     }
                     .map_err(errno)?;
                 }
@@ -380,7 +401,7 @@ impl Server {
                         // Through the handle's own descriptor, as a passthrough server does: a
                         // read-only one cannot truncate.
                         Some(OpenState::File(file)) => file.set_len(size).map_err(errno)?,
-                        Some(OpenState::Dir(_)) => return Err(EBADF),
+                        Some(OpenState::Dir { .. }) => return Err(EBADF),
                     }
                 }
                 let time = |set, now, seconds, nanoseconds| {
@@ -405,8 +426,7 @@ impl Server {
                         .map_err(errno)?;
                 }
                 let metadata = match held {
-                    Some(OpenState::File(file)) => file.metadata(),
-                    Some(OpenState::Dir(dir)) => std::fs::symlink_metadata(dir),
+                    Some(OpenState::File(file) | OpenState::Dir { file, .. }) => file.metadata(),
                     None => std::fs::symlink_metadata(path),
                 };
                 Ok(self.attr_out(&metadata.map_err(errno)?))
@@ -457,7 +477,15 @@ impl Server {
                 let file = open_options(flags).open(path).map_err(errno)?;
                 Ok(self.open(OpenState::File(file)))
             }
-            Opcode::Opendir => Ok(self.open(OpenState::Dir(path.to_path_buf()))),
+            Opcode::Opendir => {
+                let directory = self.nodes[&nodeid].directory.as_ref().ok_or(EBADF)?;
+                let file = File::open(std::format!("/proc/self/fd/{}", directory.as_raw_fd()))
+                    .map_err(errno)?;
+                Ok(self.open(OpenState::Dir {
+                    path: path.to_path_buf(),
+                    file,
+                }))
+            }
             Opcode::Read => {
                 let (fh, offset, size) = read_in(r);
                 self.check_transfer(opcode, offset, size, self.max_read);
@@ -476,7 +504,7 @@ impl Server {
             Opcode::Readdir => {
                 let (fh, offset, size) = read_in(r);
                 self.readdir_offsets.push(offset);
-                let Some(OpenState::Dir(path)) = self.opens.get(&fh) else {
+                let Some(OpenState::Dir { path, .. }) = self.opens.get(&fh) else {
                     return Err(EBADF);
                 };
                 readdir(path, offset, size, &self.config)
@@ -501,7 +529,7 @@ impl Server {
                 let fh = r.u64().unwrap();
                 match (opcode, self.opens.remove(&fh)) {
                     (Opcode::Release, Some(OpenState::File(_)))
-                    | (Opcode::Releasedir, Some(OpenState::Dir(_))) => Ok(Vec::new()),
+                    | (Opcode::Releasedir, Some(OpenState::Dir { .. })) => Ok(Vec::new()),
                     _ => {
                         self.violations.push(std::format!("{opcode:?} of {fh}"));
                         Err(EBADF)
@@ -523,6 +551,9 @@ impl Server {
                 Ok(out)
             }
             Opcode::Unlink => {
+                if let Some(budget) = &mut self.config.unlink_budget {
+                    *budget = budget.checked_sub(1).ok_or(EIO)?;
+                }
                 std::fs::remove_file(path.join(name(r))).map_err(errno)?;
                 Ok(Vec::new())
             }
@@ -605,11 +636,7 @@ impl Server {
         } else {
             let nodeid = self.next_nodeid;
             self.next_nodeid += 1;
-            let node = NodeState {
-                path,
-                object,
-                nlookup: 1,
-            };
+            let node = NodeState::new(path, metadata);
             self.nodes.insert(nodeid, node);
             nodeid
         };
@@ -650,7 +677,7 @@ impl Server {
     /// Moves the nodes and open directories at or below `old` to `new`.
     fn moved(&mut self, old: &Path, new: &Path) {
         let dirs = self.opens.values_mut().filter_map(|open| match open {
-            OpenState::Dir(path) => Some(path),
+            OpenState::Dir { path, .. } => Some(path),
             OpenState::File(_) => None,
         });
         for moved in (self.nodes.values_mut().map(|node| &mut node.path)).chain(dirs) {
@@ -680,7 +707,7 @@ impl Server {
         self.next_fh += 1;
         let open_flags = match open {
             OpenState::File(_) => self.config.open_flags,
-            OpenState::Dir(_) => 0,
+            OpenState::Dir { .. } => 0,
         };
         self.opens.insert(fh, open);
         let mut out = fh.to_le_bytes().to_vec();
@@ -1024,6 +1051,272 @@ fn pattern(len: usize) -> Vec<u8> {
 
 fn ino(path: &Path) -> u64 {
     std::fs::symlink_metadata(path).unwrap().ino()
+}
+
+#[test]
+fn overlay_directories_with_same_inode_remain_distinct() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config {
+        tamper: Some((&[ENTRY_REPLY, ATTR_REPLY], |reply| {
+            let attr = if reply.len() == ENTRY_REPLY {
+                ENTRY_ATTR
+            } else {
+                ATTR_OUT_ATTR
+            };
+            let mode =
+                u32::from_le_bytes(reply[attr + ATTR_MODE_OFFSET..][..4].try_into().unwrap());
+            if mode & abi::S_IFMT == abi::S_IFDIR {
+                reply[attr..][..8].copy_from_slice(&7u64.to_le_bytes());
+            }
+        })),
+        ..Config::default()
+    });
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    for (name, child) in [("a", "only-a"), ("b", "only-b")] {
+        std::fs::create_dir(export.join(name)).unwrap();
+        std::fs::set_permissions(export.join(name), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+        std::fs::write(export.join(name).join(child), b"data").unwrap();
+    }
+    let allocators = InodeAllocators::new();
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU,
+                owner: USER,
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let [a, b] = ["/a", "/b"].map(|path| {
+        fs.open(
+            USER,
+            None,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap()
+    });
+    for (dir, path, child) in [(&a, "/a", "only-a"), (&b, "/b", "only-b")] {
+        assert_eq!(fs.handle_path(Caller::default(), dir, &fs).unwrap(), path);
+        fs.file_status(USER, Some(dir.anchor()), child, true)
+            .unwrap();
+    }
+    fs.mkdir(USER, Some(b.anchor()), "new", Mode::RWXU).unwrap();
+    fs.file_status(USER, Some(b.anchor()), "only-b", true)
+        .unwrap();
+    fs.file_status(USER, Some(a.anchor()), "only-a", true)
+        .unwrap();
+    fs.file_status(USER, None, "/b/new", true).unwrap();
+    assert_err!(
+        fs.file_status(USER, Some(a.anchor()), "new", true),
+        FileStatusError::PathError(PathError::NoSuchFileOrDirectory)
+    );
+    drop((a, b, fs));
+    server.lock().unwrap().assert_clean();
+}
+
+#[test]
+fn overlay_directory_tracking_reuses_walk_identity() {
+    use crate::fs::backend::{Backend as _, Resolution, ResolvedTarget};
+    use crate::fs::in_mem::InMem;
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    std::fs::create_dir(export.join("dir")).unwrap();
+    std::fs::write(export.join("dir/file"), b"data").unwrap();
+    std::fs::create_dir(export.join("empty")).unwrap();
+    let allocators = InodeAllocators::new();
+    let overlay = Overlay::<TestPlatform>::new(
+        connect_with(&server, allocators.next()).unwrap(),
+        InMem::<TestPlatform>::new(allocators.next()),
+        allocators.next(),
+    );
+    for flags in [OFlags::RDONLY, OFlags::PATH] {
+        let root = overlay.root(Caller::default()).unwrap();
+        let Resolution::Found(ResolvedTarget::Dir(dir)) = overlay
+            .resolve(Caller::default(), root, &["dir"], &|_| Ok(()))
+            .unwrap()
+        else {
+            panic!("expected a directory");
+        };
+        let before = server.lock().unwrap().count(Opcode::Getattr);
+        let handle = overlay.open_dir(dir, flags).unwrap();
+        assert_eq!(server.lock().unwrap().count(Opcode::Getattr), before);
+        drop(handle);
+    }
+    for name in ["missing", "dir", "empty"] {
+        let root = overlay.root(Caller::default()).unwrap();
+        let before = server.lock().unwrap().count(Opcode::Getattr);
+        let result = overlay.rmdir_at(root, name);
+        match name {
+            "missing" => assert_err!(
+                result,
+                RmdirError::PathError(PathError::NoSuchFileOrDirectory)
+            ),
+            "dir" => assert_err!(result, RmdirError::NotEmpty),
+            _ => result.unwrap(),
+        }
+        assert_eq!(server.lock().unwrap().count(Opcode::Getattr), before);
+    }
+    drop(overlay);
+    server.lock().unwrap().assert_clean();
+}
+
+#[test]
+fn overlay_held_directories_do_not_rewalk_ancestors() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    std::fs::create_dir(export.join("parent")).unwrap();
+    std::fs::create_dir(export.join("parent/child")).unwrap();
+    for path in ["parent", "parent/child"] {
+        std::fs::set_permissions(export.join(path), std::fs::Permissions::from_mode(0o777))
+            .unwrap();
+    }
+    std::fs::write(export.join("parent/child/lower"), b"lower").unwrap();
+    let allocators = InodeAllocators::new();
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU,
+                owner: USER,
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let held = [OFlags::RDONLY, OFlags::PATH].map(|flags| {
+        fs.open(
+            USER,
+            None,
+            "/parent/child",
+            flags | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap()
+    });
+    drop(
+        fs.open(
+            USER,
+            Some(held[0].anchor()),
+            "upper",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU,
+        )
+        .unwrap(),
+    );
+    server.lock().unwrap().config.failing_lookup = Some(("parent", EIO));
+    let mut names: Vec<_> = fs
+        .read_dir(Caller::default(), &held[0])
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, [".", "..", "lower", "upper"]);
+    for dir in &held {
+        assert_eq!(
+            fs.file_status(USER, Some(dir.anchor()), "upper", true)
+                .unwrap()
+                .file_type,
+            FileType::RegularFile
+        );
+    }
+    drop((held, fs));
+    server.lock().unwrap().assert_clean();
+}
+
+#[test]
+fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    let owner = std::fs::metadata(&export).unwrap();
+    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
+        std::eprintln!("skipping failed rmdir: host uid or gid does not fit a guest id");
+        return;
+    };
+    let user = UserInfo {
+        user: uid,
+        group: gid,
+    };
+    let file = || InitialNode::File {
+        mode: Mode::RWXU,
+        owner: user,
+        data: alloc::borrow::Cow::Borrowed(b""),
+    };
+    let allocators = InodeAllocators::new();
+    let upper = connect_with(&server, allocators.next()).unwrap();
+    let lower = InMem::<TestPlatform>::new_initialized(
+        [
+            (
+                "/d",
+                InitialNode::Directory {
+                    mode: Mode::RWXU,
+                    owner: user,
+                },
+            ),
+            ("/d/f", file()),
+            ("/d/g", file()),
+        ],
+        allocators.next(),
+    );
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let held = fs
+        .open(user, None, "/d", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.unlink(user, None, "/d/f").unwrap();
+    fs.unlink(user, None, "/d/g").unwrap();
+
+    // Clearing the two whiteouts removes one of them, then fails.
+    server.lock().unwrap().config.unlink_budget = Some(1);
+    assert_err!(fs.rmdir(user, None, "/d"), RmdirError::Io);
+    server.lock().unwrap().config.unlink_budget = None;
+
+    let names = |dir: &ResolverEntry<_>| {
+        let mut names: Vec<_> = fs
+            .read_dir(Caller::default(), dir)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        names
+    };
+    let held_names = names(&held);
+    let fresh = fs
+        .open(user, None, "/d", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    assert_eq!(held_names, names(&fresh));
+    drop((held, fresh, fs));
+    server.lock().unwrap().assert_clean();
 }
 
 /// Transfers take as many requests as the negotiated sizes need, and a short read at the end of the

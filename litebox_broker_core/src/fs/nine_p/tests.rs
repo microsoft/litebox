@@ -1416,6 +1416,72 @@ fn nine_p_removed_held_directory_has_no_name() {
 }
 
 #[test]
+fn overlay_fresh_directory_open_after_rename_uses_fresh_backing() {
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::InMem;
+    use crate::fs::overlay::Overlay;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let server = DiodServer::start();
+    std::fs::create_dir_all(server.export_path().join("old/sub")).unwrap();
+    std::fs::write(server.export_path().join("old/sub/file"), b"data").unwrap();
+    let owner = server.export_path().metadata().unwrap();
+    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
+        std::eprintln!("skipping overlay rename: host uid or gid does not fit a guest id");
+        return;
+    };
+    let user = UserInfo {
+        user: uid,
+        group: gid,
+    };
+    let allocators = InodeAllocators::new();
+    let upper = attach(server.connect(), &server, allocators.next());
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        InMem::<TestPlatform>::new(allocators.next()),
+        allocators.next(),
+    ));
+    let old = fs
+        .open(
+            user,
+            None,
+            "/old/sub",
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+    fs.rename(user, None, "/old", None, "/new").unwrap();
+    assert_eq!(
+        fs.handle_status(Caller::default(), &old).unwrap().file_type,
+        FileType::Directory
+    );
+    fs.file_status(user, Some(old.anchor()), "file", true)
+        .unwrap();
+    let fresh = fs
+        .open(
+            user,
+            None,
+            "/new/sub",
+            OFlags::PATH | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
+        .unwrap();
+    assert_eq!(
+        fs.handle_status(Caller::default(), &fresh)
+            .unwrap()
+            .file_type,
+        FileType::Directory
+    );
+    fs.file_status(user, Some(fresh.anchor()), "file", true)
+        .unwrap();
+    assert_eq!(
+        fs.handle_path(Caller::default(), &fresh, &fs).unwrap(),
+        "/new/sub"
+    );
+    drop((old, fresh, fs));
+}
+
+#[test]
 fn nine_p_held_directory_never_acts_on_a_replacement() {
     let server = DiodServer::start();
     let fs = connect_9p(&server);
