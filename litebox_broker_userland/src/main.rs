@@ -157,19 +157,24 @@ struct CliArgs {
     #[arg(long, value_name = "CIDR:PORT[-PORT]")]
     allow_udp_destination: Vec<AllowedDestination>,
     /// How guest sockets reach the network. `isolated` gives the guest a private network
-    /// (10.0.2.15, with the host at 10.0.2.1). `host` uses the addresses and TCP ports of the
-    /// broker's network namespace; it does not support UDP and needs a Linux host.
+    /// (10.0.2.15, with the host at 10.0.2.1). `host` uses the addresses and TCP and UDP ports of
+    /// the broker's network namespace; it needs a Linux host.
     ///
-    /// In host mode, guest listeners listen at their own ports on the host, and --allow-tcp-source
-    /// admits their host clients by the clients' own addresses. Host mode rejects --publish,
-    /// --publish-listener-ip, --allow-udp-source and --allow-udp-destination.
+    /// In host mode, each guest socket is a socket of the namespace, bound at the address and port
+    /// the guest asks for. A guest can bind only addresses the namespace owns, whatever
+    /// `ip_nonlocal_bind` says. When a wildcard listener closes, its port stays bound on every
+    /// address until the sockets it accepted in memory close. --allow-tcp-source admits clients of
+    /// guest listeners by their own addresses, and --allow-udp-source admits senders to guest UDP
+    /// sockets the same way. Host mode rejects --publish and --publish-listener-ip.
     ///
-    /// In host mode, a guest connection to one of this broker's guest listeners, at one of the
-    /// namespace's own addresses, stays in memory and needs no rule. Other destinations need a
-    /// rule from --allow-tcp-destination, or from --allow-host for its proxy. When a wildcard
-    /// listener closes, its port stays bound on every address until the sockets it accepted in
-    /// memory close. A guest can bind only addresses the namespace owns, whatever
-    /// `ip_nonlocal_bind` says.
+    /// In host mode, a guest connection to one of this broker's guest listeners at one of the
+    /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that
+    /// one of this broker's guest UDP sockets would receive. Other traffic needs a rule from
+    /// --allow-tcp-destination, --allow-udp-destination, or --allow-host (for its proxy), though a
+    /// UDP socket may always reply to a sender it admitted. Without a rule, traffic to one of the
+    /// namespace's own addresses fails as if nothing were bound there: a connection is refused,
+    /// and a datagram is dropped, which a UDP socket connected there sees as a connection-refused
+    /// error. Traffic to any other address is denied.
     #[arg(long, value_name = "MODE", default_value = "isolated", value_parser = network_parser())]
     network: SocketAddressing,
     /// Publish guest GUEST_PORT, TCP unless `/udp`, at HOST_IP:HOST_PORT (HOST_IP 0.0.0.0 by
@@ -188,7 +193,8 @@ struct CliArgs {
     #[arg(long, value_name = "CIDR", value_parser = parse_ipv4_cidr)]
     allow_tcp_source: Vec<Ipv4Cidr>,
     /// Admit senders to published UDP ports from CIDR, as the guest sees them (local ones as
-    /// 10.0.2.1); the guest may reply to them.
+    /// 10.0.2.1). With --network host, admit senders to guest UDP sockets from CIDR, by the
+    /// senders' own addresses. Either way, the guest may reply to them.
     #[arg(long, value_name = "CIDR", value_parser = parse_ipv4_cidr)]
     allow_udp_source: Vec<Ipv4Cidr>,
     /// Allow using unstable options.
@@ -343,17 +349,6 @@ fn build_broker(
         builder = builder.with_vsock_provider(vsock.provider());
     }
     Ok((builder.build()?, vsock))
-}
-
-/// Checks that `args` permit no UDP destinations with `--network host`, which does not support
-/// UDP. The socket provider rejects the publishing arguments that host addressing cannot honor,
-/// but UDP destinations are policy, which the provider never sees, so they are checked here.
-#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-fn check_network_arguments(args: &CliArgs) -> Result<(), &'static str> {
-    if args.network == SocketAddressing::Host && !args.allow_udp_destination.is_empty() {
-        return Err("--network host takes no --allow-udp-destination");
-    }
-    Ok(())
 }
 
 /// Parses `--network` as a [`SocketAddressing`]: `isolated` or `host`.
@@ -860,23 +855,6 @@ mod cli_tests {
             error.kind(),
             clap::error::ErrorKind::MissingRequiredArgument
         );
-    }
-
-    #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-    #[test]
-    fn host_networking_admits_tcp_sources_but_no_udp_destinations() {
-        let parse = |extra: &[&str]| {
-            let args = ["litebox-broker-userland", "--network", "host"]
-                .iter()
-                .chain(extra)
-                .chain(&["--runner", "runner", "guest"]);
-            CliArgs::try_parse_from(args).unwrap()
-        };
-        let args = parse(&["--allow-tcp-source", "10.0.0.0/8"]);
-        assert_eq!(args.network, SocketAddressing::Host);
-        assert_eq!(check_network_arguments(&args), Ok(()));
-        let udp_destination = parse(&["--allow-udp-destination", "10.0.0.0/8:53"]);
-        assert!(check_network_arguments(&udp_destination).is_err());
     }
 
     /// Builds the process's only broker core: nextest runs each test in its own process.

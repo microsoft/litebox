@@ -2562,7 +2562,11 @@ mod tests {
             data: &dyn WriteBuffer,
             _flags: SendFlags,
             _destination: Option<SocketAddrV4>,
+            egress: litebox_broker_core::socket::SocketEgressVerdict,
         ) -> litebox_broker_core::Result<SocketOutcome<usize>> {
+            if egress == litebox_broker_core::socket::SocketEgressVerdict::ServedOnly {
+                return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+            }
             data.copy_to_slice_at(0, &mut vec![0; data.len()])?;
             Ok(SocketOutcome::Completed(data.len()))
         }
@@ -2600,11 +2604,14 @@ mod tests {
             Ok(SocketOutcome::Completed(()))
         }
 
-        fn set_tcp_option(&self, _value: SocketOptionValue) -> litebox_broker_core::Result<()> {
+        fn set_transport_option(
+            &self,
+            _value: SocketOptionValue,
+        ) -> litebox_broker_core::Result<()> {
             Ok(())
         }
 
-        fn get_tcp_option(
+        fn get_transport_option(
             &self,
             name: SocketOptionName,
         ) -> litebox_broker_core::Result<SocketOptionValue> {

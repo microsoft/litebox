@@ -516,9 +516,12 @@ pub struct PlatformDatagramReceive {
     pub datagram_length: usize,
     /// Normalized guest-visible source address of the datagram.
     ///
-    /// This must be unchanged by [`normalize_socket_destination`]. Platforms
-    /// must return a guest sender's stable guest-namespace endpoint and never
-    /// expose host-socket endpoints.
+    /// This must be unchanged by the provider's
+    /// [`SocketAddressing::normalize_destination`]. With
+    /// [`SocketAddressing::Isolated`], platforms must return a guest sender's
+    /// stable guest-namespace endpoint and never expose host-socket
+    /// endpoints. With [`SocketAddressing::Host`], it is the sender's own
+    /// host address.
     pub source_address: SocketAddrV4,
 }
 
@@ -535,18 +538,17 @@ pub enum SocketAddressing {
     /// host sockets or a network device.
     #[default]
     Isolated,
-    /// Each guest TCP socket is a host socket at its own host address and
-    /// port, as when the broker runs in a network namespace of the guest's
-    /// own. The platform binds a socket at the address the guest names,
-    /// choosing the port for port 0, and binds an unbound stream as it
-    /// connects. It reports the addresses the host assigns; core reserves no
-    /// ports. A connection to a listener of the provider's own sockets may
-    /// stay within the provider; any other destination is reached only as
-    /// destination policy permits, as [`SocketEgressVerdict`] describes.
-    ///
-    /// Core supports only TCP with this mode: it fails the creation of any
-    /// other socket with [`BrokerError::UnsupportedOperation`] without calling
-    /// [`SocketProvider::create`].
+    /// Each guest TCP or UDP socket is a host socket at its own host address
+    /// and port, as when the broker runs in a network namespace of the
+    /// guest's own. The platform binds a socket at the address the guest
+    /// names, choosing the port for port 0, and binds an unbound stream as it
+    /// connects. Core binds an unbound datagram socket at the wildcard
+    /// address and port 0 before its first connect or send. The platform
+    /// reports the addresses the host assigns; core reserves no ports. A
+    /// connection to one of the provider's own listeners, or a datagram that
+    /// one of the provider's own sockets would receive, may stay within the
+    /// provider. Any other destination is reached only as destination policy
+    /// permits, as [`SocketEgressVerdict`] describes.
     Host,
 }
 
@@ -571,10 +573,22 @@ impl SocketAddressing {
         }
         Ok(requested)
     }
+
+    /// Returns whether a socket may have local IP `ip`. With
+    /// [`Self::Isolated`], that is the unspecified address, loopback, or
+    /// [`GUEST_IPV4_ADDRESS`]. With [`Self::Host`], where the host's own
+    /// addresses are the guest's, it is any unicast or unspecified address:
+    /// not multicast or the limited broadcast address.
+    fn allows_local_ip(self, ip: Ipv4Addr) -> bool {
+        match self {
+            Self::Isolated => ip.is_unspecified() || is_concrete_internal_address(ip),
+            Self::Host => !(ip.is_multicast() || ip.is_broadcast()),
+        }
+    }
 }
 
-/// Destination policy's verdict on what a [`PlatformSocket::connect`] may
-/// reach.
+/// Destination policy's verdict on what a [`PlatformSocket::connect`] or a
+/// [`PlatformSocket::send_to`] may reach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketEgressVerdict {
     /// Policy permits the destination, which the provider reaches as its
@@ -582,17 +596,53 @@ pub enum SocketEgressVerdict {
     /// [`SocketAddressing::Isolated`] connect, having checked its destination
     /// itself.
     Permitted,
-    /// With [`SocketAddressing::Host`], policy permits the destination only
-    /// if a listener of the provider's own sockets serves it, so the provider
-    /// must not connect to it from the host. It checks for such a listener in
-    /// the same step as the connect, so that the listener cannot close in
-    /// between, and connects to one within the provider. Without one, if the
-    /// destination is one of the host's own addresses, the provider fails the
-    /// connect as a host refuses it, with [`SocketConnectionStatus::Failed`]
-    /// and [`SocketError::ConnectionRefused`], even if another host process
-    /// listens there. Otherwise policy denies it, with
-    /// [`PlatformConnectError::Rejected`] and [`SocketError::PolicyDenied`],
-    /// which leaves the socket as it was, as a destination core denies does.
+    /// Policy permits the destination only if the provider's own sockets
+    /// serve it; the provider must not reach it through the host otherwise.
+    /// The provider checks this in the same step as the connect or send, so
+    /// that what serves the destination cannot go away in between.
+    ///
+    /// With [`SocketAddressing::Isolated`], core passes this verdict only for
+    /// datagrams. The only destinations served are senders that the socket
+    /// received datagrams from, which it may reply to. A send anywhere else
+    /// fails with [`SocketError::PolicyDenied`].
+    ///
+    /// With [`SocketAddressing::Host`], these serve a destination:
+    ///
+    /// - For a stream, one of the provider's own listeners. The connection
+    ///   stays within the provider.
+    /// - For a datagram, one of the provider's own sockets that would receive
+    ///   it. The datagram stays within the provider, even if a native socket
+    ///   shares the address, and the provider picks which of its sockets
+    ///   receives it.
+    /// - For a datagram, a host sender that the provider's source policy
+    ///   admitted and that the socket received datagrams from. The socket may
+    ///   reply to it through the host. Datagrams received within the provider
+    ///   do not count.
+    ///
+    /// In either mode, a provider may remember only a bounded number of
+    /// senders, and a sender it has forgotten no longer serves.
+    ///
+    /// With [`SocketAddressing::Host`], if nothing serves the destination:
+    ///
+    /// - At one of the host's own addresses, the provider acts as if nothing
+    ///   were there, even if another host process is. A stream's connect fails
+    ///   with [`SocketConnectionStatus::Failed`] and
+    ///   [`SocketError::ConnectionRefused`]. A datagram socket's connect
+    ///   succeeds. Each datagram to the destination is dropped but reported
+    ///   sent, and a socket connected to the destination gets
+    ///   [`SocketError::ConnectionRefused`] as a pending error, as a host's
+    ///   ICMP port unreachable would cause.
+    /// - Anywhere else, policy denies it: the operation fails with
+    ///   [`PlatformConnectError::Rejected`] or [`SocketOutcome::Failed`] and
+    ///   [`SocketError::PolicyDenied`], and the socket stays as it was. One
+    ///   exception: a datagram socket that was unbound keeps the bind that
+    ///   core made for the connect or send, as a host keeps the port it binds
+    ///   a socket to for a send (Linux's autobind).
+    ///
+    /// For a connected datagram socket, the provider may decide once, when
+    /// the socket connects, whether its peer is one of the host's own
+    /// addresses. A send without a destination also keeps whether the
+    /// connect could reach the peer through the host.
     ServedOnly,
 }
 
@@ -684,7 +734,7 @@ pub trait PlatformSocket: Send + Sync {
     /// socket receives [`SocketBindRequest::Isolated`], a broker-reserved,
     /// guest-visible address with a nonzero port, and must echo it unchanged.
     /// A UDP bind may be entirely logical and need not allocate a host socket.
-    /// With [`SocketAddressing::Host`], a TCP socket receives
+    /// With [`SocketAddressing::Host`], a TCP or UDP socket receives
     /// [`SocketBindRequest::Host`] and binds a platform socket to the
     /// requested address, returning the address the platform assigned: the
     /// requested IP and port, or a port the platform chose for port 0. A
@@ -695,13 +745,16 @@ pub trait PlatformSocket: Send + Sync {
     /// Returns the address this socket is bound to, or `None` while it is
     /// unbound.
     ///
-    /// Core calls this only with [`SocketAddressing::Host`], once a connect
-    /// of an unbound stream returns `Connecting` or `Connected`, to learn the
-    /// address the platform bound, which must have a nonzero port and a
-    /// unicast IP, or the unspecified IP that some hosts report until the
-    /// connection completes (see [`PlatformSocket::status`]). A connection
-    /// that has already ended may have released it, as a host socket's does,
-    /// leaving `None`.
+    /// Core calls this only with [`SocketAddressing::Host`], in two cases:
+    ///
+    /// - After a connect of an unbound stream returns `Connecting` or
+    ///   `Connected`, to learn the address the platform bound. It must have a
+    ///   nonzero port and a unicast IP, or the unspecified IP that some hosts
+    ///   report until the connection completes (see
+    ///   [`PlatformSocket::status`]). A connection that has already ended may
+    ///   have released the address, as a host socket's does, leaving `None`.
+    /// - After a datagram socket connects, to learn its address: the same
+    ///   port, with the source IP that the platform's connect fixed, if any.
     fn local_address(&self) -> Result<Option<SocketAddrV4>> {
         Err(BrokerError::UnsupportedOperation)
     }
@@ -756,7 +809,11 @@ pub trait PlatformSocket: Send + Sync {
     /// [`SocketEgressVerdict`] describes. With [`SocketAddressing::Host`], an
     /// attempt on an unbound stream binds it as a host socket's connect does,
     /// at an address the platform chooses (see [`Self::local_address`]); an
-    /// attempt that starts no connection leaves it unbound.
+    /// attempt that starts no connection leaves it unbound. A datagram
+    /// socket's connect is denied only where a datagram to the destination
+    /// would be. A later send that omits its destination follows the
+    /// connect's verdict; one that names its destination, even the peer,
+    /// follows its own.
     fn connect(
         &self,
         address: SocketAddrV4,
@@ -778,16 +835,25 @@ pub trait PlatformSocket: Send + Sync {
     /// A destination is required for an unconnected socket and omitted to use
     /// the socket's connected peer. An explicit destination is normalized but
     /// remains guest-visible; the provider must validate it with
-    /// [`normalize_socket_destination`] before choosing a host-socket target.
-    /// A temporarily full socket returns [`BrokerError::WouldBlock`], and a
-    /// socket shut down for writing fails with `Shutdown`. Partial successful
-    /// sends are invalid. Resource failures are broker errors rather than
-    /// ordinary socket failures.
+    /// [`SocketAddressing::normalize_destination`] before choosing a
+    /// host-socket target. A temporarily full socket returns
+    /// [`BrokerError::WouldBlock`], and a socket shut down for writing fails
+    /// with `Shutdown`. Partial successful sends are invalid. Resource
+    /// failures are broker errors rather than ordinary socket failures.
+    ///
+    /// `egress` is what destination policy lets a datagram to `destination`
+    /// reach, as [`SocketEgressVerdict`] describes. A send without
+    /// `destination`, to the connected peer, always has
+    /// [`SocketEgressVerdict::Permitted`]: policy judged the peer when the
+    /// socket connected, and the provider keeps applying the verdict that
+    /// connect received. An explicit `destination` has its own verdict, even if
+    /// it is the connected peer.
     fn send_to(
         &self,
         data: &dyn WriteBuffer,
         flags: SendFlags,
         destination: Option<SocketAddrV4>,
+        egress: SocketEgressVerdict,
     ) -> Result<SocketOutcome<usize>>;
 
     /// Receives bytes into the start of `output` (see [`crate::transfer`])
@@ -851,17 +917,17 @@ pub trait PlatformSocket: Send + Sync {
     /// shutdown.
     fn shutdown(&self, mode: ShutdownMode) -> Result<SocketOutcome<()>>;
 
-    /// Sets a TCP socket's [`SocketOptionValue::NoDelay`] or
-    /// [`SocketOptionValue::KeepAlive`], which the transport implements, and,
-    /// with [`SocketAddressing::Host`], its
+    /// Sets an option that the transport implements: a TCP socket's
+    /// [`SocketOptionValue::NoDelay`] or [`SocketOptionValue::KeepAlive`],
+    /// and, with [`SocketAddressing::Host`], a TCP or UDP socket's
     /// [`SocketOptionValue::ReuseAddress`], which governs whether its host
     /// socket may share its address.
     ///
     /// A socket accepted from a listener starts with the listener's values.
-    fn set_tcp_option(&self, value: SocketOptionValue) -> Result<()>;
+    fn set_transport_option(&self, value: SocketOptionValue) -> Result<()>;
 
-    /// Reads a TCP socket's option that [`Self::set_tcp_option`] sets.
-    fn get_tcp_option(&self, name: SocketOptionName) -> Result<SocketOptionValue>;
+    /// Reads an option that [`Self::set_transport_option`] sets.
+    fn get_transport_option(&self, name: SocketOptionName) -> Result<SocketOptionValue>;
 
     /// Returns platform-observed socket state and consumes at most one pending
     /// error.
@@ -891,18 +957,6 @@ pub trait PlatformSocket: Send + Sync {
     /// change. Reading it must not require access to a host resource that
     /// retirement may already have removed.
     fn readiness(&self) -> ReadinessFlags;
-
-    /// Sends to `destination`, which policy denies, as [`Self::send_to`] does, if this socket may
-    /// reply to it anyway, as to a sender of a published port's datagrams, and fails with
-    /// `PolicyDenied` otherwise. The check and the send are one step.
-    fn send_reply_to(
-        &self,
-        _data: &dyn WriteBuffer,
-        _flags: SendFlags,
-        _destination: SocketAddrV4,
-    ) -> Result<SocketOutcome<usize>> {
-        Ok(SocketOutcome::Failed(SocketError::PolicyDenied))
-    }
 }
 
 /// Provider for broker configurations that deliberately disable sockets.
@@ -924,20 +978,13 @@ impl SocketProvider for UnsupportedSocketProvider {
 /// Creates a broker-owned socket.
 ///
 /// The socket starts with the status flags `request.flags`, which must be
-/// within [`FileOpenFlags::STATUS`]. With [`SocketAddressing::Host`], only a
-/// TCP socket can be created; any other fails with
-/// [`BrokerError::UnsupportedOperation`].
+/// within [`FileOpenFlags::STATUS`].
 pub fn create(
     process: &BrokerProcess,
     request: CreateSocketRequest,
     readiness_sink: Arc<dyn ReadinessSink>,
 ) -> Result<ObjectHandle> {
     let status = StatusFlags::new(request.flags)?;
-    // XXX: Support UDP with host addressing. Core's datagram paths still
-    // assume isolated addressing for policy, source validation, and replies.
-    if process.core.socket_addressing == SocketAddressing::Host && !is_tcp(request) {
-        return Err(BrokerError::UnsupportedOperation);
-    }
     let rights = process
         .core
         .policy
@@ -969,6 +1016,7 @@ pub fn create(
         port_binding: Mutex::new(None),
         guest_source_lease: Mutex::new(None),
         error_queries: Mutex::new(()),
+        datagram_connects: Mutex::new(()),
         account,
         addressing: process.core.socket_addressing,
     });
@@ -996,7 +1044,10 @@ pub fn create(
 /// [`PlatformConnectError::Rejected`]) leaves the stream's connection state
 /// unchanged and keeps an existing bind, including one core made for the
 /// attempt. UDP connects complete synchronously, and a failed attempt
-/// preserves the previous peer.
+/// preserves the previous peer. Once a UDP connect reaches the platform,
+/// [`check_connect`], [`get_name`], [`send_to`] and [`shutdown`] wait for it
+/// to finish before they read whether the socket is connected, or its peer or
+/// local address.
 pub fn connect(
     process: &BrokerProcess,
     handle: ObjectHandle,
@@ -1096,7 +1147,7 @@ pub fn check_connect(
     let object = process.authorized_object(handle, ObjectRights::WRITE)?;
     let result = if read_socket(&object, |socket| is_udp(socket.create_request))? {
         refresh(&object, true);
-        read_socket(&object, |socket| match socket.view() {
+        read_socket_after_connect(&object, |socket| match socket.view() {
             SocketConnectionStatus::Failed(error) => SocketOutcome::Failed(error),
             SocketConnectionStatus::Connected => {
                 SocketOutcome::Completed(SocketConnectionStatus::Connected)
@@ -1137,9 +1188,8 @@ pub fn get_name(
 ) -> Result<Option<SocketAddrV4>> {
     let object = process
         .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    read_socket(&object, |_| ())?;
     refresh(&object, !peer);
-    let address = read_socket(&object, |socket| {
+    let address = read_socket_after_connect(&object, |socket| {
         if peer {
             socket
                 .peer_address
@@ -1196,8 +1246,8 @@ fn transport_connect(
     let host_addressing = addressing == SocketAddressing::Host;
     // Destination denial is an operation-level socket failure. Failures while
     // evaluating policy remain broker errors. With host addressing, a
-    // destination the rules deny may still be one of the provider's own
-    // listeners, which the provider decides as it connects.
+    // destination the rules deny may still be served by the provider's own
+    // sockets, which the provider decides as it connects.
     let egress = if host_addressing {
         match process.core.policy.authorize_socket_connect_by_rules(
             process.caller_credential,
@@ -1337,7 +1387,8 @@ fn transport_connect(
             // a unicast IP, or an unspecified one that `stream_status` refines
             // once the platform reports it.
             Ok(Some(local_address))
-                if local_address.port() != 0 && is_host_endpoint_ip(*local_address.ip()) =>
+                if local_address.port() != 0
+                    && SocketAddressing::Host.allows_local_ip(*local_address.ip()) =>
             {
                 attach_binding(object, local_address, None)?;
             }
@@ -1529,7 +1580,7 @@ fn transport_listen(
 ///
 /// The accepted socket starts with the status flags `flags`, which must be
 /// within [`FileOpenFlags::STATUS`], and default options other than those
-/// [`PlatformSocket::set_tcp_option`] sets. When no connection is pending,
+/// [`PlatformSocket::set_transport_option`] sets. When no connection is pending,
 /// fails with [`BrokerError::WouldBlock`], or with
 /// [`BrokerError::NonBlockingWouldBlock`] if the listener is non-blocking.
 pub fn accept(
@@ -1599,7 +1650,7 @@ pub fn accept(
         // only at its own IP unless it listens on the wildcard address.
         SocketAddressing::Host => listener_address.is_some_and(|listener| {
             !local_address.ip().is_unspecified()
-                && is_host_endpoint_ip(*local_address.ip())
+                && SocketAddressing::Host.allows_local_ip(*local_address.ip())
                 && local_address.port() == listener.port()
                 && (listener.ip().is_unspecified() || listener.ip() == local_address.ip())
         }),
@@ -1617,6 +1668,7 @@ pub fn accept(
         port_binding: Mutex::new(None),
         guest_source_lease: Mutex::new(Some(guest_source_lease)),
         error_queries: Mutex::new(()),
+        datagram_connects: Mutex::new(()),
         account: Arc::clone(&listener_resource.account),
         addressing: listener_resource.addressing,
     });
@@ -1767,11 +1819,17 @@ fn send_datagram(
     if !read_socket(object, |socket| is_udp(socket.create_request))? {
         return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
     }
+    let resource = read_socket(object, SocketObject::resource)?;
+    let datagram_connects = resource.datagram_connects.lock();
+    // Another operation may have queued an error while this waited for a
+    // connect. No connect finishes between claiming the error and reading
+    // the socket's state.
     if let Some(error) = take_pending_error(object, false) {
         return Ok(SocketOutcome::Failed(error));
     }
     let (write_shutdown, view) =
         read_socket(object, |socket| (socket.write_shutdown, socket.view()))?;
+    drop(datagram_connects);
     if write_shutdown {
         return Ok(SocketOutcome::Failed(SocketError::Shutdown));
     }
@@ -1817,26 +1875,41 @@ fn transport_send_to(
 ) -> Result<SocketOutcome<usize>> {
     let length = data.len();
     let create_request = read_socket(object, |socket| socket.create_request)?;
+    let addressing = process.core.socket_addressing;
+    let host_addressing = addressing == SocketAddressing::Host;
     let destination = match destination {
         Some(destination) if destination.port() == 0 => {
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         }
-        Some(destination) => match normalize_socket_destination(destination) {
+        Some(destination) => match addressing.normalize_destination(destination) {
             Ok(destination) => Some(destination),
             Err(error) => return Ok(SocketOutcome::Failed(error)),
         },
         None => None,
     };
-    // A destination that policy denies may still take a reply, which the platform checks.
-    let mut reply = false;
+    // A destination that policy denies may still be served, which the
+    // platform checks as it sends: with isolated addressing, by a reply to
+    // one of the socket's senders; with host addressing, also by a socket of
+    // the provider's own.
+    let mut egress = SocketEgressVerdict::Permitted;
     if let Some(destination) = destination {
-        match process.core.policy.authorize_socket_connect(
-            process.caller_credential,
-            create_request.protocol,
-            destination,
-        ) {
+        let policy = &process.core.policy;
+        let authorized = if host_addressing {
+            policy.authorize_socket_connect_by_rules(
+                process.caller_credential,
+                create_request.protocol,
+                destination,
+            )
+        } else {
+            policy.authorize_socket_connect(
+                process.caller_credential,
+                create_request.protocol,
+                destination,
+            )
+        };
+        match authorized {
             Ok(()) => {}
-            Err(BrokerError::PolicyDenied) => reply = true,
+            Err(BrokerError::PolicyDenied) => egress = SocketEgressVerdict::ServedOnly,
             Err(error) => return Err(error),
         }
     }
@@ -1855,7 +1928,7 @@ fn transport_send_to(
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
         }
         let needs_bind = socket.local_address.is_none();
-        if needs_bind && reply {
+        if needs_bind && !host_addressing && egress == SocketEgressVerdict::ServedOnly {
             // An unbound socket has received nothing to reply to.
             return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
         }
@@ -1891,19 +1964,20 @@ fn transport_send_to(
             }
         }
     }
-    if destination.is_some_and(|destination| {
-        resource
-            .source_address_for_destination(destination)
-            .is_none()
-    }) {
+    // With host addressing, the host chooses the source.
+    if !host_addressing
+        && destination.is_some_and(|destination| {
+            resource
+                .source_address_for_destination(destination)
+                .is_none()
+        })
+    {
         return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
     }
-    let platform = &resource.platform_socket;
-    let outcome = match destination {
-        Some(destination) if reply => platform.send_reply_to(data, flags, destination),
-        _ => platform.send_to(data, flags, destination),
-    }
-    .map_err(|error| would_block_error(error, nonblocking))?;
+    let outcome = resource
+        .platform_socket
+        .send_to(data, flags, destination, egress)
+        .map_err(|error| would_block_error(error, nonblocking))?;
     if let SocketOutcome::Completed(sent) = outcome
         && sent != length
     {
@@ -2114,7 +2188,8 @@ fn transport_receive_from(
     if let SocketOutcome::Completed(received) = &outcome
         && (received.received != received.datagram_length.min(length)
             || received.datagram_length > MAX_UDP_DATAGRAM_SIZE as usize
-            || normalize_socket_destination(received.source_address) != Ok(received.source_address))
+            || (state.resource.addressing).normalize_destination(received.source_address)
+                != Ok(received.source_address))
     {
         return Err(BrokerError::Internal);
     }
@@ -2124,9 +2199,9 @@ fn transport_receive_from(
 /// Sets one option of a broker-owned socket.
 ///
 /// The transport implements a TCP socket's `NoDelay` and `KeepAlive`, and with
-/// [`SocketAddressing::Host`] its `ReuseAddress`; the broker stores the other
-/// options, and fails with `UnsupportedOperation` for `NoDelay` on a datagram
-/// socket.
+/// [`SocketAddressing::Host`] a TCP or UDP socket's `ReuseAddress`; the broker
+/// stores the other options, and fails with `UnsupportedOperation` for
+/// `NoDelay` on a datagram socket.
 pub fn set_option(
     process: &BrokerProcess,
     handle: ObjectHandle,
@@ -2137,7 +2212,7 @@ pub fn set_option(
     let ObjectEntry::Socket(socket) = &mut *object else {
         return Err(BrokerError::InvalidRights);
     };
-    if !is_tcp_option(socket, value.name()) {
+    if !transport_implements_option(socket, value.name()) {
         return socket.options.set(value);
     }
     if socket.resource_retired {
@@ -2145,7 +2220,7 @@ pub fn set_option(
     }
     let resource = Arc::clone(&socket.resource);
     drop(object);
-    resource.platform_socket.set_tcp_option(value)
+    resource.platform_socket.set_transport_option(value)
 }
 
 /// Returns one option of a broker-owned socket.
@@ -2160,7 +2235,7 @@ pub fn get_option(
     let ObjectEntry::Socket(socket) = &*object else {
         return Err(BrokerError::InvalidRights);
     };
-    if !is_tcp_option(socket, name) {
+    if !transport_implements_option(socket, name) {
         return socket.options.get(name);
     }
     if socket.resource_retired {
@@ -2168,7 +2243,7 @@ pub fn get_option(
     }
     let resource = Arc::clone(&socket.resource);
     drop(object);
-    let value = resource.platform_socket.get_tcp_option(name)?;
+    let value = resource.platform_socket.get_transport_option(name)?;
     if value.name() != name {
         return Err(BrokerError::Internal);
     }
@@ -2176,13 +2251,15 @@ pub fn get_option(
 }
 
 /// Returns whether the transport of `socket` implements the option `name`.
-fn is_tcp_option(socket: &SocketObject, name: SocketOptionName) -> bool {
-    is_tcp(socket.create_request)
-        && match name {
-            SocketOptionName::NoDelay | SocketOptionName::KeepAlive => true,
-            SocketOptionName::ReuseAddress => socket.resource.addressing == SocketAddressing::Host,
-            _ => false,
+fn transport_implements_option(socket: &SocketObject, name: SocketOptionName) -> bool {
+    match name {
+        SocketOptionName::NoDelay | SocketOptionName::KeepAlive => is_tcp(socket.create_request),
+        SocketOptionName::ReuseAddress => {
+            socket.resource.addressing == SocketAddressing::Host
+                && (is_tcp(socket.create_request) || is_udp(socket.create_request))
         }
+        _ => false,
+    }
 }
 
 /// Returns `error`, reporting [`BrokerError::WouldBlock`] as
@@ -2276,6 +2353,10 @@ fn shutdown_datagram(
     object: &RwLock<ObjectEntry>,
     mode: ShutdownMode,
 ) -> Result<SocketOutcome<()>> {
+    // A connect cannot finish between reading the socket's state and
+    // recording the shutdown, so the result matches the recorded state.
+    let resource = read_socket(object, SocketObject::resource)?;
+    let _datagram_connects = resource.datagram_connects.lock();
     let view = read_socket(object, SocketObject::view)?;
     let outcome = transport_shutdown(object, mode)?;
     let SocketOutcome::Completed(()) = outcome else {
@@ -2469,12 +2550,8 @@ fn stream_status(
     }
     match (socket.local_address, platform_status.local_address) {
         (Some(broker_local_address), Some(observed)) => {
-            // With host addressing, the host's own addresses are the guest's.
-            let valid_ip = match resource.addressing {
-                SocketAddressing::Isolated => is_internal_socket_address(observed),
-                SocketAddressing::Host => is_host_endpoint_ip(*observed.ip()),
-            };
-            let invalid_local_address = observed.port() != broker_local_address.port() || !valid_ip;
+            let invalid_local_address = observed.port() != broker_local_address.port()
+                || !resource.addressing.allows_local_ip(*observed.ip());
             if invalid_local_address {
                 socket.listening = false;
                 socket.connection_status = SocketConnectionStatus::Failed(SocketError::Other);
@@ -2541,7 +2618,6 @@ fn datagram_status(
         configuration_in_flight,
         datagram_connect_generation,
         resource_retired,
-        wildcard_binding,
     ) = {
         let object = object.read();
         let ObjectEntry::Socket(socket) = &*object else {
@@ -2554,7 +2630,6 @@ fn datagram_status(
             socket.configuration_in_flight,
             socket.datagram_connect_generation,
             socket.resource_retired,
-            socket.resource.port_binding_is_wildcard(),
         )
     };
     if resource_retired || (configuration_in_flight && !queue_errors) {
@@ -2647,7 +2722,8 @@ fn datagram_status(
         let invalid_local_address = match (socket.local_address, platform_status.local_address) {
             (None, Some(_)) => true,
             (Some(broker_address), Some(observed)) => {
-                broker_address.port() != observed.port() || !is_internal_socket_address(observed)
+                broker_address.port() != observed.port()
+                    || !resource.addressing.allows_local_ip(*observed.ip())
             }
             _ => false,
         };
@@ -2687,9 +2763,10 @@ fn datagram_status(
                 pending_error.is_some(),
             ));
         }
+        // A connect may have bound the socket since the query started.
         let local_address_refinement = match (socket.local_address, platform_status.local_address) {
             (Some(broker_address), Some(observed))
-                if wildcard_binding || broker_address.ip().is_unspecified() =>
+                if resource.port_binding_is_wildcard() || broker_address.ip().is_unspecified() =>
             {
                 Some(observed)
             }
@@ -2746,6 +2823,18 @@ fn read_socket<T>(object: &RwLock<ObjectEntry>, f: impl FnOnce(&SocketObject) ->
         return Err(BrokerError::InvalidRights);
     };
     Ok(f(socket))
+}
+
+/// Returns `f` applied to the socket `object` once any datagram connect that
+/// has reached the platform has finished, since the platform may already be
+/// using the new peer. The caller must hold none of the socket's locks.
+fn read_socket_after_connect<T>(
+    object: &RwLock<ObjectEntry>,
+    f: impl FnOnce(&SocketObject) -> T,
+) -> Result<T> {
+    let resource = read_socket(object, SocketObject::resource)?;
+    let _datagram_connects = resource.datagram_connects.lock();
+    read_socket(object, f)
 }
 
 /// Returns `f` applied to the socket `object`, which it may change.
@@ -2913,7 +3002,7 @@ fn host_bind(
     resource: &SocketResource,
     requested_address: SocketAddrV4,
 ) -> Result<ReserveAndBindOutcome> {
-    if !is_host_endpoint_ip(*requested_address.ip()) {
+    if !SocketAddressing::Host.allows_local_ip(*requested_address.ip()) {
         return Ok(ReserveAndBindOutcome::Failed(
             SocketError::AddressNotAvailable,
         ));
@@ -2936,13 +3025,6 @@ fn host_bind(
         SocketOutcome::Completed(_) => Ok(ReserveAndBindOutcome::Retired(None)),
         SocketOutcome::Failed(error) => Ok(ReserveAndBindOutcome::Failed(error)),
     }
-}
-
-/// Returns whether a [`SocketAddressing::Host`] TCP socket may have local IP
-/// `ip`: a unicast or unspecified address, not multicast or the limited
-/// broadcast address.
-fn is_host_endpoint_ip(ip: Ipv4Addr) -> bool {
-    !(ip.is_multicast() || ip.is_broadcast())
 }
 
 fn retire_before_releasing_binding(
@@ -2983,7 +3065,7 @@ fn transport_connect_datagram(
             match reserve_and_bind(process, create_request, &resource, DEFAULT_LOCAL_ADDRESS) {
                 Ok(binding) => binding,
                 Err(error) => {
-                    finish_datagram_connect(object, previous_status, None);
+                    finish_datagram_connect(object, previous_status);
                     return Err(error);
                 }
             };
@@ -2992,7 +3074,7 @@ fn transport_connect_datagram(
                 attach_datagram_binding(object, local_address, port_binding)?;
             }
             ReserveAndBindOutcome::Failed(error) => {
-                finish_datagram_connect(object, previous_status, None);
+                finish_datagram_connect(object, previous_status);
                 return Ok(SocketOutcome::Failed(error));
             }
             ReserveAndBindOutcome::Retired(port_binding) => {
@@ -3002,20 +3084,39 @@ fn transport_connect_datagram(
             }
         }
     }
-    if resource
-        .source_address_for_destination(destination)
-        .is_none()
-    {
-        finish_datagram_connect(object, previous_status, None);
-        return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
-    }
+    // With host addressing, the host chooses the source.
+    let selected_source = match process.core.socket_addressing {
+        SocketAddressing::Isolated => {
+            let Some(source) = resource.source_address_for_destination(destination) else {
+                finish_datagram_connect(object, previous_status);
+                return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
+            };
+            Some(source)
+        }
+        SocketAddressing::Host => None,
+    };
+    let _datagram_connect = resource.datagram_connects.lock();
     match resource.platform_socket.connect(destination, None, egress) {
         Ok(SocketConnectionStatus::Connected) => {
-            finish_datagram_connect(object, SocketConnectionStatus::Connected, Some(destination));
+            let source = match process.core.socket_addressing {
+                SocketAddressing::Isolated => selected_source,
+                SocketAddressing::Host => match resource.platform_socket.local_address() {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        finish_retired_datagram_connect(object);
+                        resource.retire();
+                        return Err(error);
+                    }
+                },
+            };
+            if !set_datagram_peer(object, destination, source) {
+                resource.retire();
+                return Err(BrokerError::Internal);
+            }
             Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
         }
         Ok(SocketConnectionStatus::Failed(error)) | Err(PlatformConnectError::Rejected(error)) => {
-            finish_datagram_connect(object, previous_status, None);
+            finish_datagram_connect(object, previous_status);
             Ok(SocketOutcome::Failed(error))
         }
         Ok(_) => {
@@ -3024,7 +3125,7 @@ fn transport_connect_datagram(
             Err(BrokerError::Internal)
         }
         Err(PlatformConnectError::PeerUnchanged(error)) => {
-            finish_datagram_connect(object, previous_status, None);
+            finish_datagram_connect(object, previous_status);
             Err(error)
         }
         Err(PlatformConnectError::PeerIndeterminate(error)) => {
@@ -3066,22 +3167,69 @@ fn attach_datagram_binding(
     Ok(())
 }
 
-fn finish_datagram_connect(
+/// Sets the socket's peer to `peer`, finishing a datagram connect that the
+/// platform completed.
+///
+/// `source` is the socket's local address for the peer, if known. With
+/// [`SocketAddressing::Isolated`], it is the source that the socket's binding
+/// selects for the peer, and the socket reports it. With
+/// [`SocketAddressing::Host`], it is the local address that the platform
+/// reports after the connect, read before this takes the object's lock: the
+/// host's connect fixes the source IP of a socket bound at the unspecified
+/// IP, and the socket adopts it. The reported address must keep the socket's
+/// port and have a unicast IP, or the unspecified one. Unlike
+/// [`datagram_status`], this takes no pending error, so the socket's name
+/// reflects the connect even while an error is queued. The address, peer and
+/// status change together, so no observer sees one without the others.
+///
+/// Returns false, with the socket marked retired, if a reported address is
+/// invalid. The caller then retires the resource.
+fn set_datagram_peer(
     object: &spin::RwLock<ObjectEntry>,
-    status: SocketConnectionStatus,
-    peer: Option<SocketAddrV4>,
-) {
+    peer: SocketAddrV4,
+    source: Option<SocketAddrV4>,
+) -> bool {
+    let mut object = object.write();
+    let ObjectEntry::Socket(socket) = &mut *object else {
+        return false;
+    };
+    match (socket.resource.addressing, source) {
+        (_, None) => {}
+        (SocketAddressing::Isolated, Some(source)) => socket.local_address = Some(source),
+        (SocketAddressing::Host, Some(observed)) => match socket.local_address {
+            Some(local_address)
+                if local_address.port() == observed.port()
+                    && SocketAddressing::Host.allows_local_ip(*observed.ip()) =>
+            {
+                if local_address.ip().is_unspecified() {
+                    socket.local_address = Some(observed);
+                }
+            }
+            _ => {
+                socket.configuration_in_flight = false;
+                socket.connection_status = SocketConnectionStatus::Failed(SocketError::Other);
+                socket.resource_retired = true;
+                return false;
+            }
+        },
+    }
+    socket.configuration_in_flight = false;
+    socket.connection_status = SocketConnectionStatus::Connected;
+    socket.peer_address = Some(peer);
+    // This distinguishes status snapshots from before a successful peer
+    // replacement. A status call cannot overlap enough connects for wrapping
+    // to make a stale snapshot appear current.
+    socket.datagram_connect_generation = socket.datagram_connect_generation.wrapping_add(1);
+    true
+}
+
+/// Finishes a datagram connect that left the socket's peer unchanged, with
+/// its connection status back at `status`.
+fn finish_datagram_connect(object: &spin::RwLock<ObjectEntry>, status: SocketConnectionStatus) {
     let mut object = object.write();
     if let ObjectEntry::Socket(socket) = &mut *object {
         socket.configuration_in_flight = false;
         socket.connection_status = status;
-        if peer.is_some() {
-            socket.peer_address = peer;
-            // This distinguishes status snapshots from before a successful
-            // peer replacement. A status call cannot overlap enough connects
-            // for wrapping to make a stale snapshot appear current.
-            socket.datagram_connect_generation = socket.datagram_connect_generation.wrapping_add(1);
-        }
     }
 }
 
@@ -3286,7 +3434,7 @@ pub(crate) struct SocketObject {
     resource: Arc<SocketResource>,
     create_request: CreateSocketRequest,
     status: StatusFlags,
-    /// Options other than those [`is_tcp_option`] selects.
+    /// The options that the transport does not implement (see [`transport_implements_option`]).
     options: SocketOptions,
     /// The transport's connection state, which [`Self::view`] refines.
     connection_status: SocketConnectionStatus,
@@ -3471,6 +3619,13 @@ pub(crate) struct SocketResource {
     /// Orders transport error queries with operations that claim an error and
     /// refill the queue. The object lock protects the queue itself.
     error_queries: Mutex<()>,
+    /// Held by a datagram connect from its platform call until core records
+    /// the outcome, by [`read_socket_after_connect`], by a datagram send while
+    /// it claims a queued error and reads the socket's state, and by a
+    /// datagram shutdown. Once the platform connects, other operations already
+    /// use the new peer, so a read of the socket's connection state must not
+    /// report the old one. Taken before `error_queries` when both are held.
+    datagram_connects: Mutex<()>,
     /// The account the provider charges this socket to, which drops after the
     /// socket retires.
     account: Arc<SocketAccount>,

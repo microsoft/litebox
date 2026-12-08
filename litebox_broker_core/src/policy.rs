@@ -228,7 +228,7 @@ impl SocketPolicy {
     /// Creates a policy allowing IPv4 TCP and UDP within the shared guest
     /// network. With
     /// [`SocketAddressing::Host`](crate::socket::SocketAddressing::Host), that
-    /// network holds only listeners of the provider's own sockets, as
+    /// network holds only what the provider's own sockets serve, as
     /// [`SocketEgressVerdict::ServedOnly`](crate::socket::SocketEgressVerdict::ServedOnly)
     /// describes.
     #[must_use]
@@ -578,7 +578,7 @@ impl PolicyEngine {
     /// `protocol`, exempting no destination. With
     /// [`SocketAddressing::Host`](crate::socket::SocketAddressing::Host),
     /// loopback and the guest's own addresses are the host's, so only the
-    /// provider can tell which of its own listeners serve them.
+    /// provider can tell which of its own sockets serve them.
     pub(crate) fn authorize_socket_connect_by_rules(
         &self,
         caller_credential: CallerCredential,
