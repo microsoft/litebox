@@ -12,10 +12,6 @@
 //! safety requirement. If a lower is changed (say, externally), operations may observe stale
 //! entries or fail, but the overlay treats stale/mismatched objects as ordinary errors. Such
 //! changes do not compromise memory safety or the structural integrity of its internal state.
-//!
-//! Directory opens share a logical directory's backing layers and namespace linkage. Copy-up
-//! updates that shared object in place. Each open description separately retains its backend
-//! handle.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -80,6 +76,7 @@ struct DirectoryState<P: RawSyncPrimitivesProvider> {
     /// Updated under the namespace lock; once detached, the old name is never reused.
     path: PathOrDetachedParent<P>,
     layers: ResolvedDir,
+    /// Indicates the resolved layers are stale and need to be refreshed.
     needs_refresh: bool,
 }
 
@@ -180,8 +177,6 @@ pub struct OverlayResolvedFile<'a, Platform: RawSyncPrimitivesProvider> {
 
 /// An owned handle to a directory opened through the overlay. It follows the directory across
 /// renames instead of naming the path it was opened at.
-///
-/// Independent opens share directory state but not backend opens. Clones share both.
 pub struct OverlayDir<P: RawSyncPrimitivesProvider> {
     directory: Arc<SharedDirectory<P>>,
     opened: DirHandle,
