@@ -4,9 +4,11 @@
 //! The broker core's providers: hardware randomness, timers, `/dev` (standard
 //! streams from the runner's [`StdioProvider`], `null`, `urandom`),
 //! optionally, a root over a tar, read-only host directories ([`Share`]s'
-//! binds) over FUSE, and sockets.
+//! binds) over FUSE, sockets, and kernel shared memory for files and segments
+//! ([`KernelMemoryProvider`]).
 
 use crate::share::{self, Bind, Share};
+use crate::shared_memory::{KernelMemoryProvider, MemoryRegistry};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use litebox_broker_core::{
@@ -19,6 +21,7 @@ use litebox_broker_core::{
         overlay::Overlay,
         procfs::ProcFs,
         resolver::Resolver,
+        shared_storage::{SharedFileLimit, SharedFileMemoryProvider},
         tar_ro::TarRo,
     },
     pid_namespace::PidNamespace,
@@ -30,6 +33,7 @@ use litebox_broker_core::{
 };
 use litebox_broker_protocol::process::PidNamespaceOptions;
 use litebox_platform_vm_kernel::VmKernel;
+use litebox_platform_vm_kernel::mm::shared_memory::Reaper;
 
 /// The HAL's hardware CSPRNG as the broker's randomness.
 struct HardwareRandom(litebox_hal::rng::Hardware);
@@ -44,6 +48,7 @@ impl RandomProvider for HardwareRandom {
 ///
 /// If a bind cannot be mounted, as `--mount` fails userland's broker.
 fn file_service(
+    shared_memory: &Arc<dyn SharedFileMemoryProvider>,
     root: Option<&'static [u8]>,
     pod_archive: bool,
     shares: Vec<Share>,
@@ -51,15 +56,33 @@ fn file_service(
     random: Arc<dyn RandomProvider>,
 ) -> Arc<dyn FileService> {
     let devices = move |allocator| Devices::new(allocator, Arc::clone(&stdio), Arc::clone(&random));
+    // Files move into kernel shared memory once mapped `MAP_SHARED`, keeping
+    // their slots, under one limit, until deleted.
+    // TODO: a copied-up file keeps its slot and memory even once deleted, as
+    // with the hosted broker: the overlay never drops its upper handle
+    // (`copied_up`). The fix belongs in the broker core.
+    let limit = Arc::new(SharedFileLimit::new(LIMITS.max_shared_files));
+    let in_mem = |initial, allocator| {
+        let in_mem = InMem::<VmKernel>::new_initialized(initial, allocator);
+        if LIMITS.max_shared_files == 0 {
+            in_mem
+        } else {
+            in_mem.with_shared_memory(Arc::clone(shared_memory), Arc::clone(&limit))
+        }
+    };
     let mut containers = Vec::new();
     let mut composer = Composer::<VmKernel>::builder().runtime_devices(devices.clone());
+    if LIMITS.max_shared_files != 0 {
+        // Those of in-memory file systems that guests mount too.
+        composer = composer.runtime_shared_memory(Arc::clone(shared_memory), Arc::clone(&limit));
+    }
     if let Some(root) = root {
         composer = composer.mount_nestable("/", |allocators| {
             let tmp = InitialNode::Directory {
                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
                 owner: UserInfo::ROOT,
             };
-            let upper = InMem::<VmKernel>::new_initialized([("/tmp", tmp)], allocators.next());
+            let upper = in_mem([("/tmp", tmp)], allocators.next());
             let tar = TarRo::new(root.into(), allocators.next());
             if pod_archive {
                 containers = tar.container_roots();
@@ -74,7 +97,7 @@ fn file_service(
         composer = composer
             .mount_nestable(&path, |allocators| {
                 let root = InitialNode::Directory { mode, owner };
-                let upper = InMem::<VmKernel>::new_initialized([("/", root)], allocators.next());
+                let upper = in_mem([("/", root)], allocators.next());
                 Overlay::<VmKernel>::new(upper, tar, allocators.next())
             })
             .mount(&alloc::format!("{path}/proc"), ProcFs::new)
@@ -137,6 +160,8 @@ pub(crate) fn seed() -> u64 {
 /// mounted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn core(
+    objects: Arc<MemoryRegistry>,
+    reaper: Arc<Reaper>,
     root: Option<&'static [u8]>,
     pod_archive: bool,
     shares: Vec<Share>,
@@ -149,6 +174,8 @@ pub(crate) fn core(
     pid_namespace: PidNamespaceOptions,
 ) -> (Arc<BrokerCore>, Arc<PidNamespace>, Arc<dyn FileService>) {
     let random: Arc<dyn RandomProvider> = Arc::new(HardwareRandom(litebox_hal::rng::hardware()));
+    let shared_memory: Arc<dyn SharedFileMemoryProvider> =
+        Arc::new(KernelMemoryProvider(objects, reaper));
     let core = BrokerCore::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::WAIT | ObjectRights::WRITE)
             .with_socket_policy(*socket_policy)
@@ -163,11 +190,11 @@ pub(crate) fn core(
         vsock,
         Arc::clone(&random),
         timers,
-        None,
+        Some(Arc::clone(&shared_memory)),
     )
     .unwrap_or_else(|error| panic!("broker core: {error:?}"));
     let pid_namespace = PidNamespace::with_options(&core, pid_namespace)
         .unwrap_or_else(|error| panic!("PID namespace: {error:?}"));
-    let fs = file_service(root, pod_archive, shares, stdio, random);
+    let fs = file_service(&shared_memory, root, pod_archive, shares, stdio, random);
     (core, Arc::new(pid_namespace), fs)
 }

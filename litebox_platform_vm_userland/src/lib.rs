@@ -624,9 +624,68 @@ impl<const ALIGN: usize> PageManagementProvider<ALIGN> for VmUserland {
     }
 }
 
-/// Host-shared-object mappings are unsupported: the broker delivers no host objects to this platform.
+/// Shared memory the broker delivered (see `litebox_common_vm_abi`, Objects),
+/// as a hosted runner's descriptor: released when dropped.
+pub struct VmSharedMemory {
+    handle: u64,
+}
+
+impl Drop for VmSharedMemory {
+    fn drop(&mut self) {
+        // Fails only for a handle the process does not hold, as a clone's
+        // copy of its parent's.
+        let _ = kcall::release(self.handle);
+    }
+}
+
 impl<const ALIGN: usize> litebox::platform::SharedObjectProvider<ALIGN> for VmUserland {
-    type SharedObject = core::convert::Infallible;
+    type SharedObject = VmSharedMemory;
+
+    unsafe fn take_shared_object(
+        &self,
+        token: u64,
+    ) -> Result<VmSharedMemory, litebox::platform::page_mgmt::SharedObjectReceiveError> {
+        Ok(VmSharedMemory { handle: token })
+    }
+
+    fn map_shared_object(
+        &self,
+        range: core::ops::Range<usize>,
+        object: &VmSharedMemory,
+        offset: u64,
+        permissions: MemoryRegionPermissions,
+    ) -> Result<VmUserlandReservation<ALIGN>, AllocationError> {
+        if range.is_empty()
+            || !range.start.is_multiple_of(ALIGN)
+            || !range.end.is_multiple_of(ALIGN)
+            || !offset.is_multiple_of(ALIGN as u64)
+        {
+            return Err(AllocationError::Unaligned);
+        }
+        if range.start < MANAGED_MIN {
+            return Err(AllocationError::BelowMinAddress);
+        }
+        if range.end > MANAGED_MAX {
+            return Err(AllocationError::AboveMaxAddress);
+        }
+        let address = kcall::map_shared_memory(
+            range.start,
+            range.len(),
+            prot(permissions),
+            object.handle,
+            offset,
+        )
+        .map_err(|status| match status {
+            Status::NoMemory => AllocationError::OutOfMemory,
+            Status::Exists => AllocationError::AddressInUse,
+            Status::Denied => AllocationError::PermissionDenied,
+            // A handle the process does not hold, or a bad offset.
+            Status::InvalidArgument => AllocationError::Unaligned,
+            status => panic!("Map of shared memory: unexpected {status:?}"),
+        })?;
+        // Safety: Map returned exclusive ownership of this exact extent.
+        Ok(unsafe { VmUserlandReservation::new(address..address + range.len()) })
+    }
 }
 
 /// The kernel resolves faults on pages it has mapped. One that reaches the shim

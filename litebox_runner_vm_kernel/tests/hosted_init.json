@@ -127,5 +127,22 @@
       "/hosted/faccessat2"
     ],
     "expect_status": "exited 0"
+  },
+  {
+    "name": "shared_file_mapping",
+    "argv": [
+      "/hosted/shared_file_mapping"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "shared-file failures=0"
+    ]
+  },
+  {
+    "name": "shared_memory_segment",
+    "argv": [
+      "/hosted/shared_memory_segment"
+    ],
+    "expect_status": "exited 0"
   }
 ]

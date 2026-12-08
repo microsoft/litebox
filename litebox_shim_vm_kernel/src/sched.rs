@@ -367,6 +367,7 @@ impl Scheduler {
                 .all(|process| process.is_dead()),
             "every process is dead as the broker shuts down"
         );
+        let handle = broker.handle();
         broker.stop_source();
         let ended = || {
             let queue = shared.queue.lock();
@@ -377,8 +378,22 @@ impl Scheduler {
             if ended() {
                 break;
             }
-            // Another CPU that runs the source thread wakes this one as it ends.
-            cpu::halt();
+            // Until the source thread is due (e.g., for a FUSE request's
+            // timeout as it drops the broker's state), or another CPU that
+            // runs it wakes this one as it ends.
+            let wake = shared
+                .queue
+                .lock()
+                .brokers
+                .iter()
+                .filter_map(|broker| match &broker.run {
+                    BrokerRun::Association(thread) => thread.deadline(),
+                    BrokerRun::Source(thread) => thread.deadline(),
+                })
+                .min();
+            if !shared.events.wait(wake) {
+                cpu::halt();
+            }
         }
         assert!(
             shared.broker_drained() && ended(),
@@ -386,9 +401,8 @@ impl Scheduler {
         );
         assert_eq!(kthread::live(), 0, "no broker thread is left");
         assert_eq!(kthread::stacks(), 0, "every broker stack is freed");
-        assert_eq!(broker.threads(), 0, "every association ended");
-        assert!(broker.is_unshared(), "no broker work is left");
-        drop(broker);
+        assert_eq!(handle.threads(), 0, "every association ended");
+        assert!(handle.is_dropped(), "no broker work is left");
     }
 }
 

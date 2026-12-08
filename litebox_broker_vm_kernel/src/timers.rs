@@ -59,7 +59,8 @@ impl Alarm for AlarmHandle {
 pub(crate) struct PublishedDeadline {
     nanos: AtomicU64,
     publishing: SpinMutex<()>,
-    source: WaitQueue,
+    /// Shared with the reaper of shared memory, which wakes the source thread.
+    source: Arc<WaitQueue>,
 }
 
 impl PublishedDeadline {
@@ -67,7 +68,7 @@ impl PublishedDeadline {
         Self {
             nanos: AtomicU64::new(u64::MAX),
             publishing: SpinMutex::new(()),
-            source: WaitQueue::new(),
+            source: Arc::new(WaitQueue::new()),
         }
     }
 
@@ -96,6 +97,10 @@ impl PublishedDeadline {
 
     pub(crate) fn prepare_source(&self) -> Prepared<'_> {
         self.source.prepare()
+    }
+
+    pub(crate) fn source_queue(&self) -> Arc<WaitQueue> {
+        Arc::clone(&self.source)
     }
 
     pub(crate) fn wake_source(&self) {

@@ -190,5 +190,16 @@
     "expect_stdout_lines": [
       "client=0 server=0"
     ]
+  },
+  {
+    "argv": [
+      "/hosted/tmpfs_shared_mapping"
+    ],
+    "envp": [
+      "HOME=/"
+    ],
+    "expect_stdout_lines": [
+      "tmpfs shared mapping ok"
+    ]
   }
 ]
