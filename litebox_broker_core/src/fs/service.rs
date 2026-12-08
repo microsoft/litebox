@@ -2029,7 +2029,6 @@ fn file_read_error(error: ReadError) -> FileError {
     match error {
         ReadError::NotAFile => FileError::NotFile,
         ReadError::NotForReading => FileError::NotForReading,
-        ReadError::InvalidOffset => FileError::InvalidOffset,
         ReadError::ClosedFd | ReadError::Io | ReadError::WouldBlock | ReadError::Broker(_) => {
             FileError::Io
         }
@@ -2041,7 +2040,6 @@ fn file_write_error(error: WriteError) -> FileError {
         WriteError::NotAFile => FileError::NotFile,
         WriteError::NotForWriting => FileError::NotForWriting,
         WriteError::NoSpace => FileError::NoSpace,
-        WriteError::InvalidOffset => FileError::InvalidOffset,
         WriteError::ClosedFd | WriteError::Io | WriteError::WouldBlock | WriteError::Broker(_) => {
             FileError::Io
         }

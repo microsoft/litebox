@@ -51,8 +51,6 @@ pub enum ReadError {
     Io,
     #[error("no data is available yet")]
     WouldBlock,
-    #[error("the read would extend past the largest file offset")]
-    InvalidOffset,
     /// The broker failed the read itself, such as when copying into the
     /// caller's buffer faulted or it ran out of memory.
     #[error(transparent)]
@@ -80,8 +78,6 @@ pub enum WriteError {
     WouldBlock,
     #[error("no space is left in the file storage")]
     NoSpace,
-    #[error("the write would extend past the largest file offset")]
-    InvalidOffset,
     /// The broker failed the write itself, such as when copying from the
     /// caller's buffer faulted or it ran out of memory.
     #[error(transparent)]

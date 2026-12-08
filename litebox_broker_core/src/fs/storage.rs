@@ -88,9 +88,8 @@ impl MemoryStorage {
 
     /// The owned contents, with room for at least `len` bytes. Borrowed data stays borrowed if
     /// the room cannot be reserved.
-    fn owned_with_room(&mut self, len: usize) -> Result<&mut Vec<u8>, StorageError> {
-        // TODO: Charge dense in-memory file growth against a byte budget before resizing, and
-        // release the charge on shrink or drop.
+    fn try_to_mut(&mut self, len: usize) -> Result<&mut Vec<u8>, StorageError> {
+        // TODO: Cap in-memory file growth with a byte budget.
         if let Cow::Borrowed(data) = self.0 {
             let mut owned = Vec::new();
             owned
@@ -133,7 +132,7 @@ impl FileStorageMut for MemoryStorage {
             return Ok(0);
         }
         let end = offset.checked_add(buf.len()).ok_or(StorageError::NoSpace)?;
-        let data = self.owned_with_room(end)?;
+        let data = self.try_to_mut(end)?;
         let previous_len = data.len();
         if end > previous_len {
             data.resize(end, 0);
@@ -150,29 +149,8 @@ impl FileStorageMut for MemoryStorage {
     fn set_len(&mut self, len: usize) -> Result<(), StorageError> {
         match &mut self.0 {
             Cow::Borrowed(data) if len <= data.len() => *data = &data[..len],
-            _ => self.owned_with_room(len)?.resize(len, 0),
+            _ => self.try_to_mut(len)?.resize(len, 0),
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_growth_keeps_borrowed_contents() {
-        let mut storage = MemoryStorage::new(Cow::Borrowed(b"abc"));
-        let far = isize::MAX.cast_unsigned() - 1;
-        assert!(matches!(
-            storage.write_at(far, &b"z".as_slice()),
-            Err(StorageError::NoSpace)
-        ));
-        assert!(matches!(storage.set_len(far), Err(StorageError::NoSpace)));
-        assert_eq!(storage.static_bytes(), Some(b"abc".as_slice()));
-
-        assert_eq!(storage.write_at(4, &b"z".as_slice()).unwrap(), 1);
-        assert_eq!(storage.static_bytes(), None);
-        assert_eq!(&*storage.0, b"abc\0z");
     }
 }

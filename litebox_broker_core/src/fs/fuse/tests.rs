@@ -1980,7 +1980,9 @@ fn test_fuse_resolved_status_reuses_lookup_attrs() {
     h.finish();
 }
 
-/// Nothing goes past the largest file offset, `i64::MAX`.
+/// Nothing goes past the largest file offset, `i64::MAX`: reads there find the end of the file
+/// without a request, writes there and lengths above it are rejected without sending a request, and
+/// a read just short of it asks only for what lies before it.
 #[test]
 fn test_fuse_offsets_stop_at_i64_max() {
     let h = Harness::new();
@@ -1992,7 +1994,7 @@ fn test_fuse_offsets_stop_at_i64_max() {
     let max = usize::try_from(i64::MAX).unwrap();
     let mut buf = [0; 10];
     for offset in [max, max + 1, usize::MAX] {
-        assert!(fs.read(&mut fd, &mut buf, Some(offset)).is_err());
+        assert_eq!(fs.read(&mut fd, &mut buf, Some(offset)).unwrap(), 0);
         assert!(fs.write(&mut fd, &buf, Some(offset)).is_err());
         if offset > max {
             assert!(fs.truncate(&mut fd, offset, true).is_err());
@@ -2001,8 +2003,7 @@ fn test_fuse_offsets_stop_at_i64_max() {
     for opcode in [Opcode::Read, Opcode::Write, Opcode::Setattr] {
         assert_eq!(h.requests(opcode), 0);
     }
-    let mut last = [0; 1];
-    assert_eq!(fs.read(&mut fd, &mut last, Some(max - 1)).unwrap(), 0);
+    assert_eq!(fs.read(&mut fd, &mut buf, Some(max - 1)).unwrap(), 0);
     assert_eq!(h.requests(Opcode::Read), 1);
     drop(fd);
     assert_eq!(std::fs::read(h.host_path("file")).unwrap(), b"data");

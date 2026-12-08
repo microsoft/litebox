@@ -11,10 +11,10 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::sync::atomic::AtomicUsize;
 
-use litebox_broker_protocol::fs::FileLockOperation;
+use litebox_broker_protocol::fs::{FileLockOperation, MAX_FILE_POSITION};
 
 use super::flock::LockKey;
-use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
 use super::composer::Composer;
@@ -1137,8 +1137,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let read_offset = match seek_behavior {
             SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset_if_end_fits_signed_range(offset.unwrap_or(entry.position), buf.len())
-                    .ok_or(ReadError::InvalidOffset)?
+                offset.unwrap_or(entry.position)
             }
         };
         let read = self.backend.read(file, buf, read_offset)?;
@@ -1190,33 +1189,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
         let write_offset = match seek_behavior {
             SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
+            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
+                if entry.append_mode && offset.is_none() =>
+            {
+                usize::try_from(
+                    self.backend
+                        .status(Caller::default(), HandleRef::File(file))
+                        .map_err(|_| WriteError::Io)?
+                        .size,
+                )
+                .map_err(|_| WriteError::Io)?
+            }
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                let position =
-                    offset_if_end_fits_signed_range(offset.unwrap_or(entry.position), buf.len())
-                        .ok_or(WriteError::InvalidOffset)?;
-                if entry.append_mode && offset.is_none() {
-                    usize::try_from(
-                        self.backend
-                            .status(Caller::default(), HandleRef::File(file))
-                            .map_err(|_| WriteError::Io)?
-                            .size,
-                    )
-                    .map_err(|_| WriteError::Io)?
-                } else {
-                    position
-                }
+                offset.unwrap_or(entry.position)
             }
         };
-        // An append can start too close to the largest signed offset to hold all of `buf`.
-        let room = isize::MAX.cast_unsigned().saturating_sub(write_offset);
-        let written = if buf.len() <= room {
-            self.backend.write(file, buf, write_offset)?
-        } else if room == 0 {
-            return Err(WriteError::NoSpace);
-        } else {
-            let fitting = Buffer::sub_buffer(buf, 0, room);
-            self.backend.write(file, &fitting, write_offset)?
-        };
+        let written = self.backend.write(file, buf, write_offset)?;
         Ok((written, write_offset))
     }
 
@@ -1293,8 +1281,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 let new_position = base
                     .checked_add_signed(offset)
                     .ok_or(SeekError::InvalidOffset)?;
-                // Regular files may be positioned past their end.
-                if isize::try_from(new_position).is_err() {
+                if u64::try_from(new_position).map_or(true, |position| position > MAX_FILE_POSITION)
+                {
                     return Err(SeekError::InvalidOffset);
                 }
                 entry.position = new_position;
@@ -2281,12 +2269,6 @@ impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
         )
     }
-}
-
-/// `offset`, if a `len`-byte access starting there ends within signed file offsets.
-fn offset_if_end_fits_signed_range(offset: usize, len: usize) -> Option<usize> {
-    let end = offset.checked_add(len)?;
-    isize::try_from(end).is_ok().then_some(offset)
 }
 
 #[cfg(test)]

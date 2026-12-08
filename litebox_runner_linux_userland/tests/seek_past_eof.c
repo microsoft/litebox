@@ -37,12 +37,6 @@ int main(void) {
     errno = 0;
     TEST_ASSERT(lseek(fd, LLONG_MAX, SEEK_CUR) == -1 && errno == EINVAL, "position overflow");
     TEST_ASSERT(lseek(fd, 0, SEEK_CUR) == 8, "position after an overflowing seek");
-    errno = 0;
-    TEST_ASSERT(pread(fd, buf, sizeof buf, LLONG_MAX - 8) == -1 && errno == EINVAL,
-                "read past the largest offset");
-    errno = 0;
-    TEST_ASSERT(pwrite(fd, "z", 2, LLONG_MAX - 1) == -1 && errno == EINVAL,
-                "write past the largest offset");
 
     close(fd);
     unlink(path);

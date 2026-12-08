@@ -458,7 +458,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         mode: FileMode,
     ) -> core::result::Result<core::result::Result<ObjectHandle, FileError>, BrokerControlError>;
 
-    /// Reads into at most the first [`MAX_FILE_TRANSFER_SIZE`] bytes of `data`.
     fn read_file(
         &self,
         handle: ObjectHandle,
@@ -466,7 +465,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         offset: Option<u64>,
     ) -> core::result::Result<core::result::Result<usize, FileError>, BrokerControlError>;
 
-    /// Writes at most the first [`MAX_FILE_TRANSFER_SIZE`] bytes of `data`.
     fn write_file(
         &self,
         handle: ObjectHandle,

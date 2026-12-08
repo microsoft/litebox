@@ -19,6 +19,10 @@ pub const MAX_FILE_TRANSFER_SLOT_COUNT: u32 = 16;
 /// Maximum bytes transferred by one logical file read or write.
 pub const MAX_FILE_TRANSFER_SIZE: u32 = SHARED_BUFFER_SLOT_SIZE * MAX_FILE_TRANSFER_SLOT_COUNT;
 
+/// Largest position of a broker-owned open file. A seek may move past the end of a file, but not
+/// past this position.
+pub const MAX_FILE_POSITION: u64 = i64::MAX.cast_unsigned();
+
 const _: () =
     assert!(MAX_FILE_TRANSFER_SLOT_COUNT <= crate::shared_buffer::SHARED_BUFFER_SLOT_COUNT);
 const _: () = assert!(
