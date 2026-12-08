@@ -7,8 +7,8 @@
 //! instructions jump to a per-file trampoline that enters LiteBox. Pre-patched
 //! binaries carry their trampoline in the file; for unpatched binaries the
 //! trampoline is generated at runtime, falling back to traps when it cannot
-//! be placed within branch reach. RISC-V has no runtime rewriter, so only its
-//! pre-patched binaries can run. Architecture specifics live in the `x86_64`,
+//! be placed within branch reach. RISC-V does not support runtime rewriting
+//! yet, so only its pre-patched binaries can run. Architecture specifics live in the `x86_64`,
 //! `aarch64`, and `riscv64` submodules.
 //!
 //! Host-shared executable mappings are not rewritten; their code must not issue
@@ -1507,7 +1507,7 @@ mod tests {
                 .expect("test file should open"),
         )
         .expect("file descriptor should fit i32");
-        // RISC-V never rewrites code at runtime.
+        // RISC-V does not support runtime rewriting yet.
         #[cfg(not(target_arch = "riscv64"))]
         task.global.elf_patch_cache.lock().insert(
             elf_patch_key(&task, fd),
@@ -1836,8 +1836,8 @@ mod tests {
         }
     }
 
-    /// RISC-V has no load-time rewriter, so the code of an ELF that was not
-    /// rewritten ahead of time cannot become executable.
+    /// RISC-V does not support load-time rewriting yet, so the code of an ELF
+    /// that was not rewritten ahead of time cannot become executable.
     #[cfg(target_arch = "riscv64")]
     #[test]
     fn unrewritten_code_cannot_become_executable() {
@@ -1911,7 +1911,7 @@ mod tests {
             let capacity = super::arch::RUNTIME_TRAMPOLINE_SIZE;
             #[cfg(target_arch = "aarch64")]
             let capacity = PAGE_SIZE;
-            // RISC-V code is rewritten only ahead of time.
+            // RISC-V code is currently rewritten only ahead of time.
             #[cfg(target_arch = "riscv64")]
             let capacity = 0usize;
             assert_eq!(

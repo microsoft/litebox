@@ -3,8 +3,9 @@
 
 //! RISC-V 64 specifics of ELF syscall patching.
 //!
-//! RISC-V has no load-time rewriter: only binaries rewritten ahead of time
-//! carry gates, and code of any other ELF file cannot be made executable.
+//! RISC-V does not support load-time rewriting yet: only binaries rewritten
+//! ahead of time carry gates, and code of any other ELF file cannot be made
+//! executable.
 //! Unrewritten code would issue raw `ecall`s and clobber the runner's `gp`.
 
 use alloc::vec::Vec;
@@ -59,12 +60,12 @@ pub(super) fn finalize_trampoline(
     Ok(())
 }
 
-/// Placeholder for the shared runtime-rewriting path, which unrewritten
-/// RISC-V files never reach.
+/// Placeholder for the shared runtime-rewriting path, which RISC-V does not
+/// support yet. Unrewritten RISC-V files do not reach it.
 pub(super) struct CodeRewriter;
 
 impl CodeRewriter {
-    /// Always fails: RISC-V code is only rewritten ahead of time.
+    /// Always fails: RISC-V does not support runtime rewriting yet.
     #[expect(clippy::unused_self, reason = "shared interface with AArch64")]
     pub(super) fn patch(
         &self,
@@ -76,7 +77,7 @@ impl CodeRewriter {
         Err(unsupported())
     }
 
-    /// Always fails: RISC-V code is only rewritten ahead of time.
+    /// Always fails: RISC-V does not support runtime rewriting yet.
     #[expect(clippy::unused_self, reason = "shared interface with AArch64")]
     pub(super) fn trap_all(
         &self,
@@ -89,7 +90,7 @@ impl CodeRewriter {
 
 fn unsupported() -> litebox_syscall_rewriter::Error {
     litebox_syscall_rewriter::Error::UnsupportedExecutable(alloc::string::String::from(
-        "RISC-V code must be rewritten ahead of time",
+        "RISC-V does not support runtime rewriting yet",
     ))
 }
 

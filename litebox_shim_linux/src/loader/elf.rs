@@ -239,8 +239,8 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         // Try to parse an embedded trampoline. For pre-patched binaries this
         // succeeds and load_trampoline() will map it. For unpatched binaries
         // (UnpatchedBinary error), the runtime patching during mmap will patch
-        // code segments as they are mapped; RISC-V has no runtime patching, so
-        // its unpatched binaries are refused.
+        // code segments as they are mapped; RISC-V does not support runtime
+        // patching yet, so its unpatched binaries are refused.
         if parse_entry_point != 0 {
             match parsed.parse_trampoline(&mut &file, parse_entry_point) {
                 Ok(()) => {}
@@ -261,7 +261,8 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         let syscall_entry_point = self.file.task.global.platform.get_syscall_entry_point();
         // When the platform requires syscall rewriting but the binary has no
         // embedded trampoline, reserve space so that brk starts past the
-        // runtime trampoline region. RISC-V never rewrites code at runtime.
+        // runtime trampoline region. RISC-V does not support runtime rewriting
+        // yet.
         let reserve = cfg!(not(target_arch = "riscv64"))
             && syscall_entry_point != 0
             && !self.parsed.has_trampoline();
@@ -557,8 +558,8 @@ mod tests {
         if let Some(interp) = interp {
             buf[INTERP_PATH_OFFSET..INTERP_PATH_OFFSET + interp.len()].copy_from_slice(interp);
         }
-        // RISC-V loads only ELFs rewritten ahead of time: mark this one as
-        // rewritten, with no syscalls.
+        // RISC-V currently loads only ELFs rewritten ahead of time: mark this
+        // one as rewritten, with no syscalls.
         #[cfg(target_arch = "riscv64")]
         buf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
             &litebox_trampoline::TrampolineHeader64 {
@@ -810,8 +811,8 @@ mod tests {
         );
     }
 
-    /// RISC-V never rewrites code at runtime, so an ELF rewritten with no
-    /// syscalls gets no runtime trampoline reservation below its brk heap.
+    /// RISC-V does not support runtime rewriting yet, so an ELF rewritten with
+    /// no syscalls gets no runtime trampoline reservation below its brk heap.
     #[cfg(target_arch = "riscv64")]
     #[test]
     fn syscall_free_elf_reserves_no_runtime_trampoline() {
