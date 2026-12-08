@@ -635,6 +635,7 @@ impl Shared {
             claim.begin_poll();
             finish_parked(&claim);
             claim.shut_down_if_requested();
+            claim.enforce_cpu_time_limit();
             claim.spawn_launched(&mut spawned);
             found.poll(claim, floor, last);
         }
@@ -1624,6 +1625,9 @@ impl Shared {
         } else if thread.suspended.get() == Suspended::No && !claim.is_stopped() {
             claim.kill("returned to the kernel without waiting");
         }
+        // Before the release publishes the process as stopped, if it is: no
+        // step polls it then.
+        claim.enforce_cpu_time_limit();
         Slice::Claimed(claim)
     }
 }

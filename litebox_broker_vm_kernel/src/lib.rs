@@ -94,7 +94,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::convert::Infallible;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use inbox::{Mismatches, Watched};
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
@@ -109,7 +109,9 @@ use litebox_broker_protocol::message::{
     BrokerHandshakeRequest, BrokerHandshakeResponse, BrokerRequest, BrokerResponse,
 };
 use litebox_broker_protocol::process::ProcessStartupData;
-use litebox_broker_protocol::process::{CpuTime, PidNamespaceOptions, ProcessExitStatus};
+use litebox_broker_protocol::process::{
+    CpuTime, PidNamespaceOptions, ProcessExitStatus, ResourceKind,
+};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE};
 use litebox_broker_protocol::wire::{self, WireError};
 use litebox_broker_transport::channel::{
@@ -361,15 +363,15 @@ impl BrokerHandle {
             }
             return Err(Status::NoMemory);
         };
-        let shutdown_requested = launch
+        let enforcement = launch
             .as_ref()
-            .and_then(|launch| launch.shutdown_requested.clone())
+            .and_then(|launch| launch.enforcement.clone())
             .unwrap_or_default();
         let (association, parts) = self.association(
             shared_memory,
             control_ring_pages,
             launch.is_some(),
-            shutdown_requested,
+            Some(enforcement),
         );
         let runner = launch.map_or(Runner::Root, Runner::Launched);
         association
@@ -388,8 +390,7 @@ impl BrokerHandle {
         control_ring_pages: PinnedUserPages,
     ) -> Result<Association, Status> {
         let stack = Stack::allocate().ok_or(Status::NoMemory)?;
-        let (association, parts) =
-            self.association(shared_memory, control_ring_pages, true, Arc::default());
+        let (association, parts) = self.association(shared_memory, control_ring_pages, true, None);
         association.unthreaded.set(Some((stack, parts)));
         Ok(association)
     }
@@ -402,7 +403,7 @@ impl BrokerHandle {
         shared_memory: PinnedUserPages,
         control_ring_pages: PinnedUserPages,
         launched: bool,
-        shutdown_requested: Arc<AtomicBool>,
+        enforcement: Option<Arc<Enforcement>>,
     ) -> (Association, AssociationParts) {
         let ring = PinnedControlRing::new(control_ring_pages, self.runtime.clone())
             .expect("the pages hold the control ring");
@@ -414,7 +415,7 @@ impl BrokerHandle {
             shared_memory: UserSharedMemory::new(shared_memory),
             readiness: readiness.clone(),
             launcher: children.clone(),
-            shutdown_requested: shutdown_requested.clone(),
+            enforcement: enforcement.clone().unwrap_or_default(),
         };
         let association = Association {
             ring,
@@ -424,7 +425,7 @@ impl BrokerHandle {
             launched,
             unthreaded: Cell::new(None),
             adoption_pending: Cell::new(false),
-            shutdown_requested,
+            enforcement: enforcement.map_or_else(spin::Once::new, spin::Once::initialized),
         };
         (association, parts)
     }
@@ -578,7 +579,7 @@ struct AssociationParts {
     shared_memory: UserSharedMemory,
     readiness: Arc<KernelReadiness>,
     launcher: Arc<KernelProcessLauncher>,
-    shutdown_requested: Arc<AtomicBool>,
+    enforcement: Arc<Enforcement>,
 }
 
 enum Runner {
@@ -595,7 +596,7 @@ pub struct Association {
     launched: bool,
     unthreaded: Cell<Option<(Stack, AssociationParts)>>,
     adoption_pending: Cell<bool>,
-    shutdown_requested: Arc<AtomicBool>,
+    enforcement: spin::Once<Arc<Enforcement>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -766,6 +767,9 @@ impl Association {
             launch.fail(BrokerError::PolicyDenied);
             return;
         };
+        if let Some(enforcement) = &launch.enforcement {
+            self.enforcement.call_once(|| enforcement.clone());
+        }
         let thread = self.broker.thread(stack, parts, Runner::Adopted(launch));
         self.ring.inbox().adopt();
         self.adoption_pending.set(true);
@@ -801,7 +805,17 @@ impl Association {
     }
 
     pub fn shutdown_requested(&self) -> bool {
-        self.shutdown_requested.load(Ordering::SeqCst)
+        self.enforcement
+            .get()
+            .is_some_and(|enforcement| enforcement.shutdown.load(Ordering::SeqCst))
+    }
+
+    /// The process's hard `RLIMIT_CPU`, in seconds, past which its runner is
+    /// killed, as a host kills a runner process; `u64::MAX` if none.
+    pub fn cpu_time_limit(&self) -> u64 {
+        self.enforcement.get().map_or(u64::MAX, |enforcement| {
+            enforcement.cpu_time_limit.load(Ordering::Relaxed)
+        })
     }
 
     pub fn is_idle(&self) -> bool {
@@ -940,7 +954,7 @@ impl BrokerState {
             shared_memory,
             readiness,
             launcher,
-            shutdown_requested,
+            enforcement,
         } = parts;
         let words = ring.memory().clone();
         let inbox = words.inbox();
@@ -969,15 +983,10 @@ impl BrokerState {
         };
         // `launch` lives until the reply, so a failed handshake fails the start.
         let (process, startup) = match &mut launch {
-            Some(launch) => {
-                if adopted {
-                    install_shutdown(launch.process(), &shutdown_requested);
-                }
-                (launch.process().clone(), launch.startup.take())
-            }
+            Some(launch) => (launch.process().clone(), launch.startup.take()),
             None => match self.create_root() {
                 Ok(process) => {
-                    install_shutdown(&process, &shutdown_requested);
+                    install_enforcement(&process, &enforcement);
                     (process, None)
                 }
                 Err(error) => {
@@ -1343,13 +1352,39 @@ pub enum EnterError {
     Failed,
 }
 
+/// What the broker core asks of a process's runner, which the kernel
+/// enforces (see [`Association::shutdown_requested`] and
+/// [`Association::cpu_time_limit`]).
+struct Enforcement {
+    shutdown: AtomicBool,
+    cpu_time_limit: AtomicU64,
+}
+
+impl Default for Enforcement {
+    fn default() -> Self {
+        Self {
+            shutdown: AtomicBool::new(false),
+            cpu_time_limit: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
 /// On a broker thread: installing takes the broker core's locks.
-fn install_shutdown(process: &BrokerProcess, requested: &Arc<AtomicBool>) {
+fn install_enforcement(process: &BrokerProcess, enforcement: &Arc<Enforcement>) {
     debug_assert!(kthread::in_kthread(), "kernel code reached broker code");
-    let requested = requested.clone();
+    let requested = enforcement.clone();
     process.install_shutdown(Arc::new(move || {
-        requested.store(true, Ordering::SeqCst);
+        requested.shutdown.store(true, Ordering::SeqCst);
         cpu::notify_all();
+    }));
+    let limits = enforcement.clone();
+    process.enforce_resource_limits(Arc::new(move |resource, limit| {
+        // A lower limit may come first, from a call that raced this one.
+        if resource == ResourceKind::CpuTime {
+            limits
+                .cpu_time_limit
+                .fetch_min(limit.hard(), Ordering::Relaxed);
+        }
     }));
 }
 
@@ -1367,7 +1402,7 @@ pub struct PendingRunnerAssociation {
     /// See [`Self::clone_to_adopt`].
     clone: Option<u64>,
     launcher: Weak<KernelProcessLauncher>,
-    shutdown_requested: Option<Arc<AtomicBool>>,
+    enforcement: Option<Arc<Enforcement>>,
 }
 
 impl PendingRunnerAssociation {
@@ -1404,7 +1439,7 @@ impl PendingRunnerAssociation {
             startup: self.startup.take(),
             clone: self.clone,
             launcher: Weak::new(),
-            shutdown_requested: self.shutdown_requested.take(),
+            enforcement: self.enforcement.take(),
         };
         launcher.failed.lock().push((start, error));
         launcher.started.wake(1);
@@ -1511,21 +1546,21 @@ impl ProcessLauncher for KernelProcessLauncher {
                 startup: Some(startup),
                 clone: None,
                 launcher: Weak::new(),
-                shutdown_requested: None,
+                enforcement: None,
             }
             .fail(BrokerError::UnsupportedOperation);
             return Err(BrokerError::UnsupportedOperation);
         }
         // Before the start is published, so that a shutdown reaches the child however
         // late its first call comes.
-        let requested = Arc::default();
-        install_shutdown(&process, &requested);
+        let enforcement = Arc::default();
+        install_enforcement(&process, &enforcement);
         self.start(PendingRunnerAssociation {
             process: Some(process),
             startup: Some(startup),
             clone: None,
             launcher: Weak::new(),
-            shutdown_requested: Some(requested),
+            enforcement: Some(enforcement),
         })
     }
 
@@ -1541,18 +1576,23 @@ impl ProcessLauncher for KernelProcessLauncher {
         _connection: Option<Infallible>,
     ) -> Result<(), BrokerError> {
         let clone = litebox_common_vm_abi::decode_clone_descriptor(&runner_descriptor);
-        let launch = PendingRunnerAssociation {
+        let mut launch = PendingRunnerAssociation {
             process: Some(process),
             startup: Some(startup),
             clone,
             launcher: Weak::new(),
-            shutdown_requested: None,
+            enforcement: None,
         };
         if clone.is_none() {
             log::warn!("rejected a runner descriptor that names no process clone");
             launch.fail(BrokerError::PolicyDenied);
             return Err(BrokerError::PolicyDenied);
         }
+        // As `launch` does: the clone runs as soon as it is adopted, before
+        // its association's thread starts.
+        let enforcement = Arc::default();
+        install_enforcement(launch.process(), &enforcement);
+        launch.enforcement = Some(enforcement);
         self.start(launch)
     }
 
