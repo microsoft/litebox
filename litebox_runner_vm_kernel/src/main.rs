@@ -67,6 +67,7 @@ fn kernel_main(kernel: Kernel) -> ! {
     litebox_platform_vm_kernel::kthread::set_preemption(scheduler);
     #[cfg(debug_assertions)]
     self_check::kthreads(devices);
+    devices::init_steal_clock(kernel.platform);
     kernel.start_cpus(devices, cpu_main);
     let wall_clock = devices::wall_clock(kernel.platform, kernel.clock);
     let Some(runner) = payload.file(init::RUNNER) else {

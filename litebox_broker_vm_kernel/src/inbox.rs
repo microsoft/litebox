@@ -2,7 +2,9 @@
 // Licensed under the MIT license.
 
 //! An association's inbox: where its thread waits for what the kernel posts
-//! (the handshake, or END) or for a runner's Wake of a ring word.
+//! (the handshake, END, or, once its process ended, USAGE: the CPU time the
+//! process used, to complete its exit with) or for a runner's Wake of a ring
+//! word.
 //!
 //! No wakeup is lost, and the parked thread's handle has one owner. The thread
 //! looks for a post and reads its word, then parks; its runner, off its stack,
@@ -21,7 +23,7 @@ use crate::{CONTROL_RING_LAYOUT, Runtime};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use litebox::utils::TruncateExt as _;
-use litebox_broker_protocol::process::ProcessExitStatus;
+use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
 use litebox_common_vm_abi::{Status, WireFrame};
 use litebox_platform_vm_kernel::cpu;
 use litebox_platform_vm_kernel::kthread::{self, Kthread};
@@ -91,7 +93,10 @@ const ON_CAPACITY: u64 = 1 << 5;
 const EXITED: u64 = 1 << 6;
 const UNTHREADED: u64 = 1 << 7;
 const ACTIVE: u64 = 1 << 8;
-const HANDOFF: u64 = 1 << 9;
+const AWAITING_USAGE: u64 = 1 << 9;
+const USAGE: u64 = 1 << 10;
+/// The unit of the handoff count, in the bits above the flags.
+const HANDOFF: u64 = 1 << 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct State(u64);
@@ -120,6 +125,7 @@ pub(crate) struct Slot<T> {
     request: Option<WireFrame>,
     reply: Option<Result<WireFrame, Status>>,
     status: Option<ProcessExitStatus>,
+    cpu_time: Option<CpuTime>,
 }
 
 impl<T> Slot<T> {
@@ -130,6 +136,7 @@ impl<T> Slot<T> {
             request: None,
             reply: None,
             status: None,
+            cpu_time: None,
         }
     }
 
@@ -183,6 +190,19 @@ impl<T> Slot<T> {
         self.unpark()
     }
 
+    fn post_usage(&mut self, cpu_time: CpuTime) -> Option<T> {
+        if self.state.has(USAGE) {
+            return None;
+        }
+        self.state.0 |= USAGE;
+        self.cpu_time = Some(cpu_time);
+        if self.state.has(AWAITING_USAGE) {
+            self.unpark()
+        } else {
+            None
+        }
+    }
+
     fn take_handshake(&mut self) -> Option<WireFrame> {
         if !self.state.has(HANDSHAKE) {
             return None;
@@ -201,7 +221,12 @@ impl<T> Slot<T> {
         if handoff {
             self.count_handoff();
         }
-        if self.state.has(HANDSHAKE | ENDING) || wait.is_some_and(differs) {
+        let bounce = if self.state.has(AWAITING_USAGE) {
+            self.state.has(USAGE)
+        } else {
+            self.state.has(HANDSHAKE | ENDING) || wait.is_some_and(differs)
+        };
+        if bounce {
             return Err(thread);
         }
         self.state.0 |= PARKED | wait.map_or(0, |wait| wait.watched.bit());
@@ -291,6 +316,35 @@ impl Inbox {
 
     pub(crate) fn end(&self, status: ProcessExitStatus) -> Option<Kthread> {
         self.locked(|slot| slot.end(status).inspect(|_| self.busy()))
+    }
+
+    /// Only the first counts.
+    pub(crate) fn post_usage(&self, cpu_time: CpuTime) -> Option<Kthread> {
+        self.locked(|slot| slot.post_usage(cpu_time).inspect(|_| self.busy()))
+    }
+
+    /// Parked: its runs were charged before the park was committed.
+    pub(crate) fn awaits_usage(&self) -> bool {
+        let state = self.state();
+        state.has(AWAITING_USAGE) && state.has(PARKED) && !state.has(USAGE)
+    }
+
+    pub(crate) fn wait_for_usage(&self) -> CpuTime {
+        debug_assert!(
+            kthread::in_kthread(),
+            "only an association's thread waits on its inbox"
+        );
+        loop {
+            let posted = self.locked(|slot| {
+                slot.state.0 |= AWAITING_USAGE;
+                slot.cpu_time
+            });
+            if let Some(cpu_time) = posted {
+                return cpu_time;
+            }
+            self.wait.store(RingWait::record(None), Ordering::Relaxed);
+            kthread::park();
+        }
     }
 
     pub(crate) fn exit_unthreaded(&self) {

@@ -53,15 +53,15 @@ use litebox_common_linux::{
     vmem::{PageFaultError, VmFlags, VmemPageFaultHandler},
 };
 use litebox_common_vm_abi::{
-    LogLevel, Placement, Populate, Prot, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Sharing,
-    StartupInfo, Status, WallClock,
+    LogLevel, Placement, Populate, Prot, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Resource, Sharing,
+    StartupInfo, Status, UsageTarget, WallClock,
 };
 use litebox_platform::sync::{
     ImmediatelyWokenUp, RawMutex as RawMutexTrait, RawMutexProvider, UnblockedOrTimedOut,
     WaitWakerProvider,
 };
 use litebox_platform::time::{
-    Instant as InstantTrait, SystemTime as SystemTimeTrait, TimeProvider,
+    CpuTime, Instant as InstantTrait, SystemTime as SystemTimeTrait, TimeProvider,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -404,6 +404,26 @@ impl TimeProvider for VmUserland {
         let WallClock { unix_ns, at } = self.wall_clock;
         SystemTime(unix_ns.saturating_add(now().0.saturating_sub(at)))
     }
+
+    /// A runner whose lockdown does not allow the call must not ask: the
+    /// kernel kills it.
+    fn thread_cpu_time(&self) -> Option<CpuTime> {
+        cpu_time(UsageTarget::Thread)
+    }
+
+    fn process_cpu_time(&self) -> Option<CpuTime> {
+        cpu_time(UsageTarget::Process)
+    }
+}
+
+fn cpu_time(target: UsageTarget) -> Option<CpuTime> {
+    let [user, system, ..] = kcall::resource_usage(Resource::CpuTime, target)
+        .ok()?
+        .values;
+    Some(CpuTime {
+        user: core::time::Duration::from_nanos(user),
+        system: core::time::Duration::from_nanos(system),
+    })
 }
 
 impl InstantTrait for Instant {

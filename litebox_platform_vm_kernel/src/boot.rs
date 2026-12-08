@@ -452,6 +452,7 @@ unsafe extern "C" fn cpu_entry(pcv: u64) -> ! {
     unsafe { start.platform.page_table_manager.base_page_table.load() };
     init_cpu(None);
     cpu::controller().expect("set by `start_cpus`").init_cpu();
+    crate::cpu_time::init_cpu();
     // A check of the wake IPI, only it ending the halt (see `start_cpu`).
     // Earlier marks (e.g., as a device interrupted before) would end it at
     // once: acknowledged, each time before the handshake is read, so that the

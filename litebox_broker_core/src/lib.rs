@@ -74,7 +74,7 @@ pub use policy::{
 use process::SharedHostNames;
 pub use process::{
     AssociationCancellation, BrokerProcess, CallerCredential, ChildImage, ProcessImage, ProcessKey,
-    ProcessLifecycleSink, ProcessShutdown, ResourceLimitEnforcement,
+    ProcessLifecycleSink, ProcessShutdown, ReleasedExit, ResourceLimitEnforcement,
 };
 use random::RandomProvider;
 use socket::{BrokerSocketPorts, SocketAddressing, SocketProvider};

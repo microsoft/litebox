@@ -53,12 +53,14 @@ mod memory;
 pub mod optee;
 pub mod sched;
 mod thread;
+mod usage;
 
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
+use core::sync::atomic::AtomicU64;
 use core::time::Duration;
 use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo};
 use litebox::utils::TruncateExt as _;
@@ -216,6 +218,10 @@ struct Inner {
     shared: Cell<bool>,
     /// The main thread first; exited threads until `sched` reaps them.
     threads: RefCell<Vec<Arc<Thread>>>,
+    reaped_usage: Cell<usage::CpuUsage>,
+    /// Its association's kernel thread's runs, added by the scheduler without
+    /// the claim (see `usage`).
+    broker_usage: Arc<AtomicU64>,
     /// The next [`Thread::id`].
     next_thread: Cell<u64>,
     /// The process clone the process made that is not adopted yet, if any, with
@@ -606,6 +612,8 @@ impl Inner {
             notified: Cell::new(false),
             shared: Cell::new(false),
             threads: RefCell::new(alloc::vec![new_thread(Thread::main(layout::UPCALL_STACK))]),
+            reaped_usage: Cell::new(usage::CpuUsage::default()),
+            broker_usage: Arc::default(),
             next_thread: Cell::new(thread::MAIN + 1),
             pending_clone: RefCell::new(None),
             next_clone: Cell::new(1),
@@ -1157,6 +1165,7 @@ impl Inner {
             }
             Request::Futex(r) => self.futex(thread, &r, slot),
             Request::InterruptThread(r) => respond(&r, slot, self.interrupt_thread(r)),
+            Request::ResourceUsage(r) => respond(&r, slot, self.resource_usage(thread, r)),
         }
     }
 
@@ -1741,6 +1750,10 @@ impl<'a, 't> Running<'a, 't> {
     /// Ends an entry: the thread resumes ring 3 without the claim, or the run
     /// ends, keeping it for the scheduler.
     fn leave(&self, claim: Claim<'a>, op: ContinueOperation) -> ContinueOperation {
+        // For other CPUs' readings (see `usage`).
+        self.thread
+            .usage
+            .confirm(usage::Sample::now(claim.platform));
         if op == ContinueOperation::Terminate {
             self.ending.set(Some(Ended::Claimed(claim)));
         }

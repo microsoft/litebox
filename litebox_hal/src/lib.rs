@@ -32,4 +32,6 @@ pub mod rng;
 #[cfg(target_arch = "x86_64")]
 pub mod serial;
 #[cfg(target_arch = "x86_64")]
+pub mod steal_time;
+#[cfg(target_arch = "x86_64")]
 pub mod virtio;

@@ -234,6 +234,11 @@ impl Owned {
         self.inner.broker.owns(thread)
     }
 
+    /// Without the claim: set at creation, and atomic.
+    pub(crate) fn broker_usage(&self) -> &Arc<AtomicU64> {
+        &self.inner.broker_usage
+    }
+
     /// Whether a CPU holds the claim.
     pub(crate) fn is_held(&self) -> bool {
         self.holder.load(Ordering::SeqCst) != NO_CPU
@@ -331,6 +336,10 @@ impl Drop for Claim<'_> {
         let inner = &owned.inner;
         let stopped = inner.is_stopped();
         let dead = inner.is_dead();
+        if dead {
+            // Before the release, after what held the claim charged its time.
+            inner.report_final_usage(owned.is_running());
+        }
         let quiescent = (stopped || inner.is_cloned()) && !owned.is_running();
         let was_stopped = owned.stopped.swap(stopped, Ordering::SeqCst);
         owned.dead.store(dead, Ordering::SeqCst);

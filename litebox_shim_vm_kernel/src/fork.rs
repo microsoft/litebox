@@ -145,6 +145,9 @@ impl Inner {
             notified: Cell::new(false),
             shared: Cell::new(false),
             threads: RefCell::new(alloc::vec![new_thread(Thread::cloned(thread, slot))]),
+            // As Linux's `fork`: the clone has used none.
+            reaped_usage: Cell::new(crate::usage::CpuUsage::default()),
+            broker_usage: alloc::sync::Arc::default(),
             next_thread: Cell::new(thread::MAIN + 1),
             pending_clone: RefCell::new(None),
             next_clone: Cell::new(1),

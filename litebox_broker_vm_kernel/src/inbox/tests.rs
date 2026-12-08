@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use super::{RingWait, Slot, Watched};
-use litebox_broker_protocol::process::ProcessExitStatus;
+use super::{AWAITING_USAGE, RingWait, Slot, Watched};
+use core::time::Duration;
+use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
 use litebox_common_vm_abi::{Status, WireFrame};
 
 const STATUS: ProcessExitStatus = ProcessExitStatus::Exited { code: 0 };
@@ -119,4 +120,24 @@ fn an_unthreaded_end_is_idle_only_once_exited() {
     assert!(!slot.state.is_idle(), "until its stack is freed");
     slot.exit();
     assert!(slot.state.is_idle());
+}
+
+const USED: CpuTime = CpuTime {
+    user: Duration::from_millis(3),
+    system: Duration::from_millis(1),
+};
+
+#[test]
+fn usage_ends_the_wait_for_it_once() {
+    let mut slot = busy();
+    park(&mut slot, 1, 0);
+    assert_eq!(slot.end(STATUS), Some(1));
+    slot.state.0 |= AWAITING_USAGE;
+    assert_eq!(slot.commit(1, None, false, counter(0)), Ok(()));
+    assert!(!slot.state.is_idle(), "until the thread exits");
+    assert_eq!(slot.post_usage(USED), Some(1));
+    assert_eq!(slot.post_usage(CpuTime::default()), None);
+    assert_eq!(slot.cpu_time, Some(USED));
+    // Posted before the wait parks: the park bounces.
+    assert_eq!(slot.commit(1, None, false, counter(0)), Err(1));
 }

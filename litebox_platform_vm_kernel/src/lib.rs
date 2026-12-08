@@ -87,6 +87,7 @@ mod arch;
 mod boot;
 pub mod clock;
 pub mod cpu;
+pub mod cpu_time;
 mod dma;
 pub mod kthread;
 pub mod mm;
@@ -618,6 +619,7 @@ impl VmKernel {
             trampoline_table: spin::Mutex::new(Some(trampoline_table)),
         }));
         kthread::init(&platform.page_table_manager.base_page_table);
+        cpu_time::init(clock);
         #[cfg(debug_assertions)]
         kthread::self_check();
         platform
@@ -1858,6 +1860,7 @@ unsafe extern "C" fn reenter_handler(thread_ctx: &ThreadContext) {
 }
 
 unsafe extern "C" fn syscall_handler(thread_ctx: &ThreadContext) {
+    cpu_time::left_user();
     // Safety: entered from user mode; see `ThreadContext`.
     let ctx = unsafe { &mut *thread_ctx.ctx };
     if !ctx.has_user_return_addresses() {
@@ -1870,6 +1873,7 @@ unsafe extern "C" fn syscall_handler(thread_ctx: &ThreadContext) {
 }
 
 unsafe extern "C" fn exception_handler(thread_ctx: &ThreadContext, cr2: usize) {
+    cpu_time::left_user();
     // Safety: entered from user mode; see `ThreadContext`.
     let ctx = unsafe { &mut *thread_ctx.ctx };
     let info = ExceptionInfo {
@@ -1890,6 +1894,7 @@ unsafe extern "C" fn exception_handler(thread_ctx: &ThreadContext, cr2: usize) {
 /// `UpcallKind::Interrupt`, defined in `litebox_common_vm_abi`, which this
 /// crate does not depend on).
 unsafe extern "C" fn interrupt_handler(thread_ctx: &ThreadContext) {
+    // `external_interrupt_handler_impl` stopped the user clock.
     // Safety: entered from user mode; see `ThreadContext`.
     let ctx = unsafe { &mut *thread_ctx.ctx };
     if let ContinueOperation::Resume = thread_ctx.shim.interrupt(ctx) {
@@ -1900,6 +1905,7 @@ unsafe extern "C" fn interrupt_handler(thread_ctx: &ThreadContext) {
 /// Returns only if `ctx` cannot return to user mode, which ends the run.
 fn resume_user(thread_ctx: &ThreadContext, ctx: &mut PtRegs) {
     if ctx.sanitize_for_user_return() {
+        cpu_time::entered_user();
         // Safety: sanitized for user mode.
         unsafe { switch_to_user(ctx) }
     }
