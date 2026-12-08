@@ -133,6 +133,14 @@ fn test_utimensat_through_broker_mount() {
     );
 }
 
+/// Runs `fsync.c`, which the sweeps run on the guest's tmpfs, in a host mount, where syncs reach
+/// host files and directories.
+#[cfg(target_os = "linux")]
+#[test]
+fn fsync_through_host_mount() {
+    run_test_through_broker_mount("./tests/fsync.c", "fsync_host_mount", "fsync: OK", |_| {});
+}
+
 /// Runs a test with its working directory on a host mount, so held directories and the cwd follow
 /// renames and removals of host directories. The host mount is the test's first argument, and
 /// `configure` sets up anything else the test needs, such as further arguments.

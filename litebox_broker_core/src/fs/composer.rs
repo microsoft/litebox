@@ -24,8 +24,8 @@ use super::backend::{
 use super::errors::open_to_walk_error;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, TruncateError,
-    UnlinkError, WalkError, WriteError,
+    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
+    TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::procfs::ProcFs;
@@ -1351,6 +1351,26 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
     fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
         let h = h.get_typed::<Self>();
         self.backend(h.mount_index).truncate(&h.handle, length)
+    }
+
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        match h {
+            HandleRef::File(h) => {
+                let h = h.get_typed::<Self>();
+                self.backend(h.mount_index)
+                    .sync(HandleRef::File(&h.handle), data_only)
+            }
+            HandleRef::Dir(h) => match &h.get_typed::<Self>().inner {
+                ComposerDirHandleInner::Virtual { .. } => Ok(()),
+                ComposerDirHandleInner::Mounted {
+                    mount_index,
+                    handle,
+                    ..
+                } => self
+                    .backend(*mount_index)
+                    .sync(HandleRef::Dir(handle), data_only),
+            },
+        }
     }
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {

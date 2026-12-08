@@ -536,6 +536,235 @@ fn test_nine_p_truncate() {
 }
 
 #[test]
+fn test_nine_p_sync() {
+    use crate::fs::backend::{Backend as _, HandleRef};
+    use crate::fs::errors::SyncError;
+
+    let server = DiodServer::start();
+    let backend = attach(server.connect(), &server, InodeAllocators::new().next());
+    let path_only = backend
+        .open_dir(backend.root(Caller::default()).unwrap(), OFlags::PATH)
+        .unwrap();
+    assert!(matches!(
+        backend.sync(HandleRef::Dir(&path_only), false),
+        Err(SyncError::PathOnly)
+    ));
+    let fs = Resolver::<TestPlatform, _>::new(backend);
+
+    let mut writer = fs
+        .open(
+            USER,
+            None,
+            "/sync_test.txt",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    fs.write(&mut writer, b"durable", None).unwrap();
+    let reader = fs
+        .open(USER, None, "/sync_test.txt", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let dir = fs
+        .open(USER, None, "/", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    for entry in [&writer, &reader, &dir] {
+        for data_only in [false, true] {
+            fs.sync(entry, data_only).expect("failed to sync via 9P");
+        }
+    }
+    drop(writer);
+
+    let content = std::fs::read_to_string(server.export_path().join("sync_test.txt")).unwrap();
+    assert_eq!(content, "durable");
+}
+
+#[test]
+fn overlay_sync_flushes_only_upper_copies() {
+    use super::fcall::{Fcall, TaggedFcall};
+    use crate::fs::UserInfo;
+    use crate::fs::overlay::Overlay;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex};
+    use std::vec::Vec;
+
+    #[derive(Default)]
+    struct Requests {
+        total: usize,
+        sync: Vec<u32>,
+    }
+
+    struct Traced(DiodTransport, Arc<Mutex<Requests>>);
+
+    impl transport::Read for Traced {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, transport::ReadError> {
+            self.0.read(buf)
+        }
+    }
+
+    impl transport::Write for Traced {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, transport::WriteError> {
+            let mut requests = self.1.lock().unwrap();
+            requests.total += 1;
+            if let Fcall::Tfsync(sync) = TaggedFcall::decode(buf).unwrap().fcall {
+                requests.sync.push(sync.datasync);
+            }
+            self.0
+                .requests
+                .write_all(buf)
+                .map_err(|_| transport::WriteError)?;
+            Ok(buf.len())
+        }
+    }
+
+    let allocators = InodeAllocators::new();
+    let connect = |server: &DiodServer| {
+        let requests = Arc::new(Mutex::new(Requests::default()));
+        let backend = attach(
+            Traced(server.connect(), requests.clone()),
+            server,
+            allocators.next(),
+        );
+        (backend, requests)
+    };
+    let upper_server = DiodServer::start();
+    let lower_server = DiodServer::start();
+    let owner = upper_server.export_path().metadata().unwrap();
+    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
+        std::eprintln!("skipping overlay sync: host uid or gid does not fit a guest id");
+        return;
+    };
+    let user = UserInfo {
+        user: uid,
+        group: gid,
+    };
+    std::fs::create_dir(lower_server.export_path().join("lower")).unwrap();
+    std::fs::write(lower_server.export_path().join("lower/file"), b"data").unwrap();
+    let (upper, upper_requests) = connect(&upper_server);
+    let (lower, lower_requests) = connect(&lower_server);
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let open = |path| {
+        fs.open(user, None, path, OFlags::RDONLY, Mode::empty())
+            .unwrap()
+    };
+
+    let root = open("/");
+    fs.mkdir(user, None, "/other", Mode::RWXU).unwrap();
+    let previous = upper_requests.lock().unwrap().total;
+    fs.sync(&root, false).unwrap();
+    assert_eq!(upper_requests.lock().unwrap().total, previous + 1);
+    assert_eq!(upper_requests.lock().unwrap().sync, [0]);
+
+    let lower = open("/lower");
+    let previous = lower_requests.lock().unwrap().total;
+    fs.sync(&lower, true).unwrap();
+    assert_eq!(lower_requests.lock().unwrap().total, previous);
+
+    fs.mkdir(user, None, "/lower/child", Mode::RWXU).unwrap();
+    fs.sync(&lower, true).unwrap();
+    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1]);
+
+    let file = open("/lower/file");
+    let previous = lower_requests.lock().unwrap().total;
+    fs.sync(&file, false).unwrap();
+    assert_eq!(lower_requests.lock().unwrap().total, previous);
+    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1]);
+
+    let written = fs
+        .open(user, None, "/lower/file", OFlags::RDWR, Mode::empty())
+        .unwrap();
+    fs.sync(&file, false).unwrap();
+    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1, 0]);
+    drop(written);
+    assert_eq!(lower_requests.lock().unwrap().sync, []);
+}
+
+#[test]
+fn overlay_sync_reaches_a_removed_materialized_directory() {
+    use super::fcall::{Fcall, TaggedFcall};
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{Arc, Mutex};
+
+    struct Traced(DiodTransport, Arc<Mutex<usize>>);
+
+    impl transport::Read for Traced {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, transport::ReadError> {
+            self.0.read(buf)
+        }
+    }
+
+    impl transport::Write for Traced {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, transport::WriteError> {
+            if let Fcall::Tfsync(_) = TaggedFcall::decode(buf).unwrap().fcall {
+                *self.1.lock().unwrap() += 1;
+            }
+            self.0
+                .requests
+                .write_all(buf)
+                .map_err(|_| transport::WriteError)?;
+            Ok(buf.len())
+        }
+    }
+
+    let server = DiodServer::start();
+    let owner = server.export_path().metadata().unwrap();
+    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
+        std::eprintln!("skipping overlay sync: host uid or gid does not fit a guest id");
+        return;
+    };
+    let user = UserInfo {
+        user: uid,
+        group: gid,
+    };
+    let allocators = InodeAllocators::new();
+    let syncs = Arc::new(Mutex::new(0));
+    let upper = attach(
+        Traced(server.connect(), syncs.clone()),
+        &server,
+        allocators.next(),
+    );
+    let lower = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/lower",
+            InitialNode::Directory {
+                mode: Mode::RWXU,
+                owner: user,
+            },
+        )],
+        allocators.next(),
+    );
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let dir = fs
+        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
+    let original = server.export_path().join("lower").metadata().unwrap().ino();
+    fs.rmdir(user, None, "/lower").unwrap();
+    // Keep the replacement from reusing the original's inode number, which 9P's qid check
+    // cannot tell apart.
+    fs.mkdir(user, None, "/spacer", Mode::RWXU).unwrap();
+    fs.mkdir(user, None, "/lower", Mode::RWXU).unwrap();
+    let replacement = server.export_path().join("lower").metadata().unwrap().ino();
+    if replacement == original {
+        std::eprintln!("skipping overlay sync: the host reused the removed directory's inode");
+        return;
+    }
+
+    fs.sync(&dir, false).unwrap();
+    assert_eq!(*syncs.lock().unwrap(), 1);
+}
+
+#[test]
 fn test_nine_p_host_files_visible() {
     let server = DiodServer::start();
 

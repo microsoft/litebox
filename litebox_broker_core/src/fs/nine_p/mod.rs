@@ -25,8 +25,8 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SeekError, SymlinkError, TruncateError,
-    UnlinkError, WalkError, WriteError, walk_error_or,
+    ReadError, RenameError, ResolutionError, RmdirError, SeekError, SymlinkError, SyncError,
+    TruncateError, UnlinkError, WalkError, WriteError, walk_error_or,
 };
 use litebox_platform::buffer::{Fault, ReadBuffer, WriteBuffer};
 use litebox_platform::sync;
@@ -693,6 +693,19 @@ where
         Ok(())
     }
 
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        let fid = match h {
+            HandleRef::File(h) => &h.get_typed::<Self>().fid,
+            HandleRef::Dir(h) => h
+                .get_typed::<Self>()
+                .reader
+                .as_ref()
+                .ok_or(SyncError::PathOnly)?,
+        };
+        self.client.fsync(&fid.fid, data_only)?;
+        Ok(())
+    }
+
     fn seek_behavior(&self, _h: &FileHandle) -> SeekBehavior {
         // 9P has no server-side file position; the resolver owns positions and passes offsets in.
         SeekBehavior::PositionBased
@@ -1106,6 +1119,7 @@ fn rgetattr_to_file_status(
 // Common POSIX error codes used when converting remote errors to specific FS error types.
 const EPERM: u32 = 1;
 const ENOENT: u32 = 2;
+const EINTR: u32 = 4;
 const EACCES: u32 = 13;
 const EBUSY: u32 = 16;
 const EEXIST: u32 = 17;
@@ -1113,12 +1127,14 @@ const EXDEV: u32 = 18;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
+const ENOSPC: u32 = 28;
 const ESPIPE: u32 = 29;
 const EROFS: u32 = 30;
 const ENAMETOOLONG: u32 = 36;
 const ENOSYS: u32 = 38;
 const ENOTEMPTY: u32 = 39;
 const EOPNOTSUPP: u32 = 95;
+const EDQUOT: u32 = 122;
 
 /// Error type for 9P operations
 #[derive(Debug, Error)]
@@ -1309,6 +1325,27 @@ impl From<Error> for SeekError {
                 _ => SeekError::Io,
             },
             _ => SeekError::Io,
+        }
+    }
+}
+
+impl From<Error> for SyncError {
+    fn from(e: Error) -> Self {
+        match e {
+            // TODO: carry a distinct "operation not permitted" error across the wire so a remote
+            // `EPERM` is not reported as `EACCES`.
+            Error::Remote(EPERM | EACCES) => SyncError::AccessNotAllowed,
+            Error::Remote(EINTR) => SyncError::Interrupted,
+            Error::Remote(EOPNOTSUPP) => SyncError::OperationNotSupported,
+            Error::Remote(EINVAL) => SyncError::NotSyncable,
+            Error::Remote(ENOSPC) => SyncError::NoSpace,
+            Error::Remote(EDQUOT) => SyncError::QuotaExceeded,
+            Error::Remote(EROFS) => SyncError::ReadOnlyFileSystem,
+            Error::Remote(_)
+            | Error::Io
+            | Error::InvalidResponse
+            | Error::InvalidPathname
+            | Error::Broker(_) => SyncError::Io,
         }
     }
 }

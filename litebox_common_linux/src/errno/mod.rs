@@ -236,6 +236,23 @@ impl From<litebox::fs::errors::ChmodError> for Errno {
     }
 }
 
+impl From<litebox::fs::errors::SyncError> for Errno {
+    fn from(value: litebox::fs::errors::SyncError) -> Self {
+        match value {
+            litebox::fs::errors::SyncError::AccessNotAllowed => Errno::EACCES,
+            litebox::fs::errors::SyncError::PathOnly => Errno::EBADF,
+            // Linux's answer for objects without an `fsync` file operation.
+            litebox::fs::errors::SyncError::NotSyncable => Errno::EINVAL,
+            litebox::fs::errors::SyncError::OperationNotSupported => Errno::EOPNOTSUPP,
+            litebox::fs::errors::SyncError::Interrupted => Errno::EINTR,
+            litebox::fs::errors::SyncError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::SyncError::QuotaExceeded => Errno::EDQUOT,
+            litebox::fs::errors::SyncError::ReadOnlyFileSystem => Errno::EROFS,
+            _ => Errno::EIO,
+        }
+    }
+}
+
 impl From<litebox::fs::errors::ChownError> for Errno {
     fn from(value: litebox::fs::errors::ChownError) -> Self {
         match value {
@@ -952,6 +969,24 @@ impl From<litebox::platform::ArchSpecificError> for Errno {
 mod tests {
     use super::Errno;
     use litebox::process::ProcessError;
+
+    #[test]
+    fn sync_preserves_broker_writeback_errors() {
+        use litebox::fs::errors::SyncError;
+        use litebox_broker_protocol::fs::FileError;
+
+        for (error, expected) in [
+            (FileError::AccessNotAllowed, Errno::EACCES),
+            (FileError::NotSyncable, Errno::EINVAL),
+            (FileError::NotSupported, Errno::EOPNOTSUPP),
+            (FileError::Interrupted, Errno::EINTR),
+            (FileError::NoSpace, Errno::ENOSPC),
+            (FileError::QuotaExceeded, Errno::EDQUOT),
+            (FileError::ReadOnlyFs, Errno::EROFS),
+        ] {
+            assert_eq!(Errno::from(SyncError::from(error)), expected);
+        }
+    }
 
     #[test]
     fn process_errors_map_to_linux_errno() {

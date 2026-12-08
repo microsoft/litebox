@@ -8,7 +8,8 @@
 use alloc::vec::Vec;
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
-use std::os::unix::fs::{FileExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::string::String;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +21,8 @@ use crate::fs::backend::Caller;
 use crate::fs::composer::Composer;
 use crate::fs::errors::{
     FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
-    RmdirError, SeekError, SymlinkError, TruncateError, UnlinkError, WalkError, WriteError,
+    RmdirError, SeekError, SymlinkError, SyncError, TruncateError, UnlinkError, WalkError,
+    WriteError,
 };
 use crate::fs::inode_allocator::{InodeAllocator, InodeAllocators};
 use crate::fs::resolver::{Resolver, ResolverEntry};
@@ -66,6 +68,7 @@ const EIO: i32 = 5;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
+const ENOSPC: i32 = 28;
 const ENOSYS: i32 = 38;
 const DT_CHR: u32 = 2;
 
@@ -88,6 +91,9 @@ struct Config {
     open_flags: u32,
     /// The inode number of a file reported as a character device, which the server cannot make.
     char_device: Option<u64>,
+    sync_error: Option<u32>,
+    sync_error_opcode: Option<Opcode>,
+    failing_opendir: Option<(&'static str, i32)>,
     /// How many more unlinks succeed before the rest fail with `EIO`.
     unlink_budget: Option<usize>,
     /// Changes the replies of these lengths.
@@ -106,6 +112,9 @@ impl Default for Config {
             readdir_cookies: ReaddirCookies::Indices,
             open_flags: 0,
             char_device: None,
+            sync_error: None,
+            sync_error_opcode: None,
+            failing_opendir: None,
             unlink_budget: None,
             tamper: None,
         }
@@ -131,11 +140,30 @@ struct NodeState {
     /// Device and inode numbers.
     object: (u64, u64),
     nlookup: u64,
+    directory: Option<File>,
+}
+
+impl NodeState {
+    fn new(path: PathBuf, metadata: &Metadata) -> Self {
+        let directory = metadata.is_dir().then(|| {
+            File::options()
+                .read(true)
+                .custom_flags(OFlags::PATH.bits().cast_signed())
+                .open(&path)
+                .unwrap()
+        });
+        Self {
+            path,
+            object: (metadata.dev(), metadata.ino()),
+            nlookup: 1,
+            directory,
+        }
+    }
 }
 
 enum OpenState {
     File(File),
-    Dir(PathBuf),
+    Dir { path: PathBuf, file: File },
 }
 
 struct Server {
@@ -144,6 +172,8 @@ struct Server {
     nodes: HashMap<u64, NodeState>,
     next_nodeid: u64,
     opens: HashMap<u64, OpenState>,
+    /// The node each open handle was opened on.
+    open_nodes: HashMap<u64, u64>,
     next_fh: u64,
     /// Every request's opcode.
     log: Vec<Opcode>,
@@ -154,6 +184,9 @@ struct Server {
     max_write: usize,
     readdir_offsets: Vec<u64>,
     transfer_offsets: Vec<(Opcode, u64)>,
+    opendir_requests: Vec<PathBuf>,
+    sync_requests: Vec<(Opcode, u32)>,
+    sync_objects: Vec<(u64, u64)>,
     /// Each `FUSE_SETATTR`'s owner and group, if it sets them; recorded, not applied, as the
     /// unprivileged server could set them only to what they are.
     owner_changes: Vec<(Option<u32>, Option<u32>)>,
@@ -165,17 +198,14 @@ impl Server {
     fn shared(config: Config) -> Arc<Mutex<Self>> {
         let export_dir = tempfile::tempdir().expect("failed to create temp dir");
         let metadata = std::fs::metadata(export_dir.path()).unwrap();
-        let root = NodeState {
-            path: export_dir.path().to_path_buf(),
-            object: (metadata.dev(), metadata.ino()),
-            nlookup: 1,
-        };
+        let root = NodeState::new(export_dir.path().to_path_buf(), &metadata);
         Arc::new(Mutex::new(Self {
             config,
             export_dir,
             nodes: HashMap::from([(abi::ROOT_ID, root)]),
             next_nodeid: abi::ROOT_ID + 1,
             opens: HashMap::new(),
+            open_nodes: HashMap::new(),
             next_fh: 1,
             log: Vec::new(),
             violations: Vec::new(),
@@ -183,6 +213,9 @@ impl Server {
             max_write: 0,
             readdir_offsets: Vec::new(),
             transfer_offsets: Vec::new(),
+            opendir_requests: Vec::new(),
+            sync_requests: Vec::new(),
+            sync_objects: Vec::new(),
             owner_changes: Vec::new(),
             round_trips_left: None,
         }))
@@ -225,10 +258,12 @@ impl Server {
             15 => Opcode::Read,
             16 => Opcode::Write,
             18 => Opcode::Release,
+            20 => Opcode::Fsync,
             26 => Opcode::Init,
             27 => Opcode::Opendir,
             28 => Opcode::Readdir,
             29 => Opcode::Releasedir,
+            30 => Opcode::Fsyncdir,
             34 => Opcode::Access,
             35 => Opcode::Create,
             42 => Opcode::BatchForget,
@@ -255,7 +290,7 @@ impl Server {
             Ok(self.init(&mut r))
         } else if self.nodes.contains_key(&nodeid) {
             let path = self.locate(nodeid);
-            self.dispatch(opcode, &path, &mut r, room)
+            self.dispatch(opcode, nodeid, &path, &mut r, room)
         } else {
             self.violations
                 .push(std::format!("{opcode:?} on unknown node {nodeid}"));
@@ -275,6 +310,7 @@ impl Server {
     fn dispatch(
         &mut self,
         opcode: Opcode,
+        nodeid: u64,
         path: &Path,
         r: &mut Reader<'_>,
         room: usize,
@@ -366,8 +402,9 @@ impl Server {
                     let permissions = std::fs::Permissions::from_mode(mode);
                     match held {
                         None => std::fs::set_permissions(path, permissions),
-                        Some(OpenState::File(file)) => file.set_permissions(permissions),
-                        Some(OpenState::Dir(dir)) => std::fs::set_permissions(dir, permissions),
+                        Some(OpenState::File(file) | OpenState::Dir { file, .. }) => {
+                            file.set_permissions(permissions)
+                        }
                     }
                     .map_err(errno)?;
                 }
@@ -383,7 +420,7 @@ impl Server {
                         // Through the handle's own descriptor, as a passthrough server does: a
                         // read-only one cannot truncate.
                         Some(OpenState::File(file)) => file.set_len(size).map_err(errno)?,
-                        Some(OpenState::Dir(_)) => return Err(EBADF),
+                        Some(OpenState::Dir { .. }) => return Err(EBADF),
                     }
                 }
                 let time = |set, now, seconds, nanoseconds| {
@@ -408,8 +445,7 @@ impl Server {
                         .map_err(errno)?;
                 }
                 let metadata = match held {
-                    Some(OpenState::File(file)) => file.metadata(),
-                    Some(OpenState::Dir(dir)) => std::fs::symlink_metadata(dir),
+                    Some(OpenState::File(file) | OpenState::Dir { file, .. }) => file.metadata(),
                     None => std::fs::symlink_metadata(path),
                 };
                 Ok(self.attr_out(&metadata.map_err(errno)?))
@@ -458,9 +494,26 @@ impl Server {
                     return Err(EINVAL);
                 }
                 let file = open_options(flags).open(path).map_err(errno)?;
-                Ok(self.open(OpenState::File(file)))
+                Ok(self.open(nodeid, OpenState::File(file)))
             }
-            Opcode::Opendir => Ok(self.open(OpenState::Dir(path.to_path_buf()))),
+            Opcode::Opendir => {
+                self.opendir_requests.push(path.to_path_buf());
+                if let Some((name, error)) = self.config.failing_opendir
+                    && path.file_name().is_some_and(|part| part == name)
+                {
+                    return Err(error);
+                }
+                let directory = self.nodes[&nodeid].directory.as_ref().ok_or(EBADF)?;
+                let file = File::open(std::format!("/proc/self/fd/{}", directory.as_raw_fd()))
+                    .map_err(errno)?;
+                Ok(self.open(
+                    nodeid,
+                    OpenState::Dir {
+                        path: path.to_path_buf(),
+                        file,
+                    },
+                ))
+            }
             Opcode::Read => {
                 let (fh, offset, size) = read_in(r);
                 self.check_transfer(opcode, offset, size, self.max_read);
@@ -479,7 +532,7 @@ impl Server {
             Opcode::Readdir => {
                 let (fh, offset, size) = read_in(r);
                 self.readdir_offsets.push(offset);
-                let Some(OpenState::Dir(path)) = self.opens.get(&fh) else {
+                let Some(OpenState::Dir { path, .. }) = self.opens.get(&fh) else {
                     return Err(EBADF);
                 };
                 readdir(path, offset, size, &self.config)
@@ -500,11 +553,46 @@ impl Server {
                     .map(u32::to_le_bytes)
                     .concat())
             }
+            Opcode::Fsync | Opcode::Fsyncdir => {
+                let fh = r.u64().unwrap();
+                let flags = r.u32().unwrap();
+                assert_eq!(r.u32().unwrap(), 0);
+                assert_eq!(r.rest(), []);
+                let ((Opcode::Fsync, Some(OpenState::File(file)))
+                | (Opcode::Fsyncdir, Some(OpenState::Dir { file, .. }))) =
+                    (opcode, self.opens.get(&fh))
+                else {
+                    return Err(EBADF);
+                };
+                if self.open_nodes.get(&fh) != Some(&nodeid) {
+                    self.violations
+                        .push(std::format!("{opcode:?} of {fh} on node {nodeid}"));
+                }
+                if let Some(error) = self.config.sync_error
+                    && self
+                        .config
+                        .sync_error_opcode
+                        .is_none_or(|only| only == opcode)
+                {
+                    return Err(i32::try_from(error).unwrap());
+                }
+                match flags {
+                    0 => file.sync_all(),
+                    1 => file.sync_data(),
+                    _ => return Err(EINVAL),
+                }
+                .map_err(errno)?;
+                let metadata = file.metadata().map_err(errno)?;
+                self.sync_objects.push((metadata.dev(), metadata.ino()));
+                self.sync_requests.push((opcode, flags));
+                Ok(Vec::new())
+            }
             Opcode::Release | Opcode::Releasedir => {
                 let fh = r.u64().unwrap();
+                self.open_nodes.remove(&fh);
                 match (opcode, self.opens.remove(&fh)) {
                     (Opcode::Release, Some(OpenState::File(_)))
-                    | (Opcode::Releasedir, Some(OpenState::Dir(_))) => Ok(Vec::new()),
+                    | (Opcode::Releasedir, Some(OpenState::Dir { .. })) => Ok(Vec::new()),
                     _ => {
                         self.violations.push(std::format!("{opcode:?} of {fh}"));
                         Err(EBADF)
@@ -522,7 +610,8 @@ impl Server {
                 let file = options.open(&path).map_err(errno)?;
                 let metadata = file.metadata().map_err(errno)?;
                 let mut out = self.entry(path, &metadata);
-                out.extend(self.open(OpenState::File(file)));
+                let child = u64::from_le_bytes(out[..8].try_into().unwrap());
+                out.extend(self.open(child, OpenState::File(file)));
                 Ok(out)
             }
             Opcode::Unlink => {
@@ -611,11 +700,7 @@ impl Server {
         } else {
             let nodeid = self.next_nodeid;
             self.next_nodeid += 1;
-            let node = NodeState {
-                path,
-                object,
-                nlookup: 1,
-            };
+            let node = NodeState::new(path, metadata);
             self.nodes.insert(nodeid, node);
             nodeid
         };
@@ -656,7 +741,7 @@ impl Server {
     /// Moves the nodes and open directories at or below `old` to `new`.
     fn moved(&mut self, old: &Path, new: &Path) {
         let dirs = self.opens.values_mut().filter_map(|open| match open {
-            OpenState::Dir(path) => Some(path),
+            OpenState::Dir { path, .. } => Some(path),
             OpenState::File(_) => None,
         });
         for moved in (self.nodes.values_mut().map(|node| &mut node.path)).chain(dirs) {
@@ -681,12 +766,13 @@ impl Server {
         }
     }
 
-    fn open(&mut self, open: OpenState) -> Vec<u8> {
+    fn open(&mut self, nodeid: u64, open: OpenState) -> Vec<u8> {
         let fh = self.next_fh;
         self.next_fh += 1;
+        self.open_nodes.insert(fh, nodeid);
         let open_flags = match open {
             OpenState::File(_) => self.config.open_flags,
-            OpenState::Dir(_) => 0,
+            OpenState::Dir { .. } => 0,
         };
         self.opens.insert(fh, open);
         let mut out = fh.to_le_bytes().to_vec();
@@ -1033,6 +1119,110 @@ fn ino(path: &Path) -> u64 {
 }
 
 #[test]
+fn test_fuse_sync() {
+    let h = Harness::new();
+    let file =
+        h.fs.open(
+            USER,
+            None,
+            "/file",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    let dir = open_dir(&h.fs, "/");
+    for data_only in [false, true] {
+        h.fs.sync(&file, data_only).unwrap();
+        h.fs.sync(&dir, data_only).unwrap();
+    }
+    assert_eq!(
+        h.server.lock().unwrap().sync_requests,
+        [
+            (Opcode::Fsync, 0),
+            (Opcode::Fsyncdir, 0),
+            (Opcode::Fsync, 1),
+            (Opcode::Fsyncdir, 1)
+        ]
+    );
+    drop((file, dir));
+    h.finish();
+}
+
+#[test]
+fn test_fuse_sync_propagates_writeback_errors() {
+    for errno in [
+        super::EINTR,
+        super::EOPNOTSUPP,
+        super::ENOSPC,
+        super::EDQUOT,
+        super::EROFS,
+    ] {
+        let h = Harness::with(Config {
+            sync_error: Some(errno),
+            ..Config::default()
+        });
+        let file =
+            h.fs.open(
+                USER,
+                None,
+                "/file",
+                OFlags::CREAT | OFlags::RDWR,
+                Mode::RWXU,
+            )
+            .unwrap();
+        let dir = open_dir(&h.fs, "/");
+        for entry in [&file, &dir] {
+            for data_only in [false, true] {
+                let error = h.fs.sync(entry, data_only).unwrap_err();
+                assert!(matches!(
+                    (errno, error),
+                    (super::EINTR, SyncError::Interrupted)
+                        | (super::EOPNOTSUPP, SyncError::OperationNotSupported)
+                        | (super::ENOSPC, SyncError::NoSpace)
+                        | (super::EDQUOT, SyncError::QuotaExceeded)
+                        | (super::EROFS, SyncError::ReadOnlyFileSystem)
+                ));
+            }
+        }
+        drop((file, dir));
+        h.finish();
+    }
+}
+
+#[test]
+fn test_fuse_sync_caches_unsupported_opcodes_independently() {
+    for unsupported in [Opcode::Fsync, Opcode::Fsyncdir] {
+        let h = Harness::with(Config {
+            sync_error: Some(super::ENOSYS),
+            sync_error_opcode: Some(unsupported),
+            ..Config::default()
+        });
+        let file =
+            h.fs.open(
+                USER,
+                None,
+                "/file",
+                OFlags::CREAT | OFlags::RDWR,
+                Mode::RWXU,
+            )
+            .unwrap();
+        let dir = open_dir(&h.fs, "/");
+        for data_only in [false, true] {
+            h.fs.sync(&file, data_only).unwrap();
+            h.fs.sync(&dir, data_only).unwrap();
+        }
+        for opcode in [Opcode::Fsync, Opcode::Fsyncdir] {
+            assert_eq!(
+                h.server.lock().unwrap().count(opcode),
+                if opcode == unsupported { 1 } else { 2 }
+            );
+        }
+        drop((file, dir));
+        h.finish();
+    }
+}
+
+#[test]
 fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
     use crate::fs::UserInfo;
     use crate::fs::in_mem::{InMem, InitialNode};
@@ -1102,6 +1292,99 @@ fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
         .unwrap();
     assert_eq!(held_names, names(&fresh));
     drop((held, fresh, fs));
+    server.lock().unwrap().assert_clean();
+}
+
+#[test]
+fn overlay_sync_opens_materialized_directories_lazily() {
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    let owner = std::fs::metadata(&export).unwrap();
+    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
+        std::eprintln!("skipping overlay sync: host uid or gid does not fit a guest id");
+        return;
+    };
+    let user = UserInfo {
+        user: uid,
+        group: gid,
+    };
+    let allocators = InodeAllocators::new();
+    let upper = connect_with(&server, allocators.next()).unwrap();
+    let lower = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/lower",
+            InitialNode::Directory {
+                mode: Mode::RWXU,
+                owner: user,
+            },
+        )],
+        allocators.next(),
+    );
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let dir = fs
+        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let other_dir = fs
+        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let late_dir = fs
+        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.sync(&dir, false).unwrap();
+    assert_eq!(server.lock().unwrap().sync_objects, [] as [(u64, u64); 0]);
+    let opendirs = || {
+        server
+            .lock()
+            .unwrap()
+            .opendir_requests
+            .iter()
+            .filter(|path| *path == &export.join("lower"))
+            .count()
+    };
+    assert_eq!(opendirs(), 0);
+    server.lock().unwrap().config.failing_opendir = Some(("lower", EIO));
+    fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
+    assert_eq!(opendirs(), 0);
+    assert_err!(fs.sync(&dir, false), SyncError::Io);
+    server.lock().unwrap().config.failing_opendir = Some(("lower", ENOSPC));
+    assert_err!(fs.sync(&other_dir, false), SyncError::NoSpace);
+    assert_eq!(opendirs(), 2);
+    server.lock().unwrap().config.failing_opendir = None;
+    for entry in [&dir, &other_dir] {
+        fs.sync(entry, false).unwrap();
+    }
+    assert_eq!(opendirs(), 4);
+    server.lock().unwrap().config.failing_opendir = Some(("lower", EIO));
+    fs.sync(&dir, true).unwrap();
+    assert_eq!(opendirs(), 4);
+    server.lock().unwrap().config.failing_opendir = None;
+    fs.chmod(user, None, "/lower", Mode::empty()).unwrap();
+    let metadata = std::fs::metadata(export.join("lower")).unwrap();
+    let object = (metadata.dev(), metadata.ino());
+    server.lock().unwrap().config.failing_opendir = Some(("lower", EACCES));
+    let result = fs.sync(&dir, false);
+    let first_sync = fs.sync(&late_dir, false);
+    server.lock().unwrap().config.failing_opendir = None;
+    fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
+    result.unwrap();
+    assert_err!(first_sync, SyncError::AccessNotAllowed);
+
+    fs.rmdir(user, None, "/lower").unwrap();
+    fs.mkdir(user, None, "/lower", Mode::RWXU).unwrap();
+    assert_ne!(ino(&export.join("lower")), object.1);
+    fs.sync(&dir, true).unwrap();
+    fs.sync(&other_dir, true).unwrap();
+    fs.sync(&late_dir, true).unwrap();
+    assert_eq!(server.lock().unwrap().sync_objects, [object; 7]);
+    drop((dir, other_dir, late_dir, fs));
     server.lock().unwrap().assert_clean();
 }
 

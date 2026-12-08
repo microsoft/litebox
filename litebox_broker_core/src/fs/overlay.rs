@@ -32,8 +32,8 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, TruncateError,
-    UnlinkError, WalkError, WriteError,
+    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
+    TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::errors::{open_to_walk_error, walk_error_or};
 use super::inode_allocator::InodeAllocator;
@@ -78,6 +78,15 @@ struct DirectoryState<P: RawSyncPrimitivesProvider> {
     layers: ResolvedDir,
     /// Indicates the resolved layers are stale and need to be refreshed.
     needs_refresh: bool,
+    /// An opened upper handle, acquired before removal for opens that have not acquired their own:
+    /// a removed object may no longer be reachable through a walked handle.
+    removed_upper: Option<DirHandle>,
+}
+
+struct OpenDirectory {
+    layer: Option<usize>,
+    handle: DirHandle,
+    flags: OFlags,
 }
 
 struct Namespace<P: RawSyncPrimitivesProvider> {
@@ -102,6 +111,7 @@ impl<P: RawSyncPrimitivesProvider> Namespace<P> {
             path: Ok(path.clone()),
             layers,
             needs_refresh: false,
+            removed_upper: None,
         }));
         self.directories.insert(path, Arc::downgrade(&directory));
         directory
@@ -179,7 +189,7 @@ pub struct OverlayResolvedFile<'a, Platform: RawSyncPrimitivesProvider> {
 /// renames instead of naming the path it was opened at.
 pub struct OverlayDir<P: RawSyncPrimitivesProvider> {
     directory: Arc<SharedDirectory<P>>,
-    opened: DirHandle,
+    opened: Arc<Mutex<P, OpenDirectory>>,
 }
 
 impl<P: RawSyncPrimitivesProvider> Clone for OverlayDir<P> {
@@ -213,6 +223,7 @@ enum OverlayFileLayer {
     Lower {
         layer: usize,
         handle: FileHandle,
+        file_type: FileType,
         /// The overlay identity of the file, under which a later copy-up records its upper handle.
         node: NodeInfo,
     },
@@ -960,7 +971,10 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         state.ids.insert(layer_node(None, upper), id);
         // TODO: key `copied_up` by a stable backend identity (e.g., FUSE connection plus node ID)
         // rather than the backend-reported inode, which can collide and redirect a lower file's
-        // reads, writes and truncates to another file's upper copy.
+        // reads, writes, truncates and syncs to another file's upper copy.
+        // TODO: give each independent overlay open its own upper handle (shared by duplicates)
+        // so that a writeback error is reported to every open description that `fsync`s, as on
+        // Linux, rather than only to the first caller sharing this handle.
         if let Some(file) = upper_file {
             state.copied_up.insert(id, file.clone());
         }
@@ -1120,6 +1134,18 @@ fn layer_node(layer: Option<usize>, node: NodeInfo) -> LayerNode {
     match layer {
         None => LayerNode::Upper(node),
         Some(layer) => LayerNode::Lower(layer, node),
+    }
+}
+
+fn open_to_sync_error(error: OpenError) -> SyncError {
+    litebox_util_log::debug!("overlay sync handle acquisition failed: {error}");
+    match error {
+        OpenError::AccessNotAllowed
+        | OpenError::NoWritePerms
+        | OpenError::PathError(PathError::NoSearchPerms) => SyncError::AccessNotAllowed,
+        OpenError::ReadOnlyFileSystem => SyncError::ReadOnlyFileSystem,
+        OpenError::NoSpace => SyncError::NoSpace,
+        _ => SyncError::Io,
     }
 }
 
@@ -1317,7 +1343,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             resolved,
             mut locked,
         } = dir.into_typed::<Self>();
-        let (_, backend, handle) = self.owning_dir(&resolved).ok_or(OpenError::Io)?;
+        let (layer, backend, handle) = self.owning_dir(&resolved).ok_or(OpenError::Io)?;
         let handle = backend.open_dir(
             backend.walking_dir_at(handle).map_err(OpenError::from)?,
             flags,
@@ -1328,7 +1354,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         };
         Ok(DirHandle::from_typed::<Self>(OverlayDir {
             directory,
-            opened: handle,
+            opened: Arc::new(Mutex::new(OpenDirectory {
+                layer,
+                handle,
+                flags,
+            })),
         }))
     }
 
@@ -1431,6 +1461,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 OverlayFileLayer::Lower {
                     layer,
                     handle: file,
+                    file_type: status.file_type,
                     node,
                 }
             }
@@ -1453,12 +1484,16 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     // entry (if it still has one), not its open-time name.
                     return Err(OpenError::NotSupported);
                 }
-                let OverlayFileLayer::Lower { node, .. } = file.layer else {
+                let OverlayFileLayer::Lower {
+                    node, file_type, ..
+                } = file.layer
+                else {
                     unreachable!()
                 };
                 Ok(OverlayFileLayer::Lower {
                     layer,
                     handle: backend.reopen_file(handle.clone(), flags - OFlags::APPEND)?,
+                    file_type,
                     node,
                 })
             } else {
@@ -1539,6 +1574,68 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         match &file.layer {
             OverlayFileLayer::Upper(handle) => self.upper.truncate(handle, length),
             OverlayFileLayer::Lower { .. } => Err(TruncateError::NotForWriting),
+        }
+    }
+
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        match h {
+            HandleRef::File(handle) => {
+                let file = handle.get_typed::<Self>();
+                self.with_file(file, |layer, backend, handle| {
+                    if layer.is_some()
+                        && matches!(
+                            file.layer,
+                            OverlayFileLayer::Lower {
+                                file_type: FileType::RegularFile,
+                                ..
+                            }
+                        )
+                    {
+                        Ok(())
+                    } else {
+                        backend.sync(HandleRef::File(handle), data_only)
+                    }
+                })
+            }
+            HandleRef::Dir(handle) => {
+                let dir = handle.get_typed::<Self>();
+                // Once acquired, the upper handle is never replaced, so it can be used without the
+                // namespace lock.
+                let ready = {
+                    let opened = dir.opened.lock();
+                    opened.layer.is_none().then(|| opened.handle.clone())
+                };
+                let upper = if let Some(upper) = ready {
+                    upper
+                } else {
+                    let locked = self.namespace.lock();
+                    let mut directory = dir.directory.lock();
+                    let mut opened = dir.opened.lock();
+                    if opened.layer.is_some()
+                        && let Some(upper) = &directory.removed_upper
+                    {
+                        opened.handle = upper.clone();
+                        opened.layer = None;
+                    }
+                    if opened.layer.is_some() {
+                        self.refresh_directory(&locked, &mut directory)
+                            .map_err(open_to_sync_error)?;
+                        let Some(upper) = directory.layers.upper.as_ref() else {
+                            return Ok(());
+                        };
+                        let handle = self
+                            .upper
+                            .walking_dir_at(upper)
+                            .map_err(OpenError::from)
+                            .and_then(|dir| self.upper.open_dir(dir, opened.flags))
+                            .map_err(open_to_sync_error)?;
+                        opened.handle = handle;
+                        opened.layer = None;
+                    }
+                    opened.handle.clone()
+                };
+                self.upper.sync(HandleRef::Dir(&upper), data_only)
+            }
         }
     }
 
@@ -1785,7 +1882,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         );
         Ok(DirHandle::from_typed::<Self>(OverlayDir {
             directory,
-            opened: child,
+            opened: Arc::new(Mutex::new(OpenDirectory {
+                layer: None,
+                handle: child,
+                flags: OFlags::PATH,
+            })),
         }))
     }
 
@@ -1895,6 +1996,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             None => resolved.upper.ok_or(RmdirError::Io)?,
         };
         if let Some(child) = &child.upper {
+            // Path-tracking backends (e.g., 9P servers such as diod) cannot reach a removed
+            // directory through a walked handle, but can through an opened one.
+            let removed_upper = held.as_ref().and_then(|_| {
+                self.upper
+                    .walking_dir_at(child)
+                    .map_err(OpenError::from)
+                    .and_then(|dir| self.upper.open_dir(dir, OFlags::RDONLY))
+                    .inspect_err(|error| {
+                        litebox_util_log::debug!("overlay rmdir could not open {name}: {error}");
+                    })
+                    .ok()
+            });
             let cleared = self
                 .clear_markers(&locked, child)
                 .map_err(unlink_to_open_error)
@@ -1909,6 +2022,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     let _rollback_marker = self.create_marker(&locked, child, &marker);
                 }
                 return Err(error);
+            }
+            if let Some(directory) = &held {
+                directory.lock().removed_upper = removed_upper;
             }
         }
         locked.relocate_or_detach_held_dirs(&child_path, None, &parent);

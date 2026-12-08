@@ -117,6 +117,30 @@ pub enum SeekError {
     Io,
 }
 
+/// Possible errors when syncing a file.
+#[non_exhaustive]
+#[derive(Error, Debug)]
+pub enum SyncError {
+    #[error("requested access is not allowed")]
+    AccessNotAllowed,
+    #[error("the descriptor is path-only")]
+    PathOnly,
+    #[error("the object does not support synchronization to storage")]
+    NotSyncable,
+    #[error("the backend does not support the requested sync operation")]
+    OperationNotSupported,
+    #[error("the operation was interrupted")]
+    Interrupted,
+    #[error("no space is left on the device")]
+    NoSpace,
+    #[error("disk quota exceeded")]
+    QuotaExceeded,
+    #[error("the file system is read-only")]
+    ReadOnlyFileSystem,
+    #[error("I/O error")]
+    Io,
+}
+
 /// Possible errors when truncating a file.
 #[derive(Error, Debug)]
 pub enum TruncateError {

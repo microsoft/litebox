@@ -21,8 +21,8 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, TruncateError, UnlinkError,
-    WalkError, WriteError,
+    ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError, TruncateError,
+    UnlinkError, WalkError, WriteError,
 };
 use super::inode_allocator::InodeAllocator;
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
@@ -636,6 +636,14 @@ impl Backend for Devices {
 
     fn truncate(&self, _h: &FileHandle, _len: usize) -> Result<(), TruncateError> {
         Err(TruncateError::IsTerminalDevice)
+    }
+
+    /// Devices hold no storage to flush; their directories have nothing to flush either.
+    fn sync(&self, h: HandleRef<'_>, _data_only: bool) -> Result<(), SyncError> {
+        match h {
+            HandleRef::File(_) => Err(SyncError::NotSyncable),
+            HandleRef::Dir(_) => Ok(()),
+        }
     }
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {

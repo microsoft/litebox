@@ -64,6 +64,26 @@ pub(crate) mod linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) mod windows;
 
+fn sync_host_file(file: &File, data_only: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if data_only {
+            rustix::fs::fdatasync(file)
+        } else {
+            rustix::fs::fsync(file)
+        }
+        .map_err(Into::into)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if data_only {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        }
+    }
+}
+
 /// Reads from `file` at `offset` into `buf` with one positioned read.
 pub(crate) fn read_slice_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
     check_offset(offset)?;
@@ -110,7 +130,7 @@ use litebox_broker_core::fs::backend::{
 };
 use litebox_broker_core::fs::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use litebox_broker_core::fs::inode_allocator::InodeAllocator;
@@ -864,6 +884,8 @@ impl Backend for LocalFs {
         if flags.contains(OFlags::TRUNC) && !flags.contains(OFlags::PATH) {
             return Err(OpenError::AccessNotAllowed);
         }
+        #[cfg(target_os = "linux")]
+        let mut dir = dir;
         if !flags.contains(OFlags::PATH) {
             if flags.intersects(OFlags::WRONLY | OFlags::RDWR) {
                 // Linux would return EISDIR, but `OpenError` cannot express it; the in-memory
@@ -873,6 +895,12 @@ impl Backend for LocalFs {
                     "accepting writable directory open without host permission check"
                 );
             } else {
+                #[cfg(target_os = "linux")]
+                {
+                    let file = File::open(&dir.location).map_err(open_error)?;
+                    dir.location = Location::opened(Arc::new(file));
+                }
+                #[cfg(not(target_os = "linux"))]
                 // std has no portable open-directory-for-reading call, so a listing probes the
                 // host's read permission.
                 let _ = fs::read_dir(&dir.location).map_err(open_error)?;
@@ -1195,6 +1223,33 @@ impl Backend for LocalFs {
             .ok_or(TruncateError::NotForWriting)?;
         file.set_len(u64::try_from(length).map_err(|_| TruncateError::Io)?)
             .map_err(|_| TruncateError::Io)
+    }
+
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        match h {
+            HandleRef::File(h) => {
+                let file = h.get_typed::<Self>();
+                if !self.valid_file(file) {
+                    return Err(SyncError::Io);
+                }
+                let host = file.file.as_ref().ok_or(SyncError::PathOnly)?;
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if !file.writable {
+                    return windows::sync_with_write_access(host, data_only)
+                        .map_err(io_errors::sync_error);
+                }
+                sync_host_file(host, data_only).map_err(io_errors::sync_error)
+            }
+            HandleRef::Dir(h) => {
+                let dir = h.get_typed::<Self>();
+                if !self.valid_dir(dir) {
+                    return Err(SyncError::Io);
+                }
+                dir.location
+                    .sync_dir(data_only)
+                    .map_err(io_errors::sync_error)
+            }
+        }
     }
 
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {

@@ -53,6 +53,75 @@ fn backend(root: &Path) -> LocalFs {
 
 #[cfg(unix)]
 #[test]
+fn sync_flushes_open_files_and_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("dir")).unwrap();
+    fs::write(temp.path().join("file"), b"data").unwrap();
+    let local = backend(temp.path());
+    let resolve = |name: &str| {
+        let Resolution::Found(target) = local
+            .resolve(
+                Caller::default(),
+                local.root(Caller::default()).unwrap(),
+                &[name],
+                &|_| unreachable!(),
+            )
+            .unwrap()
+        else {
+            panic!("expected {name}")
+        };
+        target
+    };
+    for flags in [OFlags::RDONLY, OFlags::WRONLY] {
+        let ResolvedTarget::File(file) = resolve("file") else {
+            panic!("expected file")
+        };
+        let file = local.open_file(file, flags).unwrap();
+        for data_only in [false, true] {
+            local.sync(HandleRef::File(&file), data_only).unwrap();
+        }
+    }
+
+    let ResolvedTarget::Dir(dir) = resolve("dir") else {
+        panic!("expected directory")
+    };
+    let dir = local.open_dir(dir, OFlags::RDONLY).unwrap();
+    let host_dir = temp.path().join("dir");
+    let permissions = fs::metadata(&host_dir).unwrap().permissions();
+    fs::set_permissions(&host_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let results = [false, true].map(|data_only| local.sync(HandleRef::Dir(&dir), data_only));
+    fs::set_permissions(&host_dir, permissions).unwrap();
+    for result in results {
+        result.unwrap();
+    }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn sync_flushes_read_only_file_after_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("original"), b"data").unwrap();
+    let local = backend(temp.path());
+    let Resolution::Found(ResolvedTarget::File(file)) = local
+        .resolve(
+            Caller::default(),
+            local.root(Caller::default()).unwrap(),
+            &["original"],
+            &|_| unreachable!(),
+        )
+        .unwrap()
+    else {
+        panic!("expected file")
+    };
+    let file = local.open_file(file, OFlags::RDONLY).unwrap();
+    fs::rename(temp.path().join("original"), temp.path().join("moved")).unwrap();
+    for data_only in [false, true] {
+        local.sync(HandleRef::File(&file), data_only).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn descriptor_chmod_survives_rename_and_unlink() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("original"), b"data").unwrap();

@@ -54,6 +54,33 @@ fn in_mem_fs() -> Resolver<TestPlatform, InMem<TestPlatform>> {
 }
 
 #[test]
+fn in_mem_sync_accepts_any_access_but_path_only() {
+    use super::errors::SyncError;
+
+    let fs = in_mem_fs();
+    fs.chmod(ROOT, None, "/", Mode::SUPPORTED).unwrap();
+    fs.mkdir(USER, None, "/directory", Mode::RWXU).unwrap();
+    for (path, flags) in [
+        ("/file", OFlags::CREAT | OFlags::RDWR),
+        ("/file", OFlags::RDONLY),
+        ("/directory", OFlags::RDONLY),
+    ] {
+        let entry = fs.open(USER, None, path, flags, Mode::RWXU).unwrap();
+        fs.sync(&entry, false).unwrap();
+        fs.sync(&entry, true).unwrap();
+    }
+    for path in ["/file", "/directory"] {
+        let path_only = fs
+            .open(USER, None, path, OFlags::PATH, Mode::empty())
+            .unwrap();
+        assert!(matches!(
+            fs.sync(&path_only, false),
+            Err(SyncError::PathOnly)
+        ));
+    }
+}
+
+#[test]
 fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     use super::composer::Composer;
     use super::in_mem::InitialNode;
@@ -4380,6 +4407,51 @@ mod devices {
                 .build()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn sync_rejects_device_files_but_not_their_directories() {
+        use crate::fs::errors::SyncError;
+
+        let fs = devices_fs(Arc::new(TestStdioProvider::default()));
+        for path in ["/", "/dev", "/dev/pts"] {
+            let dir = fs
+                .open(USER, None, path, OFlags::RDONLY, Mode::empty())
+                .unwrap();
+            fs.sync(&dir, false).unwrap();
+        }
+        let null = fs
+            .open(USER, None, "/dev/null", OFlags::RDWR, Mode::empty())
+            .unwrap();
+        assert!(matches!(fs.sync(&null, true), Err(SyncError::NotSyncable)));
+    }
+
+    #[test]
+    fn overlay_preserves_lower_device_sync_semantics() {
+        use crate::fs::errors::SyncError;
+        use crate::fs::in_mem::InMem;
+        use crate::fs::inode_allocator::InodeAllocators;
+        use crate::fs::overlay::Overlay;
+
+        let allocators = InodeAllocators::new();
+        let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+            InMem::<TestPlatform>::new(allocators.next()),
+            Devices::new(
+                allocators.next(),
+                Arc::new(TestStdioProvider::default()),
+                Arc::new(TestRandomProvider),
+            ),
+            allocators.next(),
+        ));
+        let null = fs
+            .open(USER, None, "/null", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        for data_only in [false, true] {
+            assert!(matches!(
+                fs.sync(&null, data_only),
+                Err(SyncError::NotSyncable)
+            ));
+        }
     }
 
     /// Held device directories name themselves and walk up through `..` to the root.
