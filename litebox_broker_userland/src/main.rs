@@ -437,7 +437,7 @@ where
             None => in_mem,
         }
     };
-    let devices = |allocator| {
+    let devices = move |allocator| {
         litebox_broker_core::fs::devices::Devices::new(
             allocator,
             Arc::clone(&stdio) as Arc<dyn litebox_broker_core::stdio::StdioProvider>,
@@ -446,6 +446,7 @@ where
     };
     let mut containers = Vec::new();
     let mut builder = Composer::<Platform>::builder()
+        .runtime_devices(devices.clone())
         .mount_nestable("/", |allocators| {
             let upper = in_mem(
                 vec![
@@ -461,7 +462,7 @@ where
             Overlay::<Platform>::new(upper, tar, allocators.next())
         })
         .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
-        .mount("/dev", devices);
+        .mount("/dev", &devices);
     for (root, tar) in containers {
         // Only what the containerd shim put in the archive, with the root's mode and owner too.
         let (mode, owner) = tar.root_mode_and_owner();
@@ -475,7 +476,7 @@ where
                 &format!("{root}/proc"),
                 litebox_broker_core::fs::procfs::ProcFs::new,
             )
-            .mount(&format!("{root}/dev"), devices);
+            .mount(&format!("{root}/dev"), &devices);
     }
     let mounts = mounts
         .iter()

@@ -2,24 +2,33 @@
 // Licensed under the MIT license.
 
 // The protocol between the LiteBox guest service and the containerd shim: ttrpc over protobuf,
-// modelled on Kata Containers' agent API (`agent.proto`), with only what the shim uses.
+// modelled on Kata Containers' agent API (`agent.proto`), with only what the containerd shim uses.
 //
-// The guest service runs as guest root, over a pod's archive, one container at a time for now. It
-// starts a container's init process in PID and mount namespaces of its own, which its exec
-// processes join, with the container's root file system in the guest's,
-// `/run/containers/<ID>/rootfs`, as their root. A process is named by its container's ID and its
-// exec ID: the empty one for the container's init process, and for an exec process one that the
-// shim never reuses in the container. Failures are answered with ttrpc statuses. A request whose
-// deadline passes is answered `DEADLINE_EXCEEDED`, but may still take effect: `StartContainer` and
-// `ExecProcess` go on to start their process.
+// The containerd shim is the guest service's only client: the guest's processes cannot reach its
+// vsock port. As containerd does, it sends a container's lifecycle requests (`CreateContainer`,
+// `StartContainer`, `RemoveContainer`) one at a time, each answered: one not answered by its
+// deadline makes it take the guest service for dead. The guest service relies on that rather than
+// guard against other interleavings.
 //
-// Lifecycle: `CreateContainer` prepares a container's init process, and the first `StartContainer`
-// launches it: later ones fail with `FAILED_PRECONDITION`. `ExecProcess` runs an exec process at
-// once; if the container ends meanwhile, it may succeed for a process that never ran, as runc's
+// The guest service runs as guest root, over a pod's archive, and runs its containers together. A
+// container's init process, its first, has PID and mount namespaces of its own, which its exec
+// processes join, with the container's root file system as their root: the pod archive's
+// `/run/containers/<ID>/rootfs` if it has one, else the image `/run/images/<ID>.tar` unpacked. The
+// pod archive holds the root of the container that holds the pod, a CRI pod's sandbox (pause)
+// container; its application containers' come as images. A process is named by its container's ID
+// and its exec ID: the empty one for the container's init process, and for an exec process one that
+// the containerd shim never reuses in the container. Failures are answered with ttrpc statuses. A
+// request whose deadline passes is answered `DEADLINE_EXCEEDED`, but may still take effect:
+// `StartContainer` and `ExecProcess` go on to start their process.
+//
+// Lifecycle: `CreateContainer` creates the container's init process in its root, and fails if the
+// container has neither a root nor an image, or the root cannot be made. The first `StartContainer`
+// runs its program: later ones fail with `FAILED_PRECONDITION`. `ExecProcess` runs an exec process
+// at once; if the container ends meanwhile, it may succeed for a process that never ran, as runc's
 // does, which then exits 137. `WaitProcess` waits for a process's exit and reports it, as often as
 // asked. `ReleaseProcess` releases an exited process: later requests naming it fail with
 // `NOT_FOUND`, and its transfers in flight end (reads return no data, writes fail). When the init
-// process exits, the guest service kills every other guest process, and reports the init's exit
+// process exits, every other process of its container is killed, and the init's exit is reported
 // last. If the init process's launch fails, it has ended (its `WaitProcess` reports 127), and so
 // has the container. `RemoveContainer` releases the processes of a container that never started or
 // whose processes all exited, and forgets it.
@@ -83,7 +92,7 @@ message SignalProcessRequest {
     string container_id = 1;
     string exec_id = 2;
     uint32 signal = 3;
-    // Signals every guest process but the guest service instead.
+    // Signals every process of the container instead.
     bool all = 4;
 }
 

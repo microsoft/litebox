@@ -112,6 +112,63 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     );
 }
 
+#[test]
+fn a_new_root_gets_proc_and_devices_on_its_own_directories() {
+    use super::composer::Composer;
+    use super::devices::Devices;
+    use super::errors::{FileStatusError, PathError};
+    use super::in_mem::InitialNode;
+    use crate::random::TestRandomProvider;
+    use crate::test_support::TestStdioProvider;
+    use alloc::sync::Arc;
+
+    type View = Resolver<TestPlatform, Composer<TestPlatform>>;
+    // A tmpfs at `/c`, with `directories`, the new root.
+    let fs = |directories: &[&str]| {
+        let root = |allocator| {
+            let directory = InitialNode::Directory {
+                mode: Mode::RWXU,
+                owner: ROOT,
+            };
+            InMem::<TestPlatform>::new_initialized([("/c", directory)], allocator)
+        };
+        let fs: View = Resolver::new(
+            Composer::<TestPlatform>::builder()
+                .mount("/", root)
+                .runtime_devices(|allocator| {
+                    let stdio = Arc::new(TestStdioProvider::default());
+                    Devices::new(allocator, stdio, Arc::new(TestRandomProvider))
+                })
+                .build()
+                .unwrap(),
+        );
+        fs.mount_in_mem(ROOT, "/c").unwrap();
+        for directory in directories {
+            fs.mkdir(ROOT, None, directory, Mode::RWXU).unwrap();
+        }
+        fs
+    };
+    let reroot = |fs: &View| fs.with_rerooted_view(ROOT, "/c", "/", |view| view).unwrap();
+    let status = |view: &View, path| view.file_status(ROOT, None, path, false);
+
+    let view = reroot(&fs(&["/c/proc", "/c/dev"]));
+    let root_dev = status(&view, "/").unwrap().node_info.dev;
+    assert_ne!(status(&view, "/proc").unwrap().node_info.dev, root_dev);
+    assert_eq!(
+        status(&view, "/dev/null").unwrap().file_type,
+        FileType::CharacterDevice
+    );
+
+    // None without a directory, whose name other views keep using freely.
+    let bare = fs(&["/c/moved"]);
+    let view = reroot(&bare);
+    assert!(matches!(
+        status(&view, "/proc"),
+        Err(FileStatusError::PathError(PathError::NoSuchFileOrDirectory))
+    ));
+    bare.rename(ROOT, None, "/c/moved", None, "/c/dev").unwrap();
+}
+
 fn tar_ro_fs(tar_data: Cow<'static, [u8]>) -> Resolver<TestPlatform, TarRo> {
     Resolver::new(TarRo::new(tar_data, InodeAllocators::new().next()))
 }

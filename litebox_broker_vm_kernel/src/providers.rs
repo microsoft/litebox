@@ -50,9 +50,9 @@ fn file_service(
     stdio: Arc<dyn StdioProvider>,
     random: Arc<dyn RandomProvider>,
 ) -> Arc<dyn FileService> {
-    let devices = |allocator| Devices::new(allocator, Arc::clone(&stdio), Arc::clone(&random));
+    let devices = move |allocator| Devices::new(allocator, Arc::clone(&stdio), Arc::clone(&random));
     let mut containers = Vec::new();
-    let mut composer = Composer::<VmKernel>::builder();
+    let mut composer = Composer::<VmKernel>::builder().runtime_devices(devices.clone());
     if let Some(root) = root {
         composer = composer.mount_nestable("/", |allocators| {
             let tmp = InitialNode::Directory {
@@ -67,7 +67,7 @@ fn file_service(
             Overlay::<VmKernel>::new(upper, tar, allocators.next())
         });
     }
-    composer = composer.mount("/proc", ProcFs::new).mount("/dev", devices);
+    composer = composer.mount("/proc", ProcFs::new).mount("/dev", &devices);
     for (path, tar) in containers {
         // Only what the containerd shim put in the archive, with the root's mode and owner too.
         let (mode, owner) = tar.root_mode_and_owner();
@@ -78,7 +78,7 @@ fn file_service(
                 Overlay::<VmKernel>::new(upper, tar, allocators.next())
             })
             .mount(&alloc::format!("{path}/proc"), ProcFs::new)
-            .mount(&alloc::format!("{path}/dev"), devices);
+            .mount(&alloc::format!("{path}/dev"), &devices);
     }
     for Share {
         tag,

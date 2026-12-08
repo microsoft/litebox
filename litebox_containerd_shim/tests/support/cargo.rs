@@ -97,7 +97,8 @@ fn cargo_build(dir: &str, args: &[&str], target_dir: &Path, rustflags: RustFlags
 }
 
 /// A separate target directory isolates the static-link flags. On Windows, musl with `rust-lld`
-/// avoids a Linux link toolchain.
+/// avoids a Linux link toolchain. Optimized, as shipped: a container's init process starts as it,
+/// within the VM's memory.
 fn build_static_guest_service() -> PathBuf {
     #[cfg(target_os = "linux")]
     let (libc, rustflags) = ("gnu", ["-C", "target-feature=+crt-static"].as_slice());
@@ -116,9 +117,15 @@ fn build_static_guest_service() -> PathBuf {
     );
     let target = format!("{}-unknown-linux-{libc}", std::env::consts::ARCH);
     let dir = target_dir().join("static-guest-service");
-    let args = ["-p", "litebox_guest_service", "--target", &target];
+    let args = [
+        "--release",
+        "-p",
+        "litebox_guest_service",
+        "--target",
+        &target,
+    ];
     cargo_build("", &args, &dir, RustFlags::Added(rustflags));
-    dir.join(&target).join("debug/litebox-guest-service")
+    dir.join(&target).join("release/litebox-guest-service")
 }
 
 fn build_broker_and_runner(target: &Path) -> (PathBuf, PathBuf) {

@@ -6,10 +6,10 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::net::Shutdown;
+use std::os::fd::{AsFd as _, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::time::Duration;
 
 use litebox_guest_service_protocol::guest_service::Process;
@@ -41,19 +41,37 @@ pub struct Streams {
 /// The ends of its standard streams that a process gets.
 pub enum ChildStdio {
     Pipes([OwnedFd; 3]),
-    /// The name of a terminal's subsidiary, as the process sees it, which it opens once in its
-    /// namespaces, so that the name its descriptors report is its own (`ttyname`).
+    /// A terminal's subsidiary, which the process opens by name in its namespaces, so that
+    /// `ttyname` reports a name it can reopen.
     Terminal(CString),
+    /// A terminal that the helper opens in the process's namespaces, whose `/dev` the guest
+    /// service does not see; [`spawn`] registers its manager.
+    NewTerminal {
+        rows: u32,
+        columns: u32,
+    },
 }
 
 impl Streams {
-    /// New pipes, or a new terminal of `dev`'s if `process` asks for one: the `/dev` the process
-    /// sees, whose terminals its own can be reopened by name.
-    pub fn new(process: &Process, dev: &Path) -> Result<(Self, ChildStdio), ttrpc::Error> {
+    /// New pipes, or a terminal of the guest service's `/dev`, for a process in its namespaces.
+    pub fn new(process: &Process) -> Result<(Self, ChildStdio), ttrpc::Error> {
         if process.terminal {
-            return open_terminal(process, dev)
+            return open_terminal(process)
                 .map_err(|error| os_error("cannot open a terminal", &error));
         }
+        Self::pipes()
+    }
+
+    pub fn of_terminal(manager: File) -> io::Result<Self> {
+        set_nonblocking(manager.as_raw_fd())?;
+        Ok(Self {
+            stdin: Some(manager.try_clone()?),
+            stdout: manager,
+            stderr: None,
+        })
+    }
+
+    pub fn pipes() -> Result<(Self, ChildStdio), ttrpc::Error> {
         let pipe = |host_reads: bool| -> io::Result<(File, OwnedFd)> {
             let (reader, writer) = io::pipe()?;
             let (host, child) = if host_reads {
@@ -90,22 +108,9 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn open_terminal(process: &Process, dev: &Path) -> io::Result<(Streams, ChildStdio)> {
-    let manager = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(dev.join("ptmx"))?;
-    let unlocked: c_int = 0;
-    let mut index: c_uint = 0;
-    // SAFETY: TIOCSPTLCK reads an int, and TIOCGPTN writes an unsigned int, at valid pointers.
-    if unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCSPTLCK, &raw const unlocked) } < 0
-        || unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCGPTN, &raw mut index) } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    set_window_size(&manager, process.rows, process.columns)?;
-    let subsidiary = CString::new(format!("/dev/pts/{index}")).map_err(io::Error::other)?;
+fn open_terminal(process: &Process) -> io::Result<(Streams, ChildStdio)> {
+    let (manager, subsidiary) = new_terminal(process.rows, process.columns)?;
+    set_nonblocking(manager.as_raw_fd())?;
     let streams = Streams {
         stdin: Some(manager.try_clone()?),
         stdout: manager,
@@ -114,14 +119,29 @@ fn open_terminal(process: &Process, dev: &Path) -> io::Result<(Streams, ChildStd
     Ok((streams, ChildStdio::Terminal(subsidiary)))
 }
 
+/// Opens a terminal of `/dev/ptmx`, of `rows` and `columns`: its manager and its subsidiary's name.
+pub fn new_terminal(rows: u32, columns: u32) -> io::Result<(File, CString)> {
+    let manager = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open("/dev/ptmx")?;
+    let unlocked: c_int = 0;
+    let mut index: c_uint = 0;
+    // SAFETY: TIOCSPTLCK reads an int, and TIOCGPTN writes an unsigned int, at valid pointers.
+    if unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCSPTLCK, &raw const unlocked) } < 0
+        || unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCGPTN, &raw mut index) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    set_window_size(&manager, rows, columns)?;
+    let subsidiary = CString::new(format!("/dev/pts/{index}")).map_err(io::Error::other)?;
+    Ok((manager, subsidiary))
+}
+
 /// Sets the size of the terminal of `manager`, which signals its foreground process group.
 pub fn set_window_size(manager: &File, rows: u32, columns: u32) -> io::Result<()> {
-    let size = libc::winsize {
-        ws_row: u16::try_from(rows).unwrap_or(u16::MAX),
-        ws_col: u16::try_from(columns).unwrap_or(u16::MAX),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
+    let size = window_size(rows, columns);
     // SAFETY: TIOCSWINSZ reads a `winsize` at a valid pointer.
     if unsafe { libc::ioctl(manager.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) } < 0 {
         return Err(io::Error::last_os_error());
@@ -152,8 +172,8 @@ pub async fn when_ready<T>(
     }
 }
 
-/// The steps of the child that can fail, as it reports them.
-const STAGES: [&str; 12] = [
+/// The steps of a process's start that can fail, as it reports them.
+const STAGES: [&str; 17] = [
     "setsid",
     "setting the controlling terminal",
     "redirecting stdio",
@@ -166,19 +186,33 @@ const STAGES: [&str; 12] = [
     "making mounts private",
     "entering the container's root",
     "looking up the program",
+    "starting the container's setup",
+    "mounting the container's root",
+    "unpacking the image",
+    "opening a terminal",
+    "waiting to start",
 ];
 
 /// The stage that fails when no executable file is found for the program.
 const LOOKUP: u8 = 11;
+// A container's setup's stages (see `STAGES`).
+pub const EXECVE: u8 = 4;
+pub const PRIVATE: u8 = 9;
+pub const ROOT: u8 = 10;
+pub const SETUP: u8 = 12;
+pub const MOUNT: u8 = 13;
+pub const UNPACK: u8 = 14;
+pub const TERMINAL: u8 = 15;
+pub const WAIT: u8 = 16;
+/// What a container's setup sends once ready, with its terminal's manager, if any. A failure
+/// sends a stage, an errno, and maybe the error's text.
+pub const READY: u8 = u8::MAX;
 
 /// The namespaces of a spawned process.
 #[derive(Clone, Copy, Debug)]
 pub enum Namespaces<'a> {
     /// The guest service's.
     Shared,
-    /// New PID and mount namespaces, of which the process is the first, its init, with the mount
-    /// at `root` moved onto `/`: only guest root may create them.
-    New { root: &'a CStr },
     /// Those of the process a pidfd refers to: only guest root may join them.
     Of(BorrowedFd<'a>),
 }
@@ -191,6 +225,112 @@ pub struct Spawned {
     pub pidfd: OwnedFd,
 }
 
+/// What a process execs, prepared before a fork: the child may not allocate.
+struct Prepared {
+    program: CString,
+    /// `PATH`'s, unless `program` names a path.
+    search: Option<CString>,
+    /// Room for any candidate (see [`find_program`]).
+    scratch: Vec<u8>,
+    cwd: CString,
+    // What `argv` and `envp` point into.
+    _strings: (Vec<CString>, Vec<CString>),
+    argv: Vec<*const c_char>,
+    envp: Vec<*const c_char>,
+}
+
+impl Prepared {
+    fn new(process: &Process) -> Result<Self, ttrpc::Error> {
+        let invalid =
+            |what: &str| status(Code::INVALID_ARGUMENT, format!("{what} holds a NUL byte"));
+        let program = process
+            .args
+            .first()
+            .ok_or_else(|| status(Code::INVALID_ARGUMENT, "no args"))?;
+        let strings = |values: &[String], what| {
+            values
+                .iter()
+                .map(|value| CString::new(value.as_bytes()).map_err(|_| invalid(what)))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let (args, env) = (
+            strings(&process.args, "args")?,
+            strings(&process.env, "env")?,
+        );
+        // As `execvp` looks for it, but in the child, where paths and symlinks are the container's.
+        let search = (!program.contains('/'))
+            .then(|| {
+                let search = (process.env.iter())
+                    .find_map(|var| var.strip_prefix("PATH="))
+                    .unwrap_or(DEFAULT_PATH);
+                CString::new(search).map_err(|_| invalid("env"))
+            })
+            .transpose()?;
+        // Room for the longest candidate, which the child builds each candidate in.
+        let longest = (search.iter())
+            .flat_map(|search| search.to_bytes().split(|&byte| byte == b':'))
+            .map(<[u8]>::len)
+            .max()
+            .unwrap_or(0);
+        let pointers = |strings: &[CString]| -> Vec<*const c_char> {
+            strings
+                .iter()
+                .map(|s| s.as_ptr())
+                .chain([std::ptr::null()])
+                .collect()
+        };
+        let (arg_pointers, env_pointers) = (pointers(&args), pointers(&env));
+        Ok(Self {
+            program: CString::new(program.as_bytes()).map_err(|_| invalid("args"))?,
+            search,
+            scratch: vec![0_u8; longest + program.len() + 2],
+            cwd: CString::new(process.cwd.as_bytes()).map_err(|_| invalid("cwd"))?,
+            _strings: (args, env),
+            argv: arg_pointers,
+            envp: env_pointers,
+        })
+    }
+
+    fn exec(&mut self, fds: [RawFd; 3], terminal: Option<*const c_char>, report: RawFd) -> Exec {
+        Exec {
+            program: self.program.as_ptr(),
+            search: self
+                .search
+                .as_ref()
+                .map_or(std::ptr::null(), |search| search.as_ptr()),
+            scratch: self.scratch.as_mut_ptr(),
+            argv: self.argv.as_ptr(),
+            envp: self.envp.as_ptr(),
+            cwd: self.cwd.as_ptr(),
+            fds,
+            terminal,
+            report,
+        }
+    }
+}
+
+pub const MAX_REPORT: usize = 4096;
+
+fn reported(failure: &[u8], program: &str) -> ttrpc::Error {
+    match *failure {
+        [LOOKUP, ..] => status(
+            Code::NOT_FOUND,
+            format!("{program:?}: executable file not found"),
+        ),
+        [stage, e0, e1, e2, e3, ref text @ ..] => {
+            let stage = STAGES.get(usize::from(stage)).copied().unwrap_or("setup");
+            if text.is_empty() {
+                let errno = i32::from_ne_bytes([e0, e1, e2, e3]);
+                os_error(stage, &io::Error::from_raw_os_error(errno))
+            } else {
+                let text = String::from_utf8_lossy(text);
+                status(Code::INTERNAL, format!("{stage}: {text}"))
+            }
+        }
+        _ => status(Code::INTERNAL, "a truncated start report"),
+    }
+}
+
 /// Forks and execs `process` with `stdio` in a session of its own, in `namespaces`, and returns it
 /// once `execve` succeeded; a child that failed is reaped. Every
 /// descriptor of the guest service is close-on-exec, so the process gets only its stdio.
@@ -198,85 +338,43 @@ pub struct Spawned {
 /// To join namespaces, which LiteBox allows only a single-threaded process, a forked helper
 /// joins them, then creates the process as its sibling, the guest service's child, as runc's
 /// `nsexec` does. The helper hands its pidfd over before it runs, so that it runs only once the
-/// guest service can name it.
-pub fn spawn(
+/// guest service can name it, and once `register` took a [`ChildStdio::NewTerminal`]'s manager,
+/// which, failing, keeps it from running.
+pub fn spawn<T>(
     process: &Process,
     stdio: &ChildStdio,
     namespaces: Namespaces<'_>,
-) -> Result<Spawned, ttrpc::Error> {
-    spawn_with(process, stdio, namespaces, false)
+    register: impl FnOnce(Option<File>) -> Result<T, ttrpc::Error>,
+) -> Result<(Spawned, T), ttrpc::Error> {
+    spawn_with(process, stdio, namespaces, register, false)
 }
 
 /// As [`spawn`]; with `lose_handoff`, for tests, which can't join namespaces without root, a
 /// helper skips joining and loses its process before handing it over.
-fn spawn_with(
+fn spawn_with<T>(
     process: &Process,
     stdio: &ChildStdio,
     namespaces: Namespaces<'_>,
+    register: impl FnOnce(Option<File>) -> Result<T, ttrpc::Error>,
     lose_handoff: bool,
-) -> Result<Spawned, ttrpc::Error> {
-    let invalid = |what: &str| status(Code::INVALID_ARGUMENT, format!("{what} holds a NUL byte"));
-    let program = process
-        .args
-        .first()
-        .ok_or_else(|| status(Code::INVALID_ARGUMENT, "no args"))?;
-    let strings = |values: &[String], what| {
-        values
-            .iter()
-            .map(|value| CString::new(value.as_bytes()).map_err(|_| invalid(what)))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let (arg_strings, env_strings) = (
-        strings(&process.args, "args")?,
-        strings(&process.env, "env")?,
-    );
-    // As `execvp` looks for it, but in the child, where paths and symlinks are the container's.
-    let search = (!program.contains('/'))
-        .then(|| {
-            let search = (process.env.iter())
-                .find_map(|var| var.strip_prefix("PATH="))
-                .unwrap_or(DEFAULT_PATH);
-            CString::new(search).map_err(|_| invalid("env"))
-        })
-        .transpose()?;
-    let program_string = CString::new(program.as_bytes()).map_err(|_| invalid("args"))?;
-    // Room for the longest candidate, which the child builds each candidate in.
-    let longest = (search.iter())
-        .flat_map(|search| search.to_bytes().split(|&byte| byte == b':'))
-        .map(<[u8]>::len)
-        .max()
-        .unwrap_or(0);
-    let mut scratch = vec![0_u8; longest + program.len() + 2];
-    let cwd = CString::new(process.cwd.as_bytes()).map_err(|_| invalid("cwd"))?;
-    let pointers = |strings: &[CString]| -> Vec<*const c_char> {
-        strings
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain([std::ptr::null()])
-            .collect()
-    };
-    let (argv, envp) = (pointers(&arg_strings), pointers(&env_strings));
-    let (fds, terminal) = match stdio {
-        ChildStdio::Pipes(fds) => (fds.each_ref().map(AsRawFd::as_raw_fd), None),
-        ChildStdio::Terminal(name) => ([-1; 3], Some(name.as_c_str())),
+) -> Result<(Spawned, T), ttrpc::Error> {
+    let mut prepared = Prepared::new(process)?;
+    // Where the helper writes a new terminal's name.
+    let mut name = [0_u8; TERMINAL_NAME];
+    let (fds, terminal, new_terminal) = match stdio {
+        ChildStdio::Pipes(fds) => (fds.each_ref().map(AsRawFd::as_raw_fd), None, None),
+        ChildStdio::Terminal(name) => ([-1; 3], Some(name.as_ptr()), None),
+        &ChildStdio::NewTerminal { rows, columns } => {
+            let new = NewTerminal {
+                name: name.as_mut_ptr(),
+                size: window_size(rows, columns),
+            };
+            ([-1; 3], Some(name.as_ptr().cast()), Some(new))
+        }
     };
     let (mut report, report_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
-    let exec = Exec {
-        program: &program_string,
-        search: search.as_deref(),
-        scratch: scratch.as_mut_ptr(),
-        root: match namespaces {
-            Namespaces::New { root } => Some(root),
-            _ => None,
-        },
-        argv: &argv,
-        envp: &envp,
-        cwd: &cwd,
-        fds,
-        terminal,
-        report: report_writer.as_raw_fd(),
-    };
-    let (pid, pidfd) = match namespaces {
+    let exec = prepared.exec(fds, terminal, report_writer.as_raw_fd());
+    let (pid, pidfd, registered) = match namespaces {
         Namespaces::Of(init) => {
             let (go, mut go_writer) = io::pipe().map_err(|error| os_error("pipe", &error))?;
             let (socket, helper_socket) =
@@ -288,6 +386,7 @@ fn spawn_with(
                 go: go.as_raw_fd(),
                 go_writer: go_writer.as_raw_fd(),
                 lose: lose_handoff,
+                terminal: new_terminal,
             };
             // SAFETY: as `fork`: the helper makes only async-signal-safe calls on data prepared
             // above, then exits.
@@ -297,44 +396,42 @@ fn spawn_with(
                 join_and_spawn(init.as_raw_fd(), &exec, &handoff);
             }
             drop((go, helper_socket));
-            let received = receive_pidfd(&socket);
+            let received = receive(&socket);
             // Unless the reaper reaped it first.
             // SAFETY: waitpid accepts a null status.
             unsafe { libc::waitpid(helper, std::ptr::null_mut(), 0) };
             match received {
                 // It runs, now that it can be named; or, without its go, exits without running.
-                Ok(Some((pid, pidfd))) => {
+                Ok(Some((pid, [Some(pidfd), manager]))) => {
+                    let registered = register(manager.map(File::from))?;
                     go_writer
                         .write_all(&[1])
                         .map_err(|error| os_error("letting the process run", &error))?;
-                    (Some(pid), Some(pidfd))
+                    (Some(pid), Some(pidfd), Some(registered))
                 }
                 // The helper failed, as it reported.
-                Ok(None) => (None, None),
+                Ok(None) => (None, None, None),
                 // Without its go, it exits without running.
+                Ok(Some(_)) => return Err(status(Code::INTERNAL, "no pidfd")),
                 Err(error) => return Err(os_error("receiving the process's pidfd", &error)),
             }
         }
-        Namespaces::Shared | Namespaces::New { .. } => {
-            let new_namespace = match namespaces {
-                Namespaces::New { .. } => libc::CLONE_NEWPID | libc::CLONE_NEWNS,
-                _ => 0,
-            };
+        Namespaces::Shared => {
+            let registered = register(None)?;
             let mut pidfd: c_int = -1;
             // SAFETY: as `fork`, with a pidfd written to `pidfd`: the child makes only
             // async-signal-safe calls on data prepared above, then execs or exits.
-            let pid = unsafe {
-                clone(
-                    libc::SIGCHLD | libc::CLONE_PIDFD | new_namespace,
-                    &raw mut pidfd,
-                )
-            }
-            .map_err(|error| os_error("clone", &error))?;
+            let pid = unsafe { clone(libc::SIGCHLD | libc::CLONE_PIDFD, &raw mut pidfd) }
+                .map_err(|error| os_error("clone", &error))?;
             if pid == 0 {
                 child(&exec);
             }
             // SAFETY: the kernel created this descriptor, which nothing else owns.
-            (Some(pid), Some(unsafe { OwnedFd::from_raw_fd(pidfd) }))
+            (
+                Some(pid),
+                Some(unsafe { OwnedFd::from_raw_fd(pidfd) }),
+                Some(registered),
+            )
         }
     };
     drop(report_writer);
@@ -342,46 +439,235 @@ fn spawn_with(
     let mut failure = Vec::new();
     let _ = report.read_to_end(&mut failure);
     if failure.is_empty() {
-        let (Some(pid), Some(pidfd)) = (pid, pidfd) else {
+        let (Some(pid), Some(pidfd), Some(registered)) = (pid, pidfd, registered) else {
             return Err(status(Code::INTERNAL, "the helper ended without a report"));
         };
-        return Ok(Spawned { pid, pidfd });
+        return Ok((Spawned { pid, pidfd }, registered));
     }
     if let Some(pid) = pid {
         // Unless the reaper reaped it first.
         // SAFETY: waitpid accepts a null status.
         unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
     }
-    match *failure {
-        [LOOKUP, ..] => Err(status(
-            Code::NOT_FOUND,
-            format!("{program:?}: executable file not found"),
-        )),
-        [stage, e0, e1, e2, e3, ..] => Err(os_error(
-            STAGES.get(usize::from(stage)).copied().unwrap_or("setup"),
-            &io::Error::from_raw_os_error(i32::from_ne_bytes([e0, e1, e2, e3])),
-        )),
-        _ => Err(status(Code::INTERNAL, "a truncated start report")),
+    Err(reported(&failure, &process.args[0]))
+}
+
+/// A container's init process, ready to run its program (see [`start_entry`]).
+pub struct Created {
+    pub pid: libc::pid_t,
+    pub pidfd: OwnedFd,
+    pub control: UnixStream,
+    pub manager: Option<File>,
+}
+
+pub struct Root<'a> {
+    /// The guest service's executable.
+    pub setup: &'a CStr,
+    /// The container's root's mount, or its mount point for `image`.
+    pub path: &'a str,
+    pub image: Option<&'a str>,
+}
+
+pub struct Cloned {
+    pub pid: libc::pid_t,
+    pidfd: OwnedFd,
+    control: UnixStream,
+}
+
+/// Clones a container's init process into new PID and mount namespaces, where it execs the guest
+/// service's setup (see `crate::setup`), as runc's `create` does `runc init`.
+pub fn create_entry(
+    process: &Process,
+    pipes: Option<[OwnedFd; 3]>,
+    root: &Root<'_>,
+) -> Result<Cloned, ttrpc::Error> {
+    // Fails a bad one now rather than at its start.
+    Prepared::new(process)?;
+    // Over its socket: the program's arguments and environment would not fit beside its own.
+    let spec = crate::setup::Spec {
+        process: process.clone(),
+        root: root.path.to_owned(),
+        image: root.image.map(str::to_owned),
+    }
+    .encode()
+    .map_err(|error| status(Code::INTERNAL, format!("cannot encode the setup: {error}")))?;
+    let setup_args = [c"litebox-guest-service", crate::setup::MODE];
+    let argv: Vec<*const c_char> = (setup_args.iter())
+        .map(|arg| arg.as_ptr())
+        .chain([std::ptr::null()])
+        .collect();
+    let envp = [std::ptr::null::<c_char>()];
+    let (control, setup_control) =
+        UnixStream::pair().map_err(|error| os_error("socketpair", &error))?;
+    let fds = pipes
+        .as_ref()
+        .map(|pipes| pipes.each_ref().map(AsRawFd::as_raw_fd));
+    let mut pidfd: c_int = -1;
+    let flags = libc::SIGCHLD | libc::CLONE_PIDFD | libc::CLONE_NEWPID | libc::CLONE_NEWNS;
+    // SAFETY: as `fork`, with a pidfd written to `pidfd`: the child makes only async-signal-safe
+    // calls on data prepared above, then execs or exits.
+    let pid = unsafe { clone(flags, &raw mut pidfd) }.map_err(|error| os_error("clone", &error))?;
+    if pid == 0 {
+        // SAFETY: these calls take integers, or valid pointers to data that outlives them.
+        unsafe {
+            let report = setup_control.as_raw_fd();
+            for (target, fd) in fds.into_iter().flatten().enumerate() {
+                if libc::dup2(fd, c_int::try_from(target).unwrap_or_default()) < 0 {
+                    fail(report, 2);
+                }
+            }
+            // Open across `execve`.
+            if libc::dup2(report, crate::setup::CONTROL) < 0 {
+                fail(report, SETUP);
+            }
+            libc::execve(root.setup.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            fail(report, SETUP)
+        }
+    }
+    // SAFETY: the kernel created this descriptor, which nothing else owns.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    // Before the spec's write, which a setup that ended would otherwise block, with its socket.
+    drop((setup_control, pipes));
+    // A setup that failed to start reported it instead; one that waits for the rest fails at EOF.
+    if (&control).write_all(&spec).is_err() {
+        let _ = control.shutdown(Shutdown::Write);
+    }
+    Ok(Cloned {
+        pid,
+        pidfd,
+        control,
+    })
+}
+
+/// Waits for a container's init process to make its root; one that failed ends.
+pub async fn wait_ready(cloned: Cloned, program: &str) -> Result<Created, ttrpc::Error> {
+    let Cloned {
+        pid,
+        pidfd,
+        control,
+    } = cloned;
+    let mut message = [0; MAX_REPORT];
+    let error = match receive_ready(control, &mut message).await {
+        Ok((control, 1, manager)) if message[0] == READY => {
+            return Ok(Created {
+                pid,
+                pidfd,
+                control,
+                manager: manager.map(File::from),
+            });
+        }
+        Ok((_, 0, _)) => status(Code::INTERNAL, "the setup ended unreported"),
+        Ok((_, length, _)) => reported(&message[..length], program),
+        Err(error) => os_error("waiting for the setup", &error),
+    };
+    // With its root's mount, which pins the mount point.
+    kill_and_wait(&pidfd).await;
+    Err(error)
+}
+
+/// Kills the process `pidfd` names, and waits for its end without reaping it, which the reaper
+/// does.
+pub async fn kill_and_wait(pidfd: &OwnedFd) {
+    let _ = signal(pidfd, libc::SIGKILL);
+    // Readable once it ended.
+    if let Ok(pidfd) = AsyncFd::with_interest(pidfd.as_fd(), Interest::READABLE) {
+        let _ = pidfd.readable().await;
     }
 }
 
-/// What the forked child execs, prepared before the fork.
-struct Exec<'a> {
-    program: &'a CStr,
-    /// The directories to look for `program` in, as `PATH` lists them, unless it names a path.
-    search: Option<&'a CStr>,
-    /// Room for any candidate (see [`find_program`]).
+/// Lets a container's init process run `program`; returns once it execed it.
+pub fn start_entry(mut control: UnixStream, program: &str) -> Result<(), ttrpc::Error> {
+    control
+        .write_all(&[1])
+        .map_err(|error| os_error("starting the container", &error))?;
+    // Close-on-exec.
+    let mut failure = Vec::new();
+    control
+        .read_to_end(&mut failure)
+        .map_err(|error| os_error("starting the container", &error))?;
+    if failure.is_empty() {
+        return Ok(());
+    }
+    Err(reported(&failure, program))
+}
+
+/// [`Prepared`]'s, for the forked child.
+pub struct Exec {
+    program: *const c_char,
+    /// Null if the program names a path.
+    search: *const c_char,
     scratch: *mut u8,
-    /// The mount to move onto `/` first, for a container's init.
-    root: Option<&'a CStr>,
-    argv: &'a [*const c_char],
-    envp: &'a [*const c_char],
-    cwd: &'a CString,
-    /// The pipes to make its standard streams, unless it gets the terminal `terminal`.
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    cwd: *const c_char,
+    /// Unless it has `terminal`.
     fds: [RawFd; 3],
-    terminal: Option<&'a CStr>,
-    /// Where a failed stage is reported.
+    terminal: Option<*const c_char>,
     report: RawFd,
+}
+
+/// `/dev/pts/` and a 32-bit index.
+const TERMINAL_NAME: usize = 24;
+
+#[derive(Clone, Copy)]
+struct NewTerminal {
+    /// Of [`TERMINAL_NAME`] bytes.
+    name: *mut u8,
+    size: libc::winsize,
+}
+
+fn window_size(rows: u32, columns: u32) -> libc::winsize {
+    libc::winsize {
+        ws_row: u16::try_from(rows).unwrap_or(u16::MAX),
+        ws_col: u16::try_from(columns).unwrap_or(u16::MAX),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Opens a terminal of `/dev/ptmx`, writes its subsidiary's name to `name`, and returns its
+/// manager. Async-signal-safe: no formatting.
+///
+/// # Safety
+///
+/// `name` must be writable for [`TERMINAL_NAME`] bytes.
+unsafe fn open_new_terminal(name: *mut u8, size: &libc::winsize) -> Option<c_int> {
+    // SAFETY: these calls take integers, or valid pointers to data that outlives them; `name` is
+    // as the caller ensures.
+    unsafe {
+        let manager = libc::open(
+            c"/dev/ptmx".as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if manager < 0 {
+            return None;
+        }
+        let unlocked: c_int = 0;
+        let mut index: c_uint = 0;
+        if libc::ioctl(manager, libc::TIOCSPTLCK, &raw const unlocked) < 0
+            || libc::ioctl(manager, libc::TIOCGPTN, &raw mut index) < 0
+            || libc::ioctl(manager, libc::TIOCSWINSZ, std::ptr::from_ref(size)) < 0
+        {
+            return None;
+        }
+        let prefix = b"/dev/pts/";
+        std::ptr::copy_nonoverlapping(prefix.as_ptr(), name, prefix.len());
+        let mut digits = [0_u8; 10];
+        let mut count = 0;
+        loop {
+            digits[count] = b'0' + u8::try_from(index % 10).unwrap_or_default();
+            count += 1;
+            index /= 10;
+            if index == 0 {
+                break;
+            }
+        }
+        for (offset, digit) in digits[..count].iter().rev().enumerate() {
+            name.add(prefix.len() + offset).write(*digit);
+        }
+        name.add(prefix.len() + count).write(0);
+        Some(manager)
+    }
 }
 
 /// Forks with `clone` `flags`, writing a pidfd to `pidfd` with `CLONE_PIDFD`, and returns the
@@ -410,9 +696,9 @@ unsafe fn clone(flags: c_int, pidfd: *mut c_int) -> io::Result<libc::pid_t> {
 
 /// How a helper hands the process it creates over to the guest service.
 struct Handoff {
-    /// Where it sends the process's pid and pidfd.
+    /// Where it sends the process's pid and pidfd, and a terminal's manager.
     socket: RawFd,
-    /// A buffer prepared for the pidfd's control message (see [`control_buffer`]).
+    /// See [`control_buffer`].
     control: *mut libc::cmsghdr,
     /// What the process waits on before it runs, which ends without a byte if the guest service
     /// failed to take it; and the guest service's end, which the helper closes.
@@ -420,16 +706,17 @@ struct Handoff {
     go_writer: RawFd,
     /// Whether to skip joining and lose the process before handing it over (see [`spawn_with`]).
     lose: bool,
+    terminal: Option<NewTerminal>,
 }
 
-/// The size of a control message that passes one descriptor.
+/// Up to two descriptors'.
 fn control_space() -> usize {
     // SAFETY: CMSG_SPACE computes a size.
-    let space = unsafe { libc::CMSG_SPACE(c_uint::try_from(size_of::<c_int>()).unwrap_or(4)) };
+    let space = unsafe { libc::CMSG_SPACE(c_uint::try_from(2 * size_of::<c_int>()).unwrap_or(8)) };
     usize::try_from(space).expect("a control message's size fits usize")
 }
 
-/// A buffer for a control message that passes one descriptor, aligned for its header.
+/// A control message's, aligned for its header.
 fn control_buffer() -> Vec<libc::cmsghdr> {
     // SAFETY: an all-zero header is a valid value.
     let zeroed = unsafe { std::mem::zeroed() };
@@ -442,8 +729,13 @@ fn fit<T: TryFrom<usize> + Default>(length: usize) -> T {
     T::try_from(length).unwrap_or_default()
 }
 
-/// A message of the 4 bytes at `data`, with the control message buffer `control`.
-fn message(data: &mut [u8; 4], iov: &mut libc::iovec, control: *mut libc::cmsghdr) -> libc::msghdr {
+/// As [`fit`], the other way.
+fn widen<T: TryInto<usize>>(value: T) -> usize {
+    value.try_into().unwrap_or_default()
+}
+
+/// A message of the bytes at `data`, with the control message buffer `control`.
+fn message(data: &mut [u8], iov: &mut libc::iovec, control: *mut libc::cmsghdr) -> libc::msghdr {
     *iov = libc::iovec {
         iov_base: data.as_mut_ptr().cast(),
         iov_len: data.len(),
@@ -457,63 +749,138 @@ fn message(data: &mut [u8; 4], iov: &mut libc::iovec, control: *mut libc::cmsghd
     message
 }
 
-/// Sends `pid` and its `pidfd` as `handoff` says: async-signal-safe. Returns whether it did.
-fn send_pidfd(handoff: &Handoff, pid: libc::pid_t, pidfd: c_int) -> bool {
-    let mut pid = pid.to_ne_bytes();
+/// Sends `data` with up to two descriptors `fds`: async-signal-safe.
+///
+/// # Safety
+///
+/// `control` must be a [`control_buffer`].
+unsafe fn send_fds(
+    socket: RawFd,
+    data: &mut [u8],
+    fds: &[c_int],
+    control: *mut libc::cmsghdr,
+) -> bool {
     let mut iov = libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
     };
-    let message = message(&mut pid, &mut iov, handoff.control);
-    // SAFETY: the message's pointers are to buffers that outlive the call, and `control`, aligned
-    // for its header, holds one descriptor's control message, within which the fields written are.
+    let mut message = message(data, &mut iov, control);
+    let length = size_of_val(fds);
+    // SAFETY: the message's pointers are to buffers that outlive the call; `control` has room for
+    // the fields written.
     unsafe {
-        let header = libc::CMSG_FIRSTHDR(&raw const message);
-        (*header).cmsg_level = libc::SOL_SOCKET;
-        (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = fit(usize::try_from(libc::CMSG_LEN(4)).unwrap_or_default());
-        libc::CMSG_DATA(header)
-            .cast::<c_int>()
-            .write_unaligned(pidfd);
-        libc::sendmsg(handoff.socket, &raw const message, 0) == 4
+        if fds.is_empty() {
+            message.msg_control = std::ptr::null_mut();
+            message.msg_controllen = 0;
+        } else {
+            message.msg_controllen = fit(widen(libc::CMSG_SPACE(fit(length))));
+            let header = libc::CMSG_FIRSTHDR(&raw const message);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = fit(widen(libc::CMSG_LEN(fit(length))));
+            for (index, fd) in fds.iter().enumerate() {
+                (libc::CMSG_DATA(header).add(index * size_of::<c_int>()))
+                    .cast::<c_int>()
+                    .write_unaligned(*fd);
+            }
+        }
+        usize::try_from(libc::sendmsg(socket, &raw const message, 0)) == Ok(data.len())
     }
 }
 
-/// Receives the pid and pidfd a helper sends on `socket`, or none if it ended without.
-fn receive_pidfd(socket: &UnixStream) -> io::Result<Option<(libc::pid_t, OwnedFd)>> {
-    let mut pid = [0; 4];
+/// Receives into `data` a message with up to two descriptors; returns its length.
+fn receive_fds(
+    socket: &UnixStream,
+    data: &mut [u8],
+    flags: c_int,
+) -> io::Result<(usize, [Option<OwnedFd>; 2])> {
     let mut control = control_buffer();
     let mut iov = libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
     };
-    let mut message = message(&mut pid, &mut iov, control.as_mut_ptr());
+    let mut message = message(data, &mut iov, control.as_mut_ptr());
     // SAFETY: the message's pointers are to buffers that outlive the call, and a control message
     // the kernel wrote is read within `control`, aligned for its header.
     unsafe {
-        let received = libc::recvmsg(socket.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC);
-        if received < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if received == 0 {
-            return Ok(None);
-        }
+        let received = loop {
+            let received = libc::recvmsg(
+                socket.as_raw_fd(),
+                &raw mut message,
+                libc::MSG_CMSG_CLOEXEC | flags,
+            );
+            match usize::try_from(received) {
+                Ok(received) => break received,
+                Err(_) if *libc::__errno_location() == libc::EINTR => {}
+                Err(_) => return Err(io::Error::last_os_error()),
+            }
+        };
+        let mut fds = [None, None];
         let header = libc::CMSG_FIRSTHDR(&raw const message);
-        let pidfd = (!header.is_null()
+        if !header.is_null()
             && (*header).cmsg_level == libc::SOL_SOCKET
-            && (*header).cmsg_type == libc::SCM_RIGHTS)
-            .then(|| {
-                OwnedFd::from_raw_fd(libc::CMSG_DATA(header).cast::<c_int>().read_unaligned())
-            });
-        match pidfd {
-            Some(pidfd) if received == 4 => Ok(Some((libc::pid_t::from_ne_bytes(pid), pidfd))),
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "no pidfd")),
+            && (*header).cmsg_type == libc::SCM_RIGHTS
+        {
+            let length = widen((*header).cmsg_len);
+            let count = length.saturating_sub(widen(libc::CMSG_LEN(0))) / size_of::<c_int>();
+            for (index, fd) in fds.iter_mut().enumerate().take(count) {
+                let raw = (libc::CMSG_DATA(header).add(index * size_of::<c_int>()))
+                    .cast::<c_int>()
+                    .read_unaligned();
+                *fd = Some(OwnedFd::from_raw_fd(raw));
+            }
         }
+        Ok((received, fds))
+    }
+}
+
+/// Receives the pid and descriptors a helper sends on `socket`, or none if it ended without.
+fn receive(socket: &UnixStream) -> io::Result<Option<(libc::pid_t, [Option<OwnedFd>; 2])>> {
+    let mut pid = [0; 4];
+    match receive_fds(socket, &mut pid, 0)? {
+        (0, _) => Ok(None),
+        (4, fds) => Ok(Some((libc::pid_t::from_ne_bytes(pid), fds))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a truncated handoff",
+        )),
+    }
+}
+
+/// Receives a setup's report on `socket`, which it returns, without blocking the runtime.
+async fn receive_ready(
+    socket: UnixStream,
+    data: &mut [u8],
+) -> io::Result<(UnixStream, usize, Option<OwnedFd>)> {
+    let socket = AsyncFd::with_interest(socket, Interest::READABLE)?;
+    let received = loop {
+        let mut guard = socket.readable().await?;
+        if let Ok(received) =
+            guard.try_io(|socket| receive_fds(socket.get_ref(), data, libc::MSG_DONTWAIT))
+        {
+            break received;
+        }
+    };
+    let (length, [manager, _]) = received?;
+    Ok((socket.into_inner(), length, manager))
+}
+
+pub fn send_ready(socket: RawFd, manager: Option<RawFd>) -> io::Result<()> {
+    let mut control = control_buffer();
+    let fds: &[c_int] = match &manager {
+        Some(manager) => std::slice::from_ref(manager),
+        None => &[],
+    };
+    // SAFETY: as `send_fds` requires.
+    if unsafe { send_fds(socket, &mut [READY], fds, control.as_mut_ptr()) } {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
 /// Reports the failed `stage`, with `errno`, on `report`, and exits: async-signal-safe.
-fn fail(report: RawFd, stage: u8) -> ! {
+pub fn fail(report: RawFd, stage: u8) -> ! {
     // SAFETY: errno is this thread's; `message` outlives the write.
     unsafe {
         let errno = (*libc::__errno_location()).to_ne_bytes();
@@ -523,10 +890,9 @@ fn fail(report: RawFd, stage: u8) -> ! {
     }
 }
 
-/// The forked helper: joins the PID namespace of the process the pidfd `init` refers to for its
-/// children, creates the process there as its sibling, and hands it over as `handoff` says.
-/// Async-signal-safe calls only.
-fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
+/// The forked helper: joins the namespaces of the process the pidfd `init` refers to, opens a
+/// terminal there, and creates the process as its sibling. Async-signal-safe calls only.
+fn join_and_spawn(init: RawFd, exec: &Exec, handoff: &Handoff) -> ! {
     // SAFETY: these calls take integers, or valid pointers to data that outlives them.
     unsafe {
         // So that the process sees the end of `go` if the guest service drops its end.
@@ -534,6 +900,13 @@ fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
         if !handoff.lose && libc::setns(init, libc::CLONE_NEWPID | libc::CLONE_NEWNS) < 0 {
             fail(exec.report, 5);
         }
+        let manager = match &handoff.terminal {
+            Some(terminal) => match open_new_terminal(terminal.name, &terminal.size) {
+                Some(manager) => Some(manager),
+                None => fail(exec.report, TERMINAL),
+            },
+            None => None,
+        };
         let mut pidfd: c_int = -1;
         let flags = libc::CLONE_PARENT | libc::CLONE_PIDFD | libc::SIGCHLD;
         let Ok(pid) = clone(flags, &raw mut pidfd) else {
@@ -542,6 +915,9 @@ fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
         if pid == 0 {
             // So that the guest service sees the end of `socket` if the helper ends first.
             libc::close(handoff.socket);
+            if let Some(manager) = manager {
+                libc::close(manager);
+            }
             let mut go = 0_u8;
             loop {
                 match libc::read(handoff.go, (&raw mut go).cast(), 1) {
@@ -554,7 +930,14 @@ fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
             }
         }
         // Without it, the guest service drops `go`, so the process exits without running.
-        if handoff.lose || !send_pidfd(handoff, pid, pidfd) {
+        let mut data = pid.to_ne_bytes();
+        let fds = [pidfd, manager.unwrap_or(-1)];
+        let fds = if manager.is_some() {
+            &fds[..]
+        } else {
+            &fds[..1]
+        };
+        if handoff.lose || !send_fds(handoff.socket, &mut data, fds, handoff.control) {
             fail(exec.report, 7);
         }
         libc::_exit(0)
@@ -562,12 +945,32 @@ fn join_and_spawn(init: RawFd, exec: &Exec<'_>, handoff: &Handoff) -> ! {
 }
 
 /// The forked child: async-signal-safe calls only.
-fn child(exec: &Exec<'_>) -> ! {
+fn child(exec: &Exec) -> ! {
+    // SAFETY: setsid takes nothing.
+    // As runc does, out of the guest service's session even without a terminal.
+    if unsafe { libc::setsid() } < 0 {
+        fail(exec.report, 0);
+    }
+    run(exec)
+}
+
+/// Execs `process`, with the terminal `terminal` or the standard streams it has, as a container's
+/// setup does; returns only if `process` is invalid, which its creation checked.
+pub fn run_program(process: &Process, terminal: Option<&CStr>, report: RawFd) -> io::Error {
+    let mut prepared = match Prepared::new(process) {
+        Ok(prepared) => prepared,
+        Err(error) => return io::Error::new(io::ErrorKind::InvalidInput, error.to_string()),
+    };
+    let exec = prepared.exec([0, 1, 2], terminal.map(CStr::as_ptr), report);
+    run(&exec)
+}
+
+/// Async-signal-safe calls only.
+fn run(exec: &Exec) -> ! {
     let &Exec {
         program,
         search,
         scratch,
-        root,
         argv,
         envp,
         cwd,
@@ -578,10 +981,6 @@ fn child(exec: &Exec<'_>) -> ! {
     let fail = |stage| fail(report, stage);
     // SAFETY: these calls take valid pointers to data that outlives them, or integers.
     unsafe {
-        // As runc does, out of the guest service's session even without a terminal.
-        if libc::setsid() < 0 {
-            fail(0);
-        }
         // The guest service ignores `SIGPIPE`, as Rust programs do, which `execve` would keep.
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = libc::SIG_DFL;
@@ -589,34 +988,10 @@ fn child(exec: &Exec<'_>) -> ! {
         let mut empty: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&raw mut empty);
         libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
-        if let Some(root) = root {
-            let private = libc::MS_REC | libc::MS_PRIVATE;
-            if libc::mount(
-                std::ptr::null(),
-                c"/".as_ptr(),
-                std::ptr::null(),
-                private,
-                std::ptr::null(),
-            ) < 0
-            {
-                fail(9);
-            }
-            let flags = libc::MS_MOVE;
-            if libc::mount(
-                root.as_ptr(),
-                c"/".as_ptr(),
-                std::ptr::null(),
-                flags,
-                std::ptr::null(),
-            ) < 0
-            {
-                fail(10);
-            }
-        }
         // In its namespaces, where the terminal's name is its own.
         let fds = match terminal {
             Some(name) => {
-                let fd = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+                let fd = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
                 if fd < 0 {
                     fail(2);
                 }
@@ -636,14 +1011,16 @@ fn child(exec: &Exec<'_>) -> ! {
         if terminal.is_some() && fds[0] > libc::STDERR_FILENO {
             libc::close(fds[0]);
         }
-        if libc::chdir(cwd.as_ptr()) < 0 {
+        if libc::chdir(cwd) < 0 {
             fail(3);
         }
+        let program = CStr::from_ptr(program);
+        let search = (!search.is_null()).then(|| CStr::from_ptr(search));
         let Some(path) = find_program(program, search, scratch) else {
             *libc::__errno_location() = libc::ENOENT;
             self::fail(report, LOOKUP)
         };
-        libc::execve(path, argv.as_ptr(), envp.as_ptr());
+        libc::execve(path, argv, envp);
         fail(4)
     }
 }
@@ -758,6 +1135,56 @@ pub fn signal(pidfd: &OwnedFd, signal: c_int) -> io::Result<()> {
     Ok(())
 }
 
+/// Sends `signal` to every process of the PID namespace of the process `init` names but that one,
+/// as `kill(-1)` does in there: from a child of a forked helper that joins it. Fails with `ESRCH`
+/// if `init` has ended.
+pub async fn signal_namespace(init: BorrowedFd<'_>, signal: c_int) -> io::Result<()> {
+    // Ends with both, which write a failure's errno.
+    let (report, report_writer) = io::pipe()?;
+    let writer = report_writer.as_raw_fd();
+    // SAFETY: as `fork`: the helper and its child make only async-signal-safe calls, then exit.
+    let helper = unsafe { clone(libc::SIGCHLD, std::ptr::null_mut()) }?;
+    if helper == 0 {
+        // SAFETY: these calls take integers, or valid pointers to data that outlives them.
+        unsafe {
+            let report = |errno: c_int| {
+                libc::write(writer, errno.to_ne_bytes().as_ptr().cast(), 4);
+            };
+            // Its mount namespace too: its child is seen in the container.
+            if libc::setns(init.as_raw_fd(), libc::CLONE_NEWPID | libc::CLONE_NEWNS) != 0 {
+                report(*libc::__errno_location());
+                libc::_exit(0);
+            }
+            match clone(libc::SIGCHLD, std::ptr::null_mut()) {
+                Ok(0) => {
+                    // ESRCH: no other process.
+                    if libc::kill(-1, signal) != 0 && *libc::__errno_location() != libc::ESRCH {
+                        report(*libc::__errno_location());
+                    }
+                }
+                Ok(child) => {
+                    libc::waitpid(child, std::ptr::null_mut(), 0);
+                }
+                Err(error) => report(error.raw_os_error().unwrap_or(libc::EIO)),
+            }
+            libc::_exit(0)
+        }
+    }
+    drop(report_writer);
+    // The reaper reaps the helper.
+    set_nonblocking(report.as_raw_fd())?;
+    let report = AsyncFd::new(File::from(OwnedFd::from(report)))?;
+    let mut errno = Vec::new();
+    when_ready(&report, Interest::READABLE, |mut file| {
+        file.read_to_end(&mut errno)
+    })
+    .await?;
+    match <[u8; 4]>::try_from(errno.get(..4).unwrap_or_default()) {
+        Ok(errno) => Err(io::Error::from_raw_os_error(c_int::from_ne_bytes(errno))),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Sends `signal` to `pid`; -1 is every guest process but the guest service, LiteBox's process 1.
 pub fn kill(pid: libc::pid_t, signal: c_int) -> io::Result<()> {
     // SAFETY: kill takes only integers.
@@ -786,8 +1213,16 @@ mod tests {
     use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
 
     use super::{
-        ChildStdio, ExitStatus, Namespaces, Streams, signal, spawn, spawn_with, wait, when_ready,
+        ChildStdio, ExitStatus, Namespaces, Spawned, Streams, signal, spawn_with, wait, when_ready,
     };
+
+    fn spawn(
+        process: &Process,
+        stdio: &ChildStdio,
+        namespaces: Namespaces<'_>,
+    ) -> Result<Spawned, ttrpc::Error> {
+        super::spawn(process, stdio, namespaces, |_| Ok(())).map(|(spawned, ())| spawned)
+    }
 
     fn write(path: &Path, content: &str, mode: u32) {
         std::fs::write(path, content).unwrap();
@@ -814,7 +1249,7 @@ mod tests {
 
     /// The code and message of a spawn that fails.
     fn failure(process: &Process) -> (Code, String) {
-        let (_streams, child) = Streams::new(process, Path::new("/dev")).unwrap();
+        let (_streams, child) = Streams::new(process).unwrap();
         match spawn(process, &child, Namespaces::Shared) {
             Err(ttrpc::Error::RpcStatus(status)) => (status.code(), status.message),
             other => panic!("{other:?}"),
@@ -836,7 +1271,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/true", cwd.join("b/program")).unwrap();
         let mut found = process(&["program"], cwd.to_str().unwrap());
         found.env = vec!["PATH=/no/such:a:b".to_owned()];
-        let (_streams, child) = Streams::new(&found, Path::new("/dev")).unwrap();
+        let (_streams, child) = Streams::new(&found).unwrap();
         let spawned = spawn(&found, &child, Namespaces::Shared).unwrap();
         assert_eq!(
             wait(spawned.pid, true).unwrap(),
@@ -851,7 +1286,7 @@ mod tests {
     #[test]
     fn a_process_runs_in_a_session_of_its_own() {
         let process = process(&["sh", "-c", "read line; exit 3"], "/");
-        let (mut streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let (mut streams, child) = Streams::new(&process).unwrap();
         let pid = spawn(&process, &child, Namespaces::Shared).unwrap().pid;
         // `state ppid pgrp session ...`, while it waits for its input.
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
@@ -872,7 +1307,7 @@ mod tests {
         };
         for (script, exit_status) in [("exit 134", exited), ("kill -ABRT $$", signaled)] {
             let process = process(&["sh", "-c", script], "/");
-            let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+            let (_streams, child) = Streams::new(&process).unwrap();
             let pid = spawn(&process, &child, Namespaces::Shared).unwrap().pid;
             assert_eq!(
                 wait(pid, true).unwrap(),
@@ -889,7 +1324,7 @@ mod tests {
     #[test]
     fn a_spawned_process_is_signaled_through_its_pidfd() {
         let process = process(&["sh", "-c", "read line"], "/");
-        let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let (_streams, child) = Streams::new(&process).unwrap();
         let spawned = spawn(&process, &child, Namespaces::Shared).unwrap();
         let pidfd = spawned.pidfd;
         signal(&pidfd, libc::SIGKILL).unwrap();
@@ -916,7 +1351,7 @@ mod tests {
         // This process's own namespaces, which only root may join.
         let own = own_pidfd();
         let process = process(&["sh", "-c", "exit 4"], "/");
-        let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let (_streams, child) = Streams::new(&process).unwrap();
         let denied = std::io::Error::from_raw_os_error(libc::EPERM);
         let denied = format!("joining the namespaces: {denied}");
         match spawn(&process, &child, Namespaces::Of(own.as_fd())) {
@@ -943,8 +1378,14 @@ mod tests {
         let ran = dir.path().join("ran");
         let script = format!("touch {}", ran.display());
         let process = process(&["sh", "-c", &script], "/");
-        let (_streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
-        let spawned = spawn_with(&process, &child, Namespaces::Of(own.as_fd()), true);
+        let (_streams, child) = Streams::new(&process).unwrap();
+        let spawned = spawn_with(
+            &process,
+            &child,
+            Namespaces::Of(own.as_fd()),
+            |_| Ok(()),
+            true,
+        );
         let Err(ttrpc::Error::RpcStatus(status)) = spawned else {
             panic!("{spawned:?}")
         };
@@ -997,7 +1438,7 @@ mod tests {
             terminal: true,
             ..Default::default()
         };
-        let (streams, child) = Streams::new(&process, Path::new("/dev")).unwrap();
+        let (streams, child) = Streams::new(&process).unwrap();
         let ChildStdio::Terminal(name) = child else {
             panic!("no terminal")
         };

@@ -11,16 +11,22 @@ use std::thread;
 use anyhow::{Context as _, Result, bail, ensure};
 use litebox_guest_service_protocol::guest_service::{
     CloseStdinRequest, CreateContainerRequest, ExecProcessRequest, Process, ReadStreamRequest,
-    ReleaseProcessRequest, SignalProcessRequest, StartContainerRequest, TtyWinResizeRequest,
-    WaitProcessRequest, WriteStreamRequest,
+    ReleaseProcessRequest, RemoveContainerRequest, SignalProcessRequest, StartContainerRequest,
+    TtyWinResizeRequest, WaitProcessRequest, WriteStreamRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
 use ttrpc::context;
 
 use crate::programs::{Entry, ExitStatus, Run, TERMINAL_COLUMNS, TERMINAL_ROWS};
 
-/// The container's ID: the client runs one.
+/// The IDs of the container that runs the entries, from the pod archive or an image. Every ID but
+/// `CONTAINER` needs an image, `/run/images/<ID>.tar`.
 const CONTAINER: &str = "test";
+const IMAGE_CONTAINER: &str = "image";
+const SIBLING: &str = "sibling";
+const TURN: &str = "turn";
+/// How long the sibling must outlive the container's end.
+const SIBLING_WAIT_NS: i64 = 1_000_000_000;
 /// The container's init process's exec ID.
 const INIT: &str = "";
 /// The most bytes one read asks for: the most the guest service returns.
@@ -37,6 +43,8 @@ pub struct Container {
     output: Option<Mutex<File>>,
     /// The `console_stdin` runs' input.
     input: Vec<u8>,
+    id: &'static str,
+    sibling: bool,
 }
 
 /// Finds a line `ready` (as a terminal ends it too: `ready\r`) in output that comes in pieces.
@@ -136,67 +144,137 @@ struct Outcome {
     stderr: Vec<u8>,
 }
 
+/// Creates and starts the container `container_id`, with `init`, which runs until killed, as its
+/// init process.
+fn start_container(service: &GuestServiceClient, container_id: &str, init: &str) -> Result<()> {
+    let process = Process {
+        args: vec![init.to_owned()],
+        cwd: "/".to_owned(),
+        ..Default::default()
+    };
+    let create = CreateContainerRequest {
+        container_id: container_id.to_owned(),
+        process: Some(process).into(),
+        ..Default::default()
+    };
+    service
+        .create_container(context::Context::default(), &create)
+        .context("CreateContainer")?;
+    let start = StartContainerRequest {
+        container_id: container_id.to_owned(),
+        ..Default::default()
+    };
+    service
+        .start_container(context::Context::default(), &start)
+        .context("StartContainer")?;
+    let close = CloseStdinRequest {
+        container_id: container_id.to_owned(),
+        exec_id: INIT.to_owned(),
+        ..Default::default()
+    };
+    service
+        .close_stdin(context::Context::default(), &close)
+        .context("CloseStdin of the container's init")?;
+    Ok(())
+}
+
+fn remove_container(service: &GuestServiceClient, container_id: &str) -> Result<()> {
+    let remove = RemoveContainerRequest {
+        container_id: container_id.to_owned(),
+        ..Default::default()
+    };
+    service
+        .remove_container(context::Context::default(), &remove)
+        .context("RemoveContainer")?;
+    Ok(())
+}
+
+/// Kills the container's init process, with `all` its other processes too, checks that it was
+/// running, and removes the container.
+fn end_container(service: &GuestServiceClient, container_id: &str, all: bool) -> Result<()> {
+    let signal = SignalProcessRequest {
+        container_id: container_id.to_owned(),
+        exec_id: INIT.to_owned(),
+        signal: SIGKILL,
+        all,
+        ..Default::default()
+    };
+    service
+        .signal_process(context::Context::default(), &signal)
+        .context("SignalProcess of the container's init")?;
+    let wait = WaitProcessRequest {
+        container_id: container_id.to_owned(),
+        exec_id: INIT.to_owned(),
+        ..Default::default()
+    };
+    let response = service
+        .wait_process(context::Context::default(), &wait)
+        .context("WaitProcess")?;
+    let exit_status = ExitStatus::reported(response.status, response.signal);
+    ensure!(
+        exit_status == ExitStatus::Signaled { signal: SIGKILL },
+        "the container {container_id:?}'s init {exit_status} before it was killed"
+    );
+    remove_container(service, container_id)
+}
+
 impl Container {
-    /// Creates and starts the container on `service`, with `init` as its init process, which
-    /// runs until [`Self::end`] kills it.
+    /// Creates and starts the container, with `init`, which runs until [`Self::end`] kills it, as
+    /// its init process. With `siblings`, it is from an image, as are another container, which runs
+    /// beside it, and that many more, which run in turn before it, beyond the guest's runtime
+    /// mounts.
     pub fn start(
         service: GuestServiceClient,
         init: &str,
+        siblings: usize,
         output: Option<File>,
         input: Vec<u8>,
     ) -> Result<Self> {
-        let process = Process {
-            args: vec![init.to_owned()],
-            cwd: "/".to_owned(),
-            ..Default::default()
+        if siblings > 0 {
+            start_container(&service, SIBLING, init).context("the sibling")?;
+            for turn in 0..siblings {
+                start_container(&service, TURN, init)
+                    .and_then(|()| end_container(&service, TURN, false))
+                    .with_context(|| format!("turn {turn}"))?;
+            }
+        }
+        let id = if siblings > 0 {
+            IMAGE_CONTAINER
+        } else {
+            CONTAINER
         };
-        let create = CreateContainerRequest {
-            container_id: CONTAINER.to_owned(),
-            process: Some(process).into(),
-            ..Default::default()
-        };
-        service
-            .create_container(context::Context::default(), &create)
-            .context("CreateContainer")?;
-        let start = StartContainerRequest {
-            container_id: CONTAINER.to_owned(),
-            ..Default::default()
-        };
-        service
-            .start_container(context::Context::default(), &start)
-            .context("StartContainer")?;
-        let close = CloseStdinRequest {
-            container_id: CONTAINER.to_owned(),
-            exec_id: INIT.to_owned(),
-            ..Default::default()
-        };
-        service
-            .close_stdin(context::Context::default(), &close)
-            .context("CloseStdin of the container's init")?;
+        start_container(&service, id, init)?;
         Ok(Self {
+            id,
             service,
             output: output.map(Mutex::new),
             input,
+            sibling: siblings > 0,
         })
     }
 
-    /// Kills the container's init, which ends the container, and checks that it was running.
+    /// Kills the container's processes, and checks that the sibling, if any, outlives them.
     pub fn end(self) -> Result<()> {
-        let signal = SignalProcessRequest {
-            container_id: CONTAINER.to_owned(),
-            exec_id: INIT.to_owned(),
-            signal: SIGKILL,
-            ..Default::default()
-        };
-        self.service
-            .signal_process(context::Context::default(), &signal)
-            .context("SignalProcess of the container's init")?;
-        let exit_status = self.wait(INIT)?;
-        ensure!(
-            exit_status == ExitStatus::Signaled { signal: SIGKILL },
-            "the container's init {exit_status} before it was killed"
-        );
-        self.release(INIT)
+        end_container(&self.service, self.id, self.sibling)?;
+        if self.sibling {
+            let wait = WaitProcessRequest {
+                container_id: SIBLING.to_owned(),
+                exec_id: INIT.to_owned(),
+                ..Default::default()
+            };
+            match (self.service).wait_process(context::with_timeout(SIBLING_WAIT_NS), &wait) {
+                Ok(exit) => bail!("the sibling ended with the container: {exit:?}"),
+                Err(ttrpc::Error::RpcStatus(status))
+                    if status.code() != ttrpc::Code::DEADLINE_EXCEEDED =>
+                {
+                    bail!("waiting for the sibling: {status:?}")
+                }
+                // Locally or in the guest service.
+                Err(_) => {}
+            }
+            end_container(&self.service, SIBLING, false).context("the sibling")?;
+        }
+        Ok(())
     }
 
     /// Runs `entry`, whose first run is run `first`, and checks how its runs ended.
@@ -236,7 +314,7 @@ impl Container {
     /// the client's own (e.g., an oversized request), or a lost connection.
     fn answers(&self) -> bool {
         let probe = SignalProcessRequest {
-            container_id: CONTAINER.to_owned(),
+            container_id: self.id.to_owned(),
             exec_id: INIT.to_owned(),
             signal: 0,
             ..Default::default()
@@ -263,7 +341,7 @@ impl Container {
             ..Default::default()
         };
         let exec = ExecProcessRequest {
-            container_id: CONTAINER.to_owned(),
+            container_id: self.id.to_owned(),
             exec_id: exec_id.clone(),
             process: Some(process).into(),
             ..Default::default()
@@ -315,7 +393,7 @@ impl Container {
         };
         if !input.is_empty() {
             let write = WriteStreamRequest {
-                container_id: CONTAINER.to_owned(),
+                container_id: self.id.to_owned(),
                 exec_id: exec_id.to_owned(),
                 data: input.to_vec(),
                 ..Default::default()
@@ -326,7 +404,7 @@ impl Container {
         }
         if !run.console_stdin && !run.terminal {
             let close = CloseStdinRequest {
-                container_id: CONTAINER.to_owned(),
+                container_id: self.id.to_owned(),
                 exec_id: exec_id.to_owned(),
                 ..Default::default()
             };
@@ -348,7 +426,7 @@ impl Container {
             }
             if let Some([row, column]) = step.resize {
                 let resize = TtyWinResizeRequest {
-                    container_id: CONTAINER.to_owned(),
+                    container_id: self.id.to_owned(),
                     exec_id: exec_id.to_owned(),
                     row,
                     column,
@@ -360,7 +438,7 @@ impl Container {
             }
             if !step.send.is_empty() {
                 let write = WriteStreamRequest {
-                    container_id: CONTAINER.to_owned(),
+                    container_id: self.id.to_owned(),
                     exec_id: exec_id.to_owned(),
                     data: step.send.as_bytes().to_vec(),
                     ..Default::default()
@@ -378,7 +456,7 @@ impl Container {
         let mut recorded = Vec::new();
         let mut ready = ReadyLine::default();
         let request = ReadStreamRequest {
-            container_id: CONTAINER.to_owned(),
+            container_id: self.id.to_owned(),
             exec_id: exec_id.to_owned(),
             len: READ_LEN,
             ..Default::default()
@@ -414,7 +492,7 @@ impl Container {
     /// The exit status of the process `exec_id`, once it exited.
     fn wait(&self, exec_id: &str) -> Result<ExitStatus> {
         let wait = WaitProcessRequest {
-            container_id: CONTAINER.to_owned(),
+            container_id: self.id.to_owned(),
             exec_id: exec_id.to_owned(),
             ..Default::default()
         };
@@ -427,7 +505,7 @@ impl Container {
 
     fn release(&self, exec_id: &str) -> Result<()> {
         let release = ReleaseProcessRequest {
-            container_id: CONTAINER.to_owned(),
+            container_id: self.id.to_owned(),
             exec_id: exec_id.to_owned(),
             ..Default::default()
         };

@@ -1,0 +1,371 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! A container's setup, as `runc init`: the container's init process, the guest service execed in
+//! its namespaces (see `process::create_entry`), makes its root and opens its terminal, waits for
+//! its start, then execs the container's program. Execed, it may allocate, as the forked child may
+//! not.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::fs::File;
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::{AsRawFd, FromRawFd as _, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Component, Path, PathBuf};
+
+use litebox_guest_service_protocol::guest_service::Process;
+use protobuf::Message as _;
+
+use crate::process;
+
+/// The command-line argument that selects this mode.
+pub const MODE: &CStr = c"init";
+/// The socket to the guest service.
+pub const CONTROL: RawFd = 3;
+
+/// What the guest service sends first: each field's length, 4 bytes little-endian, then its bytes.
+pub struct Spec {
+    pub process: Process,
+    /// The mount to make the root, or the mount point for `image`.
+    pub root: String,
+    pub image: Option<String>,
+}
+
+/// More than a ttrpc request holds.
+const MAX_FIELD: usize = 16 << 20;
+
+impl Spec {
+    pub fn encode(&self) -> protobuf::Result<Vec<u8>> {
+        let process = self.process.write_to_bytes()?;
+        let image = self.image.as_deref().unwrap_or_default().as_bytes();
+        let mut encoded = Vec::new();
+        for field in [&process[..], self.root.as_bytes(), image] {
+            let length = u32::try_from(field.len()).unwrap_or(u32::MAX);
+            encoded.extend_from_slice(&length.to_le_bytes());
+            encoded.extend_from_slice(field);
+        }
+        Ok(encoded)
+    }
+
+    fn read(mut socket: &UnixStream) -> io::Result<Self> {
+        let mut field = || -> io::Result<Vec<u8>> {
+            let mut length = [0; 4];
+            socket.read_exact(&mut length)?;
+            let length = usize::try_from(u32::from_le_bytes(length)).unwrap_or(usize::MAX);
+            if length > MAX_FIELD {
+                return Err(invalid("an oversized setup"));
+            }
+            let mut bytes = vec![0; length];
+            socket.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).map_err(|_| invalid("not UTF-8"));
+        let process = Process::parse_from_bytes(&field()?).map_err(io::Error::other)?;
+        let root = text(field()?)?;
+        let image = Some(text(field()?)?).filter(|image| !image.is_empty());
+        Ok(Self {
+            process,
+            root,
+            image,
+        })
+    }
+}
+
+pub fn run() -> ! {
+    // SAFETY: the guest service passed this socket at this descriptor, which nothing else owns.
+    let control = unsafe { UnixStream::from_raw_fd(CONTROL) };
+    // Its end at `execve` tells the guest service that the program runs.
+    // SAFETY: F_SETFD takes only integers.
+    unsafe { libc::fcntl(CONTROL, libc::F_SETFD, libc::FD_CLOEXEC) };
+    let arguments =
+        Spec::read(&control).unwrap_or_else(|error| fail(&control, process::SETUP, &error));
+    let manager = setup(&arguments).unwrap_or_else(|(stage, error)| fail(&control, stage, &error));
+    let fd = manager.as_ref().map(|(manager, _)| manager.as_raw_fd());
+    process::send_ready(control.as_raw_fd(), fd)
+        .unwrap_or_else(|error| fail(&control, process::WAIT, &error));
+    // The guest service has its own copy of the manager.
+    let terminal = manager.map(|(_, name)| name);
+    let mut go = [0];
+    match (&control).read(&mut go) {
+        Ok(1) => {}
+        // The guest service removed the container, or ended.
+        Ok(_) => std::process::exit(127),
+        Err(error) => fail(&control, process::WAIT, &error),
+    }
+    let error = process::run_program(&arguments.process, terminal.as_deref(), control.as_raw_fd());
+    fail(&control, process::EXECVE, &error)
+}
+
+fn fail(control: &UnixStream, stage: u8, error: &io::Error) -> ! {
+    let errno = error.raw_os_error().unwrap_or(libc::EIO).to_ne_bytes();
+    let mut report = vec![stage];
+    report.extend_from_slice(&errno);
+    report.extend(
+        error
+            .to_string()
+            .bytes()
+            .take(process::MAX_REPORT - report.len()),
+    );
+    let _ = (&*control).write_all(&report);
+    std::process::exit(127)
+}
+
+type Failure = (u8, io::Error);
+
+/// Returns the terminal's manager and subsidiary's name, if any.
+fn setup(arguments: &Spec) -> Result<Option<(File, CString)>, Failure> {
+    let at = |stage| move |error| (stage, error);
+    // As runc does, out of the guest service's session even without a terminal.
+    // SAFETY: setsid takes nothing.
+    if unsafe { libc::setsid() } < 0 {
+        return Err((0, io::Error::last_os_error()));
+    }
+    mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE).map_err(at(process::PRIVATE))?;
+    let root = Path::new(&arguments.root);
+    if let Some(image) = &arguments.image {
+        // TODO: on the userland broker, a tmpfs's files cannot be mapped shared, unlike the pod
+        // archive's (`Resolver::mount_in_mem` gives them no shared-memory provider): SQLite in WAL
+        // mode or LMDB fail in an image's root only.
+        mount(None, &arguments.root, Some("tmpfs"), 0).map_err(at(process::MOUNT))?;
+        unpack(Path::new(image), root).map_err(at(process::UNPACK))?;
+    }
+    mount(Some(&arguments.root), "/", None, libc::MS_MOVE).map_err(at(process::ROOT))?;
+    if !arguments.process.terminal {
+        return Ok(None);
+    }
+    let process = &arguments.process;
+    process::new_terminal(process.rows, process.columns)
+        .map(Some)
+        .map_err(at(process::TERMINAL))
+}
+
+fn mount(
+    source: Option<&str>,
+    target: &str,
+    kind: Option<&str>,
+    flags: libc::c_ulong,
+) -> io::Result<()> {
+    let cstring = |value: &str| CString::new(value).map_err(io::Error::other);
+    let source = source.map(cstring).transpose()?;
+    let target = cstring(target)?;
+    let kind = kind.map(cstring).transpose()?;
+    let pointer = |value: &Option<CString>| value.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    // SAFETY: the strings are NUL-terminated and outlive the call; no data is passed.
+    let mounted = unsafe {
+        libc::mount(
+            pointer(&source),
+            target.as_ptr(),
+            pointer(&kind),
+            flags,
+            std::ptr::null(),
+        )
+    };
+    if mounted < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// As `tar::Archive::unpack`, but with the root's mode, which it skips, and hard links as copies
+/// of their targets' entries, as LiteBox has none. Entries stay inside `root` (`unpack_in`), as
+/// with containerd's unpacking: the image's contents are the client's and host's to vouch for. As
+/// with a pod archive (see `TarRo`), each path is archived once, a hard link names an earlier
+/// entry, and entries other than files, directories, symlinks and hard links are skipped.
+fn unpack(image: &Path, root: &Path) -> io::Result<()> {
+    let open = || -> io::Result<tar::Archive<File>> {
+        let mut archive = tar::Archive::new(File::open(image)?);
+        archive.set_preserve_permissions(true);
+        Ok(archive)
+    };
+    let mut archive = open()?;
+    let mut root_mode = None;
+    // Last, so that their modes keep out none of their entries.
+    let mut directories = Vec::new();
+    // Each hard link's target, the entry it names, through other links.
+    let mut targets = HashMap::<PathBuf, PathBuf>::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = normal(&entry.path()?);
+        let kind = entry.header().entry_type();
+        if path.as_os_str().is_empty() {
+            if kind.is_dir() {
+                root_mode = Some(entry.header().mode()?);
+            }
+            continue;
+        }
+        match kind {
+            tar::EntryType::Directory => directories.push(entry),
+            tar::EntryType::Link => {
+                let target = entry
+                    .link_name()?
+                    .ok_or_else(|| invalid("a link without a target"))?;
+                let target = normal(&target);
+                let target = targets.get(&target).cloned().unwrap_or(target);
+                targets.insert(path, target);
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Symlink => {
+                entry.unpack_in(root)?;
+            }
+            _ => {}
+        }
+    }
+    if !targets.is_empty() {
+        copy_links(open()?, root, &targets)?;
+    }
+    directories.sort_by_key(|directory| {
+        let path = directory.path_bytes();
+        std::cmp::Reverse(
+            normal(Path::new(std::ffi::OsStr::from_bytes(&path)))
+                .components()
+                .count(),
+        )
+    });
+    for mut directory in directories {
+        directory.unpack_in(root)?;
+    }
+    // Where the broker mounts its own (see `move_mount`), which an image may lack.
+    for (name, mode) in [("proc", 0o555), ("dev", 0o755)] {
+        match std::fs::DirBuilder::new()
+            .mode(mode)
+            .create(root.join(name))
+        {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            created => created?,
+        }
+    }
+    // As the containerd shim gives a pod archive's root without an entry.
+    let mode = root_mode.unwrap_or(0o755);
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
+}
+
+/// Unpacks each entry of `archive` that hard links name, by `targets`, at their paths: from its
+/// own header and data, so that neither its mode nor its kind matters.
+fn copy_links(
+    mut archive: tar::Archive<File>,
+    root: &Path,
+    targets: &HashMap<PathBuf, PathBuf>,
+) -> io::Result<()> {
+    let mut links = HashMap::<&Path, Vec<&Path>>::new();
+    for (link, target) in targets {
+        links.entry(target).or_default().push(link);
+    }
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let Some(paths) = links.remove(normal(&entry.path()?).as_path()) else {
+            continue;
+        };
+        let mut header = entry.header().clone();
+        let target = entry.link_name()?.map(Cow::into_owned);
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        for path in paths {
+            let mut copy = tar::Builder::new(Vec::new());
+            match &target {
+                Some(target) => copy.append_link(&mut header, path, target)?,
+                None => copy.append_data(&mut header, path, data.as_slice())?,
+            }
+            let copy = copy.into_inner()?;
+            let mut copy = tar::Archive::new(copy.as_slice());
+            copy.set_preserve_permissions(true);
+            for entry in copy.entries()? {
+                entry?.unpack_in(root)?;
+            }
+        }
+    }
+    match links.into_keys().next() {
+        Some(target) => Err(invalid(&format!(
+            "a link to {}, which is not before it",
+            target.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `path` without `.`: an archive's entries may spell it `./`.
+fn normal(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| *component != Component::CurDir)
+        .collect()
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    use tar::{Builder, EntryType, Header};
+
+    use super::unpack;
+
+    #[test]
+    fn an_image_unpacks_with_its_modes_and_hard_links_copied() {
+        // Each link is a copy of its target's entry, whichever its mode or kind.
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        let mut builder = Builder::new(std::fs::File::create(&image).unwrap());
+        let mut append = |path: &str, kind, mode, link: Option<&str>, data: &[u8]| {
+            let mut header = Header::new_gnu();
+            header.set_path(path).unwrap();
+            header.set_entry_type(kind);
+            header.set_mode(mode);
+            header.set_size(data.len() as u64);
+            if let Some(link) = link {
+                header.set_link_name(link).unwrap();
+            }
+            header.set_cksum();
+            builder.append(&header, data).unwrap();
+        };
+        append("./", EntryType::Directory, 0o750, None, b"");
+        // Written to before its mode closes it.
+        append("bin/", EntryType::Directory, 0o555, None, b"");
+        append("bin/empty/", EntryType::Directory, 0o755, None, b"");
+        append("bin/tool", EntryType::Regular, 0o755, None, b"tool");
+        // Its target's mode, not its own.
+        append("bin/again", EntryType::Link, 0o644, Some("bin/tool"), b"");
+        append(
+            "./bin/twice",
+            EntryType::Link,
+            0o644,
+            Some("bin/again"),
+            b"",
+        );
+        append("secret", EntryType::Regular, 0, None, b"secret");
+        append("secret-link", EntryType::Link, 0o644, Some("./secret"), b"");
+        append("bin/sh", EntryType::Symlink, 0o777, Some("tool"), b"");
+        append("bin/sh-link", EntryType::Link, 0o644, Some("bin/sh"), b"");
+        append("fifo", EntryType::Fifo, 0o644, None, b"");
+        builder.into_inner().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        unpack(&image, &root).unwrap();
+        let status = |path: &str| std::fs::metadata(root.join(path)).unwrap();
+        let mode = |path: &str| status(path).mode() & 0o7777;
+        assert_eq!(
+            [
+                mode(""),
+                mode("bin"),
+                mode("bin/again"),
+                mode("proc"),
+                mode("dev")
+            ],
+            [0o750, 0o555, 0o755, 0o555, 0o755]
+        );
+        assert_eq!(std::fs::read(root.join("bin/again")).unwrap(), b"tool");
+        assert_eq!(std::fs::read(root.join("bin/twice")).unwrap(), b"tool");
+        assert_ne!(status("bin/tool").ino(), status("bin/again").ino());
+        assert_eq!(mode("secret-link"), 0);
+        assert!(!root.join("fifo").exists());
+        assert_eq!(
+            std::fs::read_link(root.join("bin/sh-link")).unwrap(),
+            std::path::Path::new("tool")
+        );
+        std::fs::set_permissions(root.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}

@@ -1855,8 +1855,16 @@ fn a_dead_guest_service_stops_the_broker() {
     let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "family"]));
     let pid = shim.create().unwrap();
     let members = group_members(pid);
-    let [service] = processes_with(1, pid)[..] else {
-        panic!("the broker has runners other than the guest service's")
+    // The guest service's and, once created, the container's init process's.
+    let [first, second] = processes_with(1, pid)[..] else {
+        panic!("the broker has runners other than the guest service's and the init's")
+    };
+    // The earlier one: `starttime`, after the pid and the command.
+    let started = |pid| stat_fields(pid).unwrap()[19].parse::<u64>().unwrap();
+    let service = if started(first) <= started(second) {
+        first
+    } else {
+        second
     };
     shim.start("").unwrap();
     shim.wait_output("c.out", "child\n");
