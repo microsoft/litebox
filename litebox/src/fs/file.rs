@@ -1069,6 +1069,7 @@ impl From<FileError> for ReadError {
         match error {
             FileError::NotFile => Self::NotAFile,
             FileError::AccessNotAllowed | FileError::NotForReading => Self::NotForReading,
+            FileError::InvalidOffset => Self::InvalidOffset,
             _ => Self::Io,
         }
     }
@@ -1080,6 +1081,7 @@ impl From<FileError> for WriteError {
             FileError::NotFile => Self::NotAFile,
             FileError::AccessNotAllowed | FileError::NotForWriting => Self::NotForWriting,
             FileError::NoSpace => Self::NoSpace,
+            FileError::InvalidOffset => Self::InvalidOffset,
             _ => Self::Io,
         }
     }

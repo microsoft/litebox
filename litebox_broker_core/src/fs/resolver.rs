@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::sync::atomic::AtomicUsize;
 
-use litebox_broker_protocol::fs::FileLockOperation;
+use litebox_broker_protocol::fs::{FileLockOperation, MAX_FILE_POSITION};
 
 use super::flock::LockKey;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -1266,23 +1266,23 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             }
             SeekBehavior::ZeroPosition => Ok(0),
             SeekBehavior::PositionBased => {
-                let file_len = self
-                    .backend
-                    .status(Caller::default(), HandleRef::File(file))
-                    .map_err(|_| SeekError::Io)?
-                    .size;
-                let file_len = usize::try_from(file_len).map_err(|_| SeekError::InvalidOffset)?;
                 let base = match whence {
                     SeekWhence::RelativeToBeginning => 0,
                     SeekWhence::RelativeToCurrentOffset => entry.position,
-                    SeekWhence::RelativeToEnd => file_len,
+                    SeekWhence::RelativeToEnd => {
+                        let file_len = self
+                            .backend
+                            .status(Caller::default(), HandleRef::File(file))
+                            .map_err(|_| SeekError::Io)?
+                            .size;
+                        usize::try_from(file_len).map_err(|_| SeekError::InvalidOffset)?
+                    }
                 };
                 let new_position = base
                     .checked_add_signed(offset)
                     .ok_or(SeekError::InvalidOffset)?;
-                // TODO(jayb): Linux allows regular files to seek past EOF, while some backends or
-                // file types may not. Model that distinction instead of using one resolver rule.
-                if new_position > file_len {
+                if u64::try_from(new_position).map_or(true, |position| position > MAX_FILE_POSITION)
+                {
                     return Err(SeekError::InvalidOffset);
                 }
                 entry.position = new_position;

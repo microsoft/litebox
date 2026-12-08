@@ -307,6 +307,7 @@ impl From<litebox::fs::errors::ReadError> for Errno {
             },
             litebox::fs::errors::ReadError::Io => Errno::EIO,
             litebox::fs::errors::ReadError::Fault => Errno::EFAULT,
+            litebox::fs::errors::ReadError::InvalidOffset => Errno::EINVAL,
             _ => unimplemented!(),
         }
     }
@@ -325,6 +326,7 @@ impl From<litebox::fs::errors::WriteError> for Errno {
             litebox::fs::errors::WriteError::Io => Errno::EIO,
             litebox::fs::errors::WriteError::Fault => Errno::EFAULT,
             litebox::fs::errors::WriteError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::WriteError::InvalidOffset => Errno::EINVAL,
             _ => unimplemented!(),
         }
     }

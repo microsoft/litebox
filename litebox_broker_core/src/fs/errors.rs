@@ -95,7 +95,7 @@ impl From<Fault> for WriteError {
 pub enum SeekError {
     #[error("fd has been closed already")]
     ClosedFd,
-    #[error("would seek to an invalid (negative or past end) of seekable positions")]
+    #[error("invalid seek offset")]
     InvalidOffset,
     #[error("non-seekable file")]
     NonSeekable,

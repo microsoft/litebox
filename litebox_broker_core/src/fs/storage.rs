@@ -7,6 +7,7 @@
 //! elsewhere is up to the backend.
 
 use alloc::borrow::Cow;
+use alloc::vec::Vec;
 use core::any::Any;
 
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
@@ -84,6 +85,24 @@ impl MemoryStorage {
     pub fn new(data: Cow<'static, [u8]>) -> Self {
         Self(data)
     }
+
+    /// The owned contents, with room for at least `len` bytes. Borrowed data stays borrowed if
+    /// the room cannot be reserved.
+    fn try_to_mut(&mut self, len: usize) -> Result<&mut Vec<u8>, StorageError> {
+        // TODO: Cap in-memory file growth with a byte budget.
+        if let Cow::Borrowed(data) = self.0 {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(len.max(data.len()))
+                .map_err(|_| StorageError::NoSpace)?;
+            owned.extend_from_slice(data);
+            self.0 = Cow::Owned(owned);
+        }
+        let data = self.0.to_mut();
+        data.try_reserve(len.saturating_sub(data.len()))
+            .map_err(|_| StorageError::NoSpace)?;
+        Ok(data)
+    }
 }
 
 impl FileStorage for MemoryStorage {
@@ -113,7 +132,7 @@ impl FileStorageMut for MemoryStorage {
             return Ok(0);
         }
         let end = offset.checked_add(buf.len()).ok_or(StorageError::NoSpace)?;
-        let data = self.0.to_mut();
+        let data = self.try_to_mut(end)?;
         let previous_len = data.len();
         if end > previous_len {
             data.resize(end, 0);
@@ -130,7 +149,7 @@ impl FileStorageMut for MemoryStorage {
     fn set_len(&mut self, len: usize) -> Result<(), StorageError> {
         match &mut self.0 {
             Cow::Borrowed(data) if len <= data.len() => *data = &data[..len],
-            data => data.to_mut().resize(len, 0),
+            _ => self.try_to_mut(len)?.resize(len, 0),
         }
         Ok(())
     }
