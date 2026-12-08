@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -43,6 +44,19 @@ int main(void) {
     errno = 0;
     TEST_ASSERT(pwrite(fd, "z", 2, LLONG_MAX - 1) == -1 && errno == EINVAL,
                 "write past the largest offset");
+
+    // The whole access is checked, not just a prefix that fits.
+    size_t big = (1 << 20) + 1;
+    char *data = calloc(big, 1);
+    TEST_ASSERT(data != NULL, "calloc");
+    errno = 0;
+    TEST_ASSERT(pread(fd, data, big, LLONG_MAX - (1 << 20)) == -1 && errno == EINVAL,
+                "large read past the largest offset");
+    errno = 0;
+    TEST_ASSERT(pwrite(fd, data, big, LLONG_MAX - (1 << 20)) == -1 && errno == EINVAL,
+                "large write past the largest offset");
+    TEST_ASSERT(fstat(fd, &st) == 0 && st.st_size == 8, "size after the rejected writes");
+    free(data);
 
     close(fd);
     unlink(path);

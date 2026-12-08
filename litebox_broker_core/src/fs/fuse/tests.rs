@@ -1980,8 +1980,7 @@ fn test_fuse_resolved_status_reuses_lookup_attrs() {
     h.finish();
 }
 
-/// Nothing goes past the largest file offset, `i64::MAX`: reads and writes there and lengths above
-/// it are rejected without sending a request, and a read ending at it is sent to the server.
+/// Nothing goes past the largest file offset, `i64::MAX`.
 #[test]
 fn test_fuse_offsets_stop_at_i64_max() {
     let h = Harness::new();

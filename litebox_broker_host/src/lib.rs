@@ -779,10 +779,17 @@ fn handle_file_request<Memory: SharedMemory>(
             handle,
             buffer,
             offset,
+            access_len,
         }) => {
             let mut output = shared_buffer(shared_buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-            match litebox_broker_core::fs::read(process, handle, &mut output, offset)
-                .map_err(RequestFailure::from)?
+            match litebox_broker_core::fs::read_part(
+                process,
+                handle,
+                &mut output,
+                offset,
+                access_len,
+            )
+            .map_err(RequestFailure::from)?
             {
                 Ok(read) => Ok(FileResponse::Read(ReadFileResponse {
                     read: u32::try_from(read).expect("validated file read length must fit in u32"),
@@ -794,9 +801,10 @@ fn handle_file_request<Memory: SharedMemory>(
             handle,
             buffer,
             offset,
+            access_len,
         }) => {
             let data = shared_buffer(shared_buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-            match litebox_broker_core::fs::write(process, handle, &data, offset)
+            match litebox_broker_core::fs::write_part(process, handle, &data, offset, access_len)
                 .map_err(RequestFailure::from)?
             {
                 Ok(written) => Ok(FileResponse::Write(WriteFileResponse {
@@ -3118,6 +3126,7 @@ mod tests {
                     handle: opened.handle,
                     buffer: sequence([1], 3),
                     offset: None,
+                    access_len: 3,
                 })),
                 &shared_buffers,
             ),
@@ -3142,6 +3151,7 @@ mod tests {
                     handle: opened.handle,
                     buffer: sequence([2], 3),
                     offset: None,
+                    access_len: 3,
                 })),
                 &shared_buffers,
             ),

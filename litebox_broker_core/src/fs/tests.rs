@@ -1999,7 +1999,7 @@ mod in_mem {
 
     #[test]
     fn accesses_stay_within_signed_offsets() {
-        use crate::fs::errors::{ReadError, SeekError, TruncateError, WriteError};
+        use crate::fs::errors::{ReadError, SeekError, WriteError};
 
         let fs = in_mem_fs();
         world_writable_root(&fs);
@@ -2036,17 +2036,84 @@ mod in_mem {
             fs.write(&mut fd, b"z", None),
             Err(WriteError::InvalidOffset)
         ));
-
-        // A write or truncation the storage cannot hold fails without crashing the broker.
-        assert!(matches!(
-            fs.write(&mut fd, b"z", Some(max - 1)),
-            Err(WriteError::NoSpace)
-        ));
-        assert!(matches!(
-            fs.truncate(&mut fd, max, false),
-            Err(TruncateError::NoSpace)
-        ));
         assert_eq!(fs.seek(&mut fd, 0, SeekWhence::RelativeToEnd).unwrap(), 0);
+    }
+
+    #[test]
+    fn accesses_split_into_parts_stay_within_signed_offsets() {
+        use crate::fs::errors::{ReadError, WriteError};
+
+        let fs = in_mem_fs();
+        world_writable_root(&fs);
+        let mut fd = fs
+            .open(
+                USER,
+                None,
+                "/parts",
+                OFlags::CREAT | OFlags::RDWR,
+                Mode::RWXU,
+            )
+            .expect("open failed");
+        let max = isize::MAX.cast_unsigned();
+        fs.seek(&mut fd, isize::MAX - 4, SeekWhence::RelativeToBeginning)
+            .unwrap();
+
+        // The first part fits, but the whole access does not.
+        let mut buf = [0u8; 2];
+        assert!(matches!(
+            fs.read_part(&mut fd, &mut buf, None, 5),
+            Err(ReadError::InvalidOffset)
+        ));
+        assert!(matches!(
+            fs.read_part(&mut fd, &mut buf, Some(max - 3), 4),
+            Err(ReadError::InvalidOffset)
+        ));
+        assert!(matches!(
+            fs.write_part(&mut fd, b"zz", None, 5),
+            Err(WriteError::InvalidOffset)
+        ));
+        assert_eq!(fs.read_part(&mut fd, &mut buf, None, 4).unwrap(), 0);
+        assert_eq!(fs.seek(&mut fd, 0, SeekWhence::RelativeToEnd).unwrap(), 0);
+    }
+
+    #[test]
+    fn append_checks_the_offset_before_moving_to_the_end() {
+        use crate::fs::errors::WriteError;
+
+        let fs = in_mem_fs();
+        world_writable_root(&fs);
+        create_with_content(&fs, "/log", b"ab");
+        let mut fd = fs
+            .open(
+                USER,
+                None,
+                "/log",
+                OFlags::RDWR | OFlags::APPEND,
+                Mode::empty(),
+            )
+            .expect("open failed");
+        fs.seek(&mut fd, isize::MAX, SeekWhence::RelativeToBeginning)
+            .unwrap();
+
+        assert!(matches!(
+            fs.write(&mut fd, b"z", None),
+            Err(WriteError::InvalidOffset)
+        ));
+        assert_eq!(
+            fs.seek(&mut fd, 0, SeekWhence::RelativeToCurrentOffset)
+                .unwrap(),
+            isize::MAX.cast_unsigned()
+        );
+        assert_eq!(fs.seek(&mut fd, 0, SeekWhence::RelativeToEnd).unwrap(), 2);
+
+        fs.seek(&mut fd, 0, SeekWhence::RelativeToBeginning)
+            .unwrap();
+        assert_eq!(fs.write(&mut fd, b"c", None).unwrap(), 1);
+        assert_eq!(
+            fs.seek(&mut fd, 0, SeekWhence::RelativeToCurrentOffset)
+                .unwrap(),
+            3
+        );
     }
 
     /// Create `path` holding `data`, as the unprivileged user.

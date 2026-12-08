@@ -529,14 +529,15 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .map_err(|_| ReadError::Io)?;
         let mut read = 0;
         loop {
-            let length = (buf.len() - read).min(MAX_FILE_TRANSFER_SIZE as usize);
+            let remaining = buf.len() - read;
+            let length = remaining.min(MAX_FILE_TRANSFER_SIZE as usize);
             let offset = offset.map(|offset| offset.saturating_add(read as u64));
             let wait = if read == 0 { wait } else { None };
             match self.wait(wait, Events::IN, || {
                 self.broker
                     .read_file(
                         self.handle,
-                        &mut (&mut buf).sub_buffer(read, length),
+                        &mut (&mut buf).sub_buffer(read, remaining),
                         offset,
                     )?
                     .map_err(|error| TryOpError::Other(error.into()))
@@ -574,11 +575,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .map_err(|_| WriteError::Io)?;
         let mut written = 0;
         loop {
-            let length = (buf.len() - written).min(MAX_FILE_TRANSFER_SIZE as usize);
+            let remaining = buf.len() - written;
+            let length = remaining.min(MAX_FILE_TRANSFER_SIZE as usize);
             let offset = offset.map(|offset| offset.saturating_add(written as u64));
             match self.wait(wait, Events::OUT, || {
                 self.broker
-                    .write_file(self.handle, &(&buf).sub_buffer(written, length), offset)?
+                    .write_file(self.handle, &(&buf).sub_buffer(written, remaining), offset)?
                     .map_err(|error| TryOpError::Other(error.into()))
             }) {
                 Ok(count) => {

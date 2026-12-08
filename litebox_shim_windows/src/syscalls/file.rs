@@ -1613,6 +1613,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             Err(WriteError::NotForWriting) => IoStatusBlock::failure(NtStatus::ACCESS_DENIED),
             Err(WriteError::NotAFile) => IoStatusBlock::failure(NtStatus::INVALID_DEVICE_REQUEST),
             Err(WriteError::NoSpace) => IoStatusBlock::failure(NtStatus::DISK_FULL),
+            Err(WriteError::InvalidOffset) => IoStatusBlock::failure(NtStatus::INVALID_PARAMETER),
             Err(_) => IoStatusBlock::failure(NtStatus::UNSUCCESSFUL),
         };
         self.complete_file_io(event, io_status_block, completion)
@@ -1728,6 +1729,7 @@ impl<Platform: crate::ShimPlatform> Task<Platform> {
             Err(ReadError::ClosedFd) => IoStatusBlock::failure(NtStatus::INVALID_HANDLE),
             Err(ReadError::NotForReading) => IoStatusBlock::failure(NtStatus::ACCESS_DENIED),
             Err(ReadError::NotAFile) => IoStatusBlock::failure(NtStatus::INVALID_DEVICE_REQUEST),
+            Err(ReadError::InvalidOffset) => IoStatusBlock::failure(NtStatus::INVALID_PARAMETER),
             Err(_) => IoStatusBlock::failure(NtStatus::UNSUCCESSFUL),
         };
         self.complete_file_io(event, io_status_block, completion)

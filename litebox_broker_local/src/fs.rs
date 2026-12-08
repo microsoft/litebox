@@ -77,12 +77,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         buffer: SharedBufferSequence,
         destination: &mut dyn ReadBuffer,
         offset: Option<u64>,
+        access_len: u64,
     ) -> Result<FileOperationResult<usize>, Channel::Error> {
         self.validate_file_buffer(buffer, destination.len(), MAX_FILE_TRANSFER_SIZE)?;
         match self.request_file(FileRequest::Read(ReadFileRequest {
             handle,
             buffer,
             offset,
+            access_len,
         }))? {
             FileResponse::Read(response) => {
                 assert!(
@@ -110,6 +112,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         buffer: SharedBufferSequence,
         data: &dyn WriteBuffer,
         offset: Option<u64>,
+        access_len: u64,
     ) -> Result<FileOperationResult<usize>, Channel::Error> {
         self.validate_file_buffer(buffer, data.len(), MAX_FILE_TRANSFER_SIZE)?;
         self.copy_to_shared_buffer(buffer, 0, data)?;
@@ -117,6 +120,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             handle,
             buffer,
             offset,
+            access_len,
         }))? {
             FileResponse::Write(response) => {
                 assert!(
@@ -993,7 +997,7 @@ mod tests {
         );
         assert_eq!(
             local
-                .write_file(handle, sequence([1], 3), b"abc", None)
+                .write_file(handle, sequence([1], 3), b"abc", None, 3)
                 .unwrap(),
             Ok(3)
         );
@@ -1006,7 +1010,7 @@ mod tests {
         let mut output = [0; 2];
         assert_eq!(
             local
-                .read_file(handle, sequence([2], 2), &mut output, Some(1))
+                .read_file(handle, sequence([2], 2), &mut output, Some(1), 2)
                 .unwrap(),
             Ok(2)
         );
@@ -1212,11 +1216,11 @@ mod tests {
         let oversized = sequence([0], MAX_FILE_TRANSFER_SIZE + 1);
 
         assert!(matches!(
-            local.read_file(ObjectHandle(1), oversized, &mut [], None),
+            local.read_file(ObjectHandle(1), oversized, &mut [], None, 0),
             Err(BrokerLocalError::Broker(ErrorCode::ResourceExhausted))
         ));
         assert!(matches!(
-            local.write_file(ObjectHandle(1), oversized, &[], None),
+            local.write_file(ObjectHandle(1), oversized, &[], None, 0),
             Err(BrokerLocalError::Broker(ErrorCode::ResourceExhausted))
         ));
         assert!(local.channel.sent_operations.borrow().is_empty());
@@ -1242,7 +1246,7 @@ mod tests {
 
         assert_eq!(
             local
-                .write_file(ObjectHandle(1), buffer, &data, None)
+                .write_file(ObjectHandle(1), buffer, &data, None, length as u64)
                 .unwrap(),
             Ok(length)
         );
@@ -1277,6 +1281,7 @@ mod tests {
                     sequence([4, 7], u32::try_from(length).unwrap()),
                     &mut output,
                     None,
+                    length as u64,
                 )
                 .unwrap(),
             Ok(length)

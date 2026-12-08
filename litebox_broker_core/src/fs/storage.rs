@@ -7,6 +7,7 @@
 //! elsewhere is up to the backend.
 
 use alloc::borrow::Cow;
+use alloc::vec::Vec;
 use core::any::Any;
 
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
@@ -84,6 +85,25 @@ impl MemoryStorage {
     pub fn new(data: Cow<'static, [u8]>) -> Self {
         Self(data)
     }
+
+    /// The owned contents, with room for at least `len` bytes. Borrowed data stays borrowed if
+    /// the room cannot be reserved.
+    fn owned_with_room(&mut self, len: usize) -> Result<&mut Vec<u8>, StorageError> {
+        // TODO: Charge dense in-memory file growth against a byte budget before resizing, and
+        // release the charge on shrink or drop.
+        if let Cow::Borrowed(data) = self.0 {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(len.max(data.len()))
+                .map_err(|_| StorageError::NoSpace)?;
+            owned.extend_from_slice(data);
+            self.0 = Cow::Owned(owned);
+        }
+        let data = self.0.to_mut();
+        data.try_reserve(len.saturating_sub(data.len()))
+            .map_err(|_| StorageError::NoSpace)?;
+        Ok(data)
+    }
 }
 
 impl FileStorage for MemoryStorage {
@@ -113,11 +133,9 @@ impl FileStorageMut for MemoryStorage {
             return Ok(0);
         }
         let end = offset.checked_add(buf.len()).ok_or(StorageError::NoSpace)?;
-        let data = self.0.to_mut();
+        let data = self.owned_with_room(end)?;
         let previous_len = data.len();
         if end > previous_len {
-            data.try_reserve(end - previous_len)
-                .map_err(|_| StorageError::NoSpace)?;
             data.resize(end, 0);
         }
         // XXX(jayb): a fault partway through discards the whole write rather than reporting the
@@ -132,13 +150,29 @@ impl FileStorageMut for MemoryStorage {
     fn set_len(&mut self, len: usize) -> Result<(), StorageError> {
         match &mut self.0 {
             Cow::Borrowed(data) if len <= data.len() => *data = &data[..len],
-            data => {
-                let data = data.to_mut();
-                data.try_reserve(len.saturating_sub(data.len()))
-                    .map_err(|_| StorageError::NoSpace)?;
-                data.resize(len, 0);
-            }
+            _ => self.owned_with_room(len)?.resize(len, 0),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_growth_keeps_borrowed_contents() {
+        let mut storage = MemoryStorage::new(Cow::Borrowed(b"abc"));
+        let far = isize::MAX.cast_unsigned() - 1;
+        assert!(matches!(
+            storage.write_at(far, &b"z".as_slice()),
+            Err(StorageError::NoSpace)
+        ));
+        assert!(matches!(storage.set_len(far), Err(StorageError::NoSpace)));
+        assert_eq!(storage.static_bytes(), Some(b"abc".as_slice()));
+
+        assert_eq!(storage.write_at(4, &b"z".as_slice()).unwrap(), 1);
+        assert_eq!(storage.static_bytes(), None);
+        assert_eq!(&*storage.0, b"abc\0z");
     }
 }

@@ -14,7 +14,7 @@ use core::sync::atomic::AtomicUsize;
 use litebox_broker_protocol::fs::FileLockOperation;
 
 use super::flock::LockKey;
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
 use super::composer::Composer;
@@ -1113,11 +1113,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         ))
     }
 
+    /// Reads the start of an `access_len`-byte access (at least `buf.len()`) into `buf`, failing
+    /// if the whole access would end past the largest signed offset.
     pub(crate) fn read_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
         buf: &mut dyn ReadBuffer,
         offset: Option<usize>,
+        access_len: usize,
     ) -> Result<(usize, usize), ReadError> {
         if entry.path_only {
             return Err(ReadError::NotForReading);
@@ -1137,8 +1140,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let read_offset = match seek_behavior {
             SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset_within_signed_range(offset.unwrap_or(entry.position), buf.len())
-                    .ok_or(ReadError::InvalidOffset)?
+                offset_if_end_fits_signed_range(
+                    offset.unwrap_or(entry.position),
+                    access_len.max(buf.len()),
+                )
+                .ok_or(ReadError::InvalidOffset)?
             }
         };
         let read = self.backend.read(file, buf, read_offset)?;
@@ -1160,18 +1166,35 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         buf: &mut dyn ReadBuffer,
         offset: Option<usize>,
     ) -> Result<usize, ReadError> {
-        let (read, read_offset) = self.read_without_position_update(entry, buf, offset)?;
+        let access_len = buf.len();
+        self.read_part(entry, buf, offset, access_len)
+    }
+
+    /// As [`Self::read`], for the start of an `access_len`-byte access (at least `buf.len()`)
+    /// that must end within signed offsets.
+    pub(crate) fn read_part(
+        &self,
+        entry: &mut ResolverEntry<Backend>,
+        buf: &mut dyn ReadBuffer,
+        offset: Option<usize>,
+        access_len: usize,
+    ) -> Result<usize, ReadError> {
+        let (read, read_offset) =
+            self.read_without_position_update(entry, buf, offset, access_len)?;
         if entry.uses_position() && offset.is_none() {
             entry.position = read_offset.checked_add(read).unwrap();
         }
         Ok(read)
     }
 
+    /// Writes `buf` as the start of an `access_len`-byte access (at least `buf.len()`), failing
+    /// if the whole access would end past the largest signed offset.
     pub(crate) fn write_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
         buf: &dyn WriteBuffer,
         offset: Option<usize>,
+        access_len: usize,
     ) -> Result<(usize, usize), WriteError> {
         if entry.path_only {
             return Err(WriteError::NotForWriting);
@@ -1190,24 +1213,35 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
         let write_offset = match seek_behavior {
             SeekBehavior::NonSeekable | SeekBehavior::ZeroPosition => 0,
-            SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable
-                if entry.append_mode && offset.is_none() =>
-            {
-                let file_len = usize::try_from(
-                    self.backend
-                        .status(Caller::default(), HandleRef::File(file))
-                        .map_err(|_| WriteError::Io)?
-                        .size,
-                )
-                .map_err(|_| WriteError::Io)?;
-                offset_within_signed_range(file_len, buf.len()).ok_or(WriteError::InvalidOffset)?
-            }
             SeekBehavior::PositionBased | SeekBehavior::PositionBasedNonSeekable => {
-                offset_within_signed_range(offset.unwrap_or(entry.position), buf.len())
-                    .ok_or(WriteError::InvalidOffset)?
+                let position = offset_if_end_fits_signed_range(
+                    offset.unwrap_or(entry.position),
+                    access_len.max(buf.len()),
+                )
+                .ok_or(WriteError::InvalidOffset)?;
+                if entry.append_mode && offset.is_none() {
+                    usize::try_from(
+                        self.backend
+                            .status(Caller::default(), HandleRef::File(file))
+                            .map_err(|_| WriteError::Io)?
+                            .size,
+                    )
+                    .map_err(|_| WriteError::Io)?
+                } else {
+                    position
+                }
             }
         };
-        let written = self.backend.write(file, buf, write_offset)?;
+        // An append can start too close to the largest signed offset to hold all of `buf`.
+        let room = isize::MAX.cast_unsigned().saturating_sub(write_offset);
+        let written = if buf.len() <= room {
+            self.backend.write(file, buf, write_offset)?
+        } else if room == 0 {
+            return Err(WriteError::NoSpace);
+        } else {
+            let fitting = Buffer::sub_buffer(buf, 0, room);
+            self.backend.write(file, &fitting, write_offset)?
+        };
         Ok((written, write_offset))
     }
 
@@ -1226,7 +1260,20 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         buf: &dyn WriteBuffer,
         offset: Option<usize>,
     ) -> Result<usize, WriteError> {
-        let (written, write_offset) = self.write_without_position_update(entry, buf, offset)?;
+        self.write_part(entry, buf, offset, buf.len())
+    }
+
+    /// As [`Self::write`], for the start of an `access_len`-byte access (at least `buf.len()`)
+    /// that must end within signed offsets.
+    pub(crate) fn write_part(
+        &self,
+        entry: &mut ResolverEntry<Backend>,
+        buf: &dyn WriteBuffer,
+        offset: Option<usize>,
+        access_len: usize,
+    ) -> Result<usize, WriteError> {
+        let (written, write_offset) =
+            self.write_without_position_update(entry, buf, offset, access_len)?;
         if entry.uses_position() && offset.is_none() {
             entry.position = write_offset.checked_add(written).unwrap();
         }
@@ -1284,8 +1331,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 let new_position = base
                     .checked_add_signed(offset)
                     .ok_or(SeekError::InvalidOffset)?;
-                // Regular files may be positioned past their end, where reads find nothing and
-                // writes fill the gap with zeros.
+                // Regular files may be positioned past their end.
                 if isize::try_from(new_position).is_err() {
                     return Err(SeekError::InvalidOffset);
                 }
@@ -2276,7 +2322,7 @@ impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
 }
 
 /// `offset`, if a `len`-byte access starting there ends within signed file offsets.
-fn offset_within_signed_range(offset: usize, len: usize) -> Option<usize> {
+fn offset_if_end_fits_signed_range(offset: usize, len: usize) -> Option<usize> {
     let end = offset.checked_add(len)?;
     isize::try_from(end).is_ok().then_some(offset)
 }

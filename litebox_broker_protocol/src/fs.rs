@@ -475,6 +475,10 @@ wire_struct! {
         pub buffer: SharedBufferSequence,
         /// Explicit offset, or `None` to use and update the shared position.
         pub offset: Option<u64>,
+        /// Length of the whole access this read starts, at least the buffer's length. A
+        /// position-based file fails the read with `InvalidOffset` if the access would end past
+        /// the largest signed offset.
+        pub access_len: u64,
     }
 }
 
@@ -497,6 +501,10 @@ wire_struct! {
         pub buffer: SharedBufferSequence,
         /// Explicit offset, or `None` to use and update the shared position.
         pub offset: Option<u64>,
+        /// Length of the whole access this write starts, at least the buffer's length. A
+        /// position-based file fails the write with `InvalidOffset` if the access would end past
+        /// the largest signed offset.
+        pub access_len: u64,
     }
 }
 
