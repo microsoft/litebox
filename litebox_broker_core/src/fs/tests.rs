@@ -2040,43 +2040,6 @@ mod in_mem {
     }
 
     #[test]
-    fn accesses_split_into_parts_stay_within_signed_offsets() {
-        use crate::fs::errors::{ReadError, WriteError};
-
-        let fs = in_mem_fs();
-        world_writable_root(&fs);
-        let mut fd = fs
-            .open(
-                USER,
-                None,
-                "/parts",
-                OFlags::CREAT | OFlags::RDWR,
-                Mode::RWXU,
-            )
-            .expect("open failed");
-        let max = isize::MAX.cast_unsigned();
-        fs.seek(&mut fd, isize::MAX - 4, SeekWhence::RelativeToBeginning)
-            .unwrap();
-
-        // The first part fits, but the whole access does not.
-        let mut buf = [0u8; 2];
-        assert!(matches!(
-            fs.read_part(&mut fd, &mut buf, None, 5),
-            Err(ReadError::InvalidOffset)
-        ));
-        assert!(matches!(
-            fs.read_part(&mut fd, &mut buf, Some(max - 3), 4),
-            Err(ReadError::InvalidOffset)
-        ));
-        assert!(matches!(
-            fs.write_part(&mut fd, b"zz", None, 5),
-            Err(WriteError::InvalidOffset)
-        ));
-        assert_eq!(fs.read_part(&mut fd, &mut buf, None, 4).unwrap(), 0);
-        assert_eq!(fs.seek(&mut fd, 0, SeekWhence::RelativeToEnd).unwrap(), 0);
-    }
-
-    #[test]
     fn append_checks_the_offset_before_moving_to_the_end() {
         use crate::fs::errors::WriteError;
 

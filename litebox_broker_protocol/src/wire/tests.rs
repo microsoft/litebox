@@ -338,19 +338,16 @@ fn request_codec_round_trips_all_variants() {
             handle,
             buffer: largest_sequence,
             offset: Some(u64::MAX),
-            access_len: u64::MAX,
         })),
         BrokerOperation::File(FileRequest::Read(ReadFileRequest {
             handle,
             buffer: SharedBufferSequence::new(&[SharedBufferSlotIndex(2)], 32).unwrap(),
             offset: None,
-            access_len: 64,
         })),
         BrokerOperation::File(FileRequest::Write(WriteFileRequest {
             handle,
             buffer: SharedBufferSequence::new(&[SharedBufferSlotIndex(3)], 17).unwrap(),
             offset: Some(11),
-            access_len: 17,
         })),
         BrokerOperation::File(FileRequest::Seek(SeekFileRequest {
             handle,

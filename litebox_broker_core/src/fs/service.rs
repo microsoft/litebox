@@ -51,18 +51,16 @@ impl File {
         &self,
         output: &mut dyn ReadBuffer,
         offset: Option<u64>,
-        access_len: u64,
     ) -> ServiceResult<usize> {
-        self.state.read(output, offset, access_len)
+        self.state.read(output, offset)
     }
 
     pub(crate) fn write(
         &self,
         input: &dyn WriteBuffer,
         offset: Option<u64>,
-        access_len: u64,
     ) -> ServiceResult<usize> {
-        self.state.write(input, offset, access_len)
+        self.state.write(input, offset)
     }
 
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
@@ -221,18 +219,8 @@ trait OpenFile: Send + Sync {
         flags: OFlags,
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
     ) -> ServiceResult<File>;
-    fn read(
-        &self,
-        output: &mut dyn ReadBuffer,
-        offset: Option<u64>,
-        access_len: u64,
-    ) -> ServiceResult<usize>;
-    fn write(
-        &self,
-        input: &dyn WriteBuffer,
-        offset: Option<u64>,
-        access_len: u64,
-    ) -> ServiceResult<usize>;
+    fn read(&self, output: &mut dyn ReadBuffer, offset: Option<u64>) -> ServiceResult<usize>;
+    fn write(&self, input: &dyn WriteBuffer, offset: Option<u64>) -> ServiceResult<usize>;
     fn seek(&self, offset: i64, whence: FileSeekWhence) -> ServiceResult<u64>;
     fn truncate(&self, length: u64, reset_offset: bool) -> ServiceResult<()>;
     fn map_shared(&self) -> ServiceResult<SharedMapping>;
@@ -292,21 +280,11 @@ impl OpenFile for PathOnlyObject {
         Ok(self.open(flags))
     }
 
-    fn read(
-        &self,
-        _output: &mut dyn ReadBuffer,
-        _offset: Option<u64>,
-        _access_len: u64,
-    ) -> ServiceResult<usize> {
+    fn read(&self, _output: &mut dyn ReadBuffer, _offset: Option<u64>) -> ServiceResult<usize> {
         Ok(Err(FileError::AccessNotAllowed))
     }
 
-    fn write(
-        &self,
-        _input: &dyn WriteBuffer,
-        _offset: Option<u64>,
-        _access_len: u64,
-    ) -> ServiceResult<usize> {
+    fn write(&self, _input: &dyn WriteBuffer, _offset: Option<u64>) -> ServiceResult<usize> {
         Ok(Err(FileError::AccessNotAllowed))
     }
 
@@ -883,16 +861,10 @@ where
             .map_err(file_open_error))
     }
 
-    fn read(
-        &self,
-        output: &mut dyn ReadBuffer,
-        offset: Option<u64>,
-        access_len: u64,
-    ) -> ServiceResult<usize> {
+    fn read(&self, output: &mut dyn ReadBuffer, offset: Option<u64>) -> ServiceResult<usize> {
         let Ok(offset) = checked_offset(offset, output.len()) else {
             return Ok(Err(FileError::InvalidOffset));
         };
-        let access_len = usize::try_from(access_len).unwrap_or(usize::MAX);
         let entry = self.entry.read();
         let nonblocking = entry.is_nonblocking();
         let read = if offset.is_some() || !entry.uses_position() {
@@ -900,7 +872,7 @@ where
                 return Ok(Err(FileError::AccessNotAllowed));
             }
             self.resolver
-                .read_without_position_update(&entry, output, offset, access_len)
+                .read_without_position_update(&entry, output, offset)
                 .map(|(read, _)| read)
         } else {
             drop(entry);
@@ -908,8 +880,7 @@ where
             if entry.is_path_only() {
                 return Ok(Err(FileError::AccessNotAllowed));
             }
-            self.resolver
-                .read_part(&mut entry, output, offset, access_len)
+            self.resolver.read(&mut entry, output, offset)
         };
         let read = match read {
             Ok(read) => read,
@@ -923,16 +894,10 @@ where
         Ok(Ok(read))
     }
 
-    fn write(
-        &self,
-        input: &dyn WriteBuffer,
-        offset: Option<u64>,
-        access_len: u64,
-    ) -> ServiceResult<usize> {
+    fn write(&self, input: &dyn WriteBuffer, offset: Option<u64>) -> ServiceResult<usize> {
         let Ok(offset) = checked_offset(offset, input.len()) else {
             return Ok(Err(FileError::InvalidOffset));
         };
-        let access_len = usize::try_from(access_len).unwrap_or(usize::MAX);
         let entry = self.entry.read();
         let nonblocking = entry.is_nonblocking();
         let written = if offset.is_some() || !entry.uses_position() {
@@ -940,7 +905,7 @@ where
                 return Ok(Err(FileError::AccessNotAllowed));
             }
             self.resolver
-                .write_without_position_update(&entry, input, offset, access_len)
+                .write_without_position_update(&entry, input, offset)
                 .map(|(written, _)| written)
         } else {
             drop(entry);
@@ -948,8 +913,7 @@ where
             if entry.is_path_only() {
                 return Ok(Err(FileError::AccessNotAllowed));
             }
-            self.resolver
-                .write_part(&mut entry, input, offset, access_len)
+            self.resolver.write(&mut entry, input, offset)
         };
         let written = match written {
             Ok(written) => written,
@@ -1325,25 +1289,11 @@ pub fn read(
     output: &mut dyn ReadBuffer,
     offset: Option<u64>,
 ) -> Result<FileResult<usize>> {
-    let access_len = output.len() as u64;
-    read_part(process, handle, output, offset, access_len)
-}
-
-/// As [`read`], for the start of an `access_len`-byte access (at least `output.len()`): a
-/// position-based file fails it with [`FileError::InvalidOffset`] if the whole access would end
-/// past the largest signed offset.
-pub fn read_part(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    output: &mut dyn ReadBuffer,
-    offset: Option<u64>,
-    access_len: u64,
-) -> Result<FileResult<usize>> {
     if output.len() > MAX_FILE_TRANSFER_SIZE as usize {
         return Err(BrokerError::ResourceExhausted);
     }
     let file = file(process, handle, ObjectRights::WAIT)?;
-    file.read(output, offset, access_len)
+    file.read(output, offset)
 }
 
 /// Writes bytes to a broker-owned open file.
@@ -1356,24 +1306,11 @@ pub fn write(
     input: &dyn WriteBuffer,
     offset: Option<u64>,
 ) -> Result<FileResult<usize>> {
-    write_part(process, handle, input, offset, input.len() as u64)
-}
-
-/// As [`write`], for the start of an `access_len`-byte access (at least `input.len()`): a
-/// position-based file fails it with [`FileError::InvalidOffset`] if the whole access would end
-/// past the largest signed offset.
-pub fn write_part(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    input: &dyn WriteBuffer,
-    offset: Option<u64>,
-    access_len: u64,
-) -> Result<FileResult<usize>> {
     if input.len() > MAX_FILE_TRANSFER_SIZE as usize {
         return Err(BrokerError::ResourceExhausted);
     }
     let file = file(process, handle, ObjectRights::WRITE)?;
-    file.write(input, offset, access_len)
+    file.write(input, offset)
 }
 
 /// Repositions the shared offset of a broker-owned open file.

@@ -458,8 +458,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         mode: FileMode,
     ) -> core::result::Result<core::result::Result<ObjectHandle, FileError>, BrokerControlError>;
 
-    /// Reads into at most the first [`MAX_FILE_TRANSFER_SIZE`] bytes of `data`, as the start of
-    /// an access spanning all of `data`.
+    /// Reads into at most the first [`MAX_FILE_TRANSFER_SIZE`] bytes of `data`.
     fn read_file(
         &self,
         handle: ObjectHandle,
@@ -467,8 +466,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         offset: Option<u64>,
     ) -> core::result::Result<core::result::Result<usize, FileError>, BrokerControlError>;
 
-    /// Writes at most the first [`MAX_FILE_TRANSFER_SIZE`] bytes of `data`, as the start of an
-    /// access spanning all of `data`.
+    /// Writes at most the first [`MAX_FILE_TRANSFER_SIZE`] bytes of `data`.
     fn write_file(
         &self,
         handle: ObjectHandle,
@@ -1776,11 +1774,10 @@ where
         data: &mut dyn ReadBuffer,
         offset: Option<u64>,
     ) -> core::result::Result<core::result::Result<usize, FileError>, BrokerControlError> {
-        let access_len = data.len() as u64;
         let length = data.len().min(MAX_FILE_TRANSFER_SIZE as usize);
         let data = &mut data.sub_buffer(0, length);
         let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.read_file(handle, lease.sequence(), data, offset, access_len))
+        self.request(|local| local.read_file(handle, lease.sequence(), data, offset))
     }
 
     fn write_file(
@@ -1789,11 +1786,10 @@ where
         data: &dyn WriteBuffer,
         offset: Option<u64>,
     ) -> core::result::Result<core::result::Result<usize, FileError>, BrokerControlError> {
-        let access_len = data.len() as u64;
         let length = data.len().min(MAX_FILE_TRANSFER_SIZE as usize);
         let data = &data.sub_buffer(0, length);
         let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.write_file(handle, lease.sequence(), data, offset, access_len))
+        self.request(|local| local.write_file(handle, lease.sequence(), data, offset))
     }
 
     fn seek_file(

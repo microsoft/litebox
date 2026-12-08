@@ -6658,7 +6658,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            write_only_random.file.read(&mut [0], None, 1),
+            write_only_random.file.read(&mut [0], None),
             Ok(Err(FileError::NotForReading))
         );
 
@@ -6675,7 +6675,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            read_only_null.file.write(&[0], None, 1),
+            read_only_null.file.write(&[0], None),
             Ok(Err(FileError::NotForWriting))
         );
 

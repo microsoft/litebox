@@ -473,19 +473,11 @@ impl<P: ShimPlatform> Task<P> {
         buf: &mut [u8],
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let file = self.files.file(fd)?;
-        let wait = self.wait_cx();
-        let size = match file.read(&mut *buf, offset, Some(&wait)) {
-            // Darwin reads only what lies before the largest offset.
-            Err(ReadError::InvalidOffset) => {
-                match room_before_max_offset(&file, offset, buf.len())? {
-                    0 => Ok(0),
-                    room => file.read(&mut buf[..room], offset, Some(&wait)),
-                }
-            }
-            result => result,
-        }
-        .map_err(read_error)?;
+        let size = self
+            .files
+            .file(fd)?
+            .read(&mut *buf, offset, Some(&self.wait_cx()))
+            .map_err(read_error)?;
         if size > buf.len() {
             return Err(Errno::EIO);
         }
@@ -493,18 +485,11 @@ impl<P: ShimPlatform> Task<P> {
     }
 
     pub(crate) fn do_write(&self, fd: &FileFd<P>, buf: &[u8]) -> Result<usize, Errno> {
-        let file = self.files.file(fd)?;
-        let wait = self.wait_cx();
-        let size = match file.write(buf, None, Some(&wait)) {
-            // Darwin writes only what fits before the largest offset.
-            Err(WriteError::InvalidOffset) => match room_before_max_offset(&file, None, buf.len())?
-            {
-                0 => return Err(Errno::EFBIG),
-                room => file.write(&buf[..room], None, Some(&wait)),
-            },
-            result => result,
-        }
-        .map_err(write_error)?;
+        let size = self
+            .files
+            .file(fd)?
+            .write(buf, None, Some(&self.wait_cx()))
+            .map_err(write_error)?;
         if size > buf.len() {
             return Err(Errno::EIO);
         }
@@ -965,22 +950,6 @@ fn status_flags_error(error: StatusFlagsError) -> Errno {
         StatusFlagsError::ClosedFd | StatusFlagsError::PathOnly => Errno::EBADF,
         _ => Errno::EIO,
     }
-}
-
-/// How many of `len` bytes from `offset`, or from the file's offset if `None`, lie before the
-/// largest file offset.
-fn room_before_max_offset<P: ShimPlatform>(
-    file: &litebox::fs::File<P>,
-    offset: Option<usize>,
-    len: usize,
-) -> Result<usize, Errno> {
-    let start = match offset {
-        Some(offset) => offset,
-        None => file
-            .seek(0, FileSeekWhence::RelativeToCurrentOffset)
-            .map_err(|_| Errno::EINVAL)?,
-    };
-    Ok(isize::MAX.cast_unsigned().saturating_sub(start).min(len))
 }
 
 fn read_error(error: ReadError) -> Errno {
