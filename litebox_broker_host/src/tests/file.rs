@@ -1,0 +1,450 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+use litebox_broker_core::CallerCredential;
+use litebox_broker_core::test_support::TestBroker;
+use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fs::{
+    FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
+    FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
+    HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest, MkdirFileRequest,
+    MountFileRequest, MoveMountFileRequest, OpenFileRequest, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadFileRequest, ReadFileResponse, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest, WriteFileResponse,
+    decode_directory_entries,
+};
+use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
+use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex};
+
+use crate::tests::{
+    ROOT, handle_test_request, handle_test_request_with_buffers, sequence, single_slot_sequence,
+    test_readiness_sink, test_shared_buffers,
+};
+use crate::{RequestFailure, handle_request};
+
+pub(super) fn association_shared_buffer_sequences_stage_file_data(broker: &TestBroker) {
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    shared_buffers
+        .write(SharedBufferSlotIndex(0), b"/file")
+        .unwrap();
+    let opened = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(0, 5),
+            user: ROOT,
+            access: FileAccessMode::ReadWrite,
+            flags: FileOpenFlags::CREATE,
+            mode: FileMode::from_bits(0o600).unwrap(),
+        })),
+        &shared_buffers,
+    );
+    let BrokerResult::File(FileResponse::Open(opened)) = opened else {
+        panic!("expected successful file open");
+    };
+
+    shared_buffers
+        .write(SharedBufferSlotIndex(1), b"abc")
+        .unwrap();
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::Write(WriteFileRequest {
+                handle: opened.handle,
+                buffer: sequence([1], 3),
+                offset: None,
+            })),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::Write(WriteFileResponse { written: 3 }))
+    );
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::Seek(SeekFileRequest {
+                handle: opened.handle,
+                offset: 0,
+                whence: FileSeekWhence::RelativeToBeginning,
+            })),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::Seek(SeekFileResponse { offset: 0 }))
+    );
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::Read(ReadFileRequest {
+                handle: opened.handle,
+                buffer: sequence([2], 3),
+                offset: None,
+            })),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::Read(ReadFileResponse { read: 3 }))
+    );
+    let mut data = [0; 3];
+    shared_buffers
+        .read(SharedBufferSlotIndex(2), &mut data)
+        .unwrap();
+    assert_eq!(data, *b"abc");
+
+    shared_buffers
+        .write(SharedBufferSlotIndex(3), b"/")
+        .unwrap();
+    let directory = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(3, 1),
+            user: ROOT,
+            access: FileAccessMode::ReadOnly,
+            flags: FileOpenFlags::DIRECTORY,
+            mode: FileMode::default(),
+        })),
+        &shared_buffers,
+    );
+    let BrokerResult::File(FileResponse::Open(directory)) = directory else {
+        panic!("expected successful directory open");
+    };
+    let response = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
+            handle: directory.handle,
+            buffer: single_slot_sequence(4, 64),
+            mode: litebox_broker_protocol::fs::DirectoryReadMode::List(0),
+        })),
+        &shared_buffers,
+    );
+    let BrokerResult::File(FileResponse::ReadDirectory(response)) = response else {
+        panic!("expected successful directory read");
+    };
+    let mut payload = std::vec![0; response.length as usize];
+    shared_buffers
+        .read(SharedBufferSlotIndex(4), &mut payload)
+        .unwrap();
+    let entries = decode_directory_entries(&payload).unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.name == "file" && entry.file_type == FileType::RegularFile)
+    );
+
+    let explicit = FileTimestamp {
+        seconds: -1,
+        nanoseconds: 999_999_999,
+    };
+    let modified = FileTimestamp {
+        seconds: 17,
+        nanoseconds: 23,
+    };
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
+                handle: opened.handle,
+                user: ROOT,
+                times: SetFileTimes {
+                    access: FileTimeUpdate::Set(explicit),
+                    modify: FileTimeUpdate::Set(modified),
+                },
+            })),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::SetTimes)
+    );
+    let status = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::HandleStatus(HandleFileStatusRequest {
+            handle: opened.handle,
+        })),
+        &shared_buffers,
+    );
+    let BrokerResult::File(FileResponse::HandleStatus(status)) = status else {
+        panic!("expected successful file handle status");
+    };
+    assert_eq!(
+        status.times,
+        Some(FileTimestamps {
+            accessed: explicit,
+            modified,
+            changed: FileTimestamp::default(),
+        })
+    );
+    let later = FileTimestamp {
+        seconds: 29,
+        nanoseconds: 31,
+    };
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
+                handle: opened.handle,
+                user: ROOT,
+                times: SetFileTimes {
+                    access: FileTimeUpdate::Omit,
+                    modify: FileTimeUpdate::Set(later),
+                },
+            })),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::SetTimes)
+    );
+    let status = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(0, 5),
+            user: ROOT,
+            follow_symlinks: true,
+        })),
+        &shared_buffers,
+    );
+    let BrokerResult::File(FileResponse::PathStatus(status)) = status else {
+        panic!("expected successful file path status");
+    };
+    assert_eq!(
+        status.times,
+        Some(FileTimestamps {
+            accessed: explicit,
+            modified: later,
+            changed: FileTimestamp::default(),
+        })
+    );
+
+    process.close_object_reference(opened.handle).unwrap();
+    process.close_object_reference(directory.handle).unwrap();
+}
+
+pub(super) fn association_shared_buffer_sequence_mounts_tmpfs(broker: &TestBroker) {
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    shared_buffers
+        .write(SharedBufferSlotIndex(0), b"/mount")
+        .unwrap();
+    let path = single_slot_sequence(0, 6);
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::Mkdir(MkdirFileRequest {
+                dir: litebox_broker_protocol::fs::PathAnchor::None,
+                path,
+                user: ROOT,
+                mode: FileMode::from_bits(0o755).unwrap(),
+            })),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::Mkdir)
+    );
+    for expected in [FileResponse::Mount, FileResponse::Failed(FileError::Busy)] {
+        assert_eq!(
+            handle_test_request_with_buffers(
+                &process,
+                BrokerOperation::File(FileRequest::Mount(MountFileRequest { path, user: ROOT })),
+                &shared_buffers,
+            ),
+            BrokerResult::File(expected)
+        );
+    }
+    // Once the mount is the root, `/mount` is gone.
+    shared_buffers
+        .write(SharedBufferSlotIndex(1), b"/mount/")
+        .unwrap();
+    for expected in [
+        FileResponse::MoveMount,
+        FileResponse::Failed(FileError::NoSuchFileOrDirectory),
+    ] {
+        assert_eq!(
+            handle_test_request_with_buffers(
+                &process,
+                BrokerOperation::File(FileRequest::MoveMount(MoveMountFileRequest {
+                    paths: single_slot_sequence(1, 7),
+                    source_path_length: 6,
+                    user: ROOT,
+                })),
+                &shared_buffers,
+            ),
+            BrokerResult::File(expected)
+        );
+    }
+    assert_eq!(
+        handle_request(
+            &process,
+            BrokerOperation::File(FileRequest::Mount(MountFileRequest {
+                path: single_slot_sequence(0, SHARED_BUFFER_SLOT_SIZE + 1),
+                user: ROOT,
+            })),
+            &shared_buffers,
+            &test_readiness_sink(),
+        ),
+        Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
+    );
+}
+
+pub(super) fn active_request_queries_file_terminal(broker: &TestBroker) {
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    let is_terminal = |path: &[u8]| {
+        shared_buffers
+            .write(SharedBufferSlotIndex(0), path)
+            .unwrap();
+        let opened = handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+                dir: litebox_broker_protocol::fs::PathAnchor::None,
+                path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
+                user: ROOT,
+                access: FileAccessMode::WriteOnly,
+                flags: FileOpenFlags::NONE,
+                mode: FileMode::default(),
+            })),
+            &shared_buffers,
+        );
+        let BrokerResult::File(FileResponse::Open(opened)) = opened else {
+            panic!("expected successful file open");
+        };
+        let response = handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::IsTerminal(IsTerminalFileRequest {
+                handle: opened.handle,
+            })),
+            &shared_buffers,
+        );
+        process.close_object_reference(opened.handle).unwrap();
+        response
+    };
+
+    assert_eq!(
+        is_terminal(b"/dev/stderr"),
+        BrokerResult::File(FileResponse::IsTerminal(true))
+    );
+    assert_eq!(
+        is_terminal(b"/dev/stdout"),
+        BrokerResult::File(FileResponse::IsTerminal(false))
+    );
+    assert_eq!(
+        is_terminal(b"/dev/null"),
+        BrokerResult::File(FileResponse::IsTerminal(false))
+    );
+}
+
+pub(super) fn active_request_reads_file_handle_path(broker: &TestBroker) {
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    let path = b"/dev/./stdout";
+    shared_buffers
+        .write(SharedBufferSlotIndex(0), path)
+        .unwrap();
+    let BrokerResult::File(FileResponse::Open(opened)) = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
+            user: ROOT,
+            access: FileAccessMode::WriteOnly,
+            flags: FileOpenFlags::NONE,
+            mode: FileMode::default(),
+        })),
+        &shared_buffers,
+    ) else {
+        panic!("expected successful file open");
+    };
+    let handle_path = |length| {
+        handle_test_request_with_buffers(
+            &process,
+            BrokerOperation::File(FileRequest::HandlePath(HandleFilePathRequest {
+                handle: opened.handle,
+                buffer: single_slot_sequence(1, length),
+            })),
+            &shared_buffers,
+        )
+    };
+
+    assert_eq!(
+        handle_path(64),
+        BrokerResult::File(FileResponse::HandlePath(FilePathResponse { length: 11 }))
+    );
+    let mut output = [0; 11];
+    shared_buffers
+        .read(SharedBufferSlotIndex(1), &mut output)
+        .unwrap();
+    assert_eq!(output, *b"/dev/stdout");
+    assert_eq!(
+        handle_path(4),
+        BrokerResult::File(FileResponse::Failed(FileError::Io))
+    );
+
+    process.close_object_reference(opened.handle).unwrap();
+}
+
+pub(super) fn active_requests_change_file_status_flags(broker: &TestBroker) {
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    let path = b"/dev/stdout";
+    shared_buffers
+        .write(SharedBufferSlotIndex(0), path)
+        .unwrap();
+    let opened = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
+            user: ROOT,
+            access: FileAccessMode::WriteOnly,
+            flags: FileOpenFlags::APPEND,
+            mode: FileMode::default(),
+        })),
+        &shared_buffers,
+    );
+    let BrokerResult::File(FileResponse::Open(opened)) = opened else {
+        panic!("expected successful file open");
+    };
+    let set = |mask, flags| {
+        handle_test_request(
+            &process,
+            BrokerOperation::SetStatusFlags(SetStatusFlagsRequest {
+                handle: opened.handle,
+                mask,
+                flags,
+            }),
+        )
+    };
+
+    assert_eq!(
+        handle_test_request(&process, BrokerOperation::GetStatusFlags(opened.handle)),
+        BrokerResult::StatusFlags(FileStatusFlags {
+            access: FileAccessMode::WriteOnly,
+            flags: FileOpenFlags::APPEND,
+        })
+    );
+    assert_eq!(
+        set(FileOpenFlags::STATUS, FileOpenFlags::NONBLOCKING),
+        BrokerResult::StatusFlagsSet
+    );
+    assert_eq!(
+        handle_test_request(&process, BrokerOperation::GetStatusFlags(opened.handle)),
+        BrokerResult::StatusFlags(FileStatusFlags {
+            access: FileAccessMode::WriteOnly,
+            flags: FileOpenFlags::NONBLOCKING,
+        })
+    );
+    assert_eq!(
+        set(FileOpenFlags::PATH, FileOpenFlags::PATH),
+        BrokerResult::Error(ErrorCode::UnsupportedOperation)
+    );
+    process.close_object_reference(opened.handle).unwrap();
+    assert_eq!(
+        handle_test_request(&process, BrokerOperation::GetStatusFlags(opened.handle)),
+        BrokerResult::Error(ErrorCode::UnknownObject)
+    );
+}
