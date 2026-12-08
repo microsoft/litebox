@@ -2825,6 +2825,7 @@ fn map_open_error(error: OpenError, create_disposition: CreateDisposition) -> Nt
             PathError::InvalidPathname => NtStatus::INVALID_PARAMETER,
             PathError::NoSearchPerms => NtStatus::UNSUCCESSFUL,
             PathError::TooManySymlinks => NtStatus::REPARSE_POINT_NOT_RESOLVED,
+            PathError::BadDescriptor => NtStatus::INVALID_HANDLE,
         },
         OpenError::AccessNotAllowed | OpenError::NoWritePerms | OpenError::ReadOnlyFileSystem => {
             NtStatus::ACCESS_DENIED

@@ -3256,6 +3256,11 @@ pub enum SyscallRequest {
         times: Option<UserPtr<Timespec>>,
         flags: AtFlags,
     },
+    Fchown {
+        fd: i32,
+        owner: u32,
+        group: u32,
+    },
     Fchownat {
         dirfd: i32,
         pathname: UserPtr<c_char>,
@@ -4000,6 +4005,7 @@ impl SyscallRequest {
                 group: ctx.sys_req_arg(2),
                 flags: AtFlags::empty(),
             },
+            Sysno::fchown => sys_req!(Fchown { fd, owner, group }),
             Sysno::fchownat => sys_req!(Fchownat { dirfd, pathname:*, owner, group, flags }),
             Sysno::mmap => sys_req!(Mmap {
                 addr,

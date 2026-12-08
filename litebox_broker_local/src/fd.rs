@@ -54,8 +54,9 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             FdResponse::WouldBlock { transferred, .. } if (transferred as usize) < bytes.len() => {
                 transferred as usize
             }
+            FdResponse::FileFailed(_) => return Ok(response),
             FdResponse::Continue { transferred, .. }
-                if write && more && transferred as usize == bytes.len() =>
+                if write && transferred != 0 && (more || (transferred as usize) < bytes.len()) =>
             {
                 transferred as usize
             }

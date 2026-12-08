@@ -40,16 +40,15 @@ pub use litebox_broker_protocol::fs::{
     FileSeekWhence as SeekWhence, FileStatus, FileTimeUpdate, FileTimestamp, FileTimestamps,
     FileType, FileUser as UserInfo, SetFileTimes,
 };
-pub(crate) use service::{
-    File, HeldFile, handle_terminal, handle_terminal_access, open_without_reference,
-};
+pub(crate) use service::{File, HeldFile, open_without_reference};
 pub use service::{
-    FileResult, FileService, UnsupportedFileService, chdir, chmod, chmod_handle, chown, cwd_status,
-    fchdir, getcwd, handle_path, handle_status, is_terminal, lock, map_shared, mkdir, mount_in_mem,
+    FileResult, FileService, UnsupportedFileService, chdir, chmod, chown, cwd_status, fchdir,
+    fd_map_shared, fd_operation, getcwd, handle_path, handle_status, mkdir, mount_in_mem,
     move_mount, open, path_status, read, read_directory, read_link, rename, rmdir, seek,
-    set_cwd_times, set_process_executable, set_times, symlink, terminal_control, truncate, unlink,
-    write,
+    set_cwd_times, set_path_times, set_process_executable, set_times, symlink, unlink, write,
 };
+#[cfg(test)]
+pub(crate) use service::{handle_terminal, handle_terminal_access, terminal_control};
 
 bitflags! {
     /// `O_*` constants for use with open, ...

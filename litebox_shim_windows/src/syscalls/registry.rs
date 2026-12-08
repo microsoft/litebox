@@ -2541,6 +2541,7 @@ fn map_path_error(error: PathError, not_found_status: NtStatus) -> NtStatus {
         PathError::InvalidPathname => NtStatus::INVALID_PARAMETER,
         PathError::NoSearchPerms => NtStatus::ACCESS_DENIED,
         PathError::TooManySymlinks => NtStatus::REPARSE_POINT_NOT_RESOLVED,
+        PathError::BadDescriptor => NtStatus::INVALID_HANDLE,
     }
 }
 

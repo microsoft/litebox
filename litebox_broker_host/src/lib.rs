@@ -32,14 +32,12 @@ use litebox_broker_core::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
-    HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest, LockFileRequest,
-    MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, MoveMountFileRequest,
-    OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
-    SeekFileRequest, SeekFileResponse, SetTimesFileRequest, SymlinkFileRequest,
-    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
-    WriteFileResponse,
+    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
+    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
+    MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetTimesFileRequest,
+    SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -816,33 +814,13 @@ fn handle_file_request<Memory: SharedMemory>(
             Ok(offset) => Ok(FileResponse::Seek(SeekFileResponse { offset })),
             Err(error) => Ok(FileResponse::Failed(error)),
         },
-        FileRequest::Truncate(TruncateFileRequest {
-            handle,
-            length,
-            reset_offset,
-        }) => {
-            match litebox_broker_core::fs::truncate(process, handle, length, reset_offset)
-                .map_err(RequestFailure::from)?
-            {
-                Ok(()) => Ok(FileResponse::Truncate),
-                Err(error) => Ok(FileResponse::Failed(error)),
-            }
-        }
-        FileRequest::Lock(LockFileRequest { handle, operation }) => {
-            match litebox_broker_core::fs::lock(process, handle, operation)
-                .map_err(RequestFailure::from)?
-            {
-                Ok(()) => Ok(FileResponse::Lock),
-                Err(error) => Ok(FileResponse::Failed(error)),
-            }
-        }
         FileRequest::ReadDirectory(ReadDirectoryRequest {
             handle,
             buffer,
-            mode,
+            start,
         }) => {
             let mut output = shared_buffer(shared_buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-            match litebox_broker_core::fs::read_directory(process, handle, &mut output, mode)
+            match litebox_broker_core::fs::read_directory(process, handle, &mut output, start)
                 .map_err(RequestFailure::from)?
             {
                 Ok(response) => Ok(FileResponse::ReadDirectory(response)),
@@ -891,6 +869,20 @@ fn handle_file_request<Memory: SharedMemory>(
                 Err(error) => Ok(FileResponse::Failed(error)),
             }
         }
+        FileRequest::SetPathTimes {
+            dir,
+            path,
+            user,
+            follow,
+        } => {
+            let payload = read_shared_buffer(shared_buffers, path, SHARED_BUFFER_SLOT_SIZE)?;
+            let (times, path) = litebox_broker_protocol::fs::SetFileTimes::decode_path(&payload)
+                .map_err(|_| RequestFailure::Abort(ErrorCode::MalformedRequest))?;
+            Ok(
+                litebox_broker_core::fs::set_path_times(process, dir, path, user, &times, follow)?
+                    .map_or_else(FileResponse::Failed, |()| FileResponse::SetTimes),
+            )
+        }
         FileRequest::Chdir {
             pending_child,
             dir,
@@ -905,16 +897,6 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::Fchdir {
-            pending_child,
-            handle,
-            user,
-        } => Ok(
-            match litebox_broker_core::fs::fchdir(process, pending_child, handle, user)? {
-                Ok(()) => FileResponse::Chdir,
-                Err(error) => FileResponse::Failed(error),
-            },
-        ),
         FileRequest::GetCwd {
             pending_child,
             buffer,
@@ -961,25 +943,6 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        // Mapping needs a way to deliver the host shared object to the caller, which only a
-        // deployment's request extension provides. Without one, files cannot be shared.
-        FileRequest::Map(_) => Ok(FileResponse::Failed(FileError::NoSuchDevice)),
-        FileRequest::IsTerminal(IsTerminalFileRequest { handle }) => {
-            match litebox_broker_core::fs::is_terminal(process, handle)
-                .map_err(RequestFailure::from)?
-            {
-                Ok(is_terminal) => Ok(FileResponse::IsTerminal(is_terminal)),
-                Err(error) => Ok(FileResponse::Failed(error)),
-            }
-        }
-        FileRequest::TerminalControl(TerminalControlFileRequest { handle, operation }) => {
-            match litebox_broker_core::fs::terminal_control(process, handle, operation)
-                .map_err(RequestFailure::from)?
-            {
-                Ok(response) => Ok(FileResponse::TerminalControl(response)),
-                Err(error) => Ok(FileResponse::Failed(error)),
-            }
-        }
         FileRequest::Chmod(ChmodFileRequest {
             dir,
             path,
@@ -996,14 +959,6 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::ChmodHandle(ChmodHandleRequest { handle, user, mode }) => Ok(
-            match litebox_broker_core::fs::chmod_handle(process, handle, user, mode)
-                .map_err(RequestFailure::from)?
-            {
-                Ok(()) => FileResponse::ChmodHandle,
-                Err(error) => FileResponse::Failed(error),
-            },
-        ),
         FileRequest::Chown(ChownFileRequest {
             dir,
             path,
@@ -2296,40 +2251,38 @@ fn handle_process_group_request(
             litebox_broker_core::process_group::create_session(process, process_id)
                 .map(|()| ProcessGroupResponse::CreateSession)
         }
-        ProcessGroupRequest::GetForegroundGroup(terminal) => {
-            litebox_broker_core::process_group::get_foreground_group(process, terminal).map(
-                |result| {
-                    result.map_or_else(
-                        ProcessGroupResponse::Failed,
-                        ProcessGroupResponse::GetForegroundGroup,
-                    )
-                },
-            )
-        }
-        ProcessGroupRequest::SetForegroundGroup(request) => {
-            litebox_broker_core::process_group::set_foreground_group(
-                process,
-                request.terminal,
-                request.process_group,
-            )
+        ProcessGroupRequest::GetForegroundGroup { pending_child, fd } => process
+            .with_fd_target(pending_child, |target| {
+                litebox_broker_core::process_group::fd_get_foreground_group(target, fd)
+            })
+            .map(|result| {
+                result.map_or_else(
+                    ProcessGroupResponse::Failed,
+                    ProcessGroupResponse::GetForegroundGroup,
+                )
+            }),
+        ProcessGroupRequest::SetForegroundGroup(request) => process
+            .with_fd_target(request.pending_child, |target| {
+                litebox_broker_core::process_group::fd_set_foreground_group(
+                    target,
+                    request.fd,
+                    request.process_group,
+                )
+            })
             .map(|result| {
                 result.map_or_else(ProcessGroupResponse::Failed, |()| {
                     ProcessGroupResponse::SetForegroundGroup
                 })
+            }),
+        ProcessGroupRequest::SetControllingTerminal(request) => process
+            .with_fd_target(request.pending_child, |target| {
+                litebox_broker_core::process_group::fd_set_controlling_terminal(target, request.fd)
             })
-        }
-        ProcessGroupRequest::SetControllingTerminal(request) => {
-            litebox_broker_core::process_group::set_controlling_terminal(
-                process,
-                request.process_id,
-                request.terminal,
-            )
             .map(|result| {
                 result.map_or_else(ProcessGroupResponse::Failed, |()| {
                     ProcessGroupResponse::SetControllingTerminal
                 })
-            })
-        }
+            }),
     };
     response.map_err(RequestFailure::from)
 }

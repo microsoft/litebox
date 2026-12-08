@@ -13,8 +13,8 @@ use core::ops::Range;
 
 use litebox_common_linux::{ProtFlags, errno::Errno};
 
-use super::ElfPatchState;
-use crate::{ShimPlatform, Task, UserPtrMut, syscalls::file::File};
+use super::{ElfPatchState, MappedFile};
+use crate::{ShimPlatform, Task, UserPtrMut};
 
 /// The shim populates pre-patched RISC-V trampolines whenever a file mapping
 /// becomes executable, including through `mprotect`.
@@ -96,7 +96,9 @@ fn unsupported() -> litebox_syscall_rewriter::Error {
 
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Marks an unrewritten file so that mapping its code fails.
-    pub(super) fn plan_runtime_trampoline(_file: &File<Platform>) -> (ArchPatchState, usize) {
+    pub(super) fn plan_runtime_trampoline(
+        _file: &MappedFile<'_, Platform>,
+    ) -> (ArchPatchState, usize) {
         (ArchPatchState { unrewritten: true }, 0)
     }
 

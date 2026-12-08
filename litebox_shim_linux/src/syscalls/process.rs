@@ -1213,11 +1213,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::EBADF);
             }
             // Linux's `setns` doesn't look up `O_PATH` descriptors.
-            Fd::Typed(AnyTypedFd::File(file))
-                if self
-                    .global
-                    .with_file(&file, super::file::File::access_mode)?
-                    .is_none() =>
+            Fd::Broker(info)
+                if info.kind == FdKind::File
+                    && OFlags::from_bits_retain(
+                        self.sys_fcntl(fd, litebox_common_linux::FcntlArg::GETFL)?,
+                    )
+                    .contains(OFlags::PATH) =>
             {
                 return Err(Errno::EBADF);
             }

@@ -189,6 +189,7 @@ impl From<litebox::fs::errors::PathError> for Errno {
             litebox::fs::errors::PathError::MissingComponent => Errno::ENOENT,
             litebox::fs::errors::PathError::ComponentNotADirectory => Errno::ENOTDIR,
             litebox::fs::errors::PathError::TooManySymlinks => Errno::ELOOP,
+            litebox::fs::errors::PathError::BadDescriptor => Errno::EBADF,
         }
     }
 }
@@ -516,16 +517,6 @@ impl From<litebox::fs::errors::FilePathError> for Errno {
             litebox::fs::errors::FilePathError::ClosedFd => Errno::EBADF,
             litebox::fs::errors::FilePathError::NoSuchFileOrDirectory => Errno::ENOENT,
             litebox::fs::errors::FilePathError::Io => Errno::EIO,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::fs::errors::IsTerminalError> for Errno {
-    fn from(value: litebox::fs::errors::IsTerminalError) -> Self {
-        match value {
-            litebox::fs::errors::IsTerminalError::ClosedFd => Errno::EBADF,
-            litebox::fs::errors::IsTerminalError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
@@ -915,6 +906,7 @@ impl From<litebox::fs::errors::SharedObjectError> for Errno {
             litebox::fs::errors::SharedObjectError::IsDirectory
             | litebox::fs::errors::SharedObjectError::Unsupported => Errno::ENODEV,
             litebox::fs::errors::SharedObjectError::NotForReading => Errno::EACCES,
+            litebox::fs::errors::SharedObjectError::Overflow => Errno::EOVERFLOW,
             // `mmap` has no `EIO`; it reports a failure to set the mapping up as `ENOMEM`.
             litebox::fs::errors::SharedObjectError::NoMemory
             | litebox::fs::errors::SharedObjectError::Io => Errno::ENOMEM,

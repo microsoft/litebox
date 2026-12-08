@@ -1108,8 +1108,7 @@ impl<const ALIGN: usize> litebox::platform::SharedObjectProvider<ALIGN> for Wind
             return Err(AllocationError::PermissionDenied);
         }
         let offset = usize::try_from(offset).map_err(|_| AllocationError::OutOfMemory)?;
-        // Views cannot extend past their section, which the broker sizes to cover its mappings
-        // (see `MapFileRequest::end`).
+        // Views cannot extend past their section, which the broker sizes to cover its mappings.
         let end = offset
             .checked_add(range.len())
             .ok_or(AllocationError::OutOfMemory)?;

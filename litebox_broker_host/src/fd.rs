@@ -4,10 +4,12 @@
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdKind, FdOperation, FdPeer, FdRequest,
-    FdResponse, MAX_FD_IO_SIZE,
+    FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdFileOperation, FdKind, FdOperation, FdPeer,
+    FdRequest, FdResponse,
 };
-use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileType};
+use litebox_broker_protocol::fs::{
+    FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
+};
 use litebox_broker_protocol::socket::{AcceptSocketRequest, SocketType};
 use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
 
@@ -25,6 +27,16 @@ pub(super) fn handle<Memory: SharedMemory>(
     buffers: &SharedBufferPool<Memory>,
     readiness: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<FdResponse> {
+    if let FdOperation::File {
+        fd,
+        operation: FdFileOperation::Chdir(user),
+    } = request.operation
+    {
+        return Ok(
+            litebox_broker_core::fs::fchdir(process, request.pending_child, fd, user)?
+                .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done),
+        );
+    }
     process.with_fd_target(request.pending_child, |target| {
         Ok(match request.operation {
             FdOperation::Create { object, cloexec } => {
@@ -84,14 +96,14 @@ pub(super) fn handle<Memory: SharedMemory>(
                 write,
                 more,
             } => {
-                let mut buffer = super::shared_buffer(buffers, buffer, MAX_FD_IO_SIZE)?;
+                let mut buffer = super::shared_buffer(buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
                 target.fd_io(file, &mut buffer, write, more)?
             }
             FdOperation::CancelIo(retry) => {
                 target.cancel_fd_io(retry)?;
                 FdResponse::Done
             }
-            FdOperation::Stat(fd) => FdResponse::Stat(target.fd_stat(fd)?),
+            FdOperation::Stat(fd) => target.fd_stat(fd)?,
             FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
             FdOperation::SetStatus { fd, mask, flags } => {
                 target.fd_status(fd, Some((mask, flags)))?
@@ -99,6 +111,24 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::TimerGet(fd) => target.fd_timer(fd, None)?,
             FdOperation::TimerSet { fd, setting } => target.fd_timer(fd, Some(setting))?,
             FdOperation::Poll(fd) => target.fd_poll(fd)?,
+            FdOperation::File {
+                fd,
+                operation: FdFileOperation::MapShared { end, write },
+            } => FdResponse::FileFailed(
+                litebox_broker_core::fs::fd_map_shared(target, fd, end, write)?
+                    .err()
+                    .unwrap_or(FileError::NoSuchDevice),
+            ),
+            FdOperation::File { fd, operation } => {
+                if let FdFileOperation::Directory { buffer, .. } = operation {
+                    let mut output = super::shared_buffer(buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
+                    litebox_broker_core::fs::fd_operation(target, fd, operation, Some(&mut output))?
+                } else {
+                    litebox_broker_core::fs::fd_operation(target, fd, operation, None)?
+                }
+            }
+            FdOperation::Terminal { file, operation } => target.fd_terminal(file, operation)?,
+            FdOperation::SetIoctlCloexec { fd, cloexec } => target.fd_ioctl_cloexec(fd, cloexec)?,
         })
     })
 }

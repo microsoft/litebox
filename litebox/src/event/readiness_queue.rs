@@ -29,7 +29,7 @@ use crate::{
         Events, IOPollable, observer::Observer, polling::Pollee, polling::TryOpError,
         wait::WaitContext,
     },
-    fs::{File, errors::StatusFlagsError},
+    fs::errors::StatusFlagsError,
     inet_socket::InetSocket,
     process::{Process, ProcessError},
     sync::RawSyncPrimitivesProvider,
@@ -63,8 +63,6 @@ pub enum ReadinessQueueError {
 
 /// An object a [`ReadinessQueue`] can watch.
 pub enum ReadinessTarget<'a, Platform: RawSyncPrimitivesProvider + TimeProvider> {
-    /// A file, which can be watched only if its reads or writes can block.
-    File(&'a File<Platform>),
     /// A Unix socket.
     UnixSocket(&'a UnixSocket<Platform>),
     /// An IPv4 socket.
@@ -275,7 +273,6 @@ fn with_target_handle<Platform: RawSyncPrimitivesProvider + TimeProvider>(
     request: impl FnOnce(ObjectHandle) -> Result<Result<(), EntryError>, BrokerControlError>,
 ) -> Result<(), ReadinessQueueError> {
     let result = match target {
-        ReadinessTarget::File(file) => request(file.handle()),
         ReadinessTarget::UnixSocket(socket) => request(socket.handle()),
         ReadinessTarget::InetSocket(socket) => request(socket.handle()),
         ReadinessTarget::VsockSocket(socket) => request(socket.handle()),

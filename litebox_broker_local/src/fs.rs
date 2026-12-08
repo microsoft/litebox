@@ -5,21 +5,19 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, DirectoryPayloadError,
-    DirectoryReadMode, DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError,
-    FileLockOperation, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence, FileStatus,
-    FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
-    LockFileRequest, MAX_FILE_TRANSFER_SIZE, MapFileRequest, MapFileResponse, MkdirFileRequest,
-    MountFileRequest, MoveMountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest,
-    SymlinkFileRequest, TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest,
-    WriteFileRequest, try_decode_directory_entries,
+    ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
+    DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
+    FilePathResponse, FileSeekWhence, FileStatus, FileUser, HandleFilePathRequest,
+    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
+    MoveMountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
+    ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
+    RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
+    UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
-use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -152,63 +150,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Truncates an open file.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another file operation.
-    pub fn truncate_file(
-        &self,
-        handle: ObjectHandle,
-        length: u64,
-        reset_offset: bool,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::Truncate(TruncateFileRequest {
-            handle,
-            length,
-            reset_offset,
-        }))? {
-            FileResponse::Truncate => Ok(Ok(())),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file truncate response: {response:?}"),
-        }
-    }
-
-    /// Attempts an advisory lock operation on an open file without waiting.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another file operation.
-    pub fn lock_file(
-        &self,
-        handle: ObjectHandle,
-        operation: FileLockOperation,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::Lock(LockFileRequest { handle, operation }))? {
-            FileResponse::Lock => Ok(Ok(())),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file lock response: {response:?}"),
-        }
-    }
-
-    /// Requests the host shared object holding an open file's contents, covering its bytes up to
-    /// `end`, which the broker delivers out of band under the returned token.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another file operation.
-    pub fn map_file(
-        &self,
-        handle: ObjectHandle,
-        end: u64,
-    ) -> Result<FileOperationResult<MapFileResponse>, Channel::Error> {
-        match self.request_file(FileRequest::Map(MapFileRequest { handle, end }))? {
-            FileResponse::Map(response) => Ok(Ok(response)),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file map response: {response:?}"),
-        }
-    }
-
     /// Reads one encoded page of directory entries.
     ///
     /// # Panics
@@ -219,57 +160,87 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         &self,
         handle: ObjectHandle,
         buffer: SharedBufferSequence,
-        mode: DirectoryReadMode,
+        start: u64,
     ) -> Result<DirectoryReadResult, Channel::Error> {
         self.validate_file_buffer(buffer, buffer.length() as usize, MAX_FILE_TRANSFER_SIZE)?;
         match self.request_file(FileRequest::ReadDirectory(ReadDirectoryRequest {
             handle,
             buffer,
-            mode,
+            start,
         }))? {
             FileResponse::ReadDirectory(response) => {
-                assert!(
-                    response.length <= buffer.length(),
-                    "broker returned oversized file directory payload"
-                );
-                let mut payload = Vec::new();
-                payload
-                    .try_reserve_exact(response.length as usize)
-                    .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
-                payload.resize(response.length as usize, 0);
-                self.read_shared_buffer(buffer, &mut payload);
-                let entries = match try_decode_directory_entries(&payload) {
-                    Ok(entries) => entries,
-                    Err(DirectoryTransferError::OutOfMemory) => {
-                        return Err(BrokerLocalError::Broker(ErrorCode::OutOfMemory));
-                    }
-                    Err(DirectoryTransferError::Payload(
-                        DirectoryPayloadError::Malformed | DirectoryPayloadError::TooLarge,
-                    )) => panic!("broker returned malformed file directory payload"),
-                    Err(error) => {
-                        panic!("broker returned unsupported file directory payload error: {error}")
-                    }
-                };
-                match mode {
-                    DirectoryReadMode::List(start) => {
-                        assert_eq!(response.first_index, start);
-                        if let Some(next_index) = response.next_index {
-                            assert!(
-                                !entries.is_empty()
-                                    && start.checked_add(entries.len() as u64) == Some(next_index),
-                                "broker returned inconsistent file directory continuation"
-                            );
-                        }
-                    }
-                    DirectoryReadMode::Cursor(_) => assert!(response.next_index.is_none()),
-                }
-                Ok(Ok((response, entries)))
+                self.decode_directory(buffer, Some(start), response).map(Ok)
             }
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => {
-                panic!("broker returned unexpected file directory response: {response:?}")
-            }
+            response => panic!("broker returned unexpected file directory response: {response:?}"),
         }
+    }
+
+    /// Reads a page from the directory cursor of a guest descriptor.
+    pub fn fd_directory(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: u32,
+        buffer: SharedBufferSequence,
+        budget: DirectoryRecordBudget,
+    ) -> Result<DirectoryReadResult, Channel::Error> {
+        match self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::File {
+                fd,
+                operation: FdFileOperation::Directory { buffer, budget },
+            },
+        })? {
+            FdResponse::Directory(response) => {
+                self.decode_directory(buffer, None, response).map(Ok)
+            }
+            FdResponse::FileFailed(error) => Ok(Err(error)),
+            _ => Err(BrokerLocalError::Broker(ErrorCode::Internal)),
+        }
+    }
+
+    fn decode_directory(
+        &self,
+        buffer: SharedBufferSequence,
+        start: Option<u64>,
+        response: ReadDirectoryResponse,
+    ) -> Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), Channel::Error> {
+        assert!(
+            response.length <= buffer.length(),
+            "broker returned oversized file directory payload"
+        );
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(response.length as usize)
+            .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
+        payload.resize(response.length as usize, 0);
+        self.read_shared_buffer(buffer, &mut payload);
+        let entries = match try_decode_directory_entries(&payload) {
+            Ok(entries) => entries,
+            Err(DirectoryTransferError::OutOfMemory) => {
+                return Err(BrokerLocalError::Broker(ErrorCode::OutOfMemory));
+            }
+            Err(DirectoryTransferError::Payload(
+                DirectoryPayloadError::Malformed | DirectoryPayloadError::TooLarge,
+            )) => panic!("broker returned malformed file directory payload"),
+            Err(error) => {
+                panic!("broker returned unsupported file directory payload error: {error}")
+            }
+        };
+        match start {
+            Some(start) => {
+                assert_eq!(response.first_index, start);
+                if let Some(next_index) = response.next_index {
+                    assert!(
+                        !entries.is_empty()
+                            && start.checked_add(entries.len() as u64) == Some(next_index),
+                        "broker returned inconsistent file directory continuation"
+                    );
+                }
+            }
+            None => assert!(response.next_index.is_none()),
+        }
+        Ok((response, entries))
     }
 
     /// Returns status for an optionally anchored path.
@@ -343,43 +314,25 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Determines whether an open file is connected to a terminal.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another file operation.
-    pub fn is_terminal_file(
+    /// Changes timestamps for an optionally anchored path.
+    pub fn set_path_times(
         &self,
-        handle: ObjectHandle,
-    ) -> Result<FileOperationResult<bool>, Channel::Error> {
-        match self.request_file(FileRequest::IsTerminal(IsTerminalFileRequest { handle }))? {
-            FileResponse::IsTerminal(is_terminal) => Ok(Ok(is_terminal)),
+        buffer: SharedBufferSequence,
+        dir: PathAnchor,
+        payload: &[u8],
+        user: FileUser,
+        follow: bool,
+    ) -> Result<FileOperationResult<()>, Channel::Error> {
+        self.write_file_buffer(buffer, payload, SHARED_BUFFER_SLOT_SIZE)?;
+        match self.request_file(FileRequest::SetPathTimes {
+            dir,
+            path: buffer,
+            user,
+            follow,
+        })? {
+            FileResponse::SetTimes => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => {
-                panic!("broker returned unexpected file terminal-query response: {response:?}")
-            }
-        }
-    }
-
-    /// Controls the shared terminal backing an open file.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another file operation.
-    pub fn terminal_control(
-        &self,
-        handle: ObjectHandle,
-        operation: TerminalOperation,
-    ) -> Result<FileOperationResult<TerminalResponse>, Channel::Error> {
-        match self.request_file(FileRequest::TerminalControl(TerminalControlFileRequest {
-            handle,
-            operation,
-        }))? {
-            FileResponse::TerminalControl(response) => Ok(Ok(response)),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => {
-                panic!("broker returned unexpected file terminal-control response: {response:?}")
-            }
+            _ => Err(BrokerLocalError::Broker(ErrorCode::Internal)),
         }
     }
 
@@ -407,28 +360,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             FileResponse::Chmod => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected file chmod response: {response:?}"),
-        }
-    }
-
-    /// Changes mode bits on an open object.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another operation.
-    pub fn chmod_handle(
-        &self,
-        handle: ObjectHandle,
-        user: FileUser,
-        mode: FileMode,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::ChmodHandle(ChmodHandleRequest {
-            handle,
-            user,
-            mode,
-        }))? {
-            FileResponse::ChmodHandle => Ok(Ok(())),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected handle chmod response: {response:?}"),
         }
     }
 
@@ -745,20 +676,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         })
     }
 
-    /// Changes the working directory to an open directory.
-    pub fn fchdir(
-        &self,
-        pending_child: Option<ProcessId>,
-        handle: ObjectHandle,
-        user: FileUser,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        self.change_cwd(FileRequest::Fchdir {
-            pending_child,
-            handle,
-            user,
-        })
-    }
-
     fn change_cwd(&self, request: FileRequest) -> Result<FileOperationResult<()>, Channel::Error> {
         match self.request_file(request)? {
             FileResponse::Chdir => Ok(Ok(())),
@@ -966,7 +883,6 @@ mod tests {
             BrokerResult::File(FileResponse::PathStatus(status)),
             BrokerResult::File(FileResponse::ReadDirectory(directory_response)),
             BrokerResult::File(FileResponse::Failed(FileError::NotForReading)),
-            BrokerResult::File(FileResponse::IsTerminal(true)),
         ]);
         let memory = Arc::new(TestSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
         memory
@@ -1025,11 +941,7 @@ mod tests {
         );
         assert_eq!(
             local
-                .read_directory(
-                    handle,
-                    sequence([4], directory_response.length),
-                    DirectoryReadMode::List(0),
-                )
+                .read_directory(handle, sequence([4], directory_response.length), 0,)
                 .unwrap(),
             Ok((directory_response, entries.into()))
         );
@@ -1037,7 +949,6 @@ mod tests {
             local.handle_file_status(handle).unwrap(),
             Err(FileError::NotForReading)
         );
-        assert_eq!(local.is_terminal_file(handle).unwrap(), Ok(true));
 
         assert!(matches!(
             local.channel.sent_operations.borrow().as_slice(),
@@ -1048,10 +959,7 @@ mod tests {
                 BrokerOperation::File(FileRequest::Seek(_)),
                 BrokerOperation::File(FileRequest::PathStatus(_)),
                 BrokerOperation::File(FileRequest::ReadDirectory(_)),
-                BrokerOperation::File(FileRequest::HandleStatus(_)),
-                BrokerOperation::File(FileRequest::IsTerminal(IsTerminalFileRequest {
-                    handle: sent_handle,
-                })),
+                BrokerOperation::File(FileRequest::HandleStatus(HandleFileStatusRequest { handle: sent_handle })),
             ] if *sent_handle == handle
         ));
     }
@@ -1157,50 +1065,6 @@ mod tests {
         assert_eq!(
             local.channel.sent_operations.borrow().as_slice(),
             &[request.clone(), request]
-        );
-    }
-
-    #[test]
-    fn file_lock_calls_preserve_operations_and_contention() {
-        let handle = ObjectHandle(7);
-        let channel = ScriptedChannel::new([
-            BrokerResult::File(FileResponse::Lock),
-            BrokerResult::File(FileResponse::Failed(FileError::PathOnly)),
-            BrokerResult::Error(ErrorCode::NonBlockingWouldBlock),
-            BrokerResult::File(FileResponse::Lock),
-        ]);
-        let memory = Arc::new(TestSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
-        let local = test_broker_local(channel, memory);
-
-        assert_eq!(
-            local.lock_file(handle, FileLockOperation::Shared).unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            local
-                .lock_file(handle, FileLockOperation::Exclusive)
-                .unwrap(),
-            Err(FileError::PathOnly)
-        );
-        assert!(matches!(
-            local.lock_file(handle, FileLockOperation::Exclusive),
-            Err(BrokerLocalError::Broker(ErrorCode::NonBlockingWouldBlock))
-        ));
-        assert_eq!(
-            local.lock_file(handle, FileLockOperation::Unlock).unwrap(),
-            Ok(())
-        );
-        assert_eq!(
-            *local.channel.sent_operations.borrow(),
-            [
-                FileLockOperation::Shared,
-                FileLockOperation::Exclusive,
-                FileLockOperation::Exclusive,
-                FileLockOperation::Unlock,
-            ]
-            .map(|operation| BrokerOperation::File(FileRequest::Lock(
-                LockFileRequest { handle, operation }
-            )))
         );
     }
 

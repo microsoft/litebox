@@ -9,19 +9,20 @@
 use litebox::platform::page_mgmt::MemoryRegionPermissions;
 use litebox_common_linux::PAGE_SIZE;
 use litebox_common_linux::{
-    FcntlArg, IoReadVec, MRemapFlags, MapFlags, OFlags, ProtFlags,
+    IoReadVec, MRemapFlags, MapFlags, ProtFlags,
     errno::Errno,
     mm::MmapPlacement,
     vmem::{MappingError, SharedObjectMapping, VmemProtectError},
 };
 use litebox_platform::buffer::Buffer as _;
 
+use super::fd_cache::Fd;
 use crate::ShimPlatform;
 use crate::Task;
 use crate::UserPtrMut;
 use crate::guest_buffer::GuestReadBuffer;
-use crate::syscalls::file::AnyTypedFd;
-use litebox_broker_protocol::fs::{FileAccessMode, FileType};
+use crate::loader::patch::MappedFile;
+use litebox_broker_protocol::fd::FdKind;
 
 pub(crate) fn prot_flags_from_permissions(permissions: MemoryRegionPermissions) -> ProtFlags {
     let mut prot = ProtFlags::PROT_NONE;
@@ -75,8 +76,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let typed_fd = self.fd(fd)?.into_typed().ok_or(Errno::ENODEV)?;
-        self.do_mmap_resolved_file(suggested_addr, len, prot, flags, &typed_fd, offset)
+        let Fd::Broker(info) = self.fd(fd)? else {
+            return Err(Errno::ENODEV);
+        };
+        if info.kind != FdKind::File {
+            return Err(Errno::ENODEV);
+        }
+        self.do_mmap_resolved_file(
+            suggested_addr,
+            len,
+            prot,
+            flags,
+            &MappedFile::Guest(self, info),
+            offset,
+        )
     }
 
     /// Same as [`Self::do_mmap_file`], for a descriptor already resolved.
@@ -86,23 +99,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         len: usize,
         prot: ProtFlags,
         flags: MapFlags,
-        typed_fd: &AnyTypedFd<Platform>,
+        file: &MappedFile<'_, Platform>,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let AnyTypedFd::File(file_fd) = typed_fd else {
-            return Err(Errno::ENODEV);
-        };
-
-        let patch = self.begin_file_patch(file_fd, suggested_addr, len, prot, flags, offset)?;
+        let patch = self.begin_file_patch(file, suggested_addr, len, prot, flags, offset)?;
         let (addr, flags) = patch.placement(suggested_addr, flags);
-        let mapped = match self.do_mmap_file_memcpy(addr, len, prot, flags, typed_fd, offset) {
+        let mapped = match self.do_mmap_file_memcpy(addr, len, prot, flags, file, offset) {
             Ok(mapped) => mapped,
             Err(error) => {
                 self.abort_file_patch(patch);
-                return Err(error.into());
+                return Err(error);
             }
         };
-        self.complete_file_patch(patch, mapped)?;
+        self.complete_file_patch(patch, file, mapped)?;
         Ok(mapped)
     }
 
@@ -113,9 +122,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         len: usize,
         prot: ProtFlags,
         flags: MapFlags,
-        fd: &AnyTypedFd<Platform>,
+        file: &MappedFile<'_, Platform>,
         offset: usize,
-    ) -> Result<UserPtrMut<u8>, MappingError> {
+    ) -> Result<UserPtrMut<u8>, Errno> {
+        let mut read_error = None;
         let op = |ptr: UserPtrMut<u8>| -> Result<usize, MappingError> {
             // A malicious user may unmap ptr while we are reading, which the
             // guest buffer's copies survive as faults.
@@ -126,20 +136,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let mut buffer = GuestReadBuffer::<Platform>::single(&iov);
             let mut copied = 0;
             while copied < len {
-                let size = self
-                    .do_read(
-                        fd,
+                let size = file
+                    .read(
                         (&mut buffer).sub_buffer(copied, len - copied),
-                        Some(offset + copied),
+                        offset + copied,
                     )
-                    .map_err(|e| match e {
-                        // The raw fd was resolved once at syscall entry and is intentionally
-                        // not retained; this payload is discarded when converted to EBADF.
-                        Errno::EBADF => MappingError::BadFD(-1),
-                        Errno::EISDIR => MappingError::NotAFile,
-                        Errno::EACCES => MappingError::NotForReading,
-                        Errno::EFAULT => MappingError::MemoryAccess,
-                        _ => unimplemented!(),
+                    .map_err(|error| {
+                        read_error = Some(if error == Errno::EISDIR {
+                            Errno::ENODEV
+                        } else {
+                            error
+                        });
+                        MappingError::MemoryAccess
                     })?;
                 if size == 0 {
                     break;
@@ -148,13 +156,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             Ok(copied)
         };
-        let ptr = self.do_mmap(suggested_addr, len, ProtFlags::PROT_READ_WRITE, flags, op)?;
+        let ptr = self
+            .do_mmap(suggested_addr, len, ProtFlags::PROT_READ_WRITE, flags, op)
+            .map_err(|error| read_error.unwrap_or_else(|| error.into()))?;
         if prot != ProtFlags::PROT_READ_WRITE && self.sys_mprotect_raw(ptr, len, prot).is_err() {
             // TODO: Protection may be unsupported (e.g. write-only), or another thread may
             // have unmapped the range. Best-effort cleanup may unmap a replacement
             // mapping if another thread unmaps and remaps this range before cleanup.
             let _ = self.sys_munmap_raw(ptr, len);
-            return Err(VmemProtectError::UnsupportedProtection.into());
+            return Err(MappingError::from(VmemProtectError::UnsupportedProtection).into());
         }
         Ok(ptr)
     }
@@ -233,70 +243,32 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<UserPtrMut<u8>, Errno> {
         use litebox::fs::errors::SharedObjectError;
 
-        // Linux's limit on the size of a regular file, `MAX_LFS_FILESIZE`, which bounds what a
-        // mapping of one may cover.
-        const MAX_FILE_SIZE: usize = isize::MAX.unsigned_abs();
-
-        let wants_write = prot.contains(ProtFlags::PROT_WRITE);
-        // Linux checks a descriptor's access mode before finding that it cannot be mapped.
-        let refused_access = |access: FileAccessMode| {
-            !matches!(
-                (access, wants_write),
-                (FileAccessMode::ReadOnly, false) | (FileAccessMode::ReadWrite, _)
-            )
-        };
         let descriptor = self.fd(fd)?;
-        let super::fd_cache::Fd::Typed(typed_fd @ AnyTypedFd::File(file_fd)) = &descriptor else {
-            let flags = OFlags::from_bits_retain(self.sys_fcntl(fd, FcntlArg::GETFL)?);
-            let access = match flags & (OFlags::WRONLY | OFlags::RDWR) {
-                OFlags::WRONLY => FileAccessMode::WriteOnly,
-                OFlags::RDWR => FileAccessMode::ReadWrite,
-                _ => FileAccessMode::ReadOnly,
-            };
-            return Err(if refused_access(access) {
-                Errno::EACCES
-            } else {
-                Errno::ENODEV
-            });
-        };
-        let object = self.global.with_file(file_fd, |file| {
-            // Only regular files have a size limit, which Linux checks after refusing an `O_PATH`
-            // descriptor and before checking access. `sys_mmap` checked that this does not
-            // overflow.
-            if offset + len > MAX_FILE_SIZE {
-                file.access_mode()?.ok_or(Errno::EBADF)?;
-                if file.file().status().map_err(Errno::from)?.file_type == FileType::RegularFile {
-                    return Err(Errno::EOVERFLOW);
+        let wants_write = prot.contains(ProtFlags::PROT_WRITE);
+        let object = match self.global.litebox.fd_shared_object::<_, PAGE_SIZE>(
+            self.pending_fd_child(),
+            u32::try_from(fd).map_err(|_| Errno::EBADF)?,
+            self.global.platform,
+            (offset + len) as u64,
+            wants_write,
+        ) {
+            Ok(object) => object,
+            Err(SharedObjectError::Unsupported) if !wants_write => {
+                if let Fd::Broker(info) = descriptor
+                    && info.kind == FdKind::File
+                {
+                    return self.do_mmap_resolved_file(
+                        suggested_addr,
+                        len,
+                        prot,
+                        flags,
+                        &MappedFile::Guest(self, info),
+                        offset,
+                    );
                 }
+                return Err(Errno::ENODEV);
             }
-            // The broker already refuses `O_PATH` descriptors, directories, and unreadable files,
-            // so a successful request needs no access-mode round trip. Linux reports a refused
-            // access before `ENODEV` or `ENOMEM`, so recheck access on those failures.
-            match file
-                .file()
-                .request_shared_object::<_, PAGE_SIZE>(self.global.platform, (offset + len) as u64)
-            {
-                Ok(object) if wants_write && !object.may_write => Err(Errno::EACCES),
-                Ok(object) => Ok(Some(object)),
-                Err(
-                    error @ (SharedObjectError::IsDirectory
-                    | SharedObjectError::Unsupported
-                    | SharedObjectError::NoMemory
-                    | SharedObjectError::Io),
-                ) => {
-                    if refused_access(file.access_mode()?.ok_or(Errno::EBADF)?) {
-                        Err(Errno::EACCES)
-                    } else if matches!(error, SharedObjectError::Unsupported) && !wants_write {
-                        Ok(None)
-                    } else {
-                        Err(error.into())
-                    }
-                }
-                Err(error) => Err(error.into()),
-            }
-        })?;
-        let Some(object) = object else {
-            return self.do_mmap_resolved_file(suggested_addr, len, prot, flags, typed_fd, offset);
+            Err(error) => return Err(error.into()),
         };
         let mapped = self.release_ended_sysv(self.global.mm.do_mmap_shared_object(
             suggested_addr,

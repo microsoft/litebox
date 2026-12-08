@@ -2,17 +2,15 @@
 // Licensed under the MIT license.
 
 use crate::error::ErrorCode;
-use crate::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
+use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse};
 use crate::fs::{
-    ChmodFileRequest, ChmodHandleRequest, ChownFileRequest, FileError, FilePathResponse,
-    FileStatus, FileStatusFlags, FileUser, HandleFilePathRequest, HandleFileStatusRequest,
-    IsTerminalFileRequest, LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest,
-    MountFileRequest, MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor,
-    PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest,
-    ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
-    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
-    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
-    WriteFileResponse,
+    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
+    FileUser, HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
+    MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
+    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
+    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -52,7 +50,6 @@ use crate::socket::{
     SetSocketOptionRequest, ShutdownSocketRequest, SocketError, TakeSocketErrorRequest,
     TakeSocketErrorResponse,
 };
-use crate::terminal::TerminalResponse;
 use crate::timer::ReadClocksResponse;
 use crate::unix_socket::{
     AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
@@ -130,6 +127,10 @@ impl BrokerOperation {
                     FdOperation::List(buffer)
                     | FdOperation::Exec(Some(buffer))
                     | FdOperation::Io { buffer, .. }
+                    | FdOperation::File {
+                        operation: FdFileOperation::Directory { buffer, .. },
+                        ..
+                    }
                     | FdOperation::Create {
                         object:
                             FdCreate::Open(OpenFileRequest { path: buffer, .. })
@@ -161,6 +162,7 @@ impl BrokerOperation {
                 | FileRequest::Mount(MountFileRequest { path: buffer, .. })
                 | FileRequest::MoveMount(MoveMountFileRequest { paths: buffer, .. })
                 | FileRequest::Chdir { path: buffer, .. }
+                | FileRequest::SetPathTimes { path: buffer, .. }
                 | FileRequest::GetCwd { buffer, .. }
                 | FileRequest::Rmdir(RmdirFileRequest { path: buffer, .. })
                 | FileRequest::HandlePath(HandleFilePathRequest { buffer, .. })
@@ -250,15 +252,8 @@ impl BrokerOperation {
             )
             | Self::File(
                 FileRequest::Seek(_)
-                | FileRequest::Truncate(_)
-                | FileRequest::Lock(_)
-                | FileRequest::ChmodHandle(_)
                 | FileRequest::HandleStatus(_)
                 | FileRequest::SetTimes(_)
-                | FileRequest::IsTerminal(_)
-                | FileRequest::TerminalControl(_)
-                | FileRequest::Map(_)
-                | FileRequest::Fchdir { .. }
                 | FileRequest::CwdStatus(_)
                 | FileRequest::SetCwdTimes { .. }
                 | FileRequest::SetProcessExecutable(_),
@@ -547,7 +542,7 @@ wire_enum! {
         ///
         /// Fails with [`ProcessGroupError::NotControllingTerminal`] if the handle
         /// refers to no such terminal.
-        GetForegroundGroup(ObjectHandle),
+        GetForegroundGroup { pending_child: Option<ProcessId>, fd: u32 },
         /// Make a process group the foreground group of the caller's controlling
         /// terminal.
         ///
@@ -1036,10 +1031,6 @@ wire_enum! {
         Write(WriteFileRequest),
         /// Reposition an open file.
         Seek(SeekFileRequest),
-        /// Truncate an open file.
-        Truncate(TruncateFileRequest),
-        /// Attempt an advisory lock operation on an open file without waiting.
-        Lock(LockFileRequest),
         /// Read directory entries.
         ReadDirectory(ReadDirectoryRequest),
         /// Read status by path.
@@ -1050,10 +1041,6 @@ wire_enum! {
         SetTimes(SetTimesFileRequest),
         /// Read the name of an open file; see [`HandleFilePathRequest`].
         HandlePath(HandleFilePathRequest),
-        /// Determine whether an open file is connected to a terminal.
-        IsTerminal(IsTerminalFileRequest),
-        /// Control the shared terminal backing an open file.
-        TerminalControl(TerminalControlFileRequest),
         /// Change mode bits by path.
         Chmod(ChmodFileRequest),
         /// Change ownership by path.
@@ -1070,8 +1057,6 @@ wire_enum! {
         Symlink(SymlinkFileRequest),
         /// Rename a file or directory by path.
         Rename(RenameFileRequest),
-        /// Obtain the host shared object holding an open file's contents.
-        Map(MapFileRequest),
         /// Mount a fresh tmpfs at a directory path.
         Mount(MountFileRequest),
         /// Resolve and change a process's working directory.
@@ -1082,15 +1067,6 @@ wire_enum! {
             dir: PathAnchor,
             /// Shared-buffer region containing a UTF-8 path.
             path: SharedBufferSequence,
-            /// Credentials for search permission checks.
-            user: FileUser,
-        },
-        /// Change a process's working directory to an open directory.
-        Fchdir {
-            /// Selects the pending child instead of the caller.
-            pending_child: Option<ProcessId>,
-            /// Directory handle owned by the caller.
-            handle: ObjectHandle,
             /// Credentials for search permission checks.
             user: FileUser,
         },
@@ -1115,10 +1091,16 @@ wire_enum! {
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
         SetProcessExecutable(ObjectHandle),
-        /// Change mode bits on an open object.
-        ChmodHandle(ChmodHandleRequest),
         /// Move a mount; see [`MoveMountFileRequest`].
         MoveMount(MoveMountFileRequest),
+        /// Change access and modification times by path.
+        SetPathTimes {
+            dir: PathAnchor,
+            /// Timestamp updates followed by the path (see [`SetFileTimes::encode_path`]).
+            path: SharedBufferSequence,
+            user: FileUser,
+            follow: bool,
+        },
     }
 }
 
@@ -1134,10 +1116,6 @@ wire_enum! {
         Write(WriteFileResponse),
         /// Seek response.
         Seek(SeekFileResponse),
-        /// Truncate completed.
-        Truncate,
-        /// Advisory lock operation completed.
-        Lock,
         /// Directory-read response.
         ReadDirectory(ReadDirectoryResponse),
         /// Path-status response.
@@ -1148,12 +1126,6 @@ wire_enum! {
         SetTimes,
         /// Handle-path response.
         HandlePath(FilePathResponse),
-        /// Map response.
-        Map(MapFileResponse),
-        /// Terminal query response.
-        IsTerminal(bool),
-        /// Terminal-control response.
-        TerminalControl(TerminalResponse),
         /// Mode change completed.
         Chmod,
         /// Ownership change completed.
@@ -1182,8 +1154,6 @@ wire_enum! {
         CwdStatus(FileStatus),
         /// Executable recorded.
         SetProcessExecutable,
-        /// Open-object mode change completed.
-        ChmodHandle,
         /// Mount moved.
         MoveMount,
     }

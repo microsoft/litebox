@@ -28,7 +28,7 @@ use litebox_common_linux::{EpollEvent, EpollOp, OFlags, errno::Errno};
 
 use super::{
     fd_cache::Fd,
-    file::{FileFd, FilesState, linux_status_flags, status_flags_change},
+    file::{FilesState, linux_status_flags, status_flags_change},
     inet::InetSocketFd,
     pidfd::PidfdFd,
     unix::UnixSocketFd,
@@ -51,7 +51,6 @@ bitflags::bitflags! {
 
 pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
     Epoll(Arc<EpollFd<Platform>>),
-    File(Arc<FileFd<Platform>>),
     Inet(Arc<InetSocketFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
     Broker(FdInfo),
@@ -67,7 +66,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
             Fd::Typed(fd) => fd,
         };
         Ok(match fd {
-            AnyTypedFd::File(fd) => Self::File(fd),
             AnyTypedFd::Inet(fd) => Self::Inet(fd),
             AnyTypedFd::Epoll(fd) => Self::Epoll(fd),
             AnyTypedFd::Unix(fd) => Self::Unix(fd),
@@ -93,7 +91,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
         };
         match self {
             Self::Epoll(fd) => poll(&**fd, observer),
-            Self::File(fd) => poll(&**fd, observer),
             Self::Inet(fd) => poll(&**fd, observer),
             Self::Unix(fd) => poll(&**fd, observer),
             Self::Broker(info) => {
@@ -126,9 +123,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
         f: impl FnOnce(&ReadinessTarget<'_, Platform>) -> Result<R, Errno>,
     ) -> Result<R, Errno> {
         match self {
-            EpollDescriptor::File(fd) => {
-                global.with_file(fd, |file| f(&ReadinessTarget::File(file.file())))
-            }
             EpollDescriptor::Broker(info) => f(&ReadinessTarget::Installed(info.handle)),
             EpollDescriptor::Unix(fd) => global.with_unix_socket(fd, |socket| {
                 f(&ReadinessTarget::UnixSocket(socket.unix_socket()))

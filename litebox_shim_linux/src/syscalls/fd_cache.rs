@@ -13,7 +13,6 @@ use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_common_linux::errno::Errno;
 
 use super::file::AnyTypedFd;
-use super::file::File;
 use super::{
     epoll::EpollFile, inet::InetSocket, pidfd::PidFile, unix::UnixSocket, vsock::VsockSocket,
 };
@@ -22,7 +21,6 @@ use crate::{GlobalState, ShimPlatform, Task};
 // A late duplicate reply may be the only descriptor left for an object whose old
 // typed view is still in use by another syscall. Reuse its readiness registration.
 enum WeakFd<P: ShimPlatform> {
-    File(Weak<File<P>>),
     Inet(Weak<InetSocket<P>>),
     Epoll(Weak<EpollFile<P>>),
     Unix(Weak<UnixSocket<P>>),
@@ -33,7 +31,6 @@ enum WeakFd<P: ShimPlatform> {
 macro_rules! fd_variants {
     ($value:expr, $from:ident, $to:ident, $map:expr) => {
         match $value {
-            $from::File(fd) => $map(fd).map($to::File),
             $from::Inet(fd) => $map(fd).map($to::Inet),
             $from::Epoll(fd) => $map(fd).map($to::Epoll),
             $from::Unix(fd) => $map(fd).map($to::Unix),
@@ -57,19 +54,12 @@ pub(crate) struct FilesState<P: ShimPlatform> {
     cache: litebox::sync::RwLock<P, Cache<P>>,
 }
 
-pub(super) enum Fd<P: ShimPlatform> {
+pub(crate) enum Fd<P: ShimPlatform> {
     Typed(AnyTypedFd<P>),
     Broker(FdInfo),
 }
 
 impl<P: ShimPlatform> Fd<P> {
-    pub(super) fn as_file(&self) -> Option<&File<P>> {
-        match self {
-            Self::Typed(fd) => fd.as_file(),
-            Self::Broker(_) => None,
-        }
-    }
-
     pub(super) fn into_typed(self) -> Option<AnyTypedFd<P>> {
         match self {
             Self::Typed(fd) => Some(fd),
@@ -114,6 +104,19 @@ impl<P: ShimPlatform> FilesState<P> {
             Fd::Typed(fd) => Fd::Typed(fd.clone()),
             Fd::Broker(info) => Fd::Broker(*info),
         })
+    }
+
+    pub(crate) fn file_info(&self, handle: ObjectHandle) -> Option<FdInfo> {
+        self.cache
+            .read()
+            .slots
+            .values()
+            .find_map(|(_, _, fd)| match fd {
+                Fd::Broker(info) if info.kind == FdKind::File && info.handle == handle => {
+                    Some(*info)
+                }
+                _ => None,
+            })
     }
 
     pub(super) fn transferable_handle(&self, raw: i32) -> Result<ObjectHandle, Errno> {
@@ -170,7 +173,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         global: &GlobalState<P>,
         revision: u64,
         info: FdInfo,
-    ) -> Result<Option<AnyTypedFd<P>>, Errno> {
+    ) -> Result<Option<ObjectHandle>, Errno> {
         let mut cache = self.0.cache.write();
         if cache
             .slots
@@ -184,7 +187,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         }
         let fd = if matches!(
             info.kind,
-            FdKind::Event | FdKind::Timer | FdKind::PipeRead | FdKind::PipeWrite
+            FdKind::File | FdKind::Event | FdKind::Timer | FdKind::PipeRead | FdKind::PipeWrite
         ) {
             Fd::Broker(info)
         } else if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
@@ -195,17 +198,10 @@ impl<P: ShimPlatform> Mutation<'_, P> {
             Fd::Typed(fd)
         };
         let replaced = cache.slots.insert(info.number, (revision, info.handle, fd));
-        Ok(replaced
-            .filter(|(_, handle, _)| {
-                !cache
-                    .slots
-                    .values()
-                    .any(|(_, current, _)| current == handle)
-            })
-            .and_then(|(_, _, fd)| fd.into_typed()))
+        Ok(replaced.and_then(|(_, _, fd)| closed_file(&cache, fd)))
     }
 
-    pub(crate) fn remove(&self, first: u32, last: u32, revision: u64) -> Vec<AnyTypedFd<P>> {
+    pub(crate) fn remove(&self, first: u32, last: u32, revision: u64) -> Vec<ObjectHandle> {
         let mut cache = self.0.cache.write();
         cache.removed.push((first, last, revision));
         let numbers: Vec<_> = cache
@@ -215,11 +211,14 @@ impl<P: ShimPlatform> Mutation<'_, P> {
             .collect();
         numbers
             .into_iter()
-            .filter_map(|number| cache.slots.remove(&number)?.2.into_typed())
+            .filter_map(|number| {
+                let (_, _, fd) = cache.slots.remove(&number)?;
+                closed_file(&cache, fd)
+            })
             .collect()
     }
 
-    pub(crate) fn keep(&self, entries: &[FdInfo]) -> Vec<AnyTypedFd<P>> {
+    pub(crate) fn keep(&self, entries: &[FdInfo]) -> Vec<ObjectHandle> {
         let mut cache = self.0.cache.write();
         let numbers: Vec<_> = cache
             .slots
@@ -233,16 +232,31 @@ impl<P: ShimPlatform> Mutation<'_, P> {
             .collect();
         numbers
             .into_iter()
-            .filter_map(|number| cache.slots.remove(&number)?.2.into_typed())
+            .filter_map(|number| {
+                let (_, _, fd) = cache.slots.remove(&number)?;
+                closed_file(&cache, fd)
+            })
             .collect()
     }
+}
+
+fn closed_file<P: ShimPlatform>(cache: &Cache<P>, fd: Fd<P>) -> Option<ObjectHandle> {
+    // XXX: The ELF patch cache is process-wide, but this only checks this descriptor table, so a
+    // close here drops patch state that another table (without `CLONE_FILES`) may still use.
+    // Keying by handle also lets a reused handle inherit state if a close is not seen here.
+    let Fd::Broker(info) = fd else { return None };
+    (info.kind == FdKind::File
+        && !cache
+            .slots
+            .values()
+            .any(|(_, handle, _)| *handle == info.handle))
+    .then_some(info.handle)
 }
 
 impl<P: ShimPlatform> GlobalState<P> {
     fn borrow_fd(&self, info: FdInfo) -> Result<AnyTypedFd<P>, Errno> {
         let handle = info.handle;
         Ok(match info.kind {
-            FdKind::File => AnyTypedFd::File(Arc::new(self.litebox.borrow_fd_file(handle)?.into())),
             FdKind::Inet(kind) => AnyTypedFd::Inet(Arc::new(
                 self.litebox.borrow_fd_inet_socket(handle, kind)?.into(),
             )),
@@ -252,7 +266,7 @@ impl<P: ShimPlatform> GlobalState<P> {
             FdKind::Vsock => AnyTypedFd::Vsock(Arc::new(
                 self.litebox.borrow_fd_vsock_socket(handle)?.into(),
             )),
-            FdKind::Event | FdKind::Timer | FdKind::PipeRead | FdKind::PipeWrite => {
+            FdKind::File | FdKind::Event | FdKind::Timer | FdKind::PipeRead | FdKind::PipeWrite => {
                 unreachable!("descriptor has no typed view")
             }
             FdKind::Epoll => AnyTypedFd::Epoll(Arc::new(self.borrow_epoll(handle)?)),
@@ -262,7 +276,7 @@ impl<P: ShimPlatform> GlobalState<P> {
 }
 
 impl<P: ShimPlatform> Task<P> {
-    pub(super) fn fd(&self, raw: i32) -> Result<Fd<P>, Errno> {
+    pub(crate) fn fd(&self, raw: i32) -> Result<Fd<P>, Errno> {
         self.files
             .borrow()
             .fd(u32::try_from(raw).map_err(|_| Errno::EBADF)?)
@@ -401,11 +415,9 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    pub(super) fn finalize_closed(&self, fds: impl IntoIterator<Item = AnyTypedFd<P>>) {
-        for fd in fds {
-            if let AnyTypedFd::File(fd) = fd {
-                self.finalize_elf_patch(fd);
-            }
+    pub(super) fn finalize_closed(&self, files: impl IntoIterator<Item = ObjectHandle>) {
+        for handle in files {
+            self.finalize_elf_patch(handle);
         }
     }
 

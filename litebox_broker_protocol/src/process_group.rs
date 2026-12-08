@@ -15,7 +15,7 @@
 
 use thiserror::Error;
 
-use crate::{ObjectHandle, ProcessGroupId, ProcessId, SessionId};
+use crate::{ProcessGroupId, ProcessId, SessionId};
 
 wire_struct! {
     /// A process's group and session.
@@ -52,15 +52,15 @@ wire_struct! {
     /// `UnknownObject`. Does nothing if the terminal already controls the target's
     /// session. Otherwise the broker returns `PolicyDenied` if the target leads no
     /// session, its session already has a controlling terminal, the terminal
-    /// controls another session, or the handle is not open for reading. Fails with
-    /// [`ProcessGroupError::NotControllingTerminal`] if the handle does not refer
+    /// controls another session, or the descriptor is not open for reading. Fails with
+    /// [`ProcessGroupError::NotControllingTerminal`] if the descriptor does not refer
     /// to a terminal.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SetControllingTerminalRequest {
-        /// Process whose session acquires the terminal.
-        pub process_id: ProcessId,
-        /// Open handle to the terminal or to its pseudo-terminal manager.
-        pub terminal: ObjectHandle,
+        /// Selects the pending child instead of the caller.
+        pub pending_child: Option<ProcessId>,
+        /// Descriptor of the terminal or its pseudo-terminal manager.
+        pub fd: u32,
     }
 }
 
@@ -69,9 +69,10 @@ wire_struct! {
     /// controlling terminal.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SetForegroundGroupRequest {
-        /// Open handle to the caller's controlling terminal or to its
-        /// pseudo-terminal manager.
-        pub terminal: ObjectHandle,
+        /// Selects the pending child instead of the caller.
+        pub pending_child: Option<ProcessId>,
+        /// Descriptor of the controlling terminal or its pseudo-terminal manager.
+        pub fd: u32,
         /// Group to move to the foreground, which must be in the caller's session.
         pub process_group: ProcessGroupId,
     }
