@@ -79,6 +79,8 @@ const SYS_INFO: litebox_common_linux::Utsname = litebox_common_linux::Utsname {
     machine: to_fixed_size_array::<65>("x86_64"),
     #[cfg(target_arch = "aarch64")]
     machine: to_fixed_size_array::<65>("aarch64"),
+    #[cfg(target_arch = "riscv64")]
+    machine: to_fixed_size_array::<65>("riscv64"),
     domainname: to_fixed_size_array::<65>(""),
 };
 

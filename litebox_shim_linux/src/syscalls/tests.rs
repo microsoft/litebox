@@ -12,6 +12,8 @@ use crate::{UserPtr, UserPtrMut};
 
 use litebox::shim::{Exception, ExceptionInfo};
 use litebox_common_linux::PtRegs;
+#[cfg(target_arch = "riscv64")]
+use litebox_common_linux::signal::BUS_ADRERR;
 #[cfg(target_arch = "x86_64")]
 use litebox_common_linux::signal::FPE_INTDIV;
 use litebox_common_linux::signal::{ILL_ILLOPN, SI_KERNEL, SiginfoData, Signal};
@@ -202,6 +204,63 @@ fn exceptions_queue_their_corresponding_signals() {
         if let Some(code) = code {
             assert_eq!(siginfo.code, code);
         }
+        let actual_data = siginfo.data.pad;
+        let expected_data = SiginfoData::new_addr(addr).pad;
+        assert_eq!(actual_data, expected_data);
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[test]
+fn exceptions_queue_their_corresponding_signals() {
+    const FAULT_PC: usize = 0x4444_0000;
+    const FAULT_ADDRESS: usize = 0x5555_0000;
+
+    let task = init_platform();
+    let mut ctx = PtRegs {
+        pc: FAULT_PC,
+        ..Default::default()
+    };
+
+    for (exception, signal, code, addr) in [
+        (
+            Exception::ILLEGAL_INSTRUCTION,
+            Signal::SIGILL,
+            ILL_ILLOPN,
+            FAULT_PC,
+        ),
+        (Exception::BREAKPOINT, Signal::SIGTRAP, SI_KERNEL, FAULT_PC),
+        (
+            Exception::LOAD_ADDRESS_MISALIGNED,
+            Signal::SIGBUS,
+            BUS_ADRERR,
+            FAULT_PC,
+        ),
+        (
+            Exception::STORE_PAGE_FAULT,
+            Signal::SIGSEGV,
+            SI_KERNEL,
+            FAULT_ADDRESS,
+        ),
+        (
+            Exception::LOAD_ACCESS_FAULT,
+            Signal::SIGSEGV,
+            SI_KERNEL,
+            FAULT_PC,
+        ),
+    ] {
+        task.handle_exception_request(
+            &ExceptionInfo {
+                exception,
+                fault_address: FAULT_ADDRESS,
+                kernel_mode: false,
+                bus_error: false,
+            },
+            &mut ctx,
+        );
+
+        let siginfo = task.take_pending_siginfo(signal);
+        assert_eq!(siginfo.code, code);
         let actual_data = siginfo.data.pad;
         let expected_data = SiginfoData::new_addr(addr).pad;
         assert_eq!(actual_data, expected_data);

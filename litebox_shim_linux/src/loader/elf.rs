@@ -81,8 +81,9 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
     type Error = Errno;
 
     // TODO: move AArch64 gate finalization into the common loader, then remove
-    // this architecture-specific trampoline ownership split.
-    const POPULATES_TRAMPOLINE: bool = cfg!(target_arch = "aarch64");
+    // this architecture-specific trampoline ownership split. RISC-V trampolines
+    // have no callback slot for the common loader to write.
+    const POPULATES_TRAMPOLINE: bool = cfg!(any(target_arch = "aarch64", target_arch = "riscv64"));
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<usize, Self::Error> {
         // Allocate a mapping which should be large enough to fit `len` bytes.
@@ -232,19 +233,20 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
             const AARCH64_UNUSED_ENTRY_POINT: usize = 1;
             syscall_entry_point.max(AARCH64_UNUSED_ENTRY_POINT)
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
         let parse_entry_point = syscall_entry_point;
 
         // Try to parse an embedded trampoline. For pre-patched binaries this
-        // succeeds and load_trampoline() will map it. For unpatched binaries
-        // (UnpatchedBinary error), the runtime patching during mmap will patch
-        // code segments as they are mapped.
+        // succeeds and the trampoline is mapped while the ELF is loaded. For
+        // unpatched binaries (UnpatchedBinary error), the runtime patching
+        // during mmap will patch code segments as they are mapped; RISC-V does
+        // not support runtime patching yet, so its unpatched binaries are
+        // refused.
         if parse_entry_point != 0 {
             match parsed.parse_trampoline(&mut &file, parse_entry_point) {
-                Ok(()) | Err(litebox_common_linux::loader::ElfParseError::UnpatchedBinary) => {
-                    // Ok: pre-patched trampoline found, or unpatched binary
-                    // that the runtime mmap hook will handle.
-                }
+                Ok(()) => {}
+                #[cfg(not(target_arch = "riscv64"))]
+                Err(litebox_common_linux::loader::ElfParseError::UnpatchedBinary) => {}
                 Err(e) => return Err(ElfLoaderError::ParseError(e)),
             }
         }
@@ -260,11 +262,14 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         let syscall_entry_point = self.file.task.global.platform.get_syscall_entry_point();
         // When the platform requires syscall rewriting but the binary has no
         // embedded trampoline, reserve space so that brk starts past the
-        // runtime trampoline region.
-        let reserve = syscall_entry_point != 0 && !self.parsed.has_trampoline();
+        // runtime trampoline region. RISC-V does not support runtime rewriting
+        // yet.
+        let reserve = cfg!(not(target_arch = "riscv64"))
+            && syscall_entry_point != 0
+            && !self.parsed.has_trampoline();
         self.file.reserve_runtime_trampoline = reserve;
         let result = self.parsed.load(&mut self.file, &mut &*platform, reserve)?;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         if self.parsed.has_trampoline() {
             let patch_key =
                 crate::loader::patch::ElfPatchKey(alloc::sync::Arc::clone(&self.file.file_fd));
@@ -277,9 +282,7 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
                 .get(&patch_key)
                 .is_some_and(crate::loader::patch::ElfPatchState::trampoline_is_populated)
             {
-                litebox_util_log::error!(
-                    "AArch64 trampoline was not populated while loading the ELF"
-                );
+                litebox_util_log::error!("trampoline was not populated while loading the ELF");
                 return Err(ElfLoaderError::LoadError(
                     litebox_common_linux::loader::ElfLoadError::InvalidProgramHeader,
                 ));
@@ -443,6 +446,8 @@ mod tests {
     const EM_HOST: u16 = 62;
     #[cfg(target_arch = "aarch64")]
     const EM_HOST: u16 = 183;
+    #[cfg(target_arch = "riscv64")]
+    const EM_HOST: u16 = 243;
     const PT_LOAD: u32 = 1;
     const PT_INTERP: u32 = 3;
     const PF_X: u32 = 1;
@@ -554,6 +559,17 @@ mod tests {
         if let Some(interp) = interp {
             buf[INTERP_PATH_OFFSET..INTERP_PATH_OFFSET + interp.len()].copy_from_slice(interp);
         }
+        // RISC-V currently loads only ELFs rewritten ahead of time: mark this
+        // one as rewritten, with no syscalls.
+        #[cfg(target_arch = "riscv64")]
+        buf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
+            &litebox_trampoline::TrampolineHeader64 {
+                magic: *litebox_trampoline::TRAMPOLINE_MAGIC,
+                file_offset: 0.into(),
+                vaddr: 0.into(),
+                trampoline_size: 0.into(),
+            },
+        ));
         buf
     }
 
@@ -592,6 +608,22 @@ mod tests {
             ElfLoader::new(&task, "/empty", c"/empty"),
             Err(ElfLoaderError::ParseError(
                 litebox_common_linux::loader::ElfParseError::BadFormat
+            ))
+        ));
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn elf_loader_refuses_elf_not_rewritten_ahead_of_time() {
+        let task = crate::syscalls::tests::init_platform();
+        let mut elf = minimal_elf(ET_DYN, None);
+        elf.truncate(PAGE_SIZE);
+        crate::syscalls::tests::create_file(&task, "/unrewritten", &elf);
+
+        assert!(matches!(
+            ElfLoader::new(&task, "/unrewritten", c"/unrewritten"),
+            Err(ElfLoaderError::ParseError(
+                litebox_common_linux::loader::ElfParseError::UnpatchedBinary
             ))
         ));
     }
@@ -777,6 +809,26 @@ mod tests {
             reservation.end <= info.brk,
             "trampoline {reservation:#x?} caps the brk heap starting at {:#x}",
             info.brk,
+        );
+    }
+
+    /// RISC-V does not support runtime rewriting yet, so an ELF rewritten with
+    /// no syscalls gets no runtime trampoline reservation below its brk heap.
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn syscall_free_elf_reserves_no_runtime_trampoline() {
+        let task = crate::syscalls::tests::init_platform();
+        crate::syscalls::tests::create_file(&task, "/no-syscalls", &minimal_elf(ET_DYN, None));
+
+        let mut loader = ElfLoader::new(&task, "/no-syscalls", c"/no-syscalls")
+            .expect("loader should parse test ELF");
+        let info = loader
+            .main
+            .load_mapped(task.global.platform)
+            .expect("main should load");
+        assert!(
+            info.brk - info.base_addr
+                < litebox_common_linux::loader::RUNTIME_TRAMPOLINE_RESERVATION_SIZE
         );
     }
 }
