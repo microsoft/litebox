@@ -248,6 +248,13 @@ impl ProcessKey {
     }
 }
 
+/// Until published, the process is exiting.
+#[must_use = "an exit released must be published"]
+#[derive(Debug)]
+pub struct ReleasedExit {
+    exit_status: ProcessExitStatus,
+}
+
 /// Broker-owned state for one authenticated guest process.
 ///
 /// User mode cannot choose the process ID. The broker entry layer authenticates
@@ -2096,11 +2103,20 @@ impl BrokerProcess {
     /// over `exit_status`. `cpu_time` is the CPU time the process's runner
     /// used, as measured by the host.
     pub fn complete_exit(&self, exit_status: ProcessExitStatus, cpu_time: CpuTime) -> Result<()> {
+        match self.release_exit(exit_status)? {
+            Some(released) => self.publish_exit(released, cpu_time),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::complete_exit`]'s first half, for a caller whose CPU time
+    /// includes the release; `None` if another caller claimed the exit.
+    pub fn release_exit(&self, exit_status: ProcessExitStatus) -> Result<Option<ReleasedExit>> {
         let (exit_status, release_thread_ids) = {
             let mut state = self.state.lock();
             match state.status {
                 ProcessStatus::Running => {}
-                ProcessStatus::Exiting | ProcessStatus::Exited(_) => return Ok(()),
+                ProcessStatus::Exiting | ProcessStatus::Exited(_) => return Ok(None),
                 ProcessStatus::Starting => return Err(BrokerError::WouldBlock),
                 ProcessStatus::Failed(error) => return Err(error),
             }
@@ -2114,7 +2130,13 @@ impl BrokerProcess {
                 ),
             )
         };
-        self.finish_exit(exit_status, cpu_time, release_thread_ids)
+        self.release_for_exit(release_thread_ids);
+        Ok(Some(ReleasedExit { exit_status }))
+    }
+
+    /// [`Self::complete_exit`]'s second half.
+    pub fn publish_exit(&self, released: ReleasedExit, cpu_time: CpuTime) -> Result<()> {
+        self.publish_exited(released.exit_status, cpu_time)
     }
 
     /// Releases the resources of a process whose exit this caller claimed,
@@ -2132,9 +2154,13 @@ impl BrokerProcess {
         cpu_time: CpuTime,
         release_thread_ids: bool,
     ) -> Result<()> {
-        // Like Linux, release resources before the exit becomes observable, so
-        // a parent that collects the child's exit sees its pipes and sockets
-        // closed.
+        self.release_for_exit(release_thread_ids);
+        self.publish_exited(exit_status, cpu_time)
+    }
+
+    /// Like Linux, before the exit becomes observable, so a parent that
+    /// collects the child's exit sees its pipes and sockets closed.
+    fn release_for_exit(&self, release_thread_ids: bool) {
         let invariant_fault = self.release_references();
         if invariant_fault {
             self.state.lock().retirement.mark_abnormal();
@@ -2143,6 +2169,9 @@ impl BrokerProcess {
         // Children that cannot start without this process fail, as when its
         // owner dies.
         self.handle_owner_death();
+    }
+
+    fn publish_exited(&self, exit_status: ProcessExitStatus, cpu_time: CpuTime) -> Result<()> {
         let others = {
             let _tree = self.core.process_tree_lock.lock();
             self.state
@@ -4771,6 +4800,40 @@ mod tests {
             })
         );
         assert_eq!(root.children_cpu_time(), Ok(cpu_time(11, 22)));
+    }
+
+    #[test]
+    fn a_released_exit_is_reported_once_published_with_its_cpu_time() {
+        let used = CpuTime {
+            user: core::time::Duration::from_millis(3),
+            system: core::time::Duration::from_millis(4),
+        };
+        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
+            ObjectRights::all(),
+        ))
+        .build()
+        .unwrap();
+        let root = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        root.complete_start().unwrap();
+        let child = child_of(&root);
+        child.complete_start().unwrap();
+        child.retire(true);
+
+        let released = child.release_exit(EXITED).unwrap().unwrap();
+        let none = root.collect_child_exit(ChildSelector::Any);
+        assert!(none.is_err(), "{none:?}");
+        child.publish_exit(released, used).unwrap();
+        assert_eq!(
+            root.collect_child_exit(ChildSelector::Any),
+            Ok(ChildExit {
+                process_id: child.id(),
+                exit_status: EXITED,
+                cpu_time: used,
+                children_cpu_time: CpuTime::default(),
+            })
+        );
     }
 
     #[test]

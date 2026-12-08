@@ -43,6 +43,9 @@
 //! monotonic nanoseconds since an origin fixed at boot. Ring 3 reads it
 //! without a call, from a counter it may read directly (on x86-64, the TSC)
 //! at [`StartupInfo::clock_khz`]: `counter * 1_000_000 / clock_khz`.
+//! [`Resource::CpuTime`]'s CPU times are on this clock less the time the
+//! hypervisor did not run the vCPU (steal time), where the hypervisor tells
+//! (e.g., KVM).
 //!
 //! # Upcalls
 //!
@@ -458,6 +461,8 @@ kernel_calls! {
     /// [`Status::Interrupted`]); as `tgkill` does. [`Status::InvalidArgument`]
     /// for a thread that does not exist (e.g., exited).
     15 => InterruptThread(InterruptThreadRequest) -> ();
+    /// As Linux's `getrusage`, one [`Resource`] at a time.
+    16 => ResourceUsage(ResourceUsageRequest) -> ResourceUsage;
 }
 
 /// One bit per [`CallId`] value.
@@ -1031,6 +1036,42 @@ pub struct FutexReply {
 #[repr(C)]
 pub struct InterruptThreadRequest {
     pub thread: u64,
+}
+
+/// How [`ResourceUsage::values`] read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(u32)]
+pub enum Resource {
+    /// Nanoseconds: user (ring 3), then system (the kernel's; the broker's
+    /// work counts for a [`UsageTarget::Process`] alone, as no thread's).
+    /// Other threads' runs in progress count up to their last kernel entry.
+    CpuTime = 0,
+}
+
+/// Only the caller's own: a process cannot measure another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(u32)]
+pub enum UsageTarget {
+    /// `RUSAGE_THREAD`.
+    Thread = 0,
+    /// `RUSAGE_SELF`.
+    Process = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct ResourceUsageRequest {
+    pub resource: Resource,
+    pub target: UsageTarget,
+}
+
+/// Read per [`Resource`]; unused values are zero.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct ResourceUsage {
+    pub values: [u64; 4],
 }
 
 /// See [Upcalls](crate#upcalls). An upcall while `rsp` is on the thread's

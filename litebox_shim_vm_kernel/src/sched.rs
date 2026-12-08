@@ -3,6 +3,7 @@
 
 use crate::claim::{Claim, Owned};
 use crate::thread::{FutexState, Thread};
+use crate::usage::{RunTime, Sample};
 use crate::{BrokerCall, Ended, Inner, ProcessTimer, Running, Suspended, Unclaimed};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -140,6 +141,8 @@ struct BrokerThread {
     id: u64,
     run: BrokerRun,
     account: Account,
+    /// An association's: its process's `broker_usage`.
+    usage: Option<Arc<AtomicU64>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -159,6 +162,13 @@ impl BrokerRun {
             Self::Association(_) => Role::Association,
             Self::Source(_) => Role::Source,
         }
+    }
+}
+
+fn charge_broker(account: &mut Account, usage: Option<&Arc<AtomicU64>>, elapsed: u64) {
+    account.charge(elapsed);
+    if let Some(usage) = usage {
+        usage.fetch_add(elapsed, Ordering::Relaxed);
     }
 }
 
@@ -186,7 +196,8 @@ impl Account {
         *key
     }
 
-    fn charge(&mut self, used: u64) {
+    fn charge(&mut self, elapsed: u64) {
+        let used = charged(elapsed);
         match self {
             Self::Caller { key, ran, .. } => {
                 *key = key.saturating_add(used);
@@ -293,7 +304,8 @@ impl Scheduler {
 
     /// Never waits: runs at most one slice of each due association thread of
     /// the processes dead as it begins (e.g., on one CPU, the ENDs that free
-    /// their memory).
+    /// their memory), then, as that thread awaits the process's CPU time,
+    /// posts it (with the claim) and runs it once more, to complete the exit.
     pub fn reap_ended(&self) {
         let shared = &self.0;
         let dead: Vec<_> = shared
@@ -306,6 +318,12 @@ impl Scheduler {
             .collect();
         for process in &dead {
             shared.run_due_of(process);
+            if let Some(claim) = process.try_claim() {
+                // Its release posts the CPU time (see `report_final_usage`).
+                finish_parked(&claim);
+                drop(claim);
+                shared.run_due_of(process);
+            }
         }
         shared.reap();
     }
@@ -330,6 +348,7 @@ impl Scheduler {
             id,
             run: BrokerRun::Source(source),
             account,
+            usage: None,
         });
     }
 
@@ -375,9 +394,16 @@ impl Scheduler {
 
 impl litebox_broker_vm_kernel::RunQueue for Scheduler {
     fn push(&self, thread: AssociationThread) {
-        let floor = self.0.queue.lock().floor;
+        let (floor, usage) = {
+            let queue = self.0.queue.lock();
+            let process = queue.processes.iter().find(|process| process.owns(&thread));
+            (
+                queue.floor,
+                process.map(|process| process.broker_usage().clone()),
+            )
+        };
         self.0
-            .push_broker(BrokerRun::Association(thread), Account::Own(floor));
+            .push_broker(BrokerRun::Association(thread), Account::Own(floor), usage);
     }
 }
 
@@ -514,17 +540,17 @@ fn counted(cpu_time: u64, floor: u64) -> u64 {
     cpu_time.max(floor.saturating_sub(QUANTUM_NANOS))
 }
 
-/// The CPU time to charge for a run that
-/// took `elapsed` nanoseconds: at most one slice. The clock also counts time
-/// the host did not run the vCPU, which looks the same as real work; without
-/// this cap, a thread charged for such a stall would wait until every other
-/// thread caught up with it.
+/// The CPU time to charge for a run that took `elapsed` nanoseconds: at most
+/// one slice. The clock also counts host stalls that steal time does not (it
+/// leaves out only runnable waits, not, e.g., host page-ins), which look the
+/// same as real work; without this cap, a thread charged for such a stall
+/// would wait until every other thread caught up with it.
 pub(crate) fn charged(elapsed: u64) -> u64 {
     elapsed.min(QUANTUM_NANOS)
 }
 
-pub(crate) fn charged_since(platform: &VmKernel, start: Instant) -> u64 {
-    charged(platform.now().as_nanos().saturating_sub(start.as_nanos()))
+fn elapsed_since(platform: &VmKernel, start: u64) -> u64 {
+    platform.cpu_clock().saturating_sub(start)
 }
 
 fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
@@ -556,8 +582,13 @@ pub(crate) struct Parked {
     unclaimed: Unclaimed,
     /// The FS base the thread left, unchecked.
     fs_base: usize,
-    /// The CPU time to charge for the run, in nanoseconds (see [`charged`]).
-    used: u64,
+    run: RunTime,
+}
+
+impl Parked {
+    pub(crate) fn run(&self) -> RunTime {
+        self.run
+    }
 }
 
 /// How a run of a thread ended (see [`Shared::run_slice`]).
@@ -644,12 +675,17 @@ impl Shared {
         self.broker.get().is_some_and(BrokerHandle::poll_devices)
     }
 
-    fn push_broker(&self, run: BrokerRun, account: Account) {
+    fn push_broker(&self, run: BrokerRun, account: Account, usage: Option<Arc<AtomicU64>>) {
         {
             let mut queue = self.queue.lock();
             let id = queue.next_broker;
             queue.next_broker += 1;
-            queue.brokers.push(BrokerThread { id, run, account });
+            queue.brokers.push(BrokerThread {
+                id,
+                run,
+                account,
+                usage,
+            });
         }
         cpu::wake_idle(cpu::current());
     }
@@ -735,6 +771,7 @@ impl Shared {
 
     fn run_broker(&self, cpu: CpuId, mut broker: BrokerThread, found: &Found<'_>) {
         let now = self.platform.now();
+        let started = self.platform.cpu_clock();
         let slice_end = run_end(now, found.wake);
         #[cfg(debug_assertions)]
         let capped = self.hooks.broker_slice_end(now, Some(slice_end));
@@ -753,7 +790,11 @@ impl Shared {
                 #[cfg(debug_assertions)]
                 self.hooks
                     .note_broker_slice(stopped.was_preempted(), capped, self.platform.now());
-                broker.account.charge(charged_since(self.platform, now));
+                charge_broker(
+                    &mut broker.account,
+                    broker.usage.as_ref(),
+                    elapsed_since(self.platform, started),
+                );
                 let cpu_time = broker.account.key();
                 // Before its stop is published, which may wake the boot CPU, which must not
                 // find it running.
@@ -784,7 +825,11 @@ impl Shared {
                     capped,
                     self.platform.now(),
                 );
-                broker.account.charge(charged_since(self.platform, now));
+                charge_broker(
+                    &mut broker.account,
+                    broker.usage.as_ref(),
+                    elapsed_since(self.platform, started),
+                );
                 let cpu_time = broker.account.key();
                 match ran {
                     Ran::Finished(stack) => {
@@ -955,6 +1000,7 @@ impl Shared {
         };
         let start_at = self.platform.now();
         let at_call = thread.cpu_time.get();
+        let usage = claim.process().broker_usage().clone();
         let caller = |key| Account::Caller {
             broker_time: thread.broker_time.clone(),
             key,
@@ -962,7 +1008,11 @@ impl Shared {
         };
         if slice_end.is_some_and(|slice_end| start_at >= slice_end) {
             broker.count_handoff();
-            self.push_broker(BrokerRun::Association(broker), caller(at_call));
+            self.push_broker(
+                BrokerRun::Association(broker),
+                caller(at_call),
+                Some(usage.clone()),
+            );
             return HandOff::Over(claim);
         }
         #[cfg(debug_assertions)]
@@ -973,11 +1023,14 @@ impl Shared {
         drop(claim);
         let counts = &self.counts[cpu.index()];
         counts.claims.fetch_add(1, Ordering::SeqCst);
+        let started = self.platform.cpu_clock();
         let (stopped, slice_end) = broker.run(slice_end);
         #[cfg(debug_assertions)]
         self.hooks
             .note_broker_slice(stopped.was_preempted(), capped, self.platform.now());
-        let used = charged_since(self.platform, start_at);
+        let elapsed = elapsed_since(self.platform, started);
+        usage.fetch_add(elapsed, Ordering::Relaxed);
+        let used = charged(elapsed);
         // Before its stop's publication may end the call.
         thread.add_broker_time(used);
         let claim = if stopped.runs_on() {
@@ -991,7 +1044,11 @@ impl Shared {
         let parked_or_exited = runs_on.is_none();
         if let Some(broker) = runs_on {
             let key = at_call.saturating_add(used);
-            self.push_broker(BrokerRun::Association(broker), caller(key));
+            self.push_broker(
+                BrokerRun::Association(broker),
+                caller(key),
+                Some(usage.clone()),
+            );
         }
         let Some(claim) = claim else {
             return HandOff::Released {
@@ -1498,7 +1555,7 @@ impl Shared {
         slice_end: Option<Instant>,
     ) -> Slice<'a> {
         let platform = claim.platform;
-        let start = platform.now();
+        let start = Sample::now(platform);
         thread.slice_end.set(slice_end);
         let new = claim.is_new();
         let resume = thread.suspended.get() != Suspended::No;
@@ -1506,6 +1563,7 @@ impl Shared {
         // without.
         let cpu_time = thread.cpu_time.get();
         claim.set_running(thread, Some(cpu));
+        thread.usage.start_run(cpu, start);
         let space = claim.activate_thread(thread);
         let running = Running::new(claim, thread);
         let run_end = {
@@ -1536,14 +1594,14 @@ impl Shared {
                         .parks
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                let used = charged_since(platform, start);
+                let run = Sample::now(platform).since(start);
                 *thread.parked.lock() = Some(Parked {
                     unclaimed,
                     fs_base,
-                    used,
+                    run,
                 });
                 return Slice::Parked {
-                    cpu_time: cpu_time.saturating_add(used),
+                    cpu_time: cpu_time.saturating_add(charged(run.elapsed)),
                 };
             }
         };
@@ -1555,7 +1613,11 @@ impl Shared {
         {
             self.add(clone);
         }
-        thread.charge(platform, start);
+        // After the run's last kernel work (e.g., the process clone's address
+        // space), its system time.
+        let run = Sample::now(platform).since(start);
+        thread.charge(run.elapsed);
+        thread.usage.end_run(run);
         claim.set_running(thread, None);
         if thread.exited.get() {
             claim.reap(thread);
@@ -1584,9 +1646,8 @@ fn finish_parked(claim: &Claim<'_>) {
             continue;
         };
         claim.set_running(thread, None);
-        thread
-            .cpu_time
-            .set(thread.cpu_time.get().saturating_add(parked.used));
+        thread.charge(parked.run.elapsed);
+        thread.usage.end_run(parked.run);
         match parked.unclaimed {
             Unclaimed::GaveUp(entry) => {
                 if !claim.is_stopped() {

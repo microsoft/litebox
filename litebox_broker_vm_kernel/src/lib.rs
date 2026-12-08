@@ -772,6 +772,19 @@ impl Association {
         self.push(thread);
     }
 
+    /// Whether the association's thread, the process ended, waits for its CPU
+    /// time ([`Self::used`]) to complete its exit, its runs charged.
+    pub fn awaits_usage(&self) -> bool {
+        self.ring.inbox().awaits_usage()
+    }
+
+    /// Only the first call counts.
+    pub fn used(&self, cpu_time: CpuTime) {
+        if let Some(thread) = self.ring.inbox().post_usage(cpu_time) {
+            self.push(thread);
+        }
+    }
+
     pub fn exited(&self, status: ProcessExitStatus) {
         let inbox = self.ring.inbox();
         if let Some(thread) = inbox.end(status) {
@@ -886,6 +899,7 @@ impl Association {
 impl Drop for Association {
     fn drop(&mut self) {
         self.exited(ProcessExitStatus::Unknown);
+        self.used(CpuTime::default());
     }
 }
 
@@ -906,7 +920,11 @@ impl BrokerState {
         if let Some(process) = process {
             let _ = process.fail_start(BrokerError::PeerClosed, false, false);
             process.retire(true);
-            let _ = process.complete_exit(status, CpuTime::default());
+            // The release first, so that the CPU time includes it.
+            if let Ok(Some(released)) = process.release_exit(status) {
+                let cpu_time = inbox.wait_for_usage();
+                let _ = process.publish_exit(released, cpu_time);
+            }
         }
         // Releasing the process's objects may have changed the deadlines.
         self.publish_deadline(true);

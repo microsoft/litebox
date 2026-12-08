@@ -12,6 +12,7 @@
 
 use crate::memory::{checked_range, copy_from_user, copy_to_user};
 use crate::sched::Parked;
+use crate::usage::ThreadUsage;
 use crate::{BrokerCall, Flow, Inner, State, Suspended, layout, new_thread, respond, sched};
 use alloc::sync::Arc;
 use core::cell::{Cell, RefCell, RefMut};
@@ -68,6 +69,8 @@ pub(crate) struct Thread {
     pub(crate) cpu_time: Cell<u64>,
     /// Added without the claim, for the claim's holder to fold into `cpu_time`.
     pub(crate) broker_time: Arc<AtomicU64>,
+    /// Unlike `cpu_time`, its CPU time as reported (see `usage`).
+    pub(crate) usage: ThreadUsage,
 }
 
 impl Thread {
@@ -119,6 +122,7 @@ impl Thread {
             exited: Cell::new(false),
             cpu_time: Cell::new(0),
             broker_time: Arc::default(),
+            usage: ThreadUsage::default(),
         }
     }
 
@@ -162,8 +166,8 @@ impl Thread {
         self.running.get().filter(|_| self.parked.lock().is_none())
     }
 
-    pub(crate) fn charge(&self, platform: &litebox_platform_vm_kernel::VmKernel, start: Instant) {
-        let used = sched::charged_since(platform, start);
+    pub(crate) fn charge(&self, elapsed: u64) {
+        let used = sched::charged(elapsed);
         self.cpu_time.set(self.cpu_time.get().saturating_add(used));
     }
 
@@ -256,6 +260,7 @@ impl Inner {
 
     /// Forgets `thread`, which exited.
     pub(crate) fn reap(&self, thread: &Thread) {
+        self.keep_usage(thread);
         self.threads
             .borrow_mut()
             .retain(|other| !core::ptr::eq(Arc::as_ptr(other), thread));

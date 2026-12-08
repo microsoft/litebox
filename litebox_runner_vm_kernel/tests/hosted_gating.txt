@@ -6,6 +6,7 @@ auxv_execfn.c
 brk.c
 chmod.c
 chown.c
+cpu_time_parent.c
 ctty_parent.c
 cwd_rename.c
 dirfd_rename.c

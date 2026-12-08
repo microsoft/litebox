@@ -18,7 +18,8 @@
 //! - [`InterruptController`]: the local APICs, to start and wake the other
 //!   CPUs, and to have them flush their TLBs.
 //!
-//! Also the wall clock ([`wall_clock`]), for runners.
+//! Also the wall clock ([`wall_clock`]), for runners, and the CPUs' steal
+//! time ([`init_steal_clock`]), for the scheduler.
 //!
 //! Each CPU has its own local APIC, so its own timer; devices interrupt the
 //! boot CPU. The interrupt handler only ends the interrupt, noting a device's
@@ -477,6 +478,21 @@ impl ProcessTimer for Devices {
         self.armed().store(armed(Some(deadline)), Ordering::Relaxed);
         self.apic
             .arm_timer(self.clock.ticks_at(deadline.as_nanos()));
+    }
+}
+
+/// Measures the CPUs' steal time with KVM's, if it has it (see
+/// [`litebox_hal::steal_time`]), so that the processes' CPU time leaves it
+/// out. On the boot CPU, before the other CPUs start.
+pub fn init_steal_clock(platform: &'static VmKernel) {
+    match litebox_hal::steal_time::StealTime::new(platform, MAX_CPUS) {
+        Some(steal_time) => {
+            litebox_platform_vm_kernel::cpu_time::set_steal_clock(steal_time);
+            litebox_util_log::info!("steal time: KVM");
+        }
+        None => litebox_util_log::info!(
+            "no steal time: CPU time includes the time the host did not run the CPUs"
+        ),
     }
 }
 

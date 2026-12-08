@@ -10,8 +10,8 @@ use litebox_common_vm_abi::{
     CallSet, CloneKind, CloneRequest, DeriveKeyReply, DeriveKeyRequest, ExitRequest,
     ExitThreadRequest, FutexRequest, InterruptThreadRequest, KernelCall, LogLevel, LogRequest,
     MAIN_THREAD, MapRequest, Message, NewThread, Placement, Populate, Prot, ProtSet,
-    ProtectRequest, ReadyRequest, RestrictRequest, SetTimerRequest, Sharing, Status, UnmapRequest,
-    UserRange,
+    ProtectRequest, ReadyRequest, Resource, ResourceUsage, ResourceUsageRequest, RestrictRequest,
+    SetTimerRequest, Sharing, Status, UnmapRequest, UsageTarget, UserRange,
 };
 use zerocopy::{FromZeros as _, IntoBytes as _};
 
@@ -238,6 +238,13 @@ pub fn set_timer(deadline: Option<crate::Instant>) -> Result<(), Status> {
         // Zero means none, so the (theoretical) instant zero fires at 1 ns.
         deadline: deadline.map_or(0, |deadline| deadline.as_nanos().max(1)),
     })
+}
+
+/// # Errors
+///
+/// See [`call`].
+pub fn resource_usage(resource: Resource, target: UsageTarget) -> Result<ResourceUsage, Status> {
+    call(&ResourceUsageRequest { resource, target })
 }
 
 /// # Errors

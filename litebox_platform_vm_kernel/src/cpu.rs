@@ -153,6 +153,10 @@ struct Cpus {
     apic_ids: [AtomicU32; MAX_CPUS],
     /// Set by [`VmKernel::start_cpus`]; until then, no IPIs are sent.
     controller: spin::Once<&'static dyn InterruptController>,
+    /// For [`crate::cpu_time`].
+    steal_clock: spin::Once<&'static dyn crate::cpu_time::StealClock>,
+    time_clock: spin::Once<&'static dyn crate::clock::ClockSource>,
+    clocks: [crate::cpu_time::Clocks; MAX_CPUS],
 }
 
 static CPUS: Cpus = Cpus {
@@ -163,7 +167,22 @@ static CPUS: Cpus = Cpus {
     halt: [const { HaltState::new(Halt::Running) }; MAX_CPUS],
     apic_ids: [const { AtomicU32::new(0) }; MAX_CPUS],
     controller: spin::Once::new(),
+    steal_clock: spin::Once::new(),
+    time_clock: spin::Once::new(),
+    clocks: [const { crate::cpu_time::Clocks::new() }; MAX_CPUS],
 };
+
+pub(crate) fn steal_clock() -> &'static spin::Once<&'static dyn crate::cpu_time::StealClock> {
+    &CPUS.steal_clock
+}
+
+pub(crate) fn time_clock() -> &'static spin::Once<&'static dyn crate::clock::ClockSource> {
+    &CPUS.time_clock
+}
+
+pub(crate) fn clocks(cpu: CpuId) -> &'static crate::cpu_time::Clocks {
+    &CPUS.clocks[cpu.index()]
+}
 
 /// The calling CPU; interrupts must be disabled.
 pub fn current() -> CpuId {
@@ -536,6 +555,9 @@ mod tests {
             }),
             apic_ids: [const { AtomicU32::new(0) }; MAX_CPUS],
             controller: spin::Once::new(),
+            steal_clock: spin::Once::new(),
+            time_clock: spin::Once::new(),
+            clocks: [const { crate::cpu_time::Clocks::new() }; MAX_CPUS],
         };
         let kicked = Cell::new(0);
         assert!(cpus.signal(&cpus.woken, !0b0001, |bit| {

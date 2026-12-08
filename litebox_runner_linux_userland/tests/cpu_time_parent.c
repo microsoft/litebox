@@ -3,7 +3,7 @@
 
 // Checks that CPU-time clocks, including those from clock_getcpuclockid and pthread_getcpuclockid,
 // getrusage, times, wait4, and SIGCHLD report the CPU time used by a process and by the descendants
-// it waited for.
+// it waited for, and not the time it slept.
 
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,6 +19,9 @@
 
 // CPU time each process burns.
 #define WORK_NS 60000000LL
+
+// How long the process sleeps, which uses far less CPU time.
+#define SLEEP_NS 200000000LL
 
 // Linux may charge a zombie child a little more CPU time until it last switches out.
 #define REAP_SLACK_NS 1000000LL
@@ -148,6 +151,12 @@ int main(void) {
     struct timespec resolution;
     CHECK(clock_getres(CLOCK_THREAD_CPUTIME_ID, &resolution) == 0 && resolution.tv_sec == 0 &&
           resolution.tv_nsec > 0);
+    // A sleep's CPU time is only its calls': far less than the sleep, unlike a wall clock's.
+    long long asleep = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    struct timespec sleep = {.tv_sec = 0, .tv_nsec = SLEEP_NS};
+    CHECK(nanosleep(&sleep, NULL) == 0);
+    asleep = clock_ns(CLOCK_THREAD_CPUTIME_ID) - asleep;
+    CHECK(asleep >= 0 && asleep < SLEEP_NS / 10);
     clockid_t clocks[3];
     CHECK(clock_getcpuclockid(0, &clocks[0]) == 0);
     CHECK(clock_getcpuclockid(getpid(), &clocks[1]) == 0);

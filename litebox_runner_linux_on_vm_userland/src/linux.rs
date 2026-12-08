@@ -87,7 +87,9 @@ const SERVING_CALLS: CallSet = CallSet::EMPTY
     .with(CallId::Log)
     .with(CallId::Clone)
     .with(CallId::Futex)
-    .with(CallId::InterruptThread);
+    .with(CallId::InterruptThread)
+    // CPU-time clocks, `getrusage`, and `times`.
+    .with(CallId::ResourceUsage);
 
 /// [`SERVING_CALLS`] without `ReplyAndWait`, for a launched process, which has
 /// no request to reply to.

@@ -1,6 +1,5 @@
 {
-  "cpu_time_parent.c": "no CPU time: clock_gettime on a CPU clock fails with EINVAL",
-  "rlimit_parent.c": "hangs: without CPU time, RLIMIT_CPU is not enforced",
+  "rlimit_parent.c": "hangs: RLIMIT_CPU is not enforced",
   "shared_file_mapping.c": "MAP_SHARED of a file in the root fails with ENODEV",
   "shared_memory_segment.c": "no System V shared memory: shmget fails with ENOSYS",
   "tcp_broker.c": "needs a host server; with one, shutdown(SHUT_WR) of a reset socket returns 0",

@@ -169,6 +169,10 @@ extern "C" fn external_interrupt_handler_impl(vector: u64, rip: u64, cs: u64) ->
         PrivilegeLevel::Ring0 => Interrupted::Kernel,
         _ => Interrupted::User,
     };
+    // Its handling is the kernel's time, not user mode's.
+    if let Interrupted::User = interrupted {
+        crate::cpu_time::left_user();
+    }
     let cpu = crate::cpu::current();
     crate::tlb::handle(cpu);
     let handled = match (INTERRUPTS.get(), u8::try_from(vector)) {
@@ -183,7 +187,10 @@ extern "C" fn external_interrupt_handler_impl(vector: u64, rip: u64, cs: u64) ->
             panic!("EXCEPTION: UNEXPECTED INTERRUPT (vector {vector:#x}, RIP {rip:#x}, CS {cs:#x})")
         }
         (Handled::Event, Interrupted::User) => Then::EnterShim,
-        (Handled::Doorbell, Interrupted::User) => Then::Return,
+        (Handled::Doorbell, Interrupted::User) => {
+            crate::cpu_time::entered_user();
+            Then::Return
+        }
         (_, Interrupted::Kernel) => {
             crate::cpu::interrupted();
             crate::kthread::interrupted();
