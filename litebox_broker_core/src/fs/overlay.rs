@@ -19,7 +19,6 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::Cell;
 
 use hashbrown::HashMap;
 
@@ -62,13 +61,9 @@ pub struct Overlay<Platform: RawSyncPrimitivesProvider> {
 
 /// A held namespace lock, marking mutability of the upper backend.
 type NamespaceGuard<'a, Platform> = MutexGuard<'a, Platform, Namespace<Platform>>;
-type SharedLocation<P> = Mutex<P, Location<P>>;
+type SharedDirectory<P> = Mutex<P, DirectoryState<P>>;
 /// A directory's path while linked, or else the parent it was removed from.
-type PathOrDetachedParent<P> = Result<Vec<String>, OverlayDir<P>>;
-
-/// A held directory's path and per-layer directories, or the parent a removed one was detached
-/// from.
-type HeldDirResolution<P> = Result<(Vec<String>, ResolvedDir), OverlayDir<P>>;
+type PathOrDetachedParent<P> = Result<Vec<String>, Arc<SharedDirectory<P>>>;
 
 /// The path of a still-linked directory; a removed one has no name.
 fn linked_path_or_enoent<P: RawSyncPrimitivesProvider>(
@@ -77,39 +72,39 @@ fn linked_path_or_enoent<P: RawSyncPrimitivesProvider>(
     path.map_err(|_| PathError::NoSuchFileOrDirectory)
 }
 
-struct Location<P: RawSyncPrimitivesProvider> {
+struct DirectoryState<P: RawSyncPrimitivesProvider> {
     /// Updated under the namespace lock; once detached, the old name is never reused.
     path: PathOrDetachedParent<P>,
-    /// The per-layer directories at `path`, valid while the namespace generation matches.
-    resolved: Option<(u64, ResolvedDir)>,
+    layers: ResolvedDir,
+    /// Indicates the resolved layers are stale and need to be refreshed.
+    needs_refresh: bool,
 }
 
 struct Namespace<P: RawSyncPrimitivesProvider> {
-    directories: Vec<Weak<SharedLocation<P>>>,
-    /// Advanced by every change that can alter which per-layer directories a path resolves to.
-    generation: Cell<u64>,
+    // Reported inode numbers can collide; use current overlay paths to identify shared state.
+    directories: HashMap<Vec<String>, Weak<SharedDirectory<P>>>,
 }
 
 impl<P: RawSyncPrimitivesProvider> Namespace<P> {
-    fn track_new_location(
-        &mut self,
-        path: Vec<String>,
-        resolved: Option<ResolvedDir>,
-    ) -> Arc<SharedLocation<P>> {
-        if self.directories.len() == self.directories.capacity() {
-            self.directories.retain(|dir| dir.strong_count() != 0);
+    fn directory(&mut self, path: Vec<String>, layers: ResolvedDir) -> Arc<SharedDirectory<P>> {
+        if let Some(directory) = self.directories.get(&path).and_then(Weak::upgrade) {
+            {
+                let mut state = directory.lock();
+                state.layers = layers;
+                state.needs_refresh = false;
+            }
+            return directory;
         }
-        let location = Arc::new(Mutex::new(Location {
-            path: Ok(path),
-            resolved: resolved.map(|resolved| (self.generation.get(), resolved)),
+        if self.directories.len() == self.directories.capacity() {
+            self.directories.retain(|_, dir| dir.strong_count() != 0);
+        }
+        let directory = Arc::new(Mutex::new(DirectoryState {
+            path: Ok(path.clone()),
+            layers,
+            needs_refresh: false,
         }));
-        self.directories.push(Arc::downgrade(&location));
-        location
-    }
-
-    /// Invalidates every cached resolution of a held directory.
-    fn invalidate_walks(&self) {
-        self.generation.set(self.generation.get().wrapping_add(1));
+        self.directories.insert(path, Arc::downgrade(&directory));
+        directory
     }
 
     /// Records that the directory at `old` moved to `new`, or was removed if `new` is `None`.
@@ -119,24 +114,32 @@ impl<P: RawSyncPrimitivesProvider> Namespace<P> {
         &mut self,
         old: &[String],
         new: Option<&[String]>,
-        parent: &OverlayDir<P>,
+        parent: &Arc<SharedDirectory<P>>,
     ) {
-        self.invalidate_walks();
-        self.directories.retain(|dir| {
+        let mut relocated = Vec::new();
+        self.directories.retain(|path, dir| {
             let Some(dir) = dir.upgrade() else {
                 return false;
             };
-            let mut location = dir.lock();
-            if let Ok(path) = location.path.as_ref() {
-                if let Some(suffix) = path.strip_prefix(old) {
-                    location.path =
-                        new.map_or_else(|| Err(parent.clone()), |new| Ok([new, suffix].concat()));
-                } else if new.is_some_and(|new| path.starts_with(new)) {
-                    location.path = Err(parent.clone());
-                }
+            let destination = if let Some(suffix) = path.strip_prefix(old) {
+                new.map(|new| [new, suffix].concat())
+            } else if new.is_some_and(|new| path.starts_with(new)) {
+                None
+            } else {
+                return true;
+            };
+            let mut directory = dir.lock();
+            if let Some(destination) = destination {
+                directory.path = Ok(destination.clone());
+                directory.needs_refresh = true;
+                relocated.push((destination, Arc::downgrade(&dir)));
+            } else {
+                directory.path = Err(parent.clone());
+                directory.needs_refresh = false;
             }
-            true
+            false
         });
+        self.directories.extend(relocated);
     }
 }
 
@@ -175,16 +178,15 @@ pub struct OverlayResolvedFile<'a, Platform: RawSyncPrimitivesProvider> {
 /// An owned handle to a directory opened through the overlay. It follows the directory across
 /// renames instead of naming the path it was opened at.
 pub struct OverlayDir<P: RawSyncPrimitivesProvider> {
-    location: Arc<SharedLocation<P>>,
-    // Lets a removed directory still be walked (e.g., `..`) and stat'ed through its own layer.
-    backing: (Option<usize>, DirHandle),
+    directory: Arc<SharedDirectory<P>>,
+    opened: DirHandle,
 }
 
 impl<P: RawSyncPrimitivesProvider> Clone for OverlayDir<P> {
     fn clone(&self) -> Self {
         Self {
-            location: self.location.clone(),
-            backing: self.backing.clone(),
+            directory: self.directory.clone(),
+            opened: self.opened.clone(),
         }
     }
 }
@@ -192,7 +194,7 @@ impl<P: RawSyncPrimitivesProvider> Clone for OverlayDir<P> {
 impl<P: RawSyncPrimitivesProvider> OverlayDir<P> {
     /// The directory's current path; callers hold the namespace lock so it cannot move.
     fn linked_path(&self) -> Result<Vec<String>, PathError> {
-        linked_path_or_enoent(self.location.lock().path.clone())
+        linked_path_or_enoent(self.directory.lock().path.clone())
     }
 }
 
@@ -233,14 +235,6 @@ impl ResolvedDir {
         match layer {
             None => self.upper.as_ref(),
             Some(layer) => self.lowers[layer].as_ref(),
-        }
-    }
-
-    /// The slot for this directory in `layer` (`None` for the upper backend).
-    fn layer_mut(&mut self, layer: Option<usize>) -> &mut Option<DirHandle> {
-        match layer {
-            None => &mut self.upper,
-            Some(layer) => &mut self.lowers[layer],
         }
     }
 }
@@ -285,8 +279,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             lowers,
             alloc: allocator,
             namespace: Mutex::new(Namespace {
-                directories: Vec::new(),
-                generation: Cell::new(0),
+                directories: HashMap::new(),
             }),
             state: Mutex::new(State {
                 ids: HashMap::new(),
@@ -295,68 +288,55 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         }
     }
 
-    /// A walk from the held `dir`, along with its current path when `want_path` is set (and
-    /// `Ok(None)` when it is not), to save cloning a path the caller discards.
     fn held_walking_dir<'a>(
         &'a self,
         dir: &DirHandle,
         want_path: bool,
     ) -> Result<(ScopedDir<'a>, DirPathResult), WalkError> {
-        let locked = self.namespace.lock();
-        let dir = dir.get_typed::<Self>();
-        if let Ok((path, resolved)) = self
-            .resolve_held_dir(&locked, dir)
-            .map_err(open_to_walk_error)?
-        {
-            let name = Ok(want_path.then(|| path.clone()));
-            let walking = self
-                .scoped_dir(Ok(path), resolved, locked)
-                .map_err(open_to_walk_error)?;
-            Ok((walking, name))
-        } else {
-            let mut resolved = ResolvedDir {
-                upper: None,
-                lowers: vec![None; self.lowers.len()],
-            };
-            let (layer, backing) = &dir.backing;
-            *resolved.layer_mut(*layer) = Some(backing.clone());
-            let walking = self
-                .scoped_dir(Err(dir.clone()), resolved, locked)
-                .map_err(open_to_walk_error)?;
-            Ok((walking, Err(PathError::NoSuchFileOrDirectory.into())))
-        }
+        self.walk_directory(
+            dir.get_typed::<Self>().directory.clone(),
+            self.namespace.lock(),
+            want_path,
+        )
     }
 
-    /// A held directory's current path and per-layer directories, reusing the resolution cached
-    /// at the current namespace generation. A removed directory yields its former parent.
-    fn resolve_held_dir(
+    fn refresh_directory(
         &self,
-        namespace: &Namespace<Platform>,
-        dir: &OverlayDir<Platform>,
-    ) -> Result<HeldDirResolution<Platform>, OpenError> {
-        let generation = namespace.generation.get();
-        let (path, cached) = {
-            let location = dir.location.lock();
-            let cached = match &location.resolved {
-                Some((resolved_at, resolved)) if *resolved_at == generation => {
-                    Some(resolved.clone())
-                }
-                _ => None,
-            };
-            (location.path.clone(), cached)
+        _locked: &NamespaceGuard<'_, Platform>,
+        directory: &mut DirectoryState<Platform>,
+    ) -> Result<(), OpenError> {
+        if directory.needs_refresh {
+            if let Ok(path) = &directory.path {
+                directory.layers = self.resolve_dir(path)?;
+            }
+            directory.needs_refresh = false;
+        }
+        Ok(())
+    }
+
+    fn walk_directory<'a>(
+        &'a self,
+        directory: Arc<SharedDirectory<Platform>>,
+        locked: NamespaceGuard<'a, Platform>,
+        want_path: bool,
+    ) -> Result<(ScopedDir<'a>, DirPathResult), WalkError> {
+        let (path, resolved) = {
+            let mut state = directory.lock();
+            self.refresh_directory(&locked, &mut state)
+                .map_err(open_to_walk_error)?;
+            (state.path.clone(), state.layers.clone())
         };
-        let path = match path {
-            Ok(path) => path,
-            Err(parent) => return Ok(Err(parent)),
+        let (path, name) = match path {
+            Ok(path) => {
+                let name = Ok(want_path.then(|| path.clone()));
+                (Ok(path), name)
+            }
+            Err(_) => (Err(directory), Err(PathError::NoSuchFileOrDirectory.into())),
         };
-        let resolved = if let Some(resolved) = cached {
-            resolved
-        } else {
-            let resolved = self.resolve_dir(&path)?;
-            dir.location.lock().resolved = Some((generation, resolved.clone()));
-            resolved
-        };
-        Ok(Ok((path, resolved)))
+        let walking = self
+            .scoped_dir(path, resolved, locked)
+            .map_err(open_to_walk_error)?;
+        Ok((walking, name))
     }
 
     fn resolve_root(&self) -> Result<ResolvedDir, OpenError> {
@@ -516,7 +496,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         Ok(upper)
     }
 
-    /// Restore metadata before publishing the upper node to lower-backed handles.
+    /// Restore metadata and bind the upper node to the lower node's overlay identity.
     fn finish_copy_up(
         &self,
         layer: usize,
@@ -754,7 +734,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
     /// Create `marker` in the upper directory `dir`, if not already there.
     fn create_marker(
         &self,
-        locked: &NamespaceGuard<'_, Platform>,
+        _locked: &NamespaceGuard<'_, Platform>,
         dir: &DirHandle,
         marker: &str,
     ) -> Result<(), OpenError> {
@@ -764,7 +744,6 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         {
             return Ok(());
         }
-        locked.invalidate_walks();
         // Markers are overlay-internal bookkeeping, never visible to callers, so they are owned by
         // root rather than by whoever happened to trigger the write.
         self.upper.create_file_at(
@@ -780,7 +759,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
 
     fn remove_marker(
         &self,
-        locked: &NamespaceGuard<'_, Platform>,
+        _locked: &NamespaceGuard<'_, Platform>,
         dir: &DirHandle,
         marker: &str,
     ) -> Result<(), UnlinkError> {
@@ -788,7 +767,6 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             .marker_present(dir, marker)
             .map_err(|_| UnlinkError::Io)?
         {
-            locked.invalidate_walks();
             self.upper.unlink_at(
                 self.upper
                     .walking_dir_at(dir)
@@ -803,13 +781,12 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
     /// caller-visibly empty directory is also empty to the upper backend.
     fn clear_markers(
         &self,
-        locked: &NamespaceGuard<'_, Platform>,
+        _locked: &NamespaceGuard<'_, Platform>,
         dir: &DirHandle,
     ) -> Result<Vec<String>, UnlinkError> {
         let entries = list_layer_dir(self.upper.as_ref(), dir).map_err(|_| UnlinkError::Io)?;
         let mut removed = Vec::new();
         for entry in entries.iter().filter(|entry| !valid(&entry.name)) {
-            locked.invalidate_walks();
             self.upper.unlink_at(
                 self.upper
                     .walking_dir_at(dir)
@@ -838,9 +815,18 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         for index in 0..path.len() {
             // Re-resolve after each materialisation, since it changed the upper namespace.
             let resolved = self.resolve_dir(&path[..=index])?;
-            upper = match resolved.upper {
-                Some(handle) => handle,
-                None => self.materialize_dir(locked, &upper, &resolved, &path[index])?,
+            upper = if let Some(handle) = resolved.upper {
+                handle
+            } else {
+                let child = self.materialize_dir(locked, &upper, &resolved, &path[index])?;
+                if let Some(directory) = locked
+                    .directories
+                    .get(&path[..=index])
+                    .and_then(Weak::upgrade)
+                {
+                    directory.lock().layers.upper = Some(child.clone());
+                }
+                child
             };
         }
         Ok(upper)
@@ -850,12 +836,11 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
     /// `parent`.
     fn materialize_dir(
         &self,
-        locked: &NamespaceGuard<'_, Platform>,
+        _locked: &NamespaceGuard<'_, Platform>,
         parent: &DirHandle,
         resolved: &ResolvedDir,
         name: &str,
     ) -> Result<DirHandle, OpenError> {
-        locked.invalidate_walks();
         let (Some(layer), backend, handle) = self.owning_dir(resolved).ok_or(OpenError::Io)? else {
             return Err(OpenError::Io);
         };
@@ -963,9 +948,6 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
 
     /// Give the freshly created `upper` node the overlay identity of the `lower` node it copies,
     /// which is what makes copy-up invisible: the object keeps its inode.
-    ///
-    /// `upper_file` is the new upper handle, which lets lower-backed handles follow the contents;
-    /// directories are addressed by path, so they have nothing to follow.
     fn bind_copy_up(
         &self,
         layer: usize,
@@ -976,6 +958,9 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         let mut state = self.state.lock();
         let id = self.map_node(&mut state.ids, Some(layer), lower);
         state.ids.insert(layer_node(None, upper), id);
+        // TODO: key `copied_up` by a stable backend identity (e.g., FUSE connection plus node ID)
+        // rather than the backend-reported inode, which can collide and redirect a lower file's
+        // reads, writes and truncates to another file's upper copy.
         if let Some(file) = upper_file {
             state.copied_up.insert(id, file.clone());
         }
@@ -1332,17 +1317,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             resolved,
             mut locked,
         } = dir.into_typed::<Self>();
-        let (layer, backend, handle) = self.owning_dir(&resolved).ok_or(OpenError::Io)?;
+        let (_, backend, handle) = self.owning_dir(&resolved).ok_or(OpenError::Io)?;
         let handle = backend.open_dir(
             backend.walking_dir_at(handle).map_err(OpenError::from)?,
             flags,
         )?;
+        let directory = match path {
+            Ok(path) => locked.directory(path, resolved),
+            Err(directory) => directory,
+        };
         Ok(DirHandle::from_typed::<Self>(OverlayDir {
-            location: match path {
-                Ok(path) => locked.track_new_location(path, Some(resolved)),
-                Err(dir) => dir.location,
-            },
-            backing: (layer, handle),
+            directory,
+            opened: handle,
         }))
     }
 
@@ -1372,9 +1358,16 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         dir: &DirHandle,
     ) -> Result<Option<DirHandle>, WalkError> {
         let locked = self.namespace.lock();
-        let mut path = match dir.get_typed::<Self>().location.lock().path.clone() {
+        let path = dir.get_typed::<Self>().directory.lock().path.clone();
+        let mut path = match path {
             Ok(path) => path,
-            Err(parent) => return Ok(Some(DirHandle::from_typed::<Self>(parent))),
+            Err(parent) => {
+                let parent = self.walk_directory(parent, locked, false)?.0;
+                return self
+                    .open_dir(parent, OFlags::PATH)
+                    .map(Some)
+                    .map_err(open_to_walk_error);
+            }
         };
         if path.pop().is_none() {
             return Ok(None);
@@ -1483,11 +1476,17 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         handle: DirHandle,
     ) -> Result<Vec<DirEntry>, ReadDirError> {
         let locked = self.namespace.lock();
-        let Ok((_, resolved)) = self
-            .resolve_held_dir(&locked, handle.get_typed::<Self>())
-            .map_err(|_| ReadDirError::Io)?
-        else {
-            return Err(ReadDirError::Removed);
+        let resolved = {
+            let mut directory = handle.get_typed::<Self>().directory.lock();
+            if directory.path.is_err() {
+                return Err(ReadDirError::Removed);
+            }
+            self.refresh_directory(&locked, &mut directory)
+                .map_err(|error| {
+                    litebox_util_log::debug!("overlay directory refresh failed: {error}");
+                    ReadDirError::Io
+                })?;
+            directory.layers.clone()
         };
         self.entries(&resolved).map_err(|_| ReadDirError::Io)
     }
@@ -1571,19 +1570,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             }
             HandleRef::Dir(handle) => {
                 let locked = self.namespace.lock();
-                let dir = handle.get_typed::<Self>();
-                let Ok((_, resolved)) = self
-                    .resolve_held_dir(&locked, dir)
-                    .map_err(|_| FileStatusError::Io)?
-                else {
-                    let (layer, handle) = &dir.backing;
-                    let status = self
-                        .layer_backend(*layer)
-                        .status(Caller::default(), HandleRef::Dir(handle))?;
-                    return Ok(self.map_status(status, *layer));
+                let layers = {
+                    let mut directory = handle.get_typed::<Self>().directory.lock();
+                    self.refresh_directory(&locked, &mut directory)
+                        .map_err(open_to_walk_error)
+                        .map_err(walk_error_or(FileStatusError::Io))?;
+                    directory.layers.clone()
                 };
                 let (layer, backend, handle) =
-                    self.owning_dir(&resolved).ok_or(FileStatusError::Io)?;
+                    self.owning_dir(&layers).ok_or(FileStatusError::Io)?;
                 let status = backend.status(Caller::default(), HandleRef::Dir(handle))?;
                 Ok(self.map_status(status, layer))
             }
@@ -1737,8 +1732,6 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             resolved,
             mut locked,
         } = dir.into_typed::<Self>();
-        // Materializing and marker changes invalidate cached walks themselves; a new child alone
-        // changes no held directory's layers.
         let mut path = linked_path_or_enoent(path)?;
         if self
             .entry(&resolved, name)
@@ -1762,9 +1755,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             metadata,
         )?;
 
-        // A directory recreated over a whiteout must not re-merge with the lower directory it
-        // replaces, so it starts out opaque.
-        let cleared = if recreated {
+        // A directory recreated over a whiteout must not re-merge with its lower.
+        let prepared = if recreated {
             self.create_marker(&locked, &child, OPAQUE_MARKER)
                 .and_then(|()| {
                     self.remove_marker(&locked, &upper, &whiteout)
@@ -1774,7 +1766,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         } else {
             Ok(())
         };
-        if let Err(error) = cleared {
+        if let Err(error) = prepared {
             let _rollback_marker = self.clear_markers(&locked, &child);
             let _rollback_dir = self
                 .upper
@@ -1783,11 +1775,17 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .and_then(|dir| self.upper.rmdir_at(dir, name));
             return Err(error);
         }
-
         path.push(String::from(name));
+        let directory = locked.directory(
+            path,
+            ResolvedDir {
+                upper: Some(child.clone()),
+                lowers: vec![None; self.lowers.len()],
+            },
+        );
         Ok(DirHandle::from_typed::<Self>(OverlayDir {
-            location: locked.track_new_location(path, None),
-            backing: (None, child),
+            directory,
+            opened: child,
         }))
     }
 
@@ -1857,7 +1855,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             resolved,
             mut locked,
         } = dir.into_typed::<Self>();
-        let mut path = linked_path_or_enoent(path)?;
+        let path = linked_path_or_enoent(path)?;
         let entry = self
             .entry(&resolved, name)
             .map_err(open_to_rmdir_error)?
@@ -1876,6 +1874,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             return Err(RmdirError::NotEmpty);
         }
 
+        let parent = locked.directory(path.clone(), resolved.clone());
+        let child_path = [path.as_slice(), &[String::from(name)]].concat();
+        let held = locked.directories.get(&child_path).and_then(Weak::upgrade);
         // As in `unlink_at`, hide the lower directory before removing the upper one.
         let upper = match entry.lower {
             Some(_) => {
@@ -1884,6 +1885,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     .map_err(open_to_rmdir_error)?;
                 self.create_marker(&locked, &upper, &whiteout(name))
                     .map_err(open_to_rmdir_error)?;
+                // The whiteout now hides the lowers from path lookups, so a held directory must
+                // re-resolve its layers if the removal below fails.
+                if let Some(directory) = &held {
+                    directory.lock().needs_refresh = true;
+                }
                 upper
             }
             None => resolved.upper.ok_or(RmdirError::Io)?,
@@ -1905,12 +1911,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 return Err(error);
             }
         }
-        let parent = OverlayDir {
-            location: locked.track_new_location(path.clone(), None),
-            backing: (None, upper),
-        };
-        path.push(String::from(name));
-        locked.relocate_or_detach_held_dirs(&path, None, &parent);
+        locked.relocate_or_detach_held_dirs(&child_path, None, &parent);
         Ok(())
     }
 
@@ -1938,14 +1939,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             return Err(PathError::InvalidPathname.into());
         }
         let mut locked = self.namespace.lock();
-        // Cached walks stay valid unless a marker change, materialization, or
-        // `relocate_or_detach_held_dirs` below invalidates them; moving a non-directory changes no
-        // directory's layers.
-        let Ok((old_path, old_dir)) = self
-            .resolve_held_dir(&locked, old_dir.get_typed::<Self>())
-            .map_err(open_to_rename_error)?
-        else {
-            return Err(PathError::NoSuchFileOrDirectory.into());
+        let (old_path, old_dir) = {
+            let mut directory = old_dir.get_typed::<Self>().directory.lock();
+            self.refresh_directory(&locked, &mut directory)
+                .map_err(open_to_rename_error)?;
+            (
+                linked_path_or_enoent(directory.path.clone())?,
+                directory.layers.clone(),
+            )
         };
         let new_parent = new_dir.get_typed::<Self>();
         let new_path = new_parent.linked_path()?;
@@ -1967,11 +1968,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         if old_path.starts_with(&destination_path) {
             return Err(RenameError::NotEmpty);
         }
-        let Ok((_, new_dir)) = self
-            .resolve_held_dir(&locked, new_parent)
-            .map_err(open_to_rename_error)?
-        else {
-            return Err(PathError::NoSuchFileOrDirectory.into());
+        let new_dir = {
+            let mut directory = new_parent.directory.lock();
+            self.refresh_directory(&locked, &mut directory)
+                .map_err(open_to_rename_error)?;
+            directory.layers.clone()
         };
         let destination = self
             .entry(&new_dir, new_name)
@@ -2036,7 +2037,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         self.upper
             .rename_at(old_upper, old_name, new_upper, new_name)?;
         if directory {
-            locked.relocate_or_detach_held_dirs(&source_path, Some(&destination_path), new_parent);
+            locked.relocate_or_detach_held_dirs(
+                &source_path,
+                Some(&destination_path),
+                &new_parent.directory,
+            );
         }
         Ok(())
     }

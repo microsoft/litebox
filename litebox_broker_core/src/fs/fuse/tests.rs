@@ -88,6 +88,8 @@ struct Config {
     open_flags: u32,
     /// The inode number of a file reported as a character device, which the server cannot make.
     char_device: Option<u64>,
+    /// How many more unlinks succeed before the rest fail with `EIO`.
+    unlink_budget: Option<usize>,
     /// Changes the replies of these lengths.
     tamper: Option<(&'static [usize], Tamper)>,
 }
@@ -104,6 +106,7 @@ impl Default for Config {
             readdir_cookies: ReaddirCookies::Indices,
             open_flags: 0,
             char_device: None,
+            unlink_budget: None,
             tamper: None,
         }
     }
@@ -523,6 +526,9 @@ impl Server {
                 Ok(out)
             }
             Opcode::Unlink => {
+                if let Some(budget) = &mut self.config.unlink_budget {
+                    *budget = budget.checked_sub(1).ok_or(EIO)?;
+                }
                 std::fs::remove_file(path.join(name(r))).map_err(errno)?;
                 Ok(Vec::new())
             }
@@ -1024,6 +1030,79 @@ fn pattern(len: usize) -> Vec<u8> {
 
 fn ino(path: &Path) -> u64 {
     std::fs::symlink_metadata(path).unwrap().ino()
+}
+
+#[test]
+fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    let owner = std::fs::metadata(&export).unwrap();
+    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
+        std::eprintln!("skipping failed rmdir: host uid or gid does not fit a guest id");
+        return;
+    };
+    let user = UserInfo {
+        user: uid,
+        group: gid,
+    };
+    let file = || InitialNode::File {
+        mode: Mode::RWXU,
+        owner: user,
+        data: alloc::borrow::Cow::Borrowed(b""),
+    };
+    let allocators = InodeAllocators::new();
+    let upper = connect_with(&server, allocators.next()).unwrap();
+    let lower = InMem::<TestPlatform>::new_initialized(
+        [
+            (
+                "/d",
+                InitialNode::Directory {
+                    mode: Mode::RWXU,
+                    owner: user,
+                },
+            ),
+            ("/d/f", file()),
+            ("/d/g", file()),
+        ],
+        allocators.next(),
+    );
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let held = fs
+        .open(user, None, "/d", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.unlink(user, None, "/d/f").unwrap();
+    fs.unlink(user, None, "/d/g").unwrap();
+
+    // Clearing the two whiteouts removes one of them, then fails.
+    server.lock().unwrap().config.unlink_budget = Some(1);
+    assert_err!(fs.rmdir(user, None, "/d"), RmdirError::Io);
+    server.lock().unwrap().config.unlink_budget = None;
+
+    let names = |dir: &ResolverEntry<_>| {
+        let mut names: Vec<_> = fs
+            .read_dir(Caller::default(), dir)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        names
+    };
+    let held_names = names(&held);
+    let fresh = fs
+        .open(user, None, "/d", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    assert_eq!(held_names, names(&fresh));
+    drop((held, fresh, fs));
+    server.lock().unwrap().assert_clean();
 }
 
 /// Transfers take as many requests as the negotiated sizes need, and a short read at the end of the

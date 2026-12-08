@@ -4256,6 +4256,71 @@ mod overlay {
     }
 
     #[test]
+    fn copied_up_held_directories_keep_upper_backing_after_removal() {
+        let fs = overlay_fs(upper([]));
+        let mut held: Vec<_> = [OFlags::RDONLY, OFlags::PATH]
+            .into_iter()
+            .map(|flags| {
+                fs.open(USER, None, "/bar", flags | OFlags::DIRECTORY, Mode::empty())
+                    .unwrap()
+            })
+            .collect();
+        fs.unlink(USER, None, "/bar/baz").unwrap();
+        fs.chmod(super::ROOT, None, "/bar", Mode::RUSR | Mode::XUSR)
+            .unwrap();
+        held.push(
+            fs.open(
+                USER,
+                None,
+                "/bar",
+                OFlags::PATH | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let expected = fs.file_status(super::ROOT, None, "/bar", true).unwrap();
+        for dir in &held {
+            let status = fs.handle_status(Caller::default(), dir).unwrap();
+            assert_eq!(status.mode, expected.mode);
+            assert_eq!(status.node_info, expected.node_info);
+        }
+
+        fs.rmdir(super::ROOT, None, "/bar").unwrap();
+        fs.mkdir(super::ROOT, None, "/bar", ALL_PERMS).unwrap();
+        assert_ne!(
+            fs.file_status(super::ROOT, None, "/bar", true)
+                .unwrap()
+                .node_info,
+            expected.node_info
+        );
+        for dir in &held {
+            assert!(matches!(
+                fs.handle_path(Caller::default(), dir, &fs),
+                Err(WalkError::PathError(PathError::NoSuchFileOrDirectory))
+            ));
+            let status = fs.handle_status(Caller::default(), dir).unwrap();
+            assert_eq!(status.mode, expected.mode);
+            assert_eq!(status.node_info, expected.node_info);
+            let status = fs.file_status(USER, Some(dir.anchor()), ".", true).unwrap();
+            assert_eq!(status.mode, expected.mode);
+            assert_eq!(status.node_info, expected.node_info);
+        }
+        fs.chmod_handle(USER, &held[0], Mode::RWXU).unwrap();
+        for dir in &held {
+            assert_eq!(
+                fs.handle_status(Caller::default(), dir).unwrap().mode,
+                Mode::RWXU
+            );
+        }
+        assert_eq!(
+            fs.file_status(super::ROOT, None, "/bar", true)
+                .unwrap()
+                .mode,
+            ALL_PERMS
+        );
+    }
+
+    #[test]
     fn removed_held_directory_keeps_its_status() {
         let fs = overlay_fs(upper([]));
         fs.mkdir(USER, None, "/d", ALL_PERMS).unwrap();
