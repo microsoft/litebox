@@ -200,7 +200,7 @@ mod tests {
     use super::*;
     use litebox_common_linux::signal::{SigSet, Signal};
 
-    /// A handler is entered with Linux's arguments and returns through the restorer, and
+    /// A handler is entered with Linux's arguments and `ra` pointing at the restorer, and
     /// `rt_sigreturn` restores the handler's edits to the frame's registers and FP state. If the
     /// frame's extension list holds a record Linux would refuse, `rt_sigreturn` still restores
     /// them, then forces `SIGSEGV`.

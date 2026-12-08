@@ -21,7 +21,7 @@ use crate::{ShimPlatform, Task, UserPtrMut, syscalls::file::File};
 pub(super) const PATCH_PRE_PATCHED_ON_MPROTECT_EXEC: bool = true;
 
 /// RISC-V gates load the syscall entry from the runner's `GateTls`, so their
-/// trampolines start with a gate rather than a callback slot.
+/// trampolines have no callback slot.
 pub(super) const PRE_PATCHED_CALLBACK_SLOT: bool = false;
 
 /// RISC-V-specific per-file patch state.
