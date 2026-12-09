@@ -897,25 +897,9 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::CwdStatus(pending_child) => Ok(
-            match litebox_broker_core::fs::cwd_status(process, pending_child)? {
-                Ok(status) => FileResponse::CwdStatus(status),
-                Err(error) => FileResponse::Failed(error),
-            },
-        ),
         FileRequest::SetProcessExecutable(handle) => Ok(
             match litebox_broker_core::fs::set_process_executable(process, handle)? {
                 Ok(()) => FileResponse::SetProcessExecutable,
-                Err(error) => FileResponse::Failed(error),
-            },
-        ),
-        FileRequest::SetCwdTimes {
-            pending_child,
-            user,
-            times,
-        } => Ok(
-            match litebox_broker_core::fs::set_cwd_times(process, pending_child, user, &times)? {
-                Ok(()) => FileResponse::SetTimes,
                 Err(error) => FileResponse::Failed(error),
             },
         ),

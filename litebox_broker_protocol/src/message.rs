@@ -11,8 +11,8 @@ use crate::fs::{
     MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
     ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
     ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
-    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
+    WriteFileRequest, WriteFileResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -248,8 +248,6 @@ impl BrokerOperation {
                 FileRequest::Seek(_)
                 | FileRequest::HandleStatus(_)
                 | FileRequest::SetTimes(_)
-                | FileRequest::CwdStatus(_)
-                | FileRequest::SetCwdTimes { .. }
                 | FileRequest::SetProcessExecutable(_),
             )
             | Self::UnixSocket(
@@ -971,17 +969,6 @@ wire_enum! {
             /// Shared-buffer region in which to return the path.
             buffer: SharedBufferSequence,
         },
-        /// Read the working directory's status, optionally for the pending child.
-        CwdStatus(Option<ProcessId>),
-        /// Set the working directory's times without walking a path.
-        SetCwdTimes {
-            /// Selects the pending child instead of the caller.
-            pending_child: Option<ProcessId>,
-            /// Credentials for permission checks.
-            user: FileUser,
-            /// Timestamp updates.
-            times: SetFileTimes,
-        },
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
         SetProcessExecutable(ObjectHandle),
@@ -990,7 +977,8 @@ wire_enum! {
         /// Change access and modification times by path.
         SetPathTimes {
             dir: PathAnchor,
-            /// Timestamp updates followed by the path (see [`SetFileTimes::encode_path`]).
+            /// Timestamp updates followed by the path (see
+            /// [`crate::fs::SetFileTimes::encode_path`]).
             path: SharedBufferSequence,
             user: FileUser,
             follow: bool,
@@ -1044,8 +1032,6 @@ wire_enum! {
         Chdir,
         /// Working directory path.
         GetCwd(FilePathResponse),
-        /// Working directory status.
-        CwdStatus(FileStatus),
         /// Executable recorded.
         SetProcessExecutable,
         /// Mount moved.

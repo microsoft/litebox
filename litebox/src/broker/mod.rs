@@ -533,18 +533,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         pending_child: Option<ProcessId>,
     ) -> Result<Result<String, FileError>, BrokerControlError>;
 
-    fn cwd_status(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<Result<FileStatus, FileError>, BrokerControlError>;
-
-    fn set_cwd_times(
-        &self,
-        pending_child: Option<ProcessId>,
-        user: FileUser,
-        times: &SetFileTimes,
-    ) -> Result<Result<(), FileError>, BrokerControlError>;
-
     fn set_process_executable(
         &self,
         handle: ObjectHandle,
@@ -1780,22 +1768,6 @@ where
     ) -> Result<Result<String, FileError>, BrokerControlError> {
         let lease = self.acquire_shared_buffer(SHARED_BUFFER_SLOT_SIZE as usize)?;
         self.request(|local| local.getcwd(pending_child, lease.sequence()))
-    }
-
-    fn cwd_status(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<Result<FileStatus, FileError>, BrokerControlError> {
-        self.request(|local| local.cwd_status(pending_child))
-    }
-
-    fn set_cwd_times(
-        &self,
-        pending_child: Option<ProcessId>,
-        user: FileUser,
-        times: &SetFileTimes,
-    ) -> Result<Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.set_cwd_times(pending_child, user, times))
     }
 
     fn set_process_executable(

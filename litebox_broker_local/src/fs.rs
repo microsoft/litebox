@@ -5,7 +5,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
+use litebox_broker_protocol::fd::{
+    FdFileOperation, FdOperation, FdRequest, FdResponse, FileTarget, GuestFd,
+};
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
     DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -187,7 +189,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         match self.fd_request(FdRequest {
             pending_child,
             operation: FdOperation::File {
-                fd,
+                target: FileTarget::Fd(fd),
                 operation: FdFileOperation::Directory { buffer, budget },
             },
         })? {
@@ -702,42 +704,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             }
             FileResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected getcwd response: {response:?}"),
-        }
-    }
-
-    /// Reads status of the working directory itself.
-    ///
-    /// # Panics
-    /// Panics if the broker returns an unrelated response.
-    pub fn cwd_status(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<FileOperationResult<FileStatus>, Channel::Error> {
-        match self.request_file(FileRequest::CwdStatus(pending_child))? {
-            FileResponse::CwdStatus(status) => Ok(Ok(status)),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected cwd status response: {response:?}"),
-        }
-    }
-
-    /// Changes timestamps of the working directory itself.
-    ///
-    /// # Panics
-    /// Panics if the broker returns an unrelated response.
-    pub fn set_cwd_times(
-        &self,
-        pending_child: Option<ProcessId>,
-        user: FileUser,
-        times: &SetFileTimes,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::SetCwdTimes {
-            pending_child,
-            user,
-            times: *times,
-        })? {
-            FileResponse::SetTimes => Ok(Ok(())),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected cwd set-times response: {response:?}"),
         }
     }
 

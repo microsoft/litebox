@@ -4,7 +4,7 @@
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdFileOperation, FdKind, FdOperation, FdPeer,
-    FdRequest, FdResponse, GuestFd, VsockOperation,
+    FdRequest, FdResponse, FileTarget, GuestFd, VsockOperation,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
@@ -26,7 +26,7 @@ pub(super) fn handle<Memory: SharedMemory>(
     readiness: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<FdResponse> {
     if let FdOperation::File {
-        fd,
+        target: FileTarget::Fd(fd),
         operation: FdFileOperation::Chdir(user),
     } = request.operation
     {
@@ -117,7 +117,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                 target.cancel_fd_io(retry)?;
                 FdResponse::Done
             }
-            FdOperation::Stat(fd) => target.fd_stat(fd)?,
+            FdOperation::Stat(file) => litebox_broker_core::fs::stat(target, file)?,
             FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
             FdOperation::SetStatus { fd, mask, flags } => {
                 target.fd_status(fd, Some((mask, flags)))?
@@ -126,19 +126,27 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::TimerSet { fd, setting } => target.fd_timer(fd, Some(setting))?,
             FdOperation::Poll(fd) => target.fd_poll(fd)?,
             FdOperation::File {
-                fd,
+                target: FileTarget::Fd(fd),
                 operation: FdFileOperation::MapShared { end, write },
             } => FdResponse::FileFailed(
                 litebox_broker_core::fs::fd_map_shared(target, fd, end, write)?
                     .err()
                     .unwrap_or(FileError::NoSuchDevice),
             ),
-            FdOperation::File { fd, operation } => {
+            FdOperation::File {
+                target: file,
+                operation,
+            } => {
                 if let FdFileOperation::Directory { buffer, .. } = operation {
                     let mut output = super::shared_buffer(buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-                    litebox_broker_core::fs::fd_operation(target, fd, operation, Some(&mut output))?
+                    litebox_broker_core::fs::fd_operation(
+                        target,
+                        file,
+                        operation,
+                        Some(&mut output),
+                    )?
                 } else {
-                    litebox_broker_core::fs::fd_operation(target, fd, operation, None)?
+                    litebox_broker_core::fs::fd_operation(target, file, operation, None)?
                 }
             }
             FdOperation::Terminal { file, operation } => target.fd_terminal(file, operation)?,

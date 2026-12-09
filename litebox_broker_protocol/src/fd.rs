@@ -180,6 +180,19 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// An object the selected process holds, which file operations act on without walking a path.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FileTarget {
+        /// A descriptor in the selected table.
+        Fd(GuestFd),
+        /// The selected process's working directory, or `/` if it has not set one. It acts as a
+        /// path-only directory descriptor, and accepts only [`FdOperation::Stat`],
+        /// [`FdFileOperation::SetTimes`], and [`FdFileOperation::Chown`].
+        Cwd,
+    }
+}
+
+wire_enum! {
     /// Starts a wait by descriptor number or resumes it on the retained pidfd.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PidfdWaitTarget {
@@ -226,13 +239,13 @@ wire_enum! {
         /// On a file read, `more` means a previous window already succeeded; do not wait.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
         CancelIo(u64),
-        Stat(GuestFd),
+        Stat(FileTarget),
         GetStatus(GuestFd),
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
         Poll(GuestFd),
-        File { fd: GuestFd, operation: FdFileOperation },
+        File { target: FileTarget, operation: FdFileOperation },
         Terminal { file: FdIoTarget, operation: TerminalOperation },
         SetIoctlCloexec { fd: GuestFd, cloexec: bool },
         PidfdSignal { fd: GuestFd, signal: u32 },

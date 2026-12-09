@@ -7,7 +7,7 @@ use alloc::{string::String, sync::Arc};
 use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
-use litebox_broker_protocol::fd::{FdFileOperation, FdResponse, GuestFd};
+use litebox_broker_protocol::fd::{FdFileOperation, FdResponse, FileTarget, GuestFd};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
     FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
@@ -1399,18 +1399,36 @@ pub fn seek(
     file.state.seek(offset, whence)
 }
 
-/// Performs an operation on the filesystem object installed at `fd`.
+/// Performs an operation on the filesystem object `target` names in `process`.
 pub fn fd_operation(
     process: &BrokerProcess,
-    fd: GuestFd,
+    target: FileTarget,
     operation: FdFileOperation,
     output: Option<&mut dyn ReadBuffer>,
 ) -> Result<FdResponse> {
-    let expected = match operation {
-        FdFileOperation::Lock { handle, .. } | FdFileOperation::Seek { handle, .. } => Some(handle),
-        _ => None,
+    let (file, rights) = match target {
+        FileTarget::Fd(fd) => {
+            let expected = match operation {
+                FdFileOperation::Lock { handle, .. } | FdFileOperation::Seek { handle, .. } => {
+                    Some(handle)
+                }
+                _ => None,
+            };
+            process.fd_file_with_rights(fd, expected)?
+        }
+        FileTarget::Cwd => {
+            if !matches!(
+                operation,
+                FdFileOperation::SetTimes { .. } | FdFileOperation::Chown { .. }
+            ) {
+                return Err(BrokerError::InvalidArgument);
+            }
+            match cwd_or_root(process)? {
+                Ok(held) => (Some(held.file), held.rights),
+                Err(error) => return Ok(FdResponse::FileFailed(error)),
+            }
+        }
     };
-    let (file, rights) = process.fd_file_with_rights(fd, expected)?;
     let Some(file) = file else {
         return Ok(match operation {
             FdFileOperation::Lock { .. } | FdFileOperation::SetTimes { .. } => FdResponse::Done,
@@ -1691,55 +1709,39 @@ fn held_file_path(
     held.map(|held| held.file.state.handle_path(caller))
 }
 
-/// Reads status of the working directory itself (including a removed directory).
-pub fn cwd_status(
-    process: &BrokerProcess,
-    pending_child: Option<ProcessId>,
-) -> ServiceResult<FileStatus> {
-    process.require_object_rights(ObjectRights::WAIT)?;
-    let dir = with_cwd_process(process, pending_child, |target| {
-        target.fs_state.cwd.lock().clone()
-    })?;
-    let caller = Caller::new(process);
-    match dir {
-        Some(dir) => dir.file.state.handle_status(caller),
-        None => process.file_service()?.path_status(
-            None,
-            "/",
-            Context::new(FileUser::ROOT, caller),
-            true,
-        ),
+/// Reads the status of the object `target` names in `process`, including a removed working
+/// directory.
+pub fn stat(process: &BrokerProcess, target: FileTarget) -> Result<FdResponse> {
+    match target {
+        FileTarget::Fd(fd) => process.fd_stat(fd),
+        FileTarget::Cwd => {
+            process.require_object_rights(ObjectRights::WAIT)?;
+            Ok(match cwd_or_root(process)? {
+                Ok(held) => held
+                    .file
+                    .status(process)?
+                    .map_or_else(FdResponse::FileFailed, FdResponse::Stat),
+                Err(error) => FdResponse::FileFailed(error),
+            })
+        }
     }
 }
 
-/// Changes timestamps of the working directory itself.
-pub fn set_cwd_times(
-    process: &BrokerProcess,
-    pending_child: Option<ProcessId>,
-    user: FileUser,
-    times: &SetFileTimes,
-) -> ServiceResult<()> {
-    process.require_object_rights(ObjectRights::WRITE)?;
-    let dir = with_cwd_process(process, pending_child, |target| {
-        target.fs_state.cwd.lock().clone()
-    })?;
-    let dir = match dir {
-        Some(dir) => dir.file,
-        None => match open_without_reference(
-            process,
-            PathAnchor::None,
-            "/",
-            user,
-            FileAccessMode::ReadOnly,
-            FileOpenFlags::PATH | FileOpenFlags::DIRECTORY,
-            FileMode::empty(),
-        )? {
-            Ok((dir, _)) => dir,
-            Err(error) => return Ok(Err(error)),
-        },
-    };
-    dir.state
-        .set_times(Context::new(user, Caller::new(process)), times)
+/// Returns `process`'s working directory, or `/` if it has not set one.
+fn cwd_or_root(process: &BrokerProcess) -> ServiceResult<HeldFile> {
+    if let Some(held) = process.fs_state.cwd.lock().clone() {
+        return Ok(Ok(held));
+    }
+    Ok(open_held_without_reference(
+        process,
+        PathAnchor::None,
+        "/",
+        FileUser::ROOT,
+        FileAccessMode::ReadOnly,
+        FileOpenFlags::PATH | FileOpenFlags::DIRECTORY,
+        FileMode::empty(),
+    )?
+    .map(|(held, _)| held))
 }
 
 /// Returns the name of an open file; see
@@ -2467,7 +2469,7 @@ mod tests {
     use crate::test_support::TestBroker;
     use core::num::NonZeroU64;
     use litebox_broker_protocol::fd::FdKind;
-    use litebox_broker_protocol::fs::{FileNodeInfo, FileType};
+    use litebox_broker_protocol::fs::{FileNodeInfo, FileTimeUpdate, FileTimestamp, FileType};
 
     fn install_file(
         process: &BrokerProcess,
@@ -2558,7 +2560,7 @@ mod tests {
         let fd = install_file(&process, handle, &sink);
         let chmod = fd_operation(
             &process,
-            fd,
+            FileTarget::Fd(fd),
             FdFileOperation::Chmod {
                 user: FileUser::ROOT,
                 mode: FileMode::RUSR,
@@ -2656,6 +2658,68 @@ mod tests {
     #[test]
     fn authorized_process_may_chmod_a_read_only_reference() {
         check_descriptor_chmod_policy(ObjectRights::all(), true);
+    }
+
+    /// Reads the working directory's status as the broker host dispatches
+    /// `FdOperation::Stat(FileTarget::Cwd)`.
+    fn cwd_status(
+        process: &BrokerProcess,
+        pending_child: Option<ProcessId>,
+    ) -> Result<FileResult<FileStatus>> {
+        process.with_fd_target(pending_child, |target| {
+            Ok(match stat(target, FileTarget::Cwd)? {
+                FdResponse::Stat(status) => Ok(status),
+                FdResponse::FileFailed(error) => Err(error),
+                response => panic!("unexpected stat response: {response:?}"),
+            })
+        })
+    }
+
+    #[test]
+    fn cwd_target_accepts_only_metadata_operations() {
+        let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
+            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
+        ));
+        let (_broker, process, _root, _sink) = broker_with_root_anchor(resolver);
+        for operation in [
+            FdFileOperation::Chmod {
+                user: FileUser::ROOT,
+                mode: FileMode::RWXU,
+            },
+            FdFileOperation::Truncate(0),
+            FdFileOperation::Sync { data_only: false },
+            FdFileOperation::Chdir(FileUser::ROOT),
+            FdFileOperation::MapShared {
+                end: 0,
+                write: false,
+            },
+        ] {
+            assert_eq!(
+                fd_operation(&process, FileTarget::Cwd, operation, None),
+                Err(BrokerError::InvalidArgument)
+            );
+        }
+        let time = FileTimestamp {
+            seconds: 7,
+            nanoseconds: 0,
+        };
+        assert_eq!(
+            fd_operation(
+                &process,
+                FileTarget::Cwd,
+                FdFileOperation::SetTimes {
+                    user: FileUser::ROOT,
+                    times: SetFileTimes {
+                        access: FileTimeUpdate::Set(time),
+                        modify: FileTimeUpdate::Omit,
+                    },
+                },
+                None,
+            ),
+            Ok(FdResponse::Done)
+        );
+        let status = cwd_status(&process, None).unwrap().unwrap();
+        assert_eq!(status.times.unwrap().accessed, time);
     }
 
     #[test]

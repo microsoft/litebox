@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
-    FdResponse, GuestFd, PidfdWaitTarget, VsockOperation,
+    FdResponse, FileTarget, GuestFd, PidfdWaitTarget, VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -229,7 +229,8 @@ fn request_codec_round_trips_all_variants() {
         }),
         fd(FdOperation::CancelIo(u64::MAX)),
         fd(FdOperation::Poll(GuestFd(3))),
-        fd(FdOperation::Stat(GuestFd(3))),
+        fd(FdOperation::Stat(FileTarget::Fd(GuestFd(3)))),
+        fd(FdOperation::Stat(FileTarget::Cwd)),
         fd(FdOperation::GetStatus(GuestFd(3))),
         fd(FdOperation::SetStatus {
             fd: GuestFd(3),
@@ -371,15 +372,15 @@ fn request_codec_round_trips_all_variants() {
             whence: FileSeekWhence::RelativeToCurrentOffset,
         })),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::Truncate(4096)
         }),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::Sync { data_only: true }
         }),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::Seek {
                 handle,
                 offset: -19,
@@ -387,7 +388,7 @@ fn request_codec_round_trips_all_variants() {
             }
         }),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::Chown {
                 user: FileUser::ROOT,
                 owner: Some(5),
@@ -405,7 +406,7 @@ fn request_codec_round_trips_all_variants() {
             start: 19,
         })),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::Directory {
                 buffer: sequence(4, 256),
                 budget: DirectoryRecordBudget {
@@ -459,7 +460,7 @@ fn request_codec_round_trips_all_variants() {
             mode: FileMode::from_bits(0o755).unwrap(),
         })),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::Chmod {
                 user: FileUser { user: 2, group: 3 },
                 mode: FileMode::from_bits(0o640).unwrap(),
@@ -512,7 +513,7 @@ fn request_codec_round_trips_all_variants() {
             buffer: sequence(13, 256),
         })),
         fd(FdOperation::File {
-            fd: GuestFd(7),
+            target: FileTarget::Fd(GuestFd(7)),
             operation: FdFileOperation::MapShared {
                 end: 3 << 32 | 0x1000,
                 write: true
@@ -538,7 +539,7 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
-                fd: GuestFd(7),
+                target: FileTarget::Fd(GuestFd(7)),
                 operation: crate::fd::FdFileOperation::Chdir(FileUser::ROOT)
             },
         }),
@@ -546,13 +547,18 @@ fn request_codec_round_trips_all_variants() {
             pending_child: None,
             buffer: sequence(14, 256)
         }),
-        BrokerOperation::File(FileRequest::CwdStatus(Some(ProcessId(77)))),
-        BrokerOperation::File(FileRequest::SetCwdTimes {
-            pending_child: None,
-            user: FileUser::ROOT,
-            times: SetFileTimes {
-                access: FileTimeUpdate::Omit,
-                modify: FileTimeUpdate::Now
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(ProcessId(77)),
+            operation: FdOperation::Stat(FileTarget::Cwd),
+        }),
+        fd(FdOperation::File {
+            target: FileTarget::Cwd,
+            operation: FdFileOperation::SetTimes {
+                user: FileUser::ROOT,
+                times: SetFileTimes {
+                    access: FileTimeUpdate::Omit,
+                    modify: FileTimeUpdate::Now
+                },
             },
         }),
         BrokerOperation::File(FileRequest::SetPathTimes {
@@ -1089,7 +1095,7 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
             operation: BrokerOperation::Fd(FdRequest {
                 pending_child: None,
                 operation: FdOperation::File {
-                    fd: GuestFd(7),
+                    target: FileTarget::Fd(GuestFd(7)),
                     operation: FdFileOperation::Lock {
                         handle: ObjectHandle(13),
                         operation,
@@ -1122,7 +1128,7 @@ fn file_lock_wire_rejects_invalid_operations() {
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
-                fd: GuestFd(7),
+                target: FileTarget::Fd(GuestFd(7)),
                 operation: FdFileOperation::Lock {
                     handle: ObjectHandle(13),
                     operation: FileLockOperation::Shared,
@@ -1601,19 +1607,6 @@ fn response_codec_round_trips_all_variants() {
                 rdev: Some(NonZeroU64::MAX)
             },
             blksize: u64::MAX,
-            times: None,
-        })),
-        BrokerResult::File(FileResponse::CwdStatus(FileStatus {
-            file_type: FileType::Directory,
-            mode: FileMode::from_bits(0o755).unwrap(),
-            size: 4096,
-            owner: FileUser { user: 7, group: 9 },
-            node_info: FileNodeInfo {
-                dev: 3,
-                ino: 5,
-                rdev: None
-            },
-            blksize: 512,
             times: None,
         })),
         BrokerResult::File(FileResponse::SetTimes),
@@ -2429,7 +2422,7 @@ fn decode_rejects_malformed_fs_request_frames() {
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
-                fd: GuestFd(7),
+                target: FileTarget::Fd(GuestFd(7)),
                 operation: FdFileOperation::MapShared {
                     end: 4096,
                     write: false,

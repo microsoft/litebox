@@ -20,7 +20,8 @@ use litebox::{
 use litebox_broker_protocol::ProcessGroupId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse, GuestFd,
+    DupTarget, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse, FileTarget,
+    GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
@@ -689,7 +690,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if !flags.is_empty() {
                     return Err(Errno::EINVAL);
                 }
-                return self.set_fd_times(dirfd, &times);
+                return self.set_target_times(file_target(dirfd)?, &times);
             }
             Some(path) => path.to_cstring::<Platform>().ok_or(Errno::EFAULT)?,
         };
@@ -697,15 +698,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let path = match FsPath::new(dirfd, path)? {
             FsPath::Absolute { path } => LookupPath { dir: None, path },
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let user = self.fs_context().acting_user();
-                return Ok(self.global.litebox.set_cwd_times(
-                    self.pending_fd_child(),
-                    user,
-                    &times,
-                )?);
+                return self.set_target_times(FileTarget::Cwd, &times);
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                return self.set_fd_times(fd, &times);
+                return self.set_target_times(file_target(fd)?, &times);
             }
             FsPath::Cwd | FsPath::Fd(_) => return Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => Self::lookup_relative(fd, path),
@@ -719,11 +715,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         )?)
     }
 
-    fn set_fd_times(&self, fd: i32, times: &SetFileTimes) -> Result<(), Errno> {
+    fn set_target_times(&self, target: FileTarget, times: &SetFileTimes) -> Result<(), Errno> {
         let user = self.fs_context().acting_user();
         // XXX: the NULL-path form does not reject O_PATH fds (Linux: EBADF).
-        self.fd_file_done(
-            fd,
+        self.file_done(
+            target,
             FdFileOperation::SetTimes {
                 user,
                 times: *times,
@@ -820,20 +816,22 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })
     }
 
-    fn fd_file_operation(&self, fd: i32, operation: FdFileOperation) -> Result<FdResponse, Errno> {
-        self.fd_request(FdOperation::File {
-            fd: GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
-            operation,
-        })
-    }
-
     fn fd_file_done(
         &self,
         fd: i32,
         operation: FdFileOperation,
         errno: impl FnOnce(FileError) -> Errno,
     ) -> Result<(), Errno> {
-        match self.fd_file_operation(fd, operation)? {
+        self.file_done(file_target(fd)?, operation, errno)
+    }
+
+    fn file_done(
+        &self,
+        target: FileTarget,
+        operation: FdFileOperation,
+        errno: impl FnOnce(FileError) -> Errno,
+    ) -> Result<(), Errno> {
+        match self.fd_request(FdOperation::File { target, operation })? {
             FdResponse::Done => Ok(()),
             FdResponse::FileFailed(error) => Err(errno(error)),
             response => {
@@ -1252,6 +1250,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 }
 
+/// Names the descriptor `fd` as the target of a file operation.
+fn file_target(fd: i32) -> Result<FileTarget, Errno> {
+    GuestFd::try_from(fd)
+        .map(FileTarget::Fd)
+        .map_err(|_| Errno::EBADF)
+}
+
 fn chown_id(id: u32) -> Result<Option<u16>, Errno> {
     if id == u32::MAX {
         Ok(None)
@@ -1311,7 +1316,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         whence: SeekWhence,
     ) -> Result<usize, Errno> {
         match self.fd_request(FdOperation::File {
-            fd: info.number,
+            target: FileTarget::Fd(info.number),
             operation: FdFileOperation::Seek {
                 handle: info.handle,
                 offset: offset as i64,
@@ -1747,7 +1752,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.do_access(DirectoryAnchor::None, &path, mode, caller, follow_symlink)
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let status = self.global.litebox.cwd_status(self.pending_fd_child())?;
+                let status = self.broker_stat(FileTarget::Cwd)?;
                 Self::do_access_mode(status.mode, status.owner.into(), caller, &mode)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
@@ -1786,7 +1791,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     fn fd_stat(&self, fd: i32) -> Result<FileStatus, Errno> {
         let (file_type, mode, blksize) = match self.fd(fd)? {
             // XXX: Socket metadata is synthesized locally to avoid a broker round trip.
-            Fd::Broker(info) if info.kind != FdKind::Vsock => return self.broker_stat(info.number),
+            Fd::Broker(info) if info.kind != FdKind::Vsock => {
+                return self.broker_stat(FileTarget::Fd(info.number));
+            }
             Fd::Typed(AnyTypedFd::Epoll(_)) => {
                 (FileType::AnonymousInode, Mode::RUSR | Mode::WUSR, 4096)
             }
@@ -1809,8 +1816,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })
     }
 
-    pub(crate) fn broker_stat(&self, fd: GuestFd) -> Result<FileStatus, Errno> {
-        match self.fd_request(FdOperation::Stat(fd))? {
+    /// Reads the status of a broker descriptor or of the working directory.
+    pub(crate) fn broker_stat(&self, target: FileTarget) -> Result<FileStatus, Errno> {
+        match self.fd_request(FdOperation::Stat(target))? {
             FdResponse::Stat(status) => Ok(status),
             FdResponse::FileFailed(error) => Err(FileStatusError::from(error).into()),
             response => {
@@ -1885,7 +1893,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.do_path_stat(path.anchor(self), &path.path, follow_symlink)
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                T::try_from(self.global.litebox.cwd_status(self.pending_fd_child())?)
+                T::try_from(self.broker_stat(FileTarget::Cwd)?)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
                 T::try_from(self.fd_stat(fd)?)

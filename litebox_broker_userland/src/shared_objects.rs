@@ -12,7 +12,9 @@ use litebox_broker_core::fs::shared_storage::{
     HostHandle, SharedFileMemoryProvider, SharedFileObject,
 };
 use litebox_broker_host::RequestFailure;
-use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{
+    FdFileOperation, FdOperation, FdRequest, FdResponse, FileTarget,
+};
 use litebox_broker_protocol::fs::{FileError, MapFileResponse};
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, SegmentRequest, SegmentResponse,
@@ -86,7 +88,7 @@ pub fn handle_shared_object_request<Delivery: SharedObjectDelivery>(
             pending_child,
             operation:
                 FdOperation::File {
-                    fd,
+                    target: FileTarget::Fd(fd),
                     operation: FdFileOperation::MapShared { end, write },
                 },
         }) => Some(process.with_fd_target(pending_child, |target| {
