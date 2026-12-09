@@ -276,9 +276,7 @@ pub trait Backend: Send + Sync + Any {
 
     /// Flush the open object's modified state to stable storage.
     ///
-    /// With `data_only`, a backend may skip metadata not needed to read the data back. Storage
-    /// that is not persistent succeeds; objects that are not storage-backed (device and synthetic
-    /// files) return [`SyncError::NotSyncable`].
+    /// With `data_only`, a backend may skip metadata not needed to read the data back.
     fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError>;
 
     /// Describe seek behavior for an open file handle.
