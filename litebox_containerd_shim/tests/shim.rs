@@ -221,6 +221,8 @@ on_both_backends! {
     a_guest_service_that_does_not_answer_is_taken_for_dead,
     a_guest_service_that_does_not_answer_an_exec_is_taken_for_dead;
     privileged: with_mount_privilege_bind_and_overlay_mounts_are_read_then_unmounted,
+        with_mount_privilege_a_pod_outlives_its_sandbox,
+        with_mount_privilege_a_pod_s_application_container_runs_from_its_image,
         with_mount_privilege_binds_copy_files_and_serve_directories,
         with_mount_privilege_nested_binds_are_checked_as_served;
     as root: as_root_the_broker_joins_or_creates_the_container_s_network_namespace;
@@ -1068,6 +1070,131 @@ fn a_container_s_processes_see_only_its_root_file_system(backend: Backend) {
     shim.kill("", 9, false).unwrap();
     assert_eq!(shim.wait(""), 137);
     shim.finish(pid);
+}
+
+/// A CRI pod's application container runs in its sandbox's broker, from an image of its own root,
+/// which the VM's share serves with the mounts that need the privilege.
+fn with_mount_privilege_a_pod_s_application_container_runs_from_its_image(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let later = application(&shim, "d", &["guest", "read", "/bin", "/etc/later"]);
+    std::fs::write(later.join("rootfs/etc/later"), "later\n").unwrap();
+    let create = CreateTaskRequest {
+        id: "d".to_owned(),
+        bundle: later.to_str().unwrap().to_owned(),
+        stdout: format!("file://{}", shim.path("d.out")),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.create(deadline(), &create).unwrap().pid, pid);
+    // Unpacked, the image is gone.
+    let images = shim.state_dir().join("images");
+    assert_eq!(std::fs::read_dir(images).unwrap().count(), 0);
+    let start = StartRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.start(deadline(), &start).unwrap();
+    let wait = WaitRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
+    assert!(shim.output("d.out").ends_with("link=usr/bin\nlater\n"));
+    // The sandbox's root is its own.
+    assert_eq!(
+        shim.run("e1", &["guest", "read", "/bin", "/etc/later"]).0,
+        82
+    );
+    let delete = DeleteRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.delete(deadline(), &delete).unwrap();
+    assert!(!is_gone(pid));
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
+}
+
+const SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
+
+/// The bundle of the application container `id` of the pod whose sandbox is `shim`'s container:
+/// a copy of the sandbox's root, running `args`.
+fn application(shim: &Shim, id: &str, args: &[&str]) -> PathBuf {
+    let bundle = shim.dir.path().join(id);
+    std::fs::create_dir(&bundle).unwrap();
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(shim.bundle.join("rootfs"))
+        .arg(bundle.join("rootfs"))
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(shim.bundle.join("config.json")).unwrap()).unwrap();
+    spec["process"] = process(args);
+    std::fs::write(bundle.join("config.json"), spec.to_string()).unwrap();
+    bundle
+}
+
+/// A CRI pod goes on once containerd deletes its sandbox, whose pause exited, and its daemon ends
+/// with its last container, though its working directory, the sandbox's bundle, is gone.
+fn with_mount_privilege_a_pod_outlives_its_sandbox(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let bundle = application(&shim, "d", &["guest", "root", "wait"]);
+    let create = CreateTaskRequest {
+        id: "d".to_owned(),
+        bundle: bundle.to_str().unwrap().to_owned(),
+        ..Default::default()
+    };
+    shim.client.create(deadline(), &create).unwrap();
+    let start = StartRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.start(deadline(), &start).unwrap();
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.delete("").unwrap();
+    let state = StateRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    let running = shim.client.state(deadline(), &state).unwrap();
+    assert_eq!(running.status.enum_value().unwrap(), Status::RUNNING);
+    let kill = KillRequest {
+        id: "d".to_owned(),
+        signal: 9,
+        ..Default::default()
+    };
+    shim.client.kill(deadline(), &kill).unwrap();
+    let wait = WaitRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(
+        shim.client.wait(deadline(), &wait).unwrap().exit_status,
+        137
+    );
+    let delete = DeleteRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.delete(deadline(), &delete).unwrap();
+    assert!(is_gone(pid));
+    assert!(!shim.state_dir().exists());
+    std::fs::remove_dir_all(shim.dir.path().join("shim")).unwrap();
+    shim.shutdown();
+    wait_until("the daemon did not exit", || {
+        shim.daemon.try_wait().unwrap().is_some()
+    });
+    assert!(shim.daemon.wait().unwrap().success());
+    assert!(!shim.dir.path().join("shim.sock").exists());
 }
 
 /// As the convention of reloading a container with `kill -HUP 1` expects.

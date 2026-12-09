@@ -38,6 +38,18 @@ const PUBLISH_TCP: &str = "io.litebox.publish.tcp";
 /// The same for guest UDP ports, served while a guest socket is bound to them.
 const PUBLISH_UDP: &str = "io.litebox.publish.udp";
 
+/// The CRI pod whose containers share the daemon and broker of its sandbox, the pause container
+/// that holds the pod, whose ID it is.
+const SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
+
+/// The ID of the CRI pod of `spec`'s container, if any.
+pub fn sandbox_id(spec: &Spec) -> Option<&str> {
+    spec.annotations()
+        .as_ref()?
+        .get(SANDBOX_ID)
+        .map(String::as_str)
+}
+
 /// What the shim applies of a spec.
 #[derive(Debug)]
 pub struct Plan {
@@ -72,7 +84,7 @@ pub struct Plan {
 }
 
 /// The broker's network namespace, where it opens the guests' host sockets.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Network {
     /// The daemon's: the spec has no network namespace. A Windows container then has no network.
     Daemon,
@@ -379,30 +391,35 @@ fn published(annotations: &HashMap<String, String>) -> Result<Vec<Publish>> {
 #[cfg(target_os = "linux")]
 const DEFAULT_CPU_PERIOD: u64 = 100_000;
 
+/// A CRI pod's totals, which containerd gives its sandbox's spec: the VM runs the whole pod.
+#[cfg(target_os = "linux")]
+const SANDBOX_MEMORY: &str = "io.kubernetes.cri.sandbox-memory";
+#[cfg(target_os = "linux")]
+const SANDBOX_CPU_QUOTA: &str = "io.kubernetes.cri.sandbox-cpu-quota";
+#[cfg(target_os = "linux")]
+const SANDBOX_CPU_PERIOD: &str = "io.kubernetes.cri.sandbox-cpu-period";
+
+/// A CRI pod's totals if given, else the container's limits.
 #[cfg(target_os = "linux")]
 fn resources(spec: &Spec) -> Resources {
-    let Some(resources) = spec
+    let annotation = |key| spec.annotations().as_ref()?.get(key)?.parse::<i64>().ok();
+    let limits = spec
         .linux()
         .as_ref()
-        .and_then(|linux| linux.resources().as_ref())
-    else {
-        return Resources::default();
-    };
-    let memory = resources
-        .memory()
-        .as_ref()
-        .and_then(oci_spec::runtime::LinuxMemory::limit)
+        .and_then(|linux| linux.resources().as_ref());
+    let memory = annotation(SANDBOX_MEMORY)
+        .or_else(|| limits?.memory().as_ref()?.limit())
         .and_then(|limit| u64::try_from(limit).ok())
         .filter(|limit| *limit > 0);
-    let cpus = resources
-        .cpu()
-        .as_ref()
-        .and_then(|cpu| {
-            let quota = u64::try_from(cpu.quota()?).ok()?;
-            Some((quota, cpu.period().unwrap_or(DEFAULT_CPU_PERIOD)))
-        })
-        .filter(|(quota, period)| *quota > 0 && *period > 0)
-        .map(|(quota, period)| u32::try_from(quota.div_ceil(period)).unwrap_or(u32::MAX));
+    let cpu = limits.and_then(|limits| limits.cpu().as_ref());
+    let quota = annotation(SANDBOX_CPU_QUOTA).or_else(|| cpu?.quota());
+    let period = (annotation(SANDBOX_CPU_PERIOD).and_then(|period| u64::try_from(period).ok()))
+        .or_else(|| cpu?.period())
+        .unwrap_or(DEFAULT_CPU_PERIOD);
+    let cpus = quota
+        .and_then(|quota| u64::try_from(quota).ok())
+        .filter(|quota| *quota > 0 && period > 0)
+        .map(|quota| u32::try_from(quota.div_ceil(period)).unwrap_or(u32::MAX));
     Resources { memory, cpus }
 }
 
@@ -713,6 +730,24 @@ mod tests {
         ] {
             assert_eq!(resources(unlimited), Resources::default());
         }
+        // A CRI pod's totals, in its sandbox's annotations, for its sandbox's VM.
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.2.0",
+            "annotations": {
+                "io.kubernetes.cri.sandbox-memory": "3221225472",
+                "io.kubernetes.cri.sandbox-cpu-quota": "250000",
+                "io.kubernetes.cri.sandbox-cpu-period": "100000",
+            },
+            "linux": {"resources": {"memory": {"limit": 1 << 20}}},
+        }))
+        .unwrap();
+        let pod = Resources {
+            memory: Some(3 << 30),
+            cpus: Some(3),
+        };
+        assert_eq!(super::resources(&spec), pod);
+        spec.set_annotations(None);
+        assert_eq!(super::resources(&spec).memory, Some(1 << 20));
     }
 
     #[test]
