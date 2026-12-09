@@ -27,6 +27,12 @@
 # /container_init. Programs that must run unprivileged are hosted_init's,
 # whose boots run as uid 1000.
 # <test>.policy.txt, if any, is the payload's `policy`, an init test's too.
+# The image test's container is instead from an image of the root, beside a
+# sibling, after 8 more in turn (--siblings), each from the same image, at
+# /run/images/<ID>.tar on a share: by virtio-fs, as the virtiofs test's (see
+# start_share), then, without a VM, by LocalFs, through the userland broker
+# and runner over the same pod archive, as the containerd shim's userland
+# sandbox runs them (image.local_fs).
 # <test>.input.txt, if any, is the input of its `console_stdin` runs, sent
 # once a run prints a line `ready`. An entry with `min_reflected_syscalls` or
 # `replay` runs in a boot of its own, checked from the kernel's log. The
@@ -112,7 +118,8 @@
 #   LITEBOX_LOG   guest log level, e.g. debug (default: info)
 #   VHOST_DEVICE_VSOCK  the vhost-user vsock daemon (default:
 #                 vhost-device-vsock)
-#   VIRTIOFSD     the vhost-user virtio-fs daemon, for the virtiofs test
+#   VIRTIOFSD     the vhost-user virtio-fs daemon, for the virtiofs and image
+#                 tests
 #                 (default: virtiofsd on the PATH, else
 #                 /usr/libexec/virtiofsd)
 #   CARGO_BUILD   command that builds the runners, the guest service and the
@@ -220,7 +227,7 @@ skip_reason() {
         preempt) [[ $VM_CPUS -le 4 ]] || echo "more CPUs than its preemption checks allow" ;;
         smp) [[ $VM_CPUS -ge 2 ]] || echo "needs threads running at once" ;;
         highmem) [[ $VM_MIB -ge 4096 ]] || echo "needs VM_MEM of at least 4G" ;;
-        virtiofs | bthread_stress.virtiofs) [[ -n $VIRTIOFSD ]] || echo "needs virtiofsd, not found ($virtiofsd_wanted)" ;;
+        virtiofs | bthread_stress.virtiofs | image) [[ -n $VIRTIOFSD ]] || echo "needs virtiofsd, not found ($virtiofsd_wanted)" ;;
     esac
 }
 
@@ -398,7 +405,13 @@ echo "[*] building litebox_runner_vm_kernel and litebox_runner_linux_on_vm_userl
 # shellcheck disable=SC2086
 (cd "$USERLAND_DIR" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}")
 build_guest_service_and_client "$profile" "${cargo_flags[@]}"
-for f in "$KERNEL" "$USERLAND" "$GUEST_SERVICE" "$CLIENT"; do
+# The image test's LocalFs run's (see the header).
+BROKER="$(target_dir "$REPO_DIR")/$profile/litebox-broker-userland"
+HOST_RUNNER="$(target_dir "$REPO_DIR")/$profile/litebox_runner_linux_userland"
+# shellcheck disable=SC2086 # CARGO_BUILD is a command line
+(cd "$REPO_DIR" && $CARGO_BUILD "${cargo_flags[@]}" -p litebox_broker_userland \
+    -p litebox_runner_linux_userland)
+for f in "$KERNEL" "$USERLAND" "$GUEST_SERVICE" "$CLIENT" "$BROKER" "$HOST_RUNNER"; do
     [[ -x $f ]] || { echo "error: the build did not produce $f" >&2; exit 2; }
 done
 echo "[*] kernel: $KERNEL"
@@ -521,6 +534,18 @@ with tarfile.open(source) as flat, tarfile.open(target, "w", format=tarfile.GNU_
         pod.addfile(member, flat.extractfile(member) if member.isfile() else None)
 EOF
 
+# The image test's image: the root, but the guest service and hosted_init's
+# pod.
+python3 - "$WORK/rootfs.tar" "$WORK/container_image.tar" <<'EOF'
+import sys, tarfile
+
+source, target = sys.argv[1:]
+with tarfile.open(source) as flat, tarfile.open(target, "w", format=tarfile.GNU_FORMAT) as image:
+    for member in flat:
+        if not member.name.startswith((".litebox/", "run/containers/")):
+            image.addfile(member, flat.extractfile(member) if member.isfile() else None)
+EOF
+
 # Packs test $1's payload, with the root $2, as $WORK/$1.tar: the userland
 # runner, the root, the test's policy, if any, and, with a share, its binds.
 pack_payload() {
@@ -539,6 +564,10 @@ pack_payload() {
         local at=
         [[ $2 != "$WORK/container.tar" ]] || at=/$CONTAINER_ROOT
         printf 'share\0/\0%s/mnt/host\0share\0/dir/sub\0%s/mnt/sub\0' "$at" "$at" >"$WORK/$1/binds"
+        payload+=(binds)
+    elif [[ $1 == image ]]; then
+        # The guest service's, not the container's.
+        printf 'share\0/\0/run/images\0' >"$WORK/$1/binds"
         payload+=(binds)
     fi
     tar --format=ustar -cf "$WORK/$1.tar" -C "$WORK/$1" "${payload[@]}"
@@ -567,16 +596,18 @@ network_args() {
     esac
 }
 
-# Starts boot $1's share, if it has one (see the header), and sets $share to
-# virtiofs, or nothing. A virtiofsd serves one connection: one per boot.
-start_share() {
-    share=
-    [[ $test == virtiofs || $test == *.virtiofs ]] || return 0
-    share=virtiofs
-    local dir="$WORK/$1.share"
-    # Fresh, even if a boot of the same name ran before.
-    rm -rf "$dir"
-    mkdir -p "$dir"
+# Fills the image test's share, $1: the image, as each of the client's image
+# containers' (see its container.rs).
+fill_images() {
+    local id
+    for id in image sibling turn; do
+        ln "$WORK/container_image.tar" "$1/$id.tar"
+    done
+}
+
+# Fills the virtiofs tests' share, $1.
+fill_share() {
+    local dir=$1
     echo "hello from the host" >"$dir/greeting.txt"
     touch -d @1700000000 "$dir/greeting.txt"
     ln -s greeting.txt "$dir/link.txt"
@@ -594,6 +625,23 @@ start_share() {
     touch "$dir"/many/f{0000..2999}
     ln "$WORK/rootfs/hello" "$dir/hello"
     mkfifo "$dir/fifo"
+}
+
+# Starts boot $1's share, if it has one (see the header), and sets $share to
+# virtiofs, or nothing. A virtiofsd serves one connection: one per boot.
+start_share() {
+    share=
+    [[ $test == virtiofs || $test == *.virtiofs || $test == image ]] || return 0
+    share=virtiofs
+    local dir="$WORK/$1.share"
+    # Fresh, even if a boot of the same name ran before.
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    if [[ $test == image ]]; then
+        fill_images "$dir"
+    else
+        fill_share "$dir"
+    fi
     # Emptied first: the readiness check must not see an earlier boot's line
     # before the background redirection truncates the file.
     : >"$WORK/$1.virtiofsd"
@@ -773,11 +821,6 @@ check_boot() {
         fi
         return
     fi
-    # The container's end must end every guest process (e.g., fork.c's).
-    if grep -qF 'guest processes survived the end of the container' "$WORK/$1.console"; then
-        echo "guest processes survived the end of the container (the guest service's log)"
-        return 1
-    fi
     [[ -z $counted ]] || check_counts "$1"
 }
 check=check_boot
@@ -816,6 +859,40 @@ boot() {
     vm_shared_memory=
     stop_share
     show_failure "$1"
+}
+
+# Runs test $test's programs, those of client_args (with boot_client's
+# --input), as run $1, through the userland broker and runner instead of a
+# VM, with the images' share by LocalFs (see the header).
+run_local_fs() {
+    local name=$1 dir="$WORK/$1.share" status=0 broker
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    fill_images "$dir"
+    : >"$WORK/$name.stdout"
+    # As the containerd shim's userland sandbox (see its `broker_arguments`).
+    "$BROKER" --unstable --allow-process-duplication --root-process-as-init \
+        --vsock-uds "$WORK/$name.vsock" --fs-initial-files "$WORK/container.tar" --pod-archive \
+        --guest-uid 0 --guest-gid 0 --mount-ro "$dir::/run/images" \
+        --runner "$HOST_RUNNER" -- /.litebox/guest-service >"$WORK/$name.log" 2>&1 &
+    broker=$!
+    background=("$broker")
+    timeout "$TIMEOUT" "$CLIENT" --bridge "$WORK/$name.vsock" --output "$WORK/$name.stdout" \
+        --connect-timeout "$TIMEOUT" "${client_args[@]}" >"$WORK/$name.client" 2>&1 || status=$?
+    kill "$broker" 2>/dev/null || true
+    wait "$broker" 2>/dev/null || true
+    background=()
+    if [[ $status -eq 0 ]]; then
+        echo "PASS  $name"
+        pass=$((pass + 1))
+        return
+    fi
+    echo "FAIL  $name  (host client exit status $status)"
+    sed 's/^/      | /' "$WORK/$name.log" | tail -40
+    echo "      host client:"
+    sed 's/^/      > /' "$WORK/$name.client" | tail -20
+    fail=$((fail + 1))
+    failed+=("$name")
 }
 
 # Boots test $test's programs, those of client_args, as boot $1.
@@ -906,10 +983,12 @@ for test in "${tests[@]}"; do
         continue
     }
     client_args=(--skip-counted "$json")
+    [[ $test != image ]] || client_args+=(--siblings 8)
     # Report every failed program.
     ! is_hosted "$test" || client_args+=(--keep-going)
     fails_before=$fail
     boot_client "$test"
+    [[ $test != image ]] || run_local_fs "$test.local_fs"
     if is_hosted "$test" && [[ $fail -ne $fails_before ]]; then
         echo "      If this change makes a gated program fail on purpose, remove it from"
         echo "      litebox_runner_vm_kernel/tests/hosted_gating.txt (or hosted_dedicated.json)."

@@ -16,9 +16,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use litebox_guest_service_protocol::GUEST_SERVICE_PORT;
 use litebox_guest_service_protocol::guest_service::{
     CloseStdinRequest, CreateContainerRequest, Empty, ExecProcessRequest, ReadStreamRequest,
-    ReadStreamResponse, ReleaseProcessRequest, SignalProcessRequest, StartContainerRequest,
-    TtyWinResizeRequest, WaitProcessRequest, WaitProcessResponse, WriteStreamRequest,
-    WriteStreamResponse,
+    ReadStreamResponse, ReleaseProcessRequest, RemoveContainerRequest, SignalProcessRequest,
+    StartContainerRequest, TtyWinResizeRequest, WaitProcessRequest, WaitProcessResponse,
+    WriteStreamRequest, WriteStreamResponse,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::{GuestService, create_guest_service};
 use ttrpc::{Code, TtrpcContext};
@@ -100,6 +100,15 @@ impl GuestService for Fake {
         _ctx: &TtrpcContext,
         _request: StartContainerRequest,
     ) -> ttrpc::Result<Empty> {
+        Ok(Empty::new())
+    }
+
+    fn remove_container(
+        &self,
+        _ctx: &TtrpcContext,
+        _request: RemoveContainerRequest,
+    ) -> ttrpc::Result<Empty> {
+        self.processes.lock().unwrap().clear();
         Ok(Empty::new())
     }
 

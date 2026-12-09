@@ -34,9 +34,20 @@ pub fn container_root(id: &str) -> String {
     format!("/run/containers/{id}/rootfs")
 }
 
+/// Where the guest's file system holds the image of the container `id`, for a container without a
+/// root (see [`container_root`]): a tar archive of its root file system, which the guest service
+/// unpacks.
+#[must_use]
+pub fn container_image(id: &str) -> String {
+    format!("{IMAGES}/{id}.tar")
+}
+
+/// Where the guest's file system holds the containers' images (see [`container_image`]).
+pub const IMAGES: &str = "/run/images";
+
 /// A container ID that names a directory, on the host and in the guest, as a single path
 /// component: containerd's identifier grammar (ASCII letters and digits, joined by single `.`, `_`
-/// or `-`, at most 76 bytes), which containerd enforces before the shim sees an ID.
+/// or `-`, at most 76 bytes), which containerd enforces before the containerd shim sees an ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContainerId<'a>(&'a str);
 
