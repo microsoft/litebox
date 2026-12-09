@@ -526,6 +526,7 @@ jobs:
           tool: nextest@${{ env.NEXTEST_VERSION }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          shared-key: nightly-bare-metal
           save-if: ${{ github.event_name == 'push' }}
       - name: Restore custom out directories
         id: custom-out-cache
@@ -700,7 +701,8 @@ jobs:
           rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: nightly-bare-metal
+          save-if: false
       - run: ./.github/tools/github_actions_run_cargo clippy -Zjson-target-spec --all-features --target litebox_runner_snp/target.json --manifest-path=litebox_runner_snp/Cargo.toml -Zbuild-std=core,compiler_builtins,alloc
       - run: |
           ./.github/tools/github_actions_run_cargo build -Zjson-target-spec -Zbuild-std=core,compiler_builtins,alloc -Zbuild-std-features=compiler-builtins-mem --manifest-path=litebox_runner_snp/Cargo.toml --target litebox_runner_snp/target.json
