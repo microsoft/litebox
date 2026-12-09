@@ -127,9 +127,9 @@ fn setup(arguments: &Spec) -> Result<Option<(File, CString)>, Failure> {
     mount(None, "/", None, libc::MS_REC | libc::MS_PRIVATE).map_err(at(process::PRIVATE))?;
     let root = Path::new(&arguments.root);
     if let Some(image) = &arguments.image {
-        // TODO: on the userland broker, a tmpfs's files cannot be mapped shared, unlike the pod
-        // archive's (`Resolver::mount_in_mem` gives them no shared-memory provider): SQLite in WAL
-        // mode or LMDB fail in an image's root only.
+        // TODO: on the VM, a tmpfs's files cannot be mapped shared until the VM supports shared
+        // file mappings and its broker registers `ComposerBuilder::runtime_shared_memory`, as the
+        // userland broker does.
         mount(None, &arguments.root, Some("tmpfs"), 0).map_err(at(process::MOUNT))?;
         unpack(Path::new(image), root).map_err(at(process::UNPACK))?;
     }

@@ -29,7 +29,7 @@ use super::errors::{
 };
 use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::procfs::ProcFs;
-use super::shared_storage::SharedFile;
+use super::shared_storage::{SharedFile, SharedFileLimit, SharedFileMemoryProvider};
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
 use crate::readiness::ReadinessSource;
 use thiserror::Error;
@@ -60,7 +60,11 @@ struct MountResources {
     virtual_dir_allocator: InodeAllocator,
     runtime_mounts: AtomicUsize,
     devices: Option<DevicesFactory>,
+    shared_memory: Option<SharedMemory>,
 }
+
+/// What lets an `InMem`'s files be mapped shared (see `InMem::with_shared_memory`).
+type SharedMemory = (Arc<dyn SharedFileMemoryProvider>, Arc<SharedFileLimit>);
 
 type DevicesFactory = Box<dyn Fn(InodeAllocator) -> Box<dyn Backend> + Send + Sync>;
 
@@ -89,6 +93,7 @@ pub struct ComposerBuilder<Platform: RawSyncPrimitivesProvider> {
     mounts: Vec<(String, Box<dyn Backend>)>,
     allocators: InodeAllocators,
     devices: Option<DevicesFactory>,
+    shared_memory: Option<SharedMemory>,
     _sync: PhantomData<fn() -> Platform>,
 }
 
@@ -380,6 +385,12 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         Ok(dev.map_or(Ok(()), |make| self.mount_boxed("/dev", make)))
     }
 
+    /// What in-memory file systems that guests mount map their files shared with, if any (see
+    /// [`ComposerBuilder::runtime_shared_memory`]).
+    pub(super) fn runtime_shared_memory(&self) -> Option<SharedMemory> {
+        self.resources.shared_memory.clone()
+    }
+
     fn mount_boxed(
         &self,
         path: &str,
@@ -440,6 +451,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             // for now) would collide device IDs unless the outer `InodeAllocators` is threaded in.
             allocators: InodeAllocators::new(),
             devices: None,
+            shared_memory: None,
             _sync: PhantomData,
         }
     }
@@ -453,6 +465,18 @@ impl<Platform: RawSyncPrimitivesProvider> ComposerBuilder<Platform> {
         make: impl Fn(InodeAllocator) -> B + Send + Sync + 'static,
     ) -> Self {
         self.devices = Some(Box::new(move |allocator| Box::new(make(allocator))));
+        self
+    }
+
+    /// Lets in-memory file systems that guests mount (see `Resolver::mount_in_mem`) map their
+    /// files shared, as `InMem::with_shared_memory` does.
+    #[must_use]
+    pub fn runtime_shared_memory(
+        mut self,
+        provider: Arc<dyn SharedFileMemoryProvider>,
+        limit: Arc<SharedFileLimit>,
+    ) -> Self {
+        self.shared_memory = Some((provider, limit));
         self
     }
 
@@ -560,6 +584,7 @@ impl<Platform: RawSyncPrimitivesProvider> ComposerBuilder<Platform> {
                 virtual_dir_allocator,
                 runtime_mounts: AtomicUsize::new(0),
                 devices: self.devices,
+                shared_memory: self.shared_memory,
             }),
         })
     }

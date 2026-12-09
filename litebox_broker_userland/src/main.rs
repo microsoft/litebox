@@ -440,8 +440,11 @@ where
         )
     };
     let mut containers = Vec::new();
-    let mut builder = Composer::<Platform>::builder()
-        .runtime_devices(devices.clone())
+    let mut builder = Composer::<Platform>::builder().runtime_devices(devices.clone());
+    if let Some((provider, limit)) = &shared_memory {
+        builder = builder.runtime_shared_memory(Arc::clone(provider), Arc::clone(limit));
+    }
+    let mut builder = builder
         .mount_nestable("/", |allocators| {
             let upper = in_mem(
                 vec![

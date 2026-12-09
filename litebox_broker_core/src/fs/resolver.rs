@@ -318,9 +318,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             }
         }
         let composer = composer.ok_or(FileError::NotSupported)?;
+        let shared_memory = composer.runtime_shared_memory();
         composer
             .mount(&path.to_absolute(), |allocator| {
-                InMem::<Platform>::new_initialized(
+                let in_mem = InMem::<Platform>::new_initialized(
                     [(
                         "/",
                         InitialNode::Directory {
@@ -329,7 +330,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         },
                     )],
                     allocator,
-                )
+                );
+                match shared_memory {
+                    Some((provider, limit)) => in_mem.with_shared_memory(provider, limit),
+                    None => in_mem,
+                }
             })
             .map_err(|error| match error {
                 MountError::InvalidMountPath => FileError::InvalidPathname,
