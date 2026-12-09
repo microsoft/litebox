@@ -382,6 +382,15 @@ pub trait Backend: Send + Sync + Any {
         user: Option<u16>,
         group: Option<u16>,
     ) -> Result<(), ChownError>;
+
+    /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
+    /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
+    /// device and inode numbers. Only for backends that serve host directories; others fail with
+    /// [`OpenError::NotSupported`].
+    fn subtree(&self, dir: &DirHandle, read_only: bool) -> Result<Box<dyn Backend>, OpenError> {
+        let _ = (dir, read_only);
+        Err(OpenError::NotSupported)
+    }
 }
 
 /// Concrete handle types used by a backend.

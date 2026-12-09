@@ -525,6 +525,16 @@ mod private {
             Err(BrokerError::UnsupportedOperation)
         }
 
+        /// See `Resolver::bind_mount`.
+        fn bind_mount(
+            &self,
+            _source: &str,
+            _target: &str,
+            _context: Context<'_>,
+        ) -> ServiceResult<()> {
+            Err(BrokerError::UnsupportedOperation)
+        }
+
         /// See `Resolver::with_rerooted_view`.
         fn with_rerooted_view(
             &self,
@@ -798,6 +808,15 @@ where
             self,
             context.with_service(self),
             path,
+        ))
+    }
+
+    fn bind_mount(&self, source: &str, target: &str, context: Context<'_>) -> ServiceResult<()> {
+        Ok(Resolver::bind_mount(
+            self,
+            context.with_service(self),
+            source,
+            target,
         ))
     }
 
@@ -2053,6 +2072,31 @@ pub fn mount_in_mem(process: &BrokerProcess, path: &str, user: FileUser) -> Resu
     process
         .file_service()?
         .mount_in_mem(path, Context::new(user, Caller::new(process)))
+}
+
+/// Mounts the directory at the absolute path `source` on the directory at the absolute path
+/// `target`, as Linux's `mount(source, target, NULL, MS_BIND, NULL)`, if `source` is on a backend
+/// of host directories; see `Resolver::bind_mount`.
+///
+/// Fails with `NotOwner` unless `user` is root, `NotDirectory` unless both are directories,
+/// `NotSupported` if `source`'s backend has no subtrees, startup mounts lie below `source`, or
+/// `target` is a held directory, `Busy` if a mount is at or below `target`, and `NoSpace` if the
+/// runtime mount budget is spent.
+pub fn bind_mount(
+    process: &BrokerProcess,
+    source: &str,
+    target: &str,
+    user: FileUser,
+) -> Result<FileResult<()>> {
+    process.require_object_rights(ObjectRights::WRITE)?;
+    for path in [source, target] {
+        if let Err(error) = validate_path(PathAnchor::None, path) {
+            return Ok(Err(error));
+        }
+    }
+    process
+        .file_service()?
+        .bind_mount(source, target, Context::new(user, Caller::new(process)))
 }
 
 /// Moves the mount whose root the absolute path `source` names to the absolute path `target`, as

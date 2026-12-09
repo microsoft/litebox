@@ -42,10 +42,10 @@ pub use litebox_broker_protocol::fs::{
 };
 pub(crate) use service::{File, HeldFile, open_without_reference};
 pub use service::{
-    FileResult, FileService, UnsupportedFileService, chdir, chmod, chown, fchdir, fd_map_shared,
-    fd_operation, file_attribute_operation, getcwd, handle_path, handle_status, mkdir,
-    mount_in_mem, move_mount, open, path_status, read, read_directory, read_link, rename, rmdir,
-    seek, set_path_times, set_process_executable, set_times, stat, symlink, unlink, write,
+    FileResult, FileService, UnsupportedFileService, bind_mount, chdir, chmod, chown, fchdir,
+    fd_map_shared, fd_operation, file_attribute_operation, getcwd, handle_path, handle_status,
+    mkdir, mount_in_mem, move_mount, open, path_status, read, read_directory, read_link, rename,
+    rmdir, seek, set_path_times, set_process_executable, set_times, stat, symlink, unlink, write,
 };
 #[cfg(test)]
 pub(crate) use service::{handle_terminal, handle_terminal_access, terminal_control};

@@ -8,11 +8,11 @@ use crate::fd::{
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
     FileUser, HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
-    MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
-    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
+    ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetStatusFlagsRequest,
+    SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -159,8 +159,7 @@ impl BrokerOperation {
                 | FileRequest::Unlink(UnlinkFileRequest { path: buffer, .. })
                 | FileRequest::Rename(RenameFileRequest { paths: buffer, .. })
                 | FileRequest::Mkdir(MkdirFileRequest { path: buffer, .. })
-                | FileRequest::Mount(MountFileRequest { path: buffer, .. })
-                | FileRequest::MoveMount(MoveMountFileRequest { paths: buffer, .. })
+                | FileRequest::Mount(MountFileRequest { paths: buffer, .. })
                 | FileRequest::Chdir { path: buffer, .. }
                 | FileRequest::SetPathTimes { path: buffer, .. }
                 | FileRequest::GetCwd { buffer, .. }
@@ -949,7 +948,7 @@ wire_enum! {
         Symlink(SymlinkFileRequest),
         /// Rename a file or directory by path.
         Rename(RenameFileRequest),
-        /// Mount a fresh tmpfs at a directory path.
+        /// Mount at a directory path; see [`MountFileRequest`].
         Mount(MountFileRequest),
         /// Resolve and change a process's working directory.
         Chdir {
@@ -972,8 +971,6 @@ wire_enum! {
         /// Record the regular file a caller-owned handle opens as the file of the program image
         /// the caller runs.
         SetProcessExecutable(ObjectHandle),
-        /// Move a mount; see [`MoveMountFileRequest`].
-        MoveMount(MoveMountFileRequest),
         /// Change access and modification times by path.
         SetPathTimes {
             dir: PathAnchor,
@@ -1026,7 +1023,7 @@ wire_enum! {
         Rename,
         /// File operation failed with a guest-visible error.
         Failed(FileError),
-        /// Tmpfs mount completed.
+        /// Mount completed.
         Mount,
         /// Working directory changed.
         Chdir,
@@ -1034,8 +1031,6 @@ wire_enum! {
         GetCwd(FilePathResponse),
         /// Executable recorded.
         SetProcessExecutable,
-        /// Mount moved.
-        MoveMount,
     }
 }
 

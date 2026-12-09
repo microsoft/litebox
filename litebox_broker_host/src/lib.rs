@@ -34,10 +34,10 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
     HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
-    MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetTimesFileRequest,
-    SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    MountOperation, OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
+    ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
+    SeekFileRequest, SeekFileResponse, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
+    WriteFileRequest, WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -974,32 +974,32 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::Mount(MountFileRequest { path, user }) => {
-            let path = read_file_path(shared_buffers, path)?;
-            Ok(
-                match litebox_broker_core::fs::mount_in_mem(process, &path, user)
-                    .map_err(RequestFailure::from)?
-                {
-                    Ok(()) => FileResponse::Mount,
-                    Err(error) => FileResponse::Failed(error),
-                },
-            )
-        }
-        FileRequest::MoveMount(MoveMountFileRequest {
+        FileRequest::Mount(MountFileRequest {
             paths,
             source_path_length,
+            operation,
             user,
         }) => {
             let data = read_shared_buffer(shared_buffers, paths, SHARED_BUFFER_SLOT_SIZE)?;
             let (source, target) = split_file_paths(&data, source_path_length)?;
-            Ok(
-                match litebox_broker_core::fs::move_mount(process, source, target, user)
-                    .map_err(RequestFailure::from)?
-                {
-                    Ok(()) => FileResponse::MoveMount,
-                    Err(error) => FileResponse::Failed(error),
-                },
-            )
+            let result = match operation {
+                MountOperation::InMem if source.is_empty() => {
+                    litebox_broker_core::fs::mount_in_mem(process, target, user)
+                }
+                MountOperation::InMem => {
+                    return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
+                }
+                MountOperation::Bind => {
+                    litebox_broker_core::fs::bind_mount(process, source, target, user)
+                }
+                MountOperation::Move => {
+                    litebox_broker_core::fs::move_mount(process, source, target, user)
+                }
+            };
+            Ok(match result.map_err(RequestFailure::from)? {
+                Ok(()) => FileResponse::Mount,
+                Err(error) => FileResponse::Failed(error),
+            })
         }
         FileRequest::Symlink(SymlinkFileRequest {
             dir,

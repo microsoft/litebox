@@ -1150,7 +1150,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             .map_err(|_| Errno::EINVAL)
                     })
                     .transpose()?;
-                // Only a move uses the source, which must then be UTF-8.
+                // Only a bind or a move uses the source, which must then be UTF-8.
                 let source = source
                     .map(|source| source.to_cstring::<Platform>().ok_or(Errno::EFAULT))
                     .transpose()?

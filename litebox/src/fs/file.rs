@@ -12,7 +12,7 @@ use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdRes
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
-    MAX_FILE_TRANSFER_SIZE, PathAnchor, SetFileTimes,
+    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
@@ -407,33 +407,27 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             .map_err(MkdirError::from)
     }
 
-    /// Mount a fresh in-memory filesystem at an absolute directory path.
+    /// Mount at the absolute directory path `target`: a fresh in-memory filesystem, or the
+    /// absolute path `source`'s directory or mount (see [`MountOperation`]). `source` is empty for
+    /// the former.
     // TODO: take a `dir` anchor like the other path methods. Callers name a relative target from
     // their cwd's current path, so a concurrent rename of that directory can mount at a stale
     // location. Needs a protocol change, since the broker's mount table is name-based.
-    pub fn mount_in_mem(&self, context: &Context, path: &str) -> Result<(), FileError> {
-        let broker = self.broker_control().ok_or(FileError::Io)?;
-        // Validation only.
-        Self::path_anchor(&broker, DirectoryAnchor::None, path)?;
-        broker
-            .mount_in_mem(path, context.acting_user())
-            .map_err(|_| FileError::Io)?
-    }
-
-    /// Move a mount, as Linux's `mount(source, target, NULL, MS_MOVE, NULL)`, by absolute paths.
-    pub fn move_mount(
+    pub fn mount(
         &self,
         context: &Context,
+        operation: MountOperation,
         source: &str,
         target: &str,
     ) -> Result<(), FileError> {
         let broker = self.broker_control().ok_or(FileError::Io)?;
         // Validation only.
-        for path in [source, target] {
-            Self::path_anchor(&broker, DirectoryAnchor::None, path)?;
+        if operation != MountOperation::InMem {
+            Self::path_anchor(&broker, DirectoryAnchor::None, source)?;
         }
+        Self::path_anchor(&broker, DirectoryAnchor::None, target)?;
         broker
-            .move_mount(source, target, context.acting_user())
+            .mount(operation, source, target, context.acting_user())
             .map_err(|_| FileError::Io)?
     }
 

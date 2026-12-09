@@ -343,6 +343,72 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             })
     }
 
+    /// Mounts the directory at the absolute path `source` on the directory at the absolute path
+    /// `target`, as Linux's `mount(source, target, NULL, MS_BIND, NULL)`, if `source`'s backend
+    /// supports it (see [`super::backend::Backend::subtree`]). As on Linux, its files keep their
+    /// device and inode numbers. Unlike Linux, the bind is a backend of its own, so a mount made
+    /// inside it doesn't keep the directory it covers from being removed or renamed through
+    /// `source`.
+    pub fn bind_mount<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        source: &str,
+        target: &str,
+    ) -> Result<(), litebox_broker_protocol::fs::FileError> {
+        use super::service::{file_open_error, file_walk_error};
+        use litebox_broker_protocol::fs::FileError;
+
+        let composer = self.composer().ok_or(FileError::NotSupported)?;
+        let context = context.into();
+        if context.acting_user().user != UserInfo::ROOT.user {
+            return Err(FileError::NotOwner);
+        }
+        let _mount_lock = composer.mount_lock.lock();
+        let (source_path, walked) = self
+            .resolve_path(&context, None, source, true, false)
+            .map_err(file_walk_error)?;
+        if let Walked::Object(object) = &walked
+            && object.directory().is_none()
+        {
+            return Err(FileError::NotDirectory);
+        }
+        let ResolvedTarget::Dir(dir) = self
+            .resolve_target(&context, &source_path, walked)
+            .map_err(file_walk_error)?
+        else {
+            return Err(FileError::NotDirectory);
+        };
+        let dir = self
+            .backend
+            .open_dir(dir, OFlags::PATH)
+            .map_err(file_open_error)?;
+        let (target, walked) = self
+            .resolve_path(&context, None, target, true, false)
+            .map_err(file_walk_error)?;
+        match &walked {
+            Walked::Object(object) if object.directory().is_none() => {
+                return Err(FileError::NotDirectory);
+            }
+            Walked::Object(_) => return Err(FileError::NotSupported),
+            Walked::Value(_) if target.anchor.is_some() => return Err(FileError::NotSupported),
+            Walked::Value(_) => {}
+        }
+        let ResolvedTarget::Dir(_) = self
+            .resolve_target(&context, &target, walked)
+            .map_err(file_walk_error)?
+        else {
+            return Err(FileError::NotDirectory);
+        };
+        let backend = composer.bind_source(&dir).map_err(file_open_error)?;
+        composer
+            .mount_subtree(&target.to_absolute(), backend)
+            .map_err(|error| match error {
+                super::composer::MountError::InvalidMountPath => FileError::InvalidPathname,
+                super::composer::MountError::Busy => FileError::Busy,
+                super::composer::MountError::NoSpace => FileError::NoSpace,
+            })
+    }
+
     /// Calls `install` with a new view rooted at the mount whose root the absolute path `source`
     /// names (see [`Composer::rerooted_view`]) if the absolute path `target` names the root, with
     /// `/proc` and `/dev` mounted on its directories of those names (see
