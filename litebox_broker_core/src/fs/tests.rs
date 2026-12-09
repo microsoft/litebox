@@ -53,6 +53,137 @@ fn in_mem_fs() -> Resolver<TestPlatform, InMem<TestPlatform>> {
     Resolver::new(InMem::<TestPlatform>::new(InodeAllocators::new().next()))
 }
 
+fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
+    use super::errors::{ChownError, PathError};
+
+    const OTHER: UserInfo = UserInfo {
+        user: 1001,
+        group: 1000,
+    };
+    let owner = |entry: &super::resolver::ResolverEntry<B>| {
+        fs.handle_status(Caller::default(), entry).unwrap().owner
+    };
+    let path_owner = |path, follow| fs.file_status(ROOT, None, path, follow).unwrap().owner;
+
+    fs.chmod(ROOT, None, "/", Mode::SUPPORTED).unwrap();
+    let created = fs
+        .open(
+            USER,
+            None,
+            "/original",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    let read_only = fs
+        .open(USER, None, "/original", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let path_only = fs
+        .open(USER, None, "/original", OFlags::PATH, Mode::empty())
+        .unwrap();
+    // Ownership is checked as for path chown, and path-only descriptors are accepted.
+    assert!(matches!(
+        fs.chown_handle(OTHER, &read_only, Some(OTHER.user), None),
+        Err(ChownError::NotTheOwner)
+    ));
+    fs.chown_handle(USER, &path_only, Some(USER.user), Some(USER.group))
+        .unwrap();
+    fs.rename(USER, None, "/original", None, "/renamed")
+        .unwrap();
+    let replacement = fs
+        .open(
+            USER,
+            None,
+            "/original",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
+        .unwrap();
+    fs.chown_handle(ROOT, &read_only, Some(1234), Some(4321))
+        .unwrap();
+    assert_eq!(
+        owner(&created),
+        UserInfo {
+            user: 1234,
+            group: 4321
+        }
+    );
+    assert_eq!(owner(&replacement), USER);
+    fs.unlink(USER, None, "/renamed").unwrap();
+    fs.chown_handle(ROOT, &created, Some(77), None).unwrap();
+    assert_eq!(owner(&read_only).user, 77);
+
+    fs.mkdir(USER, None, "/directory", Mode::RWXU).unwrap();
+    let directory = fs
+        .open(USER, None, "/directory", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs.chown_handle(USER, &directory, None, Some(USER.group))
+        .unwrap();
+    fs.rename(USER, None, "/directory", None, "/moved").unwrap();
+    fs.rmdir(USER, None, "/moved").unwrap();
+    fs.chown_handle(ROOT, &directory, Some(55), None).unwrap();
+    assert_eq!(owner(&directory).user, 55);
+
+    // Without following, a final symlink, even a dangling one, is changed itself.
+    fs.symlink(USER, "missing", None, "/dangling").unwrap();
+    assert!(matches!(
+        fs.chown(ROOT, None, "/dangling", true, Some(9), None),
+        Err(ChownError::PathError(PathError::NoSuchFileOrDirectory))
+    ));
+    assert!(matches!(
+        fs.chown(OTHER, None, "/dangling", false, Some(OTHER.user), None),
+        Err(ChownError::NotTheOwner)
+    ));
+    fs.chown(ROOT, None, "/dangling", false, Some(9), Some(8))
+        .unwrap();
+    assert_eq!(
+        path_owner("/dangling", false),
+        UserInfo { user: 9, group: 8 }
+    );
+    fs.symlink(USER, "original", None, "/link").unwrap();
+    fs.chown(ROOT, None, "/link", false, Some(10), None)
+        .unwrap();
+    assert_eq!(path_owner("/link", false).user, 10);
+    assert_eq!(path_owner("/link", true), USER);
+    let link = fs
+        .open(
+            ROOT,
+            None,
+            "/link",
+            OFlags::PATH | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .unwrap();
+    fs.chown_handle(ROOT, &link, Some(11), None).unwrap();
+    assert_eq!(path_owner("/link", false).user, 11);
+    assert_eq!(path_owner("/link", true), USER);
+    fs.chown(ROOT, None, "/link", true, Some(12), None).unwrap();
+    assert_eq!(path_owner("/link", false).user, 11);
+    assert_eq!(path_owner("/link", true).user, 12);
+}
+
+#[test]
+fn in_mem_descriptor_chown() {
+    check_descriptor_chown(in_mem_fs());
+}
+
+#[test]
+fn composed_descriptor_chown() {
+    let backend = super::composer::Composer::<TestPlatform>::builder()
+        .mount("/", InMem::<TestPlatform>::new)
+        .build()
+        .unwrap();
+    check_descriptor_chown(Resolver::new(backend));
+}
+
+#[test]
+fn overlay_descriptor_chown() {
+    check_descriptor_chown(overlay_fs(
+        InMem::<TestPlatform>::new,
+        Cow::Borrowed(TEST_TAR_FILE),
+    ));
+}
+
 #[test]
 fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     use super::composer::Composer;
@@ -1663,19 +1794,26 @@ mod in_mem {
         drop(fd);
 
         // First chown to 1000:1000 as root (should succeed)
-        fs.chown(ROOT, None, path, Some(1000), Some(1000))
+        fs.chown(ROOT, None, path, true, Some(1000), Some(1000))
             .expect("Failed to chown as root");
 
-        // The owner may chown (should succeed)
-        fs.chown(USER, None, path, Some(123), Some(456))
+        // The owner may keep its user and pick its own group, but not give the file away or
+        // pick another group.
+        fs.chown(USER, None, path, true, Some(USER.user), Some(USER.group))
             .expect("Failed to chown as owner");
+        for (user, group) in [(Some(123), None), (None, Some(456))] {
+            assert!(matches!(
+                fs.chown(USER, None, path, true, user, group),
+                Err(ChownError::NotTheOwner)
+            ));
+        }
 
         // A different user may not chown (should fail)
         let other = UserInfo {
             user: 500,
             group: 500,
         };
-        match fs.chown(other, None, path, Some(789), Some(101)) {
+        match fs.chown(other, None, path, true, Some(789), Some(101)) {
             Err(ChownError::NotTheOwner) => {
                 // Expected behavior
             }
@@ -1684,7 +1822,7 @@ mod in_mem {
         }
 
         // Test chown on non-existent file (should fail)
-        match fs.chown(USER, None, "/nonexistent", Some(123), Some(456)) {
+        match fs.chown(USER, None, "/nonexistent", true, Some(123), Some(456)) {
             Err(ChownError::PathError(PathError::NoSuchFileOrDirectory)) => {
                 // Expected behavior
             }
@@ -1693,11 +1831,11 @@ mod in_mem {
         }
 
         // Test partial chown (change only user, leave group unchanged)
-        fs.chown(ROOT, None, path, Some(999), None)
+        fs.chown(ROOT, None, path, true, Some(999), None)
             .expect("Failed to chown user only");
 
         // Test partial chown (change only group, leave user unchanged)
-        fs.chown(ROOT, None, path, None, Some(888))
+        fs.chown(ROOT, None, path, true, None, Some(888))
             .expect("Failed to chown group only");
     }
 
@@ -3189,6 +3327,61 @@ mod overlay {
             .expect("Failed to handle stat");
         assert_eq!(stat.file_type, FileType::RegularFile);
         assert_eq!(stat.mode, Mode::from_bits(0o644).unwrap());
+    }
+
+    #[test]
+    fn descriptor_chown_copies_lower_objects_up() {
+        let fs = overlay_fs(upper([]));
+        let file = fs
+            .open(USER, None, "bar/baz", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        let other = fs
+            .open(USER, None, "bar/baz", OFlags::PATH, Mode::empty())
+            .unwrap();
+        fs.chown_handle(super::ROOT, &file, Some(5), Some(6))
+            .unwrap();
+        assert_eq!(
+            fs.handle_status(Caller::default(), &other).unwrap().owner,
+            UserInfo { user: 5, group: 6 }
+        );
+        let dir = fs
+            .open(USER, None, "bar", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        fs.chown_handle(super::ROOT, &dir, Some(7), None).unwrap();
+        assert_eq!(
+            fs.handle_status(Caller::default(), &dir)
+                .unwrap()
+                .owner
+                .user,
+            7
+        );
+        // The copied-up directory is the one its name now reaches.
+        fs.chown_handle(super::ROOT, &dir, Some(8), None).unwrap();
+        assert_eq!(
+            fs.file_status(super::ROOT, None, "bar", true)
+                .unwrap()
+                .owner
+                .user,
+            8
+        );
+        fs.chmod(super::ROOT, None, "bar", ALL_PERMS).unwrap();
+        fs.unlink(super::ROOT, None, "bar/baz").unwrap();
+        fs.rmdir(super::ROOT, None, "bar").unwrap();
+        assert_eq!(
+            fs.handle_status(Caller::default(), &dir)
+                .unwrap()
+                .owner
+                .user,
+            8
+        );
+        fs.chown_handle(super::ROOT, &dir, Some(9), None).unwrap();
+        assert_eq!(
+            fs.handle_status(Caller::default(), &dir)
+                .unwrap()
+                .owner
+                .user,
+            9
+        );
     }
 
     /// Changing an open lower file's mode copies it up, as changing it by name does, rather than

@@ -1173,20 +1173,11 @@ where
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let node = Self::target_node(target);
-        let mut attr = client::SetAttr::default();
-        if let Some(user) = user {
-            attr.valid |= abi::fattr::UID;
-            attr.uid = user;
-        }
-        if let Some(group) = group {
-            attr.valid |= abi::fattr::GID;
-            attr.gid = group;
-        }
+        let attr = owner_attr(user, group);
         if attr.valid == 0 {
             return Ok(());
         }
-        self.setattr(&node, attr)?;
+        self.setattr(&Self::target_node(target), attr)?;
         Ok(())
     }
 
@@ -1202,6 +1193,32 @@ where
             alloc::boxed::Box::new(fuse)
         })
     }
+
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<bool, ChownError> {
+        let attr = owner_attr(user, group);
+        if attr.valid != 0 {
+            self.setattr_handle(h, attr)?;
+        }
+        Ok(true)
+    }
+}
+
+fn owner_attr(user: Option<u32>, group: Option<u32>) -> client::SetAttr {
+    let mut attr = client::SetAttr::default();
+    if let Some(user) = user {
+        attr.valid |= abi::fattr::UID;
+        attr.uid = user;
+    }
+    if let Some(group) = group {
+        attr.valid |= abi::fattr::GID;
+        attr.gid = group;
+    }
+    attr
 }
 
 /// Transfers `len` bytes in `step(done, count)`s of at most `max` bytes, until one transfers less.

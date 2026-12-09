@@ -395,6 +395,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         dir: PathAnchor,
         path: &str,
         acting_user: FileUser,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
@@ -1334,12 +1335,21 @@ where
         dir: PathAnchor,
         path: &str,
         acting_user: FileUser,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| {
-            local.chown_file(lease.sequence(), dir, path, acting_user, user, group)
+            local.chown_file(
+                lease.sequence(),
+                dir,
+                path,
+                acting_user,
+                follow_symlinks,
+                user,
+                group,
+            )
         })
     }
 

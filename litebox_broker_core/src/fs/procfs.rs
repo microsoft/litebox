@@ -720,4 +720,13 @@ impl Backend for ProcFs {
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
+
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+    ) -> Result<bool, ChownError> {
+        Err(ChownError::ReadOnlyFileSystem)
+    }
 }

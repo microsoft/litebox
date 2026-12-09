@@ -902,6 +902,18 @@ where
             .setattr(&fid.fid, fcall::SetattrMask::MODE, stat)?)
     }
 
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+    ) -> Result<bool, ChownError> {
+        // Fails closed rather than walking by name, which could reach a different object; this
+        // drops descriptor chown that worked by name before. TODO: enable this only for servers
+        // guaranteeing object-bound Tsetattr; diod uses a path.
+        Err(ChownError::NotSupported)
+    }
+
     fn chown(
         &self,
         h: ResolvedTarget<'_>,

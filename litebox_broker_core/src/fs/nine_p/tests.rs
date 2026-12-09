@@ -279,7 +279,7 @@ fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
         Err(ChmodError::NotTheOwner)
     ));
     assert!(matches!(
-        fs.chown(user, None, "/private-file", Some(user.user), None),
+        fs.chown(user, None, "/private-file", true, Some(user.user), None),
         Err(ChownError::NotTheOwner)
     ));
     let fd = fs
@@ -1203,6 +1203,7 @@ fn test_nine_p_chown() {
         USER,
         None,
         "/chown_test.txt",
+        true,
         Some(status_before.owner.user),
         Some(status_before.owner.group),
     )

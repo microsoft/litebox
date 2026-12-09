@@ -2210,17 +2210,47 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             })?
     }
 
+    /// Changes an upper object in place.
+    /// An object still in a lower layer must be copied up first, which needs its name.
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<bool, ChownError> {
+        match h {
+            HandleRef::File(handle) => {
+                self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
+                    if layer.is_some() {
+                        return Ok(false);
+                    }
+                    backend.try_chown_handle(HandleRef::File(handle), user, group)
+                })
+            }
+            HandleRef::Dir(handle) => {
+                let locked = self.namespace.lock();
+                let layers = {
+                    let mut directory = handle.get_typed::<Self>().directory.lock();
+                    self.refresh_directory(&locked, &mut directory)
+                        .map_err(|_| ChownError::Io)?;
+                    directory.layers.clone()
+                };
+                let (layer, _, handle) = self.owning_dir(&layers).ok_or(ChownError::Io)?;
+                if layer.is_some() {
+                    return Ok(false);
+                }
+                self.upper
+                    .try_chown_handle(HandleRef::Dir(handle), user, group)
+            }
+        }
+    }
+
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        if let ResolvedTarget::File(file) = &h
-            && file.file_type() == FileType::SymbolicLink
-        {
-            return Err(ChownError::IsSymlink);
-        }
         self.with_upper(h, |target| self.upper.chown(target, user, group))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChownError::PathError(error),
