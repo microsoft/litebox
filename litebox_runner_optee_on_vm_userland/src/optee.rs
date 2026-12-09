@@ -610,7 +610,7 @@ impl Runner {
     fn load(&mut self) -> Result<Box<LoadedProgram<Platform>>, TeeResult> {
         let program = Box::new(
             self.shim
-                .load_ldelf(self.ldelf, self.ta_uuid)
+                .load_ldelf(self.ldelf, self.ta_uuid, None)
                 .map_err(|e| {
                     litebox_util_log::error!(error:? = e; "failed to load ldelf");
                     TeeResult::GenericError
