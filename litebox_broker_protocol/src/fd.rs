@@ -11,7 +11,7 @@ use crate::fs::{
     FileStatus, FileStatusFlags, FileUser, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
     SetFileTimes,
 };
-use crate::process::OpenProcessHandleRequest;
+use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest};
 use crate::readiness::ReadinessFlags;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
@@ -150,6 +150,15 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Starts a wait by descriptor number or resumes it on the retained pidfd.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PidfdWaitTarget {
+        Number(GuestFd),
+        Retry(u64),
+    }
+}
+
+wire_enum! {
     /// Operations specific to open filesystem objects.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdFileOperation {
@@ -195,6 +204,13 @@ wire_enum! {
         File { fd: GuestFd, operation: FdFileOperation },
         Terminal { file: FdIoTarget, operation: TerminalOperation },
         SetIoctlCloexec { fd: GuestFd, cloexec: bool },
+        PidfdSignal { fd: GuestFd, signal: u32 },
+        /// Collect an exited child, or retain its pidfd in a `WouldBlock` reply for a blocking
+        /// wait. If the child is still live, `nohang` returns `Done` and a nonblocking pidfd
+        /// without `nohang` fails with `NonBlockingWouldBlock`.
+        PidfdWait { target: PidfdWaitTarget, nohang: bool },
+        /// Select no namespaces to check that the source still has joinable namespaces.
+        PidfdJoin { fd: GuestFd, children_pid_namespace: bool, mount_view: bool },
     }
 }
 
@@ -224,6 +240,8 @@ wire_enum! {
         Installed { revision: u64, first: FdInfo, second: Option<FdInfo>, peer: Option<FdPeer> },
         Changed(u64),
         Cloexec(bool),
+        /// The process (or, for `PidfdWait`, a matching child) is missing. Only creation can
+        /// report that the requested ID belongs to a thread rather than a process.
         PidfdMissing { thread: bool },
         Listed { revision: u64, entries: u32 },
         RolledBack { revision: u64, first: bool, second: bool },
@@ -243,5 +261,7 @@ wire_enum! {
         Directory(ReadDirectoryResponse),
         Mapping(MapFileResponse),
         Terminal(TerminalResponse),
+        ChildExit(ChildExit),
+        JoinedNamespaces(JoinedNamespaces),
     }
 }

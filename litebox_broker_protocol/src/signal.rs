@@ -38,13 +38,6 @@ wire_enum! {
         /// Every process in the caller's PID namespace except the caller itself
         /// and the namespace's first process.
         All,
-        /// The process a process handle of the caller refers to (see
-        /// [`ProcessRequest::OpenProcessHandle`](crate::message::ProcessRequest::OpenProcessHandle)).
-        ///
-        /// The broker returns `PeerClosed` if the process was released or left the
-        /// broker, and `UnknownObject` if the caller's PID namespace doesn't see
-        /// it.
-        ProcessHandle(ObjectHandle),
     }
 }
 

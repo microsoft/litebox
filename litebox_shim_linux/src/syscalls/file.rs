@@ -42,7 +42,6 @@ use super::{
     epoll::EpollFd,
     fd_cache::{Fd, fd_errno},
     inet::InetSocketFd,
-    pidfd::PidfdFd,
     process::RestartBlock,
     unix::UnixSocketFd,
     vsock::VsockSocketFd,
@@ -215,7 +214,6 @@ pub(crate) enum AnyTypedFd<Platform: ShimPlatform> {
     Epoll(Arc<EpollFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
     Vsock(Arc<VsockSocketFd<Platform>>),
-    Pidfd(Arc<PidfdFd<Platform>>),
 }
 
 impl<Platform: ShimPlatform> Clone for AnyTypedFd<Platform> {
@@ -225,7 +223,6 @@ impl<Platform: ShimPlatform> Clone for AnyTypedFd<Platform> {
             Self::Epoll(fd) => Self::Epoll(fd.clone()),
             Self::Unix(fd) => Self::Unix(fd.clone()),
             Self::Vsock(fd) => Self::Vsock(fd.clone()),
-            Self::Pidfd(fd) => Self::Pidfd(fd.clone()),
         }
     }
 }
@@ -238,7 +235,6 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
             Self::Epoll(_) => "epoll",
             Self::Unix(_) => "unix",
             Self::Vsock(_) => "vsock",
-            Self::Pidfd(_) => "pidfd",
         }
     }
 
@@ -249,14 +245,12 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
         epoll: impl FnOnce(&EpollFd<Platform>) -> R,
         unix: impl FnOnce(&UnixSocketFd<Platform>) -> R,
         vsock: impl FnOnce(&VsockSocketFd<Platform>) -> R,
-        pidfd: impl FnOnce(&PidfdFd<Platform>) -> R,
     ) -> R {
         match self {
             Self::Inet(fd) => inet(fd),
             Self::Epoll(fd) => epoll(fd),
             Self::Unix(fd) => unix(fd),
             Self::Vsock(fd) => vsock(fd),
-            Self::Pidfd(fd) => pidfd(fd),
         }
     }
 }
@@ -968,6 +962,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if info.kind != FdKind::File {
                     espipe_for_non_seekable_offset(offset)?;
                 }
+                if info.kind == FdKind::Pidfd {
+                    return Err(Errno::EINVAL);
+                }
                 self.read_broker_fd(*info, buf, offset)
             }
         }
@@ -1042,10 +1039,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     )
                 })
             },
-            |_fd| {
-                espipe_for_non_seekable_offset(offset)?;
-                Err(Errno::EINVAL)
-            },
         );
         // For datagrams, the returned size represents the actual size of the message,
         // which may be larger than the buffer size.
@@ -1080,6 +1073,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 let len = match info.kind {
                     FdKind::PipeRead => return Err(Errno::EBADF),
+                    FdKind::Pidfd => return Err(Errno::EINVAL),
                     FdKind::File | FdKind::PipeWrite => buf.len(),
                     FdKind::Event if buf.len() >= size_of::<u64>() => size_of::<u64>(),
                     FdKind::Event | FdKind::Timer => 0,
@@ -1158,10 +1152,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         false,
                     )
                 })
-            },
-            |_fd| {
-                espipe_for_non_seekable_offset(offset)?;
-                Err(Errno::EINVAL)
             },
         );
         self.send_sigpipe_on_epipe(
@@ -1524,11 +1514,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(())
     }
 
-    /// Resolve a userland fd number into the subsystem that owns it.
-    pub(crate) fn typed_fd(&self, fd: i32) -> Result<AnyTypedFd<Platform>, Errno> {
-        self.files.borrow().typed_fd(fd)
-    }
-
     /// Handle syscall `preadv`
     pub(crate) fn sys_preadv(
         &self,
@@ -1805,7 +1790,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     fn fd_stat(&self, fd: i32) -> Result<FileStatus, Errno> {
         let (file_type, mode, blksize) = match self.fd(fd)? {
             Fd::Broker(info) => return self.broker_stat(info.number),
-            Fd::Typed(AnyTypedFd::Epoll(_) | AnyTypedFd::Pidfd(_)) => {
+            Fd::Typed(AnyTypedFd::Epoll(_)) => {
                 (FileType::AnonymousInode, Mode::RUSR | Mode::WUSR, 4096)
             }
             Fd::Typed(_) => (FileType::Socket, Mode::RWXU | Mode::RWXG | Mode::RWXO, 4096),
@@ -2090,10 +2075,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         self.global
                             .with_vsock_socket(fd, super::vsock::VsockSocket::get_status_flags)
                     },
-                    |fd| {
-                        self.global
-                            .with_pidfd(fd, super::pidfd::PidFile::get_status_flags)
-                    },
                 )?
                 .bits()),
             FcntlArg::SETFL(flags) => {
@@ -2129,13 +2110,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         self.global.with_vsock_socket(fd, |socket| {
                             socket.set_status_flags(setfl_mask, flags)
                         })
-                    },
-                    |fd| {
-                        if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
-                            log_unsupported!("unsupported flags");
-                        }
-                        self.global
-                            .with_pidfd(fd, |file| file.set_status_flags(setfl_mask, flags))
                     },
                 )?;
                 Ok(0)
@@ -2504,10 +2478,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         self.global.with_vsock_socket(fd, |socket| {
                             socket.set_status_flags(OFlags::NONBLOCK, flags)
                         })
-                    },
-                    |fd| {
-                        self.global
-                            .with_pidfd(fd, |file| file.set_status_flags(OFlags::NONBLOCK, flags))
                     },
                 )?;
                 Ok(0)

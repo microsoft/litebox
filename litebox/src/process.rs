@@ -9,11 +9,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::GuestFd;
-use litebox_broker_protocol::fs::{FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
-    ProcessExitStatus, ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, ProcessExitStatus, ProcessIdentity,
+    ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
@@ -28,7 +27,6 @@ use crate::broker::{
 };
 use crate::event::{Events, IOPollable, observer::Observer, polling::Pollee};
 use crate::fs::File;
-use crate::fs::errors::StatusFlagsError;
 use crate::sync::RawSyncPrimitivesProvider;
 
 /// Error returned by the broker-backed process service.
@@ -67,22 +65,9 @@ pub enum ProcessError {
     /// The target process group is in another session than this process.
     #[error("process group is in another session")]
     NotInSession,
-    /// The namespace is out of this process's reach.
-    #[error("namespace is out of reach")]
-    InvalidNamespace,
-    /// The process handle was closed while in use.
-    #[error("process handle is closed")]
+    /// The object handle was closed while in use.
+    #[error("object handle is closed")]
     HandleClosed,
-}
-
-/// Which namespaces of another process to join (see
-/// [`LiteBox::join_namespaces`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NamespacesToJoin {
-    /// Its PID namespace, for this process's later children.
-    pub children_pid_namespace: bool,
-    /// Its mount view, whose root becomes this process's working directory.
-    pub mount_view: bool,
 }
 
 impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
@@ -131,38 +116,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         Ok(broker.create_namespaces(request)?)
     }
 
-    /// Makes this process join the `namespaces` of `source`, all of them or
-    /// none.
-    ///
-    /// # Errors
-    ///
-    /// [`ProcessError::NoSuchProcess`] if `source` has no namespaces to join,
-    /// [`ProcessError::HandleClosed`] if its handle was closed meanwhile, and
-    /// [`ProcessError::InvalidNamespace`] if a namespace is out of reach or
-    /// `source` isn't a process of this `LiteBox`.
-    pub fn join_namespaces(
-        &self,
-        source: &Process<Platform>,
-        namespaces: NamespacesToJoin,
-    ) -> Result<JoinedNamespaces, ProcessError> {
-        let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        // Handles are scoped to their broker connection.
-        if !Arc::ptr_eq(&broker, &source.broker) {
-            return Err(ProcessError::InvalidNamespace);
-        }
-        let NamespacesToJoin {
-            children_pid_namespace,
-            mount_view,
-        } = namespaces;
-        broker
-            .join_namespaces(JoinNamespacesRequest {
-                source: source.handle(),
-                children_pid_namespace,
-                mount_view,
-            })
-            .map_err(join_error)
-    }
-
     /// Reports this process's final termination status, which its parent
     /// collects once this process's runner exits.
     pub fn report_exit_status(&self, exit_status: ProcessExitStatus) -> Result<(), ProcessError> {
@@ -198,8 +151,7 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// Returns `None` if every matching child is live, and
     /// [`ProcessError::NoSuchProcess`] if no child matches. Each child that
     /// terminates, or leaves without terminating, such as a child whose
-    /// startup failed, is also reported through [`Signals`]. An opened child's
-    /// exit is collected with [`Process::collect_exit`].
+    /// startup failed, is also reported through [`Signals`].
     pub fn collect_child_exit(
         &self,
         selector: ChildSelector,
@@ -320,11 +272,10 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     ///
     /// Each target process takes the signal through [`Signals`]. A signal
     /// already pending for a target is not sent again. Returns
-    /// [`ProcessError::NoSuchProcess`] if no process or thread is targeted. An
-    /// opened process is signalled with [`Process::send_signal`].
+    /// [`ProcessError::NoSuchProcess`] if no process or thread is targeted.
     pub fn send_signal(&self, target: SignalTarget, signal: u32) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        broker.send_signal(target, signal).map_err(signal_error)
+        broker.send_signal(target, signal).map_err(no_such_process)
     }
 
     /// Moves process `process_id`, which is this process or one of its
@@ -427,34 +378,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         let handle = broker.open_signals()?;
         Ok(Signals::new(self, broker, handle))
-    }
-
-    /// Opens process `process_id`, which may be a pending child, with the
-    /// status flags `flags`, within [`FileOpenFlags::STATUS`].
-    ///
-    /// Returns [`ProcessError::NoSuchProcess`] if no such process exists or
-    /// it was released.
-    pub fn open_process(
-        &self,
-        process_id: ProcessId,
-        flags: FileOpenFlags,
-    ) -> Result<Process<Platform>, ProcessError> {
-        let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        let handle = broker
-            .open_process_handle(process_id, flags)
-            .map_err(no_such_process)?;
-        Ok(Process::new(self, broker, handle))
-    }
-
-    /// Borrows a descriptor-table process handle.
-    pub fn borrow_fd_process(
-        &self,
-        handle: ObjectHandle,
-    ) -> Result<Process<Platform>, ProcessError> {
-        let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        let mut process = Process::new(self, broker, handle);
-        process.owns_handle = false;
-        Ok(process)
     }
 }
 
@@ -626,117 +549,6 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable for Signals<
     }
 }
 
-/// A reference to one process, rather than to its ID.
-///
-/// It never refers to a later process that reuses the ID, and it keeps
-/// neither the process nor its ID from going away. It reports
-/// [`Events::IN`] once the process's exit is observable, and also
-/// [`Events::HUP`] once the process is released (its exit was collected or
-/// discarded, or it never started) or otherwise leaves the broker.
-///
-/// Each [`LiteBox::open_process`] call opens a separate broker object with its
-/// own status flags, shared by copies of a descriptor referring to that object.
-pub struct Process<Platform: RawSyncPrimitivesProvider + TimeProvider> {
-    broker: Arc<dyn BrokerControl>,
-    handle: ObjectHandle,
-    owns_handle: bool,
-    pollable_registry: Arc<BrokerPollableRegistry<Platform>>,
-    pollee: Arc<Pollee<Platform>>,
-}
-
-impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Process<Platform> {
-    fn new(
-        litebox: &LiteBox<Platform>,
-        broker: Arc<dyn BrokerControl>,
-        handle: ObjectHandle,
-    ) -> Self {
-        let pollable_registry = litebox.broker_pollable_registry();
-        let pollee = Arc::new(Pollee::new());
-        pollable_registry.register_pollable(handle, &pollee);
-        Self {
-            broker,
-            handle,
-            pollable_registry,
-            pollee,
-            owns_handle: true,
-        }
-    }
-
-    /// The broker handle this `Process` owns.
-    pub(crate) fn handle(&self) -> ObjectHandle {
-        self.handle
-    }
-
-    /// Sends `signal` to the process, or only checks that it exists if
-    /// `signal` is zero.
-    ///
-    /// The process takes the signal through [`Signals`]. Returns
-    /// [`ProcessError::NoSuchProcess`] if the process was released or left the
-    /// broker, or the caller's PID namespace doesn't see it.
-    pub fn send_signal(&self, signal: u32) -> Result<(), ProcessError> {
-        self.broker
-            .send_signal(SignalTarget::ProcessHandle(self.handle), signal)
-            .map_err(signal_error)
-    }
-
-    /// Collects the process's exit, removing it from the process tree, if it
-    /// is a terminated child of the caller.
-    ///
-    /// Returns `None` if the child is live, and [`ProcessError::NoSuchProcess`]
-    /// if the process isn't the caller's child, such as once its exit was
-    /// collected.
-    pub fn collect_exit(&self) -> Result<Option<ChildExit>, ProcessError> {
-        match self
-            .broker
-            .collect_child_exit(ChildSelector::ProcessHandle(self.handle))
-        {
-            Ok(exit) => Ok(Some(exit)),
-            Err(BrokerControlError::Broker(ErrorCode::WouldBlock)) => Ok(None),
-            Err(error) => Err(no_such_process(error)),
-        }
-    }
-
-    /// Returns the access mode and status flags.
-    pub fn get_status_flags(&self) -> Result<FileStatusFlags, StatusFlagsError> {
-        Ok(self.broker.get_status_flags(self.handle)?)
-    }
-
-    /// Changes the status flags in `mask`, within [`FileOpenFlags::STATUS`],
-    /// to their values in `flags`.
-    ///
-    /// Every reference that shares this one's broker object, including those
-    /// in other processes, sees the change.
-    pub fn set_status_flags(
-        &self,
-        mask: FileOpenFlags,
-        flags: FileOpenFlags,
-    ) -> Result<(), StatusFlagsError> {
-        Ok(self.broker.set_status_flags(self.handle, mask, flags)?)
-    }
-}
-
-impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Drop for Process<Platform> {
-    fn drop(&mut self) {
-        self.pollable_registry
-            .unregister_pollable(self.handle, &self.pollee);
-        if self.owns_handle {
-            let _ = self.broker.close_object(self.handle);
-        }
-    }
-}
-
-impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable for Process<Platform> {
-    fn register_observer(&self, observer: alloc::sync::Weak<dyn Observer<Events>>, mask: Events) {
-        self.pollee.register_observer(observer, mask);
-    }
-
-    fn check_io_events(&self) -> Events {
-        self.broker
-            .check_readiness(self.handle)
-            .map_or(Events::ERR, readiness_events)
-    }
-}
-
 fn terminal_fd_error(error: BrokerControlError) -> ProcessError {
     match error {
         BrokerControlError::Broker(ErrorCode::UnknownObject | ErrorCode::InvalidRights) => {
@@ -750,28 +562,6 @@ fn terminal_fd_error(error: BrokerControlError) -> ProcessError {
 fn no_such_process(error: BrokerControlError) -> ProcessError {
     match error {
         BrokerControlError::Broker(ErrorCode::UnknownObject) => ProcessError::NoSuchProcess,
-        error => error.into(),
-    }
-}
-
-/// Converts an error from a signal request, whose process handle target
-/// fails with `PeerClosed` once its process is gone.
-fn signal_error(error: BrokerControlError) -> ProcessError {
-    match error {
-        BrokerControlError::Broker(ErrorCode::PeerClosed) => ProcessError::NoSuchProcess,
-        error => no_such_process(error),
-    }
-}
-
-/// Converts an error from a namespace join. `InvalidRights` is reachable since
-/// [`LiteBox::borrow_fd_process`] doesn't check a handle's kind.
-fn join_error(error: BrokerControlError) -> ProcessError {
-    match error {
-        BrokerControlError::Broker(ErrorCode::PeerClosed) => ProcessError::NoSuchProcess,
-        BrokerControlError::Broker(ErrorCode::UnknownObject) => ProcessError::HandleClosed,
-        BrokerControlError::Broker(ErrorCode::InvalidArgument | ErrorCode::InvalidRights) => {
-            ProcessError::InvalidNamespace
-        }
         error => error.into(),
     }
 }
@@ -814,10 +604,9 @@ mod tests {
     use litebox_broker_local::test_support::test_broker_local;
     use litebox_broker_protocol::message::{
         BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult, ProcessRequest,
-        ProcessResponse, SignalRequest,
+        ProcessResponse,
     };
     use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
-    use litebox_broker_protocol::signal::SendSignalRequest;
     use litebox_broker_protocol::{ProcessId, ThreadId};
     use litebox_broker_transport::channel::LocalCallChannel;
     use litebox_broker_transport::shared_memory::HeapSharedMemory;
@@ -886,50 +675,5 @@ mod tests {
 
     fn test_shared_memory() -> Arc<HeapSharedMemory> {
         Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE))
-    }
-
-    #[test]
-    fn signalling_a_gone_process_by_handle_finds_no_such_process() {
-        let litebox = LiteBox::new_with_broker_local(
-            MockPlatform::new(),
-            test_broker_local(GoneProcessChannel, test_shared_memory()),
-        );
-        let process = litebox
-            .open_process(ProcessId(3), FileOpenFlags::NONE)
-            .unwrap();
-
-        assert_eq!(process.send_signal(0), Err(ProcessError::NoSuchProcess));
-        assert_eq!(
-            litebox.send_signal(SignalTarget::ProcessHandle(process.handle()), 0),
-            Err(ProcessError::NoSuchProcess)
-        );
-    }
-
-    /// Opens handles to a process that is gone by the time it is signalled.
-    struct GoneProcessChannel;
-
-    impl LocalCallChannel for GoneProcessChannel {
-        type Error = ();
-
-        fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, Self::Error> {
-            let handle = ObjectHandle(5);
-            let result = match request.operation {
-                BrokerOperation::Process(ProcessRequest::OpenProcessHandle(_)) => {
-                    BrokerResult::Process(ProcessResponse::OpenProcessHandle(handle))
-                }
-                BrokerOperation::Signal(SignalRequest::Send(SendSignalRequest {
-                    target: SignalTarget::ProcessHandle(target),
-                    ..
-                })) if target == handle => BrokerResult::Error(ErrorCode::PeerClosed),
-                BrokerOperation::CloseObject(target) if target == handle => {
-                    BrokerResult::ObjectClosed
-                }
-                operation => panic!("unexpected operation {operation:?}"),
-            };
-            Ok(BrokerResponse {
-                request_id: request.request_id,
-                result,
-            })
-        }
     }
 }

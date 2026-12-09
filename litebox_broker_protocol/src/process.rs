@@ -9,7 +9,7 @@ use crate::process_group::ProcessGroupMembership;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
-use crate::{ObjectHandle, ProcessGroupId, ProcessId, ThreadId};
+use crate::{ProcessGroupId, ProcessId, ThreadId};
 
 /// Maximum size of one process bootstrap carried through the broker.
 pub const MAX_PROCESS_BOOTSTRAP_SIZE: u32 = 64 * 1024;
@@ -55,24 +55,7 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// The namespaces of a process, possibly the caller, for the caller to join together. Each
-    /// field selects one kind, as in [`CreateNamespacesRequest`]; selecting none only checks
-    /// `source`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct JoinNamespacesRequest {
-        /// A process handle of the caller (see
-        /// [`ProcessRequest::OpenProcessHandle`](crate::message::ProcessRequest::OpenProcessHandle)).
-        pub source: ObjectHandle,
-        /// Make the caller's future children go into the source's own PID namespace, which must
-        /// be the caller's or nested in it.
-        pub children_pid_namespace: bool,
-        /// Make the source's mount view the caller's, with its root as the working directory.
-        pub mount_view: bool,
-    }
-}
-
-wire_struct! {
-    /// The caller's namespaces after a [`JoinNamespacesRequest`].
+    /// The caller's namespaces after a [`FdOperation::PidfdJoin`](crate::fd::FdOperation::PidfdJoin).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct JoinedNamespaces {
         /// Whether the caller's future children go into a PID namespace other than its own.
@@ -469,11 +452,6 @@ wire_enum! {
         Process(ProcessId),
         /// Any child in a process group.
         ProcessGroup(ProcessGroupId),
-        /// The child a process handle of the caller refers to (see
-        /// [`ProcessRequest::OpenProcessHandle`](crate::message::ProcessRequest::OpenProcessHandle)).
-        ///
-        /// No child matches if that process isn't the caller's child.
-        ProcessHandle(ObjectHandle),
     }
 }
 

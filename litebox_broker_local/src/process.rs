@@ -4,7 +4,6 @@
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ProcessRequest, ProcessResponse,
 };
@@ -12,9 +11,8 @@ use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
     GetResourceLimitRequest, HostName, HostNameKind, HostNameSizes, HostNames,
-    JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
-    MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE,
-    MAX_RUNNER_DESCRIPTOR_SIZE, OpenProcessHandleRequest, ProcessExitStatus, ProcessIdentity,
+    MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE,
+    MAX_PROCESS_BOOTSTRAP_SIZE, MAX_RUNNER_DESCRIPTOR_SIZE, ProcessExitStatus, ProcessIdentity,
     ProcessInfo, ProcessStartupDescriptor, ResourceKind, ResourceLimit, SetHostNameRequest,
     SetParentExitSignalRequest, SetResourceLimitRequest, StartChildProcessRequest,
     StartChildWithExistingRunnerRequest, ThreadInfo, WriteChildMemoryRequest,
@@ -298,21 +296,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Joins the namespaces of another process, all of them or none.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another operation.
-    pub fn join_namespaces(
-        &self,
-        request: JoinNamespacesRequest,
-    ) -> Result<JoinedNamespaces, Channel::Error> {
-        match self.request_process(ProcessRequest::JoinNamespaces(request))? {
-            ProcessResponse::JoinNamespaces(joined) => Ok(joined),
-            response => panic!("broker returned unexpected process response: {response:?}"),
-        }
-    }
-
     /// Collects the exit of this process's oldest exited child that
     /// `selector` matches, removing the child from the process tree.
     ///
@@ -484,27 +467,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             name: buffer,
         }))? {
             ProcessResponse::SetHostName => Ok(()),
-            response => panic!("broker returned unexpected process response: {response:?}"),
-        }
-    }
-
-    /// Opens a handle to the process `process_id` with the status flags
-    /// `flags`, which must be within [`FileOpenFlags::STATUS`].
-    ///
-    /// Returns `UnknownObject` if no such process exists or it was released.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response for another operation.
-    pub fn open_process_handle(
-        &self,
-        process_id: ProcessId,
-        flags: FileOpenFlags,
-    ) -> Result<ObjectHandle, Channel::Error> {
-        match self.request_process(ProcessRequest::OpenProcessHandle(
-            OpenProcessHandleRequest { process_id, flags },
-        ))? {
-            ProcessResponse::OpenProcessHandle(handle) => Ok(handle),
             response => panic!("broker returned unexpected process response: {response:?}"),
         }
     }

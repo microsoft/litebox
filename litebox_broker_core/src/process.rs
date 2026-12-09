@@ -24,12 +24,13 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, PidNamespaceOptions,
-    ProcessExitStatus, ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    HostNameKind, HostNames, JoinedNamespaces, PidNamespaceOptions, ProcessExitStatus,
+    ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 
 use crate::pid_namespace::PerNamespaceIds;
 use crate::process_group::ProcessGroup;
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::signal::MAX_SIGNAL;
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
@@ -265,7 +266,7 @@ pub struct BrokerProcess {
     pub(crate) core: Arc<BrokerCore>,
     /// The PID namespace this process's later children get their IDs in, if
     /// not its own (see [`Self::create_namespaces`] and
-    /// [`Self::join_namespaces`]). Released when the process releases its
+    /// [`Self::join_pidfd_namespaces`]). Released when the process releases its
     /// references, at exit.
     ///
     /// No other lock is taken while this one is held.
@@ -513,7 +514,7 @@ impl ExitReadiness {
 pub(crate) struct ProcessObject {
     /// The process, held weakly so that only its allocation is kept, whose
     /// address identifies it even once its ID is reused.
-    target: Weak<BrokerProcess>,
+    pub(crate) target: Weak<BrokerProcess>,
     /// The process's exit, which the handle reads without upgrading `target`,
     /// so that the process's last reference never drops under an object lock.
     exit: Arc<ExitReadiness>,
@@ -523,6 +524,13 @@ pub(crate) struct ProcessObject {
 impl ProcessObject {
     pub(crate) fn readiness(&self) -> ReadinessFlags {
         self.exit.readiness()
+    }
+
+    pub(crate) fn unreaped_process(&self) -> Result<Arc<BrokerProcess>> {
+        if self.readiness().contains(ReadinessFlags::CLOSED) {
+            return Err(BrokerError::PeerClosed);
+        }
+        self.target.upgrade().ok_or(BrokerError::PeerClosed)
     }
 
     /// Publishes the process's exit through `registration` until every clone
@@ -543,7 +551,7 @@ impl ProcessObject {
 }
 
 impl ObjectEntry {
-    fn as_process(&self) -> Result<&ProcessObject> {
+    pub(crate) fn as_process(&self) -> Result<&ProcessObject> {
         match self {
             Self::Process(process) => Ok(process),
             _ => Err(BrokerError::InvalidRights),
@@ -587,7 +595,7 @@ struct BrokerProcessState {
     status: ProcessStatus,
     /// The file service through which this process opens files and resolves paths.
     /// `create_namespaces` may replace it with a copy that has a private mount view,
-    /// `join_namespaces` with another process's, [`crate::fs::move_mount`] with a view of one of
+    /// `join_pidfd_namespaces` with another process's, [`crate::fs::move_mount`] with a view of one of
     /// its mounts, and teardown clears it. Open files keep the service that opened them.
     ///
     /// XXX: The first three are only for a single-threaded process, which the shim checks, since
@@ -1075,8 +1083,8 @@ impl BrokerProcess {
         PidNamespace::new_child(self.pid_namespace(), self, options)
     }
 
-    /// Makes this process join the namespaces of the process `request.source`
-    /// refers to, all of them or none. A joined PID namespace replaces the one
+    /// Makes this process join the namespaces of the process named by `fd` in `files`,
+    /// all of them or none. A joined PID namespace replaces the one
     /// this process's later children go into; joining its own resets that. As
     /// in Linux, an ended namespace can be joined, though no child can then be
     /// created in it. Joining charges no namespace quota. A joined mount view
@@ -1086,8 +1094,8 @@ impl BrokerProcess {
     /// A request selecting no namespace only checks the source.
     ///
     /// Returns:
-    /// - `UnknownObject` if this process has no `source` handle, and
-    ///   `InvalidRights` if it isn't a process handle or lacks the wait right.
+    /// - `UnknownObject` if there is no such fd, `InvalidRights` if it cannot be waited on
+    ///   or is an eventfd, timerfd, or path-only file, and `InvalidArgument` for other non-pidfds.
     /// - `PeerClosed` if the source has no namespaces to join: it was released,
     ///   isn't starting or running, or reported its exit status. Also if this
     ///   process no longer accepts operations.
@@ -1096,13 +1104,37 @@ impl BrokerProcess {
     ///   first process yet.
     /// - For a mount view, `PeerClosed` while the source's creator hasn't started
     ///   it, since the creator may still replace the source's view.
-    pub fn join_namespaces(&self, request: JoinNamespacesRequest) -> Result<JoinedNamespaces> {
-        let source = self.process_handle_target(request.source)?;
+    pub fn join_pidfd_namespaces(
+        &self,
+        files: &Self,
+        fd: GuestFd,
+        children_pid_namespace: bool,
+        mount_view: bool,
+    ) -> Result<JoinedNamespaces> {
+        let (object, rights) = files.fd_object(fd)?;
+        if !rights.contains(ObjectRights::WAIT) {
+            return Err(BrokerError::InvalidRights);
+        }
+        let source = {
+            let object = object.read();
+            match &*object {
+                ObjectEntry::Process(process) => process.unreaped_process()?,
+                ObjectEntry::Event(_) | ObjectEntry::Timer(_) => {
+                    return Err(BrokerError::InvalidRights);
+                }
+                ObjectEntry::File(file)
+                    if file.get_status_flags().flags.contains(FileOpenFlags::PATH) =>
+                {
+                    return Err(BrokerError::InvalidRights);
+                }
+                _ => return Err(BrokerError::InvalidArgument),
+            }
+        };
         if !source.has_joinable_namespaces() {
             return Err(BrokerError::PeerClosed);
         }
         // `Some(None)` is this process's own namespace.
-        let joined_pid_namespace = if request.children_pid_namespace {
+        let joined_pid_namespace = if children_pid_namespace {
             if source
                 .process_id_in_namespace(self.pid_namespace())
                 .is_none()
@@ -1121,7 +1153,7 @@ impl BrokerProcess {
         } else {
             None
         };
-        let joined_mount_view = if request.mount_view {
+        let joined_mount_view = if mount_view {
             // Taken under the source's state lock, so that a move of a mount onto the source's
             // root (see `replace_mount_view`) either counts this process or has happened.
             Some(source.mount_member()?)
@@ -1548,19 +1580,29 @@ impl BrokerProcess {
     /// `selector` matches, removing the child from the process tree.
     ///
     /// Returns `WouldBlock` if only live children match, `UnknownObject` if
-    /// none does, and `InvalidRights` if `selector` names a handle that isn't a
-    /// process handle. Each matching child's exit or removal is then posted to
-    /// this process's signals.
+    /// none does. Each matching child's exit or removal is then posted to this process's
+    /// signals.
     pub fn collect_child_exit(&self, selector: ChildSelector) -> Result<ChildExit> {
-        // Resolve the handle before taking the tree lock, so no object lock is
-        // taken under it.
-        let handle_target = match selector {
-            ChildSelector::ProcessHandle(handle) => {
-                let object = self.authorized_object(handle, ObjectRights::WAIT)?;
-                Some(Weak::clone(&object.read().as_process()?.target))
+        self.collect_matching_child_exit(|child, node, caller_group| match selector {
+            ChildSelector::Any => true,
+            ChildSelector::Process(id) => {
+                child.process_id_in_namespace(self.pid_namespace()) == Some(id)
             }
-            _ => None,
-        };
+            ChildSelector::ProcessGroup(id) => {
+                node.process_group
+                    .has_id(id, self.pid_namespace(), caller_group)
+            }
+        })
+    }
+
+    pub(crate) fn collect_pidfd_exit(&self, target: &Weak<Self>) -> Result<ChildExit> {
+        self.collect_matching_child_exit(|child, _, _| core::ptr::eq(target.as_ptr(), child))
+    }
+
+    fn collect_matching_child_exit(
+        &self,
+        mut predicate: impl FnMut(&Self, &ProcessTreeNode, &ProcessGroup) -> bool,
+    ) -> Result<ChildExit> {
         let _tree = self.core.process_tree_lock.lock();
         if !self.accepts_operations(&self.state.lock()) {
             return Err(BrokerError::PeerClosed);
@@ -1572,19 +1614,7 @@ impl BrokerProcess {
         let mut matched = false;
         let exited = children.iter().position(|child| {
             let node = child.tree_node.lock();
-            let selected = match selector {
-                ChildSelector::Any => true,
-                ChildSelector::Process(id) => {
-                    child.process_id_in_namespace(self.pid_namespace()) == Some(id)
-                }
-                ChildSelector::ProcessGroup(id) => {
-                    node.process_group
-                        .has_id(id, self.pid_namespace(), &caller_group)
-                }
-                ChildSelector::ProcessHandle(_) => handle_target
-                    .as_ref()
-                    .is_some_and(|target| core::ptr::eq(target.as_ptr(), Arc::as_ptr(child))),
-            };
+            let selected = predicate(child, &node, &caller_group);
             matched |= selected;
             selected && node.exit_status.is_some()
         });
@@ -1731,7 +1761,7 @@ impl BrokerProcess {
     /// `UnknownObject` if no such process exists or it was released, and
     /// `PolicyDenied` if this process may not wait on objects, since every use
     /// of the handle needs that right.
-    pub fn open_process_handle(
+    pub(crate) fn open_process_handle(
         &self,
         process_id: ProcessId,
         flags: FileOpenFlags,
@@ -1752,50 +1782,6 @@ impl BrokerProcess {
             }),
             Some(registration),
         )
-    }
-
-    /// Returns the process that `handle`, a process handle of this process,
-    /// refers to, for sending it a signal.
-    ///
-    /// Returns `InvalidRights` if `handle` is of another kind, `PeerClosed` if
-    /// the process was released or torn down, and `UnknownObject` if this
-    /// process's PID namespace doesn't see it.
-    pub(crate) fn process_handle_signal_target(
-        &self,
-        handle: ObjectHandle,
-    ) -> Result<Arc<BrokerProcess>> {
-        let target = self.process_handle_target(handle)?;
-        if target
-            .process_id_in_namespace(self.pid_namespace())
-            .is_none()
-        {
-            return Err(BrokerError::UnknownObject);
-        }
-        Ok(target)
-    }
-
-    /// Returns the process that `handle`, a process handle of this process,
-    /// refers to.
-    ///
-    /// Returns `UnknownObject` if this process has no such handle,
-    /// `InvalidRights` if it isn't a process handle or lacks the wait right,
-    /// and `PeerClosed` if the process was released or torn down.
-    fn process_handle_target(&self, handle: ObjectHandle) -> Result<Arc<BrokerProcess>> {
-        let object = self.authorized_object(handle, ObjectRights::WAIT)?;
-        let target = {
-            let object = object.read();
-            let process_handle = object.as_process()?;
-            if process_handle
-                .exit
-                .readiness()
-                .contains(ReadinessFlags::CLOSED)
-            {
-                return Err(BrokerError::PeerClosed);
-            }
-            Weak::clone(&process_handle.target)
-        };
-        // The process's last reference must not drop under the object lock.
-        target.upgrade().ok_or(BrokerError::PeerClosed)
     }
 
     /// Returns the parent-exit signal of this running process or of its
@@ -3776,20 +3762,21 @@ mod tests {
     use crate::{
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
-    use litebox_broker_protocol::fd::{FdIoTarget, FdKind, FdResponse};
+    use litebox_broker_protocol::fd::{FdInfo, FdIoTarget, FdKind, FdResponse, PidfdWaitTarget};
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
         FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
     };
     use litebox_broker_protocol::process::{
         ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName, HostNameKind,
-        HostNames, PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit, ThreadInfo,
+        HostNames, OpenProcessHandleRequest, PidNamespaceOptions, ProcessExitStatus, ResourceKind,
+        ResourceLimit, ThreadInfo,
     };
     use litebox_broker_protocol::readiness::ReadinessFlags;
     use litebox_broker_protocol::readiness_queue::{
         ReadinessQueueEntryFlags, ReadinessQueueInterest, ReadyEvent,
     };
-    use litebox_broker_protocol::signal::{MAX_SIGNAL, PendingSignal, SignalEvent, SignalTarget};
+    use litebox_broker_protocol::signal::{MAX_SIGNAL, PendingSignal, SignalEvent};
     use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
     use std::{boxed::Box, sync::Arc, vec, vec::Vec};
 
@@ -7308,27 +7295,30 @@ mod tests {
         root
     }
 
-    /// Opens a handle of `process` to `target`, returning it and the sink its
-    /// readiness goes to.
-    fn open_process_handle(
+    /// Opens a pidfd and returns it with the sink its readiness goes to.
+    fn open_pidfd(
         process: &BrokerProcess,
         target: &BrokerProcess,
-    ) -> (
-        ObjectHandle,
-        Arc<crate::readiness::tests::TestReadinessSink>,
-    ) {
+    ) -> (FdInfo, Arc<crate::readiness::tests::TestReadinessSink>) {
         let sink = readiness_sink();
-        let target = target
+        let process_id = target
             .process_id_in_namespace(process.pid_namespace())
             .unwrap();
-        let handle = process
-            .open_process_handle(
-                target,
-                FileOpenFlags::NONE,
+        let FdResponse::Installed { first, .. } = process
+            .create_pidfd(
+                process,
+                OpenProcessHandleRequest {
+                    process_id,
+                    flags: FileOpenFlags::NONE,
+                },
+                true,
                 &(sink.clone() as Arc<dyn ReadinessSink>),
             )
-            .unwrap();
-        (handle, sink)
+            .unwrap()
+        else {
+            panic!("expected a pidfd")
+        };
+        (first, sink)
     }
 
     /// Returns the readiness published to `sink`, in order.
@@ -7346,7 +7336,8 @@ mod tests {
         let broker = process_handle_broker();
         let root = started_root(&broker);
         let child = child_of(&root);
-        let (handle, root_sink) = open_process_handle(&root, &child);
+        let (pidfd, root_sink) = open_pidfd(&root, &child);
+        let handle = pidfd.handle;
         // A duplicate in another process and a readiness queue entry see the
         // same changes.
         let other = started_root(&broker);
@@ -7369,11 +7360,10 @@ mod tests {
             .unwrap()
             .unwrap();
         // Every reference shares the status flags.
-        root.set_status_flags(SetStatusFlagsRequest {
-            handle,
-            mask: FileOpenFlags::NONBLOCKING,
-            flags: FileOpenFlags::NONBLOCKING,
-        })
+        root.fd_status(
+            pidfd.number,
+            Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING)),
+        )
         .unwrap();
         assert_eq!(
             other.get_status_flags(duplicate),
@@ -7383,7 +7373,10 @@ mod tests {
             })
         );
 
-        assert_eq!(root.check_readiness(handle), Ok(ReadinessFlags::default()));
+        assert_eq!(
+            root.fd_poll(pidfd.number),
+            Ok(FdResponse::Readiness(ReadinessFlags::default()))
+        );
         run_to_exit(&child, EXITED);
         assert_eq!(other.check_readiness(duplicate), Ok(HANDLE_EXITED));
         assert_eq!(
@@ -7395,7 +7388,10 @@ mod tests {
         );
         root.collect_child_exit(ChildSelector::Process(child.id()))
             .unwrap();
-        assert_eq!(root.check_readiness(handle), Ok(HANDLE_RELEASED));
+        assert_eq!(
+            root.fd_poll(pidfd.number),
+            Ok(FdResponse::Readiness(HANDLE_RELEASED))
+        );
         for sink in [&root_sink, &other_sink] {
             assert_eq!(published(sink), [HANDLE_EXITED, HANDLE_RELEASED]);
         }
@@ -7410,7 +7406,7 @@ mod tests {
         // An exit the parent discards.
         root.set_child_exit_retention(false).unwrap();
         let discarded = child_of(&root);
-        let (_, discarded_sink) = open_process_handle(&observer, &discarded);
+        let (_, discarded_sink) = open_pidfd(&observer, &discarded);
         run_to_exit(&discarded, EXITED);
         assert_eq!(published(&discarded_sink), [HANDLE_EXITED, HANDLE_RELEASED]);
         root.set_child_exit_retention(true).unwrap();
@@ -7422,28 +7418,28 @@ mod tests {
         let cancelled = root
             .with_pending_child(identity.process_id, Arc::clone)
             .unwrap();
-        let (_, cancelled_sink) = open_process_handle(&observer, &cancelled);
+        let (_, cancelled_sink) = open_pidfd(&observer, &cancelled);
         root.cancel_child_process(identity.process_id).unwrap();
         assert_eq!(published(&cancelled_sink), [HANDLE_RELEASED]);
 
         // A starting child whose creator dies.
         let failed = child_of(&root);
-        let (_, failed_sink) = open_process_handle(&observer, &failed);
+        let (_, failed_sink) = open_pidfd(&observer, &failed);
         root.handle_owner_death();
         assert_eq!(published(&failed_sink), [HANDLE_RELEASED]);
 
         // A process torn down while still held.
         let torn_down = started_root(&broker);
-        let (torn_down_handle, torn_down_sink) = open_process_handle(&observer, &torn_down);
+        let (torn_down_fd, torn_down_sink) = open_pidfd(&observer, &torn_down);
         torn_down.cleanup(true);
         assert_eq!(published(&torn_down_sink), [HANDLE_RELEASED]);
         assert_eq!(
-            crate::signal::send(&observer, SignalTarget::ProcessHandle(torn_down_handle), 0),
+            crate::signal::send_pidfd(&observer, torn_down_fd.number, 0),
             Err(BrokerError::PeerClosed)
         );
 
         // A process dropped without ever exiting.
-        let (_, root_sink) = open_process_handle(&observer, &root);
+        let (_, root_sink) = open_pidfd(&observer, &root);
         drop(root);
         assert_eq!(published(&root_sink), [HANDLE_RELEASED]);
     }
@@ -7461,10 +7457,13 @@ mod tests {
         let first = root.take_child_process(identity.process_id).unwrap();
         let other = child_of(&first);
         other.complete_start().unwrap();
-        let (handle, sink) = open_process_handle(&root, &first);
+        let (pidfd, sink) = open_pidfd(&root, &first);
 
         run_to_exit(&first, EXITED);
-        assert_eq!(root.check_readiness(handle), Ok(ReadinessFlags::default()));
+        assert_eq!(
+            root.fd_poll(pidfd.number),
+            Ok(FdResponse::Readiness(ReadinessFlags::default()))
+        );
         run_to_exit(&other, EXITED);
         assert_eq!(published(&sink), [HANDLE_EXITED]);
     }
@@ -7477,13 +7476,13 @@ mod tests {
         let root = started_root(&broker);
         let child = child_of(&root);
         let child_id = child.id();
-        let (handle, _) = open_process_handle(&root, &child);
+        let (pidfd, _) = open_pidfd(&root, &child);
         run_to_exit(&child, EXITED);
         root.collect_child_exit(ChildSelector::Process(child_id))
             .unwrap();
         // The process is gone for its handles, even while still held.
         assert_eq!(
-            crate::signal::send(&root, SignalTarget::ProcessHandle(handle), 0),
+            crate::signal::send_pidfd(&root, pidfd.number, 0),
             Err(BrokerError::PeerClosed)
         );
         drop(child);
@@ -7501,7 +7500,7 @@ mod tests {
         assert_eq!(reused.id(), child_id);
         let signals = crate::signal::open(&reused, readiness_sink()).unwrap();
         assert_eq!(
-            crate::signal::send(&root, SignalTarget::ProcessHandle(handle), 15),
+            crate::signal::send_pidfd(&root, pidfd.number, 15),
             Err(BrokerError::PeerClosed)
         );
         assert_eq!(
@@ -7510,8 +7509,8 @@ mod tests {
         );
         run_to_exit(&reused, EXITED);
         assert_eq!(
-            root.collect_child_exit(ChildSelector::ProcessHandle(handle)),
-            Err(BrokerError::UnknownObject)
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), true),
+            Ok(FdResponse::PidfdMissing { thread: false })
         );
         assert_eq!(
             root.collect_child_exit(ChildSelector::Process(child_id))
@@ -7525,20 +7524,13 @@ mod tests {
         let broker = process_handle_broker();
         let root = started_root(&broker);
         let target = child_of(&root);
-        let (handle, _) = open_process_handle(&root, &target);
+        let (pidfd, _) = open_pidfd(&root, &target);
         let identity = root
             .allocate_child_process(AllocateChildRequest {
                 new_pid_namespace: Some(PidNamespaceOptions::default()),
                 ..AllocateChildRequest::default()
             })
             .unwrap();
-        let inherited = root
-            .duplicate_object_references_to_child(
-                identity.process_id,
-                &[handle],
-                &(readiness_sink() as Arc<dyn ReadinessSink>),
-            )
-            .unwrap()[0];
         let nested = root.take_child_process(identity.process_id).unwrap();
         let nested_sink = readiness_sink();
         nested
@@ -7547,8 +7539,8 @@ mod tests {
 
         for signal in [0, 15] {
             assert_eq!(
-                crate::signal::send(&nested, SignalTarget::ProcessHandle(inherited), signal),
-                Err(BrokerError::UnknownObject)
+                crate::signal::send_pidfd(&nested, pidfd.number, signal),
+                Err(BrokerError::PeerClosed)
             );
         }
         run_to_exit(&target, EXITED);
@@ -7563,12 +7555,12 @@ mod tests {
         child.complete_start().unwrap();
         let sibling = child_of(&root);
         let grandchild = child_of(&child);
-        let (handle, _) = open_process_handle(&root, &child);
-        let (to_sibling, _) = open_process_handle(&child, &sibling);
-        let (to_itself, _) = open_process_handle(&child, &child);
+        let (pidfd, _) = open_pidfd(&root, &child);
+        let (to_sibling, _) = open_pidfd(&child, &sibling);
+        let (to_itself, _) = open_pidfd(&child, &child);
         let signals = crate::signal::open(&child, readiness_sink()).unwrap();
 
-        crate::signal::send(&root, SignalTarget::ProcessHandle(handle), 15).unwrap();
+        crate::signal::send_pidfd(&root, pidfd.number, 15).unwrap();
         assert_eq!(
             crate::signal::take(&child, signals),
             Ok(SignalEvent::Signal(PendingSignal {
@@ -7578,8 +7570,8 @@ mod tests {
             }))
         );
         assert_eq!(
-            root.collect_child_exit(ChildSelector::ProcessHandle(handle)),
-            Err(BrokerError::WouldBlock)
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), true),
+            Ok(FdResponse::Done)
         );
         // Neither a sibling nor the caller is a child, even with an exited
         // child of the caller to collect.
@@ -7587,26 +7579,41 @@ mod tests {
         run_to_exit(&grandchild, EXITED);
         for selected in [to_sibling, to_itself] {
             assert_eq!(
-                child.collect_child_exit(ChildSelector::ProcessHandle(selected)),
-                Err(BrokerError::UnknownObject)
+                child.fd_pidfd_wait(&child, PidfdWaitTarget::Number(selected.number), true),
+                Ok(FdResponse::PidfdMissing { thread: false })
             );
         }
         run_to_exit(&child, EXITED);
-        assert_eq!(
-            root.collect_child_exit(ChildSelector::ProcessHandle(handle))
-                .map(|exit| exit.process_id),
-            Ok(child.id())
-        );
+        assert!(matches!(
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), true),
+            Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
+        ));
+    }
 
-        // A handle of another kind is neither.
-        let event = crate::event::create(&root, 0, FileOpenFlags::NONE).unwrap();
+    #[test]
+    fn pidfd_wait_retries_on_the_original_child_after_fd_reuse() {
+        let broker = process_handle_broker();
+        let root = started_root(&broker);
+        let child = child_of(&root);
+        let other = child_of(&root);
+        let (pidfd, _) = open_pidfd(&root, &child);
+        let FdResponse::WouldBlock { retry, .. } = root
+            .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), false)
+            .unwrap()
+        else {
+            panic!("expected to wait for the original child")
+        };
+        root.close_fd(pidfd.number).unwrap();
+        let (replacement, _) = open_pidfd(&root, &other);
+        assert_eq!(replacement.number, pidfd.number);
+        run_to_exit(&child, EXITED);
+        assert!(matches!(
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Retry(retry), false),
+            Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
+        ));
         assert_eq!(
-            crate::signal::send(&root, SignalTarget::ProcessHandle(event), 0),
-            Err(BrokerError::InvalidRights)
-        );
-        assert_eq!(
-            root.collect_child_exit(ChildSelector::ProcessHandle(event)),
-            Err(BrokerError::InvalidRights)
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(replacement.number), true),
+            Ok(FdResponse::Done)
         );
     }
 

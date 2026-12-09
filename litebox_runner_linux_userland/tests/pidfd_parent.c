@@ -92,6 +92,8 @@ static void check_arguments(void) {
     TEST_ASSERT(fcntl(pidfd, F_GETFD) == FD_CLOEXEC, "pidfds are close-on-exec");
     TEST_ASSERT((fcntl(pidfd, F_GETFL) & O_ACCMODE) == O_RDWR, "pidfds are read-write");
     TEST_ASSERT((fcntl(pidfd, F_GETFL) & O_NONBLOCK) == 0, "pidfds block by default");
+    struct stat st;
+    TEST_ASSERT(fstat(pidfd, &st) == 0, "fstat on a pidfd");
 
     char path[64];
     char target[64];
@@ -144,7 +146,7 @@ static void check_lifecycle(void) {
     TEST_ASSERT(fcntl(nonblocking, F_GETFL) & O_NONBLOCK, "PIDFD_NONBLOCK sets O_NONBLOCK");
     siginfo_t info;
     expect_errno(waitid_pidfd(nonblocking, &info, WEXITED), EAGAIN, "wait for a live child");
-    TEST_ASSERT(waitid_pidfd(nonblocking, &info, WEXITED | WNOHANG) == 0,
+    TEST_ASSERT(waitid_pidfd(nonblocking, &info, WEXITED | WNOHANG) == 0 && info.si_pid == 0,
                 "WNOHANG wait for a live child");
     close(nonblocking);
 
@@ -156,10 +158,10 @@ static void check_lifecycle(void) {
 
     TEST_ASSERT(sys_pidfd_send_signal(pidfd, SIGTERM, NULL, 0) == 0, "signal a child");
     wait_readable(pidfd, "poll on an exited child");
-    TEST_ASSERT(epoll_wait(epfd, &event, 1, 10000) == 1 && (event.events & EPOLLIN) &&
-                    event.data.u32 == 7,
+    expect_poll_lacks(pidfd, POLLIN, POLLHUP, "an exited but unreaped child");
+    TEST_ASSERT(epoll_wait(epfd, &event, 1, 10000) == 1 &&
+                    (event.events & (EPOLLIN | EPOLLHUP)) == EPOLLIN && event.data.u32 == 7,
                 "epoll on an exited child");
-    close(epfd);
 
     // A zombie can still be opened and signalled.
     int zombie = sys_pidfd_open(child, 0);
@@ -169,12 +171,68 @@ static void check_lifecycle(void) {
     expect_reaped(pidfd, child, CLD_KILLED, SIGTERM);
     // Like Linux 6.9+, a reaped process's pidfd reports a hangup.
     expect_poll_has(zombie, POLLIN, POLLIN | POLLHUP, "a reaped child");
+    TEST_ASSERT(epoll_wait(epfd, &event, 1, 10000) == 1 &&
+                    (event.events & (EPOLLIN | EPOLLHUP)) == (EPOLLIN | EPOLLHUP) &&
+                    event.data.u32 == 7,
+                "epoll on a reaped child");
+    close(epfd);
     expect_errno(sys_pidfd_send_signal(zombie, 0, NULL, 0), ESRCH, "probe a reaped child");
+    expect_errno(sys_pidfd_send_signal(zombie, 65, NULL, 0), ESRCH,
+                 "a reaped child fails before checking the signal");
     expect_errno(sys_pidfd_open(child, 0), ESRCH, "pidfd_open on a reaped child");
     expect_errno(waitid_pidfd(pidfd, &info, WEXITED), ECHILD, "wait for a reaped child");
     close(zombie);
     close(pidfd);
     close(release);
+}
+
+static void *release_child(void *arg) {
+    // Let the main thread start its blocking wait before releasing the child.
+    usleep(100000);
+    TEST_ASSERT(close(*(int *)arg) == 0, "release the child");
+    return NULL;
+}
+
+static void check_blocking_wait(void) {
+    int release;
+    pid_t child = fork_held(23, &release);
+    int pidfd = sys_pidfd_open(child, PIDFD_NONBLOCK);
+    TEST_ASSERT(pidfd >= 0 && fcntl(pidfd, F_SETFL, 0) == 0, "clear O_NONBLOCK");
+    pthread_t thread;
+    TEST_ASSERT(pthread_create(&thread, NULL, release_child, &release) == 0, "pthread_create");
+    expect_reaped(pidfd, child, CLD_EXITED, 23);
+    TEST_ASSERT(pthread_join(thread, NULL) == 0, "pthread_join");
+    close(pidfd);
+}
+
+static void *replace_pidfd(void *arg) {
+    int *fds = arg;
+    TEST_ASSERT(close(fds[0]) == 0, "close the original pidfd");
+    TEST_ASSERT(dup2(fds[1], fds[0]) == fds[0], "reuse its fd number");
+    return NULL;
+}
+
+static void check_signal_after_fd_reuse(void) {
+    int release, release_replacement;
+    pid_t original = fork_held(23, &release);
+    pid_t replacement = fork_held(0, &release_replacement);
+    int fds[] = {sys_pidfd_open(original, 0), sys_pidfd_open(replacement, 0)};
+    TEST_ASSERT(fds[0] >= 0 && fds[1] >= 0, "open both pidfds");
+    int alias = dup(fds[0]);
+    TEST_ASSERT(alias >= 0, "keep the original pidfd open");
+
+    pthread_t thread;
+    TEST_ASSERT(pthread_create(&thread, NULL, replace_pidfd, fds) == 0, "pthread_create");
+    TEST_ASSERT(pthread_join(thread, NULL) == 0, "pthread_join");
+    TEST_ASSERT(sys_pidfd_send_signal(fds[0], SIGTERM, NULL, 0) == 0, "signal via the reused fd");
+    wait_readable(fds[1], "only the replacement exits from the signal");
+    expect_reaped(fds[1], replacement, CLD_KILLED, SIGTERM);
+    close(release);
+    expect_reaped(alias, original, CLD_EXITED, 23);
+    close(release_replacement);
+    close(alias);
+    close(fds[0]);
+    close(fds[1]);
 }
 
 static int vfork_child(void *arg) {
@@ -290,6 +348,8 @@ static void check_inherited(void) {
 int main(void) {
     check_arguments();
     check_lifecycle();
+    check_blocking_wait();
+    check_signal_after_fd_reuse();
     check_clone_pidfd();
     check_clone_pidfd_fault();
     check_inherited();

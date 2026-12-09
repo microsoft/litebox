@@ -30,6 +30,7 @@ use core::sync::atomic::Ordering;
 use litebox::event::wait::WaitError;
 use litebox::process::ProcessError;
 use litebox::{shim::Exception, sync::Mutex, utils::ReinterpretUnsignedExt as _};
+use litebox_broker_protocol::fd::{FdOperation, FdResponse, GuestFd};
 use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
 use litebox_broker_protocol::signal::SignalTarget;
 use litebox_broker_protocol::{ProcessGroupId, ProcessId};
@@ -1256,28 +1257,24 @@ impl<Platform: ShimPlatform> Task<Platform> {
             log_unsupported!("pidfd_send_signal in a vfork child");
             return Err(Errno::EINVAL);
         }
-        let process = self.with_pidfd_at(pidfd, |file| Ok(Arc::clone(file.process())))?;
+        let fd = GuestFd::try_from(pidfd).map_err(|_| Errno::EBADF)?;
         if info.is_some() {
             log_unsupported!("pidfd_send_signal with siginfo");
             return Err(Errno::ENOSYS);
         }
-        let send = |number: u32| match process.send_signal(number) {
-            Ok(()) => Ok(()),
+        match self.fd_request(FdOperation::PidfdSignal {
+            fd,
+            signal: signal.cast_unsigned(),
+        }) {
+            Ok(FdResponse::Done) => {}
+            Ok(FdResponse::PidfdMissing { .. }) => return Err(Errno::ESRCH),
             // Like Linux, a signal that cannot be queued fails with `EAGAIN`.
-            Err(ProcessError::OutOfMemory) => Err(Errno::EAGAIN),
-            Err(error) => Err(Errno::from(error)),
-        };
-        // Like Linux, a reaped process fails with `ESRCH` before the signal is checked.
-        let signal = match signal_or_probe(signal) {
-            Ok(signal) => signal,
-            Err(error) => {
-                send(0)?;
-                return Err(error);
-            }
-        };
-        send(signal.map_or(0, |signal| signal.as_i32().cast_unsigned()))?;
+            Err(Errno::ENOMEM) => return Err(Errno::EAGAIN),
+            Err(error) => return Err(error),
+            Ok(_) => return Err(Errno::EIO),
+        }
         // The pidfd may refer to this process.
-        if signal.is_some() {
+        if signal != 0 {
             self.take_signals(true);
         }
         Ok(0)
