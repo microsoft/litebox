@@ -115,6 +115,11 @@ fn is_at_or_below(path: &str, base: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Whether a bind's `source` is a directory, as [`RootFs::build`] takes it.
+pub fn is_directory(source: &Path) -> bool {
+    host::metadata(source).is_ok_and(|metadata| metadata.is_dir())
+}
+
 /// Fails unless the guest finds a bind at `below` its directory bind of source `source` as the
 /// shim does: neither through a symlink, which the guest resolves, nor below a file.
 pub fn check_below(source: &Path, below: &str, at: &str) -> Result<()> {
@@ -611,13 +616,6 @@ impl RootFs {
     /// `litebox_guest_service_protocol::container_root`), parents first. Returns it open for
     /// reading too, as `output` may name another file once written.
     pub fn write_archive(&self, output: &Path, root: &str) -> Result<File> {
-        let failed =
-            |error: io::Error| internal(format!("cannot write {}: {error}", output.display()));
-        let file = host::create(output).map_err(failed)?;
-        let mut writer = BufWriter::new(file);
-        // An image's hard links write their content once, under the first name; the broker still
-        // gives each name an inode of its own, with its target's mode.
-        let mut payloads = HashMap::new();
         let guest_service = Node::File {
             source: Source::Host(self.guest_service.clone()),
             mode: 0o755,
@@ -634,6 +632,31 @@ impl RootFs {
         .into_iter()
         .chain(directories)
         .chain((self.nodes.iter()).map(|(path, node)| (format!("{root}/{path}"), node)));
+        let file = host::create(output)
+            .map_err(|error| internal(format!("cannot write {}: {error}", output.display())))?;
+        self.write(file, &output.display().to_string(), nodes)
+    }
+
+    /// Writes this container's image, `name`, to the new `file`: its root's nodes, the root's as
+    /// `.` (see `litebox_guest_service_protocol::container_image`).
+    pub fn write_image(&self, file: File, name: &str) -> Result<File> {
+        let nodes = [(".".to_owned(), &self.root)]
+            .into_iter()
+            .chain((self.nodes.iter()).map(|(path, node)| (path.clone(), node)));
+        self.write(file, name, nodes)
+    }
+
+    fn write<'a>(
+        &'a self,
+        file: File,
+        output: &str,
+        nodes: impl Iterator<Item = (String, &'a Node)>,
+    ) -> Result<File> {
+        let failed = |error: io::Error| internal(format!("cannot write {output}: {error}"));
+        let mut writer = BufWriter::new(file);
+        // An image's hard links write their content once, under the first name; the broker still
+        // gives each name an inode of its own, with its target's mode.
+        let mut payloads = HashMap::new();
         for (path, node) in nodes {
             let empty = || Box::new(io::empty());
             let payload = match node {

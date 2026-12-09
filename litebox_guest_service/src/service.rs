@@ -8,9 +8,10 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::path::{Path, PathBuf};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use litebox_guest_service_protocol::guest_service::{
     CloseStdinRequest, CreateContainerRequest, Empty, ExecProcessRequest, Process,
@@ -19,17 +20,17 @@ use litebox_guest_service_protocol::guest_service::{
     WaitProcessResponse, WriteStreamRequest, WriteStreamResponse,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc_async::GuestService;
-use litebox_guest_service_protocol::{ContainerId, container_root};
+use litebox_guest_service_protocol::{ContainerId, container_image, container_root};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{oneshot, watch};
 use ttrpc::Code;
 use ttrpc::r#async::TtrpcContext;
 
-use crate::process::{self, ChildStdio, ExitStatus, Namespaces, Spawned, Streams, status};
+use crate::process::{
+    self, ChildStdio, Cloned, Created, ExitStatus, Namespaces, Spawned, Streams, status,
+};
 
-/// How long the end of the container may take to kill and reap every other guest process.
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most bytes one read returns, as one pipe read does.
 const MAX_READ: u32 = 64 * 1024;
 
@@ -73,8 +74,10 @@ struct Entry {
     pid: Option<libc::pid_t>,
     /// Names the process, once spawned, even once its pid names another.
     pidfd: Option<OwnedFd>,
-    /// The init process and its stdio, until it starts.
-    pending: Option<(Process, ChildStdio)>,
+    /// The init process, until its start is launched.
+    pending: Option<Pending>,
+    /// Set once its program runs, which opens its terminal, if any.
+    started: bool,
     terminal: bool,
     stdin: Option<Stream>,
     stdout: Option<Stream>,
@@ -95,6 +98,7 @@ impl Entry {
             pid: None,
             pidfd: None,
             pending: None,
+            started: false,
             terminal,
             stdin: streams.stdin.map(watch).transpose()?,
             stdout: Some(watch(streams.stdout)?),
@@ -105,12 +109,27 @@ impl Entry {
     }
 }
 
+enum Pending {
+    /// To spawn in the guest service's namespaces, in tests.
+    Process(Process, ChildStdio),
+    /// See [`process::create_entry`].
+    Created {
+        control: UnixStream,
+        program: String,
+    },
+}
+
 /// A container: its processes, by exec ID.
 #[derive(Default)]
 struct Container {
     processes: HashMap<String, Entry>,
     /// Set once the init process exited, or its launch failed.
     ended: bool,
+    /// Whether its root is from an image, which made it.
+    image: bool,
+    /// Its init process, once cloned, until it is in `processes`, and its exit if reaped meanwhile.
+    cloned: Option<libc::pid_t>,
+    cloned_exit: Option<ExitStatus>,
 }
 
 impl Container {
@@ -121,7 +140,9 @@ impl Container {
     }
 
     fn check_exec(&mut self, exec_id: &str) -> ttrpc::Result<()> {
-        if self.ended || self.get("")?.pid.is_none() {
+        let ended = self.ended;
+        let init = self.get("")?;
+        if ended || !init.started {
             return Err(status(
                 Code::FAILED_PRECONDITION,
                 "the container is not running",
@@ -174,31 +195,34 @@ pub struct Service {
 
 type Launch = Box<dyn FnOnce(&Shared) + Send>;
 
+/// A container's init process, cloned, until it is ready (see [`Shared::created`]).
+struct Creating {
+    cloned: Cloned,
+    /// The guest service's ends, unless the process has a terminal.
+    pipes: Option<Streams>,
+    process: Process,
+}
+
 struct Shared {
     table: Mutex<Table>,
-    /// Whether each container's processes get PID and mount namespaces of their own.
-    /// Whether each container's processes get PID and mount namespaces of their own: always, but in
-    /// tests, which cannot create them.
-    own_namespaces: bool,
+    /// The guest service's executable (see `crate::setup`). Tests have none, nor namespaces.
+    setup: Option<CString>,
     /// Held by a launch from its checks to its pid's registration, and by the reaper from its
-    /// lookup of a pid to the exit's record: the reaper finds every launched process, and the end
-    /// of the container kills none before its `execve`, which would pass for started. Taken
-    /// before `table`.
+    /// lookup of a pid to the exit's record, so that the reaper finds every launched process.
+    /// Taken before `table`.
     launching: Mutex<()>,
 }
 
 impl Service {
-    /// Gives each container's processes PID and mount namespaces of their own, with the
-    /// container's root file system (see [`litebox_guest_service_protocol::container_root`]) as
-    /// their root. Only guest root may.
-    pub fn new(runtime: tokio::runtime::Handle) -> io::Result<Self> {
-        Self::with_namespaces(runtime, true)
+    /// `setup` is the guest service's executable. Only guest root may create namespaces.
+    pub fn new(runtime: tokio::runtime::Handle, setup: CString) -> io::Result<Self> {
+        Self::with_setup(runtime, Some(setup))
     }
 
-    fn with_namespaces(runtime: tokio::runtime::Handle, own_namespaces: bool) -> io::Result<Self> {
+    fn with_setup(runtime: tokio::runtime::Handle, setup: Option<CString>) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             table: Mutex::default(),
-            own_namespaces,
+            setup,
             launching: Mutex::default(),
         });
         let (launches, queue) = mpsc::channel::<Launch>();
@@ -224,18 +248,11 @@ impl Service {
     }
 
     /// Runs `launch` to its end even if the request is dropped meanwhile.
-    async fn launch(
+    async fn launch<T: Send + 'static>(
         &self,
-        launch: impl FnOnce(&Shared) -> ttrpc::Result<()> + Send + 'static,
-    ) -> ttrpc::Result<Empty> {
-        let (answer, answered) = oneshot::channel();
-        self.launches
-            .send(Box::new(move |shared| {
-                let _ = answer.send(launch(shared));
-            }))
-            .expect("the launcher runs while the service does");
-        answered.await.expect("the launcher runs every launch")?;
-        Ok(Empty::new())
+        launch: impl FnOnce(&Shared) -> ttrpc::Result<T> + Send + 'static,
+    ) -> ttrpc::Result<T> {
+        launch_on(&self.launches, launch).await
     }
 
     async fn read(
@@ -313,8 +330,7 @@ impl Shared {
         loop {
             match process::wait_any(true) {
                 Ok(Some((pid, status))) => {
-                    // A launch midway registers its pid first; launches wait for the end of the
-                    // container.
+                    // A launch midway registers its pid before this looks it up.
                     let _launching = self.launching();
                     let init_of = self.lock().init_of(pid);
                     if let Some(container_id) = init_of {
@@ -329,24 +345,11 @@ impl Shared {
         }
     }
 
-    /// Kills and reaps every other guest process, as the container `container_id` ends with its
-    /// init process. Kills again after each reap, since a kill may miss a child forked meanwhile.
-    // TODO: rely on the end of the container's PID namespace once containers run together.
+    /// Its PID namespace's end killed every other process of the container first.
     fn end_container(&self, container_id: &str) {
         if let Ok(container) = self.lock().container(container_id) {
             container.ended = true;
         }
-        let deadline = Instant::now() + KILL_TIMEOUT;
-        while Instant::now() < deadline {
-            let _ = process::kill(-1, libc::SIGKILL);
-            match process::wait_any(false) {
-                Ok(Some((pid, status))) => self.record(pid, status),
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
-                Err(_) => {}
-            }
-        }
-        log!("guest processes survived the end of the container");
     }
 
     fn record(&self, pid: libc::pid_t, status: ExitStatus) {
@@ -356,44 +359,173 @@ impl Shared {
             .find(|entry| entry.pid == Some(pid) && entry.exit.get().is_none());
         if let Some(entry) = found {
             entry.exit.set(status);
+            return;
+        }
+        let cloned = (table.containers.values_mut())
+            .find(|container| container.cloned == Some(pid) && container.cloned_exit.is_none());
+        if let Some(container) = cloned {
+            container.cloned_exit = Some(status);
         }
     }
 
-    /// The `/dev` the container's processes see, whose terminals they can reopen by name.
-    fn dev(&self, container_id: &str) -> PathBuf {
-        if self.own_namespaces {
-            Path::new(&container_root(container_id)).join("dev")
-        } else {
-            PathBuf::from("/dev")
-        }
+    /// Clones the container's init process, which makes its root and opens its terminal (see
+    /// [`Shared::created`]). The container is in the table already, with no process, and gone if
+    /// this fails.
+    fn create(&self, id: &str, process: Process, setup: &CString) -> ttrpc::Result<Creating> {
+        let cloned = self.clone_init(id, &process, setup);
+        cloned
+            .map(|(cloned, pipes)| Creating {
+                cloned,
+                pipes,
+                process,
+            })
+            .inspect_err(|_| self.abandon(id))
     }
 
-    fn start_init(
+    fn clone_init(
         &self,
-        container_id: &str,
+        id: &str,
         process: &Process,
-        child: &ChildStdio,
-    ) -> ttrpc::Result<()> {
-        let root = CString::new(container_root(container_id))
-            .map_err(|_| status(Code::INVALID_ARGUMENT, "the container ID holds a NUL byte"))?;
-        let namespaces = if self.own_namespaces {
-            Namespaces::New { root: &root }
+        setup: &CString,
+    ) -> ttrpc::Result<(Cloned, Option<Streams>)> {
+        let root_path = container_root(id);
+        let image = (!Path::new(&root_path).exists()).then(|| container_image(id));
+        if let Some(image) = &image {
+            if !Path::new(image).exists() {
+                return Err(status(
+                    Code::FAILED_PRECONDITION,
+                    "the container has neither a root nor an image",
+                ));
+            }
+            std::fs::create_dir_all(format!("/run/containers/{id}"))
+                .and_then(|()| std::fs::create_dir(&root_path))
+                .map_err(|error| {
+                    status(Code::INTERNAL, format!("cannot make the root: {error}"))
+                })?;
+            self.lock().container(id)?.image = true;
+        }
+        let (pipes, child) = if process.terminal {
+            (None, None)
         } else {
-            Namespaces::Shared
+            let (streams, ChildStdio::Pipes(child)) = Streams::pipes()? else {
+                unreachable!("pipes")
+            };
+            (Some(streams), Some(child))
         };
+        let root = process::Root {
+            setup,
+            path: &root_path,
+            image: image.as_deref(),
+        };
+        // Registered before the reaper can reap it.
         let _launching = self.launching();
-        let spawned = process::spawn(process, child, namespaces);
+        let cloned = process::create_entry(process, child, &root)?;
+        self.lock().container(id)?.cloned = Some(cloned.pid);
+        Ok((cloned, pipes))
+    }
+
+    /// Ends the creation of the container `id` once its init process is ready, off the launcher,
+    /// which unpacking an image would hold long.
+    async fn created(&self, id: &str, creating: Creating) -> ttrpc::Result<()> {
+        let Creating {
+            cloned,
+            pipes,
+            process,
+        } = creating;
+        let program = process.args.first().cloned().unwrap_or_default();
+        let entry = match process::wait_ready(cloned, &program).await {
+            Ok(created) => self.entry(created, pipes, &process, program).await,
+            Err(error) => Err(error),
+        };
+        let entry = entry.inspect_err(|_| self.abandon(id))?;
+        // So that the reaper records its exit here or in `cloned_exit`.
+        let _launching = self.launching();
+        let mut table = self.lock();
+        let container = table.container(id)?;
+        if let Some(exit) = container.cloned_exit.take() {
+            entry.exit.set(exit);
+            container.ended = true;
+        }
+        container.processes.insert(String::new(), entry);
+        container.cloned = None;
+        Ok(())
+    }
+
+    async fn entry(
+        &self,
+        created: Created,
+        pipes: Option<Streams>,
+        process: &Process,
+        program: String,
+    ) -> ttrpc::Result<Entry> {
+        let Created {
+            pid,
+            pidfd,
+            control,
+            manager,
+        } = created;
+        let streams = match (pipes, manager) {
+            (Some(streams), _) => Ok(streams),
+            (None, Some(manager)) => Streams::of_terminal(manager).map_err(|error| {
+                status(Code::INTERNAL, format!("cannot use the terminal: {error}"))
+            }),
+            (None, None) => Err(status(Code::INTERNAL, "the setup sent no terminal")),
+        };
+        match streams.and_then(|streams| Entry::new(streams, process.terminal)) {
+            Ok(mut entry) => {
+                entry.pid = Some(pid);
+                entry.pidfd = Some(pidfd);
+                entry.pending = Some(Pending::Created { control, program });
+                Ok(entry)
+            }
+            Err(error) => {
+                // With its root's mount, which pins the mount point.
+                process::kill_and_wait(&pidfd).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Forgets the container `id`, whose creation failed, and removes the root it made.
+    fn abandon(&self, id: &str) {
+        let mut table = self.lock();
+        let image = table
+            .containers
+            .remove(id)
+            .is_some_and(|container| container.image);
+        if image && let Err(error) = remove_root(id) {
+            log!("{}", cannot_remove(error));
+        }
+    }
+
+    fn start_init(&self, container_id: &str, pending: Pending) -> ttrpc::Result<()> {
+        // Through the table's update, so that the reaper records no exit before the start.
+        let _launching = self.launching();
+        let started = match pending {
+            Pending::Created { control, program } => {
+                process::start_entry(control, &program).map(|()| None)
+            }
+            Pending::Process(process, child) => {
+                process::spawn(&process, &child, Namespaces::Shared, Ok)
+                    .map(|(spawned, _)| Some(spawned))
+            }
+        };
         let mut table = self.lock();
         let container = table.container(container_id)?;
         let init = container.get("")?;
-        match spawned {
-            Ok(Spawned { pid, pidfd }) => {
+        match started {
+            Ok(Some(Spawned { pid, pidfd, .. })) => {
                 init.pid = Some(pid);
                 init.pidfd = Some(pidfd);
+                init.started = true;
             }
+            Ok(None) => init.started = true,
             Err(error) => {
-                init.exit.set(ExitStatus::Exited { code: 127 });
-                // No process opened the terminal, so its manager would never report the end.
+                if init.pid.is_none() {
+                    init.exit.set(ExitStatus::Exited { code: 127 });
+                }
+                // Its process never opened the terminal, so its manager would never report the
+                // end.
                 if init.terminal {
                     init.stdin = None;
                     init.stdout = None;
@@ -413,8 +545,17 @@ impl Shared {
         exec_id: String,
         process: &Process,
     ) -> ttrpc::Result<()> {
-        let (streams, child) = Streams::new(process, &self.dev(container_id))?;
-        let mut entry = Entry::new(streams, process.terminal)?;
+        let (streams, child) = match (&self.setup, process.terminal) {
+            (Some(_), true) => {
+                let terminal = ChildStdio::NewTerminal {
+                    rows: process.rows,
+                    columns: process.columns,
+                };
+                (None, terminal)
+            }
+            (Some(_), false) => Streams::pipes().map(|(streams, child)| (Some(streams), child))?,
+            (None, _) => Streams::new(process).map(|(streams, child)| (Some(streams), child))?,
+        };
         let _launching = self.launching();
         let init = {
             let mut table = self.lock();
@@ -422,7 +563,7 @@ impl Shared {
             // The container may have ended since the request's check.
             container.check_exec(&exec_id)?;
             // Into the init's namespaces, if it has its own.
-            if self.own_namespaces {
+            if self.setup.is_some() {
                 (container.get("")?.pidfd.as_ref())
                     .map(OwnedFd::try_clone)
                     .transpose()
@@ -434,9 +575,20 @@ impl Shared {
         let namespace = init
             .as_ref()
             .map_or(Namespaces::Shared, |init| Namespaces::Of(init.as_fd()));
-        let Spawned { pid, pidfd } = process::spawn(process, &child, namespace)?;
+        let (Spawned { pid, pidfd }, mut entry) =
+            process::spawn(process, &child, namespace, |manager| {
+                let streams = match (streams, manager) {
+                    (Some(streams), _) => Ok(streams),
+                    (None, Some(manager)) => Streams::of_terminal(manager).map_err(|error| {
+                        status(Code::INTERNAL, format!("cannot use the terminal: {error}"))
+                    }),
+                    (None, None) => Err(status(Code::INTERNAL, "the helper sent no terminal")),
+                };
+                streams.and_then(|streams| Entry::new(streams, process.terminal))
+            })?;
         entry.pid = Some(pid);
         entry.pidfd = Some(pidfd);
+        entry.started = true;
         let mut table = self.lock();
         table
             .container(container_id)?
@@ -444,6 +596,44 @@ impl Shared {
             .insert(exec_id, entry);
         Ok(())
     }
+}
+
+fn cannot_remove(error: io::Error) -> ttrpc::Error {
+    status(
+        Code::INTERNAL,
+        format!("cannot remove the container's files: {error}"),
+    )
+}
+
+/// Removes an image container's root, and its directory once empty. Its init process must have
+/// ended, which unpins the root's mount point.
+fn remove_root(id: &str) -> io::Result<()> {
+    let removed = std::fs::remove_dir(container_root(id))
+        .and_then(|()| std::fs::remove_dir(format!("/run/containers/{id}")));
+    match removed {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        removed => removed,
+    }
+}
+
+async fn launch_on<T: Send + 'static>(
+    launches: &mpsc::Sender<Launch>,
+    launch: impl FnOnce(&Shared) -> ttrpc::Result<T> + Send + 'static,
+) -> ttrpc::Result<T> {
+    let (answer, answered) = oneshot::channel();
+    launches
+        .send(Box::new(move |shared| {
+            let _ = answer.send(launch(shared));
+        }))
+        .expect("the launcher runs while the service does");
+    answered.await.expect("the launcher runs every launch")
 }
 
 // ttrpc enforces a request's deadline by dropping its handler: the table must be consistent at
@@ -466,16 +656,39 @@ impl GuestService for Service {
                 format!("invalid container ID {id:?}"),
             ));
         }
-        let mut table = self.lock();
-        if table.containers.contains_key(&request.container_id) {
-            return Err(status(Code::ALREADY_EXISTS, "the container exists"));
+        let Some(setup) = self.shared.setup.clone() else {
+            let mut table = self.lock();
+            if table.containers.contains_key(&request.container_id) {
+                return Err(status(Code::ALREADY_EXISTS, "the container exists"));
+            }
+            let (streams, child) = Streams::new(&process)?;
+            let mut entry = Entry::new(streams, process.terminal)?;
+            entry.pending = Some(Pending::Process(process, child));
+            let mut container = Container::default();
+            container.processes.insert(String::new(), entry);
+            table.containers.insert(request.container_id, container);
+            return Ok(Empty::new());
+        };
+        let container_id = request.container_id;
+        {
+            let mut table = self.lock();
+            if table.containers.contains_key(&container_id) {
+                return Err(status(Code::ALREADY_EXISTS, "the container exists"));
+            }
+            // Where the reaper records its init process's exit, once cloned (see `create`).
+            table
+                .containers
+                .insert(container_id.clone(), Container::default());
         }
-        let (streams, child) = Streams::new(&process, &self.shared.dev(&request.container_id))?;
-        let mut entry = Entry::new(streams, process.terminal)?;
-        entry.pending = Some((process, child));
-        let mut container = Container::default();
-        container.processes.insert(String::new(), entry);
-        table.containers.insert(request.container_id, container);
+        // To its end even if the request's deadline passes.
+        let (shared, launches) = (Arc::clone(&self.shared), self.launches.clone());
+        tokio::spawn(async move {
+            let id = container_id.clone();
+            let creating = launch_on(&launches, move |shared| shared.create(&id, process, &setup));
+            shared.created(&container_id, creating.await?).await
+        })
+        .await
+        .map_err(|error| status(Code::INTERNAL, format!("creating: {error}")))??;
         Ok(Empty::new())
     }
 
@@ -484,24 +697,19 @@ impl GuestService for Service {
         _ctx: &TtrpcContext,
         request: StartContainerRequest,
     ) -> ttrpc::Result<Empty> {
-        let (process, child) = {
+        let pending = {
             let mut table = self.lock();
-            table.container(&request.container_id)?;
-            // TODO: run containers together once each has a PID namespace.
-            let another_runs = table.containers.iter().any(|(container_id, container)| {
-                *container_id != request.container_id
-                    && (container.processes.get(""))
-                        .is_some_and(|init| init.pending.is_none() && init.exit.get().is_none())
-            });
-            if another_runs {
-                return Err(status(Code::FAILED_PRECONDITION, "another container runs"));
+            let container = table.container(&request.container_id)?;
+            if container.ended {
+                return Err(status(Code::FAILED_PRECONDITION, "the container ended"));
             }
-            (table.get(&request.container_id, "")?.pending.take())
+            (container.get("")?.pending.take())
                 .ok_or_else(|| status(Code::FAILED_PRECONDITION, "the container started"))?
         };
         let container_id = request.container_id;
-        self.launch(move |shared| shared.start_init(&container_id, &process, &child))
-            .await
+        self.launch(move |shared| shared.start_init(&container_id, pending))
+            .await?;
+        Ok(Empty::new())
     }
 
     async fn remove_container(
@@ -509,19 +717,44 @@ impl GuestService for Service {
         _ctx: &TtrpcContext,
         request: RemoveContainerRequest,
     ) -> ttrpc::Result<Empty> {
-        let mut table = self.lock();
-        let container = table.container(&request.container_id)?;
-        // Not just the init: an end of the container that times out may leave processes running.
-        let created = (container.processes.get("")).is_some_and(|init| init.pending.is_some());
-        let exited = (container.processes.values()).all(|entry| entry.exit.get().is_some());
-        let removable = created || exited;
-        if !removable {
-            return Err(status(Code::FAILED_PRECONDITION, "the container runs"));
+        let id = &request.container_id;
+        if ContainerId::new(id).is_none() {
+            return Err(status(
+                Code::INVALID_ARGUMENT,
+                format!("invalid container ID {id:?}"),
+            ));
         }
-        for entry in container.processes.values() {
-            entry.closed.close();
+        let (setup, image) = {
+            let mut table = self.lock();
+            let container = table.container(id)?;
+            // Its init process may have been released.
+            let init = container.processes.get("");
+            // Created, or its start failed, its setup ending, whose exit the reaper may not have
+            // recorded yet.
+            let unstarted = init.is_some_and(|init| !init.started);
+            let exited = (container.processes.values()).all(|entry| entry.exit.get().is_some());
+            if !unstarted && !exited {
+                return Err(status(Code::FAILED_PRECONDITION, "the container runs"));
+            }
+            // An unstarted init process, which pins its root's mount point, ends unreported: its
+            // waits end with the container.
+            let setup = container
+                .processes
+                .get_mut("")
+                .filter(|_| unstarted)
+                .and_then(|init| init.pidfd.take());
+            let container = table.containers.remove(id).unwrap_or_default();
+            for entry in container.processes.values() {
+                entry.closed.close();
+            }
+            (setup, container.image)
+        };
+        if let Some(setup) = setup {
+            process::kill_and_wait(&setup).await;
         }
-        table.containers.remove(&request.container_id);
+        if image {
+            remove_root(id).map_err(cannot_remove)?;
+        }
         Ok(Empty::new())
     }
 
@@ -539,7 +772,8 @@ impl GuestService for Service {
             .check_exec(&request.exec_id)?;
         let (container_id, exec_id) = (request.container_id, request.exec_id);
         self.launch(move |shared| shared.start_exec(&container_id, exec_id, &process))
-            .await
+            .await?;
+        Ok(Empty::new())
     }
 
     async fn signal_process(
@@ -549,16 +783,29 @@ impl GuestService for Service {
     ) -> ttrpc::Result<Empty> {
         let signal = libc::c_int::try_from(request.signal)
             .map_err(|_| status(Code::INVALID_ARGUMENT, "bad signal"))?;
-        let mut table = self.lock();
-        let entry = table.get(&request.container_id, &request.exec_id)?;
-        let (Some(pidfd), None) = (&entry.pidfd, entry.exit.get()) else {
-            return Err(status(Code::NOT_FOUND, "the process is not running"));
+        let (pidfd, init) = {
+            let mut table = self.lock();
+            let container = table.container(&request.container_id)?;
+            let init = (container.get("")?.pidfd.as_ref()).map(OwnedFd::try_clone);
+            let entry = container.get(&request.exec_id)?;
+            // A created one is the guest service still.
+            let (Some(pidfd), None, true) = (&entry.pidfd, entry.exit.get(), entry.started) else {
+                return Err(status(Code::NOT_FOUND, "the process is not running"));
+            };
+            let pidfd = pidfd.try_clone();
+            let dup = |error| status(Code::INTERNAL, format!("dup: {error}"));
+            (pidfd.map_err(dup)?, init.transpose().map_err(dup)?)
         };
-        // TODO: only the container's processes once containers run together.
-        let sent = if request.all {
-            process::kill(-1, signal)
-        } else {
-            process::signal(pidfd, signal)
+        let sent = match (request.all, init, &self.shared.setup) {
+            // Its init process's `SIGKILL` ends the rest of its PID namespace.
+            (true, Some(init), Some(_)) if signal == libc::SIGKILL => {
+                process::signal(&init, signal)
+            }
+            (true, Some(init), Some(_)) => process::signal_namespace(init.as_fd(), signal)
+                .await
+                .and(process::signal(&init, signal)),
+            (true, _, None) => process::kill(-1, signal),
+            _ => process::signal(&pidfd, signal),
         };
         match sent {
             Err(error) if error.raw_os_error() != Some(libc::ESRCH) => {
@@ -672,7 +919,7 @@ impl GuestService for Service {
         let mut table = self.lock();
         let entry = table.get(&request.container_id, &request.exec_id)?;
         // Closing the manager would remove the subsidiary, which the process could not open then.
-        if entry.terminal && entry.pid.is_none() && entry.exit.get().is_none() {
+        if entry.terminal && !entry.started && entry.exit.get().is_none() {
             return Err(status(
                 Code::FAILED_PRECONDITION,
                 "the terminal's process has not started",
@@ -799,14 +1046,14 @@ mod tests {
         ExitStatus::Exited { code }
     }
 
-    /// Reaps `pid` as the reaper does, without the kills of a container's end.
+    /// Reaps `pid` as the reaper does.
     fn reap(service: &Service, pid: libc::pid_t) {
         let status = wait_exit(pid);
         end(service, pid);
         service.shared.record(pid, status);
     }
 
-    /// Ends the container whose init is `pid`, as the reaper does, without the kills.
+    /// Ends the container whose init is `pid`, as the reaper does.
     fn end(service: &Service, pid: libc::pid_t) {
         let mut table = service.lock();
         if let Some(container_id) = table.init_of(pid) {
@@ -831,8 +1078,8 @@ mod tests {
         }
     }
 
-    /// Runs the service on one thread, as `run` does, but without the reaper, whose `kill(-1)`
-    /// would reach the user's processes: tests reap what they start.
+    /// Runs the service on one thread, as `run` does, but without the reaper, which would reap any
+    /// child of the test's: tests reap what they start.
     fn with_client(test: impl AsyncFnOnce(Service, GuestServiceClient)) {
         let dir = tempfile::tempdir().unwrap();
         let address = format!("unix://{}", dir.path().join("socket").display());
@@ -842,9 +1089,8 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            // Not root: the containers share the guest service's namespaces.
-            let service =
-                Service::with_namespaces(tokio::runtime::Handle::current(), false).unwrap();
+            // Not root: the containers share the guest service's namespaces and root.
+            let service = Service::with_setup(tokio::runtime::Handle::current(), None).unwrap();
             let mut server = Server::new()
                 .bind(&address)
                 .unwrap()
@@ -856,8 +1102,8 @@ mod tests {
         });
     }
 
-    /// Holds off launches, as the end of the container does, until the returned sender drops or
-    /// 5 s pass.
+    /// Holds off launches, as the reaper does while it records an exit, until the returned sender
+    /// drops or 5 s pass.
     fn hold_launches(service: &Service) -> mpsc::Sender<()> {
         let (held, holding) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
@@ -946,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_reach_the_container_they_name_which_run_one_at_a_time() {
+    fn requests_reach_the_container_they_name_which_run_together() {
         with_client(async |service, client| {
             let echo = || process(&["sh", "-c", "read line; echo \"$line\""]);
             for container_id in ["a", "b"] {
@@ -962,20 +1208,11 @@ mod tests {
                 let invalid = client.create_container(deadline(), &invalid).await;
                 assert_eq!(code(invalid), Code::INVALID_ARGUMENT);
             }
-            client
-                .start_container(deadline(), &start_request("a"))
-                .await
-                .unwrap();
-            let both = client
-                .start_container(deadline(), &start_request("b"))
-                .await;
-            assert_eq!(code(both), Code::FAILED_PRECONDITION);
             for container_id in ["a", "b"] {
-                // `b` starts once `a` ended.
-                if container_id == "b" {
-                    let start = start_request(container_id);
-                    client.start_container(deadline(), &start).await.unwrap();
-                }
+                let start = start_request(container_id);
+                client.start_container(deadline(), &start).await.unwrap();
+            }
+            for container_id in ["b", "a"] {
                 let data = format!("{container_id}\n");
                 let write = write_request(container_id, data.as_bytes());
                 client.write_stdin(deadline(), &write).await.unwrap();
@@ -1035,7 +1272,8 @@ mod tests {
             // An ended init's pid no longer names it.
             assert_eq!(service.lock().init_of(pid), None);
             service.shared.record(pid, status);
-            // Nor while a process survives the end, as when the kills time out.
+            // Nor while another of its processes runs: in tests, without PID namespaces, the end of
+            // the init ends none.
             let survived = client.remove_container(deadline(), &remove).await;
             assert_eq!(code(survived), Code::FAILED_PRECONDITION);
             let write = WriteStreamRequest {

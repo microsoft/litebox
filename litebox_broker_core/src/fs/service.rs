@@ -2038,16 +2038,18 @@ pub fn mount_in_mem(process: &BrokerProcess, path: &str, user: FileUser) -> Resu
 
 /// Moves the mount whose root the absolute path `source` names to the absolute path `target`, as
 /// Linux's `mount(source, target, NULL, MS_MOVE, NULL)`. Only a move onto the root is supported,
-/// for the caller only: it gets a view of that mount and the mounts below it, and the new root as
-/// its working directory.
+/// for the caller only: it gets a view of that mount and the mounts below it, with the broker's
+/// `/proc` and `/dev` mounted on the new root's directories of those names unless mounts are there
+/// already, and the new root as its working directory.
 ///
 /// In Linux, the moved mount only covers the old root, which stays each process's root until it
 /// calls `chroot(".")`, and reachable until `pivot_root` and an unmount remove it. Here, a process's
 /// root is its view's, so the old root is gone at once.
 ///
 /// Fails with `NotOwner` unless `user` is root, `NotSupported` unless `target` names the root,
-/// `InvalidArgument` unless `source` names the root of a mount other than `/`, and `Busy` if other
-/// processes share the caller's view.
+/// `InvalidArgument` unless `source` names the root of a mount other than `/`, `Busy` if other
+/// processes share the caller's view, `NoSpace` if the runtime mount budget lacks room for `/proc`
+/// and `/dev`, and with a failed lookup's error if their directories cannot be looked up.
 pub fn move_mount(
     process: &BrokerProcess,
     source: &str,
@@ -2442,7 +2444,7 @@ fn file_read_directory_error(error: ReadDirError) -> FileError {
     }
 }
 
-fn file_status_error(error: FileStatusError) -> FileError {
+pub(super) fn file_status_error(error: FileStatusError) -> FileError {
     match error {
         FileStatusError::PathError(error) => file_path_error(error),
         FileStatusError::ClosedFd | FileStatusError::Io => FileError::Io,

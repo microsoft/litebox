@@ -59,7 +59,10 @@ struct MountResources {
     allocators: InodeAllocators,
     virtual_dir_allocator: InodeAllocator,
     runtime_mounts: AtomicUsize,
+    devices: Option<DevicesFactory>,
 }
+
+type DevicesFactory = Box<dyn Fn(InodeAllocator) -> Box<dyn Backend> + Send + Sync>;
 
 struct RuntimeMountSlot(Arc<MountResources>);
 
@@ -85,6 +88,7 @@ impl Drop for RuntimeMountSlot {
 pub struct ComposerBuilder<Platform: RawSyncPrimitivesProvider> {
     mounts: Vec<(String, Box<dyn Backend>)>,
     allocators: InodeAllocators,
+    devices: Option<DevicesFactory>,
     _sync: PhantomData<fn() -> Platform>,
 }
 
@@ -347,6 +351,40 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         path: &str,
         make: impl FnOnce(InodeAllocator) -> B,
     ) -> Result<(), MountError> {
+        self.mount_boxed(path, |allocator| Box::new(make(allocator)))
+    }
+
+    /// Mounts `/proc` and, with [`ComposerBuilder::runtime_devices`], `/dev` on the root's
+    /// directories of those names, which `is_dir` looks up, unless mounts are at or below them.
+    /// Fails with `is_dir`'s error before mounting anything. For mounts guests may request, see
+    /// the `XXX` on `Resolver::mount_in_mem`.
+    pub(super) fn mount_proc_and_dev<E>(
+        &self,
+        is_dir: impl Fn(&str) -> Result<bool, E>,
+    ) -> Result<Result<(), MountError>, E> {
+        // A missing directory would pin a name the backend lacks in other views.
+        let vacant = |name: &str| {
+            let path = [name.to_string()];
+            let relation =
+                MountRelation::of(self.state.read().mounts.iter().map(Arc::as_ref), &path);
+            Ok(relation == MountRelation::Unrelated && is_dir(&format!("/{name}"))?)
+        };
+        let proc = vacant("proc")?;
+        let dev = match &self.resources.devices {
+            Some(make) if vacant("dev")? => Some(make),
+            _ => None,
+        };
+        if proc && let Err(error) = self.mount("/proc", ProcFs::new) {
+            return Ok(Err(error));
+        }
+        Ok(dev.map_or(Ok(()), |make| self.mount_boxed("/dev", make)))
+    }
+
+    fn mount_boxed(
+        &self,
+        path: &str,
+        make: impl FnOnce(InodeAllocator) -> Box<dyn Backend>,
+    ) -> Result<(), MountError> {
         let path = parse_mount_path(path)?;
         let mut state = self.state.write();
         // XXX(jayb): No mount stacking or unmount; Linux would stack here instead of EBUSY.
@@ -354,11 +392,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             return Err(MountError::Busy);
         }
         let slot = RuntimeMountSlot::reserve(&self.resources)?;
-        let mount = Mount::new(
-            path,
-            Box::new(make(self.resources.allocators.next())),
-            Some(slot),
-        );
+        let mount = Mount::new(path, make(self.resources.allocators.next()), Some(slot));
         if state.mounts.iter().any(|other| {
             other.has_caller_relative_ancestor(&mount.path)
                 || mount.has_caller_relative_ancestor(&other.path)
@@ -405,12 +439,23 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             // XXX(jayb): Each builder numbers devices from 1, so nesting composers (unsupported
             // for now) would collide device IDs unless the outer `InodeAllocators` is threaded in.
             allocators: InodeAllocators::new(),
+            devices: None,
             _sync: PhantomData,
         }
     }
 }
 
 impl<Platform: RawSyncPrimitivesProvider> ComposerBuilder<Platform> {
+    /// Lets a root moved onto `/` get devices made with `make` (see `Composer::mount_proc_and_dev`).
+    #[must_use]
+    pub fn runtime_devices<B: Backend>(
+        mut self,
+        make: impl Fn(InodeAllocator) -> B + Send + Sync + 'static,
+    ) -> Self {
+        self.devices = Some(Box::new(move |allocator| Box::new(make(allocator))));
+        self
+    }
+
     /// Add a backend mounted at `path`.
     #[must_use]
     pub fn mount<B: Backend>(self, path: &str, backend: impl FnOnce(InodeAllocator) -> B) -> Self {
@@ -514,6 +559,7 @@ impl<Platform: RawSyncPrimitivesProvider> ComposerBuilder<Platform> {
                 allocators: self.allocators,
                 virtual_dir_allocator,
                 runtime_mounts: AtomicUsize::new(0),
+                devices: self.devices,
             }),
         })
     }

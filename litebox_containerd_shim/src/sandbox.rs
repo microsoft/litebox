@@ -25,11 +25,11 @@ use litebox_guest_service_protocol::{ContainerId, GUEST_SERVICE_PORT};
 
 #[cfg(target_os = "linux")]
 use self::linux::{
-    Deprivileged, Tree, deprivileged, grant_access, mount_rootfs, socket_dir, socket_root,
-    temp_dir, unmount_rootfs,
+    Deprivileged, Tree, deprivileged, grant_access, mount_rootfs, open_images, socket_dir,
+    socket_root, temp_dir, unmount_rootfs,
 };
 #[cfg(target_os = "linux")]
-pub(crate) use self::linux::{remove_leftovers, run_private_mode};
+pub(crate) use self::linux::{Images, remove_leftovers, run_private_mode};
 #[cfg(unix)]
 use self::unix::{
     Lock, client, connect_bridge, create_dir, create_traversable, default_state_root, lock,
@@ -38,14 +38,32 @@ use self::unix::{
 #[cfg(windows)]
 use self::windows::{
     Deprivileged, Lock, Tree, client, connect_bridge, create_dir, create_traversable,
-    default_state_root, deprivileged, grant_access, lock, private_root, socket_dir, socket_root,
-    temp_dir,
+    default_state_root, deprivileged, grant_access, lock, open_images, private_root, socket_dir,
+    socket_root, temp_dir,
 };
 #[cfg(windows)]
-pub(crate) use self::windows::{init_log, layer_folders, remove_leftovers, run_private_mode};
+pub(crate) use self::windows::{
+    Images, init_log, layer_folders, remove_leftovers, run_private_mode,
+};
 use crate::rootfs::{GUEST_ID, GUEST_SERVICE_PATH};
 use crate::spec::{Bind, Plan};
 use crate::{Backend, Result, internal};
+
+/// What marks a pod's state as left by its sandbox (see [`Images::mark_sandbox_deleted`]).
+const SANDBOX_DELETED: &str = "sandbox-deleted";
+
+impl Images {
+    /// Marks a pod's state as left by its sandbox, deleted before the pod's application containers
+    /// (as containerd deletes a sandbox whose pause exited), so that one of their `delete` actions
+    /// reclaims it after the daemon's death: in the daemon's directory, which the broker cannot
+    /// write.
+    pub fn mark_sandbox_deleted(&self) -> io::Result<()> {
+        match self.create(SANDBOX_DELETED) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    }
+}
 
 /// How long the guest service may take to listen once the broker's bridge takes connections.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -252,6 +270,61 @@ impl StateDir {
 
     pub fn archive(&self) -> PathBuf {
         self.path.join("rootfs.tar")
+    }
+
+    /// A pod's images (see `litebox_guest_service_protocol::container_image`), which the broker
+    /// serves read-only at `/run/images`.
+    pub fn images(&self) -> PathBuf {
+        self.path.join("images")
+    }
+
+    /// Whether [`Images::mark_sandbox_deleted`] marked this pod's state.
+    pub fn sandbox_deleted(&self) -> bool {
+        self.images().join(SANDBOX_DELETED).exists()
+    }
+
+    /// The working directory of the daemon whose first task's state this is: its own, rather than
+    /// that task's bundle, which containerd may delete before the daemon's other tasks' (a pod's
+    /// sandbox's), and which the crate reads the daemon's `address` in at its exit.
+    fn daemon_dir(&self) -> PathBuf {
+        let id = self.path.file_name().unwrap_or_default().to_string_lossy();
+        self.path.with_file_name(format!(".daemon-{id}"))
+    }
+
+    /// Creates [`Self::daemon_dir`], the daemon's alone, with its `address`, `socket`.
+    pub fn create_daemon_dir(&self, socket: &str) -> io::Result<PathBuf> {
+        self.private_roots()?;
+        if let Some(parent) = self.path.parent() {
+            create_traversable(parent)?;
+        }
+        let directory = self.daemon_dir();
+        create_dir(&directory)?;
+        std::fs::write(directory.join("address"), socket)?;
+        Ok(directory)
+    }
+
+    /// Removes [`Self::daemon_dir`], once its daemon ended.
+    pub fn remove_daemon_dir(&self) {
+        self.remove_paths(&[self.daemon_dir()]);
+    }
+
+    /// Leaves [`Self::daemon_dir`], the daemon's working directory, for its removal: Windows
+    /// keeps a working directory.
+    pub fn leave_daemon_dir(&self) {
+        if let Some(parent) = self.daemon_dir().parent()
+            && let Err(error) = std::env::set_current_dir(parent)
+        {
+            log::warn!("cannot leave the daemon's directory: {error}");
+        }
+    }
+
+    /// Creates [`Self::images`] before the broker runs, the daemon's, which the broker's user
+    /// reads.
+    pub fn create_images(&self) -> Result<Images> {
+        let images = self.images();
+        create_dir(&images)
+            .and_then(|()| open_images(self, &images))
+            .map_err(|error| internal(format!("cannot create {}: {error}", images.display())))
     }
 
     fn payload(&self) -> PathBuf {

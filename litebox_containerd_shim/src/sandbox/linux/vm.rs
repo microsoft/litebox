@@ -182,6 +182,9 @@ pub fn guardian_arguments(
     let vm = Vm {
         state,
         kernel,
+        // TODO: count a pod's application containers' roots, which the guest unpacks into its RAM
+        // after the boot, or serve them from their images instead (see the guest service's
+        // `setup`).
         memory_mib: memory_mib(plan.resources.memory, payload_size),
         cpus: cpus(plan.resources.cpus, host_cpus),
         network: !policy.is_empty(),

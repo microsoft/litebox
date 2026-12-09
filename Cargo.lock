@@ -2076,6 +2076,8 @@ dependencies = [
  "async-trait",
  "libc",
  "litebox_guest_service_protocol",
+ "protobuf",
+ "tar",
  "tempfile",
  "tokio",
  "ttrpc",

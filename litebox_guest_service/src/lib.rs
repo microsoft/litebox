@@ -22,14 +22,18 @@ macro_rules! log {
 
 mod process;
 mod service;
+mod setup;
 
 use std::convert::Infallible;
+use std::ffi::CString;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::sync::Arc;
 
 use litebox_guest_service_protocol::GUEST_SERVICE_PORT;
 use litebox_guest_service_protocol::guest_service_ttrpc_async::create_guest_service;
 
-/// Runs the guest service until the broker ends.
+/// Runs the guest service until the broker ends; or, as `litebox-guest-service init`, a container's
+/// setup.
 pub fn run() -> ! {
     // A panic would leave a request unanswered, the table's lock poisoned or the reaper stopped:
     // as process 1, the guest service ends instead.
@@ -37,7 +41,18 @@ pub fn run() -> ! {
         log!("{info}");
         std::process::abort();
     }));
-    // Only LiteBox's first guest process has these, and confines `kill(-1)` to the guest.
+    let mut args = std::env::args_os();
+    let program = args.next().unwrap_or_default();
+    if args
+        .next()
+        .is_some_and(|mode| mode.as_bytes() == setup::MODE.to_bytes())
+    {
+        setup::run();
+    }
+    let program = CString::new(program.into_vec())
+        .unwrap_or_else(|_| fail("the guest service's path holds a NUL byte"));
+    // Only LiteBox's first guest process has these: it adopts the guest's orphans, which the
+    // reaper reaps.
     if (std::process::id(), std::os::unix::process::parent_id()) != (1, 0) {
         fail("not the first process of a LiteBox guest");
     }
@@ -52,7 +67,7 @@ pub fn run() -> ! {
         fail("not guest root, which the containers' namespaces need");
     }
     // Every thread starts now, so that none can fail to start later.
-    let service = service::Service::new(runtime.handle().clone())
+    let service = service::Service::new(runtime.handle().clone(), program)
         .and_then(|service| {
             let reaper = service.clone();
             std::thread::Builder::new()

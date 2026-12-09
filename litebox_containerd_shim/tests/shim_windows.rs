@@ -408,7 +408,6 @@ impl Shim {
     fn finish(&mut self, broker: u32) {
         self.delete("").unwrap();
         assert!(is_gone(broker));
-        self.assert_cleaned_up();
         let request = ShutdownRequest {
             id: "c".to_owned(),
             ..Default::default()
@@ -423,6 +422,8 @@ impl Shim {
         });
         let status = self.daemon.wait().unwrap();
         assert!(status.success(), "the daemon exited with {status}");
+        // With the daemon's working directory, which it removes as it exits.
+        self.assert_cleaned_up();
     }
 }
 
@@ -1324,6 +1325,59 @@ fn a_created_container_is_deleted_with_its_broker() {
         ]
     );
     assert_eq!(shim.output("c.out"), "");
+}
+
+/// A CRI pod's application container runs in its sandbox's broker, from an image of its own root.
+#[test]
+#[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
+fn a_pod_s_application_container_runs_from_its_image() {
+    let mut shim = Shim::launch(&process(&["guest", "root", "wait"]));
+    let pod = serde_json::json!({"io.kubernetes.cri.sandbox-id": "c"});
+    shim.configure(|spec| spec["annotations"] = pod.clone());
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let later = shim.path("d");
+    std::fs::create_dir(&later).unwrap();
+    std::fs::copy(shim.bundle.join("rootfs.tar"), later.join("rootfs.tar")).unwrap();
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(shim.bundle.join("config.json")).unwrap()).unwrap();
+    spec["process"] = process(&["guest", "write", "/etc/later", "later"]);
+    spec["annotations"] = pod;
+    std::fs::write(later.join("config.json"), spec.to_string()).unwrap();
+    let create = CreateTaskRequest {
+        id: "d".to_owned(),
+        bundle: later.to_str().unwrap().to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.create(deadline(), &create).unwrap().pid, pid);
+    // Unpacked, the image is gone.
+    let images = shim.state_dir().join("images");
+    assert_eq!(std::fs::read_dir(images).unwrap().count(), 0);
+    let start = StartRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.start(deadline(), &start).unwrap();
+    let wait = WaitRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
+    // The sandbox's root is its own.
+    shim.exec("e1", &["guest", "read", "/bin", "/etc/later"], "")
+        .unwrap();
+    shim.start("e1").unwrap();
+    assert_eq!(shim.wait("e1"), 82);
+    shim.delete("e1").unwrap();
+    let delete = DeleteRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.delete(deadline(), &delete).unwrap();
+    assert!(!is_gone(pid));
+    shim.kill("", 9).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
 }
 
 #[test]

@@ -339,9 +339,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// Calls `install` with a new view rooted at the mount whose root the absolute path `source`
-    /// names (see [`Composer::rerooted_view`]) if the absolute path `target` names the root. The
-    /// mount lock is held throughout, so no mount, `mkdir`, `rmdir`, or `rename` in a related view
-    /// interleaves.
+    /// names (see [`Composer::rerooted_view`]) if the absolute path `target` names the root, with
+    /// `/proc` and `/dev` mounted on its directories of those names (see
+    /// [`Composer::mount_proc_and_dev`]). The mount lock is held throughout, so no mount, `mkdir`,
+    /// `rmdir`, or `rename` in a related view interleaves.
+    ///
+    /// Fails with `NoSpace` if those mounts exhaust the runtime mount budget, and with the error
+    /// of a failed lookup of those directories other than a missing one.
     pub(super) fn with_rerooted_view<'a, T>(
         &self,
         context: impl Into<Context<'a>>,
@@ -379,12 +383,27 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let backend = composer
             .rerooted_view(&open(source)?)
             .ok_or(FileError::InvalidArgument)?;
-        Ok(install(Resolver {
+        let view = Resolver {
             backend,
             flocks: Arc::clone(&self.flocks),
             members: AtomicUsize::new(0),
             _sync: PhantomData,
-        }))
+        };
+        // Any other failure fails the move: the root could not get these later.
+        let is_dir = |path: &str| match view.file_status(context, None, path, false) {
+            Ok(status) => Ok(status.file_type == super::FileType::Directory),
+            Err(FileStatusError::PathError(
+                PathError::NoSuchFileOrDirectory | PathError::MissingComponent,
+            )) => Ok(false),
+            Err(error) => Err(super::service::file_status_error(error)),
+        };
+        view.backend
+            .mount_proc_and_dev(is_dir)?
+            .map_err(|error| match error {
+                super::composer::MountError::NoSpace => FileError::NoSpace,
+                _ => FileError::InvalidArgument,
+            })?;
+        Ok(install(view))
     }
 
     /// Resolve `path` from `anchor` (or the root) to normalized components, following symbolic

@@ -10,9 +10,11 @@
 //! exits with 0 if the test passed, 1 otherwise.
 //!
 //! A test is a `programs.json` (see [`programs`]). The client creates and starts one container,
-//! whose init is `--init` (a program that waits until killed), runs the entries in order, each run
-//! an exec process, the runs of a group at once, then kills the container's init. It stops at the
-//! first failed entry (unless `--keep-going`) or when its connection to the guest service fails.
+//! whose init is `--init` (a program that waits until killed), and whose root is the pod archive's;
+//! runs the entries in order, each run an exec process, the runs of a group at once; then kills the
+//! container's init. With `--siblings`, the container and others, which run beside it and before
+//! it, are from images. It stops at the first failed entry (unless `--keep-going`) or when its
+//! connection to the guest service fails.
 //! It prints `PASS  run INDEX (LABEL)` or `FAIL  run INDEX (LABEL): WHY` per run, then, if any
 //! failed, `FAIL: failed: run INDEX (LABEL), ...`.
 //! With `--counted`, it only lists the entries with checks that only the VM kernel makes
@@ -55,6 +57,10 @@ struct Cli {
     /// The container's init: a program that waits until killed.
     #[arg(long, default_value = "/container_init")]
     init: String,
+    /// Containers to run in turn before the runs, beside one that runs throughout, each, and the
+    /// runs' container too, from an image rather than the pod archive's root.
+    #[arg(long, default_value_t = 0)]
+    siblings: usize,
     /// The `console_stdin` runs' input.
     #[arg(long)]
     input: Option<PathBuf>,
@@ -140,7 +146,7 @@ fn run(cli: &Cli) -> Result<()> {
         None => None,
     };
     let service = connect(cli)?;
-    let container = Container::start(service, &cli.init, output, input)?;
+    let container = Container::start(service, &cli.init, cli.siblings, output, input)?;
     let mut failures = Vec::new();
     let mut lost = false;
     for (first, entry) in selected {
