@@ -164,6 +164,20 @@ impl Inner {
             })
     }
 
+    /// Kills the process once its CPU time reaches its hard `RLIMIT_CPU`, as
+    /// the host kills a runner process: see [`Self::die`] for what the caller
+    /// must not do afterward.
+    pub(crate) fn enforce_cpu_time_limit(&self) {
+        let seconds = self.broker.cpu_time_limit();
+        if seconds == u64::MAX || self.is_dead() {
+            return;
+        }
+        let CpuUsage { user, system } = self.usage();
+        if user.saturating_add(system) >= seconds.saturating_mul(1_000_000_000) {
+            self.die(crate::Dead::Killed("CPU time limit"));
+        }
+    }
+
     /// As `thread` is reaped, after its last run.
     pub(crate) fn keep_usage(&self, thread: &Thread) {
         let usage = thread.usage(self.platform);

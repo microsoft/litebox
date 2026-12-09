@@ -44,6 +44,7 @@ recvmmsg.c
 recvmsg.c
 regular_file_readiness.c
 rename.c
+rlimit_parent.c
 scm_rights_parent.c
 sendfile.c
 sendmmsg.c
