@@ -1243,6 +1243,15 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
         );
     }
     assert_eq!(local.read_link(USER, None, "/absolute").unwrap(), "target");
+    // Other absolute targets name guest paths, as with a Linux bind mount.
+    assert_eq!(
+        local.read_link(USER, None, "/escape").unwrap(),
+        outside.to_str().unwrap()
+    );
+    assert_eq!(
+        local.read_link(USER, None, "/tool_escape").unwrap(),
+        outside_alternative.to_str().unwrap()
+    );
     assert_eq!(local.read_link(USER, None, "/tool").unwrap(), "target");
     assert_eq!(
         local.read_link(USER, None, "/sub/tool").unwrap(),

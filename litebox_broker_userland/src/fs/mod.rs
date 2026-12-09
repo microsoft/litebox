@@ -9,7 +9,9 @@
 //! resolver follows their targets inside the guest namespace; an absolute target below the root is
 //! reported as an equivalent relative target so it stays correct wherever the backend is mounted.
 //! An indirect absolute target, such as a tool alternative, is reported as the first target below
-//! the root that its host link chain reaches; any other absolute target is rejected.
+//! the root that its host link chain reaches. On Unix hosts, any other absolute target is reported
+//! unchanged, so it names a guest path, as with a Linux bind mount: the resolver confines it to
+//! the guest namespace rather than reaching the host file. Other rooted targets are rejected.
 //!
 //! External host namespace changes may occur between broker operations, but must not race
 //! an operation's checks and subsequent filesystem access. Windows pins directory path
@@ -819,9 +821,10 @@ impl Backend for LocalFs {
         self.check_walked_dir(dir, WalkError::Io)?;
         let target = dir.location.read_link_at(name).map_err(walk_error)?;
         // The guest root is wherever this backend is mounted, so an absolute target below the host
-        // root becomes the equivalent path relative to the link's directory. Any other rooted
-        // target (including Windows drive- or root-relative forms) is rejected unless its host
-        // link chain reaches a name below the root.
+        // root becomes the equivalent path relative to the link's directory, as does one whose
+        // host link chain reaches a name below the root. Any other absolute Unix target is a guest
+        // path, which the resolver follows in the guest namespace; other rooted targets (Windows
+        // drive- or root-relative forms) have no guest equivalent and are rejected.
         if matches!(
             target.components().next(),
             Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
@@ -830,10 +833,14 @@ impl Backend for LocalFs {
                 .location
                 .checked_names_under(&self.root)
                 .map_err(walk_error)?;
-            let (Some(inside), Ok(depth)) = (
-                first_target_under_root(&root, &target),
-                dir_name.strip_prefix(&root),
-            ) else {
+            let inside = first_target_under_root(&root, &target);
+            #[cfg(unix)]
+            if inside.is_none()
+                && let Some(target) = target.to_str()
+            {
+                return Ok(target.into());
+            }
+            let (Some(inside), Ok(depth)) = (inside, dir_name.strip_prefix(&root)) else {
                 litebox_util_log::debug!(
                     target:? = target;
                     "rejecting host symlink with an absolute target outside the root"
