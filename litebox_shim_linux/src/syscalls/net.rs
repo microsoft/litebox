@@ -26,7 +26,10 @@ use litebox::{
 };
 use litebox_broker_protocol::{
     error::ErrorCode,
-    fd::{FdCreate, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd},
+    fd::{
+        FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd,
+        VsockOperation,
+    },
     fs::FileOpenFlags,
     socket::{self, ShutdownMode},
     vsock_socket::VsockAddress,
@@ -43,10 +46,11 @@ use zerocopy::FromBytes as _;
 
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::syscalls::{
+    fd_cache::Fd,
     file::AnyTypedFd,
     inet::{self, InetSocket},
     unix::{self, UnixSocket, UnixSocketAddr},
-    vsock::{self, VsockSocket},
+    vsock,
 };
 use crate::{GlobalState, ShimPlatform, Task};
 use crate::{UserPtr, UserPtrMut};
@@ -55,10 +59,10 @@ use crate::{UserPtr, UserPtrMut};
 /// number of entries per `sendmmsg`. See `UIO_MAXIOV` in `<uapi/linux/uio.h>`.
 const UIO_MAXIOV: usize = 1024;
 
-enum ReceiveSocket<Platform: ShimPlatform> {
+pub(super) enum SocketFd<Platform: ShimPlatform> {
     Inet(Arc<InetSocket<Platform>>),
     Unix(Arc<UnixSocket<Platform>>),
-    Vsock(Arc<VsockSocket<Platform>>),
+    Vsock(FdInfo),
 }
 
 /// How a receive call receives from its socket, which the socket's family decides.
@@ -74,23 +78,27 @@ pub(super) struct ReceivePlan {
     pub(super) copies_data: bool,
 }
 
-impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
-    fn from_typed(socket: &AnyTypedFd<Platform>) -> Result<Self, Errno> {
-        match socket {
-            AnyTypedFd::Inet(fd) => Ok(Self::Inet(fd.clone())),
-            AnyTypedFd::Unix(fd) => Ok(Self::Unix(fd.clone())),
-            AnyTypedFd::Vsock(fd) => Ok(Self::Vsock(fd.clone())),
-            AnyTypedFd::Epoll(_) => Err(Errno::ENOTSOCK),
+impl<Platform: ShimPlatform> SocketFd<Platform> {
+    fn dispatch<R>(
+        &self,
+        inet_op: impl FnOnce(&InetSocket<Platform>) -> R,
+        unix_op: impl FnOnce(&UnixSocket<Platform>) -> R,
+        vsock_op: impl FnOnce(FdInfo) -> R,
+    ) -> R {
+        match self {
+            Self::Inet(fd) => inet_op(fd),
+            Self::Unix(fd) => unix_op(fd),
+            Self::Vsock(fd) => vsock_op(*fd),
         }
     }
 
     /// Plans a receive call with `flags`.
     fn plan(&self, flags: ReceiveFlags) -> Result<ReceivePlan, Errno> {
         match self {
-            ReceiveSocket::Inet(socket) => socket.receive_plan(flags),
-            ReceiveSocket::Unix(socket) => Ok(socket.receive_plan()),
+            Self::Inet(socket) => socket.receive_plan(flags),
+            Self::Unix(socket) => Ok(socket.receive_plan()),
             // Vsock sockets don't support `MSG_WAITALL`.
-            ReceiveSocket::Vsock(_) => Ok(ReceivePlan {
+            Self::Vsock(_) => Ok(ReceivePlan {
                 is_stream: true,
                 wait_all: false,
                 timeout: None,
@@ -109,8 +117,10 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
     ///
     /// A Unix socket stores the objects the received data carried in `objects`, and discards them
     /// without it unless peeking.
+    #[expect(clippy::too_many_arguments, reason = "shared socket receive arguments")]
     fn receive(
         &self,
+        task: &Task<Platform>,
         cx: &WaitContext<'_, Platform>,
         buf: impl ReadBuffer,
         flags: ReceiveFlags,
@@ -120,7 +130,7 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
     ) -> Result<usize, Errno> {
         let want_source = source_addr.is_some();
         let (size, addr) = match self {
-            ReceiveSocket::Inet(socket) => {
+            Self::Inet(socket) => {
                 let mut addr = None;
                 let size = socket.receive(
                     cx,
@@ -131,13 +141,13 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
                 )?;
                 (size, addr.map(SocketAddress::Inet))
             }
-            ReceiveSocket::Unix(socket) => {
+            Self::Unix(socket) => {
                 let mut addr = None;
                 let size =
                     socket.recvfrom(cx, buf, flags, want_source.then_some(&mut addr), objects)?;
                 (size, addr.map(SocketAddress::Unix))
             }
-            ReceiveSocket::Vsock(socket) => (socket.receive(cx, buf, flags)?, None),
+            Self::Vsock(fd) => (task.vsock_receive(*fd, cx, buf, flags)?, None),
         };
         if let (Some(source_addr), Some(addr)) = (source_addr, addr) {
             *source_addr = Some(addr);
@@ -145,19 +155,31 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
         Ok(size)
     }
 
+    fn needs_probe(&self, prefix: Option<&Result<usize, Errno>>, requested: usize) -> bool {
+        // For vsock, receiving into a nonempty valid prefix checks both state and data in one call.
+        let minimum = if matches!(self, Self::Vsock(_)) {
+            1
+        } else {
+            requested
+        };
+        prefix.is_some_and(|prefix| !matches!(prefix, Ok(len) if *len >= minimum))
+    }
+
     /// Peeks at the socket's data, returning whether it has any.
     fn probe(
         &self,
+        task: &Task<Platform>,
         cx: &WaitContext<'_, Platform>,
         flags: ReceiveFlags,
         has_prior_progress: bool,
     ) -> Result<bool, Errno> {
         // Vsock sockets cannot peek, but probe without taking data.
-        if let ReceiveSocket::Vsock(socket) = self {
-            return socket.probe(cx, flags);
+        if let Self::Vsock(fd) = self {
+            return task.vsock_probe(*fd, cx, flags);
         }
         let mut probe = [0];
         self.receive(
+            task,
             cx,
             &mut probe,
             flags | ReceiveFlags::PEEK,
@@ -170,30 +192,12 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
 }
 
 impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
-    pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<AnyTypedFd<Platform>, Errno> {
-        let fd = self
-            .fd(GuestFd::try_from(sockfd).map_err(|_| Errno::EBADF)?)?
-            .into_typed()
-            .ok_or(Errno::ENOTSOCK)?;
-        match fd {
-            AnyTypedFd::Inet(_) | AnyTypedFd::Unix(_) | AnyTypedFd::Vsock(_) => Ok(fd),
-            AnyTypedFd::Epoll(_) => Err(Errno::ENOTSOCK),
-        }
-    }
-
-    fn with_typed_socket<R>(
-        &self,
-        global: &GlobalState<Platform>,
-        socket: &AnyTypedFd<Platform>,
-        inet_op: impl FnOnce(&InetSocket<Platform>) -> Result<R, Errno>,
-        unix_op: impl FnOnce(&UnixSocket<Platform>) -> Result<R, Errno>,
-        vsock_op: impl FnOnce(&VsockSocket<Platform>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        match socket {
-            AnyTypedFd::Inet(fd) => global.with_inet_socket(fd, inet_op),
-            AnyTypedFd::Unix(fd) => global.with_unix_socket(fd, unix_op),
-            AnyTypedFd::Vsock(fd) => global.with_vsock_socket(fd, vsock_op),
-            AnyTypedFd::Epoll(_) => Err(Errno::ENOTSOCK),
+    pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<SocketFd<Platform>, Errno> {
+        match self.fd(GuestFd::try_from(sockfd).map_err(|_| Errno::EBADF)?)? {
+            Fd::Typed(AnyTypedFd::Inet(fd)) => Ok(SocketFd::Inet(fd)),
+            Fd::Typed(AnyTypedFd::Unix(fd)) => Ok(SocketFd::Unix(fd)),
+            Fd::Broker(info) if info.kind == FdKind::Vsock => Ok(SocketFd::Vsock(info)),
+            _ => Err(Errno::ENOTSOCK),
         }
     }
 }
@@ -633,7 +637,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     #[cfg(test)]
     pub(super) fn do_accept(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         peer: Option<&mut SocketAddress>,
         flags: SockFlags,
     ) -> Result<GuestFd, Errno> {
@@ -647,7 +651,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn accept_and_publish(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         flags: SockFlags,
         want_peer: bool,
         publish: impl FnOnce(Option<SocketAddress>) -> Result<(), Errno>,
@@ -657,18 +661,26 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         use litebox_broker_protocol::unix_socket::AcceptUnixSocketRequest;
         let status = open_flags(flags);
-        let (object, listener): (_, &dyn IOPollable) = match socket {
-            AnyTypedFd::Inet(fd) if fd.is_stream() => (
+        let cloexec = flags.contains(SockFlags::CLOEXEC);
+        let files = self.files.borrow().clone();
+        let mutation = files.mutation();
+        let (response, unix_peer) = match socket {
+            SocketFd::Vsock(fd) => (self.vsock_accept(*fd, status, cloexec)?, None),
+            SocketFd::Inet(fd) if fd.is_stream() => self.accept_typed(
                 FdCreate::AcceptInet(AcceptSocketRequest {
                     handle: fd.inet_socket().handle(),
                     flags: status,
                 }),
                 &**fd,
-            ),
-            AnyTypedFd::Inet(_) => return Err(Errno::EOPNOTSUPP),
-            AnyTypedFd::Unix(fd) => {
+                || fd.receive_timeout(),
+                cloexec,
+                false,
+                true,
+            )?,
+            SocketFd::Inet(_) => return Err(Errno::EOPNOTSUPP),
+            SocketFd::Unix(fd) => {
                 let unix = fd.unix_socket();
-                (
+                self.accept_typed(
                     FdCreate::AcceptUnix {
                         request: AcceptUnixSocketRequest {
                             handle: unix.handle(),
@@ -678,95 +690,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         name: None,
                     },
                     &**fd,
-                )
+                    || match unix.get_option(OptionName::ReceiveTimeout)? {
+                        SocketOptionValue::ReceiveTimeout(timeout) => Ok(timeout),
+                        _ => Err(Errno::EIO),
+                    },
+                    cloexec,
+                    want_peer,
+                    false,
+                )?
             }
-            AnyTypedFd::Vsock(fd) => (
-                FdCreate::AcceptVsock {
-                    handle: fd.vsock_socket().handle(),
-                    flags: status,
-                },
-                &**fd,
-            ),
-            AnyTypedFd::Epoll(_) => return Err(Errno::ENOTSOCK),
-        };
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
-        let mut attempt = || {
-            let request = FdRequest {
-                pending_child: self.pending_fd_child(),
-                operation: FdOperation::Create {
-                    object: object.clone(),
-                    cloexec: flags.contains(SockFlags::CLOEXEC),
-                },
-            };
-            let result = if want_peer && matches!(socket, AnyTypedFd::Unix(_)) {
-                self.global.litebox.accept_unix_fd(request)
-            } else {
-                self.global
-                    .litebox
-                    .fd_request(request)
-                    .map(|response| (response, None))
-            };
-            match result {
-                Err(ErrorCode::WouldBlock) => Err(TryOpError::TryAgain),
-                Err(error) => Err(TryOpError::Other(super::fd_cache::fd_errno(
-                    error,
-                    Errno::ENOBUFS,
-                ))),
-                Ok((FdResponse::SocketFailed(socket::SocketError::NotConnected), _))
-                    if matches!(socket, AnyTypedFd::Inet(_)) =>
-                {
-                    Err(TryOpError::Other(Errno::EINVAL))
-                }
-                Ok((FdResponse::SocketFailed(error), _))
-                    if matches!(socket, AnyTypedFd::Vsock(_)) =>
-                {
-                    Err(TryOpError::Other(
-                        litebox::vsock_socket::errors::VsockSocketError::Socket(error).into(),
-                    ))
-                }
-                Ok(result) => Ok(result),
-            }
-        };
-        let (response, unix_peer) = match attempt() {
-            Err(TryOpError::TryAgain) => {
-                let timeout = match socket {
-                    AnyTypedFd::Inet(fd) => fd.receive_timeout()?,
-                    AnyTypedFd::Unix(fd) => {
-                        match fd.unix_socket().get_option(OptionName::ReceiveTimeout)? {
-                            SocketOptionValue::ReceiveTimeout(timeout) => timeout,
-                            _ => return Err(Errno::EIO),
-                        }
-                    }
-                    _ => None,
-                };
-                self.wait_cx()
-                    .with_timeout(timeout)
-                    .wait_on_events(
-                        false,
-                        Events::IN,
-                        |observer, filter| {
-                            listener.register_observer(observer, filter);
-                            Ok(())
-                        },
-                        &mut attempt,
-                    )
-                    .map_err(|error| match error {
-                        TryOpError::TryAgain | TryOpError::WaitError(WaitError::TimedOut) => {
-                            Errno::EAGAIN
-                        }
-                        TryOpError::WaitError(WaitError::Interrupted)
-                            if timeout.is_none() && !matches!(socket, AnyTypedFd::Vsock(_)) =>
-                        {
-                            Errno::ERESTARTSYS
-                        }
-                        TryOpError::WaitError(WaitError::Interrupted) => Errno::EINTR,
-                        TryOpError::Other(error) => error,
-                    })?
-            }
-            Err(TryOpError::Other(error)) => return Err(error),
-            Err(TryOpError::WaitError(_)) => unreachable!(),
-            Ok(response) => response,
         };
         let FdResponse::Installed {
             first,
@@ -802,6 +734,81 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(first.number)
     }
 
+    /// Accepts on an Inet or Unix listener, waiting with its receive timeout.
+    fn accept_typed(
+        &self,
+        object: FdCreate,
+        listener: &dyn IOPollable,
+        timeout: impl FnOnce() -> Result<Option<core::time::Duration>, Errno>,
+        cloexec: bool,
+        unix_peer: bool,
+        is_inet: bool,
+    ) -> Result<
+        (
+            FdResponse,
+            Option<litebox_broker_protocol::unix_socket::UnixSocketName>,
+        ),
+        Errno,
+    > {
+        let mut attempt = || {
+            let request = FdRequest {
+                pending_child: self.pending_fd_child(),
+                operation: FdOperation::Create {
+                    object: object.clone(),
+                    cloexec,
+                },
+            };
+            let result = if unix_peer {
+                self.global.litebox.accept_unix_fd(request)
+            } else {
+                self.global
+                    .litebox
+                    .fd_request(request)
+                    .map(|response| (response, None))
+            };
+            match result {
+                Err(ErrorCode::WouldBlock) => Err(TryOpError::TryAgain),
+                Err(error) => Err(TryOpError::Other(super::fd_cache::fd_errno(
+                    error,
+                    Errno::ENOBUFS,
+                ))),
+                Ok((FdResponse::SocketFailed(socket::SocketError::NotConnected), _)) if is_inet => {
+                    Err(TryOpError::Other(Errno::EINVAL))
+                }
+                Ok(result) => Ok(result),
+            }
+        };
+        match attempt() {
+            Err(TryOpError::TryAgain) => {
+                let timeout = timeout()?;
+                self.wait_cx()
+                    .with_timeout(timeout)
+                    .wait_on_events(
+                        false,
+                        Events::IN,
+                        |observer, filter| {
+                            listener.register_observer(observer, filter);
+                            Ok(())
+                        },
+                        &mut attempt,
+                    )
+                    .map_err(|error| match error {
+                        TryOpError::TryAgain | TryOpError::WaitError(WaitError::TimedOut) => {
+                            Errno::EAGAIN
+                        }
+                        TryOpError::WaitError(WaitError::Interrupted) if timeout.is_none() => {
+                            Errno::ERESTARTSYS
+                        }
+                        TryOpError::WaitError(WaitError::Interrupted) => Errno::EINTR,
+                        TryOpError::Other(error) => error,
+                    })
+            }
+            Err(TryOpError::Other(error)) => Err(error),
+            Err(TryOpError::WaitError(_)) => unreachable!(),
+            Ok(response) => Ok(response),
+        }
+    }
+
     /// Handle syscall `connect`
     pub(crate) fn sys_connect(
         &self,
@@ -811,23 +818,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<(), Errno> {
         let socket = self.files.borrow().socket_from_raw(fd)?;
         // A vsock socket's state decides before its address is parsed.
-        if let AnyTypedFd::Vsock(fd) = &socket {
+        if let SocketFd::Vsock(fd) = socket {
             let address = vsock::read_connect_address::<Platform>(sockaddr, addrlen)?;
-            return self
-                .global
-                .with_vsock_socket(fd, |socket| socket.connect(&self.wait_cx(), address));
+            return self.vsock_connect(fd, address);
         }
         let sockaddr = read_sockaddr_from_user::<Platform>(sockaddr, addrlen)?;
         self.do_connect(&socket, sockaddr)
     }
     pub(super) fn do_connect(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         sockaddr: SocketAddress,
     ) -> Result<(), Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        socket.dispatch(
             |socket| {
                 let addr = sockaddr.clone().inet().ok_or(Errno::EAFNOSUPPORT)?;
                 socket.connect(&self.wait_cx(), addr)
@@ -836,7 +839,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 let addr = sockaddr.clone().unix().ok_or(Errno::EAFNOSUPPORT)?;
                 file.connect(self, addr)
             },
-            |socket| socket.connect(&self.wait_cx(), sockaddr.clone().vsock()),
+            |fd| self.vsock_connect(fd, sockaddr.clone().vsock()),
         )
     }
 
@@ -848,7 +851,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         addrlen: usize,
     ) -> Result<(), Errno> {
         let socket = self.files.borrow().socket_from_raw(sockfd)?;
-        let sockaddr = if let AnyTypedFd::Vsock(_) = socket {
+        let sockaddr = if let SocketFd::Vsock(_) = socket {
             SocketAddress::Vsock(vsock::read_bind_address::<Platform>(sockaddr, addrlen)?)
         } else {
             read_sockaddr_from_user::<Platform>(sockaddr, addrlen)?
@@ -857,12 +860,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_bind(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         sockaddr: SocketAddress,
     ) -> Result<(), Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        socket.dispatch(
             |socket| {
                 let addr = sockaddr.clone().inet().ok_or(Errno::EAFNOSUPPORT)?;
                 socket.bind(addr)
@@ -871,7 +872,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 let addr = sockaddr.clone().unix().ok_or(Errno::EAFNOSUPPORT)?;
                 file.bind(self, addr)
             },
-            |socket| socket.bind(sockaddr.clone()),
+            |fd| {
+                self.vsock_control(
+                    fd,
+                    VsockOperation::Bind(sockaddr.clone().vsock().ok_or(Errno::EINVAL)?),
+                )
+            },
         )
     }
 
@@ -880,17 +886,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let socket = self.files.borrow().socket_from_raw(sockfd)?;
         self.do_listen(&socket, backlog)
     }
-    pub(super) fn do_listen(
-        &self,
-        socket: &AnyTypedFd<Platform>,
-        backlog: u16,
-    ) -> Result<(), Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+    pub(super) fn do_listen(&self, socket: &SocketFd<Platform>, backlog: u16) -> Result<(), Errno> {
+        socket.dispatch(
             |socket| socket.listen(backlog),
             |file| file.listen(backlog),
-            |socket| socket.listen(backlog),
+            |fd| {
+                self.vsock_control(
+                    fd,
+                    VsockOperation::Listen(
+                        u32::from(backlog)
+                            .min(litebox_broker_protocol::vsock_socket::MAX_VSOCK_LISTEN_BACKLOG),
+                    ),
+                )
+            },
         )
     }
 
@@ -909,13 +917,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             iov_base: buf,
             iov_len: len,
         };
-        let sockaddr = if let AnyTypedFd::Vsock(fd) = &socket {
-            // A vsock socket's destination is never parsed, and fails the send (before `EPIPE`).
+        let sockaddr = if let SocketFd::Vsock(fd) = socket {
             if vsock::copy_destination::<Platform>(addr, addrlen as usize)? {
-                let buf = GuestWriteBuffer::<Platform>::single(&iov);
-                return self.global.with_vsock_socket(fd, |socket| {
-                    socket.sendto(&self.wait_cx(), buf, flags, true)
-                });
+                return self.vsock_send(
+                    fd,
+                    GuestWriteBuffer::<Platform>::single(&iov),
+                    flags,
+                    true,
+                );
             }
             None
         } else {
@@ -931,15 +940,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_sendto(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         buf: impl WriteBuffer,
         flags: SendFlags,
         sockaddr: Option<SocketAddress>,
     ) -> Result<usize, Errno> {
         let is_message_oriented = core::cell::Cell::new(false);
-        let res = self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        let res = socket.dispatch(
             |socket| {
                 is_message_oriented.set(!socket.is_stream());
                 let sockaddr = sockaddr
@@ -956,7 +963,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 is_message_oriented.set(!file.is_stream());
                 file.sendto(self, &buf, flags, addr, &[])
             },
-            |socket| socket.sendto(&self.wait_cx(), &buf, flags, sockaddr.is_some()),
+            |fd| self.vsock_send(fd, &buf, flags, sockaddr.is_some()),
         );
         self.send_sigpipe_on_epipe(&res, is_message_oriented.get(), flags);
         res
@@ -976,7 +983,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     pub(super) fn do_sendmsg(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         msg: &litebox_common_linux::UserMsgHdr,
         flags: SendFlags,
     ) -> Result<usize, Errno> {
@@ -1012,9 +1019,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // socket ignores them.
         let control = copy_send_control::<Platform>(msg.msg_control, msg.msg_controllen)?;
         let is_message_oriented = core::cell::Cell::new(false);
-        let res = self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        let res = socket.dispatch(
             |socket| {
                 is_message_oriented.set(!socket.is_stream());
                 let sock_addr = if copied_destination {
@@ -1038,7 +1043,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 is_message_oriented.set(!file.is_stream());
                 file.sendto(self, &data, flags, unix_addr, &objects)
             },
-            |socket| socket.sendto(&self.wait_cx(), &data, flags, copied_destination),
+            |fd| self.vsock_send(fd, &data, flags, copied_destination),
         );
         self.send_sigpipe_on_epipe(&res, is_message_oriented.get(), flags);
         res
@@ -1099,8 +1104,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         addr: Option<UserPtrMut<u8>>,
         addrlen: UserPtrMut<u32>,
     ) -> Result<usize, Errno> {
-        let typed_socket = self.files.borrow().socket_from_raw(fd)?;
-        let socket = ReceiveSocket::from_typed(&typed_socket)?;
+        let socket = self.files.borrow().socket_from_raw(fd)?;
         let plan = socket.plan(flags)?;
         let cx = self.wait_cx().with_timeout(plan.timeout);
         let mut source_addr = None;
@@ -1114,11 +1118,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let requested_chunk_len = (len - received).min(SOCKET_RECEIVE_OPERATION_SIZE);
             let write_prefix = (plan.is_stream && plan.copies_data && requested_chunk_len != 0)
                 .then(|| user_write_prefix(&self.global.mm, buf, received, requested_chunk_len));
-            let needs_probe = write_prefix.as_ref().is_some_and(
-                |prefix| !matches!(prefix, Ok(prefix) if *prefix == requested_chunk_len),
-            );
+            let needs_probe = socket.needs_probe(write_prefix.as_ref(), requested_chunk_len);
             let data_available = if needs_probe {
-                socket.probe(&cx, flags, received != 0)?
+                socket.probe(self, &cx, flags, received != 0)?
             } else {
                 true
             };
@@ -1140,6 +1142,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
             };
             let size = match socket.receive(
+                self,
                 &cx,
                 (&mut guest).sub_buffer(received, chunk_len),
                 flags,
@@ -1187,13 +1190,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     #[cfg(test)]
     pub(super) fn do_recvfrom(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         buf: impl ReadBuffer,
         flags: ReceiveFlags,
         source_addr: Option<&mut Option<SocketAddress>>,
     ) -> Result<usize, Errno> {
-        let socket = ReceiveSocket::from_typed(socket)?;
-        socket.receive(&self.wait_cx(), buf, flags, false, source_addr, None)
+        socket.receive(self, &self.wait_cx(), buf, flags, false, source_addr, None)
     }
 
     /// Handle syscall `recvmsg`
@@ -1213,14 +1215,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
 
-        let typed_socket = self.files.borrow().socket_from_raw(fd)?;
-        let socket = ReceiveSocket::from_typed(&typed_socket)?;
+        let socket = self.files.borrow().socket_from_raw(fd)?;
         self.do_recvmsg(&socket, msg_ptr, flags)
     }
 
     fn do_recvmsg(
         &self,
-        socket: &ReceiveSocket<Platform>,
+        socket: &SocketFd<Platform>,
         msg_ptr: UserPtrMut<litebox_common_linux::UserMsgHdr>,
         flags: ReceiveFlags,
     ) -> Result<usize, Errno> {
@@ -1235,7 +1236,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         // A Unix socket passes descriptors in control messages; other ancillary data is
         // unsupported.
-        let mut objects = if let ReceiveSocket::Unix(_) = socket {
+        let mut objects = if let SocketFd::Unix(_) = socket {
             Some(unix::ReceivedObjects {
                 limit: unix::max_received_fds(msg_controllen),
                 ..Default::default()
@@ -1272,11 +1273,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .then(|| {
                     iov_write_prefix(&self.global.mm, &iovs, total_received, requested_chunk_len)
                 });
-            let needs_probe = write_prefix.as_ref().is_some_and(
-                |prefix| !matches!(prefix, Ok(prefix) if *prefix == requested_chunk_len),
-            );
+            let needs_probe = socket.needs_probe(write_prefix.as_ref(), requested_chunk_len);
             let data_available = if needs_probe {
-                socket.probe(&cx, flags, total_received != 0)?
+                socket.probe(self, &cx, flags, total_received != 0)?
             } else {
                 true
             };
@@ -1297,6 +1296,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
             };
             let size = match socket.receive(
+                self,
                 &cx,
                 (&mut guest).sub_buffer(total_received, chunk_len),
                 flags,
@@ -1404,8 +1404,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         // Linux looks up the fd before touching vlen/msgvec, so a bogus fd
         // takes priority over a bogus msgvec pointer or vlen == 0.
-        let typed_socket = self.files.borrow().socket_from_raw(fd)?;
-        let socket = ReceiveSocket::from_typed(&typed_socket)?;
+        let socket = self.files.borrow().socket_from_raw(fd)?;
 
         if vlen == 0 {
             return Ok(0);
@@ -1471,8 +1470,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         // Stash the suppressed socket error back onto the socket; Unix sockets don't track
         // asynchronous errors.
-        if let (Some(async_error), ReceiveSocket::Inet(handle)) = (async_error_to_restore, &socket)
-        {
+        if let (Some(async_error), SocketFd::Inet(handle)) = (async_error_to_restore, &socket) {
             handle.set_async_error(async_error);
         }
 
@@ -1498,7 +1496,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let socket = self.files.borrow().socket_from_raw(sockfd)?;
         // A vsock socket has no option to set, so, as Linux for options it does not know, it fails
         // with `ENOPROTOOPT`, at any level.
-        if let AnyTypedFd::Vsock(_) = socket {
+        if let SocketFd::Vsock(_) = socket {
             log_unsupported!("vsock setsockopt(level = {level}, optname = {optname})");
             return Err(Errno::ENOPROTOOPT);
         }
@@ -1510,14 +1508,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_setsockopt(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         optname: SocketOptionName,
         optval: UserPtr<u8>,
         optlen: usize,
     ) -> Result<(), Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        socket.dispatch(
             |socket| socket.setsockopt(&self.global, optname, optval, optlen),
             |file| file.setsockopt(&self.global, optname, optval, optlen),
             // `sys_setsockopt` handles vsock sockets.
@@ -1542,12 +1538,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             Ok(len)
         };
-        let new_len = if let AnyTypedFd::Vsock(fd) = &socket {
+        let new_len = if let SocketFd::Vsock(fd) = socket {
             // A vsock socket's options are not all `SocketOptionName`s (e.g., `SO_DOMAIN`), and,
             // like Linux, it fails with `ENOPROTOOPT` for those it does not know, at any level.
             let len = read_len()?;
-            self.global
-                .with_vsock_socket(fd, |socket| socket.getsockopt(level, optname, optval, len))?
+            self.vsock_getsockopt(fd, level, optname, optval, len)?
         } else {
             let optname = SocketOptionName::try_from(level, optname).ok_or_else(|| {
                 log_unsupported!("setsockopt(level = {level}, optname = {optname})");
@@ -1565,14 +1560,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Returns the length of the option value written to `optval` on success.
     pub(super) fn do_getsockopt(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
         optname: SocketOptionName,
         optval: UserPtrMut<u8>,
         len: u32,
     ) -> Result<usize, Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        socket.dispatch(
             |socket| socket.getsockopt(&self.global, optname, optval, len),
             |file| file.getsockopt(&self.global, optname, optval, len),
             // `sys_getsockopt` handles vsock sockets.
@@ -1593,14 +1586,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_getsockname(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
     ) -> Result<SocketAddress, Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        socket.dispatch(
             |socket| Ok(SocketAddress::Inet(socket.get_local_addr())),
             |unix| unix.get_local_addr().map(SocketAddress::Unix),
-            |socket| socket.get_local_addr().map(SocketAddress::Vsock),
+            |fd| self.vsock_name(fd, false).map(SocketAddress::Vsock),
         )
     }
 
@@ -1617,41 +1608,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_getpeername(
         &self,
-        socket: &AnyTypedFd<Platform>,
+        socket: &SocketFd<Platform>,
     ) -> Result<SocketAddress, Errno> {
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
+        socket.dispatch(
             |socket| socket.get_peer_addr().map(SocketAddress::Inet),
             |file| file.get_peer_addr().map(SocketAddress::Unix),
-            |socket| socket.get_peer_addr().map(SocketAddress::Vsock),
+            |fd| self.vsock_name(fd, true).map(SocketAddress::Vsock),
         )
     }
 
     /// Handle syscall `shutdown`
     pub(crate) fn sys_shutdown(&self, sockfd: i32, how: i32) -> Result<(), Errno> {
         let socket = self.files.borrow().socket_from_raw(sockfd)?;
-        self.do_shutdown(&socket, how)
-    }
-    fn do_shutdown(&self, socket: &AnyTypedFd<Platform>, how: i32) -> Result<(), Errno> {
-        // Linux validates the fd (EBADF, ENOTSOCK) before `how` (EINVAL),
-        // so resolve the socket first and validate `how`
-        // only inside the matching branch.
-        self.files.borrow().with_typed_socket(
-            &self.global,
-            socket,
-            |socket| {
-                let how = ShutdownHow::try_from(how).map_err(|_| Errno::EINVAL)?;
-                socket.shutdown(how)
-            },
-            |file| {
-                let how = ShutdownHow::try_from(how).map_err(|_| Errno::EINVAL)?;
-                file.shutdown(how)
-            },
-            |socket| {
-                let how = ShutdownHow::try_from(how).map_err(|_| Errno::EINVAL)?;
-                socket.shutdown(how)
-            },
+        let how = ShutdownHow::try_from(how).map_err(|_| Errno::EINVAL)?;
+        socket.dispatch(
+            |socket| socket.shutdown(how),
+            |file| file.shutdown(how),
+            |fd| self.vsock_control(fd, VsockOperation::Shutdown(shutdown_mode(how))),
         )
     }
 }
@@ -1682,7 +1655,7 @@ mod tests {
     fn typed_socket(
         task: &TestTask,
         fd: GuestFd,
-    ) -> crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform> {
+    ) -> super::SocketFd<crate::syscalls::tests::TestPlatform> {
         task.files
             .borrow()
             .socket_from_raw(i32::try_from(fd.0).unwrap())
@@ -1718,7 +1691,7 @@ mod tests {
         task.do_sendto(&new_sender_typed, b"new", SendFlags::empty(), None)
             .unwrap();
 
-        let socket = super::ReceiveSocket::from_typed(&old_receiver_typed).unwrap();
+        let socket = old_receiver_typed;
         assert_eq!(
             task.sys_dup(
                 new_receiver.0.try_into().unwrap(),
@@ -1733,6 +1706,7 @@ mod tests {
         // The borrowed handle can be retired, but must never address the replacement.
         assert_eq!(
             socket.receive(
+                &task,
                 &task.wait_cx(),
                 &mut old,
                 ReceiveFlags::empty(),

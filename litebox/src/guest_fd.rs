@@ -9,6 +9,7 @@ use litebox_broker_protocol::{
     error::ErrorCode,
     fd::{FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest, FdResponse, MAX_FD_IO_SIZE},
     fs::{FileError, MAX_FILE_TRANSFER_SIZE},
+    socket::{MAX_SOCKET_TRANSFER_SIZE, SocketError},
     terminal::{TerminalOperation, TerminalResponse},
 };
 use litebox_platform::{
@@ -36,6 +37,8 @@ pub enum FdIoError {
     Broker(#[from] ErrorCode),
     #[error(transparent)]
     File(#[from] FileError),
+    #[error("socket error: {0:?}")]
+    Socket(SocketError),
     #[error(transparent)]
     Wait(#[from] WaitError),
     #[error("guest buffer access faulted")]
@@ -77,6 +80,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     false,
                     None,
                     copied == 0,
+                    None,
                 );
                 let count = match result {
                     Ok(count) => count,
@@ -126,6 +130,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                 true,
                 Some(&buffer),
                 true,
+                None,
             )
         })
     }
@@ -141,7 +146,67 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         if bytes.len() > MAX_FD_IO_SIZE as usize {
             return Err(ErrorCode::InvalidArgument.into());
         }
-        self.fd_io(pending_child, fd, cx, bytes, None, true, None, true)
+        self.fd_io(pending_child, fd, cx, bytes, None, true, None, true, None)
+    }
+
+    /// Receives one window from a vsock stream.
+    pub fn fd_vsock_receive(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        mut buffer: impl ReadBuffer,
+        nonblocking: bool,
+    ) -> Result<usize, FdIoError> {
+        with_staging(
+            buffer.len().min(MAX_SOCKET_TRANSFER_SIZE as usize),
+            |staging| {
+                let count = self.fd_io(
+                    pending_child,
+                    fd,
+                    cx,
+                    staging,
+                    None,
+                    false,
+                    None,
+                    true,
+                    Some(nonblocking),
+                )?;
+                if count != 0 {
+                    buffer
+                        .copy_from_slice_at(0, &staging[..count])
+                        .map_err(|_| FdIoError::Fault)?;
+                }
+                Ok(count)
+            },
+        )
+    }
+
+    /// Sends stream windows on the same open socket, returning any progress before an error.
+    pub fn fd_vsock_send(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        buffer: impl WriteBuffer,
+        nonblocking: bool,
+    ) -> Result<usize, FdIoError> {
+        with_staging(
+            buffer.len().min(MAX_SOCKET_TRANSFER_SIZE as usize),
+            |staging| {
+                self.fd_io(
+                    pending_child,
+                    fd,
+                    cx,
+                    staging,
+                    None,
+                    true,
+                    Some(&buffer),
+                    true,
+                    Some(nonblocking),
+                )
+            },
+        )
     }
 
     /// Controls a terminal, retaining its open file while waiting for it to drain.
@@ -152,44 +217,69 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         cx: &WaitContext<'_, P>,
         operation: TerminalOperation,
     ) -> Result<TerminalResponse, FdIoError> {
+        match self.wait_fd(
+            pending_child,
+            fd,
+            cx,
+            Events::OUT,
+            |file| FdOperation::Terminal { file, operation },
+            None,
+        )? {
+            FdResponse::Terminal(response) => Ok(response),
+            FdResponse::FileFailed(error) => Err(error.into()),
+            _ => Err(ErrorCode::Internal.into()),
+        }
+    }
+
+    /// Retries a descriptor operation after readiness notifications for its open file.
+    /// An optional cancellation operation can report how the interrupted operation ended.
+    pub fn wait_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        events: Events,
+        mut operation: impl FnMut(FdIoTarget) -> FdOperation,
+        cancel: Option<fn(FdIoTarget) -> FdOperation>,
+    ) -> Result<FdResponse, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let pollable = self.observe_fd(fd.handle);
         let observer = Arc::new(PolleeObserver::new(cx.waker().clone()));
         pollable
             .pollee()
-            .register_observer(Arc::downgrade(&observer) as _, Events::OUT);
-        let mut file = FdIoTarget::Number {
-            fd: fd.number,
-            handle: fd.handle,
+            .register_observer(Arc::downgrade(&observer) as _, events);
+        let request = |operation| {
+            broker.fd_request(FdRequest {
+                pending_child,
+                operation,
+            })
         };
+        let broker_error = |error| match error {
+            BrokerControlError::Broker(error) => FdIoError::Broker(error),
+            _ => ErrorCode::Internal.into(),
+        };
+        let mut file = fd.into();
         loop {
             observer.reset();
-            match broker.fd_request(FdRequest {
-                pending_child,
-                operation: FdOperation::Terminal { file, operation },
-            }) {
-                Ok(FdResponse::Terminal(response)) => return Ok(response),
-                Ok(FdResponse::FileFailed(error)) => return Err(error.into()),
+            match request(operation(file)) {
                 Ok(FdResponse::WouldBlock { object, retry, .. }) => {
                     debug_assert_eq!(object, fd.handle);
                     file = FdIoTarget::Retry(retry);
                     if let Err(error) = cx.wait_until(|| observer.is_ready()) {
-                        let _ = broker.fd_request(FdRequest {
-                            pending_child,
-                            operation: FdOperation::CancelIo(retry),
-                        });
+                        if let Some(cancel) = cancel {
+                            return request(cancel(file)).map_err(broker_error);
+                        }
+                        let _ = request(FdOperation::CancelIo(retry));
                         return Err(error.into());
                     }
                 }
+                Ok(response) => return Ok(response),
                 Err(BrokerControlError::Broker(error)) => return Err(error.into()),
-                _ => {
+                Err(error) => {
                     if let FdIoTarget::Retry(retry) = file {
-                        let _ = broker.fd_request(FdRequest {
-                            pending_child,
-                            operation: FdOperation::CancelIo(retry),
-                        });
+                        let _ = request(FdOperation::CancelIo(retry));
                     }
-                    return Err(ErrorCode::Internal.into());
+                    return Err(broker_error(error));
                 }
             }
         }
@@ -206,6 +296,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         write: bool,
         source: Option<&dyn WriteBuffer>,
         wait: bool,
+        vsock_nonblocking: Option<bool>,
     ) -> Result<usize, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let mut file = match offset {
@@ -221,7 +312,13 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         };
         let pollable = self.observe_fd(fd.handle);
         let observer = Arc::new(PolleeObserver::new(cx.waker().clone()));
-        let events = if write { Events::OUT } else { Events::IN };
+        let events = if vsock_nonblocking.is_some() {
+            Events::IN | Events::OUT
+        } else if write {
+            Events::OUT
+        } else {
+            Events::IN
+        };
         pollable
             .pollee()
             .register_observer(Arc::downgrade(&observer) as _, events);
@@ -254,13 +351,13 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             }
             let more = !wait || total - transferred > remaining.len();
             observer.reset();
-            match broker.fd_io(
-                pending_child,
-                file,
-                write,
-                more,
-                &mut staging[remaining.clone()],
-            ) {
+            let window = &mut staging[remaining.clone()];
+            let result = if let Some(nonblocking) = vsock_nonblocking {
+                broker.fd_vsock_io(pending_child, file, write, more, nonblocking, window)
+            } else {
+                broker.fd_io(pending_child, file, write, more, window)
+            };
+            match result {
                 Ok(FdResponse::Io(count)) => return Ok(transferred + count as usize),
                 Ok(FdResponse::Continue {
                     retry,
@@ -268,7 +365,12 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                 }) => {
                     file = FdIoTarget::Retry(retry);
                     transferred += count as usize;
-                    remaining.start += count as usize;
+                    if vsock_nonblocking.is_some() {
+                        // The next stream attempt can send a full window again after a short write.
+                        remaining = 0..0;
+                    } else {
+                        remaining.start += count as usize;
+                    }
                     continue;
                 }
                 Ok(FdResponse::WouldBlock {
@@ -282,6 +384,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     remaining.start += count as usize;
                 }
                 Ok(FdResponse::FileFailed(error)) => break error.into(),
+                Ok(FdResponse::SocketFailed(error)) => break FdIoError::Socket(error),
                 // Broker operation errors consume the retry. Only a local failure can leave it pending.
                 Err(BrokerControlError::Broker(error)) => break FdIoError::from(error),
                 _ => {

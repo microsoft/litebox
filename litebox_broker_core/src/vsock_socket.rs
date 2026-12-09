@@ -36,8 +36,8 @@ use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::socket::{
-    MAX_SOCKET_TRANSFER_SIZE, SendFlags, ShutdownMode, SocketConnectionStatus, SocketError,
-    SocketOutcome, SocketType,
+    MAX_SOCKET_TRANSFER_SIZE, ShutdownMode, SocketConnectionStatus, SocketError, SocketOutcome,
+    SocketType,
 };
 use litebox_broker_protocol::vsock_socket::{
     CreateVsockSocketRequest, MAX_VSOCK_LISTEN_BACKLOG, VsockAddress, VsockCid,
@@ -45,13 +45,16 @@ use litebox_broker_protocol::vsock_socket::{
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
-use crate::object::{ObjectEntry, ObjectRights, ProvidedReadiness, StatusFlags};
+#[cfg(any(test, feature = "test-support"))]
+use crate::object::ObjectRights;
+use crate::object::{ObjectEntry, ProvidedReadiness, StatusFlags};
 use crate::process::PendingObjectReference;
 use crate::quota::QuotaReservation;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, SharedReadinessWatchers};
 use crate::socket::{PlatformStreamReceive, SocketAccount};
 use crate::{BrokerError, BrokerProcess, Result};
 
+mod fd;
 pub mod transport;
 
 /// Broker-wide vsock provider supplied by the platform, which owns the port
@@ -195,7 +198,7 @@ pub struct AcceptedPlatformVsockSocket {
     pub remote_address: VsockAddress,
 }
 
-/// Broker socket and peer returned by [`accept`].
+/// Broker socket and peer returned by an accept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcceptedBrokerVsockSocket {
     /// Handle naming the accepted socket.
@@ -248,13 +251,7 @@ pub fn create(
     )
 }
 
-/// Binds a socket to `address`.
-pub fn bind(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    address: VsockAddress,
-) -> Result<SocketOutcome<()>> {
-    let (socket, _) = lease(process, handle, ObjectRights::WRITE)?;
+fn bind_socket(socket: &VsockSocketResource, address: VsockAddress) -> Result<SocketOutcome<()>> {
     let _binding = socket.binding.lock();
     socket.socket.bind(address)
 }
@@ -263,15 +260,14 @@ pub fn bind(
 ///
 /// A `backlog` above [`MAX_VSOCK_LISTEN_BACKLOG`] fails with
 /// `UnsupportedOperation`, and a port the policy denies with `PolicyDenied`.
-pub fn listen(
+fn listen_socket(
     process: &BrokerProcess,
-    handle: ObjectHandle,
+    socket: &VsockSocketResource,
     backlog: u32,
 ) -> Result<SocketOutcome<()>> {
     if backlog > MAX_VSOCK_LISTEN_BACKLOG {
         return Err(BrokerError::UnsupportedOperation);
     }
-    let (socket, _) = lease(process, handle, ObjectRights::WRITE)?;
     let _binding = socket.binding.lock();
     // The provider fails the listen of an unbound socket.
     if let Some(address) = socket.socket.local_address() {
@@ -289,14 +285,13 @@ pub fn listen(
 /// Accepts one pending connection as a new socket with the status flags
 /// `flags`, within [`FileOpenFlags::STATUS`], charged to the listener's
 /// process.
-pub fn accept(
+fn accept_socket(
     process: &BrokerProcess,
-    handle: ObjectHandle,
+    listener: &VsockSocketResource,
     flags: FileOpenFlags,
     readiness_sink: Arc<dyn ReadinessSink>,
 ) -> Result<SocketOutcome<AcceptedBrokerVsockSocket>> {
     let status = StatusFlags::new(flags)?;
-    let (listener, nonblocking) = lease(process, handle, ObjectRights::WAIT)?;
     let rights = process
         .core
         .policy
@@ -312,7 +307,7 @@ pub fn accept(
         }
         Err(error) => {
             readiness.retire();
-            return Err(would_block_error(error, nonblocking));
+            return Err(error);
         }
     };
     let resource = VsockSocketResource {
@@ -338,12 +333,11 @@ pub fn accept(
 /// Only connects to the host reach the policy: the provider fails any other
 /// CID after the socket's state checks, which the shim's connect to another
 /// address family relies on.
-pub fn connect(
+fn connect_socket(
     process: &BrokerProcess,
-    handle: ObjectHandle,
+    socket: &VsockSocketResource,
     address: VsockAddress,
 ) -> Result<SocketOutcome<SocketConnectionStatus>> {
-    let (socket, _) = lease(process, handle, ObjectRights::WRITE)?;
     let to_host = address.cid == VsockCid::HOST;
     if to_host {
         match process.core.policy.authorize_vsock_connect(address) {
@@ -368,46 +362,24 @@ pub fn connect(
 }
 
 /// Reports a connect's outcome; see [`PlatformVsockSocket::check_connect`].
-pub fn check_connect(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
+fn check_socket_connect(
+    socket: &VsockSocketResource,
 ) -> Result<SocketOutcome<SocketConnectionStatus>> {
-    let (socket, _) = lease(process, handle, ObjectRights::WRITE)?;
     match socket.socket.check_connect()? {
         SocketOutcome::Completed(SocketConnectionStatus::Failed(_)) => Err(BrokerError::Internal),
         outcome => Ok(outcome),
     }
 }
 
-/// Cancels a connect in progress; see [`PlatformVsockSocket::cancel_connect`].
-pub fn cancel_connect(process: &BrokerProcess, handle: ObjectHandle) -> Result<SocketOutcome<()>> {
-    let (socket, _) = lease(process, handle, ObjectRights::WRITE)?;
-    socket.socket.cancel_connect()
-}
-
-/// Takes a socket's pending error.
-pub fn take_error(process: &BrokerProcess, handle: ObjectHandle) -> Result<Option<SocketError>> {
-    let (socket, _) = lease(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    Ok(socket.socket.take_error())
-}
-
-/// Sends a prefix of `data`, of at most [`MAX_SOCKET_TRANSFER_SIZE`] bytes,
-/// without waiting. No send flag is supported.
-pub fn send(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
+fn send_socket(
+    socket: &VsockSocketResource,
     data: &dyn WriteBuffer,
-    flags: SendFlags,
 ) -> Result<SocketOutcome<usize>> {
     let length = data.len();
-    if flags != SendFlags::NONE || length > MAX_SOCKET_TRANSFER_SIZE as usize {
+    if length > MAX_SOCKET_TRANSFER_SIZE as usize {
         return Err(BrokerError::UnsupportedOperation);
     }
-    let (socket, nonblocking) = lease(process, handle, ObjectRights::WRITE)?;
-    let outcome = socket
-        .socket
-        .send(data)
-        .map_err(|error| would_block_error(error, nonblocking))?;
+    let outcome = socket.socket.send(data)?;
     if let SocketOutcome::Completed(sent) = outcome
         && (sent > length || (sent == 0 && length != 0))
     {
@@ -418,20 +390,15 @@ pub fn send(
 
 /// Receives into the start of `output`, of at most
 /// [`MAX_SOCKET_TRANSFER_SIZE`] bytes, without waiting.
-pub fn receive(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
+fn receive_socket(
+    socket: &VsockSocketResource,
     output: &mut dyn ReadBuffer,
 ) -> Result<SocketOutcome<PlatformStreamReceive>> {
     let length = output.len();
     if length > MAX_SOCKET_TRANSFER_SIZE as usize {
         return Err(BrokerError::UnsupportedOperation);
     }
-    let (socket, nonblocking) = lease(process, handle, ObjectRights::WAIT)?;
-    let outcome = socket
-        .socket
-        .receive(output)
-        .map_err(|error| would_block_error(error, nonblocking))?;
+    let outcome = socket.socket.receive(output)?;
     if let SocketOutcome::Completed(PlatformStreamReceive::Received(received)) = outcome
         && (received > length || (received == 0 && length != 0))
     {
@@ -442,56 +409,108 @@ pub fn receive(
 
 /// Shuts down receiving, sending, or both. Other modes fail with
 /// `UnsupportedOperation`.
-pub fn shutdown(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    mode: ShutdownMode,
-) -> Result<SocketOutcome<()>> {
+fn shutdown_socket(socket: &VsockSocketResource, mode: ShutdownMode) -> Result<SocketOutcome<()>> {
     if !matches!(
         mode,
         ShutdownMode::Read | ShutdownMode::Write | ShutdownMode::Both
     ) {
         return Err(BrokerError::UnsupportedOperation);
     }
-    let (socket, _) = lease(process, handle, ObjectRights::WRITE)?;
     socket.socket.shutdown(mode)
 }
 
-/// Returns a socket's local address, or its peer's if `peer` is set.
-pub fn get_name(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    peer: bool,
-) -> Result<Option<VsockAddress>> {
-    let (socket, _) = lease(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    Ok(if peer {
+fn socket_name(socket: &VsockSocketResource, peer: bool) -> Option<VsockAddress> {
+    if peer {
         socket.socket.peer_address()
     } else {
         socket.socket.local_address()
-    })
+    }
 }
 
-/// Returns the socket `handle` names, if the caller holds one of `rights` to
-/// it, and whether it is non-blocking, without holding the object lock.
-fn lease(
-    process: &BrokerProcess,
-    handle: ObjectHandle,
-    rights: ObjectRights,
-) -> Result<(Arc<VsockSocketResource>, bool)> {
-    let object = process.authorized_object_with_any_rights(handle, rights)?;
-    let object = object.read();
-    let ObjectEntry::VsockSocket(socket) = &*object else {
+fn vsock_from_object(object: &ObjectEntry) -> Result<(Arc<VsockSocketResource>, bool)> {
+    let ObjectEntry::VsockSocket(socket) = object else {
         return Err(BrokerError::InvalidRights);
     };
     Ok((Arc::clone(&socket.resource), socket.status.nonblocking()))
 }
 
-/// Returns `error`, reporting a would-block for a socket that is `nonblocking`.
-fn would_block_error(error: BrokerError, nonblocking: bool) -> BrokerError {
-    match error {
-        BrokerError::WouldBlock => BrokerError::would_block(nonblocking),
-        error => error,
+/// Handle-based operations for provider tests that don't install guest descriptors.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_handles {
+    use super::{
+        AcceptedBrokerVsockSocket, Arc, BrokerError, BrokerProcess, FileOpenFlags, ObjectHandle,
+        ObjectRights, PlatformStreamReceive, ReadBuffer, ReadinessSink, Result, ShutdownMode,
+        SocketConnectionStatus, SocketError, SocketOutcome, VsockAddress, VsockSocketResource,
+        WriteBuffer, accept_socket, bind_socket, check_socket_connect, connect_socket,
+        listen_socket, receive_socket, send_socket, shutdown_socket, socket_name,
+        vsock_from_object,
+    };
+    use litebox_broker_protocol::socket::SendFlags;
+
+    macro_rules! operation {
+        ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty, $rights:expr, $run:expr) => {
+            pub fn $name(process: &BrokerProcess, handle: ObjectHandle, $($arg: $ty),*) -> Result<$ret> {
+                let object = process.authorized_object_with_any_rights(handle, $rights)?;
+                let (socket, nonblocking) = vsock_from_object(&object.read())?;
+                ($run)(process, &socket, $($arg),*).map_err(|error| match error {
+                    BrokerError::WouldBlock => BrokerError::would_block(nonblocking),
+                    error => error,
+                })
+            }
+        };
     }
+
+    operation!(
+        bind(address: VsockAddress) -> SocketOutcome<()>,
+        ObjectRights::WRITE,
+        |_, s, a| bind_socket(s, a)
+    );
+    operation!(
+        listen(backlog: u32) -> SocketOutcome<()>,
+        ObjectRights::WRITE,
+        listen_socket
+    );
+    operation!(
+        accept(
+            flags: FileOpenFlags,
+            sink: Arc<dyn ReadinessSink>,
+        ) -> SocketOutcome<AcceptedBrokerVsockSocket>,
+        ObjectRights::WAIT,
+        accept_socket
+    );
+    operation!(
+        connect(address: VsockAddress) -> SocketOutcome<SocketConnectionStatus>,
+        ObjectRights::WRITE,
+        connect_socket
+    );
+    operation!(check_connect() -> SocketOutcome<SocketConnectionStatus>, ObjectRights::WRITE, |_, s| check_socket_connect(s));
+    operation!(cancel_connect() -> SocketOutcome<()>, ObjectRights::WRITE, |_, s: &VsockSocketResource| s.socket.cancel_connect());
+    operation!(take_error() -> Option<SocketError>, ObjectRights::WAIT | ObjectRights::WRITE, |_, s: &VsockSocketResource| Ok(s.socket.take_error()));
+    operation!(
+        get_name(peer: bool) -> Option<VsockAddress>,
+        ObjectRights::WAIT | ObjectRights::WRITE,
+        |_, s, p| Ok(socket_name(s, p))
+    );
+    operation!(
+        send(data: &dyn WriteBuffer, flags: SendFlags) -> SocketOutcome<usize>,
+        ObjectRights::WRITE,
+        |_, s, d, flags| {
+            if flags != SendFlags::NONE {
+                return Err(BrokerError::UnsupportedOperation);
+            }
+            send_socket(s, d)
+        }
+    );
+    operation!(
+        receive(output: &mut dyn ReadBuffer) -> SocketOutcome<PlatformStreamReceive>,
+        ObjectRights::WAIT,
+        |_, s, o| receive_socket(s, o)
+    );
+    operation!(
+        shutdown(mode: ShutdownMode) -> SocketOutcome<()>,
+        ObjectRights::WRITE,
+        |_, s, m| shutdown_socket(s, m)
+    );
 }
 
 /// Returns `reference`'s registration, the watchers (already including it, for
@@ -605,12 +624,14 @@ impl Drop for VsockSocketResource {
 mod tests {
     use alloc::collections::VecDeque;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use litebox_broker_protocol::socket::SendFlags;
     use std::sync::Mutex as StdMutex;
     use std::vec::Vec;
 
     use litebox_broker_protocol::fs::SetStatusFlagsRequest;
     use litebox_broker_protocol::vsock_socket::VsockPort;
 
+    use super::test_handles::*;
     use super::*;
     use crate::readiness::tests::TestReadinessSink;
     use crate::test_support::{TestBroker, TestBrokerBuilder};

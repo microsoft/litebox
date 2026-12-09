@@ -34,7 +34,6 @@ use crate::{
     process::ProcessError,
     sync::RawSyncPrimitivesProvider,
     unix_socket::UnixSocket,
-    vsock_socket::VsockSocket,
 };
 
 /// Errors returned by readiness queues.
@@ -67,8 +66,6 @@ pub enum ReadinessTarget<'a, Platform: RawSyncPrimitivesProvider + TimeProvider>
     UnixSocket(&'a UnixSocket<Platform>),
     /// An IPv4 socket.
     InetSocket(&'a InetSocket<Platform>),
-    /// A vsock socket.
-    VsockSocket(&'a VsockSocket<Platform>),
     /// A broker object installed in the fd table with no typed shim view.
     Installed(ObjectHandle),
 }
@@ -273,7 +270,6 @@ fn with_target_handle<Platform: RawSyncPrimitivesProvider + TimeProvider>(
     let result = match target {
         ReadinessTarget::UnixSocket(socket) => request(socket.handle()),
         ReadinessTarget::InetSocket(socket) => request(socket.handle()),
-        ReadinessTarget::VsockSocket(socket) => request(socket.handle()),
         ReadinessTarget::Installed(handle) => request(*handle),
     };
     match result.map_err(BrokerObjectError::from)? {

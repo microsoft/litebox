@@ -8,260 +8,129 @@ wire_newtype!(VsockPort: u32);
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
-
+    use crate::fd::{
+        FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd, VsockOperation,
+    };
     use crate::fs::FileOpenFlags;
-    use crate::message::{
-        BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult, VsockSocketRequest,
-        VsockSocketResponse,
-    };
-    use crate::shared_buffer::{
-        MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SharedBufferSequence, SharedBufferSlotIndex,
-    };
-    use crate::socket::{
-        AcceptSocketRequest, CheckConnectSocketRequest, ConnectSocketResponse,
-        CreateSocketResponse, GetSocketNameRequest, ListenSocketRequest, ReceiveSocketResponse,
-        SendFlags, SendSocketRequest, SendSocketResponse, ShutdownMode, ShutdownSocketRequest,
-        SocketConnectionStatus, SocketError, SocketType, TakeSocketErrorRequest,
-        TakeSocketErrorResponse,
-    };
-    use crate::vsock_socket::{
-        AcceptVsockSocketResponse, BindVsockSocketRequest, ConnectVsockSocketRequest,
-        CreateVsockSocketRequest, GetVsockSocketNameResponse, ReceiveVsockSocketRequest,
-        VsockAddress, VsockCid, VsockPort,
-    };
+    use crate::message::{BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult};
+    use crate::shared_buffer::{SharedBufferSequence, SharedBufferSlotIndex};
+    use crate::socket::{ShutdownMode, SocketError, SocketType};
+    use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress, VsockCid, VsockPort};
     use crate::wire::{
-        MAX_ENCODED_ACTIVE_MESSAGE_SIZE, WireError, decode_handshake_request,
-        decode_handshake_response, decode_request, decode_response, encode_request,
-        encode_response,
+        WireError, decode_request, decode_response, encode_request, encode_response,
     };
     use crate::{ObjectHandle, RequestId};
 
-    const REQUEST_ID: RequestId = RequestId(0x0102_0304_0506_0708);
-    const HANDLE: ObjectHandle = ObjectHandle(9);
     const HOST: VsockAddress = VsockAddress {
         cid: VsockCid::HOST,
         port: VsockPort(0x0102_0304),
     };
 
-    fn buffer(length: u32) -> SharedBufferSequence {
-        SharedBufferSequence::new(&[SharedBufferSlotIndex(3)], length).unwrap()
-    }
-
-    /// The largest sequence a request carries.
-    fn largest_buffer() -> SharedBufferSequence {
-        let slots: [SharedBufferSlotIndex; MAX_SHARED_BUFFER_SEQUENCE_SLOTS] =
-            core::array::from_fn(|slot| {
-                SharedBufferSlotIndex(u32::MAX - u32::try_from(slot).unwrap())
-            });
-        SharedBufferSequence::new(&slots, u32::MAX).unwrap()
-    }
-
-    fn requests() -> Vec<VsockSocketRequest> {
-        Vec::from([
-            VsockSocketRequest::Create(CreateVsockSocketRequest {
-                socket_type: SocketType::Stream,
-                flags: FileOpenFlags::NONBLOCKING,
-            }),
-            VsockSocketRequest::Create(CreateVsockSocketRequest {
-                socket_type: SocketType::SeqPacket,
-                flags: FileOpenFlags::NONE,
-            }),
-            VsockSocketRequest::Bind(BindVsockSocketRequest {
-                handle: HANDLE,
-                address: VsockAddress {
-                    cid: VsockCid::ANY,
-                    port: VsockPort::ANY,
-                },
-            }),
-            VsockSocketRequest::Listen(ListenSocketRequest {
-                handle: HANDLE,
-                backlog: 128,
-            }),
-            VsockSocketRequest::Accept(AcceptSocketRequest {
-                handle: HANDLE,
-                flags: FileOpenFlags::NONE,
-            }),
-            VsockSocketRequest::Connect(ConnectVsockSocketRequest {
-                handle: HANDLE,
-                address: HOST,
-            }),
-            VsockSocketRequest::CheckConnect(CheckConnectSocketRequest { handle: HANDLE }),
-            VsockSocketRequest::CancelConnect(CheckConnectSocketRequest { handle: HANDLE }),
-            VsockSocketRequest::TakeError(TakeSocketErrorRequest { handle: HANDLE }),
-            VsockSocketRequest::Send(SendSocketRequest {
-                handle: HANDLE,
-                buffer: buffer(5),
-                flags: SendFlags::NONE,
-            }),
-            VsockSocketRequest::Receive(ReceiveVsockSocketRequest {
-                handle: HANDLE,
-                buffer: buffer(7),
-            }),
-            VsockSocketRequest::Shutdown(ShutdownSocketRequest {
-                handle: HANDLE,
-                mode: ShutdownMode::Write,
-            }),
-            VsockSocketRequest::GetName(GetSocketNameRequest {
-                handle: HANDLE,
-                peer: true,
-            }),
-            VsockSocketRequest::Send(SendSocketRequest {
-                handle: HANDLE,
-                buffer: largest_buffer(),
-                flags: SendFlags::NONE,
-            }),
-            VsockSocketRequest::Receive(ReceiveVsockSocketRequest {
-                handle: HANDLE,
-                buffer: largest_buffer(),
-            }),
-        ])
-    }
-
-    fn responses() -> Vec<VsockSocketResponse> {
-        Vec::from([
-            VsockSocketResponse::Create(CreateSocketResponse { handle: HANDLE }),
-            VsockSocketResponse::Bind,
-            VsockSocketResponse::Listen,
-            VsockSocketResponse::Accept(AcceptVsockSocketResponse {
-                handle: HANDLE,
-                remote_address: HOST,
-            }),
-            VsockSocketResponse::Connect(ConnectSocketResponse {
-                status: SocketConnectionStatus::Connecting,
-            }),
-            VsockSocketResponse::CheckConnect(ConnectSocketResponse {
-                status: SocketConnectionStatus::Connected,
-            }),
-            VsockSocketResponse::CancelConnect,
-            VsockSocketResponse::TakeError(TakeSocketErrorResponse {
-                error: Some(SocketError::TimedOut),
-            }),
-            VsockSocketResponse::Send(SendSocketResponse { sent: 5 }),
-            VsockSocketResponse::Receive(ReceiveSocketResponse::Received(7)),
-            VsockSocketResponse::Shutdown,
-            VsockSocketResponse::GetName(GetVsockSocketNameResponse { address: None }),
-            VsockSocketResponse::GetName(GetVsockSocketNameResponse {
-                address: Some(HOST),
-            }),
-            VsockSocketResponse::Failed(SocketError::ConnectionReset),
-        ])
-    }
-
-    fn encoded_request(request: VsockSocketRequest) -> Vec<u8> {
-        encode_request(&BrokerRequest {
-            request_id: REQUEST_ID,
-            operation: BrokerOperation::VsockSocket(request),
-        })
-    }
-
-    fn encoded_response(response: VsockSocketResponse) -> Vec<u8> {
-        encode_response(&BrokerResponse {
-            request_id: REQUEST_ID,
-            result: BrokerResult::VsockSocket(response),
-        })
-    }
-
     #[test]
-    fn requests_and_responses_round_trip_and_reject_every_truncation() {
-        for request in requests() {
-            let operation = BrokerOperation::VsockSocket(request.clone());
-            let encoded = encoded_request(request.clone());
-            assert!(encoded.len() <= MAX_ENCODED_ACTIVE_MESSAGE_SIZE);
-            assert_eq!(
-                decode_request(&encoded),
-                Ok(BrokerRequest {
-                    request_id: REQUEST_ID,
-                    operation: operation.clone(),
-                })
-            );
-            assert_eq!(
-                decode_handshake_request(&encoded),
-                Err(WireError::WrongMessagePhase)
-            );
-            for length in 0..encoded.len() {
+    fn vsock_fd_operations_round_trip() {
+        let socket = FdIoTarget::Number {
+            fd: GuestFd(3),
+            handle: ObjectHandle(9),
+        };
+        let retry = FdIoTarget::Retry(11);
+        let buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(2)], 64).unwrap();
+        let op = |socket, operation| FdOperation::Vsock { socket, operation };
+        let create = |object| FdOperation::Create {
+            object,
+            cloexec: true,
+        };
+        for (operation, lease) in [
+            (
+                create(FdCreate::Vsock(CreateVsockSocketRequest {
+                    socket_type: SocketType::Stream,
+                    flags: FileOpenFlags::NONBLOCKING,
+                })),
+                None,
+            ),
+            (
+                create(FdCreate::AcceptVsock {
+                    listener: retry,
+                    flags: FileOpenFlags::NONE,
+                }),
+                None,
+            ),
+            (op(socket, VsockOperation::Bind(HOST)), None),
+            (op(socket, VsockOperation::Listen(128)), None),
+            (op(socket, VsockOperation::Connect(HOST)), None),
+            (op(retry, VsockOperation::CheckConnect), None),
+            (op(retry, VsockOperation::CancelConnect), None),
+            (op(socket, VsockOperation::TakeError), None),
+            (op(socket, VsockOperation::Name { peer: true }), None),
+            (
+                op(socket, VsockOperation::Shutdown(ShutdownMode::Write)),
+                None,
+            ),
+            (
+                op(socket, VsockOperation::Probe { nonblocking: false }),
+                None,
+            ),
+            (
+                op(
+                    retry,
+                    VsockOperation::Io {
+                        buffer,
+                        write: true,
+                        more: true,
+                        nonblocking: false,
+                    },
+                ),
+                Some(buffer),
+            ),
+            (
+                op(
+                    socket,
+                    VsockOperation::Io {
+                        buffer,
+                        write: false,
+                        more: false,
+                        nonblocking: true,
+                    },
+                ),
+                Some(buffer),
+            ),
+        ] {
+            let request = BrokerRequest {
+                request_id: RequestId(1),
+                operation: BrokerOperation::Fd(FdRequest {
+                    pending_child: None,
+                    operation,
+                }),
+            };
+            assert_eq!(request.operation.shared_buffer(), lease);
+            let frame = encode_request(&request);
+            assert_eq!(decode_request(&frame), Ok(request));
+            for len in 0..frame.len() {
                 assert_eq!(
-                    decode_request(&encoded[..length]),
+                    decode_request(&frame[..len]),
                     Err(WireError::TruncatedFrame)
                 );
             }
-            let mut trailing = encoded;
-            trailing.push(0);
-            assert_eq!(decode_request(&trailing), Err(WireError::TrailingBytes));
-            // Only transfers lease shared memory.
-            let leases = operation.shared_buffer();
-            match request {
-                VsockSocketRequest::Send(SendSocketRequest { buffer, .. })
-                | VsockSocketRequest::Receive(ReceiveVsockSocketRequest { buffer, .. }) => {
-                    assert_eq!(leases, Some(buffer));
-                }
-                _ => assert_eq!(leases, None),
-            }
         }
-        for response in responses() {
-            let encoded = encoded_response(response.clone());
-            assert!(encoded.len() <= MAX_ENCODED_ACTIVE_MESSAGE_SIZE);
-            assert_eq!(
-                decode_response(&encoded),
-                Ok(BrokerResponse {
-                    request_id: REQUEST_ID,
-                    result: BrokerResult::VsockSocket(response),
-                })
-            );
-            assert_eq!(
-                decode_handshake_response(&encoded),
-                Err(WireError::WrongMessagePhase)
-            );
-            for length in 0..encoded.len() {
+        for result in [
+            FdResponse::Connecting,
+            FdResponse::ConnectInterrupted,
+            FdResponse::VsockName(Some(HOST)),
+            FdResponse::VsockName(None),
+            FdResponse::VsockError(Some(SocketError::ConnectionReset)),
+            FdResponse::VsockError(None),
+        ] {
+            let response = BrokerResponse {
+                request_id: RequestId(1),
+                result: BrokerResult::Fd(result),
+            };
+            let frame = encode_response(&response);
+            assert_eq!(decode_response(&frame), Ok(response));
+            for len in 0..frame.len() {
                 assert_eq!(
-                    decode_response(&encoded[..length]),
+                    decode_response(&frame[..len]),
                     Err(WireError::TruncatedFrame)
                 );
             }
-            let mut trailing = encoded;
-            trailing.push(0);
-            assert_eq!(decode_response(&trailing), Err(WireError::TrailingBytes));
         }
-    }
-
-    /// Replaces the last byte of `frame`, a value's tag, with `tag`.
-    fn with_last_byte(mut frame: Vec<u8>, tag: u8) -> Vec<u8> {
-        *frame.last_mut().unwrap() = tag;
-        frame
-    }
-
-    #[test]
-    fn decoding_rejects_unknown_tags_and_flags() {
-        let unknown_request = with_last_byte(
-            encoded_request(VsockSocketRequest::CheckConnect(
-                CheckConnectSocketRequest { handle: HANDLE },
-            ))[..11]
-                .to_vec(),
-            0xff,
-        );
-        assert_eq!(decode_request(&unknown_request), Err(WireError::InvalidTag));
-        let unknown_response = with_last_byte(encoded_response(VsockSocketResponse::Bind), 13);
-        assert_eq!(
-            decode_response(&unknown_response),
-            Err(WireError::InvalidTag)
-        );
-
-        // Unknown socket types are rejected.
-        let create = encoded_request(VsockSocketRequest::Create(CreateVsockSocketRequest {
-            socket_type: SocketType::Stream,
-            flags: FileOpenFlags::NONE,
-        }));
-        let frame = with_last_byte(create[..12].to_vec(), 0xff);
-        assert_eq!(decode_request(&frame), Err(WireError::InvalidTag));
-        // Status flags outside the defined bits are rejected, not masked.
-        let frame = with_last_byte(create, 0x80);
-        assert_eq!(decode_request(&frame), Err(WireError::InvalidTag));
-        let frame = with_last_byte(
-            encoded_response(VsockSocketResponse::GetName(GetVsockSocketNameResponse {
-                address: None,
-            })),
-            2,
-        );
-        assert_eq!(decode_response(&frame), Err(WireError::InvalidTag));
     }
 }

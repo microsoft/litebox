@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
-    FdResponse, GuestFd, PidfdWaitTarget,
+    FdResponse, GuestFd, PidfdWaitTarget, VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -947,6 +947,23 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::Exec(Some(largest_sequence)),
+        }),
+        // The codec can carry a positioned target even where the operation rejects it.
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(process_id(u32::MAX)),
+            operation: FdOperation::Vsock {
+                socket: FdIoTarget::Positioned {
+                    fd: GuestFd(3),
+                    handle,
+                    offset: u64::MAX
+                },
+                operation: VsockOperation::Io {
+                    buffer: largest_sequence,
+                    write: true,
+                    more: true,
+                    nonblocking: true,
+                },
+            },
         }),
     ];
     let mut maximum_encoded_size = 0;

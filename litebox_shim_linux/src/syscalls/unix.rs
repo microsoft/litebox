@@ -649,7 +649,7 @@ mod tests {
     fn typed_socket(
         task: &TestTask,
         fd: GuestFd,
-    ) -> crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform> {
+    ) -> crate::syscalls::net::SocketFd<crate::syscalls::tests::TestPlatform> {
         task.files
             .borrow()
             .socket_from_raw(i32::try_from(fd.0).unwrap())

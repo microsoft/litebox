@@ -7,6 +7,7 @@ use litebox_broker_protocol::ProcessId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
+    VsockOperation,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
@@ -37,24 +38,75 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, Channel::Error> {
-        if write && !bytes.is_empty() {
-            self.write_shared_buffer(buffer, bytes);
-        }
-        let response = self.fd_request(FdRequest {
+        self.transfer_fd(
             pending_child,
-            operation: FdOperation::Io {
+            buffer,
+            bytes,
+            write,
+            more,
+            FdOperation::Io {
                 file,
                 buffer,
                 write,
                 more,
             },
+        )
+    }
+
+    /// Stages one vsock stream transfer.
+    #[expect(clippy::too_many_arguments, reason = "vsock I/O request fields")]
+    pub fn fd_vsock_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        socket: FdIoTarget,
+        buffer: SharedBufferSequence,
+        write: bool,
+        more: bool,
+        nonblocking: bool,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, Channel::Error> {
+        self.transfer_fd(
+            pending_child,
+            buffer,
+            bytes,
+            write,
+            more,
+            FdOperation::Vsock {
+                socket,
+                operation: VsockOperation::Io {
+                    buffer,
+                    write,
+                    more,
+                    nonblocking,
+                },
+            },
+        )
+    }
+
+    fn transfer_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        buffer: SharedBufferSequence,
+        bytes: &mut [u8],
+        write: bool,
+        more: bool,
+        operation: FdOperation,
+    ) -> Result<FdResponse, Channel::Error> {
+        if write && !bytes.is_empty() {
+            self.write_shared_buffer(buffer, bytes);
+        }
+        let response = self.fd_request(FdRequest {
+            pending_child,
+            operation,
         })?;
         let count = match response {
             FdResponse::Io(count) => count as usize,
-            FdResponse::WouldBlock { transferred, .. } if (transferred as usize) < bytes.len() => {
+            FdResponse::WouldBlock { transferred, .. }
+                if (transferred as usize) < bytes.len().max(1) =>
+            {
                 transferred as usize
             }
-            FdResponse::FileFailed(_) => return Ok(response),
+            FdResponse::FileFailed(_) | FdResponse::SocketFailed(_) => return Ok(response),
             FdResponse::Continue { transferred, .. }
                 if write && transferred != 0 && (more || (transferred as usize) < bytes.len()) =>
             {

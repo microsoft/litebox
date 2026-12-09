@@ -4,20 +4,19 @@
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdFileOperation, FdKind, FdOperation, FdPeer,
-    FdRequest, FdResponse, GuestFd,
+    FdRequest, FdResponse, GuestFd, VsockOperation,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
 };
-use litebox_broker_protocol::socket::{AcceptSocketRequest, SocketType};
+use litebox_broker_protocol::socket::{MAX_SOCKET_TRANSFER_SIZE, SocketType};
 use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
 
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
     ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool,
     SharedBufferSequence, SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest,
-    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse, handle_request,
-    handle_unix_socket_request, write_shared_buffer,
+    UnixSocketResponse, handle_request, handle_unix_socket_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -41,6 +40,22 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Create { object, cloexec } => {
                 create(process, target, object, cloexec, buffers, readiness)?
             }
+            FdOperation::Vsock { socket, operation } => match operation {
+                VsockOperation::Io { buffer, .. } => {
+                    let mut buffer =
+                        super::shared_buffer(buffers, buffer, MAX_SOCKET_TRANSFER_SIZE)?;
+                    target.fd_vsock(socket, operation, Some(&mut buffer))?
+                }
+                VsockOperation::Listen(backlog)
+                    if backlog
+                        > litebox_broker_protocol::vsock_socket::MAX_VSOCK_LISTEN_BACKLOG =>
+                {
+                    return Err(super::RequestFailure::Abort(
+                        super::ErrorCode::MalformedRequest,
+                    ));
+                }
+                _ => target.fd_vsock(socket, operation, None::<&mut super::SharedBuffer<'_>>)?,
+            },
             FdOperation::Close(fd) => FdResponse::Changed(target.close_fd(fd)?),
             FdOperation::Rollback {
                 first,
@@ -260,10 +275,19 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::UnixSocket(UnixSocketRequest::Create(request)),
             FdKind::Unix(request.socket_type),
         ),
-        FdCreate::Vsock(request) => (
-            BrokerOperation::VsockSocket(VsockSocketRequest::Create(request)),
-            FdKind::Vsock,
-        ),
+        FdCreate::Vsock(request) => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle =
+                litebox_broker_core::vsock_socket::create(process, request, readiness.clone())?;
+            let ([first], revision) =
+                pending.install(process, target, [(handle, FdKind::Vsock)], readiness)?;
+            return Ok(FdResponse::Installed {
+                first,
+                revision,
+                second: None,
+                peer: None,
+            });
+        }
         FdCreate::AcceptInet(request) => (
             BrokerOperation::Socket(SocketRequest::Accept(request)),
             FdKind::Inet(SocketType::Stream),
@@ -272,13 +296,9 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::UnixSocket(UnixSocketRequest::Accept(request)),
             FdKind::Unix(kind),
         ),
-        FdCreate::AcceptVsock { handle, flags } => (
-            BrokerOperation::VsockSocket(VsockSocketRequest::Accept(AcceptSocketRequest {
-                handle,
-                flags,
-            })),
-            FdKind::Vsock,
-        ),
+        FdCreate::AcceptVsock { listener, flags } => {
+            return Ok(target.fd_accept_vsock(process, listener, flags, cloexec, readiness)?);
+        }
         FdCreate::Event {
             initial_count,
             flags,
@@ -351,10 +371,7 @@ fn create<Memory: SharedMemory>(
             }
             (response.handle, None)
         }
-        BrokerResult::Socket(SocketResponse::Create(response))
-        | BrokerResult::VsockSocket(VsockSocketResponse::Create(response)) => {
-            (response.handle, None)
-        }
+        BrokerResult::Socket(SocketResponse::Create(response)) => (response.handle, None),
         BrokerResult::UnixSocket(UnixSocketResponse::Create(response)) => (response.handle, None),
         BrokerResult::Socket(SocketResponse::Accept(response)) => {
             (response.handle, Some(FdPeer::Inet(response.remote_address)))
@@ -383,18 +400,13 @@ fn create<Memory: SharedMemory>(
             }
             (response.handle, peer?)
         }
-        BrokerResult::VsockSocket(VsockSocketResponse::Accept(response)) => (
-            response.handle,
-            Some(FdPeer::Vsock(response.remote_address)),
-        ),
         BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(response)) => {
             (response.handle, None)
         }
         BrokerResult::File(FileResponse::Failed(error)) => {
             return Ok(FdResponse::FileFailed(error));
         }
-        BrokerResult::Socket(SocketResponse::Failed(error))
-        | BrokerResult::VsockSocket(VsockSocketResponse::Failed(error)) => {
+        BrokerResult::Socket(SocketResponse::Failed(error)) => {
             return Ok(FdResponse::SocketFailed(error));
         }
         BrokerResult::UnixSocket(UnixSocketResponse::Failed(error)) => {

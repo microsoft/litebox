@@ -933,7 +933,7 @@ mod tests {
     fn typed_socket(
         task: &TestTask,
         fd: GuestFd,
-    ) -> crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform> {
+    ) -> crate::syscalls::net::SocketFd<crate::syscalls::tests::TestPlatform> {
         task.files
             .borrow()
             .socket_from_raw(i32::try_from(fd.0).unwrap())
@@ -944,7 +944,7 @@ mod tests {
     /// Returns the errno integer value (0 means no error).
     fn get_so_error(
         task: &TestTask,
-        sockfd: &crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform>,
+        sockfd: &crate::syscalls::net::SocketFd<crate::syscalls::tests::TestPlatform>,
     ) -> u32 {
         let mut optval: u32 = 0xDEAD;
         let len = task

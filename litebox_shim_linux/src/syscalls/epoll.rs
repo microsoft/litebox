@@ -30,7 +30,6 @@ use super::{
     file::{FilesState, linux_status_flags, status_flags_change},
     inet::InetSocketFd,
     unix::UnixSocketFd,
-    vsock::VsockSocketFd,
 };
 use crate::{GlobalState, ShimPlatform, Task};
 
@@ -52,7 +51,6 @@ pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
     Inet(Arc<InetSocketFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
     Broker(FdInfo),
-    Vsock(Arc<VsockSocketFd<Platform>>),
 }
 
 impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
@@ -66,7 +64,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
             AnyTypedFd::Inet(fd) => Self::Inet(fd),
             AnyTypedFd::Epoll(fd) => Self::Epoll(fd),
             AnyTypedFd::Unix(fd) => Self::Unix(fd),
-            AnyTypedFd::Vsock(fd) => Self::Vsock(fd),
         })
     }
 
@@ -105,7 +102,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
                     _ => Events::ERR,
                 }
             }
-            Self::Vsock(fd) => poll(&**fd, observer),
         }
     }
 
@@ -124,9 +120,6 @@ impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
             }),
             EpollDescriptor::Inet(fd) => global.with_inet_socket(fd, |socket| {
                 f(&ReadinessTarget::InetSocket(socket.inet_socket()))
-            }),
-            EpollDescriptor::Vsock(fd) => global.with_vsock_socket(fd, |socket| {
-                f(&ReadinessTarget::VsockSocket(socket.vsock_socket()))
             }),
             EpollDescriptor::Epoll(_) => Err(Errno::EPERM),
         }

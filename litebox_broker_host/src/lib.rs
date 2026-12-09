@@ -45,7 +45,7 @@ use litebox_broker_protocol::message::{
     ProcessResponse, ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest,
     SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
     SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
-    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
+    UnixSocketResponse,
 };
 use litebox_broker_protocol::process::{
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
@@ -76,9 +76,6 @@ use litebox_broker_protocol::unix_socket::{
     MAX_ENCODED_UNIX_SOCKET_ADDRESS_SIZE, MAX_ENCODED_UNIX_SOCKET_NAME_SIZE,
     MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE, ReceiveOptions,
     ReceiveUnixSocketResponse, SendUnixSocketResponse, UnixSocketAddress, UnixSocketError,
-};
-use litebox_broker_protocol::vsock_socket::{
-    AcceptVsockSocketResponse, GetVsockSocketNameResponse, MAX_VSOCK_LISTEN_BACKLOG,
 };
 use litebox_broker_protocol::{
     BROKER_PROTOCOL_VERSION, ObjectHandle, ProcessId, RequestId, SharedObjectToken,
@@ -547,10 +544,6 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::UnixSocket(request) => {
             handle_unix_socket_request(process, request, shared_buffers, readiness_sink)
                 .map(BrokerResult::UnixSocket)
-        }
-        BrokerOperation::VsockSocket(request) => {
-            handle_vsock_socket_request(process, request, shared_buffers, readiness_sink)
-                .map(BrokerResult::VsockSocket)
         }
         BrokerOperation::FillRandom(buffer) => {
             validate_shared_buffer(buffer, MAX_RANDOM_TRANSFER_SIZE)?;
@@ -1705,113 +1698,6 @@ fn handle_socket_request<Memory: SharedMemory>(
                 .map_err(RequestFailure::from)
         }
     }
-}
-
-fn handle_vsock_socket_request<Memory: SharedMemory>(
-    process: &BrokerProcess,
-    request: VsockSocketRequest,
-    shared_buffers: &SharedBufferPool<Memory>,
-    readiness_sink: &Arc<dyn ReadinessSink>,
-) -> RequestResult<VsockSocketResponse> {
-    use litebox_broker_core::vsock_socket;
-
-    fn outcome<T>(
-        outcome: SocketOutcome<T>,
-        completed: impl FnOnce(T) -> VsockSocketResponse,
-    ) -> VsockSocketResponse {
-        match outcome {
-            SocketOutcome::Completed(value) => completed(value),
-            SocketOutcome::Failed(error) => VsockSocketResponse::Failed(error),
-        }
-    }
-    let to_u32 =
-        |count: usize| u32::try_from(count).map_err(|_| RequestFailure::Abort(ErrorCode::Internal));
-    Ok(match request {
-        VsockSocketRequest::Create(request) => {
-            let handle = vsock_socket::create(process, request, Arc::clone(readiness_sink))?;
-            VsockSocketResponse::Create(CreateSocketResponse { handle })
-        }
-        VsockSocketRequest::Bind(request) => outcome(
-            vsock_socket::bind(process, request.handle, request.address)?,
-            |()| VsockSocketResponse::Bind,
-        ),
-        VsockSocketRequest::Listen(request) => {
-            if request.backlog > MAX_VSOCK_LISTEN_BACKLOG {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            outcome(
-                vsock_socket::listen(process, request.handle, request.backlog)?,
-                |()| VsockSocketResponse::Listen,
-            )
-        }
-        VsockSocketRequest::Accept(request) => outcome(
-            vsock_socket::accept(
-                process,
-                request.handle,
-                request.flags,
-                Arc::clone(readiness_sink),
-            )?,
-            |accepted| {
-                VsockSocketResponse::Accept(AcceptVsockSocketResponse {
-                    handle: accepted.handle,
-                    remote_address: accepted.remote_address,
-                })
-            },
-        ),
-        VsockSocketRequest::Connect(request) => outcome(
-            vsock_socket::connect(process, request.handle, request.address)?,
-            |status| VsockSocketResponse::Connect(ConnectSocketResponse { status }),
-        ),
-        VsockSocketRequest::CheckConnect(request) => outcome(
-            vsock_socket::check_connect(process, request.handle)?,
-            |status| VsockSocketResponse::CheckConnect(ConnectSocketResponse { status }),
-        ),
-        VsockSocketRequest::CancelConnect(request) => outcome(
-            vsock_socket::cancel_connect(process, request.handle)?,
-            |()| VsockSocketResponse::CancelConnect,
-        ),
-        VsockSocketRequest::TakeError(request) => VsockSocketResponse::TakeError(
-            litebox_broker_protocol::socket::TakeSocketErrorResponse {
-                error: vsock_socket::take_error(process, request.handle)?,
-            },
-        ),
-        VsockSocketRequest::Send(request) => {
-            if request.flags.has_unsupported_bits() {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            let data = shared_buffer(shared_buffers, request.buffer, MAX_SOCKET_TRANSFER_SIZE)?;
-            match vsock_socket::send(process, request.handle, &data, request.flags)? {
-                SocketOutcome::Completed(sent) => VsockSocketResponse::Send(SendSocketResponse {
-                    sent: to_u32(sent)?,
-                }),
-                SocketOutcome::Failed(error) => VsockSocketResponse::Failed(error),
-            }
-        }
-        VsockSocketRequest::Receive(request) => {
-            let mut output =
-                shared_buffer(shared_buffers, request.buffer, MAX_SOCKET_TRANSFER_SIZE)?;
-            match vsock_socket::receive(process, request.handle, &mut output)? {
-                SocketOutcome::Completed(
-                    litebox_broker_core::socket::PlatformStreamReceive::Received(received),
-                ) => {
-                    VsockSocketResponse::Receive(ReceiveSocketResponse::Received(to_u32(received)?))
-                }
-                SocketOutcome::Completed(
-                    litebox_broker_core::socket::PlatformStreamReceive::EndOfStream,
-                ) => VsockSocketResponse::Receive(ReceiveSocketResponse::EndOfStream),
-                SocketOutcome::Failed(error) => VsockSocketResponse::Failed(error),
-            }
-        }
-        VsockSocketRequest::Shutdown(request) => outcome(
-            vsock_socket::shutdown(process, request.handle, request.mode)?,
-            |()| VsockSocketResponse::Shutdown,
-        ),
-        VsockSocketRequest::GetName(request) => {
-            VsockSocketResponse::GetName(GetVsockSocketNameResponse {
-                address: vsock_socket::get_name(process, request.handle, request.peer)?,
-            })
-        }
-    })
 }
 
 fn handle_unix_socket_request<Memory: SharedMemory>(
