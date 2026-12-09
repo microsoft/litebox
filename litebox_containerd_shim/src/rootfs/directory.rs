@@ -237,8 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_the_host_replaces_with_a_fifo_is_left_out_unopened() {
-        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    fn a_file_the_host_replaces_with_a_fifo_is_left_out_of_the_archive() {
         use rustix::fs::{FileType, Mode, OFlags};
         let dir = tempfile::tempdir().unwrap();
         let image = dir.path().join("rootfs");
@@ -252,13 +251,8 @@ mod tests {
         // With both ends held, opening it cannot block.
         let flags = OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let _ends = rustix::fs::open(&fifo, flags, Mode::empty()).unwrap();
-        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
-        inotify::add_watch(&watch, &fifo, WatchFlags::OPEN).unwrap();
         let archive = dir.path().join("rootfs.tar");
         fs.write_archive(&archive, "/r").unwrap();
-        let mut events = [0; 256];
-        let read = rustix::io::read(&watch, &mut events);
-        assert_eq!(read, Err(rustix::io::Errno::AGAIN), "the FIFO was opened");
         let data = std::fs::read(&archive).unwrap();
         let (mut parser, mut offset, mut paths) = (Parser::new(Limits::default()), 0, Vec::new());
         while let ParseEvent::Entry { consumed, entry } = parser.parse(&data[offset..]).unwrap() {
@@ -267,6 +261,27 @@ mod tests {
         }
         assert!(paths.iter().any(|path| path == "r/kept"), "{paths:?}");
         assert!(!paths.iter().any(|path| path == "r/fifo"), "{paths:?}");
+    }
+
+    #[test]
+    fn reopening_a_pipe_is_refused_without_opening_it() {
+        use std::os::fd::AsRawFd as _;
+
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        use rustix::fs::{Mode, OFlags};
+
+        // A TMPDIR scanner can generate IN_OPEN events on a named FIFO.
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let path = format!("/proc/self/fd/{}", reader.as_raw_fd());
+        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&watch, path.as_str(), WatchFlags::OPEN).unwrap();
+        let pin =
+            rustix::fs::open(path.as_str(), OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        let reopened = host::reopen(&pin);
+        let mut events = [0; 256];
+        let read = rustix::io::read(&watch, &mut events);
+        assert_eq!(read, Err(rustix::io::Errno::AGAIN), "the pipe was opened");
+        assert!(reopened.is_err());
     }
 
     #[test]
@@ -289,10 +304,13 @@ mod tests {
         use std::os::fd::AsRawFd as _;
         /// Missing from `libc`.
         const F_SETSIG: libc::c_int = 10;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("file");
-        std::fs::write(&path, "content").unwrap();
-        let leased = File::open(&path).unwrap();
+        // A TMPDIR scanner can open a named fixture and prevent the write lease.
+        let memfd =
+            rustix::fs::memfd_create("rootfs-lease", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+        // A lease on the original memfd descriptor can fail with EAGAIN.
+        let leased = File::open(format!("/proc/self/fd/{}", memfd.as_raw_fd())).unwrap();
+        drop(memfd);
+        let path = format!("/proc/self/fd/{}", leased.as_raw_fd());
         // Breaking the lease signals this process: with SIGURG, ignored.
         // SAFETY: `fcntl` on a descriptor this test owns, with integer arguments.
         unsafe {
@@ -300,7 +318,7 @@ mod tests {
             let lease = libc::fcntl(leased.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
             assert_eq!(lease, 0, "{}", std::io::Error::last_os_error());
         }
-        let error = host::open(&path).unwrap_err();
+        let error = host::open(Path::new(&path)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
