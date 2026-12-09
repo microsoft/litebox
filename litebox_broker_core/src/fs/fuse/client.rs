@@ -441,6 +441,24 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
         )
     }
 
+    pub(super) fn fsync(
+        &self,
+        nodeid: u64,
+        fh: u64,
+        dir: bool,
+        data_only: bool,
+    ) -> Result<(), Error> {
+        self.call(
+            if dir { Opcode::Fsyncdir } else { Opcode::Fsync },
+            nodeid,
+            |r| {
+                r.u64(fh).u32(u32::from(data_only)).u32(0);
+            },
+            0,
+            |_| Ok(()),
+        )
+    }
+
     /// Failures are ignored: the handle is gone either way.
     pub(super) fn release(&self, nodeid: u64, fh: u64, flags: u32, dir: bool) {
         let _ = self.call(

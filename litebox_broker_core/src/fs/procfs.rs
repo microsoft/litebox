@@ -20,7 +20,7 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::inode_allocator::InodeAllocator;
@@ -639,6 +639,11 @@ impl Backend for ProcFs {
 
     fn truncate(&self, _h: &FileHandle, _length: usize) -> Result<(), TruncateError> {
         Err(TruncateError::NotForWriting)
+    }
+
+    /// Synthetic files have no storage to flush.
+    fn sync(&self, _h: HandleRef<'_>, _data_only: bool) -> Result<(), SyncError> {
+        Err(SyncError::NotSyncable)
     }
 
     fn seek_behavior(&self, _h: &FileHandle) -> SeekBehavior {

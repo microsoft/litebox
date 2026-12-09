@@ -29,8 +29,8 @@ use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use super::errors::{
     ChmodError, ChownError, FilePathError, FileStatusError, LockError, MkdirError, OpenError,
     PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError,
-    SharedObjectError, StatusFlagsError, SymlinkError, TerminalControlError, TruncateError,
-    UnlinkError, WalkError, WriteError,
+    SharedObjectError, StatusFlagsError, SymlinkError, SyncError, TerminalControlError,
+    TruncateError, UnlinkError, WalkError, WriteError,
 };
 
 /// A file's host shared object, as returned by [`LiteBox::fd_shared_object`].
@@ -1005,6 +1005,22 @@ impl From<FileError> for TruncateError {
             FileError::IsTerminalDevice => Self::IsTerminalDevice,
             FileError::Busy => Self::Busy,
             FileError::NoSpace => Self::NoSpace,
+            _ => Self::Io,
+        }
+    }
+}
+
+impl From<FileError> for SyncError {
+    fn from(error: FileError) -> Self {
+        match error {
+            FileError::AccessNotAllowed => Self::AccessNotAllowed,
+            FileError::PathOnly => Self::PathOnly,
+            FileError::NotSyncable => Self::NotSyncable,
+            FileError::NotSupported => Self::OperationNotSupported,
+            FileError::Interrupted => Self::Interrupted,
+            FileError::NoSpace => Self::NoSpace,
+            FileError::QuotaExceeded => Self::QuotaExceeded,
+            FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,
         }
     }

@@ -18,7 +18,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -30,7 +30,7 @@ use super::backend::{
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use litebox_platform::buffer::{Fault, ReadBuffer, WriteBuffer};
@@ -64,6 +64,8 @@ pub struct Fuse<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transpo
     namespace: Mutex<Platform, ()>,
     dirs: Arc<Dirs<Platform, T>>,
     device_id: u64,
+    no_fsync: AtomicBool,
+    no_fsyncdir: AtomicBool,
 }
 
 /// The live directories' nodes, one per node id, as Linux keeps one dentry per directory.
@@ -141,6 +143,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
             dirs,
             client,
             device_id: inode_allocator.device_id(),
+            no_fsync: AtomicBool::new(false),
+            no_fsyncdir: AtomicBool::new(false),
         })
     }
 
@@ -860,6 +864,28 @@ where
         Ok(())
     }
 
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError> {
+        let dir = matches!(h, HandleRef::Dir(_));
+        let (node, fh) = Self::handle_parts(h);
+        let fh = fh.ok_or(SyncError::PathOnly)?;
+        let unimplemented = if dir {
+            &self.no_fsyncdir
+        } else {
+            &self.no_fsync
+        };
+        if unimplemented.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match self.client.fsync(node.id, fh, dir, data_only) {
+            Ok(()) => Ok(()),
+            Err(Error::Remote(ENOSYS)) => {
+                unimplemented.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior {
         let h = h.get_typed::<Self>();
         let fopen_flags = h.open.as_ref().map_or(0, |open| open.fopen_flags);
@@ -1245,6 +1271,7 @@ const DT_UNKNOWN: u32 = 0;
 
 const EPERM: u32 = 1;
 const ENOENT: u32 = 2;
+const EINTR: u32 = 4;
 const ENXIO: u32 = 6;
 const EACCES: u32 = 13;
 const EBUSY: u32 = 16;
@@ -1343,6 +1370,23 @@ impl From<Error> for WriteError {
             },
             Error::Io | Error::InvalidResponse | Error::InvalidPathname => Self::Io,
             Error::Broker(error) => Self::Broker(error),
+        }
+    }
+}
+
+impl From<Error> for SyncError {
+    fn from(error: Error) -> Self {
+        match error {
+            // TODO: carry a distinct "operation not permitted" error across the wire so a remote
+            // `EPERM` is not reported as `EACCES`.
+            Error::Remote(EPERM | EACCES) => Self::AccessNotAllowed,
+            Error::Remote(EINTR) => Self::Interrupted,
+            Error::Remote(ENOSPC) => Self::NoSpace,
+            Error::Remote(EDQUOT) => Self::QuotaExceeded,
+            Error::Remote(EROFS) => Self::ReadOnlyFileSystem,
+            Error::Remote(EOPNOTSUPP) => Self::OperationNotSupported,
+            Error::Remote(EINVAL) => Self::NotSyncable,
+            _ => Self::Io,
         }
     }
 }

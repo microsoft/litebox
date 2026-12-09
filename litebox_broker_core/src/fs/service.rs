@@ -25,7 +25,7 @@ use super::backend::Caller;
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
     ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError, SymlinkError,
-    TruncateError, UnlinkError, WalkError, WriteError,
+    SyncError, TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::resolver::{Context, DirAnchor, PathOutcome, Resolver, ResolverEntry};
 use super::shared_storage::{SharedFileMapping, SharedMapping};
@@ -265,6 +265,7 @@ trait OpenFile: Send + Sync {
     fn write(&self, input: &dyn WriteBuffer, offset: Option<u64>) -> ServiceResult<usize>;
     fn seek(&self, offset: i64, whence: FileSeekWhence) -> ServiceResult<u64>;
     fn truncate(&self, length: u64) -> ServiceResult<()>;
+    fn sync(&self, data_only: bool) -> ServiceResult<()>;
     fn map_shared(&self) -> ServiceResult<SharedMapping>;
     fn lock(self: Arc<Self>, operation: FileLockOperation) -> ServiceResult<()>;
     fn read_directory(
@@ -342,6 +343,10 @@ impl OpenFile for PathOnlyObject {
 
     fn truncate(&self, _length: u64) -> ServiceResult<()> {
         Ok(Err(FileError::AccessNotAllowed))
+    }
+
+    fn sync(&self, _data_only: bool) -> ServiceResult<()> {
+        Ok(Err(FileError::PathOnly))
     }
 
     fn map_shared(&self) -> ServiceResult<SharedMapping> {
@@ -1023,6 +1028,14 @@ where
             .map_err(file_truncate_error))
     }
 
+    fn sync(&self, data_only: bool) -> ServiceResult<()> {
+        let entry = self.entry.read();
+        Ok(self
+            .resolver
+            .sync(&entry, data_only)
+            .map_err(file_sync_error))
+    }
+
     fn map_shared(&self) -> ServiceResult<SharedMapping> {
         let entry = self.entry.read();
         Ok(self
@@ -1403,6 +1416,7 @@ pub fn fd_operation(
             FdFileOperation::Lock { .. } | FdFileOperation::SetTimes { .. } => FdResponse::Done,
             FdFileOperation::Seek { .. } => FdResponse::FileFailed(FileError::NonSeekable),
             FdFileOperation::Truncate(_) => FdResponse::FileFailed(FileError::InvalidArgument),
+            FdFileOperation::Sync { .. } => FdResponse::FileFailed(FileError::NotSyncable),
             FdFileOperation::Directory { .. } => FdResponse::FileFailed(FileError::NotDirectory),
             _ => FdResponse::FileFailed(FileError::NotSupported),
         });
@@ -1422,6 +1436,9 @@ pub fn fd_operation(
                 ));
             }
             file.state.truncate(length)?.map(|()| FdResponse::Done)
+        }
+        FdFileOperation::Sync { data_only } => {
+            file.state.sync(data_only)?.map(|()| FdResponse::Done)
         }
         FdFileOperation::Directory { budget, .. } => {
             if !rights.contains(ObjectRights::WAIT) {
@@ -2319,6 +2336,20 @@ fn file_map_shared_error(error: MapSharedError) -> FileError {
         MapSharedError::Unsupported => FileError::NoSuchDevice,
         MapSharedError::NoMemory => FileError::NoSpace,
         MapSharedError::Io => FileError::Io,
+    }
+}
+
+fn file_sync_error(error: SyncError) -> FileError {
+    match error {
+        SyncError::AccessNotAllowed => FileError::AccessNotAllowed,
+        SyncError::PathOnly => FileError::PathOnly,
+        SyncError::NotSyncable => FileError::NotSyncable,
+        SyncError::OperationNotSupported => FileError::NotSupported,
+        SyncError::Interrupted => FileError::Interrupted,
+        SyncError::NoSpace => FileError::NoSpace,
+        SyncError::QuotaExceeded => FileError::QuotaExceeded,
+        SyncError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
+        SyncError::Io => FileError::Io,
     }
 }
 

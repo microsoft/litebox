@@ -3,6 +3,10 @@
 
 #include "helpers.h"
 
+static void expect_sync(int fd, const char *what) {
+    TEST_ASSERT(fsync(fd) == 0 && fdatasync(fd) == 0, what);
+}
+
 // Once removed, a held directory must not bring back its removed entries, even where (as for
 // LiteBox's read-only lower layer) they still exist beneath the removal.
 // Usage: held_lower_dir directory, which holds only the regular file `entry`.
@@ -10,15 +14,25 @@ int main(int argc, char **argv) {
     TEST_ASSERT(argc == 2, "usage: held_lower_dir directory");
     int fd = open(argv[1], O_PATH | O_DIRECTORY);
     TEST_ASSERT(fd >= 0, "open directory");
+    int dir = open(argv[1], O_RDONLY | O_DIRECTORY);
+    int unsynced = open(argv[1], O_RDONLY | O_DIRECTORY);
+    int file = openat(fd, "entry", O_RDONLY);
+    TEST_ASSERT(dir >= 0 && unsynced >= 0 && file >= 0, "open held objects");
+    expect_sync(dir, "sync held directory");
+    expect_sync(file, "sync held file");
     struct stat st;
     TEST_ASSERT(fstatat(fd, "entry", &st, 0) == 0 && S_ISREG(st.st_mode), "entry exists");
     TEST_ASSERT(unlinkat(fd, "entry", 0) == 0, "unlink entry through the fd");
     expect_errno(fstatat(fd, "entry", &st, 0), ENOENT, "unlinked entry is gone");
+    expect_sync(dir, "sync held directory after unlink");
+    expect_sync(file, "sync unlinked file");
     TEST_ASSERT(rmdir(argv[1]) == 0, "remove directory");
+    expect_sync(unsynced, "sync removed directory");
     expect_errno(fstatat(fd, "entry", &st, 0), ENOENT, "removed directory stays empty");
     TEST_ASSERT(fstatat(fd, ".", &st, 0) == 0 && S_ISDIR(st.st_mode), "held directory is live");
     expect_errno(openat(fd, "new", O_CREAT | O_WRONLY, 0600), ENOENT, "no creation in it");
     TEST_ASSERT(close(fd) == 0, "close directory");
+    TEST_ASSERT(close(dir) == 0 && close(unsynced) == 0 && close(file) == 0, "close held objects");
     puts("held lower directory ok");
     return 0;
 }

@@ -215,6 +215,10 @@ impl Location {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 impl Location {
+    pub(super) fn sync_dir(&self, data_only: bool) -> io::Result<()> {
+        super::sync_host_file(&self.directory.file, data_only)
+    }
+
     pub(super) fn pin_dir(path: &Path) -> io::Result<Self> {
         let file = open_directory(path)?;
         Ok(Self {
@@ -325,6 +329,10 @@ impl Location {
             OFlags::PATH | OFlags::CLOEXEC | flags,
             Mode::empty(),
         )?))))
+    }
+
+    pub(super) fn sync_dir(&self, data_only: bool) -> io::Result<()> {
+        super::sync_host_file(&self.pin, data_only)
     }
 
     pub(super) fn pin_dir(path: &Path) -> io::Result<Self> {
@@ -483,6 +491,14 @@ fn directory_pins_preclude_ancestor_replacement() {
 
 #[cfg(windows)]
 impl Location {
+    pub(super) fn sync_dir(&self, data_only: bool) -> io::Result<()> {
+        let file = self.locks.last().ok_or_else(super::invalid_path)?;
+        #[cfg(target_arch = "x86_64")]
+        return super::windows::sync_with_write_access(file, data_only);
+        #[cfg(not(target_arch = "x86_64"))]
+        super::sync_host_file(file, data_only)
+    }
+
     fn lock_dir(path: &Path) -> io::Result<Arc<File>> {
         use super::win_flags::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,

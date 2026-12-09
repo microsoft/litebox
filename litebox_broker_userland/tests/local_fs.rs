@@ -51,6 +51,30 @@ fn backend(root: &Path) -> LocalFs {
     LocalFs::new(root, InodeAllocators::new().next()).unwrap()
 }
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn sync_flushes_read_only_file_after_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("original"), b"data").unwrap();
+    let local = backend(temp.path());
+    let Resolution::Found(ResolvedTarget::File(file)) = local
+        .resolve(
+            Caller::default(),
+            local.root(Caller::default()).unwrap(),
+            &["original"],
+            &|_| unreachable!(),
+        )
+        .unwrap()
+    else {
+        panic!("expected file")
+    };
+    let file = local.open_file(file, OFlags::RDONLY).unwrap();
+    fs::rename(temp.path().join("original"), temp.path().join("moved")).unwrap();
+    for data_only in [false, true] {
+        local.sync(HandleRef::File(&file), data_only).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn descriptor_chmod_survives_rename_and_unlink() {

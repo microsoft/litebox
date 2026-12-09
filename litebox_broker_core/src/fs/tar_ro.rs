@@ -362,6 +362,14 @@ impl super::backend::Backend for TarRo {
         Err(TruncateError::NotForWriting)
     }
 
+    fn sync(
+        &self,
+        _h: super::backend::HandleRef<'_>,
+        _data_only: bool,
+    ) -> Result<(), super::errors::SyncError> {
+        Ok(())
+    }
+
     fn seek_behavior(&self, _h: &FileHandle) -> super::backend::SeekBehavior {
         super::backend::SeekBehavior::PositionBased
     }

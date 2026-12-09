@@ -171,6 +171,7 @@ wire_enum! {
         Chmod { user: FileUser, mode: FileMode },
         Chown { user: FileUser, owner: Option<u16>, group: Option<u16>, allow_path: bool },
         Chdir(FileUser),
+        Sync { data_only: bool },
     }
 }
 

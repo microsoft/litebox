@@ -14,7 +14,7 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError,
+    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::shared_storage::SharedFile;
@@ -273,6 +273,11 @@ pub trait Backend: Send + Sync + Any {
     /// If shorter than existing size, extra data is lost. If longer than existing size, resize by
     /// adding `\0`s.
     fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError>;
+
+    /// Flush the open object's modified state to stable storage.
+    ///
+    /// With `data_only`, a backend may skip metadata not needed to read the data back.
+    fn sync(&self, h: HandleRef<'_>, data_only: bool) -> Result<(), SyncError>;
 
     /// Describe seek behavior for an open file handle.
     fn seek_behavior(&self, h: &FileHandle) -> SeekBehavior;

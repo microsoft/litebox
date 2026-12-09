@@ -10,7 +10,8 @@ use litebox_broker_core::fs::errors::ChownError;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use litebox_broker_core::fs::errors::SetTimesError;
 use litebox_broker_core::fs::errors::{
-    ChmodError, MkdirError, OpenError, PathError, RenameError, RmdirError, UnlinkError, WalkError,
+    ChmodError, MkdirError, OpenError, PathError, RenameError, RmdirError, SyncError, UnlinkError,
+    WalkError,
 };
 
 pub(super) fn invalid_path() -> std::io::Error {
@@ -164,6 +165,19 @@ pub(super) fn chmod_error(error: std::io::Error) -> ChmodError {
         std::io::ErrorKind::PermissionDenied => ChmodError::NotTheOwner,
         std::io::ErrorKind::ReadOnlyFilesystem => ChmodError::ReadOnlyFileSystem,
         _ => unmapped(&error, ChmodError::Io),
+    }
+}
+
+pub(super) fn sync_error(error: std::io::Error) -> SyncError {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => SyncError::AccessNotAllowed,
+        std::io::ErrorKind::Interrupted => SyncError::Interrupted,
+        std::io::ErrorKind::Unsupported => SyncError::OperationNotSupported,
+        std::io::ErrorKind::StorageFull => SyncError::NoSpace,
+        std::io::ErrorKind::QuotaExceeded => SyncError::QuotaExceeded,
+        std::io::ErrorKind::InvalidInput => SyncError::NotSyncable,
+        std::io::ErrorKind::ReadOnlyFilesystem => SyncError::ReadOnlyFileSystem,
+        _ => unmapped(&error, SyncError::Io),
     }
 }
 

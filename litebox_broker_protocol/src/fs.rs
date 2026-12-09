@@ -239,7 +239,7 @@ wire_enum! {
         TooManySymlinks,
         #[error("no such device or address")]
         NoSuchDevice,
-        #[error("no space is left for a new object")]
+        #[error("no space is left on the device")]
         NoSpace,
         #[error("operation is not supported")]
         NotSupported,
@@ -249,6 +249,12 @@ wire_enum! {
         InvalidArgument,
         #[error("invalid descriptor")]
         BadDescriptor,
+        #[error("disk quota exceeded")]
+        QuotaExceeded,
+        #[error("the operation was interrupted")]
+        Interrupted,
+        #[error("the object does not support synchronization to storage")]
+        NotSyncable,
     }
 }
 

@@ -3621,6 +3621,11 @@ pub enum SyscallRequest {
         fd: i32,
         length: usize,
     },
+    /// `fsync`, or `fdatasync` when `data_only` is set.
+    Fsync {
+        fd: i32,
+        data_only: bool,
+    },
     Mknodat {
         dirfd: i32,
         pathname: UserPtr<c_char>,
@@ -4519,6 +4524,14 @@ impl SyscallRequest {
                 }
             }
             Sysno::ftruncate => sys_req!(Ftruncate { fd, length }),
+            Sysno::fsync => sys_req!(Fsync {
+                fd,
+                data_only: { false }
+            }),
+            Sysno::fdatasync => sys_req!(Fsync {
+                fd,
+                data_only: { true }
+            }),
             #[cfg(target_arch = "x86_64")]
             Sysno::utime => sys_req!(Utime { pathname:*, times:* }),
             #[cfg(target_arch = "x86_64")]

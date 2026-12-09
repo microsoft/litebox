@@ -22,7 +22,9 @@ use litebox_broker_core::fs::Mode;
 use litebox_broker_core::fs::errors::SetTimesError;
 use litebox_broker_protocol::fs::{FileTimeUpdate, FileTimestamp, SetFileTimes};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
-use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile, ReadFile, WriteFile,
 };
@@ -37,16 +39,35 @@ use windows_sys::core::BOOL;
 /// Changes `file`'s permissions through a handle of its own with attribute access, as `file` may
 /// be open for reading only, and its path may now name another file.
 pub(super) fn set_open_file_permissions(file: &File, mode: Mode) -> Result<()> {
-    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+    super::set_permissions_file(&reopen(file, access, 0)?, mode)
+}
+
+pub(super) fn sync_with_write_access(file: &File, data_only: bool) -> Result<()> {
+    match reopen(file, GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS) {
+        Ok(writable) => super::sync_host_file(&writable, data_only),
+        // Windows refuses write access to a file with the read-only attribute; Linux's fsync succeeds.
+        // TODO: flush instead of skipping, e.g. via a live write handle or when chmod sets the attribute.
+        Err(error)
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed())
+                && file.metadata()?.permissions().readonly() =>
+        {
+            litebox_util_log::debug!("skipping fsync of a file with the read-only attribute");
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn reopen(file: &File, access: u32, flags: u32) -> Result<File> {
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     // SAFETY: `file` is open, and the call returns a handle of its own, or none.
-    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, share, 0) };
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), access, share, flags) };
     if handle == INVALID_HANDLE_VALUE {
         return Err(Error::last_os_error());
     }
     // SAFETY: the call succeeded, so this owns `handle`.
-    let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
-    super::set_permissions_file(&file, mode)
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
 /// Reads from `file` at `offset` directly into `buf`, from `start` to its end,

@@ -10,7 +10,7 @@ use litebox::{
         DirectoryAnchor,
         errors::{
             ChmodError, ChownError, FileStatusError, LockError, OpenError, ReadError, SeekError,
-            SetTimesError, TerminalControlError, TruncateError, WriteError,
+            SetTimesError, SyncError, TerminalControlError, TruncateError, WriteError,
         },
     },
     guest_fd::FdIoError,
@@ -816,6 +816,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 error => TruncateError::from(error).into(),
             },
         )
+    }
+
+    /// Handle syscalls `fsync` and `fdatasync`.
+    pub(crate) fn sys_fsync(&self, fd: i32, data_only: bool) -> Result<(), Errno> {
+        self.fd_file_done(fd, FdFileOperation::Sync { data_only }, |error| {
+            SyncError::from(error).into()
+        })
     }
 
     fn fd_file_operation(&self, fd: i32, operation: FdFileOperation) -> Result<FdResponse, Errno> {
