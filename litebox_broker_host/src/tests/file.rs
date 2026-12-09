@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
@@ -18,11 +17,13 @@ use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBuff
 
 use crate::tests::{
     ROOT, handle_test_request, handle_test_request_with_buffers, sequence, single_slot_sequence,
-    test_readiness_sink, test_shared_buffers,
+    test_broker, test_readiness_sink, test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
 
-pub(super) fn association_shared_buffer_sequences_stage_file_data(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequences_stage_file_data() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -218,7 +219,9 @@ pub(super) fn association_shared_buffer_sequences_stage_file_data(broker: &TestB
     process.close_object_reference(directory.handle).unwrap();
 }
 
-pub(super) fn association_shared_buffer_sequence_mounts_tmpfs(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequence_mounts_tmpfs() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -285,7 +288,9 @@ pub(super) fn association_shared_buffer_sequence_mounts_tmpfs(broker: &TestBroke
     );
 }
 
-pub(super) fn active_request_queries_file_terminal(broker: &TestBroker) {
+#[test]
+fn active_request_queries_file_terminal() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -334,7 +339,9 @@ pub(super) fn active_request_queries_file_terminal(broker: &TestBroker) {
     );
 }
 
-pub(super) fn active_request_reads_file_handle_path(broker: &TestBroker) {
+#[test]
+fn active_request_reads_file_handle_path() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -385,7 +392,9 @@ pub(super) fn active_request_reads_file_handle_path(broker: &TestBroker) {
     process.close_object_reference(opened.handle).unwrap();
 }
 
-pub(super) fn active_requests_change_file_status_flags(broker: &TestBroker) {
+#[test]
+fn active_requests_change_file_status_flags() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

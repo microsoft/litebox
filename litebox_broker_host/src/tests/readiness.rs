@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdResponse;
 use litebox_broker_protocol::message::{
@@ -15,17 +14,20 @@ use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 
 use crate::tests::fd::create_eventfd_operation;
 use crate::tests::{
-    handle_test_request, single_slot_sequence, test_readiness_sink, test_shared_buffers,
+    handle_test_request, single_slot_sequence, test_broker, test_readiness_sink,
+    test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
 
-pub(super) fn association_shared_buffer_sequences_stage_ready_events(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequences_stage_ready_events() {
     use litebox_broker_protocol::readiness::ReadinessFlags;
     use litebox_broker_protocol::readiness_queue::{
         AddReadinessQueueEntryRequest, ReadinessQueueError, ReadinessQueueInterest, ReadyEvent,
         TakeReadyRequest,
     };
 
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

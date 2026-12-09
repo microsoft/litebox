@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_protocol::ObjectKind;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdResponse;
@@ -21,12 +20,14 @@ use litebox_broker_protocol::unix_socket::{
 
 use crate::tests::fd::create_pipe_operation;
 use crate::tests::{
-    ROOT, handle_test_request_with_buffers, single_slot_sequence, test_readiness_sink,
+    ROOT, handle_test_request_with_buffers, single_slot_sequence, test_broker, test_readiness_sink,
     test_shared_buffers,
 };
 use crate::{complete_request, handle_request};
 
-pub(super) fn association_shared_buffer_sequences_stage_unix_socket_data(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequences_stage_unix_socket_data() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

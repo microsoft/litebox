@@ -4,7 +4,6 @@
 use alloc::vec;
 use litebox_broker_core::readiness::ReadinessRegistration;
 use litebox_broker_core::socket::PlatformStreamReceive;
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_core::vsock_socket::{
     AcceptedPlatformVsockSocket, PlatformVsockSocket, VsockProvider,
 };
@@ -27,7 +26,7 @@ use litebox_broker_protocol::vsock_socket::{
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use std::sync::{Arc, Mutex};
 
-use crate::tests::{single_slot_sequence, test_readiness_sink, test_shared_buffers};
+use crate::tests::{single_slot_sequence, test_broker, test_readiness_sink, test_shared_buffers};
 use crate::{complete_request, handle_request};
 
 const VSOCK_HOST: VsockAddress = VsockAddress {
@@ -137,7 +136,9 @@ impl PlatformVsockSocket for EchoVsockSocket {
     fn retire(&self) {}
 }
 
-pub(super) fn association_shared_buffer_sequences_stage_vsock_data(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequences_stage_vsock_data() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
