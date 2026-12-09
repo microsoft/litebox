@@ -8,6 +8,8 @@ use litebox_broker_protocol::{
     ObjectHandle, ProcessId,
     error::ErrorCode,
     fd::{FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest, FdResponse, MAX_FD_IO_SIZE},
+    fs::{FileError, MAX_FILE_TRANSFER_SIZE},
+    terminal::{TerminalOperation, TerminalResponse},
 };
 use litebox_platform::{
     buffer::{Buffer, ReadBuffer, WriteBuffer},
@@ -33,6 +35,8 @@ pub enum FdIoError {
     #[error(transparent)]
     Broker(#[from] ErrorCode),
     #[error(transparent)]
+    File(#[from] FileError),
+    #[error(transparent)]
     Wait(#[from] WaitError),
     #[error("guest buffer access faulted")]
     Fault,
@@ -52,18 +56,49 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         fd: FdInfo,
         cx: &WaitContext<'_, P>,
         mut buffer: impl ReadBuffer,
+        offset: Option<usize>,
     ) -> Result<usize, FdIoError> {
-        let len = match fd.kind {
-            FdKind::Event | FdKind::Timer => buffer.len().min(size_of::<u64>()),
-            _ => buffer.len(),
+        let limit = match fd.kind {
+            FdKind::File => MAX_FILE_TRANSFER_SIZE as usize,
+            FdKind::Event | FdKind::Timer => size_of::<u64>(),
+            _ => MAX_FD_IO_SIZE as usize,
         };
-        with_staging(len, |staging| {
-            let count = self.fd_io(pending_child, fd, cx, staging, false, None)?;
-            // XXX: A guest copy fault loses the data the broker already consumed.
-            buffer
-                .copy_from_slice_at(0, &staging[..count])
-                .map_err(|_| FdIoError::Fault)?;
-            Ok(count)
+        with_staging(buffer.len().min(limit), |staging| {
+            let mut copied = 0;
+            loop {
+                let len = (buffer.len() - copied).min(staging.len());
+                let offset = offset.map(|offset| (offset as u64).saturating_add(copied as u64));
+                let result = self.fd_io(
+                    pending_child,
+                    fd,
+                    cx,
+                    &mut staging[..len],
+                    offset,
+                    false,
+                    None,
+                    copied == 0,
+                );
+                let count = match result {
+                    Ok(count) => count,
+                    Err(_) if copied != 0 => return Ok(copied),
+                    Err(error) => return Err(error),
+                };
+                // XXX: A guest copy fault loses the data the broker already consumed.
+                if buffer
+                    .copy_from_slice_at(copied, &staging[..count])
+                    .is_err()
+                {
+                    return if copied == 0 {
+                        Err(FdIoError::Fault)
+                    } else {
+                        Ok(copied)
+                    };
+                }
+                copied += count;
+                if fd.kind != FdKind::File || count < len || copied == buffer.len() {
+                    return Ok(copied);
+                }
+            }
         })
     }
 
@@ -74,9 +109,24 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         fd: FdInfo,
         cx: &WaitContext<'_, P>,
         buffer: impl WriteBuffer,
+        offset: Option<usize>,
     ) -> Result<usize, FdIoError> {
-        with_staging(buffer.len(), |staging| {
-            self.fd_io(pending_child, fd, cx, staging, true, Some(&buffer))
+        let limit = if fd.kind == FdKind::File {
+            MAX_FILE_TRANSFER_SIZE
+        } else {
+            MAX_FD_IO_SIZE
+        };
+        with_staging(buffer.len().min(limit as usize), |staging| {
+            self.fd_io(
+                pending_child,
+                fd,
+                cx,
+                staging,
+                offset.map(|offset| offset as u64),
+                true,
+                Some(&buffer),
+                true,
+            )
         })
     }
 
@@ -91,22 +141,83 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         if bytes.len() > MAX_FD_IO_SIZE as usize {
             return Err(ErrorCode::InvalidArgument.into());
         }
-        self.fd_io(pending_child, fd, cx, bytes, true, None)
+        self.fd_io(pending_child, fd, cx, bytes, None, true, None, true)
     }
 
+    /// Controls a terminal, retaining its open file while waiting for it to drain.
+    pub fn fd_terminal(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        operation: TerminalOperation,
+    ) -> Result<TerminalResponse, FdIoError> {
+        let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        let pollable = self.observe_fd(fd.handle);
+        let observer = Arc::new(PolleeObserver::new(cx.waker().clone()));
+        pollable
+            .pollee()
+            .register_observer(Arc::downgrade(&observer) as _, Events::OUT);
+        let mut file = FdIoTarget::Number {
+            fd: fd.number,
+            handle: fd.handle,
+        };
+        loop {
+            observer.reset();
+            match broker.fd_request(FdRequest {
+                pending_child,
+                operation: FdOperation::Terminal { file, operation },
+            }) {
+                Ok(FdResponse::Terminal(response)) => return Ok(response),
+                Ok(FdResponse::FileFailed(error)) => return Err(error.into()),
+                Ok(FdResponse::WouldBlock { object, retry, .. }) => {
+                    debug_assert_eq!(object, fd.handle);
+                    file = FdIoTarget::Retry(retry);
+                    if let Err(error) = cx.wait_until(|| observer.is_ready()) {
+                        let _ = broker.fd_request(FdRequest {
+                            pending_child,
+                            operation: FdOperation::CancelIo(retry),
+                        });
+                        return Err(error.into());
+                    }
+                }
+                Err(BrokerControlError::Broker(error)) => return Err(error.into()),
+                _ => {
+                    if let FdIoTarget::Retry(retry) = file {
+                        let _ = broker.fd_request(FdRequest {
+                            pending_child,
+                            operation: FdOperation::CancelIo(retry),
+                        });
+                    }
+                    return Err(ErrorCode::Internal.into());
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn fd_io(
         &self,
         pending_child: Option<ProcessId>,
         fd: FdInfo,
         cx: &WaitContext<'_, P>,
         staging: &mut [u8],
+        offset: Option<u64>,
         write: bool,
         source: Option<&dyn WriteBuffer>,
+        wait: bool,
     ) -> Result<usize, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
-        let mut file = FdIoTarget::Number {
-            fd: fd.number,
-            handle: fd.handle,
+        let mut file = match offset {
+            None => FdIoTarget::Number {
+                fd: fd.number,
+                handle: fd.handle,
+            },
+            Some(offset) => FdIoTarget::Positioned {
+                fd: fd.number,
+                handle: fd.handle,
+                offset,
+            },
         };
         let pollable = self.observe_fd(fd.handle);
         let observer = Arc::new(PolleeObserver::new(cx.waker().clone()));
@@ -141,7 +252,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                 }
                 remaining = 0..len;
             }
-            let more = total - transferred > remaining.len();
+            let more = !wait || total - transferred > remaining.len();
             observer.reset();
             match broker.fd_io(
                 pending_child,
@@ -157,7 +268,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                 }) => {
                     file = FdIoTarget::Retry(retry);
                     transferred += count as usize;
-                    remaining.start = remaining.end;
+                    remaining.start += count as usize;
                     continue;
                 }
                 Ok(FdResponse::WouldBlock {
@@ -170,6 +281,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     transferred += count as usize;
                     remaining.start += count as usize;
                 }
+                Ok(FdResponse::FileFailed(error)) => break error.into(),
                 // Broker operation errors consume the retry. Only a local failure can leave it pending.
                 Err(BrokerControlError::Broker(error)) => break FdIoError::from(error),
                 _ => {
@@ -194,7 +306,6 @@ fn with_staging<T>(
     len: usize,
     f: impl FnOnce(&mut [u8]) -> Result<T, FdIoError>,
 ) -> Result<T, FdIoError> {
-    let len = len.min(MAX_FD_IO_SIZE as usize);
     let mut small = [0; size_of::<u64>()];
     if len <= small.len() {
         return f(&mut small[..len]);

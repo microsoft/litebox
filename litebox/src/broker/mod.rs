@@ -15,9 +15,9 @@ use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdRequest, FdResponse,
 };
 use litebox_broker_protocol::fs::{
-    DirectoryReadMode, FileAccessMode, FileDirectoryEntry, FileError, FileLockOperation, FileMode,
-    FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE,
-    MapFileResponse, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
+    DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
+    FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE, OpenFileRequest,
+    PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -46,7 +46,7 @@ use litebox_broker_protocol::socket::{
     SocketConnectionStatus, SocketError, SocketOptionName, SocketOptionValue, SocketOutcome,
     SocketType,
 };
-use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
+
 use litebox_broker_protocol::unix_socket::{
     CreateUnixSocketPairResponse, ENCODED_TRANSFERRED_OBJECT_SIZE,
     MAX_ENCODED_UNIX_SOCKET_NAME_SIZE, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
@@ -261,7 +261,8 @@ pub(crate) trait BrokerControl: SegmentControl {
 
     fn get_foreground_group(
         &self,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> core::result::Result<
         core::result::Result<ProcessGroupMembership, ProcessGroupError>,
         BrokerControlError,
@@ -269,14 +270,15 @@ pub(crate) trait BrokerControl: SegmentControl {
 
     fn set_foreground_group(
         &self,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
         process_group: litebox_broker_protocol::ProcessGroupId,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
     fn set_controlling_terminal(
         &self,
-        process_id: litebox_broker_protocol::ProcessId,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
     fn create_thread(&self) -> core::result::Result<ThreadId, BrokerControlError>;
@@ -479,29 +481,10 @@ pub(crate) trait BrokerControl: SegmentControl {
         whence: FileSeekWhence,
     ) -> core::result::Result<core::result::Result<u64, FileError>, BrokerControlError>;
 
-    fn truncate_file(
-        &self,
-        handle: ObjectHandle,
-        length: u64,
-        reset_offset: bool,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
-
-    fn lock_file(
-        &self,
-        handle: ObjectHandle,
-        operation: FileLockOperation,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
-
-    fn map_file(
-        &self,
-        handle: ObjectHandle,
-        end: u64,
-    ) -> core::result::Result<core::result::Result<MapFileResponse, FileError>, BrokerControlError>;
-
     fn read_directory(
         &self,
         handle: ObjectHandle,
-        mode: DirectoryReadMode,
+        start: u64,
     ) -> Result<
         Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
         BrokerControlError,
@@ -534,6 +517,15 @@ pub(crate) trait BrokerControl: SegmentControl {
         times: &SetFileTimes,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
+    fn set_path_times(
+        &self,
+        dir: PathAnchor,
+        path: &str,
+        user: FileUser,
+        times: SetFileTimes,
+        follow: bool,
+    ) -> Result<Result<(), FileError>, BrokerControlError>;
+
     fn handle_file_path(
         &self,
         handle: ObjectHandle,
@@ -544,13 +536,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         pending_child: Option<ProcessId>,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
-    ) -> Result<Result<(), FileError>, BrokerControlError>;
-
-    fn fchdir(
-        &self,
-        pending_child: Option<ProcessId>,
-        handle: ObjectHandle,
         user: FileUser,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
@@ -575,24 +560,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         handle: ObjectHandle,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
-
-    fn is_terminal_file(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<core::result::Result<bool, FileError>, BrokerControlError>;
-
-    fn terminal_control(
-        &self,
-        handle: ObjectHandle,
-        operation: TerminalOperation,
-    ) -> core::result::Result<core::result::Result<TerminalResponse, FileError>, BrokerControlError>;
-
-    fn chmod_handle(
-        &self,
-        handle: ObjectHandle,
-        user: FileUser,
-        mode: FileMode,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn chmod_file(
         &self,
@@ -854,6 +821,16 @@ pub(crate) trait BrokerControl: SegmentControl {
     fn futex_disarm(&self, waiter: ObjectHandle) -> core::result::Result<bool, BrokerControlError>;
 
     fn fd_request(&self, request: FdRequest) -> Result<FdResponse, BrokerControlError>;
+
+    fn fd_directory(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: u32,
+        budget: DirectoryRecordBudget,
+    ) -> Result<
+        Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
+        BrokerControlError,
+    >;
 
     fn fd_io(
         &self,
@@ -1418,28 +1395,30 @@ where
 
     fn get_foreground_group(
         &self,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> core::result::Result<
         core::result::Result<ProcessGroupMembership, ProcessGroupError>,
         BrokerControlError,
     > {
-        self.request(|local| local.get_foreground_group(terminal))
+        self.request(|local| local.get_foreground_group(pending_child, fd))
     }
 
     fn set_foreground_group(
         &self,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
         process_group: litebox_broker_protocol::ProcessGroupId,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError> {
-        self.request(|local| local.set_foreground_group(terminal, process_group))
+        self.request(|local| local.set_foreground_group(pending_child, fd, process_group))
     }
 
     fn set_controlling_terminal(
         &self,
-        process_id: litebox_broker_protocol::ProcessId,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError> {
-        self.request(|local| local.set_controlling_terminal(process_id, terminal))
+        self.request(|local| local.set_controlling_terminal(pending_child, fd))
     }
 
     fn create_thread(&self) -> core::result::Result<ThreadId, BrokerControlError> {
@@ -1799,53 +1778,16 @@ where
         self.request(|local| local.seek_file(handle, offset, whence))
     }
 
-    fn truncate_file(
-        &self,
-        handle: ObjectHandle,
-        length: u64,
-        reset_offset: bool,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.truncate_file(handle, length, reset_offset))
-    }
-
-    fn lock_file(
-        &self,
-        handle: ObjectHandle,
-        operation: FileLockOperation,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.lock_file(handle, operation))
-    }
-
-    fn map_file(
-        &self,
-        handle: ObjectHandle,
-        end: u64,
-    ) -> core::result::Result<core::result::Result<MapFileResponse, FileError>, BrokerControlError>
-    {
-        self.request(|local| local.map_file(handle, end))
-    }
-
     fn read_directory(
         &self,
         handle: ObjectHandle,
-        mode: DirectoryReadMode,
+        start: u64,
     ) -> Result<
         Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
         BrokerControlError,
     > {
-        let length = match mode {
-            DirectoryReadMode::List(_) => SHARED_BUFFER_SLOT_SIZE as usize,
-            // A broker entry encodes to name+31 bytes, while a Linux dirent is at least
-            // name+20 rounded up to 8. The worst ratio (4-byte name: 35 vs 24) is under 1.5,
-            // so 1.5x the guest capacity plus the count prefix suffices, and glibc's 32 KiB
-            // getdents buffer fits in one shared-buffer slot.
-            DirectoryReadMode::Cursor(budget) => {
-                (budget.capacity as usize).saturating_mul(3) / 2
-                    + size_of::<u32>().min(MAX_FILE_TRANSFER_SIZE as usize)
-            }
-        };
-        let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.read_directory(handle, lease.sequence(), mode))
+        let lease = self.acquire_shared_buffer(SHARED_BUFFER_SLOT_SIZE as usize)?;
+        self.request(|local| local.read_directory(handle, lease.sequence(), start))
     }
 
     fn path_file_status(
@@ -1887,6 +1829,19 @@ where
         self.request(|local| local.set_file_times(handle, user, times))
     }
 
+    fn set_path_times(
+        &self,
+        dir: PathAnchor,
+        path: &str,
+        user: FileUser,
+        times: SetFileTimes,
+        follow: bool,
+    ) -> Result<Result<(), FileError>, BrokerControlError> {
+        let payload = times.encode_path(path);
+        let lease = self.acquire_shared_buffer(payload.len())?;
+        self.request(|local| local.set_path_times(lease.sequence(), dir, &payload, user, follow))
+    }
+
     fn handle_file_path(
         &self,
         handle: ObjectHandle,
@@ -1904,15 +1859,6 @@ where
     ) -> Result<Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| local.chdir(lease.sequence(), pending_child, dir, path, user))
-    }
-
-    fn fchdir(
-        &self,
-        pending_child: Option<ProcessId>,
-        handle: ObjectHandle,
-        user: FileUser,
-    ) -> Result<Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.fchdir(pending_child, handle, user))
     }
 
     fn getcwd(
@@ -1946,22 +1892,6 @@ where
         self.request(|local| local.set_process_executable(handle))
     }
 
-    fn is_terminal_file(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<core::result::Result<bool, FileError>, BrokerControlError> {
-        self.request(|local| local.is_terminal_file(handle))
-    }
-
-    fn terminal_control(
-        &self,
-        handle: ObjectHandle,
-        operation: TerminalOperation,
-    ) -> core::result::Result<core::result::Result<TerminalResponse, FileError>, BrokerControlError>
-    {
-        self.request(|local| local.terminal_control(handle, operation))
-    }
-
     fn chmod_file(
         &self,
         dir: PathAnchor,
@@ -1971,15 +1901,6 @@ where
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| local.chmod_file(lease.sequence(), dir, path, user, mode))
-    }
-
-    fn chmod_handle(
-        &self,
-        handle: ObjectHandle,
-        user: FileUser,
-        mode: FileMode,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.chmod_handle(handle, user, mode))
     }
 
     fn chown_file(
@@ -2401,6 +2322,23 @@ where
         self.request(|local| local.fd_request(request))
     }
 
+    fn fd_directory(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: u32,
+        budget: DirectoryRecordBudget,
+    ) -> Result<
+        Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
+        BrokerControlError,
+    > {
+        // Broker entries encode to at most 1.5x the space of Linux dirents, plus the count.
+        let length = ((budget.capacity as usize).saturating_mul(3) / 2)
+            .saturating_add(size_of::<u32>())
+            .min(MAX_FILE_TRANSFER_SIZE as usize);
+        let lease = self.acquire_shared_buffer(length)?;
+        self.request(|local| local.fd_directory(pending_child, fd, lease.sequence(), budget))
+    }
+
     fn fd_io(
         &self,
         pending_child: Option<ProcessId>,
@@ -2589,6 +2527,7 @@ mod tests {
                 fd,
                 &wait.context().with_timeout(Duration::ZERO),
                 &mut [0u8][..],
+                None,
             )
         };
         assert!(matches!(read(1, 7), Ok(0)));

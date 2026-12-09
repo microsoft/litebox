@@ -3778,8 +3778,8 @@ mod tests {
     };
     use litebox_broker_protocol::fd::{FdIoTarget, FdKind, FdResponse};
     use litebox_broker_protocol::fs::{
-        DirectoryReadMode, FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence,
-        FileStatusFlags, FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
+        FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
+        FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
     };
     use litebox_broker_protocol::process::{
         ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName, HostNameKind,
@@ -6506,7 +6506,18 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let mapping = crate::fs::map_shared(&source, file).unwrap().unwrap();
+        let install = |process: &BrokerProcess, handle| {
+            let ([info], _) = process
+                .reserve_fds::<1>(false)
+                .unwrap()
+                .install(process, process, [(handle, FdKind::File)], &readiness)
+                .unwrap();
+            info.number
+        };
+        let source_fd = install(&source, file);
+        let mapping = crate::fs::fd_map_shared(&source, source_fd, 0, true)
+            .unwrap()
+            .unwrap();
         assert!(mapping.writable);
 
         // A reference that grants only reading maps the same memory, by the same ID, but only
@@ -6514,20 +6525,24 @@ mod tests {
         let reader = source
             .duplicate_object_reference_to(file, &target, ObjectRights::WAIT)
             .unwrap();
-        let shared = crate::fs::map_shared(&target, reader).unwrap().unwrap();
+        let reader = install(&target, reader);
+        let shared = crate::fs::fd_map_shared(&target, reader, 0, false)
+            .unwrap()
+            .unwrap();
         assert!(!shared.writable);
         assert_eq!(shared.memory_id, mapping.memory_id);
         // One that grants only writing cannot read the file through a mapping either.
         let writer = source
             .duplicate_object_reference_to(file, &target, ObjectRights::WRITE)
             .unwrap();
+        let writer = install(&target, writer);
         assert_eq!(
-            crate::fs::map_shared(&target, writer).map(|_| ()),
-            Err(BrokerError::InvalidRights)
+            crate::fs::fd_map_shared(&target, writer, 0, false).map(|r| r.map(|_| ())),
+            Ok(Err(FileError::AccessNotAllowed))
         );
 
-        for (process, handle) in [(&source, file), (&target, reader), (&target, writer)] {
-            assert_eq!(process.close_object_reference(handle), Ok(()));
+        for (process, fd) in [(&source, source_fd), (&target, reader), (&target, writer)] {
+            process.close_fd(fd).unwrap();
         }
         assert_eq!(
             crate::fs::unlink(&source, None, "/mapped", ROOT),
@@ -6655,10 +6670,9 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut page = [0; 512];
-        let response =
-            crate::fs::read_directory(&source, directory, &mut page, DirectoryReadMode::List(0))
-                .unwrap()
-                .unwrap();
+        let response = crate::fs::read_directory(&source, directory, &mut page, 0)
+            .unwrap()
+            .unwrap();
         let entries = decode_directory_entries(&page[..response.length as usize]).unwrap();
         assert!(entries.iter().any(|entry| entry.name == "."));
         assert!(entries.iter().any(|entry| entry.name == "dev"));
@@ -6677,12 +6691,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            crate::fs::read_directory(
-                &source,
-                write_only_directory,
-                &mut page,
-                DirectoryReadMode::List(0)
-            ),
+            crate::fs::read_directory(&source, write_only_directory, &mut page, 0),
             Ok(Err(FileError::NotForReading))
         );
         assert_eq!(source.close_object_reference(write_only_directory), Ok(()));

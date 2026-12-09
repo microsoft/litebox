@@ -11,6 +11,7 @@ use bitflags::bitflags;
 use thiserror::Error;
 
 use crate::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
+use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
 
 /// Maximum number of shared-buffer slots used by one file read or write.
@@ -129,6 +130,25 @@ wire_struct! {
     }
 }
 
+impl SetFileTimes {
+    /// Encodes the timestamps followed by a UTF-8 path in one shared-buffer payload.
+    #[must_use]
+    pub fn encode_path(self, path: &str) -> Vec<u8> {
+        let mut encoder = Encoder::default();
+        self.encode(&mut encoder);
+        encoder.bytes.extend_from_slice(path.as_bytes());
+        encoder.bytes
+    }
+
+    /// Decodes a timestamp update and its path from the shared buffer.
+    pub fn decode_path(bytes: &[u8]) -> Result<(Self, &str), WireError> {
+        let mut decoder = Decoder::new(bytes);
+        let times = Self::decode(&mut decoder)?;
+        let path = core::str::from_utf8(decoder.remaining()).map_err(|_| WireError::InvalidTag)?;
+        Ok((times, path))
+    }
+}
+
 wire_struct! {
     /// Status returned for a fs object.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +246,8 @@ wire_enum! {
         CrossDevice,
         #[error("invalid argument")]
         InvalidArgument,
+        #[error("invalid descriptor")]
+        BadDescriptor,
     }
 }
 
@@ -432,6 +454,12 @@ wire_enum! {
             /// Selects the pending child instead of the caller.
             pending_child: Option<ProcessId>,
         },
+        /// A directory descriptor in the caller's table.
+        Fd(u32),
+        /// A directory descriptor in the pending child's table.
+        PendingFd { child: ProcessId, fd: u32 },
+        /// An absolute path whose process-relative entries use the pending child.
+        PendingRoot(ProcessId),
     }
 }
 
@@ -536,31 +564,6 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Truncates an open file.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TruncateFileRequest {
-        /// Broker-owned file handle.
-        pub handle: ObjectHandle,
-        /// New file length.
-        pub length: u64,
-        /// Whether to reset the shared position to zero.
-        pub reset_offset: bool,
-    }
-}
-
-wire_struct! {
-    /// Requests the host shared object holding an open regular file's contents, so that the caller
-    /// can map it as a `MAP_SHARED` file mapping.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct MapFileRequest {
-        /// Broker-owned file handle.
-        pub handle: ObjectHandle,
-        /// Exclusive end, which may lie past the end of the file.
-        pub end: u64,
-    }
-}
-
-wire_struct! {
     /// Successful map response.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct MapFileResponse {
@@ -584,17 +587,6 @@ wire_enum! {
         Exclusive,
         /// Release the lock.
         Unlock,
-    }
-}
-
-wire_struct! {
-    /// Attempts an advisory lock operation on an open file without waiting.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct LockFileRequest {
-        /// Broker-owned file handle.
-        pub handle: ObjectHandle,
-        /// Requested lock operation.
-        pub operation: FileLockOperation,
     }
 }
 
@@ -625,17 +617,6 @@ impl DirectoryRecordBudget {
     }
 }
 
-wire_enum! {
-    /// Where to start reading a directory page.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum DirectoryReadMode {
-        /// List entries starting at the given index without changing the open directory's cursor.
-        List(u64),
-        /// Read and advance the open directory's cursor within the guest's record budget.
-        Cursor(DirectoryRecordBudget),
-    }
-}
-
 wire_struct! {
     /// Reads one bounded page of directory entries into a shared-buffer region.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -644,8 +625,8 @@ wire_struct! {
         pub handle: ObjectHandle,
         /// Shared-buffer destination for encoded entries.
         pub buffer: SharedBufferSequence,
-        /// Where to start and whether to advance the open directory's cursor.
-        pub mode: DirectoryReadMode,
+        /// Start listing at this index, without changing the open directory's cursor.
+        pub start: u64,
     }
 }
 
@@ -758,26 +739,6 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Determines whether an open file is connected to a terminal.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct IsTerminalFileRequest {
-        /// Broker-owned file handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Controls the shared terminal backing an open file.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TerminalControlFileRequest {
-        /// Broker-owned file handle.
-        pub handle: ObjectHandle,
-        /// Typed terminal operation.
-        pub operation: crate::terminal::TerminalOperation,
-    }
-}
-
-wire_struct! {
     /// Changes mode bits by path.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct ChmodFileRequest {
@@ -785,19 +746,6 @@ wire_struct! {
         pub dir: PathAnchor,
         /// Shared-buffer region containing one UTF-8 path.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
-        /// New mode bits.
-        pub mode: FileMode,
-    }
-}
-
-wire_struct! {
-    /// Changes mode bits on an open object.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ChmodHandleRequest {
-        /// Broker-owned file or directory handle.
-        pub handle: ObjectHandle,
         /// Caller identity for permission checks.
         pub user: FileUser,
         /// New mode bits.

@@ -51,7 +51,7 @@ impl<'a> Decoder<'a> {
     }
 
     /// Bytes not yet decoded.
-    pub(super) fn remaining(&self) -> &'a [u8] {
+    pub(crate) fn remaining(&self) -> &'a [u8] {
         &self.bytes[self.offset..]
     }
 

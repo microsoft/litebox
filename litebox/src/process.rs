@@ -365,10 +365,13 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// session's controlling terminal.
     pub fn get_foreground_group(
         &self,
-        terminal: &File<Platform>,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> Result<ProcessGroupMembership, ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        Ok(broker.get_foreground_group(terminal.handle())??)
+        Ok(broker
+            .get_foreground_group(pending_child, fd)
+            .map_err(terminal_fd_error)??)
     }
 
     /// Moves `process_group` into the foreground of this process's controlling
@@ -382,11 +385,14 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// session.
     pub fn set_foreground_group(
         &self,
-        terminal: &File<Platform>,
+        pending_child: Option<ProcessId>,
+        fd: u32,
         process_group: ProcessGroupId,
     ) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
-        Ok(broker.set_foreground_group(terminal.handle(), process_group)??)
+        Ok(broker
+            .set_foreground_group(pending_child, fd, process_group)
+            .map_err(terminal_fd_error)??)
     }
 
     /// Makes `terminal`, or the subsidiary of pseudo-terminal manager
@@ -403,13 +409,13 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// neither this process nor its pending child.
     pub fn set_controlling_terminal(
         &self,
-        process_id: ProcessId,
-        terminal: &File<Platform>,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker
-            .set_controlling_terminal(process_id, terminal.handle())
-            .map_err(no_such_process)??)
+            .set_controlling_terminal(pending_child, fd)
+            .map_err(terminal_fd_error)??)
     }
 
     /// Opens the signals other processes send to this process and the exits
@@ -727,6 +733,15 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> IOPollable for Process<
         self.broker
             .check_readiness(self.handle)
             .map_or(Events::ERR, readiness_events)
+    }
+}
+
+fn terminal_fd_error(error: BrokerControlError) -> ProcessError {
+    match error {
+        BrokerControlError::Broker(ErrorCode::UnknownObject | ErrorCode::InvalidRights) => {
+            ProcessError::HandleClosed
+        }
+        error => error.into(),
     }
 }
 

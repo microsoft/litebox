@@ -14,15 +14,19 @@
 //! Host-shared executable mappings are not rewritten; their code must not issue
 //! syscalls directly.
 
-use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::sync::Arc;
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
 use core::ops::Range;
+use litebox_broker_protocol::{ObjectHandle, fd::FdInfo, fs::FileStatus, segment::SegmentId};
 use litebox_common_linux::{
     MapFlags, PAGE_SIZE, ProtFlags,
     errno::Errno,
     loader::{TrampolineLayout, parse_trampoline_header},
     mm::MmapPlacement,
 };
+use litebox_platform::buffer::ReadBuffer;
 use litebox_trampoline::{
     TRAMPOLINE_HEADER_SIZE, TrampolineHeaderError, trampoline_allocation_range,
 };
@@ -30,7 +34,6 @@ use litebox_trampoline::{
 use crate::ShimPlatform;
 use crate::Task;
 use crate::UserPtrMut;
-use crate::syscalls::file::{File, FileFd};
 use crate::syscalls::mm::prot_flags_from_permissions;
 use litebox::utils::TruncateExt as _;
 use litebox_common_linux::vmem::VmFlags;
@@ -60,12 +63,7 @@ compile_error!("ELF patching code assumes 64-bit pointers (u64 <-> usize is loss
 const ENDIAN: LittleEndian = LittleEndian;
 
 type ProtectionRange = (usize, usize, ProtFlags);
-type PatchRange<Platform> = (
-    ElfPatchKey<Platform>,
-    usize,
-    usize,
-    alloc::vec::Vec<ProtectionRange>,
-);
+type PatchRange = (ObjectHandle, usize, usize, alloc::vec::Vec<ProtectionRange>);
 
 /// Outcome of initializing [`ElfPatchState`] for a file mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,41 +159,32 @@ pub(crate) struct ElfPatchState {
     patched_ranges: BTreeSet<(usize, usize)>,
 }
 
-/// Identity of a resolved filesystem descriptor.
-pub(crate) struct ElfPatchKey<Platform: ShimPlatform>(pub(crate) Arc<FileFd<Platform>>);
-
-impl<Platform: ShimPlatform> core::fmt::Debug for ElfPatchKey<Platform> {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_tuple("ElfPatchKey")
-            .field(&Arc::as_ptr(&self.0))
-            .finish()
-    }
+/// The ELF loader owns private opens; guest mappings address their descriptor table.
+pub(crate) enum MappedFile<'a, Platform: ShimPlatform> {
+    Private(&'a litebox::fs::File<Platform>),
+    Guest(&'a Task<Platform>, FdInfo),
 }
 
-impl<Platform: ShimPlatform> Clone for ElfPatchKey<Platform> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
+impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
+    fn identity(&self) -> ObjectHandle {
+        match self {
+            Self::Private(file) => file.handle(),
+            Self::Guest(_, info) => info.handle,
+        }
     }
-}
 
-impl<Platform: ShimPlatform> PartialEq for ElfPatchKey<Platform> {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+    pub(crate) fn read(&self, buf: impl ReadBuffer, offset: usize) -> Result<usize, Errno> {
+        match self {
+            Self::Private(file) => Ok(file.read(buf, Some(offset), None)?),
+            Self::Guest(task, info) => task.read_broker_fd(*info, buf, Some(offset)),
+        }
     }
-}
 
-impl<Platform: ShimPlatform> Eq for ElfPatchKey<Platform> {}
-
-impl<Platform: ShimPlatform> PartialOrd for ElfPatchKey<Platform> {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<Platform: ShimPlatform> Ord for ElfPatchKey<Platform> {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        Arc::as_ptr(&self.0).cmp(&Arc::as_ptr(&other.0))
+    fn status(&self) -> Result<FileStatus, Errno> {
+        match self {
+            Self::Private(file) => Ok(file.status()?),
+            Self::Guest(task, info) => task.broker_stat(info.number),
+        }
     }
 }
 
@@ -206,16 +195,16 @@ impl<Platform: ShimPlatform> Ord for ElfPatchKey<Platform> {
 /// mappings survive, so `mmap -> close -> mprotect(PROT_EXEC)` can skip patching.
 /// Supporting that sequence requires patch state to follow mapping lifetime,
 /// independently of descriptor lifetime.
-pub(crate) type ElfPatchCache<Platform> = BTreeMap<ElfPatchKey<Platform>, ElfPatchState>;
+pub(crate) type ElfPatchCache = BTreeMap<ObjectHandle, ElfPatchState>;
 
 /// Fills `data` from `file` at `offset`, failing with `EIO` at end of file.
 fn read_file_exact_at<Platform: ShimPlatform>(
-    file: &File<Platform>,
+    file: &MappedFile<'_, Platform>,
     mut data: &mut [u8],
     mut offset: usize,
 ) -> Result<(), Errno> {
     while !data.is_empty() {
-        let read = file.read(&mut *data, Some(offset), None)?;
+        let read = file.read(&mut *data, offset)?;
         if read == 0 {
             return Err(Errno::EIO);
         }
@@ -228,7 +217,7 @@ fn read_file_exact_at<Platform: ShimPlatform>(
 /// Reads the LiteBox trampoline header at the file tail.
 /// Returns `Ok(None)` if the file is unreadable or carries no LiteBox header.
 fn read_trampoline_layout<Platform: ShimPlatform>(
-    file: &File<Platform>,
+    file: &MappedFile<'_, Platform>,
 ) -> Result<Option<TrampolineLayout>, TrampolineHeaderError> {
     let Ok(stat) = file.status() else {
         return Ok(None);
@@ -241,7 +230,7 @@ fn read_trampoline_layout<Platform: ShimPlatform>(
     };
 
     let mut tail = [0u8; TRAMPOLINE_HEADER_SIZE];
-    match file.read(&mut tail, Some(read_offset), None) {
+    match file.read(&mut tail, read_offset) {
         Ok(n) if n == TRAMPOLINE_HEADER_SIZE => {}
         _ => return Ok(None),
     }
@@ -252,8 +241,8 @@ fn read_trampoline_layout<Platform: ShimPlatform>(
 /// [`Task::begin_file_patch`] before the file is mapped and finished by
 /// [`Task::complete_file_patch`] (or [`Task::abort_file_patch`]) afterwards.
 #[must_use]
-pub(crate) struct PendingFilePatch<Platform: ShimPlatform> {
-    key: ElfPatchKey<Platform>,
+pub(crate) struct PendingFilePatch {
+    key: ObjectHandle,
     /// Platform syscall entry point; zero disables rewriting.
     syscall_entry: usize,
     len: usize,
@@ -271,7 +260,7 @@ pub(crate) struct PendingFilePatch<Platform: ShimPlatform> {
     inserted: bool,
 }
 
-impl<Platform: ShimPlatform> PendingFilePatch<Platform> {
+impl PendingFilePatch {
     /// Returns where and how to map the file: inside the reservation, if any.
     pub(crate) fn placement(
         &self,
@@ -315,19 +304,31 @@ impl<Platform: ShimPlatform> Task<Platform> {
         prot: ProtFlags,
         flags: MapFlags,
         allowed_range: Option<Range<usize>>,
+        ended: &mut Vec<SegmentId>,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        self.release_ended_sysv(self.global.mm.do_mmap(
-            suggested_addr,
-            len,
-            prot,
-            flags,
-            MmapPlacement {
-                direction: litebox::platform::page_mgmt::AllocationDirection::TopDown,
-                allowed_range,
-            },
-            |_| Ok(0),
-        ))
-        .map_err(Errno::from)
+        self.global
+            .mm
+            .do_mmap(
+                suggested_addr,
+                len,
+                prot,
+                flags,
+                MmapPlacement {
+                    direction: litebox::platform::page_mgmt::AllocationDirection::TopDown,
+                    allowed_range,
+                },
+                |_| Ok(0),
+            )
+            .release_with(|segments| ended.extend(segments))
+            .map_err(Errno::from)
+    }
+
+    fn unmap_trampoline(&self, addr: UserPtrMut<u8>, len: usize, ended: &mut Vec<SegmentId>) {
+        let _ = self
+            .global
+            .mm
+            .sys_munmap(addr, len)
+            .release_with(|segments| ended.extend(segments));
     }
 
     /// Clear `file_mappings` entries for any segments that overlap the
@@ -375,23 +376,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// [`PendingFilePatch::placement`].
     pub(crate) fn begin_file_patch(
         &self,
-        file: &Arc<FileFd<Platform>>,
+        file: &MappedFile<'_, Platform>,
         suggested_addr: Option<usize>,
         len: usize,
         prot: ProtFlags,
         flags: MapFlags,
         offset: usize,
-    ) -> Result<PendingFilePatch<Platform>, Errno> {
-        let key = ElfPatchKey(Arc::clone(file));
+    ) -> Result<PendingFilePatch, Errno> {
+        let key = file.identity();
         let syscall_entry = self.global.platform.get_syscall_entry_point();
         let metadata = if (syscall_entry != 0 || !prot.contains(ProtFlags::PROT_EXEC))
             && !self.global.elf_patch_cache.lock().contains_key(&key)
         {
-            Some(
-                self.global
-                    .with_file(file, |file| Ok(Self::read_elf_patch_metadata(file, offset)))
-                    .unwrap_or(Err(ElfPatchInit::Untracked)),
-            )
+            Some(Self::read_elf_patch_metadata(file, offset))
         } else {
             None
         };
@@ -440,7 +437,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Releases the reservation of a patch whose file mapping failed.
-    pub(crate) fn abort_file_patch(&self, pending: PendingFilePatch<Platform>) {
+    pub(crate) fn abort_file_patch(&self, pending: PendingFilePatch) {
         if let Some(reservation) = pending.reservation
             && let Err(error) = self.sys_munmap_raw(reservation, pending.allocation_len())
         {
@@ -457,10 +454,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// On failure, releases the mapping and its reservation.
     pub(crate) fn complete_file_patch(
         &self,
-        mut pending: PendingFilePatch<Platform>,
+        mut pending: PendingFilePatch,
+        file: &MappedFile<'_, Platform>,
         mapped: UserPtrMut<u8>,
     ) -> Result<(), Errno> {
-        let result = self.try_complete_file_patch(&mut pending, mapped);
+        let result = self.try_complete_file_patch(&mut pending, file, mapped);
         if result.is_err() {
             // A failed first mapping must not retain its provisional load base.
             if pending.inserted && pending.reservation.is_some() {
@@ -478,10 +476,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn try_complete_file_patch(
         &self,
-        pending: &mut PendingFilePatch<Platform>,
+        pending: &mut PendingFilePatch,
+        file: &MappedFile<'_, Platform>,
         mapped: UserPtrMut<u8>,
     ) -> Result<(), Errno> {
-        let key = &pending.key;
+        let key = pending.key;
         let len = pending.len;
         let is_exec = pending.prot.contains(ProtFlags::PROT_EXEC);
         if let Some(metadata) = pending.metadata.take() {
@@ -505,13 +504,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     mapped,
                     len,
                     key,
+                    Some(file),
                     pending.syscall_entry,
                     Some(pending.offset),
                     &restore_protections,
                 )
                 .map_err(|_| Errno::ENOMEM)?;
             }
-        } else if let Some(state) = self.global.elf_patch_cache.lock().get_mut(key) {
+        } else if let Some(state) = self.global.elf_patch_cache.lock().get_mut(&key) {
             // Track non-exec file mappings so we can patch them if they later
             // gain PROT_EXEC via mprotect.
             state
@@ -542,12 +542,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// its trampoline lies elsewhere and `unused` is released immediately.
     fn retain_pre_patched_reservation(
         &self,
-        fd: &ElfPatchKey<Platform>,
+        fd: ObjectHandle,
         unused: Range<usize>,
         inserted: bool,
     ) -> Result<(), Errno> {
         let mut cache = self.global.elf_patch_cache.lock();
-        let Some(state) = cache.get_mut(fd).filter(|state| state.pre_patched) else {
+        let Some(state) = cache.get_mut(&fd).filter(|state| state.pre_patched) else {
             litebox_util_log::warn!("pre-patched ELF changed during mapping");
             return Err(Errno::ENOMEM);
         };
@@ -580,7 +580,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // segment is patched as a whole, so instructions spanning mappings are
         // not split; if part of it is unmapped, making it writable fails and
         // the mprotect is rejected, as it would be anyway.
-        let to_patch: alloc::vec::Vec<PatchRange<Platform>> = {
+        let to_patch: alloc::vec::Vec<PatchRange> = {
             let cache = self.global.elf_patch_cache.lock();
             let mut result = alloc::vec::Vec::new();
             for (fd, state) in cache.iter() {
@@ -629,7 +629,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         continue;
                     }
                     result.push((
-                        fd.clone(),
+                        *fd,
                         patch_start,
                         patch_end - patch_start,
                         restore_protections,
@@ -642,10 +642,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // A single mprotect range should only overlap mappings from one fd
         // (a given vaddr range is backed by at most one file at a time).
         if to_patch.len() > 1 {
-            let fds: BTreeSet<_> = to_patch
-                .iter()
-                .map(|(fd, _, _, _)| Arc::as_ptr(&fd.0) as usize)
-                .collect();
+            let fds: BTreeSet<_> = to_patch.iter().map(|(fd, _, _, _)| *fd).collect();
             if fds.len() > 1 {
                 litebox_util_log::warn!(
                     addr:? = mprotect_start, len:? = len, count:? = fds.len();
@@ -659,7 +656,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.maybe_patch_exec_segment(
                 mapped_addr,
                 patch_len,
-                &fd,
+                fd,
+                None,
                 syscall_entry,
                 None,
                 &restore_protections,
@@ -677,12 +675,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ///
     /// Requires the supported architectures' common 64-bit ELF layout.
     fn read_elf_patch_metadata(
-        file: &File<Platform>,
+        file: &MappedFile<'_, Platform>,
         file_offset: usize,
     ) -> Result<ElfPatchMetadata, ElfPatchInit> {
         // Read the ELF header (64 bytes for Elf64).
         let mut ehdr_buf = [0u8; core::mem::size_of::<FileHeader64<LittleEndian>>()];
-        match file.read(&mut ehdr_buf, Some(0), None) {
+        match file.read(&mut ehdr_buf, 0) {
             Ok(n) if n == ehdr_buf.len() => {}
             _ => return Err(ElfPatchInit::Untracked), // Not readable or short read, skip
         }
@@ -715,7 +713,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(ElfPatchInit::Untracked); // Sanity check
         }
         let mut phdrs_buf = alloc::vec![0u8; phdrs_size];
-        match file.read(&mut phdrs_buf, Some(e_phoff), None) {
+        match file.read(&mut phdrs_buf, e_phoff) {
             Ok(n) if n == phdrs_buf.len() => {}
             _ => return Err(ElfPatchInit::Untracked),
         }
@@ -794,12 +792,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Relocate parsed ELF metadata and cache patch state after mapping succeeds.
     fn init_elf_patch_state(
         &self,
-        fd: &ElfPatchKey<Platform>,
+        fd: ObjectHandle,
         mapped_addr: usize,
         metadata: ElfPatchMetadata,
     ) -> ElfPatchInit {
         let mut cache = self.global.elf_patch_cache.lock();
-        if cache.contains_key(fd) {
+        if cache.contains_key(&fd) {
             return ElfPatchInit::AlreadyTracked;
         }
         let ElfPatchMetadata {
@@ -866,7 +864,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
 
         cache.insert(
-            fd.clone(),
+            fd,
             ElfPatchState {
                 pre_patched,
                 trampoline_file_offset,
@@ -979,9 +977,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// the partially set-up trampoline is unmapped and `ENOMEM` is returned.
     fn map_pre_patched_trampoline(
         &self,
-        fd: &ElfPatchKey<Platform>,
         state: &mut ElfPatchState,
         syscall_entry: usize,
+        mut tramp_data: Vec<u8>,
+        ended: &mut Vec<SegmentId>,
     ) -> Result<(), Errno> {
         if state.trampoline_mapped || state.trampoline_file_size == 0 {
             return Ok(());
@@ -1000,32 +999,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
             ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
             MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
             None,
+            ended,
         );
         let Ok(alloc_ptr) = alloc_result else {
             return Err(Errno::ENOMEM);
         };
         let actual_addr = alloc_ptr.as_usize();
         if actual_addr != tramp_addr {
-            let _ = self.sys_munmap_raw(UserPtrMut::<u8>::from_usize(actual_addr), tramp_len);
+            self.unmap_trampoline(UserPtrMut::from_usize(actual_addr), tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
         // The trampoline replaced any reservation, and failures below unmap it.
         state.pre_patched_trampoline_reservation = None;
 
-        // Read trampoline data from the file.
-        let mut tramp_data = alloc::vec![0u8; state.trampoline_file_size];
-        let file_off = state.trampoline_file_offset.trunc();
         let tramp_ptr = UserPtrMut::<u8>::from_usize(tramp_addr);
-        if self
-            .global
-            .with_file(&fd.0, |file| {
-                read_file_exact_at(file, &mut tramp_data, file_off)
-            })
-            .is_err()
-        {
-            let _ = self.sys_munmap_raw(tramp_ptr, tramp_len);
-            return Err(Errno::ENOMEM);
-        }
 
         // Write syscall entry point to the callback slot in the first 8 bytes.
         if arch::PRE_PATCHED_CALLBACK_SLOT && tramp_data.len() >= 8 {
@@ -1035,7 +1022,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // Finalize in staging so an unfinalized trampoline is never published.
         if let Err(e) = arch::finalize_trampoline(self.global.platform, &mut tramp_data) {
             litebox_util_log::error!(err:% = e; "refusing to map a trampoline that could not be finalized");
-            let _ = self.sys_munmap_raw(tramp_ptr, tramp_len);
+            self.unmap_trampoline(tramp_ptr, tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
 
@@ -1044,7 +1031,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .copy_from_slice::<Platform>(0, &tramp_data)
             .is_none()
         {
-            let _ = self.sys_munmap_raw(tramp_ptr, tramp_len);
+            self.unmap_trampoline(tramp_ptr, tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
 
@@ -1057,7 +1044,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             )
             .is_err()
         {
-            let _ = self.sys_munmap_raw(tramp_ptr, tramp_len);
+            self.unmap_trampoline(tramp_ptr, tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
 
@@ -1078,28 +1065,65 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// binary's trampoline cannot be set up, the segment or trampoline cannot be
     /// made writable (e.g. part of it is unmapped), or the caller-selected code
     /// permissions cannot be restored.
+    #[allow(clippy::too_many_arguments)]
     fn maybe_patch_exec_segment(
         &self,
         mapped_addr: UserPtrMut<u8>,
         len: usize,
-        fd: &ElfPatchKey<Platform>,
+        fd: ObjectHandle,
+        file: Option<&MappedFile<'_, Platform>>,
         syscall_entry: usize,
         file_offset: Option<usize>,
         restore_protections: &[ProtectionRange],
     ) -> Result<(), Errno> {
-        // This lock guards the elf_patch_cache and is held for the entire
-        // patching operation. In practice this is fine because the dynamic
-        // linker loads shared libraries sequentially.
+        let trampoline = self
+            .global
+            .elf_patch_cache
+            .lock()
+            .get(&fd)
+            .and_then(|state| {
+                (state.pre_patched && !state.trampoline_mapped && state.trampoline_file_size != 0)
+                    .then_some((state.trampoline_file_offset, state.trampoline_file_size))
+            });
+        let staged = if let Some((offset, size)) = trampoline {
+            let guest;
+            let file = if let Some(file) = file {
+                file
+            } else {
+                let info = self.files.borrow().file_info(fd).ok_or(Errno::ENOMEM)?;
+                guest = MappedFile::Guest(self, info);
+                &guest
+            };
+            let mut data = alloc::vec![0; size];
+            read_file_exact_at(file, &mut data, offset.trunc()).map_err(|_| Errno::ENOMEM)?;
+            Some(data)
+        } else {
+            None
+        };
         let mut cache = self.global.elf_patch_cache.lock();
-        let Some(state) = cache.get_mut(fd) else {
+        let Some(state) = cache.get_mut(&fd) else {
             return Ok(()); // No patch state — not an ELF we're tracking
         };
         if state.arch.trampoline_invalidated() {
             return Err(Errno::ENOMEM);
         }
 
-        if state.pre_patched {
-            self.map_pre_patched_trampoline(fd, state, syscall_entry)
+        // A concurrent MAP_FIXED can replace the reservation. Account for any evicted SysV
+        // attachments after releasing the patch lock, not while calling the broker under it.
+        let mut ended = Vec::new();
+        let result = if state.pre_patched {
+            if state.trampoline_mapped || state.trampoline_file_size == 0 {
+                return Ok(());
+            }
+            if trampoline != Some((state.trampoline_file_offset, state.trampoline_file_size)) {
+                return Err(Errno::ENOMEM);
+            }
+            self.map_pre_patched_trampoline(
+                state,
+                syscall_entry,
+                staged.ok_or(Errno::ENOMEM)?,
+                &mut ended,
+            )
         } else {
             self.patch_with_runtime_trampoline(
                 state,
@@ -1108,8 +1132,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 syscall_entry,
                 file_offset,
                 restore_protections,
+                &mut ended,
             )
-        }
+        };
+        drop(cache);
+        self.release_ended_segments(ended);
+        result
     }
 
     /// Rewrites an unpatched executable segment, placing the generated stubs
@@ -1119,6 +1147,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Returns an error, without rewriting anything, if the segment or the
     /// trampoline cannot be made writable (e.g. part of it is unmapped), or if
     /// the caller-selected code permissions cannot be restored.
+    #[allow(clippy::too_many_arguments)]
     fn patch_with_runtime_trampoline(
         &self,
         state: &mut ElfPatchState,
@@ -1127,10 +1156,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         syscall_entry: usize,
         file_offset: Option<usize>,
         restore_protections: &[ProtectionRange],
+        ended: &mut Vec<SegmentId>,
     ) -> Result<(), Errno> {
         let rewriter = Self::code_rewriter(&state.arch, mapped_addr, file_offset, len);
         let code = mapped_addr.as_usize()..mapped_addr.as_usize().saturating_add(len);
-        if !self.ensure_runtime_trampoline(state, code, syscall_entry) {
+        if !self.ensure_runtime_trampoline(state, code, syscall_entry, ended) {
             return self.apply_trap_fallback(
                 &rewriter,
                 mapped_addr,
@@ -1186,6 +1216,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         state: &mut ElfPatchState,
         mut code: Range<usize>,
         syscall_entry: usize,
+        ended: &mut Vec<SegmentId>,
     ) -> bool {
         if let Some(load_span) = &state.load_span {
             code.start = code.start.min(load_span.start);
@@ -1226,6 +1257,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             ProtFlags::PROT_READ_WRITE,
             MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE,
             Some(allowed),
+            ended,
         ) {
             Ok(pointer) => pointer,
             Err(error) => {
@@ -1241,7 +1273,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .is_none()
             {
                 litebox_util_log::warn!("failed to write syscall entry point to trampoline");
-                let _ = self.sys_munmap_raw(trampoline, state.trampoline_capacity);
+                self.unmap_trampoline(trampoline, state.trampoline_capacity, ended);
                 return false;
             }
             state.trampoline_cursor = litebox_trampoline::TRAMPOLINE_ENTRY_POINT_BYTES;
@@ -1396,8 +1428,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Finalize the ELF patching state for `fd`.
     ///
     /// Removes the cache entry and unmaps any trampoline that was allocated but never used.
-    pub(crate) fn finalize_elf_patch(&self, fd: Arc<FileFd<Platform>>) {
-        let state = self.global.elf_patch_cache.lock().remove(&ElfPatchKey(fd));
+    pub(crate) fn finalize_elf_patch(&self, fd: ObjectHandle) {
+        let state = self.global.elf_patch_cache.lock().remove(&fd);
         if let Some(reservation) = state
             .as_ref()
             .and_then(|state| state.pre_patched_trampoline_reservation.clone())
@@ -1427,7 +1459,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ElfPatchKey, ElfPatchState, PAGE_SIZE, Task};
+    use super::{ElfPatchState, ObjectHandle, PAGE_SIZE, Task};
     use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
     use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
@@ -1437,15 +1469,14 @@ mod tests {
     use rangemap::RangeSet;
 
     use crate::UserPtrMut;
-    use crate::syscalls::file::AnyTypedFd;
+    use crate::syscalls::fd_cache::Fd;
     use crate::syscalls::tests::{TestPlatform as Platform, create_file, init_platform};
 
-    fn elf_patch_key(task: &Task<Platform>, fd: i32) -> ElfPatchKey<Platform> {
-        let AnyTypedFd::File(fd) = task.typed_fd(fd).expect("file descriptor should resolve")
-        else {
+    fn elf_patch_key(task: &Task<Platform>, fd: i32) -> ObjectHandle {
+        let Fd::Broker(info) = task.fd(fd).expect("file descriptor should resolve") else {
             panic!("descriptor should refer to a file");
         };
-        ElfPatchKey(fd)
+        info.handle
     }
 
     fn runtime_patch_state(
@@ -2475,10 +2506,7 @@ mod tests {
         let end = start + 4 * PAGE_SIZE;
         let mut state = runtime_patch_state(core::iter::once(start..end).collect(), 0, false);
         state.patched_ranges.insert((start, 4 * PAGE_SIZE));
-        task.global
-            .elf_patch_cache
-            .lock()
-            .insert(key.clone(), state);
+        task.global.elf_patch_cache.lock().insert(key, state);
 
         task.clear_file_mappings_for_range(start + PAGE_SIZE, PAGE_SIZE);
         {
@@ -2519,10 +2547,7 @@ mod tests {
         for removes_all in [false, true] {
             let mut state = runtime_patch_state(RangeSet::new(), start, true);
             state.trampoline_mapped_len = 2 * PAGE_SIZE;
-            task.global
-                .elf_patch_cache
-                .lock()
-                .insert(key.clone(), state);
+            task.global.elf_patch_cache.lock().insert(key, state);
             task.clear_file_mappings_for_range(
                 start,
                 if removes_all {

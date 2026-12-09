@@ -83,7 +83,7 @@ pub enum WriteError {
     InvalidOffset,
 }
 
-/// Possible errors from [`super::File::try_lock`].
+/// Possible errors from whole-file advisory locking.
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum LockError {
@@ -117,7 +117,7 @@ pub enum SeekError {
     Io,
 }
 
-/// Possible errors from [`super::File::truncate`].
+/// Possible errors when truncating a file.
 #[derive(Error, Debug)]
 pub enum TruncateError {
     #[error("fd has been closed already")]
@@ -138,7 +138,7 @@ pub enum TruncateError {
     Io,
 }
 
-/// Possible errors from [`super::File::request_shared_object`].
+/// Possible errors when requesting a file's shared object.
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SharedObjectError {
@@ -146,6 +146,8 @@ pub enum SharedObjectError {
     ClosedFd,
     #[error("file descriptor only names a path")]
     PathOnly,
+    #[error("mapping extends past the maximum file size")]
+    Overflow,
     #[error("file descriptor points to a directory")]
     IsDirectory,
     #[error("file is not opened for reading")]
@@ -170,7 +172,7 @@ impl From<crate::platform::page_mgmt::SharedObjectReceiveError> for SharedObject
     }
 }
 
-/// Possible errors from [`crate::LiteBox::chmod_file`] and [`super::File::chmod`].
+/// Possible errors when changing a file's permissions.
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChmodError {
@@ -384,17 +386,7 @@ pub enum FilePathError {
     Io,
 }
 
-/// Possible errors from [`super::File::is_terminal`].
-#[non_exhaustive]
-#[derive(Error, Debug)]
-pub enum IsTerminalError {
-    #[error("fd has been closed already")]
-    ClosedFd,
-    #[error("I/O error")]
-    Io,
-}
-
-/// Possible errors from [`super::File::terminal_control`].
+/// Possible errors from terminal control.
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum TerminalControlError {
@@ -442,4 +434,6 @@ pub enum PathError {
     MissingComponent,
     #[error("a component used as a directory in pathname is not, in fact, a directory")]
     ComponentNotADirectory,
+    #[error("invalid directory descriptor")]
+    BadDescriptor,
 }

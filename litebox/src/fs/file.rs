@@ -4,38 +4,36 @@
 //! Guest file operations backed by broker-owned file objects.
 
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::FdResponse;
+use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::{
-    DirectoryReadMode, DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError,
-    FileLockOperation, FileMode as Mode, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus,
-    FileStatusFlags, FileUser as UserInfo, MAX_FILE_TRANSFER_SIZE, PathAnchor, SetFileTimes,
+    DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
+    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
+    MAX_FILE_TRANSFER_SIZE, PathAnchor, SetFileTimes,
 };
-use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
 use litebox_platform::time::TimeProvider;
 
 use crate::broker::error::BrokerControlError;
-use crate::broker::{BrokerControl, BrokerPollableRegistry, readiness_events};
-use crate::event::observer::Observer;
+use crate::broker::{BrokerControl, BrokerPollableRegistry};
+use crate::event::Events;
 use crate::event::polling::{Pollee, TryOpError};
 use crate::event::wait::WaitContext;
-use crate::event::{Events, IOPollable};
 use crate::{LiteBox, sync};
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 
 use super::errors::{
-    ChmodError, ChownError, FilePathError, FileStatusError, IsTerminalError, LockError, MkdirError,
-    OpenError, PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError,
-    SetTimesError, SharedObjectError, StatusFlagsError, SymlinkError, TerminalControlError,
-    TruncateError, UnlinkError, WalkError, WriteError,
+    ChmodError, ChownError, FilePathError, FileStatusError, LockError, MkdirError, OpenError,
+    PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError,
+    SharedObjectError, StatusFlagsError, SymlinkError, TerminalControlError, TruncateError,
+    UnlinkError, WalkError, WriteError,
 };
 
-/// A file's host shared object, as returned by [`File::request_shared_object`].
+/// A file's host shared object, as returned by [`LiteBox::fd_shared_object`].
 #[derive(Debug)]
 pub struct SharedFileObject<Object> {
     /// Names the file's shared memory, the same in every process that maps it, so that futexes
@@ -81,6 +79,11 @@ pub enum DirectoryAnchor<'a, Platform: sync::RawSyncPrimitivesProvider + TimePro
         /// Use the caller's pending child instead of the caller.
         pending_child: Option<ProcessId>,
     },
+    /// A guest directory descriptor, optionally in the pending child's table.
+    Fd {
+        fd: u32,
+        pending_child: Option<ProcessId>,
+    },
     /// An open directory owned by this connection.
     Object(&'a File<Platform>),
 }
@@ -102,12 +105,26 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         if path.is_empty() {
             return Err(FileError::NoSuchFileOrDirectory);
         }
+        let dir = dir.into();
         if path.starts_with('/') {
-            return Ok(PathAnchor::None);
+            return Ok(match dir {
+                DirectoryAnchor::Cwd {
+                    pending_child: Some(child),
+                } => PathAnchor::PendingRoot(child),
+                _ => PathAnchor::None,
+            });
         }
-        match dir.into() {
+        match dir {
             DirectoryAnchor::None => Err(FileError::InvalidPathname),
             DirectoryAnchor::Cwd { pending_child } => Ok(PathAnchor::Cwd { pending_child }),
+            DirectoryAnchor::Fd {
+                fd,
+                pending_child: None,
+            } => Ok(PathAnchor::Fd(fd)),
+            DirectoryAnchor::Fd {
+                fd,
+                pending_child: Some(child),
+            } => Ok(PathAnchor::PendingFd { child, fd }),
             DirectoryAnchor::Object(file) if Arc::ptr_eq(broker, &file.broker) => {
                 Ok(PathAnchor::Object(file.handle()))
             }
@@ -154,6 +171,20 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     ) -> Result<(), SetTimesError> {
         let broker = self.broker_control().ok_or(SetTimesError::Io)?;
         Ok(broker.set_cwd_times(pending_child, user, times)??)
+    }
+
+    /// Updates a path's timestamps without opening a reference on this connection.
+    pub fn set_path_times(
+        &self,
+        context: &Context,
+        dir: DirectoryAnchor<'_, Platform>,
+        path: &str,
+        times: SetFileTimes,
+        follow: bool,
+    ) -> Result<(), SetTimesError> {
+        let broker = self.broker_control().ok_or(SetTimesError::Io)?;
+        let dir = Self::path_anchor(&broker, dir, path)?;
+        Ok(broker.set_path_times(dir, path, context.acting_user(), times, follow)??)
     }
 
     /// Opens a file. A relative `path` resolves from `dir`; an absolute path ignores `dir`.
@@ -225,14 +256,53 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         }
     }
 
-    /// Wraps a descriptor-table handle without owning it.
-    pub fn borrow_fd_file(
+    /// Reads one batch at the descriptor's shared directory cursor.
+    pub fn fd_directory(
         &self,
-        handle: ObjectHandle,
-    ) -> Result<File<Platform>, crate::process::ProcessError> {
-        let mut file = self.adopt_inherited_file(handle)?;
-        file.owns_handle = false;
-        Ok(file)
+        pending_child: Option<ProcessId>,
+        fd: u32,
+        budget: DirectoryRecordBudget,
+    ) -> Result<(u64, Vec<FileDirectoryEntry>), ReadDirError> {
+        let broker = self.broker_control().ok_or(ReadDirError::Io)?;
+        let (response, entries) =
+            broker
+                .fd_directory(pending_child, fd, budget)?
+                .map_err(|error| match error {
+                    FileError::InvalidArgument => ReadDirError::BufferTooSmall,
+                    error => error.into(),
+                })?;
+        Ok((response.first_index, entries))
+    }
+
+    /// Delivers the host object for a descriptor's shared mapping.
+    pub fn fd_shared_object<Provider, const ALIGN: usize>(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: u32,
+        platform: &Provider,
+        end: u64,
+        write: bool,
+    ) -> Result<SharedFileObject<Provider::SharedObject>, SharedObjectError>
+    where
+        Provider: crate::platform::SharedObjectProvider<ALIGN>,
+    {
+        let broker = self.broker_control().ok_or(SharedObjectError::Io)?;
+        let response = broker.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::File {
+                fd,
+                operation: FdFileOperation::MapShared { end, write },
+            },
+        })?;
+        match response {
+            // SAFETY: The broker delivered this token exclusively for this reply.
+            FdResponse::Mapping(delivery) => {
+                Ok(unsafe { SharedFileObject::take(platform, delivery) }?)
+            }
+            FdResponse::FileFailed(FileError::InvalidOffset) => Err(SharedObjectError::Overflow),
+            FdResponse::FileFailed(error) => Err(error.into()),
+            _ => Err(SharedObjectError::Io),
+        }
     }
 
     /// Returns the file this process inherited from its parent as `handle`
@@ -474,18 +544,16 @@ impl Default for Context {
     }
 }
 
-/// A reference to a broker-owned open file, which closes its handle when
-/// dropped.
+// XXX: Handle-based operations remain for the ELF loaders and the Windows and macOS shims.
+/// A reference to a broker-owned open file, which closes its handle when dropped.
 ///
 /// The broker owns the open file description, such as its offset and status
 /// flags, so every reference to it, in any process, shares them.
 pub struct File<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> {
     broker: Arc<dyn BrokerControl>,
     handle: ObjectHandle,
-    owns_handle: bool,
     pollable_registry: Arc<BrokerPollableRegistry<Platform>>,
-    /// Waiters on the file, registered when the file is first waited on or
-    /// polled to receive the readiness the broker publishes for it.
+    /// Waiters on the file, registered when an operation first waits for readiness.
     pollee: spin::Once<Arc<Pollee<Platform>>>,
 }
 
@@ -498,7 +566,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         Self {
             broker,
             handle,
-            owns_handle: true,
             pollable_registry: litebox.broker_pollable_registry(),
             pollee: spin::Once::new(),
         }
@@ -506,7 +573,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
 
     /// The broker handle this file owns, which identifies its open file
     /// description.
-    pub(crate) fn handle(&self) -> ObjectHandle {
+    pub fn handle(&self) -> ObjectHandle {
         self.handle
     }
 
@@ -600,57 +667,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         usize::try_from(offset).map_err(|_| SeekError::InvalidOffset)
     }
 
-    /// Truncates the file to the specified length.
-    pub fn truncate(&self, length: usize, reset_offset: bool) -> Result<(), TruncateError> {
-        self.broker
-            .truncate_file(
-                self.handle,
-                u64::try_from(length).map_err(|_| TruncateError::Io)?,
-                reset_offset,
-            )?
-            .map_err(TruncateError::from)
-    }
-
-    /// Attempts to change the advisory whole-file lock shared by every reference to this open
-    /// description, failing with [`LockError::WouldBlock`] on contention.
-    pub fn try_lock(&self, operation: FileLockOperation) -> Result<(), LockError> {
-        match self.broker.lock_file(self.handle, operation) {
-            Ok(result) => result.map_err(LockError::from),
-            Err(BrokerControlError::Broker(ErrorCode::NonBlockingWouldBlock)) => {
-                Err(LockError::WouldBlock)
-            }
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    /// Asks the broker for the host shared object holding this file's contents, so that every
-    /// process mapping it shares its pages. Each call delivers a new handle to the object, which
-    /// covers the file's bytes up to `end`.
-    ///
-    /// Fails with [`SharedObjectError::Unsupported`] if `platform` cannot map shared objects or the
-    /// broker cannot share this file's pages with this process.
-    pub fn request_shared_object<Provider, const ALIGN: usize>(
-        &self,
-        platform: &Provider,
-        end: u64,
-    ) -> Result<SharedFileObject<Provider::SharedObject>, SharedObjectError>
-    where
-        Provider: crate::platform::SharedObjectProvider<ALIGN>,
-    {
-        let response = self.broker.map_file(self.handle, end)??;
-        // SAFETY: The broker delivered the object under this token before answering, and the
-        // token goes nowhere else.
-        Ok(unsafe { SharedFileObject::take(platform, response) }?)
-    }
-
     /// Lists the entries of the directory this file opens without changing its position.
     pub fn list_directory(&self) -> Result<Vec<FileDirectoryEntry>, ReadDirError> {
         let mut entries = Vec::new();
         let mut index = 0;
         loop {
-            let (response, mut page) = self
-                .broker
-                .read_directory(self.handle, DirectoryReadMode::List(index))??;
+            let (response, mut page) = self.broker.read_directory(self.handle, index)??;
             entries
                 .try_reserve(page.len())
                 .map_err(|_| ReadDirError::Io)?;
@@ -660,30 +682,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             };
             index = next_index;
         }
-    }
-
-    /// Reads one batch at the shared directory cursor and advances it in the same broker call.
-    /// Returns the position before the first entry and the entries that fit the budget and transfer.
-    pub fn read_directory(
-        &self,
-        budget: DirectoryRecordBudget,
-    ) -> Result<(u64, Vec<FileDirectoryEntry>), ReadDirError> {
-        let (response, entries) = self
-            .broker
-            .read_directory(self.handle, DirectoryReadMode::Cursor(budget))?
-            .map_err(|error| match error {
-                // The broker reports a budget too small for the next record as invalid.
-                FileError::InvalidArgument => ReadDirError::BufferTooSmall,
-                error => error.into(),
-            })?;
-        Ok((response.first_index, entries))
-    }
-
-    /// Changes permissions on this open object as `user`.
-    pub fn chmod(&self, user: UserInfo, mode: Mode) -> Result<(), ChmodError> {
-        self.broker
-            .chmod_handle(self.handle, user, mode & Mode::SUPPORTED)?
-            .map_err(ChmodError::from)
     }
 
     /// Equivalent to [`LiteBox::path_file_status`], but on this open file.
@@ -710,18 +708,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
         Ok(self.broker.handle_file_path(self.handle)??)
     }
 
-    /// Changes the working directory to this open directory.
-    pub fn fchdir(
-        &self,
-        pending_child: Option<ProcessId>,
-        user: UserInfo,
-    ) -> Result<(), OpenError> {
-        Ok(self
-            .broker
-            .fchdir(pending_child, self.handle, user)
-            .map_err(|_| OpenError::Io)??)
-    }
-
     /// Records this open regular file as the file of the program image the calling process runs,
     /// which its procfs `exe` link then names. Processes it creates later inherit it.
     pub fn set_process_executable(&self) -> Result<(), OpenError> {
@@ -729,28 +715,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .broker
             .set_process_executable(self.handle)
             .map_err(|_| OpenError::Io)??)
-    }
-
-    /// Determines whether the file is connected to a terminal.
-    pub fn is_terminal(&self) -> Result<bool, IsTerminalError> {
-        self.broker
-            .is_terminal_file(self.handle)?
-            .map_err(|_| IsTerminalError::Io)
-    }
-
-    /// Controls the shared terminal, waiting interruptibly for output-draining
-    /// operations through `wait`.
-    pub fn terminal_control(
-        &self,
-        operation: TerminalOperation,
-        wait: Option<&WaitContext<'_, Platform>>,
-    ) -> Result<TerminalResponse, TerminalControlError> {
-        self.wait(wait, Events::OUT, || {
-            self.broker
-                .terminal_control(self.handle, operation)?
-                .map_err(|error| TryOpError::Other(error.into()))
-        })
-        .map_err(TerminalControlError::from)
     }
 
     /// Returns the access mode and status flags of the file's open file description.
@@ -804,21 +768,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
     }
 }
 
-impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> IOPollable for File<Platform> {
-    fn register_observer(&self, observer: Weak<dyn Observer<Events>>, mask: Events) {
-        self.pollee().register_observer(observer, mask);
-    }
-
-    fn check_io_events(&self) -> Events {
-        match self.broker.check_readiness(self.handle) {
-            Ok(readiness) => readiness_events(readiness),
-            // Files that never wait, such as regular files, have no readiness.
-            Err(BrokerControlError::Broker(ErrorCode::InvalidRights)) => Events::OUT,
-            Err(_) => Events::ERR,
-        }
-    }
-}
-
 impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> Drop for File<Platform> {
     fn drop(&mut self) {
         // Stop receiving the file's readiness before the broker releases its handle.
@@ -826,9 +775,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> Drop for File<Pla
             self.pollable_registry
                 .unregister_pollable(self.handle, pollee);
         }
-        if self.owns_handle {
-            let _ = self.broker.close_object(self.handle);
-        }
+        let _ = self.broker.close_object(self.handle);
     }
 }
 
@@ -856,18 +803,6 @@ impl From<BrokerControlError> for TryOpError<WriteError> {
     }
 }
 
-impl From<BrokerControlError> for TryOpError<TerminalControlError> {
-    fn from(error: BrokerControlError) -> Self {
-        match error {
-            BrokerControlError::Broker(ErrorCode::WouldBlock) => Self::TryAgain,
-            BrokerControlError::Broker(ErrorCode::NonBlockingWouldBlock) => {
-                Self::Other(TerminalControlError::WouldBlock)
-            }
-            error => Self::Other(error.into()),
-        }
-    }
-}
-
 impl From<TryOpError<ReadError>> for ReadError {
     fn from(error: TryOpError<ReadError>) -> Self {
         match error {
@@ -880,16 +815,6 @@ impl From<TryOpError<ReadError>> for ReadError {
 
 impl From<TryOpError<WriteError>> for WriteError {
     fn from(error: TryOpError<WriteError>) -> Self {
-        match error {
-            TryOpError::TryAgain => Self::WouldBlock,
-            TryOpError::WaitError(error) => Self::WaitError(error),
-            TryOpError::Other(error) => error,
-        }
-    }
-}
-
-impl From<TryOpError<TerminalControlError>> for TerminalControlError {
-    fn from(error: TryOpError<TerminalControlError>) -> Self {
         match error {
             TryOpError::TryAgain => Self::WouldBlock,
             TryOpError::WaitError(error) => Self::WaitError(error),
@@ -926,24 +851,12 @@ impl From<BrokerControlError> for WriteError {
     }
 }
 
-impl From<BrokerControlError> for LockError {
-    fn from(error: BrokerControlError) -> Self {
-        broker_fd_error(error, Self::ClosedFd, Self::NotForLocking, Self::Io)
-    }
-}
-
 impl From<FileError> for LockError {
     fn from(error: FileError) -> Self {
         match error {
             FileError::PathOnly => Self::NotForLocking,
             _ => Self::Io,
         }
-    }
-}
-
-impl From<BrokerControlError> for TruncateError {
-    fn from(error: BrokerControlError) -> Self {
-        broker_fd_error(error, Self::ClosedFd, Self::NotForWriting, Self::Io)
     }
 }
 
@@ -984,12 +897,6 @@ impl From<BrokerControlError> for FileStatusError {
     }
 }
 
-impl From<BrokerControlError> for ChmodError {
-    fn from(error: BrokerControlError) -> Self {
-        broker_fd_error(error, Self::ClosedFd, Self::Io, Self::Io)
-    }
-}
-
 impl From<BrokerControlError> for SetTimesError {
     fn from(error: BrokerControlError) -> Self {
         broker_fd_error(error, Self::ClosedFd, Self::AccessNotAllowed, Self::Io)
@@ -1011,18 +918,6 @@ impl From<BrokerControlError> for FilePathError {
     }
 }
 
-impl From<BrokerControlError> for IsTerminalError {
-    fn from(error: BrokerControlError) -> Self {
-        broker_fd_error(error, Self::ClosedFd, Self::Io, Self::Io)
-    }
-}
-
-impl From<BrokerControlError> for TerminalControlError {
-    fn from(error: BrokerControlError) -> Self {
-        broker_fd_error(error, Self::ClosedFd, Self::PathOnly, Self::Io)
-    }
-}
-
 impl From<BrokerControlError> for StatusFlagsError {
     fn from(error: BrokerControlError) -> Self {
         broker_fd_error(error, Self::ClosedFd, Self::PathOnly, Self::Io)
@@ -1039,6 +934,7 @@ fn path_error(error: FileError) -> Option<PathError> {
         FileError::MissingComponent => Some(PathError::MissingComponent),
         FileError::ComponentNotDirectory => Some(PathError::ComponentNotADirectory),
         FileError::TooManySymlinks => Some(PathError::TooManySymlinks),
+        FileError::BadDescriptor => Some(PathError::BadDescriptor),
         _ => None,
     }
 }

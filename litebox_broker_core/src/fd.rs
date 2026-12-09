@@ -11,8 +11,9 @@ use litebox_broker_protocol::fd::{
     DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, MAX_FD_ENTRIES,
     MAX_FD_IO_SIZE,
 };
-use litebox_broker_protocol::fs::{FileOpenFlags, FileStatus};
+use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::ResourceKind;
+use litebox_broker_protocol::terminal::TerminalOperation;
 use litebox_broker_protocol::timer::TimerSetting;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
@@ -84,6 +85,7 @@ struct OpenFile {
     object: Arc<RwLock<ObjectEntry>>,
     identity: ObjectHandle,
     rights: ObjectRights,
+    offset: Option<u64>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
 }
@@ -543,37 +545,131 @@ impl BrokerProcess {
             object: Arc::clone(&reference.object),
             identity,
             rights: reference.rights,
+            offset: None,
             _readiness: reference.readiness.clone(),
         })
+    }
+
+    pub(crate) fn fd_file(&self, fd: u32) -> Result<Option<crate::fs::File>> {
+        self.fd_file_with_rights(fd, None).map(|(file, _)| file)
+    }
+
+    pub(crate) fn fd_file_with_rights(
+        &self,
+        fd: u32,
+        expected: Option<ObjectHandle>,
+    ) -> Result<(Option<crate::fs::File>, ObjectRights)> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        if expected.is_some_and(|handle| handle != file.identity) {
+            return Err(BrokerError::UnknownObject);
+        }
+        file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+        let fs_file = match &*file.object.read() {
+            ObjectEntry::File(file) => Some(file.clone()),
+            _ => None,
+        };
+        Ok((fs_file, file.rights))
+    }
+
+    fn io_target(&self, target: FdIoTarget) -> Result<OpenFile> {
+        let mut table = self.files.0.lock();
+        let (fd, handle, offset) = match target {
+            FdIoTarget::Number { fd, handle } => (fd, handle, None),
+            FdIoTarget::Positioned { fd, handle, offset } => (fd, handle, Some(offset)),
+            FdIoTarget::Retry(retry) => return table.take_retry(retry),
+        };
+        let mut file = self.open_fd_locked(&table, fd)?;
+        if file.identity != handle {
+            return Err(BrokerError::UnknownObject);
+        }
+        file.offset = offset;
+        Ok(file)
+    }
+
+    fn retain_io(&self, file: OpenFile) -> Result<u64> {
+        let mut table = self.files.0.lock();
+        if table.closed {
+            return Err(BrokerError::PeerClosed);
+        }
+        if table.blocked.len() >= self.core.limits.max_references_per_process {
+            return Err(BrokerError::ResourceExhausted);
+        }
+        table
+            .blocked
+            .try_reserve(1)
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        let retry = table
+            .next_retry
+            .checked_add(1)
+            .ok_or(BrokerError::ResourceExhausted)?;
+        table.next_retry = retry;
+        table.blocked.push((retry, file));
+        Ok(retry)
     }
 
     /// Attempts fd I/O or resumes I/O on the retained open file.
     pub fn fd_io(
         &self,
         target: FdIoTarget,
-        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
+        mut buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
         write: bool,
         more: bool,
     ) -> Result<FdResponse> {
         const WORD_SIZE: u32 = u64::BITS / 8;
-        let file = {
-            let mut table = self.files.0.lock();
-            match target {
-                FdIoTarget::Number { fd, handle } => {
-                    let file = self.open_fd_locked(&table, fd)?;
-                    if file.identity != handle {
-                        return Err(BrokerError::UnknownObject);
-                    }
-                    file
-                }
-                FdIoTarget::Retry(retry) => table.take_retry(retry)?,
-            }
-        };
+        let mut file = self.io_target(target)?;
         let len = u32::try_from(buffer.len()).map_err(|_| BrokerError::InvalidArgument)?;
-        if len > MAX_FD_IO_SIZE || (more && (!write || len == 0)) {
+        if len > MAX_FILE_TRANSFER_SIZE || (more && len == 0) {
             return Err(BrokerError::InvalidArgument);
         }
         let mut transferred = 0;
+        let fs_file = match &*file.object.read() {
+            ObjectEntry::File(file) => Some(file.clone()),
+            _ => None,
+        };
+        if let Some(fs_file) = fs_file {
+            file.require(if write {
+                ObjectRights::WRITE
+            } else {
+                ObjectRights::WAIT
+            })?;
+            match if write {
+                fs_file.write(&&*buffer, file.offset)
+            } else {
+                fs_file.read(&mut buffer, file.offset)
+            } {
+                Ok(Ok(count)) => {
+                    transferred = u32::try_from(count).map_err(|_| BrokerError::Internal)?;
+                    if !write || count == 0 || (!more && transferred == len) {
+                        return Ok(FdResponse::Io(transferred));
+                    }
+                    file.offset = file
+                        .offset
+                        .map(|offset| offset.saturating_add(u64::from(transferred)));
+                    return self
+                        .retain_io(file)
+                        .map_or(Ok(FdResponse::Io(transferred)), |retry| {
+                            Ok(FdResponse::Continue { retry, transferred })
+                        });
+                }
+                Ok(Err(error)) => return Ok(FdResponse::FileFailed(error)),
+                Err(BrokerError::WouldBlock) if !write && more => {
+                    return Err(BrokerError::NonBlockingWouldBlock);
+                }
+                Err(BrokerError::WouldBlock) => {
+                    let object = file.identity;
+                    let retry = self.retain_io(file)?;
+                    return Ok(FdResponse::WouldBlock {
+                        object,
+                        retry,
+                        transferred,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if len > MAX_FD_IO_SIZE || file.offset.is_some() || (more && !write) {
+            return Err(BrokerError::InvalidArgument);
+        }
         let result = (|| {
             let mut object = file.object.write();
             if let ObjectEntry::Pipe(pipe) = &*object {
@@ -634,24 +730,8 @@ impl BrokerProcess {
         })();
         let result = match result {
             Ok(true) | Err(BrokerError::WouldBlock) => (|| {
-                let mut table = self.files.0.lock();
-                if table.closed {
-                    return Err(BrokerError::PeerClosed);
-                }
-                if table.blocked.len() >= self.core.limits.max_references_per_process {
-                    return Err(BrokerError::ResourceExhausted);
-                }
-                table
-                    .blocked
-                    .try_reserve(1)
-                    .map_err(|_| BrokerError::OutOfMemory)?;
-                let retry = table
-                    .next_retry
-                    .checked_add(1)
-                    .ok_or(BrokerError::ResourceExhausted)?;
-                table.next_retry = retry;
                 let object = file.identity;
-                table.blocked.push((retry, file));
+                let retry = self.retain_io(file)?;
                 Ok(if result == Ok(true) {
                     FdResponse::Continue { retry, transferred }
                 } else {
@@ -671,6 +751,21 @@ impl BrokerProcess {
         }
     }
 
+    /// Changes close-on-exec via ioctl, which refuses path-only descriptors.
+    pub fn fd_ioctl_cloexec(&self, fd: u32, cloexec: bool) -> Result<FdResponse> {
+        let mut table = self.files.0.lock();
+        let file = self.open_fd_locked(&table, fd)?;
+        if object::get_status_flags(&file.object)?
+            .flags
+            .contains(FileOpenFlags::PATH)
+        {
+            return Ok(FdResponse::FileFailed(FileError::PathOnly));
+        }
+        let index = table.installed(fd)?;
+        table.slots[index].cloexec = cloexec;
+        Ok(FdResponse::Done)
+    }
+
     /// Releases an interrupted fd I/O operation.
     pub fn cancel_fd_io(&self, retry: u64) -> Result<()> {
         let file = self.files.0.lock().take_retry(retry)?;
@@ -684,10 +779,63 @@ impl BrokerProcess {
         Ok((file.object, file.rights))
     }
 
-    /// Returns synthesized metadata for broker descriptors without a backing filesystem.
-    pub fn fd_stat(&self, fd: u32) -> Result<FileStatus> {
-        let (object, _) = self.fd_object(fd)?;
-        object.read().non_file_status()
+    /// Attempts terminal control or resumes it on the retained file.
+    pub fn fd_terminal(
+        &self,
+        target: FdIoTarget,
+        operation: TerminalOperation,
+    ) -> Result<FdResponse> {
+        let file = self.io_target(target)?;
+        file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+        let terminal = match &*file.object.read() {
+            ObjectEntry::File(file) => file.clone(),
+            _ => return Ok(FdResponse::FileFailed(FileError::NotTerminal)),
+        };
+        match terminal.terminal_control(operation) {
+            Ok(Ok(response)) => Ok(FdResponse::Terminal(response)),
+            Ok(Err(error)) => Ok(FdResponse::FileFailed(error)),
+            Err(BrokerError::WouldBlock) => {
+                let object = file.identity;
+                let retry = self.retain_io(file)?;
+                Ok(FdResponse::WouldBlock {
+                    object,
+                    retry,
+                    transferred: 0,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns metadata for an open file or synthesized metadata for a pipe, eventfd or timerfd.
+    pub fn fd_stat(&self, fd: u32) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let object = file.object.read();
+        if let ObjectEntry::File(fs_file) = &*object {
+            let fs_file = fs_file.clone();
+            drop(object);
+            file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+            Ok(fs_file
+                .status(self)?
+                .map_or_else(FdResponse::FileFailed, FdResponse::Stat))
+        } else {
+            Ok(FdResponse::Stat(object.non_file_status()?))
+        }
+    }
+
+    pub(crate) fn fd_path(&self, fd: u32) -> Result<crate::fs::FileResult<alloc::string::String>> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let object = file.object.read();
+        let label = match &*object {
+            ObjectEntry::File(fs_file) => {
+                let fs_file = fs_file.clone();
+                drop(object);
+                file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+                return fs_file.path(self);
+            }
+            _ => object.non_file_path()?,
+        };
+        Ok(Ok(label.into()))
     }
 
     /// Queries or changes the open file's status flags.
@@ -712,6 +860,21 @@ impl BrokerProcess {
     /// Samples readiness for poll/select without subscribing to notifications.
     pub fn fd_poll(&self, fd: u32) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let fs_file = match &*file.object.read() {
+            ObjectEntry::File(fs_file) => Some(fs_file.clone()),
+            _ => None,
+        };
+        if let Some(fs_file) = fs_file {
+            use litebox_broker_protocol::readiness::ReadinessFlags;
+            let flags = match fs_file.status(self)? {
+                Ok(status) if status.file_type == FileType::RegularFile => {
+                    ReadinessFlags::READ | ReadinessFlags::WRITE
+                }
+                Ok(_) => fs_file.readiness().unwrap_or(ReadinessFlags::WRITE),
+                Err(_) => ReadinessFlags::ERROR,
+            };
+            return Ok(FdResponse::Readiness(flags));
+        }
         file.require(ObjectRights::WAIT)?;
         crate::socket::refresh_readiness(&file.object);
         Ok(FdResponse::Readiness(object::readiness(&file.object)?))

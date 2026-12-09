@@ -19,7 +19,7 @@
 //! when it is created with one as a root process (see
 //! [`crate::BrokerCore::create_process`]). If its session has none, it can
 //! acquire one by opening it for reading or requesting it with
-//! [`set_controlling_terminal`]. A terminal is assigned to the top-level PID
+//! [`fd_set_controlling_terminal`]. A terminal is assigned to the top-level PID
 //! namespace of the session that first acquires it, and no session under
 //! another top-level namespace can acquire it. The foreground group starts as the leader's group, and
 //! processes in the session can change it. The session loses its terminal
@@ -29,9 +29,11 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
+#[cfg(test)]
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::terminal::TerminalEvents;
-use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ProcessId, SessionId};
+use litebox_broker_protocol::{ProcessGroupId, ProcessId, SessionId};
 use spin::Mutex;
 
 use crate::pid_namespace::PerNamespaceIds;
@@ -385,7 +387,8 @@ pub(crate) fn acquire(process: &BrokerProcess, terminal: &Arc<dyn TerminalEndpoi
 /// reading. A session whose terminal hung up can acquire another. Fails with
 /// [`ProcessGroupError::NotControllingTerminal`] if `terminal` refers to no
 /// terminal.
-pub fn set_controlling_terminal(
+#[cfg(test)]
+fn set_controlling_terminal(
     process: &BrokerProcess,
     target: ProcessId,
     terminal: ObjectHandle,
@@ -404,6 +407,35 @@ pub fn set_controlling_terminal(
             process.with_pending_child(target, |child| associate(child, &terminal, readable))?
         }
     }?;
+    if associated {
+        attach(process, &terminal);
+    }
+    Ok(Ok(()))
+}
+
+fn fd_terminal(
+    process: &BrokerProcess,
+    fd: u32,
+) -> Result<Option<(Arc<dyn TerminalEndpoint>, bool)>> {
+    match process.fd_file(fd)? {
+        Some(file) => file.terminal_access(),
+        None => Ok(None),
+    }
+}
+
+/// Acquires the terminal opened at `fd` for the calling session.
+pub fn fd_set_controlling_terminal(
+    process: &BrokerProcess,
+    fd: u32,
+) -> Result<ProcessGroupResult<()>> {
+    let Some((terminal, readable)) = fd_terminal(process, fd)? else {
+        return Ok(Err(ProcessGroupError::NotControllingTerminal));
+    };
+    let terminal = terminal.subsidiary().unwrap_or(terminal);
+    let associated = {
+        let _tree = process.core.process_tree_lock.lock();
+        associate(process, &terminal, readable)?
+    };
     if associated {
         attach(process, &terminal);
     }
@@ -539,12 +571,34 @@ pub(crate) fn leader_cleaned_up(process: &BrokerProcess) {
 /// Returns the foreground process group of the caller's controlling terminal,
 /// given an open handle `terminal` to it, or of any session's controlling
 /// terminal, given its pseudo-terminal manager.
-pub fn get_foreground_group(
+#[cfg(test)]
+fn get_foreground_group(
     process: &BrokerProcess,
     terminal: ObjectHandle,
 ) -> Result<ProcessGroupResult<ProcessGroupMembership>> {
-    let Some(terminal) = crate::fs::handle_terminal(process, terminal)? else {
-        return Ok(Err(ProcessGroupError::NotControllingTerminal));
+    Ok(foreground_group(
+        process,
+        crate::fs::handle_terminal(process, terminal)?,
+    ))
+}
+
+/// Reads foreground group membership using the terminal descriptor at `fd`.
+pub fn fd_get_foreground_group(
+    process: &BrokerProcess,
+    fd: u32,
+) -> Result<ProcessGroupResult<ProcessGroupMembership>> {
+    Ok(foreground_group(
+        process,
+        fd_terminal(process, fd)?.map(|(terminal, _)| terminal),
+    ))
+}
+
+fn foreground_group(
+    process: &BrokerProcess,
+    terminal: Option<Arc<dyn TerminalEndpoint>>,
+) -> ProcessGroupResult<ProcessGroupMembership> {
+    let Some(terminal) = terminal else {
+        return Err(ProcessGroupError::NotControllingTerminal);
     };
     let (terminal, manager) = match terminal.subsidiary() {
         Some(subsidiary) => (subsidiary, true),
@@ -552,7 +606,7 @@ pub fn get_foreground_group(
     };
     let _tree = process.core.process_tree_lock.lock();
     let session = process.process_group().session;
-    Ok(process
+    process
         .pid_namespace()
         .top_level()
         .controlling_terminals
@@ -568,7 +622,7 @@ pub fn get_foreground_group(
                 .foreground_group()
                 .group_and_session_ids_in_namespace(process.pid_namespace())
         })
-        .ok_or(ProcessGroupError::NotControllingTerminal))
+        .ok_or(ProcessGroupError::NotControllingTerminal)
 }
 
 /// Makes `process_group` the foreground group of the caller's controlling
@@ -580,13 +634,39 @@ pub fn get_foreground_group(
 /// [`ProcessGroupError::NoSuchProcessGroup`] if no process is in
 /// `process_group`, and then with [`ProcessGroupError::NotInSession`] if
 /// `process_group` is in another session.
-pub fn set_foreground_group(
+#[cfg(test)]
+fn set_foreground_group(
     process: &BrokerProcess,
     terminal: ObjectHandle,
     process_group: ProcessGroupId,
 ) -> Result<ProcessGroupResult<()>> {
-    let Some(terminal) = crate::fs::handle_terminal(process, terminal)? else {
-        return Ok(Err(ProcessGroupError::NotControllingTerminal));
+    Ok(change_foreground_group(
+        process,
+        crate::fs::handle_terminal(process, terminal)?,
+        process_group,
+    ))
+}
+
+/// Changes foreground group membership using the terminal descriptor at `fd`.
+pub fn fd_set_foreground_group(
+    process: &BrokerProcess,
+    fd: u32,
+    process_group: ProcessGroupId,
+) -> Result<ProcessGroupResult<()>> {
+    Ok(change_foreground_group(
+        process,
+        fd_terminal(process, fd)?.map(|(terminal, _)| terminal),
+        process_group,
+    ))
+}
+
+fn change_foreground_group(
+    process: &BrokerProcess,
+    terminal: Option<Arc<dyn TerminalEndpoint>>,
+    process_group: ProcessGroupId,
+) -> ProcessGroupResult<()> {
+    let Some(terminal) = terminal else {
+        return Err(ProcessGroupError::NotControllingTerminal);
     };
     let terminal = terminal.subsidiary().unwrap_or(terminal);
     let _tree = process.core.process_tree_lock.lock();
@@ -606,19 +686,19 @@ pub fn set_foreground_group(
         association.is(Arc::as_ptr(&terminal))
             && Arc::ptr_eq(&association.session, &caller_group.session)
     }) else {
-        return Ok(Err(ProcessGroupError::NotControllingTerminal));
+        return Err(ProcessGroupError::NotControllingTerminal);
     };
     let leader = match group {
-        None => return Ok(Err(ProcessGroupError::NoSuchProcessGroup)),
+        None => return Err(ProcessGroupError::NoSuchProcessGroup),
         Some(group) if !group.is_in_same_session(&caller_group) => {
-            return Ok(Err(ProcessGroupError::NotInSession));
+            return Err(ProcessGroupError::NotInSession);
         }
         Some(group) => group.leader,
     };
     leader.retain();
     let previous = core::mem::replace(&mut association.foreground, leader);
     previous.release();
-    Ok(Ok(()))
+    Ok(())
 }
 
 #[cfg(test)]

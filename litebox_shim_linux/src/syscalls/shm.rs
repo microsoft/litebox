@@ -161,18 +161,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Stops the broker counting the attachments that `op` ended, and returns its outcome.
     pub(crate) fn release_ended_sysv<T>(&self, op: EndedSysv<T>) -> T {
-        op.release_with(|segments| {
-            let mut counts = alloc::collections::BTreeMap::<SegmentId, u64>::new();
-            for segment in segments {
-                *counts.entry(segment).or_default() += 1;
+        op.release_with(|segments| self.release_ended_segments(segments))
+    }
+
+    pub(crate) fn release_ended_segments(&self, segments: alloc::vec::Vec<SegmentId>) {
+        let mut counts = alloc::collections::BTreeMap::<SegmentId, u64>::new();
+        for segment in segments {
+            *counts.entry(segment).or_default() += 1;
+        }
+        for (segment, count) in counts {
+            if let Err(error) = self.global.litebox.release_segment(segment, count) {
+                // The broker then counts the attachments until this process ends.
+                litebox_util_log::warn!(segment:?, count, error:?; "failed to release shared segment attachments");
             }
-            for (segment, count) in counts {
-                if let Err(error) = self.global.litebox.release_segment(segment, count) {
-                    // The broker then counts the attachments until this process ends.
-                    litebox_util_log::warn!(segment:?, count, error:?; "failed to release shared segment attachments");
-                }
-            }
-        })
+        }
     }
 
     pub(crate) fn sys_shmctl(

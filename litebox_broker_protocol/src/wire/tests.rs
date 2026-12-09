@@ -6,20 +6,19 @@ use core::time::Duration;
 
 use crate::error::ErrorCode;
 use crate::fd::{
-    DupTarget, FdCreate, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest, FdResponse,
+    DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
+    FdResponse,
 };
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, DirectoryReadMode, DirectoryRecordBudget, FileAccessMode,
-    FileError, FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse,
-    FileSeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps,
-    FileType, FileUser, HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest,
-    LockFileRequest, MapFileRequest, MapFileResponse, MkdirFileRequest, MountFileRequest,
-    MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest, ReadFileResponse,
-    ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
-    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
-    TerminalControlFileRequest, TruncateFileRequest, UnlinkFileRequest, WriteFileRequest,
-    WriteFileResponse,
+    ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
+    FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse, FileSeekWhence,
+    FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType, FileUser,
+    HandleFilePathRequest, HandleFileStatusRequest, MapFileResponse, MkdirFileRequest,
+    MountFileRequest, MoveMountFileRequest, OpenFileRequest, OpenFileResponse, PathAnchor,
+    PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest,
+    ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
+    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
+    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
@@ -215,6 +214,19 @@ fn request_codec_round_trips_all_variants() {
             write: true,
             more: true,
         }),
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(process_id(5)),
+            operation: FdOperation::Io {
+                file: FdIoTarget::Positioned {
+                    fd: 3,
+                    handle,
+                    offset: u64::MAX
+                },
+                buffer: largest_sequence,
+                write: false,
+                more: false,
+            },
+        }),
         fd(FdOperation::CancelIo(u64::MAX)),
         fd(FdOperation::Poll(3)),
         fd(FdOperation::Stat(3)),
@@ -303,17 +315,21 @@ fn request_codec_round_trips_all_variants() {
             process_group: ProcessGroupId(u32::MAX),
         })),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::CreateSession(process_id(5))),
-        BrokerOperation::ProcessGroup(ProcessGroupRequest::GetForegroundGroup(handle)),
+        BrokerOperation::ProcessGroup(ProcessGroupRequest::GetForegroundGroup {
+            pending_child: None,
+            fd: 7
+        }),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::SetForegroundGroup(
             SetForegroundGroupRequest {
-                terminal: handle,
+                pending_child: None,
+                fd: 7,
                 process_group: ProcessGroupId(u32::MAX),
             },
         )),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::SetControllingTerminal(
             SetControllingTerminalRequest {
-                process_id: process_id(7),
-                terminal: handle,
+                pending_child: Some(process_id(7)),
+                fd: 7,
             },
         )),
         BrokerOperation::Signal(SignalRequest::Take(TakeSignalRequest { handle })),
@@ -354,25 +370,47 @@ fn request_codec_round_trips_all_variants() {
             offset: -19,
             whence: FileSeekWhence::RelativeToCurrentOffset,
         })),
-        BrokerOperation::File(FileRequest::Truncate(TruncateFileRequest {
-            handle,
-            length: 4096,
-            reset_offset: true,
-        })),
+        fd(FdOperation::File {
+            fd: 7,
+            operation: FdFileOperation::Truncate(4096)
+        }),
+        fd(FdOperation::File {
+            fd: 7,
+            operation: FdFileOperation::Seek {
+                handle,
+                offset: -19,
+                whence: FileSeekWhence::RelativeToCurrentOffset,
+            }
+        }),
+        fd(FdOperation::File {
+            fd: 7,
+            operation: FdFileOperation::Chown {
+                user: FileUser::ROOT,
+                owner: Some(5),
+                group: None,
+                allow_path: true,
+            }
+        }),
+        fd(FdOperation::SetIoctlCloexec {
+            fd: 7,
+            cloexec: true
+        }),
         BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
             handle,
             buffer: sequence(4, 256),
-            mode: DirectoryReadMode::List(19),
+            start: 19,
         })),
-        BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
-            handle,
-            buffer: sequence(4, 256),
-            mode: DirectoryReadMode::Cursor(DirectoryRecordBudget {
-                capacity: 96,
-                fixed: 20,
-                alignment: 8,
-            }),
-        })),
+        fd(FdOperation::File {
+            fd: 7,
+            operation: FdFileOperation::Directory {
+                buffer: sequence(4, 256),
+                budget: DirectoryRecordBudget {
+                    capacity: 96,
+                    fixed: 20,
+                    alignment: 8
+                },
+            }
+        }),
         BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
             dir: PathAnchor::Cwd {
                 pending_child: Some(ProcessId(77))
@@ -400,31 +438,28 @@ fn request_codec_round_trips_all_variants() {
                 modify: FileTimeUpdate::Set(FileTimestamp::default()),
             },
         })),
-        BrokerOperation::File(FileRequest::IsTerminal(IsTerminalFileRequest { handle })),
-        BrokerOperation::File(FileRequest::TerminalControl(TerminalControlFileRequest {
-            handle,
-            operation: crate::terminal::TerminalOperation::GetSettings,
-        })),
-        BrokerOperation::File(FileRequest::TerminalControl(TerminalControlFileRequest {
-            handle,
+        fd(FdOperation::Terminal {
+            file: FdIoTarget::Number { fd: 7, handle },
             operation: crate::terminal::TerminalOperation::SetSettings {
                 settings: crate::terminal::TerminalSettings::default(),
                 timing: crate::terminal::ChangeTiming::Now,
             },
-        })),
+        }),
         BrokerOperation::File(FileRequest::Chmod(ChmodFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(6, 9),
             user: FileUser { user: 2, group: 3 },
             mode: FileMode::from_bits(0o755).unwrap(),
         })),
-        BrokerOperation::File(FileRequest::ChmodHandle(crate::fs::ChmodHandleRequest {
-            handle,
-            user: FileUser { user: 2, group: 3 },
-            mode: FileMode::from_bits(0o640).unwrap(),
-        })),
+        fd(FdOperation::File {
+            fd: 7,
+            operation: FdFileOperation::Chmod {
+                user: FileUser { user: 2, group: 3 },
+                mode: FileMode::from_bits(0o640).unwrap(),
+            }
+        }),
         BrokerOperation::File(FileRequest::Chown(ChownFileRequest {
-            dir: PathAnchor::Object(handle),
+            dir: PathAnchor::Fd(7),
             path: sequence(7, 9),
             acting_user: FileUser { user: 0, group: 0 },
             user: Some(2),
@@ -469,10 +504,13 @@ fn request_codec_round_trips_all_variants() {
             handle,
             buffer: sequence(13, 256),
         })),
-        BrokerOperation::File(FileRequest::Map(MapFileRequest {
-            handle,
-            end: 3 << 32 | 0x1000,
-        })),
+        fd(FdOperation::File {
+            fd: 7,
+            operation: FdFileOperation::MapShared {
+                end: 3 << 32 | 0x1000,
+                write: true
+            }
+        }),
         BrokerOperation::File(FileRequest::Mount(MountFileRequest {
             path: sequence(14, 9),
             user: FileUser { user: 2, group: 3 },
@@ -490,10 +528,12 @@ fn request_codec_round_trips_all_variants() {
             path: sequence(14, 9),
             user: FileUser::ROOT,
         }),
-        BrokerOperation::File(FileRequest::Fchdir {
+        BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            handle,
-            user: FileUser::ROOT
+            operation: FdOperation::File {
+                fd: 7,
+                operation: crate::fd::FdFileOperation::Chdir(FileUser::ROOT)
+            },
         }),
         BrokerOperation::File(FileRequest::GetCwd {
             pending_child: None,
@@ -507,6 +547,15 @@ fn request_codec_round_trips_all_variants() {
                 access: FileTimeUpdate::Omit,
                 modify: FileTimeUpdate::Now
             },
+        }),
+        BrokerOperation::File(FileRequest::SetPathTimes {
+            dir: PathAnchor::PendingFd {
+                child: ProcessId(77),
+                fd: 3
+            },
+            path: sequence(14, 42),
+            user: FileUser::ROOT,
+            follow: false,
         }),
         BrokerOperation::File(FileRequest::SetProcessExecutable(handle)),
         BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
@@ -994,7 +1043,6 @@ fn socket_error_codec_round_trips_all_variants() {
 
 #[test]
 fn file_lock_wire_values_are_stable_and_round_trip() {
-    let handle = ObjectHandle(13);
     for operation in [
         FileLockOperation::Shared,
         FileLockOperation::Exclusive,
@@ -1002,10 +1050,16 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
     ] {
         let request = BrokerRequest {
             request_id: TEST_REQUEST_ID,
-            operation: BrokerOperation::File(FileRequest::Lock(LockFileRequest {
-                handle,
-                operation,
-            })),
+            operation: BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::File {
+                    fd: 7,
+                    operation: FdFileOperation::Lock {
+                        handle: ObjectHandle(13),
+                        operation,
+                    },
+                },
+            }),
         };
         assert_eq!(request.operation.shared_buffer(), None);
         let encoded = encode_request(&request);
@@ -1019,7 +1073,7 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
     }
     let response = BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::File(FileResponse::Lock),
+        result: BrokerResult::Fd(FdResponse::Done),
     };
     let encoded = encode_response(&response);
     assert_eq!(decode_response(&encoded).unwrap(), response);
@@ -1029,10 +1083,16 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
 fn file_lock_wire_rejects_invalid_operations() {
     let mut encoded = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::File(FileRequest::Lock(LockFileRequest {
-            handle: ObjectHandle(13),
-            operation: FileLockOperation::Shared,
-        })),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::File {
+                fd: 7,
+                operation: FdFileOperation::Lock {
+                    handle: ObjectHandle(13),
+                    operation: FileLockOperation::Shared,
+                },
+            },
+        }),
     });
     for raw in 3..=u8::MAX {
         *encoded.last_mut().unwrap() = raw;
@@ -1454,7 +1514,6 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::Read(ReadFileResponse { read: 11 })),
         BrokerResult::File(FileResponse::Write(WriteFileResponse { written: 17 })),
         BrokerResult::File(FileResponse::Seek(SeekFileResponse { offset: 19 })),
-        BrokerResult::File(FileResponse::Truncate),
         BrokerResult::File(FileResponse::ReadDirectory(ReadDirectoryResponse {
             length: 23,
             first_index: 28,
@@ -1519,15 +1578,12 @@ fn response_codec_round_trips_all_variants() {
             times: None,
         })),
         BrokerResult::File(FileResponse::SetTimes),
-        BrokerResult::File(FileResponse::IsTerminal(false)),
-        BrokerResult::File(FileResponse::IsTerminal(true)),
-        BrokerResult::File(FileResponse::TerminalControl(
+        BrokerResult::Fd(FdResponse::Terminal(
             crate::terminal::TerminalResponse::Settings(
                 crate::terminal::TerminalSettings::default()
             )
         )),
         BrokerResult::File(FileResponse::Chmod),
-        BrokerResult::File(FileResponse::ChmodHandle),
         BrokerResult::File(FileResponse::Chown),
         BrokerResult::File(FileResponse::Unlink),
         BrokerResult::File(FileResponse::Mkdir),
@@ -1539,12 +1595,12 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::File(FileResponse::ReadLink(FilePathResponse { length: 31 })),
         BrokerResult::File(FileResponse::HandlePath(FilePathResponse { length: 41 })),
         BrokerResult::File(FileResponse::SetProcessExecutable),
-        BrokerResult::File(FileResponse::Map(MapFileResponse {
+        BrokerResult::Fd(FdResponse::Mapping(MapFileResponse {
             memory: SharedMemoryId((7 << 64) | 9),
             token: 11,
             writable: true
         })),
-        BrokerResult::File(FileResponse::Map(MapFileResponse {
+        BrokerResult::Fd(FdResponse::Mapping(MapFileResponse {
             memory: SharedMemoryId(13),
             token: 15,
             writable: false
@@ -2329,19 +2385,21 @@ fn decode_rejects_malformed_fs_request_frames() {
         decode_request(&unsupported_mode),
         Err(WireError::InvalidTag)
     );
-    let mut invalid_reset_offset = encode_request(&BrokerRequest {
+    let mut invalid_write = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::File(FileRequest::Truncate(TruncateFileRequest {
-            handle: ObjectHandle(13),
-            length: 17,
-            reset_offset: false,
-        })),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::File {
+                fd: 7,
+                operation: FdFileOperation::MapShared {
+                    end: 4096,
+                    write: false,
+                },
+            },
+        }),
     });
-    *invalid_reset_offset.last_mut().unwrap() = 2;
-    assert_eq!(
-        decode_request(&invalid_reset_offset),
-        Err(WireError::InvalidTag)
-    );
+    *invalid_write.last_mut().unwrap() = 2;
+    assert_eq!(decode_request(&invalid_write), Err(WireError::InvalidTag));
     let mut invalid_whence = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::File(FileRequest::Seek(SeekFileRequest {
@@ -2413,16 +2471,6 @@ fn decode_rejects_malformed_fs_response_frames() {
         decode_response(&invalid_next_index),
         Err(WireError::InvalidTag)
     );
-    let mut invalid_is_terminal = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::File(FileResponse::IsTerminal(true)),
-    });
-    *invalid_is_terminal.last_mut().unwrap() = 2;
-    assert_eq!(
-        decode_response(&invalid_is_terminal),
-        Err(WireError::InvalidTag)
-    );
-
     let mut invalid_error = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
         result: BrokerResult::File(FileResponse::Failed(FileError::Io)),

@@ -26,7 +26,7 @@ use crate::{ShimPlatform, Task};
 // An opened elf file
 struct ElfFile<'a, Platform: ShimPlatform> {
     task: &'a Task<Platform>,
-    file_fd: alloc::sync::Arc<crate::syscalls::file::FileFd<Platform>>,
+    file_fd: litebox::fs::File<Platform>,
     load_high: bool,
     reserve_runtime_trampoline: bool,
 }
@@ -44,7 +44,7 @@ impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
 
 impl<Platform: ShimPlatform> Drop for ElfFile<'_, Platform> {
     fn drop(&mut self) {
-        self.task.finalize_elf_patch(self.file_fd.clone());
+        self.task.finalize_elf_patch(self.file_fd.handle());
     }
 }
 
@@ -150,7 +150,7 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
         offset: u64,
         prot: &litebox_common_linux::loader::Protection,
     ) -> Result<(), Self::Error> {
-        let file = crate::syscalls::file::AnyTypedFd::File(self.file_fd.clone());
+        let file = super::patch::MappedFile::Private(&self.file_fd);
         let len = len
             .checked_next_multiple_of(PAGE_SIZE)
             .ok_or(Errno::ENOMEM)?;
@@ -271,8 +271,7 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         let result = self.parsed.load(&mut self.file, &mut &*platform, reserve)?;
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         if self.parsed.has_trampoline() {
-            let patch_key =
-                crate::loader::patch::ElfPatchKey(alloc::sync::Arc::clone(&self.file.file_fd));
+            let patch_key = self.file.file_fd.handle();
             if !self
                 .file
                 .task
@@ -387,8 +386,8 @@ impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
     }
 
     /// The main ELF file, which outlives the loader's descriptor.
-    pub(crate) fn executable_file(&self) -> &alloc::sync::Arc<litebox::fs::File<Platform>> {
-        self.main.file.file_fd.file()
+    pub(crate) fn executable_file(&self) -> &litebox::fs::File<Platform> {
+        &self.main.file.file_fd
     }
 }
 

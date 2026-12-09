@@ -934,6 +934,7 @@ fn path_error(error: PathError) -> Errno {
         PathError::ComponentNotADirectory => Errno::ENOTDIR,
         // XNU's `namei` and `vn_authorize_open_existing` (`O_NOFOLLOW` on a link) return ELOOP.
         PathError::TooManySymlinks => Errno::ELOOP,
+        PathError::BadDescriptor => Errno::EBADF,
     }
 }
 

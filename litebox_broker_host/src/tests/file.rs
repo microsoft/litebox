@@ -3,17 +3,19 @@
 
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
-    HandleFilePathRequest, HandleFileStatusRequest, IsTerminalFileRequest, MkdirFileRequest,
-    MountFileRequest, MoveMountFileRequest, OpenFileRequest, PathFileStatusRequest,
-    ReadDirectoryRequest, ReadFileRequest, ReadFileResponse, SeekFileRequest, SeekFileResponse,
-    SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest, WriteFileResponse,
+    HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
+    MoveMountFileRequest, OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest,
+    ReadFileRequest, ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileTimes,
+    SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest, WriteFileResponse,
     decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex};
+use litebox_broker_protocol::terminal::TerminalOperation;
 
 use crate::tests::{
     ROOT, handle_test_request, handle_test_request_with_buffers, sequence, single_slot_sequence,
@@ -115,7 +117,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
         BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
             handle: directory.handle,
             buffer: single_slot_sequence(4, 64),
-            mode: litebox_broker_protocol::fs::DirectoryReadMode::List(0),
+            start: 0,
         })),
         &shared_buffers,
     );
@@ -301,42 +303,53 @@ fn active_request_queries_file_terminal() {
             .unwrap();
         let opened = handle_test_request_with_buffers(
             &process,
-            BrokerOperation::File(FileRequest::Open(OpenFileRequest {
-                dir: litebox_broker_protocol::fs::PathAnchor::None,
-                path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
-                user: ROOT,
-                access: FileAccessMode::WriteOnly,
-                flags: FileOpenFlags::NONE,
-                mode: FileMode::default(),
-            })),
+            BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::Create {
+                    object: FdCreate::Open(OpenFileRequest {
+                        dir: litebox_broker_protocol::fs::PathAnchor::None,
+                        path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
+                        user: ROOT,
+                        access: FileAccessMode::WriteOnly,
+                        flags: FileOpenFlags::NONE,
+                        mode: FileMode::default(),
+                    }),
+                    cloexec: false,
+                },
+            }),
             &shared_buffers,
         );
-        let BrokerResult::File(FileResponse::Open(opened)) = opened else {
+        let BrokerResult::Fd(FdResponse::Installed { first, .. }) = opened else {
             panic!("expected successful file open");
         };
         let response = handle_test_request_with_buffers(
             &process,
-            BrokerOperation::File(FileRequest::IsTerminal(IsTerminalFileRequest {
-                handle: opened.handle,
-            })),
+            BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::Terminal {
+                    file: FdIoTarget::Number {
+                        fd: first.number,
+                        handle: first.handle,
+                    },
+                    operation: TerminalOperation::GetSettings,
+                },
+            }),
             &shared_buffers,
         );
-        process.close_object_reference(opened.handle).unwrap();
+        process.close_fd(first.number).unwrap();
         response
     };
 
-    assert_eq!(
+    assert!(matches!(
         is_terminal(b"/dev/stderr"),
-        BrokerResult::File(FileResponse::IsTerminal(true))
-    );
-    assert_eq!(
-        is_terminal(b"/dev/stdout"),
-        BrokerResult::File(FileResponse::IsTerminal(false))
-    );
-    assert_eq!(
-        is_terminal(b"/dev/null"),
-        BrokerResult::File(FileResponse::IsTerminal(false))
-    );
+        BrokerResult::Fd(FdResponse::Terminal(_))
+    ));
+    for path in [b"/dev/stdout".as_slice(), b"/dev/null"] {
+        assert_eq!(
+            is_terminal(path),
+            BrokerResult::Fd(FdResponse::FileFailed(FileError::NotTerminal))
+        );
+    }
 }
 
 #[test]

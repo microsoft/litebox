@@ -5,13 +5,18 @@
 
 use core::net::SocketAddrV4;
 
-use crate::fs::{FileError, FileOpenFlags, FileStatus, FileStatusFlags, OpenFileRequest};
+use crate::fs::{
+    DirectoryRecordBudget, FileError, FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence,
+    FileStatus, FileStatusFlags, FileUser, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
+    SetFileTimes,
+};
 use crate::process::OpenProcessHandleRequest;
 use crate::readiness::ReadinessFlags;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
 use crate::socket::{AcceptSocketRequest, CreateSocketRequest, SocketError, SocketType};
+use crate::terminal::{TerminalOperation, TerminalResponse};
 use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
 use crate::unix_socket::{AcceptUnixSocketRequest, CreateUnixSocketRequest, UnixSocketError};
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
@@ -46,7 +51,7 @@ wire_struct! {
     }
 }
 
-/// Maximum length of a descriptor I/O transfer buffer.
+/// Maximum length of a non-file descriptor I/O transfer buffer.
 pub const MAX_FD_IO_SIZE: u32 = SHARED_BUFFER_SLOT_SIZE;
 
 /// The byte stride of entries in a list response, including padding.
@@ -122,6 +127,24 @@ wire_enum! {
         Number { fd: u32, handle: ObjectHandle },
         /// Resume I/O using the ID from `FdResponse::WouldBlock` or `FdResponse::Continue`.
         Retry(u64),
+        /// File I/O at an explicit position, without advancing the cursor.
+        Positioned { fd: u32, handle: ObjectHandle, offset: u64 },
+    }
+}
+
+wire_enum! {
+    /// Operations specific to open filesystem objects.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdFileOperation {
+        Seek { handle: ObjectHandle, offset: i64, whence: FileSeekWhence },
+        Truncate(u64),
+        Directory { buffer: SharedBufferSequence, budget: DirectoryRecordBudget },
+        MapShared { end: u64, write: bool },
+        Lock { handle: ObjectHandle, operation: FileLockOperation },
+        SetTimes { user: FileUser, times: SetFileTimes },
+        Chmod { user: FileUser, mode: FileMode },
+        Chown { user: FileUser, owner: Option<u16>, group: Option<u16>, allow_path: bool },
+        Chdir(FileUser),
     }
 }
 
@@ -143,6 +166,7 @@ wire_enum! {
         /// `WouldBlock` reply counts the bytes already applied; retry with only the remaining words.
         /// Pipe I/O transfers at most one slot. `more` marks a nonempty pipe write window
         /// followed by more data; a blocking write then retains the file across windows.
+        /// On a file read, `more` means a previous window already succeeded; do not wait.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
         CancelIo(u64),
         Stat(u32),
@@ -151,6 +175,9 @@ wire_enum! {
         TimerGet(u32),
         TimerSet { fd: u32, setting: TimerSetting },
         Poll(u32),
+        File { fd: u32, operation: FdFileOperation },
+        Terminal { file: FdIoTarget, operation: TerminalOperation },
+        SetIoctlCloexec { fd: u32, cloexec: bool },
     }
 }
 
@@ -193,7 +220,11 @@ wire_enum! {
         Status(FileStatusFlags),
         Timer(TimerSpec),
         Readiness(ReadinessFlags),
-        /// The entire window was accepted. Send the next window without waiting for readiness.
+        /// Some or all bytes were accepted. Continue without waiting for readiness.
         Continue { retry: u64, transferred: u32 },
+        Offset(u64),
+        Directory(ReadDirectoryResponse),
+        Mapping(MapFileResponse),
+        Terminal(TerminalResponse),
     }
 }

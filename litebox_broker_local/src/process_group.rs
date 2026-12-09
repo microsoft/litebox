@@ -8,7 +8,7 @@ use litebox_broker_protocol::process_group::{
     ProcessGroupError, ProcessGroupMembership, SetControllingTerminalRequest,
     SetForegroundGroupRequest, SetProcessGroupRequest,
 };
-use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ProcessId};
+use litebox_broker_protocol::{ProcessGroupId, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 
 use crate::{BrokerLocal, BrokerLocalError, Result};
@@ -60,9 +60,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// response that does not match the issued process group request.
     pub fn get_foreground_group(
         &self,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> Result<ProcessGroupResult<ProcessGroupMembership>, Channel::Error> {
-        match self.request_process_group(ProcessGroupRequest::GetForegroundGroup(terminal))? {
+        match self
+            .request_process_group(ProcessGroupRequest::GetForegroundGroup { pending_child, fd })?
+        {
             ProcessGroupResponse::GetForegroundGroup(membership) => Ok(Ok(membership)),
             ProcessGroupResponse::Failed(error) => Ok(Err(error)),
             response => panic!("broker returned unexpected process group response: {response:?}"),
@@ -78,11 +81,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// response that does not match the issued process group request.
     pub fn set_foreground_group(
         &self,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
         process_group: ProcessGroupId,
     ) -> Result<ProcessGroupResult<()>, Channel::Error> {
         let request = ProcessGroupRequest::SetForegroundGroup(SetForegroundGroupRequest {
-            terminal,
+            pending_child,
+            fd,
             process_group,
         });
         match self.request_process_group(request)? {
@@ -102,12 +107,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// response that does not match the issued process group request.
     pub fn set_controlling_terminal(
         &self,
-        process_id: ProcessId,
-        terminal: ObjectHandle,
+        pending_child: Option<ProcessId>,
+        fd: u32,
     ) -> Result<ProcessGroupResult<()>, Channel::Error> {
         let request = ProcessGroupRequest::SetControllingTerminal(SetControllingTerminalRequest {
-            process_id,
-            terminal,
+            pending_child,
+            fd,
         });
         match self.request_process_group(request)? {
             ProcessGroupResponse::SetControllingTerminal => Ok(Ok(())),

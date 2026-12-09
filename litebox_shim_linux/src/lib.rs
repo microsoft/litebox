@@ -1212,6 +1212,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             } => {
                 syscall!(sys_futimesat(dirfd, pathname, times))
             }
+            SyscallRequest::Fchown { fd, owner, group } => syscall!(sys_fchown(fd, owner, group)),
             SyscallRequest::Fchownat {
                 dirfd,
                 pathname,
@@ -1875,7 +1876,7 @@ struct GlobalState<Platform: ShimPlatform> {
     /// Native fork launcher, or `None` to use only copy-based fork, if available.
     fork_launcher: Option<ForkLauncher>,
     /// Per-process collection of ELF patching state for runtime syscall rewriting.
-    elf_patch_cache: litebox::sync::Mutex<Platform, loader::patch::ElfPatchCache<Platform>>,
+    elf_patch_cache: litebox::sync::Mutex<Platform, loader::patch::ElfPatchCache>,
 }
 
 struct Task<Platform: ShimPlatform> {

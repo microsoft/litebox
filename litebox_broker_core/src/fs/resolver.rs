@@ -1559,7 +1559,31 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let target = self
             .resolve_target(&context, &path, walked)
             .map_err(walk_error_or(ChownError::Io))?;
-        if !Self::may_change_metadata(&context, &target) {
+        self.chown_target(&context, target, user, group)
+    }
+
+    // XXX: Add a backend operation for ownership changes on renamed or unlinked files.
+    pub(crate) fn chown_handle(
+        &self,
+        context: Context<'_>,
+        entry: &ResolverEntry<Backend>,
+        user: Option<u16>,
+        group: Option<u16>,
+    ) -> Result<(), ChownError> {
+        let target = self
+            .walk_to_open_object(&context, entry)
+            .map_err(walk_error_or(ChownError::Io))?;
+        self.chown_target(&context, target, user, group)
+    }
+
+    fn chown_target(
+        &self,
+        context: &Context<'_>,
+        target: ResolvedTarget<'_>,
+        user: Option<u16>,
+        group: Option<u16>,
+    ) -> Result<(), ChownError> {
+        if !Self::may_change_metadata(context, &target) {
             return Err(ChownError::NotTheOwner);
         }
         self.backend.chown(target, user, group)

@@ -339,7 +339,7 @@ pub(super) struct FindAreaRequest<const ALIGN: usize> {
 
 /// A file's host shared object to map, from a byte offset, as a shared file mapping.
 pub struct SharedObjectMapping<Object> {
-    /// The file's shared object, as [`litebox::fs::File::request_shared_object`] returns it.
+    /// The file's shared object, as returned by [`litebox::LiteBox::fd_shared_object`].
     pub file: SharedFileObject<Object>,
     /// Byte offset in the object of the mapping's first page.
     pub offset: usize,

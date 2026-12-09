@@ -72,9 +72,9 @@ mod tests {
     use alloc::sync::Arc;
 
     use litebox_broker_protocol::ObjectHandle;
+    use litebox_broker_protocol::fd::{FdFileOperation, FdKind, FdResponse};
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileLockOperation, FileMode, FileOpenFlags, FileUser,
-        SetStatusFlagsRequest,
     };
 
     use crate::fs;
@@ -103,9 +103,9 @@ mod tests {
         path: &str,
         access: FileAccessMode,
         flags: FileOpenFlags,
-    ) -> ObjectHandle {
+    ) -> u32 {
         let readiness: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
-        fs::open(
+        let handle = fs::open(
             process,
             None,
             path,
@@ -116,7 +116,36 @@ mod tests {
             &readiness,
         )
         .unwrap()
-        .unwrap()
+        .unwrap();
+        install(process, handle)
+    }
+
+    fn install(process: &BrokerProcess, handle: ObjectHandle) -> u32 {
+        let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        let ([info], _) = process
+            .reserve_fds::<1>(false)
+            .unwrap()
+            .install(process, process, [(handle, FdKind::File)], &sink)
+            .unwrap();
+        info.number
+    }
+
+    fn lock(
+        process: &BrokerProcess,
+        fd: u32,
+        operation: FileLockOperation,
+    ) -> crate::Result<fs::FileResult<()>> {
+        let handle = process.fd_info(fd)?.handle;
+        match fs::fd_operation(
+            process,
+            fd,
+            FdFileOperation::Lock { handle, operation },
+            None,
+        )? {
+            FdResponse::Done => Ok(Ok(())),
+            FdResponse::FileFailed(error) => Ok(Err(error)),
+            response => panic!("unexpected flock response: {response:?}"),
+        }
     }
 
     #[test]
@@ -147,53 +176,50 @@ mod tests {
             FileOpenFlags::NONE,
         );
 
-        assert_eq!(fs::lock(&first, file, Unlock), Ok(Ok(())));
-        assert_eq!(fs::lock(&first, file, Shared), Ok(Ok(())));
-        assert_eq!(fs::lock(&first, file, Shared), Ok(Ok(())));
-        assert_eq!(fs::lock(&second, reader, Shared), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Unlock), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Shared), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Shared), Ok(Ok(())));
+        assert_eq!(lock(&second, reader, Shared), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&second, writer, Exclusive),
+            lock(&second, writer, Exclusive),
             Err(BrokerError::NonBlockingWouldBlock)
         );
-
         assert_eq!(
-            fs::lock(&first, file, Exclusive),
+            lock(&first, file, Exclusive),
             Err(BrokerError::NonBlockingWouldBlock)
         );
         // The failed upgrade must have released the first description's shared lock.
-        assert_eq!(fs::lock(&second, reader, Exclusive), Ok(Ok(())));
-        assert_eq!(fs::lock(&second, reader, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&second, reader, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&second, reader, Exclusive), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&first, file, Shared),
+            lock(&first, file, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
-        assert_eq!(fs::lock(&first, file, Unlock), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Unlock), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&second, writer, Shared),
+            lock(&second, writer, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
-        assert_eq!(fs::lock(&second, reader, Unlock), Ok(Ok(())));
-
-        assert_eq!(fs::lock(&first, file, Exclusive), Ok(Ok(())));
-        assert_eq!(fs::lock(&first, file, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&second, reader, Unlock), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Exclusive), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&second, writer, Exclusive),
+            lock(&second, writer, Exclusive),
             Err(BrokerError::NonBlockingWouldBlock)
         );
         assert_eq!(
-            second.set_status_flags(SetStatusFlagsRequest {
-                handle: writer,
-                mask: FileOpenFlags::NONBLOCKING,
-                flags: FileOpenFlags::NONBLOCKING,
-            }),
-            Ok(())
+            second.fd_status(
+                writer,
+                Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING))
+            ),
+            Ok(FdResponse::Done)
         );
         assert_eq!(
-            fs::lock(&second, writer, Exclusive),
+            lock(&second, writer, Exclusive),
             Err(BrokerError::NonBlockingWouldBlock)
         );
-        assert_eq!(fs::lock(&first, file, Unlock), Ok(Ok(())));
-        assert_eq!(fs::lock(&second, writer, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Unlock), Ok(Ok(())));
+        assert_eq!(lock(&second, writer, Exclusive), Ok(Ok(())));
     }
 
     #[test]
@@ -217,22 +243,24 @@ mod tests {
             FileAccessMode::ReadOnly,
             FileOpenFlags::NONE,
         );
-        assert_eq!(fs::lock(&first, file, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&first, file, Exclusive), Ok(Ok(())));
         let duplicate = first
-            .duplicate_object_reference_to(file, &first, ObjectRights::WAIT)
-            .unwrap();
+            .duplicate_fd(file, litebox_broker_protocol::fd::DupTarget::Lowest, false)
+            .unwrap()
+            .0;
         let inherited = first
-            .duplicate_object_references_to(&[duplicate], &second)
+            .duplicate_object_references_to(&[duplicate.handle], &second)
             .unwrap()[0];
-        assert_eq!(first.close_object_reference(file), Ok(()));
+        let inherited = install(&second, inherited);
+        first.close_fd(file).unwrap();
         assert_eq!(
-            fs::lock(&second, contender, Shared),
+            lock(&second, contender, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
-        assert_eq!(first.close_object_reference(duplicate), Ok(()));
-        assert_eq!(fs::lock(&second, inherited, Exclusive), Ok(Ok(())));
+        first.close_fd(duplicate.number).unwrap();
+        assert_eq!(lock(&second, inherited, Exclusive), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&second, contender, Shared),
+            lock(&second, contender, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
 
@@ -247,7 +275,7 @@ mod tests {
             FileOpenFlags::NONE,
         );
         assert_eq!(
-            fs::lock(&second, renamed, Shared),
+            lock(&second, renamed, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
         let replacement = open(
@@ -256,9 +284,9 @@ mod tests {
             FileAccessMode::ReadWrite,
             FileOpenFlags::CREATE,
         );
-        assert_eq!(fs::lock(&first, replacement, Exclusive), Ok(Ok(())));
+        assert_eq!(lock(&first, replacement, Exclusive), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&second, renamed, Shared),
+            lock(&second, renamed, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
 
@@ -270,14 +298,14 @@ mod tests {
         );
         for operation in [Shared, Exclusive, Unlock] {
             assert_eq!(
-                fs::lock(&first, path_only, operation),
+                lock(&first, path_only, operation),
                 Ok(Err(FileError::PathOnly))
             );
         }
-        assert_eq!(second.close_object_reference(inherited), Ok(()));
-        assert_eq!(fs::lock(&second, contender, Exclusive), Ok(Ok(())));
+        second.close_fd(inherited).unwrap();
+        assert_eq!(lock(&second, contender, Exclusive), Ok(Ok(())));
         assert_eq!(
-            fs::lock(&second, renamed, Shared),
+            lock(&second, renamed, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
     }

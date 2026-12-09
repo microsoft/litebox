@@ -12,9 +12,10 @@ use litebox_broker_core::fs::shared_storage::{
     HostHandle, SharedFileMemoryProvider, SharedFileObject,
 };
 use litebox_broker_host::RequestFailure;
-use litebox_broker_protocol::fs::{FileError, MapFileRequest, MapFileResponse};
+use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fs::{FileError, MapFileResponse};
 use litebox_broker_protocol::message::{
-    BrokerOperation, BrokerResult, FileRequest, FileResponse, SegmentRequest, SegmentResponse,
+    BrokerOperation, BrokerResult, SegmentRequest, SegmentResponse,
 };
 use litebox_broker_protocol::segment::SegmentError;
 
@@ -81,25 +82,29 @@ pub fn handle_shared_object_request<Delivery: SharedObjectDelivery>(
                     .map_err(RequestFailure::from),
             )
         }
-        BrokerOperation::File(FileRequest::Map(MapFileRequest { handle, end })) => {
-            let response = match litebox_broker_core::fs::map_shared(process, handle) {
-                Err(error) => return Some(Err(RequestFailure::from(error))),
-                Ok(Err(error)) => FileResponse::Failed(error),
-                Ok(Ok(mapping)) => {
-                    match delivery.deliver(&*mapping.object, mapping.writable, end) {
-                        Ok(token) => FileResponse::Map(MapFileResponse {
-                            memory: mapping.memory_id,
-                            token,
-                            writable: mapping.writable,
-                        }),
-                        Err(error) => {
-                            FileResponse::Failed(report_delivery_failure(error).file_error())
-                        }
+        BrokerOperation::Fd(FdRequest {
+            pending_child,
+            operation:
+                FdOperation::File {
+                    fd,
+                    operation: FdFileOperation::MapShared { end, write },
+                },
+        }) => Some(process.with_fd_target(pending_child, |target| {
+            let response = match litebox_broker_core::fs::fd_map_shared(target, fd, end, write)? {
+                Err(error) => FdResponse::FileFailed(error),
+                Ok(mapping) => match delivery.deliver(&*mapping.object, mapping.writable, end) {
+                    Ok(token) => FdResponse::Mapping(MapFileResponse {
+                        memory: mapping.memory_id,
+                        token,
+                        writable: mapping.writable,
+                    }),
+                    Err(error) => {
+                        FdResponse::FileFailed(report_delivery_failure(error).file_error())
                     }
-                }
+                },
             };
-            Some(Ok(BrokerResult::File(response)))
-        }
+            Ok(BrokerResult::Fd(response))
+        })),
         _ => None,
     }
 }
