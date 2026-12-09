@@ -178,9 +178,9 @@ impl UserlandSocketProvider {
     /// fails on any other. `publishing` may then set only `tcp_sources` and `udp_sources`: the
     /// networks whose host clients the guest's TCP listeners admit, and whose host datagrams the
     /// guest's UDP sockets accept, by the senders' own addresses. An unconnected UDP socket also
-    /// accepts datagrams from destinations it sent to through its host socket. A connected one
-    /// accepts only its peer's, as on the host. If policy lets it send to the peer, it accepts them
-    /// from the connect on, before it sends anything.
+    /// accepts datagrams from the 64 other destinations it sent to most recently through its host
+    /// socket. A connected one accepts only its peer's, as on the host. If policy lets it send to
+    /// the peer, it accepts them from the connect on, before it sends anything.
     ///
     /// Datagrams that one of the guest's UDP sockets would receive stay in memory. Several of these
     /// sockets can share an address if each sets `SO_REUSEADDR`, as on the host. A datagram sent
