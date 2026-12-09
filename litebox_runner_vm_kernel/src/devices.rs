@@ -479,6 +479,10 @@ impl ProcessTimer for Devices {
         self.apic
             .arm_timer(self.clock.ticks_at(deadline.as_nanos()));
     }
+
+    fn may_leave_passed_to_software(&self) -> bool {
+        self.apic.has_tsc_deadline()
+    }
 }
 
 /// Measures the CPUs' steal time with KVM's, if it has it (see
