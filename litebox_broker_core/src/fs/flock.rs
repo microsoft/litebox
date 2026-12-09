@@ -72,7 +72,7 @@ mod tests {
     use alloc::sync::Arc;
 
     use litebox_broker_protocol::ObjectHandle;
-    use litebox_broker_protocol::fd::{FdFileOperation, FdKind, FdResponse, FileTarget, GuestFd};
+    use litebox_broker_protocol::fd::{FdFileOperation, FdKind, FdResponse, GuestFd};
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileLockOperation, FileMode, FileOpenFlags, FileUser,
     };
@@ -138,7 +138,7 @@ mod tests {
         let handle = process.fd_info(fd)?.handle;
         match fs::fd_operation(
             process,
-            FileTarget::Fd(fd),
+            fd,
             FdFileOperation::Lock { handle, operation },
             None,
         )? {

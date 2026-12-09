@@ -7,7 +7,9 @@ use alloc::{string::String, sync::Arc};
 use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
-use litebox_broker_protocol::fd::{FdFileOperation, FdResponse, FileTarget, GuestFd};
+use litebox_broker_protocol::fd::{
+    FdFileOperation, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
+};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
     FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
@@ -1399,39 +1401,21 @@ pub fn seek(
     file.state.seek(offset, whence)
 }
 
-/// Performs an operation on the filesystem object `target` names in `process`.
+/// Performs an operation on the filesystem object installed at `fd`.
 pub fn fd_operation(
     process: &BrokerProcess,
-    target: FileTarget,
+    fd: GuestFd,
     operation: FdFileOperation,
     output: Option<&mut dyn ReadBuffer>,
 ) -> Result<FdResponse> {
-    let (file, rights) = match target {
-        FileTarget::Fd(fd) => {
-            let expected = match operation {
-                FdFileOperation::Lock { handle, .. } | FdFileOperation::Seek { handle, .. } => {
-                    Some(handle)
-                }
-                _ => None,
-            };
-            process.fd_file_with_rights(fd, expected)?
-        }
-        FileTarget::Cwd => {
-            if !matches!(
-                operation,
-                FdFileOperation::SetTimes { .. } | FdFileOperation::Chown { .. }
-            ) {
-                return Err(BrokerError::InvalidArgument);
-            }
-            match cwd_or_root(process)? {
-                Ok(held) => (Some(held.file), held.rights),
-                Err(error) => return Ok(FdResponse::FileFailed(error)),
-            }
-        }
+    let expected = match operation {
+        FdFileOperation::Lock { handle, .. } | FdFileOperation::Seek { handle, .. } => Some(handle),
+        _ => None,
     };
+    let (file, rights) = process.fd_file_with_rights(fd, expected)?;
     let Some(file) = file else {
         return Ok(match operation {
-            FdFileOperation::Lock { .. } | FdFileOperation::SetTimes { .. } => FdResponse::Done,
+            FdFileOperation::Lock { .. } => FdResponse::Done,
             FdFileOperation::Seek { .. } => FdResponse::FileFailed(FileError::NonSeekable),
             FdFileOperation::Truncate(_) => FdResponse::FileFailed(FileError::InvalidArgument),
             FdFileOperation::Sync { .. } => FdResponse::FileFailed(FileError::NotSyncable),
@@ -1473,19 +1457,44 @@ pub fn fd_operation(
         FdFileOperation::Lock { operation, .. } => {
             file.state.lock(operation)?.map(|()| FdResponse::Done)
         }
-        FdFileOperation::SetTimes { user, times } => {
+        FdFileOperation::Chdir(_) | FdFileOperation::MapShared { .. } => {
+            return Err(BrokerError::InvalidArgument);
+        }
+    };
+    Ok(response.unwrap_or_else(FdResponse::FileFailed))
+}
+
+/// Changes the attributes of the filesystem object `target` names in `process`.
+pub fn file_attribute_operation(
+    process: &BrokerProcess,
+    target: FileTarget,
+    operation: FileAttributeOperation,
+) -> Result<FdResponse> {
+    let file = match target {
+        FileTarget::Fd(fd) => process.fd_file(fd)?,
+        FileTarget::Cwd => match cwd_or_root(process)? {
+            Ok(held) => Some(held.file),
+            Err(error) => return Ok(FdResponse::FileFailed(error)),
+        },
+    };
+    let Some(file) = file else {
+        return Ok(match operation {
+            FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
+            _ => FdResponse::FileFailed(FileError::NotSupported),
+        });
+    };
+    let response = match operation {
+        FileAttributeOperation::SetTimes { user, times } => {
             process.require_object_rights(ObjectRights::WRITE)?;
             file.state
                 .set_times(Context::new(user, Caller::new(process)), &times)?
-                .map(|()| FdResponse::Done)
         }
-        FdFileOperation::Chmod { user, mode } => {
+        FileAttributeOperation::Chmod { user, mode } => {
             process.require_object_rights(ObjectRights::WRITE)?;
             file.state
                 .chmod_handle(Context::new(user, Caller::new(process)), mode)?
-                .map(|()| FdResponse::Done)
         }
-        FdFileOperation::Chown {
+        FileAttributeOperation::Chown {
             user,
             owner,
             group,
@@ -1497,13 +1506,9 @@ pub fn fd_operation(
             process.require_object_rights(ObjectRights::WRITE)?;
             file.state
                 .chown_handle(Context::new(user, Caller::new(process)), owner, group)?
-                .map(|()| FdResponse::Done)
-        }
-        FdFileOperation::Chdir(_) | FdFileOperation::MapShared { .. } => {
-            return Err(BrokerError::InvalidArgument);
         }
     };
-    Ok(response.unwrap_or_else(FdResponse::FileFailed))
+    Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
 }
 
 /// Checks whether the descriptor can be mapped shared and returns its host object if available.
@@ -1716,13 +1721,18 @@ pub fn stat(process: &BrokerProcess, target: FileTarget) -> Result<FdResponse> {
         FileTarget::Fd(fd) => process.fd_stat(fd),
         FileTarget::Cwd => {
             process.require_object_rights(ObjectRights::WAIT)?;
-            Ok(match cwd_or_root(process)? {
-                Ok(held) => held
-                    .file
-                    .status(process)?
-                    .map_or_else(FdResponse::FileFailed, FdResponse::Stat),
-                Err(error) => FdResponse::FileFailed(error),
-            })
+            let cwd = process.fs_state.cwd.lock().clone();
+            let status = match cwd {
+                Some(held) => held.file.status(process)?,
+                // Without a working directory, read `/` by path rather than opening it.
+                None => process.file_service()?.path_status(
+                    None,
+                    "/",
+                    Context::new(FileUser::ROOT, Caller::new(process)),
+                    true,
+                )?,
+            };
+            Ok(status.map_or_else(FdResponse::FileFailed, FdResponse::Stat))
         }
     }
 }
@@ -2469,7 +2479,7 @@ mod tests {
     use crate::test_support::TestBroker;
     use core::num::NonZeroU64;
     use litebox_broker_protocol::fd::FdKind;
-    use litebox_broker_protocol::fs::{FileNodeInfo, FileTimeUpdate, FileTimestamp, FileType};
+    use litebox_broker_protocol::fs::{FileNodeInfo, FileType};
 
     fn install_file(
         process: &BrokerProcess,
@@ -2558,14 +2568,13 @@ mod tests {
         .unwrap()
         .unwrap();
         let fd = install_file(&process, handle, &sink);
-        let chmod = fd_operation(
+        let chmod = file_attribute_operation(
             &process,
             FileTarget::Fd(fd),
-            FdFileOperation::Chmod {
+            FileAttributeOperation::Chmod {
                 user: FileUser::ROOT,
                 mode: FileMode::RUSR,
             },
-            None,
         );
         if allowed {
             assert_eq!(chmod, Ok(FdResponse::Done));
@@ -2658,68 +2667,6 @@ mod tests {
     #[test]
     fn authorized_process_may_chmod_a_read_only_reference() {
         check_descriptor_chmod_policy(ObjectRights::all(), true);
-    }
-
-    /// Reads the working directory's status as the broker host dispatches
-    /// `FdOperation::Stat(FileTarget::Cwd)`.
-    fn cwd_status(
-        process: &BrokerProcess,
-        pending_child: Option<ProcessId>,
-    ) -> Result<FileResult<FileStatus>> {
-        process.with_fd_target(pending_child, |target| {
-            Ok(match stat(target, FileTarget::Cwd)? {
-                FdResponse::Stat(status) => Ok(status),
-                FdResponse::FileFailed(error) => Err(error),
-                response => panic!("unexpected stat response: {response:?}"),
-            })
-        })
-    }
-
-    #[test]
-    fn cwd_target_accepts_only_metadata_operations() {
-        let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
-            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
-        ));
-        let (_broker, process, _root, _sink) = broker_with_root_anchor(resolver);
-        for operation in [
-            FdFileOperation::Chmod {
-                user: FileUser::ROOT,
-                mode: FileMode::RWXU,
-            },
-            FdFileOperation::Truncate(0),
-            FdFileOperation::Sync { data_only: false },
-            FdFileOperation::Chdir(FileUser::ROOT),
-            FdFileOperation::MapShared {
-                end: 0,
-                write: false,
-            },
-        ] {
-            assert_eq!(
-                fd_operation(&process, FileTarget::Cwd, operation, None),
-                Err(BrokerError::InvalidArgument)
-            );
-        }
-        let time = FileTimestamp {
-            seconds: 7,
-            nanoseconds: 0,
-        };
-        assert_eq!(
-            fd_operation(
-                &process,
-                FileTarget::Cwd,
-                FdFileOperation::SetTimes {
-                    user: FileUser::ROOT,
-                    times: SetFileTimes {
-                        access: FileTimeUpdate::Set(time),
-                        modify: FileTimeUpdate::Omit,
-                    },
-                },
-                None,
-            ),
-            Ok(FdResponse::Done)
-        );
-        let status = cwd_status(&process, None).unwrap().unwrap();
-        assert_eq!(status.times.unwrap().accessed, time);
     }
 
     #[test]

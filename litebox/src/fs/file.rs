@@ -8,9 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{
-    FdFileOperation, FdOperation, FdRequest, FdResponse, FileTarget, GuestFd,
-};
+use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
@@ -272,7 +270,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let response = broker.fd_request(FdRequest {
             pending_child,
             operation: FdOperation::File {
-                target: FileTarget::Fd(fd),
+                fd,
                 operation: FdFileOperation::MapShared { end, write },
             },
         })?;
