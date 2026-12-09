@@ -189,6 +189,8 @@ struct Server {
     /// Each `FUSE_SETATTR`'s owner and group, if it sets them; recorded, not applied, as the
     /// unprivileged server could set them only to what they are.
     owner_changes: Vec<(Option<u32>, Option<u32>)>,
+    /// Each timestamp `FUSE_SETATTR`'s flags, atime, and mtime, before host normalization.
+    time_changes: Vec<(u32, FileTimestamp, FileTimestamp)>,
     /// Before the transport fails; `None` for never.
     round_trips_left: Option<usize>,
 }
@@ -215,6 +217,7 @@ impl Server {
             sync_requests: Vec::new(),
             sync_objects: Vec::new(),
             owner_changes: Vec::new(),
+            time_changes: Vec::new(),
             round_trips_left: None,
         }))
     }
@@ -420,6 +423,19 @@ impl Server {
                         Some(OpenState::File(file)) => file.set_len(size).map_err(errno)?,
                         Some(OpenState::Dir { .. }) => return Err(EBADF),
                     }
+                }
+                if valid & (ATIME | MTIME | ATIME_NOW | MTIME_NOW) != 0 {
+                    self.time_changes.push((
+                        valid,
+                        FileTimestamp {
+                            seconds: atime,
+                            nanoseconds: atimensec,
+                        },
+                        FileTimestamp {
+                            seconds: mtime,
+                            nanoseconds: mtimensec,
+                        },
+                    ));
                 }
                 let time = |set, now, seconds, nanoseconds| {
                     (valid & set != 0).then(|| {
@@ -2043,8 +2059,11 @@ fn test_fuse_open_truncates() {
 
 #[test]
 fn test_fuse_set_times() {
+    use abi::fattr::{ATIME, MTIME, MTIME_NOW};
+
     let h = Harness::new();
-    std::fs::write(h.host_path("file"), b"data").unwrap();
+    let path = h.host_path("file");
+    std::fs::write(&path, b"data").unwrap();
     let fs = &h.fs;
     let accessed = FileTimestamp {
         seconds: -123,
@@ -2057,16 +2076,30 @@ fn test_fuse_set_times() {
     let set_times = |access, modify| {
         fs.set_times_at(USER, "/file", true, &SetFileTimes { access, modify })
             .unwrap();
-        fs.file_status(USER, None, "/file", true)
+        let times = fs
+            .file_status(USER, None, "/file", true)
             .unwrap()
             .times
-            .unwrap()
+            .unwrap();
+        // The host filesystem may round or clamp timestamps.
+        let host = std::fs::metadata(&path).unwrap();
+        let timestamp = |seconds, nanoseconds| FileTimestamp {
+            seconds,
+            nanoseconds: u32::try_from(nanoseconds).unwrap(),
+        };
+        assert_eq!(times.accessed, timestamp(host.atime(), host.atime_nsec()));
+        assert_eq!(times.modified, timestamp(host.mtime(), host.mtime_nsec()));
+        times
     };
-    let times = set_times(FileTimeUpdate::Set(accessed), FileTimeUpdate::Set(modified));
-    assert_eq!((times.accessed, times.modified), (accessed, modified));
-    let times = set_times(FileTimeUpdate::Omit, FileTimeUpdate::Now);
-    assert_eq!(times.accessed, accessed);
-    assert!(times.modified.seconds > modified.seconds);
+    let explicit = set_times(FileTimeUpdate::Set(accessed), FileTimeUpdate::Set(modified));
+    let now = set_times(FileTimeUpdate::Omit, FileTimeUpdate::Now);
+    assert_eq!(now.accessed, explicit.accessed);
+    {
+        let server = h.server.lock().unwrap();
+        assert_eq!(server.time_changes.len(), 2);
+        assert_eq!(server.time_changes[0], (ATIME | MTIME, accessed, modified));
+        assert_eq!(server.time_changes[1].0, MTIME | MTIME_NOW);
+    }
     h.finish();
 }
 
