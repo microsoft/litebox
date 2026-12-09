@@ -470,7 +470,7 @@ mod test {
 
         let writer = task.spawn_clone_for_test(move |task| {
             std::thread::sleep(core::time::Duration::from_millis(100));
-            assert_eq!(task.sys_write(wfd, &[1, 2], None).unwrap(), 2);
+            assert_eq!(task.sys_write(wfd, [1, 2], None).unwrap(), 2);
         });
         assert_eq!(
             epoll_wait(&task, epfd, -1),
@@ -514,7 +514,7 @@ mod test {
             .unwrap();
         assert_eq!(revents(&set), Events::NVAL);
 
-        task.sys_write(wfd, &[1], None).unwrap();
+        task.sys_write(wfd, [1], None).unwrap();
         set.wait(&WaitState::new(platform()).context(), &fds, &task)
             .unwrap();
         assert_eq!(revents(&set), Events::IN);
@@ -534,7 +534,7 @@ mod test {
 
         let writer = task.spawn_clone_for_test(move |task| {
             std::thread::sleep(core::time::Duration::from_millis(100));
-            assert_eq!(task.sys_write(wfd, &[1], None).unwrap(), 1);
+            assert_eq!(task.sys_write(wfd, [1], None).unwrap(), 1);
         });
 
         set.wait(&WaitState::new(platform()).context(), &fds, &task)
@@ -560,7 +560,7 @@ mod test {
             std::thread::sleep(core::time::Duration::from_millis(100));
             // write a byte
             let buf = [0x41u8];
-            let written = task.sys_write(wfd, &buf, None).expect("write failed");
+            let written = task.sys_write(wfd, buf, None).expect("write failed");
             assert_eq!(written, 1);
         });
 
