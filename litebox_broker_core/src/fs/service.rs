@@ -285,7 +285,7 @@ trait OpenFile: Send + Sync {
     fn chown_handle(
         &self,
         context: Context<'_>,
-        owner: Option<u32>,
+        user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()>;
     fn as_any(&self) -> &dyn Any;
@@ -398,10 +398,10 @@ impl OpenFile for PathOnlyObject {
     fn chown_handle(
         &self,
         _context: Context<'_>,
-        _owner: Option<u32>,
+        _user: Option<u32>,
         _group: Option<u32>,
     ) -> ServiceResult<()> {
-        Ok(Err(FileError::PathOnly))
+        Ok(Err(FileError::NotSupported))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -485,6 +485,7 @@ mod private {
             _directory: Option<&File>,
             _path: &str,
             _context: Context<'_>,
+            _follow_symlinks: bool,
             _user: Option<u32>,
             _group: Option<u32>,
         ) -> ServiceResult<()> {
@@ -738,6 +739,7 @@ where
         directory: Option<&File>,
         path: &str,
         context: Context<'_>,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()> {
@@ -746,6 +748,7 @@ where
             context.with_service(self),
             self.directory_anchor(directory)?,
             path,
+            follow_symlinks,
             user,
             group,
         )
@@ -1252,12 +1255,12 @@ where
     fn chown_handle(
         &self,
         context: Context<'_>,
-        owner: Option<u32>,
+        user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()> {
         self.change_metadata(context.caller(), |resolver, entry| {
             resolver
-                .chown_handle(context, entry, owner, group)
+                .chown_handle(context, entry, user, group)
                 .map_err(file_chown_error)
         })
     }
@@ -1984,13 +1987,15 @@ pub fn chmod(
     })
 }
 
-/// Changes ownership, resolving a relative `path` from `directory`.
-/// `directory` must be given exactly when `path` is relative.
+/// Changes ownership, resolving a relative `path` from `directory`. Unless `follow_symlinks`, a
+/// final symbolic link is changed itself. `directory` must be given exactly when `path` is
+/// relative.
 pub fn chown(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
     acting_user: FileUser,
+    follow_symlinks: bool,
     user: Option<u32>,
     group: Option<u32>,
 ) -> Result<FileResult<()>> {
@@ -2000,6 +2005,7 @@ pub fn chown(
             dir,
             path,
             Context::new(acting_user, Caller::new(process)),
+            follow_symlinks,
             user,
             group,
         )
@@ -2435,8 +2441,8 @@ fn file_chown_error(error: ChownError) -> FileError {
         ChownError::NotTheOwner => FileError::NotOwner,
         ChownError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChownError::PathError(error) => file_path_error(error),
-        // Unreachable by path: chown follows symbolic links.
-        ChownError::IsSymlink | ChownError::Io => FileError::Io,
+        ChownError::NotSupported => FileError::NotSupported,
+        ChownError::Io => FileError::Io,
     }
 }
 
@@ -2721,6 +2727,78 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_chown_accepts_path_only_references() {
+        let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
+            InodeAllocators::new().next(),
+        ));
+        resolver
+            .open(
+                FileUser::ROOT,
+                None,
+                "/file",
+                crate::fs::OFlags::CREAT,
+                FileMode::RWXU,
+            )
+            .unwrap();
+        let (_broker, process, sink) = broker_with_rights(Arc::new(resolver), ObjectRights::all());
+        let handle = open(
+            &process,
+            None,
+            "/file",
+            FileUser::ROOT,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::PATH,
+            FileMode::empty(),
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        let fd = install_file(&process, handle, &sink);
+        assert_eq!(
+            file_attribute_operation(
+                &process,
+                FileTarget::Fd(fd),
+                FileAttributeOperation::Chown {
+                    user: FileUser::ROOT,
+                    owner: Some(5),
+                    group: None,
+                    allow_path: true,
+                },
+            ),
+            Ok(FdResponse::Done)
+        );
+        assert_eq!(
+            handle_status(&process, handle).unwrap().unwrap().owner.user,
+            5
+        );
+    }
+
+    #[test]
+    fn chown_cwd_requires_write_authority_even_without_an_explicit_cwd() {
+        let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
+            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
+        ));
+        let (_broker, process, _sink) = broker_with_rights(resolver, ObjectRights::WAIT);
+        assert_eq!(
+            file_attribute_operation(
+                &process,
+                FileTarget::Cwd,
+                FileAttributeOperation::Chown {
+                    user: FileUser::ROOT,
+                    owner: Some(123),
+                    group: None,
+                    allow_path: true,
+                },
+            ),
+            Err(BrokerError::PolicyDenied)
+        );
+        let Ok(FdResponse::Stat(status)) = stat(&process, FileTarget::Cwd) else {
+            panic!("cwd stat failed");
+        };
+        assert_eq!(status.owner, FileUser::ROOT);
+    }
+
+    #[test]
     fn procfs_reports_broker_owned_cwd() {
         use crate::fs::{composer::Composer, procfs::ProcFs};
         use litebox_broker_protocol::fs::decode_directory_entries;
@@ -2945,7 +3023,7 @@ mod tests {
             Ok(Err(FileError::NotSupported))
         );
         assert_eq!(
-            chown(&child, None, self_exe, user, None, Some(1)),
+            chown(&child, None, self_exe, user, true, None, Some(1)),
             Ok(Err(FileError::NotSupported))
         );
         assert_eq!(

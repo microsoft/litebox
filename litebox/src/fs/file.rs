@@ -317,19 +317,28 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             .map_err(ChmodError::from)
     }
 
-    /// Change the owner of a file. See [`Self::open_file`] for the rules on `dir`.
+    /// Change the owner of a file. Unless `follow_symlinks`, a final symbolic link is changed
+    /// itself. See [`Self::open_file`] for the rules on `dir`.
     pub fn chown_file<'a>(
         &self,
         context: &Context,
         dir: impl Into<DirectoryAnchor<'a, Platform>>,
         path: &str,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
         let broker = self.broker_control().ok_or(ChownError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .chown_file(dir, path, context.acting_user(), user, group)
+            .chown_file(
+                dir,
+                path,
+                context.acting_user(),
+                follow_symlinks,
+                user,
+                group,
+            )
             .map_err(|_| ChownError::Io)?
             .map_err(ChownError::from)
     }

@@ -391,6 +391,17 @@ pub trait Backend: Send + Sync + Any {
         let _ = (dir, read_only);
         Err(OpenError::NotSupported)
     }
+
+    /// Change the owner/group of the open object, even after rename or unlink, returning whether
+    /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
+    /// walks to the object, verifying its identity, and changes it through [`Self::chown`].
+    #[must_use = "`false` means the owner was not changed and the object must be walked to"]
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<bool, ChownError>;
 }
 
 /// Concrete handle types used by a backend.

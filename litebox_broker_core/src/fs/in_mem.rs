@@ -991,32 +991,32 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         .set_mode(mode)
     }
 
+    fn try_chown_handle(
+        &self,
+        h: super::backend::HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<bool, ChownError> {
+        match h {
+            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
+            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
+        }
+        .set_owner(user, group);
+        Ok(true)
+    }
+
+    /// Symbolic links keep their own owner, so a link target is changed itself.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let node = match h {
+        match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        };
-        let mut perms = match &node {
-            Node::File(file) => {
-                let file = file.write();
-                if file.file_type() == FileType::SymbolicLink {
-                    return Err(ChownError::IsSymlink);
-                }
-                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
-            }
-            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
-        };
-        if let Some(new_user) = user {
-            perms.userinfo.user = new_user;
         }
-        if let Some(new_group) = group {
-            perms.userinfo.group = new_group;
-        }
+        .set_owner(user, group);
         Ok(())
     }
 
@@ -1127,6 +1127,35 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         };
         perms.mode = mode;
         Ok(())
+    }
+
+    fn set_owner(&self, user: Option<u32>, group: Option<u32>) {
+        let (mut perms, regular_file) = match self {
+            Node::File(file) => {
+                let file = file.write();
+                let regular = file.file_type() == FileType::RegularFile;
+                (sync::RwLockWriteGuard::map(file, |f| &mut f.perms), regular)
+            }
+            Node::Dir(dir) => (
+                sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
+                false,
+            ),
+        };
+        // TODO: This is Linux's set-ID rule, which belongs in the shim. Let the caller pass the bits
+        // to clear, and have host- and server-backed backends honour them too.
+        if regular_file {
+            let executable_by_group = perms.mode.contains(Mode::XGRP);
+            perms.mode.remove(Mode::SUID);
+            if executable_by_group {
+                perms.mode.remove(Mode::SGID);
+            }
+        }
+        if let Some(user) = user {
+            perms.userinfo.user = user;
+        }
+        if let Some(group) = group {
+            perms.userinfo.group = group;
+        }
     }
 }
 
@@ -1367,7 +1396,7 @@ mod tests {
         ));
         assert!(upper_root.read().children.is_empty());
         assert!(matches!(
-            fs.chown(other_user, None, "/mnt/a/b/file", Some(2000), None),
+            fs.chown(other_user, None, "/mnt/a/b/file", true, Some(2000), None),
             Err(ChownError::NotTheOwner)
         ));
         assert!(upper_root.read().children.is_empty());

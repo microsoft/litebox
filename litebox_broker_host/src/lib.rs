@@ -926,13 +926,22 @@ fn handle_file_request<Memory: SharedMemory>(
             dir,
             path,
             acting_user,
+            follow_symlinks,
             user,
             group,
         }) => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::chown(process, dir, &path, acting_user, user, group)
-                    .map_err(RequestFailure::from)?
+                match litebox_broker_core::fs::chown(
+                    process,
+                    dir,
+                    &path,
+                    acting_user,
+                    follow_symlinks,
+                    user,
+                    group,
+                )
+                .map_err(RequestFailure::from)?
                 {
                     Ok(()) => FileResponse::Chown,
                     Err(error) => FileResponse::Failed(error),
