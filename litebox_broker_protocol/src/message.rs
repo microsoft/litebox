@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use crate::error::ErrorCode;
-use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse};
+use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
     FileUser, HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
@@ -542,7 +542,7 @@ wire_enum! {
         ///
         /// Fails with [`ProcessGroupError::NotControllingTerminal`] if the handle
         /// refers to no such terminal.
-        GetForegroundGroup { pending_child: Option<ProcessId>, fd: u32 },
+        GetForegroundGroup { pending_child: Option<ProcessId>, fd: GuestFd },
         /// Make a process group the foreground group of the caller's controlling
         /// terminal.
         ///

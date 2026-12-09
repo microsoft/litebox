@@ -5,7 +5,7 @@ use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdFileOperation, FdKind, FdOperation, FdPeer,
-    FdRequest, FdResponse,
+    FdRequest, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
@@ -78,10 +78,10 @@ pub(super) fn handle<Memory: SharedMemory>(
                 FdResponse::Cloexec(target.fd_cloexec(fd, Some(cloexec))?)
             }
             FdOperation::Exec(None) => {
-                FdResponse::Changed(target.sweep_fds(0, u32::MAX, false, true)?)
+                FdResponse::Changed(target.sweep_fds(GuestFd(0), GuestFd(u32::MAX), false, true)?)
             }
             FdOperation::Exec(Some(buffer)) => {
-                target.sweep_fds(0, u32::MAX, false, true)?;
+                target.sweep_fds(GuestFd(0), GuestFd(u32::MAX), false, true)?;
                 list(target, buffer, buffers)?
             }
             FdOperation::List(buffer) => {

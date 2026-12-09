@@ -10,6 +10,7 @@ use core::num::NonZeroU64;
 use bitflags::bitflags;
 use thiserror::Error;
 
+use crate::fd::GuestFd;
 use crate::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
@@ -455,9 +456,9 @@ wire_enum! {
             pending_child: Option<ProcessId>,
         },
         /// A directory descriptor in the caller's table.
-        Fd(u32),
+        Fd(GuestFd),
         /// A directory descriptor in the pending child's table.
-        PendingFd { child: ProcessId, fd: u32 },
+        PendingFd { child: ProcessId, fd: GuestFd },
         /// An absolute path whose process-relative entries use the pending child.
         PendingRoot(ProcessId),
     }

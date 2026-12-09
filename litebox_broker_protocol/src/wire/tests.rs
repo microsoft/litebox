@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
-    FdResponse,
+    FdResponse, GuestFd,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -183,14 +183,14 @@ fn request_codec_round_trips_all_variants() {
             cloexec: true,
         }),
         fd(FdOperation::TimerSet {
-            fd: 3,
+            fd: GuestFd(3),
             setting: TimerSetting::Relative(TimerSpec {
                 value_ns: u64::MAX,
                 interval_ns: 1
             }),
         }),
         fd(FdOperation::TimerSet {
-            fd: 3,
+            fd: GuestFd(3),
             setting: TimerSetting::Absolute {
                 deadline: Duration::new(u64::MAX, 1),
                 interval_ns: 2,
@@ -198,10 +198,10 @@ fn request_codec_round_trips_all_variants() {
                 monotonic_now: Duration::new(5, 6),
             },
         }),
-        fd(FdOperation::TimerGet(3)),
+        fd(FdOperation::TimerGet(GuestFd(3))),
         fd(FdOperation::Io {
             file: FdIoTarget::Number {
-                fd: 3,
+                fd: GuestFd(3),
                 handle: ObjectHandle(u64::MAX)
             },
             buffer: sequence(2, 32),
@@ -218,7 +218,7 @@ fn request_codec_round_trips_all_variants() {
             pending_child: Some(process_id(5)),
             operation: FdOperation::Io {
                 file: FdIoTarget::Positioned {
-                    fd: 3,
+                    fd: GuestFd(3),
                     handle,
                     offset: u64::MAX
                 },
@@ -228,11 +228,11 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         fd(FdOperation::CancelIo(u64::MAX)),
-        fd(FdOperation::Poll(3)),
-        fd(FdOperation::Stat(3)),
-        fd(FdOperation::GetStatus(3)),
+        fd(FdOperation::Poll(GuestFd(3))),
+        fd(FdOperation::Stat(GuestFd(3))),
+        fd(FdOperation::GetStatus(GuestFd(3))),
         fd(FdOperation::SetStatus {
-            fd: 3,
+            fd: GuestFd(3),
             mask: FileOpenFlags::STATUS,
             flags: FileOpenFlags::APPEND
         }),
@@ -317,19 +317,19 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::ProcessGroup(ProcessGroupRequest::CreateSession(process_id(5))),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::GetForegroundGroup {
             pending_child: None,
-            fd: 7
+            fd: GuestFd(7)
         }),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::SetForegroundGroup(
             SetForegroundGroupRequest {
                 pending_child: None,
-                fd: 7,
+                fd: GuestFd(7),
                 process_group: ProcessGroupId(u32::MAX),
             },
         )),
         BrokerOperation::ProcessGroup(ProcessGroupRequest::SetControllingTerminal(
             SetControllingTerminalRequest {
                 pending_child: Some(process_id(7)),
-                fd: 7,
+                fd: GuestFd(7),
             },
         )),
         BrokerOperation::Signal(SignalRequest::Take(TakeSignalRequest { handle })),
@@ -371,11 +371,11 @@ fn request_codec_round_trips_all_variants() {
             whence: FileSeekWhence::RelativeToCurrentOffset,
         })),
         fd(FdOperation::File {
-            fd: 7,
+            fd: GuestFd(7),
             operation: FdFileOperation::Truncate(4096)
         }),
         fd(FdOperation::File {
-            fd: 7,
+            fd: GuestFd(7),
             operation: FdFileOperation::Seek {
                 handle,
                 offset: -19,
@@ -383,7 +383,7 @@ fn request_codec_round_trips_all_variants() {
             }
         }),
         fd(FdOperation::File {
-            fd: 7,
+            fd: GuestFd(7),
             operation: FdFileOperation::Chown {
                 user: FileUser::ROOT,
                 owner: Some(5),
@@ -392,7 +392,7 @@ fn request_codec_round_trips_all_variants() {
             }
         }),
         fd(FdOperation::SetIoctlCloexec {
-            fd: 7,
+            fd: GuestFd(7),
             cloexec: true
         }),
         BrokerOperation::File(FileRequest::ReadDirectory(ReadDirectoryRequest {
@@ -401,7 +401,7 @@ fn request_codec_round_trips_all_variants() {
             start: 19,
         })),
         fd(FdOperation::File {
-            fd: 7,
+            fd: GuestFd(7),
             operation: FdFileOperation::Directory {
                 buffer: sequence(4, 256),
                 budget: DirectoryRecordBudget {
@@ -439,7 +439,10 @@ fn request_codec_round_trips_all_variants() {
             },
         })),
         fd(FdOperation::Terminal {
-            file: FdIoTarget::Number { fd: 7, handle },
+            file: FdIoTarget::Number {
+                fd: GuestFd(7),
+                handle
+            },
             operation: crate::terminal::TerminalOperation::SetSettings {
                 settings: crate::terminal::TerminalSettings::default(),
                 timing: crate::terminal::ChangeTiming::Now,
@@ -452,14 +455,14 @@ fn request_codec_round_trips_all_variants() {
             mode: FileMode::from_bits(0o755).unwrap(),
         })),
         fd(FdOperation::File {
-            fd: 7,
+            fd: GuestFd(7),
             operation: FdFileOperation::Chmod {
                 user: FileUser { user: 2, group: 3 },
                 mode: FileMode::from_bits(0o640).unwrap(),
             }
         }),
         BrokerOperation::File(FileRequest::Chown(ChownFileRequest {
-            dir: PathAnchor::Fd(7),
+            dir: PathAnchor::Fd(GuestFd(7)),
             path: sequence(7, 9),
             acting_user: FileUser { user: 0, group: 0 },
             user: Some(2),
@@ -505,7 +508,7 @@ fn request_codec_round_trips_all_variants() {
             buffer: sequence(13, 256),
         })),
         fd(FdOperation::File {
-            fd: 7,
+            fd: GuestFd(7),
             operation: FdFileOperation::MapShared {
                 end: 3 << 32 | 0x1000,
                 write: true
@@ -531,7 +534,7 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
-                fd: 7,
+                fd: GuestFd(7),
                 operation: crate::fd::FdFileOperation::Chdir(FileUser::ROOT)
             },
         }),
@@ -551,7 +554,7 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::File(FileRequest::SetPathTimes {
             dir: PathAnchor::PendingFd {
                 child: ProcessId(77),
-                fd: 3
+                fd: GuestFd(3)
             },
             path: sequence(14, 42),
             user: FileUser::ROOT,
@@ -917,9 +920,9 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::Duplicate {
-                fd: 3,
+                fd: GuestFd(3),
                 target: DupTarget::Exact {
-                    number: 900,
+                    number: GuestFd(900),
                     distinct: true
                 },
                 cloexec: false
@@ -1053,7 +1056,7 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
             operation: BrokerOperation::Fd(FdRequest {
                 pending_child: None,
                 operation: FdOperation::File {
-                    fd: 7,
+                    fd: GuestFd(7),
                     operation: FdFileOperation::Lock {
                         handle: ObjectHandle(13),
                         operation,
@@ -1086,7 +1089,7 @@ fn file_lock_wire_rejects_invalid_operations() {
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
-                fd: 7,
+                fd: GuestFd(7),
                 operation: FdFileOperation::Lock {
                     handle: ObjectHandle(13),
                     operation: FileLockOperation::Shared,
@@ -1730,12 +1733,12 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Error(ErrorCode::TooManyOpenFiles),
         BrokerResult::Fd(FdResponse::Installed {
             first: FdInfo {
-                number: 3,
+                number: GuestFd(3),
                 handle: ObjectHandle(10),
                 kind: FdKind::PipeRead
             },
             second: Some(FdInfo {
-                number: 4,
+                number: GuestFd(4),
                 handle: ObjectHandle(11),
                 kind: FdKind::PipeWrite
             }),
@@ -1833,7 +1836,7 @@ fn decode_rejects_malformed_handshake_request_frames() {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::Fd(FdRequest {
                 pending_child: None,
-                operation: FdOperation::Poll(3),
+                operation: FdOperation::Poll(GuestFd(3)),
             }),
         })),
         Err(WireError::WrongMessagePhase)
@@ -1901,7 +1904,7 @@ fn decode_rejects_malformed_request_frames() {
             pending_child: None,
             operation: FdOperation::Io {
                 file: FdIoTarget::Number {
-                    fd: 3,
+                    fd: GuestFd(3),
                     handle: ObjectHandle(7),
                 },
                 buffer: sequence(0, 8),
@@ -1923,7 +1926,7 @@ fn decode_rejects_malformed_request_frames() {
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::TimerSet {
-                fd: 3,
+                fd: GuestFd(3),
                 setting: TimerSpec::default().into(),
             },
         }),
@@ -2183,7 +2186,7 @@ fn decode_rejects_malformed_request_frames() {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            operation: FdOperation::Poll(3),
+            operation: FdOperation::Poll(GuestFd(3)),
         }),
     });
     frame.push(0xff);
@@ -2390,7 +2393,7 @@ fn decode_rejects_malformed_fs_request_frames() {
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
-                fd: 7,
+                fd: GuestFd(7),
                 operation: FdFileOperation::MapShared {
                     end: 4096,
                     write: false,

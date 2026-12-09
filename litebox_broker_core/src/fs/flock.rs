@@ -72,7 +72,7 @@ mod tests {
     use alloc::sync::Arc;
 
     use litebox_broker_protocol::ObjectHandle;
-    use litebox_broker_protocol::fd::{FdFileOperation, FdKind, FdResponse};
+    use litebox_broker_protocol::fd::{FdFileOperation, FdKind, FdResponse, GuestFd};
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileLockOperation, FileMode, FileOpenFlags, FileUser,
     };
@@ -103,7 +103,7 @@ mod tests {
         path: &str,
         access: FileAccessMode,
         flags: FileOpenFlags,
-    ) -> u32 {
+    ) -> GuestFd {
         let readiness: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
         let handle = fs::open(
             process,
@@ -120,7 +120,7 @@ mod tests {
         install(process, handle)
     }
 
-    fn install(process: &BrokerProcess, handle: ObjectHandle) -> u32 {
+    fn install(process: &BrokerProcess, handle: ObjectHandle) -> GuestFd {
         let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
         let ([info], _) = process
             .reserve_fds::<1>(false)
@@ -132,7 +132,7 @@ mod tests {
 
     fn lock(
         process: &BrokerProcess,
-        fd: u32,
+        fd: GuestFd,
         operation: FileLockOperation,
     ) -> crate::Result<fs::FileResult<()>> {
         let handle = process.fd_info(fd)?.handle;

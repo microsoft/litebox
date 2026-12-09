@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
@@ -81,7 +81,7 @@ pub enum DirectoryAnchor<'a, Platform: sync::RawSyncPrimitivesProvider + TimePro
     },
     /// A guest directory descriptor, optionally in the pending child's table.
     Fd {
-        fd: u32,
+        fd: GuestFd,
         pending_child: Option<ProcessId>,
     },
     /// An open directory owned by this connection.
@@ -260,7 +260,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     pub fn fd_directory(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<(u64, Vec<FileDirectoryEntry>), ReadDirError> {
         let broker = self.broker_control().ok_or(ReadDirError::Io)?;
@@ -278,7 +278,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     pub fn fd_shared_object<Provider, const ALIGN: usize>(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         platform: &Provider,
         end: u64,
         write: bool,

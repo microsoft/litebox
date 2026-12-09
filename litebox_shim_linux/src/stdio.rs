@@ -44,7 +44,7 @@ impl<Platform: ShimPlatform> FilesState<Platform> {
             else {
                 return Err(Errno::EIO);
             };
-            assert_eq!(first.number as usize, number);
+            assert_eq!(first.number.0 as usize, number);
             mutation.install(global, revision, first)?;
         }
         Ok(())
@@ -411,7 +411,7 @@ mod tests {
         let invalid = -1;
         for (fd, expected) in [
             (0, Errno::ENOTTY),
-            (i32::try_from(pipe).unwrap(), Errno::ENOTTY),
+            (i32::try_from(pipe.0).unwrap(), Errno::ENOTTY),
             (path, Errno::EBADF),
         ] {
             let mut id = 0;
@@ -445,7 +445,7 @@ mod tests {
         for (fd, expected) in [
             (0, Errno::ENOTTY),
             (1, Errno::ENOTTY),
-            (i32::try_from(pipe).unwrap(), Errno::ENOTTY),
+            (i32::try_from(pipe.0).unwrap(), Errno::ENOTTY),
             (i32::try_from(path).unwrap(), Errno::EBADF),
             (99, Errno::EBADF),
             (-1, Errno::EBADF),

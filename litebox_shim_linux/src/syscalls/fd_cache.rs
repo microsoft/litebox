@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdRequest, FdResponse,
+    FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_common_linux::errno::Errno;
@@ -69,13 +69,13 @@ impl<P: ShimPlatform> Fd<P> {
 }
 
 struct Cache<P: ShimPlatform> {
-    slots: BTreeMap<u32, (u64, ObjectHandle, Fd<P>)>,
+    slots: BTreeMap<GuestFd, (u64, ObjectHandle, Fd<P>)>,
     objects: BTreeMap<ObjectHandle, WeakFd<P>>,
     // Broker replies may apply out of order; retain invalidations until all overlapping
     // in-flight requests have applied theirs.
     // XXX: Add concurrency tests for out-of-order replies (close vs. reuse, dup2 vs. install,
     // close_range vs. a late install) unless this cache is gone first.
-    removed: Vec<(u32, u32, u64)>,
+    removed: Vec<(GuestFd, GuestFd, u64)>,
     active: usize,
 }
 
@@ -92,12 +92,12 @@ impl<P: ShimPlatform> FilesState<P> {
     }
 
     pub(crate) fn typed_fd(&self, raw: i32) -> Result<AnyTypedFd<P>, Errno> {
-        self.fd(u32::try_from(raw).map_err(|_| Errno::EBADF)?)?
+        self.fd(GuestFd::try_from(raw).map_err(|_| Errno::EBADF)?)?
             .into_typed()
             .ok_or(Errno::EBADF)
     }
 
-    pub(super) fn fd(&self, number: u32) -> Result<Fd<P>, Errno> {
+    pub(super) fn fd(&self, number: GuestFd) -> Result<Fd<P>, Errno> {
         let cache = self.cache.read();
         let (_, _, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
         Ok(match fd {
@@ -120,7 +120,7 @@ impl<P: ShimPlatform> FilesState<P> {
     }
 
     pub(super) fn transferable_handle(&self, raw: i32) -> Result<ObjectHandle, Errno> {
-        let number = u32::try_from(raw).map_err(|_| Errno::EBADF)?;
+        let number = GuestFd::try_from(raw).map_err(|_| Errno::EBADF)?;
         let cache = self.cache.read();
         let (_, handle, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
         if matches!(fd, Fd::Typed(AnyTypedFd::Unix(_))) {
@@ -201,7 +201,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         Ok(replaced.and_then(|(_, _, fd)| closed_file(&cache, fd)))
     }
 
-    pub(crate) fn remove(&self, first: u32, last: u32, revision: u64) -> Vec<ObjectHandle> {
+    pub(crate) fn remove(&self, first: GuestFd, last: GuestFd, revision: u64) -> Vec<ObjectHandle> {
         let mut cache = self.0.cache.write();
         cache.removed.push((first, last, revision));
         let numbers: Vec<_> = cache
@@ -279,7 +279,7 @@ impl<P: ShimPlatform> Task<P> {
     pub(crate) fn fd(&self, raw: i32) -> Result<Fd<P>, Errno> {
         self.files
             .borrow()
-            .fd(u32::try_from(raw).map_err(|_| Errno::EBADF)?)
+            .fd(GuestFd::try_from(raw).map_err(|_| Errno::EBADF)?)
     }
 
     pub(super) fn pending_fd_child(&self) -> Option<ProcessId> {
@@ -327,8 +327,8 @@ impl<P: ShimPlatform> Task<P> {
         object: FdCreate,
         cloexec: bool,
         exhaustion_errno: Errno,
-        publish: impl FnOnce(u32, u32) -> Result<(), Errno>,
-    ) -> Result<(u32, u32), Errno> {
+        publish: impl FnOnce(GuestFd, GuestFd) -> Result<(), Errno>,
+    ) -> Result<(GuestFd, GuestFd), Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
         let response = self.fd_request_with_exhaustion_errno(
@@ -357,8 +357,8 @@ impl<P: ShimPlatform> Task<P> {
     pub(super) fn rollback_fds(
         &self,
         mutation: &Mutation<'_, P>,
-        first: u32,
-        second: Option<u32>,
+        first: GuestFd,
+        second: Option<GuestFd>,
         installed: u64,
     ) {
         // XXX: Unlike Linux, fds are installed before guest copyout and rolled back on failure,

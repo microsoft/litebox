@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ProcessGroupRequest, ProcessGroupResponse,
 };
@@ -61,7 +62,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn get_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> Result<ProcessGroupResult<ProcessGroupMembership>, Channel::Error> {
         match self
             .request_process_group(ProcessGroupRequest::GetForegroundGroup { pending_child, fd })?
@@ -82,7 +83,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn set_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         process_group: ProcessGroupId,
     ) -> Result<ProcessGroupResult<()>, Channel::Error> {
         let request = ProcessGroupRequest::SetForegroundGroup(SetForegroundGroupRequest {
@@ -108,7 +109,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn set_controlling_terminal(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> Result<ProcessGroupResult<()>, Channel::Error> {
         let request = ProcessGroupRequest::SetControllingTerminal(SetControllingTerminalRequest {
             pending_child,

@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
-    DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, MAX_FD_ENTRIES,
+    DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, GuestFd, MAX_FD_ENTRIES,
     MAX_FD_IO_SIZE,
 };
 use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
@@ -34,7 +34,7 @@ fn fresh_slot_id(process: &BrokerProcess) -> u64 {
 #[derive(Clone, Copy)]
 struct Slot {
     /// Descriptor number; `Table::slots` is kept sorted by it.
-    number: u32,
+    number: GuestFd,
     /// `None` while the number is only reserved by a `PendingFds`.
     file: Option<(ObjectHandle, FdKind)>,
     /// Close-on-exec flag (`FD_CLOEXEC`).
@@ -110,25 +110,25 @@ impl Table {
         Ok(self.blocked.swap_remove(index).1)
     }
 
-    fn index(&self, number: u32) -> core::result::Result<usize, usize> {
+    fn index(&self, number: GuestFd) -> core::result::Result<usize, usize> {
         self.slots.binary_search_by_key(&number, |slot| slot.number)
     }
 
-    fn installed(&self, number: u32) -> Result<usize> {
+    fn installed(&self, number: GuestFd) -> Result<usize> {
         self.index(number)
             .ok()
             .filter(|&i| self.slots[i].file.is_some())
             .ok_or(BrokerError::UnknownObject)
     }
 
-    fn lowest(&self, minimum: u32, limit: u64) -> Result<(usize, u32)> {
+    fn lowest(&self, minimum: GuestFd, limit: u64) -> Result<(usize, GuestFd)> {
         let mut i = self.slots.partition_point(|slot| slot.number < minimum);
         let mut number = minimum;
         while self.slots.get(i).is_some_and(|slot| slot.number == number) {
-            number += 1;
+            number.0 += 1;
             i += 1;
         }
-        if u64::from(number) >= limit {
+        if u64::from(number.0) >= limit {
             return Err(BrokerError::TooManyOpenFiles);
         }
         Ok((i, number))
@@ -166,7 +166,7 @@ pub struct PendingFds<const N: usize> {
     /// The table holding the reservations.
     table: Arc<FdTable>,
     /// The reserved descriptor numbers, in reservation order.
-    numbers: [u32; N],
+    numbers: [GuestFd; N],
     /// How many of `numbers` are still reserved and must be released on drop; 0 once
     /// installed.
     reserved: usize,
@@ -276,13 +276,13 @@ impl BrokerProcess {
     pub fn reserve_fds<const N: usize>(&self, cloexec: bool) -> Result<PendingFds<N>> {
         let mut pending = PendingFds {
             table: self.files.clone(),
-            numbers: [0; N],
+            numbers: [GuestFd(0); N],
             reserved: 0,
         };
         let mut table = self.files.0.lock();
         let limit = self.fd_limit()?;
         table.reserve(N)?;
-        let mut minimum = 0;
+        let mut minimum = GuestFd(0);
         for number in &mut pending.numbers {
             let (i, next) = table.lowest(minimum, limit)?;
             table.slots.insert(
@@ -297,14 +297,14 @@ impl BrokerProcess {
             );
             *number = next;
             pending.reserved += 1;
-            minimum = next + 1;
+            minimum = GuestFd(next.0 + 1);
         }
         drop(table);
         Ok(pending)
     }
 
     /// Finds the current object behind a descriptor.
-    pub fn fd_info(&self, number: u32) -> Result<FdInfo> {
+    pub fn fd_info(&self, number: GuestFd) -> Result<FdInfo> {
         let table = self.files.0.lock();
         table.slots[table.installed(number)?]
             .info()
@@ -312,7 +312,7 @@ impl BrokerProcess {
     }
 
     /// Installed descriptor numbers with their slot ids.
-    pub(crate) fn open_fds(&self) -> Vec<(u32, u64)> {
+    pub(crate) fn open_fds(&self) -> Vec<(GuestFd, u64)> {
         let table = self.files.0.lock();
         table
             .slots
@@ -322,7 +322,7 @@ impl BrokerProcess {
             .collect()
     }
 
-    pub(crate) fn fd_slot_id(&self, number: u32) -> Result<u64> {
+    pub(crate) fn fd_slot_id(&self, number: GuestFd) -> Result<u64> {
         let table = self.files.0.lock();
         Ok(table.slots[table.installed(number)?].id)
     }
@@ -363,7 +363,12 @@ impl BrokerProcess {
     }
 
     /// Installs a duplicate or atomically replaces the requested descriptor.
-    pub fn duplicate_fd(&self, fd: u32, target: DupTarget, cloexec: bool) -> Result<(FdInfo, u64)> {
+    pub fn duplicate_fd(
+        &self,
+        fd: GuestFd,
+        target: DupTarget,
+        cloexec: bool,
+    ) -> Result<(FdInfo, u64)> {
         let mut table = self.files.0.lock();
         let limit = self.fd_limit()?;
         if matches!(target, DupTarget::Exact { number, distinct: true } if fd == number) {
@@ -378,7 +383,7 @@ impl BrokerProcess {
                         source.installed,
                     ));
                 }
-                if u64::from(number) >= limit {
+                if u64::from(number.0) >= limit {
                     return Err(BrokerError::UnknownObject);
                 }
                 match table.index(number) {
@@ -389,14 +394,14 @@ impl BrokerProcess {
                     Err(i) => (number, i, false),
                 }
             }
-            DupTarget::AtLeast(min) if u64::from(min) >= limit => {
+            DupTarget::AtLeast(min) if u64::from(min.0) >= limit => {
                 return Err(BrokerError::InvalidArgument);
             }
             DupTarget::AtLeast(_) | DupTarget::Lowest => {
                 let min = if let DupTarget::AtLeast(min) = target {
                     min
                 } else {
-                    0
+                    GuestFd(0)
                 };
                 let (i, number) = table.lowest(min, limit)?;
                 (number, i, false)
@@ -431,7 +436,7 @@ impl BrokerProcess {
     /// Closes one descriptor.
     // XXX: Typed shim views still borrow the handle, so closing it here retires readiness
     // under their blocked operations. Move those operations to the broker too.
-    pub fn close_fd(&self, number: u32) -> Result<u64> {
+    pub fn close_fd(&self, number: GuestFd) -> Result<u64> {
         let mut table = self.files.0.lock();
         let i = table.installed(number)?;
         let (handle, _) = table.slots.remove(i).file.ok_or(BrokerError::Internal)?;
@@ -447,8 +452,8 @@ impl BrokerProcess {
     /// Rolls back only the slots installed by the failed syscall.
     pub fn rollback_fds(
         &self,
-        first: u32,
-        second: Option<u32>,
+        first: GuestFd,
+        second: Option<GuestFd>,
         installed: u64,
     ) -> Result<(u64, bool, bool)> {
         if installed == 0 {
@@ -478,7 +483,7 @@ impl BrokerProcess {
     }
 
     /// Reads the close-on-exec flag, or sets it and returns its new value.
-    pub fn fd_cloexec(&self, fd: u32, set: Option<bool>) -> Result<bool> {
+    pub fn fd_cloexec(&self, fd: GuestFd, set: Option<bool>) -> Result<bool> {
         let mut table = self.files.0.lock();
         let i = table.installed(fd)?;
         let slot = &mut table.slots[i];
@@ -489,7 +494,7 @@ impl BrokerProcess {
     }
 
     /// Closes or marks a range. At exec commit only marked descriptors are closed.
-    pub fn sweep_fds(&self, first: u32, last: u32, mark: bool, exec: bool) -> Result<u64> {
+    pub fn sweep_fds(&self, first: GuestFd, last: GuestFd, mark: bool, exec: bool) -> Result<u64> {
         if first > last {
             return Err(BrokerError::InvalidArgument);
         }
@@ -535,7 +540,7 @@ impl BrokerProcess {
         drop(blocked);
     }
 
-    fn open_fd_locked(&self, table: &Table, fd: u32) -> Result<OpenFile> {
+    fn open_fd_locked(&self, table: &Table, fd: GuestFd) -> Result<OpenFile> {
         let (identity, _) = table.slots[table.installed(fd)?].file.unwrap();
         let references = self.core.references.read();
         let reference = references
@@ -550,13 +555,13 @@ impl BrokerProcess {
         })
     }
 
-    pub(crate) fn fd_file(&self, fd: u32) -> Result<Option<crate::fs::File>> {
+    pub(crate) fn fd_file(&self, fd: GuestFd) -> Result<Option<crate::fs::File>> {
         self.fd_file_with_rights(fd, None).map(|(file, _)| file)
     }
 
     pub(crate) fn fd_file_with_rights(
         &self,
-        fd: u32,
+        fd: GuestFd,
         expected: Option<ObjectHandle>,
     ) -> Result<(Option<crate::fs::File>, ObjectRights)> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
@@ -752,7 +757,7 @@ impl BrokerProcess {
     }
 
     /// Changes close-on-exec via ioctl, which refuses path-only descriptors.
-    pub fn fd_ioctl_cloexec(&self, fd: u32, cloexec: bool) -> Result<FdResponse> {
+    pub fn fd_ioctl_cloexec(&self, fd: GuestFd, cloexec: bool) -> Result<FdResponse> {
         let mut table = self.files.0.lock();
         let file = self.open_fd_locked(&table, fd)?;
         if object::get_status_flags(&file.object)?
@@ -774,7 +779,10 @@ impl BrokerProcess {
     }
 
     /// Captures the object in a descriptor slot before it can be closed or replaced.
-    pub(crate) fn fd_object(&self, fd: u32) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
+    pub(crate) fn fd_object(
+        &self,
+        fd: GuestFd,
+    ) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         Ok((file.object, file.rights))
     }
@@ -808,7 +816,7 @@ impl BrokerProcess {
     }
 
     /// Returns metadata for an open file or synthesized metadata for a pipe, eventfd or timerfd.
-    pub fn fd_stat(&self, fd: u32) -> Result<FdResponse> {
+    pub fn fd_stat(&self, fd: GuestFd) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         let object = file.object.read();
         if let ObjectEntry::File(fs_file) = &*object {
@@ -823,7 +831,10 @@ impl BrokerProcess {
         }
     }
 
-    pub(crate) fn fd_path(&self, fd: u32) -> Result<crate::fs::FileResult<alloc::string::String>> {
+    pub(crate) fn fd_path(
+        &self,
+        fd: GuestFd,
+    ) -> Result<crate::fs::FileResult<alloc::string::String>> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         let object = file.object.read();
         let label = match &*object {
@@ -841,7 +852,7 @@ impl BrokerProcess {
     /// Queries or changes the open file's status flags.
     pub fn fd_status(
         &self,
-        fd: u32,
+        fd: GuestFd,
         set: Option<(FileOpenFlags, FileOpenFlags)>,
     ) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
@@ -858,7 +869,7 @@ impl BrokerProcess {
     }
 
     /// Samples readiness for poll/select without subscribing to notifications.
-    pub fn fd_poll(&self, fd: u32) -> Result<FdResponse> {
+    pub fn fd_poll(&self, fd: GuestFd) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         let fs_file = match &*file.object.read() {
             ObjectEntry::File(fs_file) => Some(fs_file.clone()),
@@ -881,7 +892,7 @@ impl BrokerProcess {
     }
 
     /// Gets a timer schedule or replaces it and returns the previous one.
-    pub fn fd_timer(&self, fd: u32, setting: Option<TimerSetting>) -> Result<FdResponse> {
+    pub fn fd_timer(&self, fd: GuestFd, setting: Option<TimerSetting>) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         let mut object = file.object.write();
         let ObjectEntry::Timer(timer) = &mut *object else {

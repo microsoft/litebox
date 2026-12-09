@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use hashbrown::HashMap;
-use litebox_broker_protocol::{ProcessId, fs::FileError};
+use litebox_broker_protocol::{ProcessId, fd::GuestFd, fs::FileError};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
@@ -104,7 +104,7 @@ pub enum Symlink {
     /// A link in a process's directory.
     Process(Weak<BrokerProcess>, ProcessLink),
     /// A descriptor number in a process's fd table.
-    Fd(Weak<BrokerProcess>, u32),
+    Fd(Weak<BrokerProcess>, GuestFd),
 }
 
 /// Identity of a procfs directory, including the process's lifetime rather than just its PID.
@@ -174,9 +174,9 @@ fn parse_pid(name: &str) -> Option<ProcessId> {
     name.parse().ok().map(ProcessId)
 }
 
-fn parse_fd(name: &str) -> Option<u32> {
+fn parse_fd(name: &str) -> Option<GuestFd> {
     if name == "0" || name.starts_with(|c| matches!(c, '1'..='9')) {
-        name.parse().ok()
+        name.parse().ok().map(GuestFd)
     } else {
         None
     }
@@ -564,7 +564,7 @@ impl Backend for ProcFs {
                     .open_fds()
                     .into_iter()
                     .map(|(number, id)| DirEntry {
-                        name: number.to_string(),
+                        name: number.0.to_string(),
                         file_type: FileType::SymbolicLink,
                         ino_info: Some(fd_inode(inodes.fd_dir, id)),
                     })

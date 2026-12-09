@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 #[cfg(test)]
 use litebox_broker_protocol::ObjectHandle;
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::terminal::TerminalEvents;
 use litebox_broker_protocol::{ProcessGroupId, ProcessId, SessionId};
@@ -415,7 +416,7 @@ fn set_controlling_terminal(
 
 fn fd_terminal(
     process: &BrokerProcess,
-    fd: u32,
+    fd: GuestFd,
 ) -> Result<Option<(Arc<dyn TerminalEndpoint>, bool)>> {
     match process.fd_file(fd)? {
         Some(file) => file.terminal_access(),
@@ -426,7 +427,7 @@ fn fd_terminal(
 /// Acquires the terminal opened at `fd` for the calling session.
 pub fn fd_set_controlling_terminal(
     process: &BrokerProcess,
-    fd: u32,
+    fd: GuestFd,
 ) -> Result<ProcessGroupResult<()>> {
     let Some((terminal, readable)) = fd_terminal(process, fd)? else {
         return Ok(Err(ProcessGroupError::NotControllingTerminal));
@@ -585,7 +586,7 @@ fn get_foreground_group(
 /// Reads foreground group membership using the terminal descriptor at `fd`.
 pub fn fd_get_foreground_group(
     process: &BrokerProcess,
-    fd: u32,
+    fd: GuestFd,
 ) -> Result<ProcessGroupResult<ProcessGroupMembership>> {
     Ok(foreground_group(
         process,
@@ -650,7 +651,7 @@ fn set_foreground_group(
 /// Changes foreground group membership using the terminal descriptor at `fd`.
 pub fn fd_set_foreground_group(
     process: &BrokerProcess,
-    fd: u32,
+    fd: GuestFd,
     process_group: ProcessGroupId,
 ) -> Result<ProcessGroupResult<()>> {
     Ok(change_foreground_group(

@@ -846,6 +846,7 @@ mod tests {
 
     use alloc::string::ToString as _;
     use litebox::utils::TruncateExt as _;
+    use litebox_broker_protocol::fd::GuestFd;
     use litebox_common_linux::{
         AddressFamily, FcntlArg, MapFlags, OFlags, ProtFlags, ReceiveFlags, SendFlags, SockFlags,
         SockType, SocketOption, SocketOptionName, errno::Errno,
@@ -875,8 +876,8 @@ mod tests {
         )))
     }
 
-    fn close_socket(task: &TestTask, fd: u32) {
-        task.sys_close(i32::try_from(fd).unwrap())
+    fn close_socket(task: &TestTask, fd: GuestFd) {
+        task.sys_close(i32::try_from(fd.0).unwrap())
             .expect("close socket failed");
     }
 
@@ -889,8 +890,8 @@ mod tests {
         task.do_prlimit(
             litebox_common_linux::RlimitResource::NOFILE,
             Some(litebox_common_linux::Rlimit {
-                rlim_cur: fd as usize,
-                rlim_max: fd as usize,
+                rlim_cur: fd.0 as usize,
+                rlim_max: fd.0 as usize,
             }),
         )
         .unwrap();
@@ -931,11 +932,11 @@ mod tests {
 
     fn typed_socket(
         task: &TestTask,
-        fd: u32,
+        fd: GuestFd,
     ) -> crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform> {
         task.files
             .borrow()
-            .socket_from_raw(i32::try_from(fd).unwrap())
+            .socket_from_raw(i32::try_from(fd.0).unwrap())
             .unwrap()
     }
 
@@ -958,14 +959,14 @@ mod tests {
         optval
     }
 
-    fn epoll_add(task: &TestTask, epfd: i32, target_fd: u32, events: litebox::event::Events) {
-        let ev = litebox_common_linux::EpollEvent::new(events.bits(), u64::from(target_fd));
+    fn epoll_add(task: &TestTask, epfd: i32, target_fd: GuestFd, events: litebox::event::Events) {
+        let ev = litebox_common_linux::EpollEvent::new(events.bits(), u64::from(target_fd.0));
         let ev_ptr = (&raw const ev).cast::<litebox_common_linux::EpollEvent>();
         let ev_const = UserPtr::from_usize(ev_ptr as usize);
         task.sys_epoll_ctl(
             epfd,
             litebox_common_linux::EpollOp::EpollCtlAdd,
-            i32::try_from(target_fd).unwrap(),
+            i32::try_from(target_fd.0).unwrap(),
             ev_const,
         )
         .expect("epoll_ctl add server failed");
@@ -1122,7 +1123,7 @@ mod tests {
                     let n = epoll_wait(task, epfd, &mut events);
                     for ev in &events[..n] {
                         assert!(ev.events & litebox::event::Events::IN.bits() != 0);
-                        let fd = u32::try_from(ev.data).unwrap();
+                        let fd = GuestFd(u32::try_from(ev.data).unwrap());
                         assert_eq!(fd, raw_client_fd);
                     }
                 }
@@ -1156,7 +1157,7 @@ mod tests {
                         msg_hdr.msg_iovlen = iovec.len();
                         let msg_ptr = UserPtrMut::from_usize(&raw mut msg_hdr as usize);
                         let received = task
-                            .sys_recvmsg(i32::try_from(raw_client_fd).unwrap(), msg_ptr, flags)
+                            .sys_recvmsg(i32::try_from(raw_client_fd.0).unwrap(), msg_ptr, flags)
                             .expect("failed to recvmsg");
                         let received_buf = mapped_buf
                             .to_owned_slice::<crate::syscalls::tests::TestPlatform>(recv_buf.len())
@@ -1230,9 +1231,9 @@ mod tests {
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .expect("failed to create socket");
         let raw_socket_fd2 = task
-            .sys_dup(i32::try_from(raw_socket_fd).unwrap(), None, None)
+            .sys_dup(i32::try_from(raw_socket_fd.0).unwrap(), None, None)
             .unwrap();
-        let socket_fd2 = typed_socket(&task, raw_socket_fd2);
+        let socket_fd2 = typed_socket(&task, GuestFd(raw_socket_fd2));
 
         close_socket(&task, raw_socket_fd);
         let err = task
@@ -1280,7 +1281,7 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(100));
         task.sys_fcntl(
-            i32::try_from(raw_accepted).unwrap(),
+            i32::try_from(raw_accepted.0).unwrap(),
             FcntlArg::SETFL(OFlags::NONBLOCK),
         )
         .unwrap();
@@ -1410,7 +1411,7 @@ mod tests {
             assert_eq!(n, 1);
             for ev in &events[..n] {
                 assert!(ev.events & litebox::event::Events::IN.bits() != 0);
-                let fd = u32::try_from(ev.data).unwrap();
+                let fd = GuestFd(u32::try_from(ev.data).unwrap());
                 assert_eq!(fd, raw_server_fd);
             }
         }
@@ -1424,7 +1425,7 @@ mod tests {
             "recvfrom" => {
                 let mut addrlen = core::mem::size_of::<CSockInetAddr>();
                 task.sys_recvfrom(
-                    i32::try_from(raw_server_fd).unwrap(),
+                    i32::try_from(raw_server_fd.0).unwrap(),
                     UserPtrMut::from_usize(recv_buf.as_mut_ptr() as usize),
                     recv_len,
                     recv_flags,
@@ -1445,7 +1446,7 @@ mod tests {
                 msg_hdr.msg_namelen = source_addr.len().trunc();
                 let msg_ptr = UserPtrMut::from_usize(&raw mut msg_hdr as usize);
                 let n = task
-                    .sys_recvmsg(i32::try_from(raw_server_fd).unwrap(), msg_ptr, recv_flags)
+                    .sys_recvmsg(i32::try_from(raw_server_fd.0).unwrap(), msg_ptr, recv_flags)
                     .expect("recvmsg failed");
                 if test_trunc {
                     let flags = msg_hdr.msg_flags;
@@ -1600,9 +1601,9 @@ mod tests {
             )
             .unwrap();
         let socket_fd2 = task
-            .sys_dup(i32::try_from(socket_fd).unwrap(), None, None)
+            .sys_dup(i32::try_from(socket_fd.0).unwrap(), None, None)
             .unwrap();
         close_socket(&task, socket_fd);
-        close_socket(&task, socket_fd2);
+        close_socket(&task, GuestFd(socket_fd2));
     }
 }

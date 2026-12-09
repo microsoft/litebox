@@ -16,7 +16,7 @@ use litebox_platform::time::TimeProvider;
 
 use super::file::{AnyTypedFd, linux_status_flags, status_flags_change};
 use crate::{GlobalState, ShimPlatform, Task, UserPtrMut};
-use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdResponse};
+use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdResponse, GuestFd};
 use litebox_broker_protocol::process::OpenProcessHandleRequest;
 
 pub(crate) type PidfdFd<Platform> = PidFile<Platform>;
@@ -91,7 +91,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Errno::EAGAIN,
             )?
             .0
-            .number)
+            .number
+            .0)
     }
 
     /// Installs CLONE_PIDFD in the parent after the child table is copied.
@@ -99,7 +100,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         &self,
         child: &PendingChild,
         dest: UserPtrMut<i32>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<GuestFd, Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
         let response = self.fd_request(FdOperation::Create {
@@ -119,7 +120,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .unwrap_or(Errno::EIO));
         };
         if dest
-            .write_at_offset::<Platform>(0, first.number.cast_signed())
+            .write_at_offset::<Platform>(0, first.number.0.cast_signed())
             .is_none()
         {
             self.rollback_fds(&mutation, first.number, None, revision);

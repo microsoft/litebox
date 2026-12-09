@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use litebox_broker_core::{BrokerError, CallerCredential};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
+    FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerRequest, BrokerResult};
@@ -84,7 +84,7 @@ fn descriptor_tables_copy_and_commit_exec() {
     else {
         panic!("pipe not installed")
     };
-    assert_eq!((read.number, write.number), (0, 1));
+    assert_eq!((read.number, write.number), (GuestFd(0), GuestFd(1)));
     assert_eq!(
         parent.close_object_reference(write.handle),
         Err(BrokerError::UnknownObject)
@@ -94,12 +94,15 @@ fn descriptor_tables_copy_and_commit_exec() {
             None,
             FdOperation::Duplicate {
                 fd: write.number,
-                target: DupTarget::AtLeast(1000),
+                target: DupTarget::AtLeast(GuestFd(1000)),
                 cloexec: true,
             }
         ),
         Ok(FdResponse::Installed {
-            first: FdInfo { number: 1000, .. },
+            first: FdInfo {
+                number: GuestFd(1000),
+                ..
+            },
             ..
         })
     ));
@@ -121,26 +124,26 @@ fn descriptor_tables_copy_and_commit_exec() {
     assert_ne!(child_write.handle, write.handle);
     assert_eq!(
         (child_dup.number, child_dup.handle),
-        (1000, child_write.handle)
+        (GuestFd(1000), child_write.handle)
     );
     assert!(parent.check_readiness(child_write.handle).is_ok());
     assert_eq!(
-        request(Some(child), FdOperation::GetCloexec(1000)),
+        request(Some(child), FdOperation::GetCloexec(GuestFd(1000))),
         Ok(FdResponse::Cloexec(true))
     );
     assert!(matches!(
         request(
             Some(child),
             FdOperation::CloseRange {
-                first: 1,
-                last: 1,
+                first: GuestFd(1),
+                last: GuestFd(1),
                 cloexec: true
             }
         ),
         Ok(FdResponse::Changed(_))
     ));
     assert_eq!(
-        request(None, FdOperation::GetCloexec(1)),
+        request(None, FdOperation::GetCloexec(GuestFd(1))),
         Ok(FdResponse::Cloexec(false))
     );
     assert!(matches!(
@@ -152,7 +155,7 @@ fn descriptor_tables_copy_and_commit_exec() {
         Err(BrokerError::UnknownObject)
     );
     let child = parent.take_child_process(child).unwrap();
-    let child_read = child.fd_info(0).unwrap().handle;
+    let child_read = child.fd_info(GuestFd(0)).unwrap().handle;
     assert_eq!(
         parent.check_readiness(child_read),
         Err(BrokerError::UnknownObject)
@@ -169,7 +172,7 @@ fn descriptor_tables_copy_and_commit_exec() {
         request(
             None,
             FdOperation::Duplicate {
-                fd: 1000,
+                fd: GuestFd(1000),
                 target: DupTarget::Exact {
                     number: write.number,
                     distinct: true
@@ -197,7 +200,7 @@ fn descriptor_tables_copy_and_commit_exec() {
         })
     ));
     request(None, FdOperation::Close(write.number)).unwrap();
-    request(None, FdOperation::Close(1000)).unwrap();
+    request(None, FdOperation::Close(GuestFd(1000))).unwrap();
     assert!(
         parent
             .check_readiness(read.handle)
@@ -359,7 +362,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
 
 pub(super) fn read_request(request_id: u64, slot_index: u32) -> BrokerRequest {
     let file = FdIoTarget::Number {
-        fd: u32::MAX,
+        fd: GuestFd(u32::MAX),
         handle: ObjectHandle(u64::MAX),
     };
     BrokerRequest {

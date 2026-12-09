@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
     DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -180,7 +180,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn fd_directory(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         buffer: SharedBufferSequence,
         budget: DirectoryRecordBudget,
     ) -> Result<DirectoryReadResult, Channel::Error> {

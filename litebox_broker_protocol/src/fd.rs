@@ -4,6 +4,7 @@
 //! Linux guest descriptor-table operations. Other object clients use handles directly.
 
 use core::net::SocketAddrV4;
+use core::num::TryFromIntError;
 
 use crate::fs::{
     DirectoryRecordBudget, FileError, FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence,
@@ -23,6 +24,22 @@ use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
 use alloc::vec::Vec;
+
+/// Guest file descriptor number in a process's descriptor table.
+///
+/// The broker core owns allocation and validity rules; the protocol preserves
+/// the numeric value without applying semantic checks.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GuestFd(pub u32);
+
+impl TryFrom<i32> for GuestFd {
+    type Error = TryFromIntError;
+
+    fn try_from(fd: i32) -> Result<Self, Self::Error> {
+        u32::try_from(fd).map(Self)
+    }
+}
 
 wire_enum! {
     /// Type information needed to build a shim-side view of a broker object.
@@ -45,7 +62,7 @@ wire_struct! {
     /// One installed descriptor and its (non-owning) handle for object operations.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FdInfo {
-        pub number: u32,
+        pub number: GuestFd,
         pub handle: ObjectHandle,
         pub kind: FdKind,
     }
@@ -92,8 +109,8 @@ wire_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DupTarget {
         Lowest,
-        AtLeast(u32),
-        Exact { number: u32, distinct: bool },
+        AtLeast(GuestFd),
+        Exact { number: GuestFd, distinct: bool },
     }
 }
 
@@ -124,11 +141,11 @@ wire_enum! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdIoTarget {
         /// Start I/O only if this descriptor number still refers to the expected open file.
-        Number { fd: u32, handle: ObjectHandle },
+        Number { fd: GuestFd, handle: ObjectHandle },
         /// Resume I/O using the ID from `FdResponse::WouldBlock` or `FdResponse::Continue`.
         Retry(u64),
         /// File I/O at an explicit position, without advancing the cursor.
-        Positioned { fd: u32, handle: ObjectHandle, offset: u64 },
+        Positioned { fd: GuestFd, handle: ObjectHandle, offset: u64 },
     }
 }
 
@@ -153,12 +170,12 @@ wire_enum! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FdOperation {
         Create { object: FdCreate, cloexec: bool },
-        Close(u32),
-        Rollback { first: u32, second: Option<u32>, installed: u64 },
-        CloseRange { first: u32, last: u32, cloexec: bool },
-        Duplicate { fd: u32, target: DupTarget, cloexec: bool },
-        GetCloexec(u32),
-        SetCloexec { fd: u32, cloexec: bool },
+        Close(GuestFd),
+        Rollback { first: GuestFd, second: Option<GuestFd>, installed: u64 },
+        CloseRange { first: GuestFd, last: GuestFd, cloexec: bool },
+        Duplicate { fd: GuestFd, target: DupTarget, cloexec: bool },
+        GetCloexec(GuestFd),
+        SetCloexec { fd: GuestFd, cloexec: bool },
         List(SharedBufferSequence),
         Exec(Option<SharedBufferSequence>),
         /// Counter reads return one native-endian u64. Eventfd writes contain one native-endian
@@ -169,15 +186,15 @@ wire_enum! {
         /// On a file read, `more` means a previous window already succeeded; do not wait.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
         CancelIo(u64),
-        Stat(u32),
-        GetStatus(u32),
-        SetStatus { fd: u32, mask: FileOpenFlags, flags: FileOpenFlags },
-        TimerGet(u32),
-        TimerSet { fd: u32, setting: TimerSetting },
-        Poll(u32),
-        File { fd: u32, operation: FdFileOperation },
+        Stat(GuestFd),
+        GetStatus(GuestFd),
+        SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
+        TimerGet(GuestFd),
+        TimerSet { fd: GuestFd, setting: TimerSetting },
+        Poll(GuestFd),
+        File { fd: GuestFd, operation: FdFileOperation },
         Terminal { file: FdIoTarget, operation: TerminalOperation },
-        SetIoctlCloexec { fd: u32, cloexec: bool },
+        SetIoctlCloexec { fd: GuestFd, cloexec: bool },
     }
 }
 

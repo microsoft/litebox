@@ -6,7 +6,7 @@
 use core::time::Duration;
 
 use litebox_broker_protocol::{
-    fd::{FdCreate, FdOperation, FdResponse},
+    fd::{FdCreate, FdOperation, FdResponse, GuestFd},
     fs::FileOpenFlags,
     timer::{CreateTimerRequest, TimerClock, TimerSetting, TimerSpec},
 };
@@ -45,7 +45,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Errno::ENOMEM,
             )?
             .0
-            .number)
+            .number
+            .0)
     }
 
     /// Handle syscall `timerfd_settime`.
@@ -63,7 +64,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if flags.intersects(TfdTimerFlags::ABSTIME.complement()) {
             return Err(Errno::EINVAL);
         }
-        let fd = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         let interval_ns = saturating_nanos(Duration::try_from(new_value.it_interval)?);
         let value = Duration::try_from(new_value.it_value)?;
         let setting = if flags.contains(TfdTimerFlags::ABSTIME) && !value.is_zero() {
@@ -101,7 +102,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         curr_value: UserPtrMut<Itimerspec>,
     ) -> Result<(), Errno> {
-        let fd = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         let FdResponse::Timer(current) = self.fd_request(FdOperation::TimerGet(fd))? else {
             return Err(Errno::EIO);
         };

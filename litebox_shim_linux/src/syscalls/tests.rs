@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::fs::{FileMode as Mode, FileSeekWhence as SeekWhence};
 use litebox_common_linux::{
     AtFlags, EfdFlags, EpollCreateFlags, FcntlArg, FileDescriptorFlags, IoctlArg, OFlags,
@@ -292,14 +293,14 @@ fn test_fcntl() {
     let (read_fd, write_fd) = task
         .do_pipe2(OFlags::CLOEXEC | OFlags::NONBLOCK, |_, _| Ok(()))
         .expect("Failed to create pipe");
-    let read_fd = i32::try_from(read_fd).unwrap();
+    let read_fd = i32::try_from(read_fd.0).unwrap();
     check(read_fd, OFlags::RDONLY | OFlags::NONBLOCK, OFlags::RDONLY);
-    let write_fd = i32::try_from(write_fd).unwrap();
+    let write_fd = i32::try_from(write_fd.0).unwrap();
     check(write_fd, OFlags::WRONLY | OFlags::NONBLOCK, OFlags::WRONLY);
 
     // `FIONBIO` changes the status flags `F_GETFL` reports.
     let (read_fd, _write_fd) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
-    let read_fd = i32::try_from(read_fd).unwrap();
+    let read_fd = i32::try_from(read_fd.0).unwrap();
     for (enable, flags) in [(1i32, OFlags::NONBLOCK), (0, OFlags::empty())] {
         let arg = IoctlArg::FIONBIO(UserPtr::from_usize(&raw const enable as usize));
         assert_eq!(task.sys_ioctl(read_fd, arg), Ok(0));
@@ -417,9 +418,12 @@ fn test_flock_errors() {
     task.sys_unlinkat(0, path, AtFlags::empty()).unwrap();
 
     let (read, write) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
-    assert_eq!(task.sys_flock(i32::try_from(read).unwrap(), 2 | 4), Ok(()));
-    task.sys_close(i32::try_from(read).unwrap()).unwrap();
-    task.sys_close(i32::try_from(write).unwrap()).unwrap();
+    assert_eq!(
+        task.sys_flock(i32::try_from(read.0).unwrap(), 2 | 4),
+        Ok(())
+    );
+    task.sys_close(i32::try_from(read.0).unwrap()).unwrap();
+    task.sys_close(i32::try_from(write.0).unwrap()).unwrap();
 }
 
 #[test]
@@ -1164,7 +1168,7 @@ fn exec_commit_sweeps_cloexec_and_keeps_sparse_descriptors() {
     let high = 1000;
     assert_eq!(task.sys_dup(1, Some(high), None), Ok(high.cast_unsigned()));
     task.commit_exec_fds().unwrap();
-    for fd in [read_fd, write_fd, pidfd] {
+    for fd in [read_fd.0, write_fd.0, pidfd] {
         assert_eq!(
             task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD),
             Err(Errno::EBADF)
@@ -1189,32 +1193,35 @@ fn proc_self_fd_names_open_descriptions() {
         task.sys_readlinkat(litebox_common_linux::AT_FDCWD, path, &mut buffer)
             .map(|length| std::string::String::from_utf8(buffer[..length].to_vec()).unwrap())
     };
-    let link = |fd: u32| readlink(&std::format!("/proc/self/fd/{fd}"));
-    let stat = |fd: u32| task.sys_stat(&std::format!("/proc/self/fd/{fd}"));
-    let fstat = |fd: u32| task.sys_fstat(i32::try_from(fd).unwrap());
+    let link = |fd: GuestFd| readlink(&std::format!("/proc/self/fd/{}", fd.0));
+    let stat = |fd: GuestFd| task.sys_stat(&std::format!("/proc/self/fd/{}", fd.0));
+    let fstat = |fd: GuestFd| task.sys_fstat(i32::try_from(fd.0).unwrap());
 
     create_directory(&task, "/proc_self_fd");
     create_file(&task, "/proc_self_fd/file", b"");
-    let file = task
-        .sys_open(
+    let file = GuestFd(
+        task.sys_open(
             "/proc_self_fd/../proc_self_fd/./file",
             OFlags::RDONLY,
             Mode::empty(),
         )
-        .unwrap();
+        .unwrap(),
+    );
     assert_eq!(link(file).as_deref(), Ok("/proc_self_fd/file"));
     assert_eq!(stat(file), fstat(file));
-    let tty = task
-        .sys_open("/dev/tty", OFlags::RDWR, Mode::empty())
-        .unwrap();
+    let tty = GuestFd(
+        task.sys_open("/dev/tty", OFlags::RDWR, Mode::empty())
+            .unwrap(),
+    );
     assert_eq!(link(tty).as_deref(), Ok("/dev/tty"));
 
     let (read_end, write_end) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
-    let eventfd = task.sys_eventfd2(0, EfdFlags::empty()).unwrap();
-    let epoll = task.sys_epoll_create(EpollCreateFlags::empty()).unwrap();
-    let pidfd = task
-        .sys_pidfd_open(task.sys_getpid(), PidfdFlags::empty())
-        .unwrap();
+    let eventfd = GuestFd(task.sys_eventfd2(0, EfdFlags::empty()).unwrap());
+    let epoll = GuestFd(task.sys_epoll_create(EpollCreateFlags::empty()).unwrap());
+    let pidfd = GuestFd(
+        task.sys_pidfd_open(task.sys_getpid(), PidfdFlags::empty())
+            .unwrap(),
+    );
     for (fd, expected) in [
         (read_end, "pipe:[0]"),
         (write_end, "pipe:[0]"),
@@ -1227,16 +1234,16 @@ fn proc_self_fd_names_open_descriptions() {
     }
 
     // Links follow what each descriptor refers to, including the standard streams.
-    task.sys_dup(i32::try_from(read_end).unwrap(), Some(0), None)
+    task.sys_dup(i32::try_from(read_end.0).unwrap(), Some(0), None)
         .unwrap();
-    assert_eq!(link(0).as_deref(), Ok("pipe:[0]"));
-    assert_eq!(stat(0), fstat(0));
-    task.sys_dup(i32::try_from(file).unwrap(), Some(1), None)
+    assert_eq!(link(GuestFd(0)).as_deref(), Ok("pipe:[0]"));
+    assert_eq!(stat(GuestFd(0)), fstat(GuestFd(0)));
+    task.sys_dup(i32::try_from(file.0).unwrap(), Some(1), None)
         .unwrap();
-    assert_eq!(link(1).as_deref(), Ok("/proc_self_fd/file"));
+    assert_eq!(link(GuestFd(1)).as_deref(), Ok("/proc_self_fd/file"));
 
     // Only open descriptors have links.
-    task.sys_close(i32::try_from(file).unwrap()).unwrap();
+    task.sys_close(i32::try_from(file.0).unwrap()).unwrap();
     assert_eq!(link(file), Err(Errno::ENOENT));
     assert_eq!(stat(file), Err(Errno::ENOENT));
     assert_eq!(readlink("/proc/self/fd/+1"), Err(Errno::ENOENT));

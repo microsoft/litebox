@@ -20,7 +20,7 @@ use litebox::{
 use litebox_broker_protocol::ProcessGroupId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse,
+    DupTarget, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
@@ -283,7 +283,7 @@ enum FsPath {
 }
 
 struct LookupPath {
-    dir: Option<u32>,
+    dir: Option<GuestFd>,
     path: String,
 }
 
@@ -385,7 +385,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn lookup_relative(fd: i32, path: String) -> LookupPath {
         LookupPath {
-            dir: u32::try_from(fd).ok(),
+            dir: GuestFd::try_from(fd).ok(),
             path,
         }
     }
@@ -533,7 +533,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(OFlags::CLOEXEC),
             )
             .map_err(|error| fd_errno(error, Errno::ENOBUFS))??;
-        Ok(self.cache_installed(&mutation, response)?.0.number)
+        Ok(self.cache_installed(&mutation, response)?.0.number.0)
     }
 
     /// Handle path-based `symlink` and `symlinkat`.
@@ -826,7 +826,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn fd_file_operation(&self, fd: i32, operation: FdFileOperation) -> Result<FdResponse, Errno> {
         self.fd_request(FdOperation::File {
-            fd: u32::try_from(fd).map_err(|_| Errno::EBADF)?,
+            fd: GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
             operation,
         })
     }
@@ -1472,8 +1472,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .map_err(mount_errno)
     }
 
-    pub(crate) fn do_close(&self, raw_fd: usize) -> Result<(), Errno> {
-        let number = u32::try_from(raw_fd).map_err(|_| Errno::EBADF)?;
+    pub(crate) fn do_close(&self, number: GuestFd) -> Result<(), Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
         let FdResponse::Changed(revision) = self.fd_request(FdOperation::Close(number))? else {
@@ -1485,9 +1484,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `close`
     pub(crate) fn sys_close(&self, fd: i32) -> Result<(), Errno> {
-        let raw_fd = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         // Like Linux, an interrupted close does not restart: the descriptor is already gone.
-        self.do_close(raw_fd).map_err(Errno::without_restart)
+        self.do_close(fd).map_err(Errno::without_restart)
     }
 
     /// Handle syscall `close_range`.
@@ -1510,6 +1509,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
         let cloexec = flags.contains(CloseRangeFlags::CLOEXEC);
+        let (first, last) = (GuestFd(first), GuestFd(last));
         let FdResponse::Changed(revision) = self.fd_request(FdOperation::CloseRange {
             first,
             last,
@@ -1825,7 +1825,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })
     }
 
-    pub(crate) fn broker_stat(&self, fd: u32) -> Result<FileStatus, Errno> {
+    pub(crate) fn broker_stat(&self, fd: GuestFd) -> Result<FileStatus, Errno> {
         match self.fd_request(FdOperation::Stat(fd))? {
             FdResponse::Stat(status) => Ok(status),
             FdResponse::FileFailed(error) => Err(FileStatusError::from(error).into()),
@@ -2017,7 +2017,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn sys_fcntl(&self, fd: i32, arg: FcntlArg) -> Result<u32, Errno> {
-        let number = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let number = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         match arg {
             FcntlArg::GETFD => {
                 // XXX: Cache close-on-exec in the fd cache so F_GETFD needs no broker call.
@@ -2031,7 +2031,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return self.set_cloexec(number, flags.contains(FileDescriptorFlags::FD_CLOEXEC));
             }
             FcntlArg::DUPFD { cloexec, min_fd } => {
-                return self.duplicate_fd(number, DupTarget::AtLeast(min_fd), cloexec);
+                return self
+                    .duplicate_fd(number, DupTarget::AtLeast(GuestFd(min_fd)), cloexec)
+                    .map(|fd| fd.0);
             }
             _ => {}
         }
@@ -2146,7 +2148,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    fn set_broker_status(&self, fd: u32, mask: OFlags, flags: OFlags) -> Result<u32, Errno> {
+    fn set_broker_status(&self, fd: GuestFd, mask: OFlags, flags: OFlags) -> Result<u32, Errno> {
         let (mask, flags) = status_flags_change(mask, flags);
         match self.fd_request(FdOperation::SetStatus { fd, mask, flags })? {
             FdResponse::Done => Ok(0),
@@ -2280,7 +2282,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_pipe2(&self, pipefd: UserPtrMut<u32>, flags: OFlags) -> Result<(), Errno> {
         self.do_pipe2(flags, |read_fd, write_fd| {
             pipefd
-                .write_slice_at_offset::<Platform>(0, &[read_fd, write_fd])
+                .write_slice_at_offset::<Platform>(0, &[read_fd.0, write_fd.0])
                 .ok_or(Errno::EFAULT)
         })?;
         Ok(())
@@ -2291,8 +2293,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn do_pipe2(
         &self,
         flags: OFlags,
-        publish: impl FnOnce(u32, u32) -> Result<(), Errno>,
-    ) -> Result<(u32, u32), Errno> {
+        publish: impl FnOnce(GuestFd, GuestFd) -> Result<(), Errno>,
+    ) -> Result<(GuestFd, GuestFd), Errno> {
         if flags.intersects(!(OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::DIRECT)) {
             return Err(Errno::EINVAL);
         }
@@ -2332,7 +2334,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(self
             .create_fds(object, flags.contains(EfdFlags::CLOEXEC), Errno::ENOMEM)?
             .0
-            .number)
+            .number
+            .0)
     }
 
     fn fd_terminal_control(
@@ -2510,7 +2513,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Ok(0)
             }
             IoctlArg::FIOCLEX => {
-                let fd = u32::try_from(fd).map_err(|_| Errno::EBADF)?;
+                let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
                 match self.fd_request(FdOperation::SetIoctlCloexec { fd, cloexec: true })? {
                     FdResponse::Done => Ok(0),
                     FdResponse::FileFailed(FileError::PathOnly) => Err(Errno::EBADF),
@@ -2582,7 +2585,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             flags.contains(EpollCreateFlags::EPOLL_CLOEXEC),
             Errno::ENOMEM,
         )
-        .map(|(fd, _, _)| fd.number)
+        .map(|(fd, _, _)| fd.number.0)
     }
 
     /// Handle syscall `epoll_ctl`
@@ -2593,10 +2596,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         event: UserPtr<litebox_common_linux::EpollEvent>,
     ) -> Result<(), Errno> {
-        let Ok(epfd) = u32::try_from(epfd) else {
+        let Ok(epfd) = GuestFd::try_from(epfd) else {
             return Err(Errno::EBADF);
         };
-        let Ok(fd) = u32::try_from(fd) else {
+        let Ok(fd) = GuestFd::try_from(fd) else {
             return Err(Errno::EBADF);
         };
         if epfd == fd {
@@ -2645,7 +2648,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         maxevents: u32,
         timeout: i32,
     ) -> Result<usize, Errno> {
-        let Ok(epfd) = u32::try_from(epfd) else {
+        let Ok(epfd) = GuestFd::try_from(epfd) else {
             return Err(Errno::EBADF);
         };
         let maxevents = maxevents as usize;
@@ -2755,7 +2758,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let events = litebox::event::Events::from_bits_truncate(
                 fd.events.reinterpret_as_unsigned().into(),
             );
-            set.add_fd(fd.fd, events);
+            set.add_fd(GuestFd::try_from(fd.fd).ok(), events);
         }
         let files = self.files.borrow().clone();
 
@@ -2845,7 +2848,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if i as usize >= file_table_len {
                     return Err(Errno::EBADF);
                 }
-                set.add_fd(i.reinterpret_as_signed(), events);
+                set.add_fd(Some(GuestFd(i)), events);
             }
         }
 
@@ -2865,13 +2868,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             |fds: Option<&mut bitvec::vec::BitVec>, target_events: Events| -> Result<(), Errno> {
                 if let Some(fds) = fds {
                     fds.fill(false);
-                    for (i, revents) in set.revents_with_fds() {
+                    for (fd, revents) in set.revents_with_fds() {
                         if revents.contains(Events::NVAL) {
                             return Err(Errno::EBADF);
                         }
-                        if revents.intersects(target_events) {
-                            // no negative fds added to the set
-                            fds.set(i.reinterpret_as_unsigned() as usize, true);
+                        if let Some(fd) = fd
+                            && revents.intersects(target_events)
+                        {
+                            fds.set(fd.0 as usize, true);
                             ready_count += 1;
                         }
                     }
@@ -2963,7 +2967,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     // XXX: Not atomic for other threads: the broker closes the replaced handle before this
     // cache update, so a concurrent lookup can see a closed handle and fail with EBADF.
     // Resolving fds in the broker for each operation fixes this.
-    fn duplicate_fd(&self, fd: u32, target: DupTarget, cloexec: bool) -> Result<u32, Errno> {
+    fn duplicate_fd(
+        &self,
+        fd: GuestFd,
+        target: DupTarget,
+        cloexec: bool,
+    ) -> Result<GuestFd, Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
         let response = self.fd_request(FdOperation::Duplicate {
@@ -2974,7 +2983,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(self.cache_installed(&mutation, response)?.0.number)
     }
 
-    fn set_cloexec(&self, fd: u32, cloexec: bool) -> Result<u32, Errno> {
+    fn set_cloexec(&self, fd: GuestFd, cloexec: bool) -> Result<u32, Errno> {
         match self.fd_request(FdOperation::SetCloexec { fd, cloexec })? {
             FdResponse::Cloexec(_) => Ok(0),
             _ => Err(Errno::EIO),
@@ -2997,11 +3006,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         {
             return Err(Errno::EINVAL);
         }
-        let oldfd = u32::try_from(oldfd).map_err(|_| Errno::EBADF)?;
+        let oldfd = GuestFd::try_from(oldfd).map_err(|_| Errno::EBADF)?;
         let target = match newfd {
             None => DupTarget::Lowest,
             Some(number) => DupTarget::Exact {
-                number: u32::try_from(number).map_err(|_| Errno::EBADF)?,
+                number: GuestFd::try_from(number).map_err(|_| Errno::EBADF)?,
                 distinct: flags.is_some(),
             },
         };
@@ -3010,6 +3019,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             target,
             flags.is_some_and(|flags| flags.contains(OFlags::CLOEXEC)),
         )
+        .map(|fd| fd.0)
     }
 }
 
@@ -3547,7 +3557,7 @@ mod tests {
         assert_eq!(task.sys_fchdir(file), Err(Errno::ENOTDIR));
         let (pipe, _) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
         assert_eq!(
-            task.sys_fchdir(i32::try_from(pipe).unwrap()),
+            task.sys_fchdir(i32::try_from(pipe.0).unwrap()),
             Err(Errno::ENOTDIR)
         );
         task.sys_close(child).unwrap();
@@ -3732,7 +3742,7 @@ mod tests {
         )
         .unwrap();
         let (pipe, _) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
-        let pipe = i32::try_from(pipe).unwrap();
+        let pipe = i32::try_from(pipe.0).unwrap();
         for (dirfd, errno) in [
             (file, Errno::ENOTDIR),
             (pipe, Errno::ENOTDIR),
