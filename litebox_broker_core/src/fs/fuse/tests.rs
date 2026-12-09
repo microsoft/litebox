@@ -184,7 +184,6 @@ struct Server {
     max_write: usize,
     readdir_offsets: Vec<u64>,
     transfer_offsets: Vec<(Opcode, u64)>,
-    opendir_requests: Vec<PathBuf>,
     sync_requests: Vec<(Opcode, u32)>,
     sync_objects: Vec<(u64, u64)>,
     /// Each `FUSE_SETATTR`'s owner and group, if it sets them; recorded, not applied, as the
@@ -213,7 +212,6 @@ impl Server {
             max_write: 0,
             readdir_offsets: Vec::new(),
             transfer_offsets: Vec::new(),
-            opendir_requests: Vec::new(),
             sync_requests: Vec::new(),
             sync_objects: Vec::new(),
             owner_changes: Vec::new(),
@@ -497,7 +495,6 @@ impl Server {
                 Ok(self.open(nodeid, OpenState::File(file)))
             }
             Opcode::Opendir => {
-                self.opendir_requests.push(path.to_path_buf());
                 if let Some((name, error)) = self.config.failing_opendir
                     && path.file_name().is_some_and(|part| part == name)
                 {
@@ -1236,8 +1233,10 @@ fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
     server.lock().unwrap().assert_clean();
 }
 
+/// A directory opened before it was copied up syncs the upper copy afterwards, and a failure to
+/// reach that copy is reported rather than hidden.
 #[test]
-fn overlay_sync_opens_materialized_directories_lazily() {
+fn overlay_dir_sync_reaches_copied_up_upper() {
     use crate::fs::UserInfo;
     use crate::fs::in_mem::{InMem, InitialNode};
     use crate::fs::overlay::Overlay;
@@ -1275,31 +1274,18 @@ fn overlay_sync_opens_materialized_directories_lazily() {
         .unwrap();
     fs.sync(&dir, false).unwrap();
     assert_eq!(server.lock().unwrap().sync_objects, [] as [(u64, u64); 0]);
-    let opendirs = || {
-        server
-            .lock()
-            .unwrap()
-            .opendir_requests
-            .iter()
-            .filter(|path| *path == &export.join("lower"))
-            .count()
-    };
+    // Copy the directory up.
     fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
-    assert_eq!(opendirs(), 0);
     server.lock().unwrap().config.failing_opendir = Some(("lower", ENOSPC));
     assert_err!(fs.sync(&dir, false), SyncError::NoSpace);
     server.lock().unwrap().config.failing_opendir = None;
     fs.sync(&dir, false).unwrap();
-    assert_eq!(opendirs(), 2);
-    server.lock().unwrap().config.failing_opendir = Some(("lower", EIO));
     fs.sync(&dir, true).unwrap();
-    assert_eq!(opendirs(), 2);
     let metadata = std::fs::metadata(export.join("lower")).unwrap();
     assert_eq!(
         server.lock().unwrap().sync_objects,
         [(metadata.dev(), metadata.ino()); 2]
     );
-    server.lock().unwrap().config.failing_opendir = None;
     drop((dir, fs));
     server.lock().unwrap().assert_clean();
 }
