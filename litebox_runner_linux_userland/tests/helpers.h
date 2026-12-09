@@ -97,11 +97,11 @@ static inline socklen_t test_socket_address(struct sockaddr_un *address, const c
                        (abstract ? 0 : 1));
 }
 
-// The signal `__builtin_trap` raises (`ud2` on x86-64, `brk` on AArch64), left undefined elsewhere
-// so that only the tests that use it fail to build there.
+// The signal `__builtin_trap` raises (`ud2` on x86-64, `brk` on AArch64, `ebreak` on RISC-V), left
+// undefined elsewhere so that only the tests that use it fail to build there.
 #if defined(__x86_64__)
 #define TRAP_SIGNAL SIGILL
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
 #define TRAP_SIGNAL SIGTRAP
 #endif
 

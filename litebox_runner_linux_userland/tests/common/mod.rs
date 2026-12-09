@@ -14,6 +14,8 @@ pub(crate) mod runner;
 const MULTIARCH: &str = "x86_64-linux-gnu";
 #[cfg(target_arch = "aarch64")]
 const MULTIARCH: &str = "aarch64-linux-gnu";
+#[cfg(target_arch = "riscv64")]
+const MULTIARCH: &str = "riscv64-linux-gnu";
 
 /// Returns the SVE vector length LiteBox offers guests on this host, if any:
 /// the host's, if its live `sve_context` fits a signal frame's `__reserved`
@@ -81,9 +83,12 @@ pub fn find_dependencies(prog: &str) -> Vec<String> {
         }
     }
 
-    // libgcc_s.so.1 is not always a direct link-time dependency (ldd won't list it), but
-    // glibc's pthread_cancel needs it at runtime for forced stack unwinding. Without it the
-    // we get SIGABRTs.
+    // libgcc_s.so.1 is not always a direct link-time dependency (ldd won't list it), but a
+    // dynamically linked glibc's pthread_cancel loads it at runtime for forced stack unwinding.
+    // Without it we get SIGABRTs. A static glibc has its unwinder built in.
+    if paths.is_empty() {
+        return paths;
+    }
     let libgcc_s = std::process::Command::new("gcc")
         .arg("-print-file-name=libgcc_s.so.1")
         .output()
@@ -160,11 +165,11 @@ pub fn compile(src_path: &str, unique_name: &str, exec_or_lib: bool, nolibc: boo
     if nolibc {
         flags.push("-nostdlib");
     }
-    // Select the x86 ABI explicitly; AArch64 gcc rejects both x86 flags.
+    // Select the x86 ABI explicitly; AArch64 and RISC-V gcc reject both x86 flags.
     match std::env::consts::ARCH {
         "x86_64" => flags.push("-m64"),
         "x86" => flags.push("-m32"),
-        "aarch64" => (),
+        "aarch64" | "riscv64" => (),
         arch => unimplemented!("no gcc ABI flag known for {arch}"),
     }
 
@@ -308,7 +313,15 @@ pub fn rewrite_with_cache(input_path: &Path, output_path: &Path, extra_args: &[&
         .collect();
     input_paths.extend(rewriter_paths);
 
-    let mut args = vec!["run", "-p", "litebox_syscall_rewriter", "--"];
+    // `LITEBOX_SYSCALL_REWRITER` names a prebuilt rewriter for test environments without a Rust
+    // toolchain, such as the RISC-V VM of `dev_tools/run_riscv64_vm_tests.sh`.
+    let (program, mut args) = match std::env::var("LITEBOX_SYSCALL_REWRITER") {
+        Ok(rewriter) => (rewriter, vec![]),
+        Err(_) => (
+            std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()),
+            vec!["run", "-p", "litebox_syscall_rewriter", "--"],
+        ),
+    };
     args.extend(rewriter_flags());
     args.extend_from_slice(extra_args);
     args.push("-o");
@@ -316,8 +329,7 @@ pub fn rewrite_with_cache(input_path: &Path, output_path: &Path, extra_args: &[&
     args.push(input_path.to_str().unwrap());
 
     // Create command string for caching
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let mut command_parts = vec![cargo.as_str()];
+    let mut command_parts = vec![program.as_str()];
     command_parts.extend_from_slice(&args);
     let command = command_parts.join(" ");
 
@@ -339,7 +351,7 @@ pub fn rewrite_with_cache(input_path: &Path, output_path: &Path, extra_args: &[&
             std::fs::remove_file(&cached_path).unwrap();
         }
 
-        let output = std::process::Command::new(&cargo)
+        let output = std::process::Command::new(&program)
             .args(args)
             .output()
             .expect("Failed to run litebox_syscall_rewriter");

@@ -10,6 +10,8 @@ use std::{
 const MULTIARCH_LIB_DIR: &str = "lib/x86_64-linux-gnu";
 #[cfg(target_arch = "aarch64")]
 const MULTIARCH_LIB_DIR: &str = "lib/aarch64-linux-gnu";
+#[cfg(target_arch = "riscv64")]
+const MULTIARCH_LIB_DIR: &str = "lib/riscv64-linux-gnu";
 
 #[must_use]
 #[allow(

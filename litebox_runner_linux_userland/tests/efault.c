@@ -10,7 +10,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define INVALID ((void *)0x10000)
+// Below the lowest address Linux lets programs map by default (`vm.mmap_min_addr`), yet not NULL.
+// RISC-V executables load at 0x10000.
+#define INVALID ((void *)0x1000)
 
 static void expect_efault(ssize_t r, const char *operation) {
     if (r >= 0) {

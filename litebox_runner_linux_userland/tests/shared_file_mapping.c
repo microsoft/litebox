@@ -228,13 +228,17 @@ static void write_return(char *code, int value) {
 #elif defined(__aarch64__)
     uint32_t instructions[2] = {0x52800000u | ((uint32_t)value << 5), 0xd65f03c0u};
     memcpy(code, instructions, sizeof(instructions));
+#elif defined(__riscv)
+    // `li a0, value; ret`, for a `value` that fits in 12 signed bits.
+    uint32_t instructions[2] = {0x00000513u | ((uint32_t)value << 20), 0x00008067u};
+    memcpy(code, instructions, sizeof(instructions));
 #else
 #error "unsupported architecture"
 #endif
 }
 
 static void sync_code(char *code) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__riscv)
     __builtin___clear_cache(code, code + 8);
 #else
     (void)code;

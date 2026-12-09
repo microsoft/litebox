@@ -1,0 +1,68 @@
+name: RV64 VM
+
+# The runner's tests on RV64, in a QEMU full-system VM: QEMU user mode doesn't
+# emulate the seccomp filters they install. Emulating RV64 takes over 10
+# minutes, so this runs apart from CI: on pull requests labeled `riscv64-vm`,
+# and on demand. A run on demand on a base branch saves the VM image for pull
+# requests into it to reuse.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+
+# A new run cancels the branch's run in progress, except runs that adding
+# another label starts, which test nothing.
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'riscv64-vm') && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test_riscv64_vm:
+    name: Test (RV64 Linux, QEMU system mode)
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'riscv64-vm') ||
+      (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'riscv64-vm'))
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: -Dwarnings
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      # What the VM tests: the runner, its broker and the tools its tests run.
+      RISCV64_VM_CRATES: -p litebox_runner_linux_userland -p litebox_broker_userland -p litebox_egress_proxy
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        run: |
+          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --component clippy --target riscv64gc-unknown-linux-gnu
+      - name: Install RV64 cross toolchain, emulators and mmdebstrap
+        # mmdebstrap runs the image's RV64 package scripts through binfmt_misc,
+        # with the static emulator, which works inside the image's chroot.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-system-misc qemu-user-static mmdebstrap
+      - run: ./.github/tools/github_actions_run_cargo clippy --target riscv64gc-unknown-linux-gnu --all-targets --all-features $RISCV64_VM_CRATES
+      - name: Restore the RV64 VM image
+        id: vm-image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/riscv64-vm
+          key: riscv64-vm-${{ hashFiles('dev_tools/build_riscv64_vm_image.sh') }}
+      - name: Test the runner and the platform's seccomp filters in an RV64 VM
+        run: ./dev_tools/run_riscv64_vm_tests.sh -p litebox_runner_linux_userland -p litebox_platform_linux_userland -- --profile ci -E 'package(litebox_runner_linux_userland) or (package(litebox_platform_linux_userland) and test(/seccomp|filtered_process/))'
+      # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
+      - name: Save the RV64 VM image
+        if: >-
+          steps.vm-image.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ulitebox')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/riscv64-vm
+          key: ${{ steps.vm-image.outputs.cache-primary-key }}

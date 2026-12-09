@@ -310,7 +310,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user qemu-user-binfmt
       - run: ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features $RISCV64_CRATES
       # QEMU user mode does not emulate seccomp (`prctl(PR_SET_SECCOMP)` fails with `EINVAL`,
-      # `seccomp` with `ENOSYS`), so the platform tests that install a filter run only on RV64 Linux.
+      # `seccomp` with `ENOSYS`), so the platform tests that install a filter run only on RV64 Linux,
+      # in an RV64 VM (`riscv64-vm.yml`).
       - run: ./.github/tools/github_actions_run_cargo nextest --features litebox_platform/lock_tracing $RISCV64_CRATES -E 'not (package(litebox_platform_linux_userland) and test(/seccomp|filtered_process/))'
       - name: Rewrite RV64 guests ahead of time
         run: ./.github/tools/github_actions_run_cargo nextest --target x86_64-unknown-linux-gnu -p litebox_syscall_rewriter --test riscv64_tests --run-ignored only
