@@ -53,8 +53,11 @@ done
 KERNEL="$(target_dir "$RUNNER_DIR")/x86_64-unknown-none/$profile/litebox_runner_optee_on_qemu"
 
 echo "[*] building litebox_runner_optee_on_qemu ($profile)"
+# A RUSTFLAGS environment variable (e.g., CI's) would replace the flags in the
+# runner's .cargo/config.toml.
 # shellcheck disable=SC2086 # CARGO_BUILD is a command line
-(cd "$RUNNER_DIR" && $CARGO_BUILD "${cargo_flags[@]}")
+(cd "$RUNNER_DIR" && RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg aes_force_soft" \
+    $CARGO_BUILD "${cargo_flags[@]}")
 [[ -x $KERNEL ]] || { echo "error: the build did not produce $KERNEL" >&2; exit 2; }
 echo "[*] kernel: $KERNEL"
 describe_vm
