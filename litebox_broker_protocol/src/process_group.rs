@@ -15,6 +15,7 @@
 
 use thiserror::Error;
 
+use crate::fd::GuestFd;
 use crate::{ProcessGroupId, ProcessId, SessionId};
 
 wire_struct! {
@@ -60,7 +61,7 @@ wire_struct! {
         /// Selects the pending child instead of the caller.
         pub pending_child: Option<ProcessId>,
         /// Descriptor of the terminal or its pseudo-terminal manager.
-        pub fd: u32,
+        pub fd: GuestFd,
     }
 }
 
@@ -72,7 +73,7 @@ wire_struct! {
         /// Selects the pending child instead of the caller.
         pub pending_child: Option<ProcessId>,
         /// Descriptor of the controlling terminal or its pseudo-terminal manager.
-        pub fd: u32,
+        pub fd: GuestFd,
         /// Group to move to the foreground, which must be in the caller's session.
         pub process_group: ProcessGroupId,
     }

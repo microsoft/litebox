@@ -7,7 +7,7 @@ use alloc::{string::String, sync::Arc};
 use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
-use litebox_broker_protocol::fd::{FdFileOperation, FdResponse};
+use litebox_broker_protocol::fd::{FdFileOperation, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
     FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
@@ -1389,7 +1389,7 @@ pub fn seek(
 /// Performs an operation on the filesystem object installed at `fd`.
 pub fn fd_operation(
     process: &BrokerProcess,
-    fd: u32,
+    fd: GuestFd,
     operation: FdFileOperation,
     output: Option<&mut dyn ReadBuffer>,
 ) -> Result<FdResponse> {
@@ -1474,7 +1474,7 @@ pub fn fd_operation(
 /// Checks whether the descriptor can be mapped shared and returns its host object if available.
 pub fn fd_map_shared(
     process: &BrokerProcess,
-    fd: u32,
+    fd: GuestFd,
     end: u64,
     write: bool,
 ) -> Result<FileResult<SharedFileMapping>> {
@@ -1589,7 +1589,7 @@ pub fn chdir(
 pub fn fchdir(
     process: &BrokerProcess,
     pending_child: Option<ProcessId>,
-    fd: u32,
+    fd: GuestFd,
     user: FileUser,
 ) -> ServiceResult<()> {
     process.with_fd_target(pending_child, |target| {
@@ -1835,7 +1835,7 @@ fn with_proc_fd<T>(
     anchor: PathAnchor,
     dir: Option<&File>,
     path: &str,
-    operation: impl FnOnce(&BrokerProcess, u32) -> ServiceResult<T>,
+    operation: impl FnOnce(&BrokerProcess, GuestFd) -> ServiceResult<T>,
 ) -> Option<ServiceResult<T>> {
     let pending_child = match anchor {
         PathAnchor::Cwd { pending_child } => pending_child,
@@ -1857,7 +1857,7 @@ fn with_proc_fd<T>(
     if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let Ok(fd) = name.parse::<u32>() else {
+    let Ok(fd) = name.parse().map(GuestFd) else {
         return Some(Ok(Err(FileError::NoSuchFileOrDirectory)));
     };
     Some(
@@ -2440,7 +2440,7 @@ mod tests {
         process: &BrokerProcess,
         handle: ObjectHandle,
         sink: &Arc<dyn ReadinessSink>,
-    ) -> u32 {
+    ) -> GuestFd {
         let ([info], _) = process
             .reserve_fds::<1>(false)
             .unwrap()
@@ -2973,7 +2973,7 @@ mod tests {
             .unwrap()
             .install(&process, &process, [(handle, FdKind::File)], &sink)
             .unwrap();
-        let path = alloc::format!("/proc/self/fd/{}", fd.number);
+        let path = alloc::format!("/proc/self/fd/{}", fd.number.0);
         assert!(
             open_as_user(&path, FileAccessMode::ReadOnly)
                 .unwrap()
@@ -3038,7 +3038,7 @@ mod tests {
             .unwrap()
             .install(&owner, &owner, [(imported, FdKind::File)], &sink)
             .unwrap();
-        let path = alloc::format!("/proc/self/fd/{}", fd.number);
+        let path = alloc::format!("/proc/self/fd/{}", fd.number.0);
         assert_eq!(path_status(&owner, None, &path, user, true), Ok(Ok(status)));
         assert_eq!(
             open(

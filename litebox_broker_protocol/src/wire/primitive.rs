@@ -6,6 +6,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use core::num::NonZeroU64;
 use core::time::Duration;
 
+use crate::fd::GuestFd;
 use crate::readiness::ReadinessFlags;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SharedBufferSequence, SharedBufferSlotIndex,
@@ -138,6 +139,7 @@ impl<T: Wire> Wire for Option<T> {
 
 wire_newtype!(ProtocolVersion: u16);
 wire_newtype!(ObjectHandle: u64);
+wire_newtype!(GuestFd: u32);
 wire_newtype!(RequestId: u64);
 wire_newtype!(SharedObjectToken: u64);
 wire_newtype!(ProcessId: u32);

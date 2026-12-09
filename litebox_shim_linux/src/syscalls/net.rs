@@ -26,7 +26,7 @@ use litebox::{
 };
 use litebox_broker_protocol::{
     error::ErrorCode,
-    fd::{FdCreate, FdOperation, FdPeer, FdRequest, FdResponse},
+    fd::{FdCreate, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd},
     fs::FileOpenFlags,
     socket::{self, ShutdownMode},
     vsock_socket::VsockAddress,
@@ -172,7 +172,7 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
 impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
     pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<AnyTypedFd<Platform>, Errno> {
         let fd = self
-            .fd(u32::try_from(sockfd).map_err(|_| Errno::EBADF)?)?
+            .fd(GuestFd::try_from(sockfd).map_err(|_| Errno::EBADF)?)?
             .into_typed()
             .ok_or(Errno::ENOTSOCK)?;
         match fd {
@@ -438,7 +438,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             log_unsupported!("socket(domain = {domain})");
             Errno::EINVAL
         })?;
-        self.do_socket(domain, ty, flags, protocol)
+        self.do_socket(domain, ty, flags, protocol).map(|fd| fd.0)
     }
     pub(super) fn do_socket(
         &self,
@@ -446,7 +446,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ty: SockType,
         flags: SockFlags,
         protocol: u8,
-    ) -> Result<u32, Errno> {
+    ) -> Result<GuestFd, Errno> {
         let object = match domain {
             AddressFamily::INET => FdCreate::Inet(inet::create_request(ty, protocol, flags)?),
             AddressFamily::UNIX => FdCreate::Unix(
@@ -486,7 +486,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         })?;
         self.do_socketpair(domain, ty, flags, protocol, |fd1, fd2| {
             sockvec
-                .write_slice_at_offset::<Platform>(0, &[fd1, fd2])
+                .write_slice_at_offset::<Platform>(0, &[fd1.0, fd2.0])
                 .ok_or(Errno::EFAULT)
         })?;
         Ok(())
@@ -499,8 +499,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ty: SockType,
         flags: SockFlags,
         protocol: u8,
-        publish: impl FnOnce(u32, u32) -> Result<(), Errno>,
-    ) -> Result<(u32, u32), Errno> {
+        publish: impl FnOnce(GuestFd, GuestFd) -> Result<(), Errno>,
+    ) -> Result<(GuestFd, GuestFd), Errno> {
         match domain {
             AddressFamily::UNIX => {
                 let request = litebox_broker_protocol::unix_socket::CreateUnixSocketRequest {
@@ -628,6 +628,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             Ok(())
         })
+        .map(|fd| fd.0)
     }
     #[cfg(test)]
     pub(super) fn do_accept(
@@ -635,7 +636,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         socket: &AnyTypedFd<Platform>,
         peer: Option<&mut SocketAddress>,
         flags: SockFlags,
-    ) -> Result<u32, Errno> {
+    ) -> Result<GuestFd, Errno> {
         self.accept_and_publish(socket, flags, peer.is_some(), |address| {
             if let (Some(peer), Some(address)) = (peer, address) {
                 *peer = address;
@@ -650,7 +651,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         flags: SockFlags,
         want_peer: bool,
         publish: impl FnOnce(Option<SocketAddress>) -> Result<(), Errno>,
-    ) -> Result<u32, Errno> {
+    ) -> Result<GuestFd, Errno> {
         use litebox_broker_protocol::socket::{
             AcceptSocketRequest, SocketOptionName as OptionName, SocketOptionValue,
         };
@@ -1657,6 +1658,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
 #[cfg(test)]
 mod tests {
+    use litebox_broker_protocol::fd::GuestFd;
     use litebox_common_linux::{
         AddressFamily, ReceiveFlags, SendFlags, SockFlags, SockType, errno::Errno,
     };
@@ -1672,18 +1674,18 @@ mod tests {
             == core::mem::size_of::<libc::msghdr>()
     );
 
-    fn close_socket(task: &TestTask, fd: u32) {
-        task.sys_close(i32::try_from(fd).unwrap())
+    fn close_socket(task: &TestTask, fd: GuestFd) {
+        task.sys_close(i32::try_from(fd.0).unwrap())
             .expect("close socket failed");
     }
 
     fn typed_socket(
         task: &TestTask,
-        fd: u32,
+        fd: GuestFd,
     ) -> crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform> {
         task.files
             .borrow()
-            .socket_from_raw(i32::try_from(fd).unwrap())
+            .socket_from_raw(i32::try_from(fd.0).unwrap())
             .unwrap()
     }
 
@@ -1719,12 +1721,12 @@ mod tests {
         let socket = super::ReceiveSocket::from_typed(&old_receiver_typed).unwrap();
         assert_eq!(
             task.sys_dup(
-                new_receiver.try_into().unwrap(),
-                Some(old_receiver.try_into().unwrap()),
+                new_receiver.0.try_into().unwrap(),
+                Some(old_receiver.0.try_into().unwrap()),
                 None,
             )
             .unwrap(),
-            old_receiver
+            old_receiver.0
         );
 
         let mut old = [0; 3];

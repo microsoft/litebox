@@ -8,6 +8,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::fs::{FileOpenFlags, FileStatusFlags};
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -366,7 +367,7 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     pub fn get_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> Result<ProcessGroupMembership, ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker
@@ -386,7 +387,7 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     pub fn set_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         process_group: ProcessGroupId,
     ) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
@@ -410,7 +411,7 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     pub fn set_controlling_terminal(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> Result<(), ProcessError> {
         let broker = self.broker_control().ok_or(ProcessError::Unavailable)?;
         Ok(broker

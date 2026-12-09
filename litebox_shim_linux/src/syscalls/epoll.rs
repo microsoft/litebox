@@ -17,11 +17,10 @@ use litebox::{
     },
     guest_fd::{FdPollable, readiness_events},
     process::ProcessError,
-    utils::ReinterpretUnsignedExt,
 };
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FdInfo, FdOperation, FdResponse},
+    fd::{FdInfo, FdOperation, FdResponse, GuestFd},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadinessQueueEntryFlags},
 };
 use litebox_common_linux::{EpollEvent, EpollOp, OFlags, errno::Errno};
@@ -59,9 +58,9 @@ pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
 }
 
 impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
-    pub fn try_from(files: &FilesState<Platform>, raw_fd: u32) -> Result<Self, Errno> {
+    pub fn try_from(files: &FilesState<Platform>, number: GuestFd) -> Result<Self, Errno> {
         use super::file::AnyTypedFd;
-        let fd = match files.fd(raw_fd)? {
+        let fd = match files.fd(number)? {
             Fd::Broker(info) => return Ok(Self::Broker(info)),
             Fd::Typed(fd) => fd,
         };
@@ -185,11 +184,11 @@ impl<Platform: ShimPlatform> EpollFile<Platform> {
         &self,
         global: &GlobalState<Platform>,
         op: EpollOp,
-        fd: u32,
+        fd: GuestFd,
         file: &EpollDescriptor<Platform>,
         event: Option<EpollEvent>,
     ) -> Result<(), Errno> {
-        let key = u64::from(fd);
+        let key = u64::from(fd.0);
         match op {
             EpollOp::EpollCtlAdd => {
                 let interest = readiness_interest(op, event.unwrap())?;
@@ -291,7 +290,7 @@ pub(crate) struct PollSet<Platform: ShimPlatform> {
 }
 
 struct PollEntry<Platform: ShimPlatform> {
-    fd: i32,
+    fd: Option<GuestFd>,
     mask: Events,
     revents: Events,
     observer: Option<Arc<PollEntryObserver<Platform>>>,
@@ -316,8 +315,8 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
 
     /// Adds an fd to the poll set with the given event mask.
     ///
-    /// If fd is negative, it is ignored during polling.
-    pub fn add_fd(&mut self, fd: i32, mask: Events) {
+    /// If fd is absent, its entry is ignored during polling.
+    pub fn add_fd(&mut self, fd: Option<GuestFd>, mask: Events) {
         self.entries.push(PollEntry {
             fd,
             mask: mask | Events::ALWAYS_POLLED,
@@ -336,11 +335,8 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
         // XXX: Batch the broker readiness samples for the whole scan.
         let mut is_ready = false;
         for entry in &mut self.entries {
-            entry.revents = if entry.fd < 0 {
-                continue;
-            } else if let Ok(poll_descriptor) =
-                EpollDescriptor::try_from(files, entry.fd.reinterpret_as_unsigned())
-            {
+            let Some(fd) = entry.fd else { continue };
+            entry.revents = if let Ok(poll_descriptor) = EpollDescriptor::try_from(files, fd) {
                 let observer = if !is_ready && let Some(waker) = waker {
                     // TODO: a separate allocation is necessary here
                     // because registering an observer twice with two
@@ -407,7 +403,7 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
     /// Returns the accumulated `revents` and corresponding fds for each entry in the poll set.
     ///
     /// These are only valid after a call to `wait_or_timeout`.
-    pub fn revents_with_fds(&self) -> impl Iterator<Item = (i32, Events)> + '_ {
+    pub fn revents_with_fds(&self) -> impl Iterator<Item = (Option<GuestFd>, Events)> + '_ {
         self.entries.iter().map(|entry| (entry.fd, entry.revents))
     }
 }
@@ -424,6 +420,7 @@ mod test {
     use crate::{Task, UserPtr, UserPtrMut};
     use litebox::event::Events;
     use litebox::event::wait::WaitState;
+    use litebox_broker_protocol::fd::GuestFd;
     use litebox_common_linux::{EpollCreateFlags, EpollEvent, EpollOp, OFlags, errno::Errno};
 
     use crate::syscalls::file::FilesState;
@@ -473,8 +470,8 @@ mod test {
         let task = crate::syscalls::tests::init_platform();
         let epfd = epoll_create(&task);
         let (rfd, wfd) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
-        let rfd = i32::try_from(rfd).unwrap();
-        let wfd = i32::try_from(wfd).unwrap();
+        let rfd = i32::try_from(rfd.0).unwrap();
+        let wfd = i32::try_from(wfd.0).unwrap();
         epoll_ctl(&task, epfd, EpollOp::EpollCtlAdd, rfd, Events::IN.bits()).unwrap();
         assert_eq!(epoll_wait(&task, epfd, 0), []);
 
@@ -508,11 +505,11 @@ mod test {
         let (rfd_u, wfd_u) = task
             .do_pipe2(litebox_common_linux::OFlags::empty(), |_, _| Ok(()))
             .expect("pipe2 failed");
-        let rfd = i32::try_from(rfd_u).unwrap();
-        let wfd = i32::try_from(wfd_u).unwrap();
+        let rfd = i32::try_from(rfd_u.0).unwrap();
+        let wfd = i32::try_from(wfd_u.0).unwrap();
         let no_fds = FilesState::new();
         let fds = task.files.borrow().clone();
-        set.add_fd(rfd, Events::IN);
+        set.add_fd(Some(rfd_u), Events::IN);
 
         let revents = |set: &super::PollSet<TestPlatform>| {
             let revents: std::vec::Vec<_> = set.revents().collect();
@@ -560,7 +557,7 @@ mod test {
     fn test_pselect() {
         let task = crate::syscalls::tests::init_platform();
 
-        let (rfd_u, wfd_u) = task
+        let (GuestFd(rfd_u), GuestFd(wfd_u)) = task
             .do_pipe2(litebox_common_linux::OFlags::empty(), |_, _| Ok(()))
             .expect("pipe2 failed");
         let rfd = i32::try_from(rfd_u).unwrap();
@@ -600,7 +597,7 @@ mod test {
     fn test_pselect_read_hup() {
         let task = crate::syscalls::tests::init_platform();
 
-        let (rfd_u, wfd_u) = task
+        let (GuestFd(rfd_u), GuestFd(wfd_u)) = task
             .do_pipe2(litebox_common_linux::OFlags::empty(), |_, _| Ok(()))
             .expect("pipe2 failed");
         let rfd = i32::try_from(rfd_u).unwrap();

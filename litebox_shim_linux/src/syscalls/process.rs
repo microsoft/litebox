@@ -2066,7 +2066,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if started.is_err()
             && let Some(pidfd) = pidfd
         {
-            let _ = self.do_close(pidfd as usize);
+            let _ = self.do_close(pidfd);
         }
         drop(pause);
         started.map(|()| child_pid.cast_unsigned() as usize)
@@ -6396,11 +6396,11 @@ mod tests {
             let (idle, _writer) = task
                 .do_pipe2(litebox_common_linux::OFlags::empty(), |_, _| Ok(()))
                 .expect("pipe2 failed");
-            let mut readfds = [1usize << idle];
+            let mut readfds = [1usize << idle.0];
             let mut timeout = litebox_common_linux::Timespec::from(Duration::from_secs(3600));
             assert_eq!(
                 task.sys_pselect(
-                    idle + 1,
+                    idle.0 + 1,
                     Some(UserPtrMut::from_ptr(readfds.as_mut_ptr())),
                     None,
                     None,

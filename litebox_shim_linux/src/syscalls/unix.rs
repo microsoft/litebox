@@ -556,7 +556,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .cache_installed(&mutation, response)
                 .and(Err(Errno::EIO));
         };
-        let number = i32::try_from(first.number).expect("descriptor numbers fit in i32");
+        let number = i32::try_from(first.number.0).expect("descriptor numbers fit in i32");
         if let Err(error) = publish(number) {
             self.rollback_fds(&mutation, first.number, None, revision);
             return Err(error);
@@ -602,6 +602,7 @@ mod tests {
 
     use alloc::{string::ToString, vec::Vec};
     use litebox::event::Events;
+    use litebox_broker_protocol::fd::GuestFd;
     use litebox_common_linux::{
         AddressFamily, AtFlags, ReceiveFlags, SendFlags, SockFlags, SockType, SocketOption,
         SocketOptionName, TimeParam, errno::Errno,
@@ -618,7 +619,7 @@ mod tests {
 
     extern crate std;
 
-    fn create_unix_socket(task: &TestTask, ty: SockType, flags: SockFlags) -> u32 {
+    fn create_unix_socket(task: &TestTask, ty: SockType, flags: SockFlags) -> GuestFd {
         task.do_socket(AddressFamily::UNIX, ty, flags, 0).unwrap()
     }
 
@@ -626,7 +627,7 @@ mod tests {
         task: &TestTask,
         addr: UnixSocketAddr,
         flags: SockFlags,
-    ) -> Result<u32, Errno> {
+    ) -> Result<GuestFd, Errno> {
         let raw_server_fd = create_unix_socket(task, SockType::Stream, flags);
         let server_fd = typed_socket(task, raw_server_fd);
         if let Err(error) = task.do_bind(&server_fd, SocketAddress::Unix(addr)) {
@@ -640,23 +641,23 @@ mod tests {
         Ok(raw_server_fd)
     }
 
-    fn close_socket(task: &TestTask, fd: u32) {
-        task.sys_close(i32::try_from(fd).unwrap())
+    fn close_socket(task: &TestTask, fd: GuestFd) {
+        task.sys_close(i32::try_from(fd.0).unwrap())
             .expect("close socket failed");
     }
 
     fn typed_socket(
         task: &TestTask,
-        fd: u32,
+        fd: GuestFd,
     ) -> crate::syscalls::file::AnyTypedFd<crate::syscalls::tests::TestPlatform> {
         task.files
             .borrow()
-            .socket_from_raw(i32::try_from(fd).unwrap())
+            .socket_from_raw(i32::try_from(fd.0).unwrap())
             .unwrap()
     }
 
-    fn ppoll(task: &TestTask, fd: u32, events: Events) {
-        let fd = i32::try_from(fd).unwrap();
+    fn ppoll(task: &TestTask, fd: GuestFd, events: Events) {
+        let fd = i32::try_from(fd.0).unwrap();
         let mut pollfd = [litebox_common_linux::Pollfd {
             fd,
             events: i16::try_from(events.bits()).unwrap(),
@@ -1104,8 +1105,8 @@ mod tests {
         task.sys_socketpair(AddressFamily::UNIX as u32, ty_and_flags, 0, sv_mut_ptr)
             .unwrap();
 
-        let raw_sock1 = sv_ptr[0];
-        let raw_sock2 = sv_ptr[1];
+        let raw_sock1 = GuestFd(sv_ptr[0]);
+        let raw_sock2 = GuestFd(sv_ptr[1]);
         let sock1 = typed_socket(&task, raw_sock1);
         let sock2 = typed_socket(&task, raw_sock2);
 
@@ -1201,8 +1202,8 @@ mod tests {
                 |_, _| Ok(()),
             )
             .unwrap();
-        let sender_fd = i32::try_from(sender).unwrap();
-        let receiver_fd = i32::try_from(receiver).unwrap();
+        let sender_fd = i32::try_from(sender.0).unwrap();
+        let receiver_fd = i32::try_from(receiver.0).unwrap();
 
         let (first, second) = (b"ab", b"cdef");
         let write_iovs = [
@@ -1350,7 +1351,7 @@ mod tests {
                     |_, _| Ok(()),
                 )
                 .unwrap();
-            let sender_fd = i32::try_from(sender).unwrap();
+            let sender_fd = i32::try_from(sender.0).unwrap();
             task.sys_shutdown(sender_fd, litebox_common_linux::ShutdownHow::Write as i32)
                 .unwrap();
             assert_eq!(task.sys_write(sender_fd, b"x", None), Err(Errno::EPIPE));
@@ -1386,7 +1387,7 @@ mod tests {
             SockFlags::empty(),
         )
         .unwrap();
-        let fd = i32::try_from(raw_fd).unwrap();
+        let fd = i32::try_from(raw_fd.0).unwrap();
         let mut expected = (AddressFamily::UNIX as u16).to_ne_bytes().to_vec();
         expected.extend_from_slice(path.as_bytes());
         expected.push(0);

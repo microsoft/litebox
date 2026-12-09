@@ -13,6 +13,7 @@ use litebox_broker_local::{BrokerLocal, ReceivedUnixSocket};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdRequest, FdResponse,
+    GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -262,7 +263,7 @@ pub(crate) trait BrokerControl: SegmentControl {
     fn get_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> core::result::Result<
         core::result::Result<ProcessGroupMembership, ProcessGroupError>,
         BrokerControlError,
@@ -271,14 +272,14 @@ pub(crate) trait BrokerControl: SegmentControl {
     fn set_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         process_group: litebox_broker_protocol::ProcessGroupId,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
     fn set_controlling_terminal(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
     fn create_thread(&self) -> core::result::Result<ThreadId, BrokerControlError>;
@@ -825,7 +826,7 @@ pub(crate) trait BrokerControl: SegmentControl {
     fn fd_directory(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<
         Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
@@ -1396,7 +1397,7 @@ where
     fn get_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> core::result::Result<
         core::result::Result<ProcessGroupMembership, ProcessGroupError>,
         BrokerControlError,
@@ -1407,7 +1408,7 @@ where
     fn set_foreground_group(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         process_group: litebox_broker_protocol::ProcessGroupId,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError> {
         self.request(|local| local.set_foreground_group(pending_child, fd, process_group))
@@ -1416,7 +1417,7 @@ where
     fn set_controlling_terminal(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError> {
         self.request(|local| local.set_controlling_terminal(pending_child, fd))
     }
@@ -2325,7 +2326,7 @@ where
     fn fd_directory(
         &self,
         pending_child: Option<ProcessId>,
-        fd: u32,
+        fd: GuestFd,
         budget: DirectoryRecordBudget,
     ) -> Result<
         Result<(ReadDirectoryResponse, Vec<FileDirectoryEntry>), FileError>,
@@ -2481,14 +2482,18 @@ mod tests {
                         write: false,
                         ..
                     } => {
-                        let ready = if fd == 1 { handle } else { ObjectHandle(7) };
+                        let ready = if fd == GuestFd(1) {
+                            handle
+                        } else {
+                            ObjectHandle(7)
+                        };
                         self.0
                             .get()
                             .unwrap()
                             .notify_readiness(ready, ReadinessFlags::CLOSED);
                         FdResponse::WouldBlock {
                             object: handle,
-                            retry: u64::from(fd),
+                            retry: u64::from(fd.0),
                             transferred: 0,
                         }
                     }
@@ -2530,9 +2535,9 @@ mod tests {
                 None,
             )
         };
-        assert!(matches!(read(1, 7), Ok(0)));
+        assert!(matches!(read(GuestFd(1), 7), Ok(0)));
         assert!(matches!(
-            read(2, 8),
+            read(GuestFd(2), 8),
             Err(FdIoError::Wait(WaitError::TimedOut))
         ));
     }
@@ -2556,7 +2561,7 @@ mod tests {
         let first = std::thread::spawn(move || {
             let mut bytes = *b"first";
             let file = FdIoTarget::Number {
-                fd: 1,
+                fd: GuestFd(1),
                 handle: ObjectHandle(1),
             };
             first_control.fd_io(None, file, true, false, &mut bytes)
@@ -2565,7 +2570,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             let mut bytes = *b"second";
             let file = FdIoTarget::Number {
-                fd: 2,
+                fd: GuestFd(2),
                 handle: ObjectHandle(2),
             };
             second_control.fd_io(None, file, true, false, &mut bytes)
@@ -2608,11 +2613,11 @@ mod tests {
             local,
             Arc::new(BrokerPollableRegistry::new()),
         ));
-        let read = |control: Arc<BrokerLocalControl<MockPlatform, _>>, number| {
+        let read = |control: Arc<BrokerLocalControl<MockPlatform, _>>, number: GuestFd| {
             let mut data = [0; 3];
             let file = FdIoTarget::Number {
                 fd: number,
-                handle: ObjectHandle(u64::from(number)),
+                handle: ObjectHandle(u64::from(number.0)),
             };
             assert_eq!(
                 control.fd_io(None, file, false, false, &mut data).unwrap(),
@@ -2621,9 +2626,9 @@ mod tests {
             data
         };
         let first_control = Arc::clone(&control);
-        let first = std::thread::spawn(move || read(first_control, 1));
+        let first = std::thread::spawn(move || read(first_control, GuestFd(1)));
         let second_control = Arc::clone(&control);
-        let second = std::thread::spawn(move || read(second_control, 2));
+        let second = std::thread::spawn(move || read(second_control, GuestFd(2)));
 
         let first_buffer = observed_receiver
             .recv_timeout(Duration::from_secs(1))
@@ -2772,7 +2777,7 @@ mod tests {
             else {
                 panic!("unexpected broker request");
             };
-            let payload = std::vec![u8::try_from(fd).unwrap(); buffer.length() as usize];
+            let payload = std::vec![u8::try_from(fd.0).unwrap(); buffer.length() as usize];
             let descriptor = buffer
                 .descriptors(SHARED_BUFFER_LAYOUT)
                 .unwrap()
