@@ -10,8 +10,9 @@ use alloc::boxed::Box;
 use litebox_bootloader::handoff::BootInfo;
 use litebox_broker_core::fs::tar_ro::archive_entries;
 use litebox_common_linux::PtRegs;
-use litebox_common_optee::{UteeEntryFunc, UteeParamOwned};
+use litebox_common_optee::UteeEntryFunc;
 use litebox_platform_vm_kernel::{KERNEL_OFFSET, RunEnd, UserThreadState, VmKernel};
+use litebox_shim_optee::msg_handler::TaRequestInfo;
 use litebox_shim_optee::session::SessionManager;
 
 struct Payload {
@@ -99,7 +100,6 @@ fn run_ta_with_default_commands(
         .expect("Failed to parse TA header from ta_bin")
         .uuid;
     assert!(shim.store_embedded_ta_bin(ta_bin));
-    let params = [const { UteeParamOwned::None }; UteeParamOwned::TEE_NUM_PARAMS];
 
     let session_token = shim
         .session_manager()
@@ -126,13 +126,9 @@ fn run_ta_with_default_commands(
         ctx.rax
     );
 
+    let mut request = TaRequestInfo::new(UteeEntryFunc::OpenSession, session_id, 0);
     entrypoints
-        .load_ta_context(
-            params.as_slice(),
-            session_id,
-            UteeEntryFunc::OpenSession as u32,
-            None,
-        )
+        .load_ta_context(&mut request)
         .unwrap_or_else(|e| panic!("Failed to load TA context: {e:?}"));
     let mut ctx = PtRegs::default();
     // Safety: the platform is set up, and threads run one at a time.

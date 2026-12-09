@@ -21,16 +21,16 @@ use litebox_common_optee::envelope::{
     LDELF_IMAGE, OPEN_SESSION_META_PARAMS, TA_IMAGE, parse_open_session_meta, rmem_buffer,
 };
 use litebox_common_optee::{
-    OpteeMsgArgs, OpteeMsgArgsHeader, OpteeMsgAttrType, OpteeMsgParamValue, OpteeSmcReturnCode,
-    TeeIdentity, TeeOrigin, TeeParamType, TeeResult, TeeUuid, UteeEntryFunc, UteeParamOwned,
-    UteeParams,
+    OpteeMsgArgs, OpteeMsgArgsHeader, OpteeMsgAttrType, OpteeSmcReturnCode, PAGE_SIZE, TeeIdentity,
+    TeeOrigin, TeeResult, TeeUuid, UteeEntryFunc, UteeParamOwned, UteeParams,
 };
 use litebox_common_vm_abi::envelope::{Envelope, Protocol};
 use litebox_common_vm_abi::{CallId, CallSet, Image, Message, ProtSet, StartupInfo, UserRange};
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_userland::{VmUserland, kcall};
+use litebox_shim_optee::msg_handler::TaRequestInfo;
 use litebox_shim_optee::session::{OpenSessionTarget, SessionManager, SessionToken, TaInstance};
-use litebox_shim_optee::{LoadedProgram, OpteeShim, TaMemrefAddresses, UserConstPtr};
+use litebox_shim_optee::{LoadedProgram, OpteeShim, UserConstPtr};
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
 type Platform = VmUserland;
@@ -646,22 +646,15 @@ impl Runner {
             .entrypoints
             .as_ref()
             .expect("entrypoints after load");
-        let context = entrypoints.load_ta_context_with_shm(
-            params,
-            &[],
-            session,
-            func as u32,
-            Some(request.cmd_id),
-        );
+        let mut ta_request = TaRequestInfo::<PAGE_SIZE>::new(func, session, request.cmd_id);
+        ta_request.params.clone_from(params);
+        let context = entrypoints.load_ta_context(&mut ta_request);
         // The first context load maps the last code: the syscall trampoline.
         self.lock_down();
-        let memrefs = match context {
-            Ok(memrefs) => memrefs,
-            Err(e) => {
-                litebox_util_log::error!(error:? = e; "failed to load the TA context");
-                return error_reply(TeeResult::GenericError, TeeOrigin::Tee, session);
-            }
-        };
+        if let Err(e) = context {
+            litebox_util_log::error!(error:? = e; "failed to load the TA context");
+            return error_reply(TeeResult::GenericError, TeeOrigin::Tee, session);
+        }
         let mut ctx = PtRegs::default();
         // Safety: no other guest thread runs.
         unsafe { litebox_platform_vm_userland::thread::reenter_thread_ref(entrypoints, &mut ctx) };
@@ -675,13 +668,15 @@ impl Runner {
         };
         let mut reply = error_reply(TeeResult::Success, origin, session);
         reply.result = result;
-        if let Some(params_address) = program.params_address
+        // A dead TA's memory must not be read.
+        if let Some(params_address) = ta_request.ta_params_address()
             && result != u32::from(TeeResult::TargetDead)
         {
+            // Single fetch: the TA owns this memory.
             let utee =
                 UserConstPtr::<Platform, UteeParams>::from_usize(params_address).read_at_offset(0);
             if let Some(utee) = utee {
-                self.outputs(request, &utee, &memrefs);
+                self.outputs(request, &ta_request, &utee);
             }
         }
         reply
@@ -690,35 +685,39 @@ impl Runner {
     /// As `litebox_shim_optee::msg_handler::update_optee_msg_args`: values
     /// and sizes for the parameters sent as outputs, and memref data, which a
     /// short buffer does not get.
-    /// Memref data comes from the buffers the shim allocated (`memrefs`), not
-    /// from where the TA's parameters point.
-    fn outputs(&mut self, request: &Request, utee: &UteeParams, memrefs: &TaMemrefAddresses) {
+    /// Output kinds are the ones sent (`request.params`), not the TA-writable
+    /// types in `utee`; memref data comes from the buffers the shim placed
+    /// (`ta_request`), not from where the TA's parameters point.
+    fn outputs(
+        &mut self,
+        request: &Request,
+        ta_request: &TaRequestInfo<PAGE_SIZE>,
+        utee: &UteeParams,
+    ) {
         let mut args = request.args.borrow_mut();
         for (index, sent) in request.params.iter().enumerate() {
             let wire = request.first_param + index;
-            let (Ok(kind), Ok(Some((a, b)))) = (utee.get_type(index), utee.get_values(index))
-            else {
-                continue;
-            };
-            match (sent, kind) {
-                (
-                    UteeParamOwned::ValueOutput | UteeParamOwned::ValueInout { .. },
-                    TeeParamType::ValueOutput | TeeParamType::ValueInout,
-                ) => {
-                    let _ = args.set_param_value(wire, OpteeMsgParamValue { a, b, c: 0 });
+            // For a memref, `vals[2 * index]` is a TA-written address and is ignored.
+            let (a, b) = (utee.vals[2 * index], utee.vals[2 * index + 1]);
+            match sent {
+                UteeParamOwned::ValueOutput | UteeParamOwned::ValueInout { .. } => {
+                    // `c` is preserved, as in OP-TEE `copy_out_param`.
+                    if let Ok(mut value) = args.get_param_value(wire) {
+                        value.a = a;
+                        value.b = b;
+                        let _ = args.set_param_value(wire, value);
+                    }
                 }
-                (
-                    UteeParamOwned::MemrefOutput { .. } | UteeParamOwned::MemrefInout { .. },
-                    TeeParamType::MemrefOutput | TeeParamType::MemrefInout,
-                ) => {
-                    let (Some(range), Some(address)) =
-                        (request.buffers[index].clone(), memrefs[index])
-                    else {
+                UteeParamOwned::MemrefOutput { .. } | UteeParamOwned::MemrefInout { .. } => {
+                    let (Some(range), Some((address, placed))) = (
+                        request.buffers[index].clone(),
+                        ta_request.ta_memref_buffer(index),
+                    ) else {
                         continue;
                     };
                     let _ = args.set_param_memref_size(wire, b);
                     let len: usize = b.trunc();
-                    if len > range.len() {
+                    if len > range.len() || len > placed {
                         continue;
                     }
                     // TA memory; the platform confines the copy to guest memory.
