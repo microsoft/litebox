@@ -3,7 +3,7 @@
 
 use litebox_syscall_rewriter::{Error, hook_syscalls_in_elf};
 use litebox_trampoline::{TRAMPOLINE_HEADER_SIZE, decode_trampoline_header, riscv64::GateTls};
-use object::{Object as _, ObjectSection as _};
+use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 use std::{fs, mem::offset_of, path::Path, process::Command};
 
 fn run(dir: &Path, tool: &str, args: &[&str]) {
@@ -115,6 +115,37 @@ fn executes_rewritten_gp_tls_and_ecall() {
         &std::env::var("QEMU_RISCV64").unwrap_or_else(|_| "qemu-riscv64".into()),
         &["./harness"],
     );
+}
+
+#[test]
+#[ignore = "requires GNU RISC-V binutils; run in RV64 CI"]
+fn rewrites_code_before_the_first_mapping_symbol() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let link = "riscv64-linux-gnu-ld";
+    fs::write(dir.join("ifunc.s"), include_bytes!("riscv64/ifunc.S")).unwrap();
+    run(
+        dir,
+        "riscv64-linux-gnu-as",
+        &["-march=rv64gc", "ifunc.s", "-o", "ifunc.o"],
+    );
+    run(dir, link, &["-static", "ifunc.o", "-o", "ifunc"]);
+    let original = fs::read(dir.join("ifunc")).unwrap();
+    let file = object::File::parse(&*original).unwrap();
+    let plt = file.section_by_name(".plt").unwrap().address();
+    assert!(
+        !file
+            .symbols()
+            .any(|s| s.address() == plt && s.name().is_ok_and(|n| n.starts_with('$'))),
+        "the PLT starts with a mapping symbol"
+    );
+    hook_syscalls_in_elf(&original, None).unwrap();
+    // Without any mapping symbols, where code lies is unknown.
+    run(dir, link, &["-static", "-s", "ifunc.o", "-o", "stripped"]);
+    assert!(matches!(
+        hook_syscalls_in_elf(&fs::read(dir.join("stripped")).unwrap(), None),
+        Err(Error::UnsupportedExecutable(reason)) if reason.contains("missing RISC-V ELF mapping symbols")
+    ));
 }
 
 #[test]

@@ -25,6 +25,9 @@ static volatile int ill_on_child_stack;
 #define UNDEFINED_INSTRUCTION() __asm__ volatile("ud2")
 #elif defined(__aarch64__)
 #define UNDEFINED_INSTRUCTION() __asm__ volatile("udf #0")
+#elif defined(__riscv)
+// `c.unimp`, which is 2 bytes long.
+#define UNDEFINED_INSTRUCTION() __asm__ volatile(".2byte 0")
 #else
 #error "unsupported architecture"
 #endif
@@ -53,6 +56,8 @@ static void on_ill(int signal, siginfo_t *info, void *context) {
     ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] += 2;
 #elif defined(__aarch64__)
     ((ucontext_t *)context)->uc_mcontext.pc += 4;
+#elif defined(__riscv)
+    ((ucontext_t *)context)->uc_mcontext.__gregs[REG_PC] += 2;
 #else
 #error "unsupported architecture"
 #endif

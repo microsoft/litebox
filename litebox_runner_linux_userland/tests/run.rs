@@ -439,8 +439,11 @@ fn run_c_test(
 
 /// Generates a LiteBox sweep test for a C test of the kind `build.rs` gives it.
 macro_rules! c_test {
-    ($kind:ident $stem:ident, $path:literal, ignore_natively = $reason:literal) => {
-        c_test!($kind $stem, $path);
+    ($kind:ident $stem:ident, $path:literal, ignore_natively = $reason:literal $($rest:tt)*) => {
+        c_test!($kind $stem, $path $($rest)*);
+    };
+    ($kind:ident $stem:ident, $path:literal, ignore_on_riscv64 = $reason:literal) => {
+        c_test!($kind #[cfg_attr(target_arch = "riscv64", ignore = $reason)] $stem, $path);
     };
     (dedicated $stem:ident, $path:literal) => {
         c_test!(@test #[ignore = "has a dedicated test"] $stem, $path, false, false);
@@ -449,18 +452,18 @@ macro_rules! c_test {
     (broker $stem:ident, $path:literal) => {
         c_test!(@test #[ignore = "needs the broker"] $stem, $path, false, false);
     };
-    (plain $stem:ident, $path:literal) => {
-        c_test!(@test $stem, $path, false, false);
+    (plain $(#[$attribute:meta])* $stem:ident, $path:literal) => {
+        c_test!(@test $(#[$attribute])* $stem, $path, false, false);
     };
-    (duplicating $stem:ident, $path:literal) => {
+    (duplicating $(#[$attribute:meta])* $stem:ident, $path:literal) => {
         c_test!(@test
             #[cfg_attr(not(target_os = "linux"), ignore = "only Linux runners create processes")]
-            $stem, $path, true, false);
+            $(#[$attribute])* $stem, $path, true, false);
     };
-    (with_exec_child $stem:ident, $path:literal) => {
+    (with_exec_child $(#[$attribute:meta])* $stem:ident, $path:literal) => {
         c_test!(@test
             #[cfg_attr(not(target_os = "linux"), ignore = "only Linux runners create processes")]
-            $stem, $path, true, true);
+            $(#[$attribute])* $stem, $path, true, true);
     };
     (@test $(#[$attribute:meta])* $stem:ident, $path:literal, $allow_duplication:literal,
         $with_exec_child:literal) => {
@@ -472,6 +475,8 @@ macro_rules! c_test {
     };
 }
 
+// The RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs.
+#[cfg(not(target_arch = "riscv64"))]
 mod test_dynamic_lib_with_rewriter {
     const SUFFIX: &str = "_rewriter";
     const EXEC_OR_LIB: bool = false;
@@ -507,6 +512,10 @@ fn run_native_c_test(path: &str, with_exec_child: bool) {
 /// `--run-ignored`.
 #[cfg(target_os = "linux")]
 macro_rules! native_c_test {
+    ($kind:ident $stem:ident, $path:literal $(, ignore_natively = $reason:literal)?,
+        ignore_on_riscv64 = $riscv64_reason:literal) => {
+        native_c_test!($kind $stem, $path $(, ignore_natively = $reason)?);
+    };
     (dedicated $stem:ident, $path:literal) => {
         native_c_test!(@test #[ignore = "has a dedicated test"] $stem, $path, false);
     };
@@ -562,6 +571,10 @@ fn stage_shell(root: &Path) {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn vfork_children_run_shell_commands() {
     let parent = common::compile(
         "./tests/vfork_shell_parent.c",
@@ -598,6 +611,10 @@ fn vfork_children_run_shell_commands() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn interactive_shell_runs_commands_in_foreground_groups() {
     let parent = common::compile(
         "./tests/vfork_job_control_parent.c",
@@ -975,6 +992,10 @@ fn deep_fork_exec_chains_do_not_exhaust_the_runner_stack() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn forked_shell_subshells_and_pipelines() {
     const SCRIPT: &str = r#"
 value=$(echo substituted)
@@ -1155,7 +1176,10 @@ fn spawn_concurrent_test_broker(
 }
 
 /// A test broker with a hybrid vsock bridge at `vsock_uds`; the policy must allow vsock sockets.
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn spawn_vsock_test_broker(
     control_socket_path: &Path,
     policy: litebox_broker_core::PolicyEngine,
@@ -1596,6 +1620,10 @@ fn run_test_broker_connection(
     all(target_arch = "aarch64", feature = "aarch64_virtualize_x18"),
     ignore = "node has AArch64 patch sites the x18-virtualizing rewriter cannot patch"
 )]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_broker_integration_with_rewriter() {
     const HELLO_WORLD_JS: &str = r"
 const fs = require('node:fs');
@@ -1670,6 +1698,10 @@ console.log(content);
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn brokered_getrandom() {
     let target = common::compile(
         "./tests/getrandom_broker.c",
@@ -1684,6 +1716,10 @@ fn brokered_getrandom() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_broker_tcp_client_with_rewriter() {
     use std::io::{Read as _, Write as _};
     use std::net::{Ipv4Addr, TcpListener};
@@ -1799,6 +1835,10 @@ fn test_runner_broker_tcp_client_with_rewriter() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_broker_tcp_connection_states_with_rewriter() {
     use std::io::{Read as _, Write as _};
     use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -1915,6 +1955,10 @@ fn test_runner_broker_tcp_connection_states_with_rewriter() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_broker_udp_with_rewriter() {
     use std::net::{Ipv4Addr, UdpSocket};
 
@@ -2003,6 +2047,10 @@ fn test_runner_broker_udp_with_rewriter() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_broker_udp_namespace_delivers_after_sender_close() {
     use std::process::Stdio;
 
@@ -2083,6 +2131,10 @@ fn tcp_sockets_are_bound_by_the_host_on_a_host_network_broker() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_broker_tcp_server_with_rewriter() {
     use std::process::Stdio;
 
@@ -2180,7 +2232,10 @@ fn test_runner_broker_tcp_server_with_rewriter() {
 const VM_VSOCK_TESTS: &str = "../litebox_runner_vm_kernel/tests/linux";
 
 /// Waits for `child` to exit, killing it at `deadline`.
-#[cfg(target_os = "linux")]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn wait_until(
     child: &mut std::process::Child,
     deadline: std::time::Instant,
@@ -2200,8 +2255,11 @@ fn wait_until(
 }
 
 /// `vsock_hybrid.rs` and `vsock_hybrid.host.py` on the userland runner, through the broker's
-/// hybrid vsock bridge.
-#[cfg(target_os = "linux")]
+/// hybrid vsock bridge. `vsock_hybrid.rs` is written for x86-64 and AArch64 only.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[test]
 fn vsock_reaches_host_unix_sockets_through_the_hybrid_bridge() {
     use std::io::Write as _;
@@ -2357,6 +2415,10 @@ fn assert_ls_listed(output: &[u8], dir: &Path, expected: &[String]) {
 /// Rewrites dynamic `ls` and its shared objects, checking that their appended
 /// trampolines coexist and that every staged non-cache entry remains visible.
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_with_ls() {
     let ls_path = run_which("ls");
 
@@ -2598,6 +2660,10 @@ fn python_runner() -> Runner {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn python_runs_child_programs() {
     const SCRIPT: &str = r#"
 import os, subprocess, threading
@@ -2644,6 +2710,10 @@ finally:
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn python_os_fork() {
     const SCRIPT: &str = r#"
 import os
@@ -2678,6 +2748,10 @@ print("parent", data["value"])
 
 #[cfg(target_os = "linux")]
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_runner_with_python_repl_pty() {
     let mut runner = python_runner();
     let mut pty = common::pty::Pty::open();
@@ -2929,6 +3003,10 @@ fn unlinked_test_file(name: &str, contents: &[u8]) -> std::fs::File {
     all(target_arch = "aarch64", feature = "aarch64_virtualize_x18"),
     ignore = "x18-virtualized libcrypto.so.3 fails to load (failed to map segment)"
 )]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_broker_with_curl() {
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
@@ -3089,6 +3167,10 @@ fn managed_egress_proxy_with_curl(name: &str, broker_args: &[&str]) {
     all(target_arch = "aarch64", feature = "aarch64_virtualize_x18"),
     ignore = "x18-virtualized libcrypto.so.3 fails to load (failed to map segment)"
 )]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_broker_with_iperf3() {
     use std::io::{BufRead, BufReader};
     use std::net::{Ipv4Addr, TcpListener};
@@ -3222,6 +3304,10 @@ fn test_broker_with_iperf3() {
 }
 
 #[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
 fn test_shebang() {
     let bash_path = run_which("bash");
 

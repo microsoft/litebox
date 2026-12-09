@@ -3,13 +3,17 @@
 
 //! Ahead-of-time RV64 Linux rewriting for static, symbolized ELFs. The
 //! rewriter scans only the instruction ranges that RISC-V ELF mapping symbols
-//! mark as code. It decodes the integer register operands of RV64GC exactly,
-//! as well as of extensions such as Zba and Zbb that share its integer opcodes
-//! and operand layouts. Rather than leave a native syscall or a physical-gp
-//! access behind, it refuses any other instruction, a jump into the middle of
-//! an instruction and a site that cannot reach its gate. It also refuses a
-//! gate inside a constrained LR/SC loop, since the gate's stores and jumps
-//! would break the loop's guarantee that it eventually succeeds.
+//! mark as code, along with any executable bytes before a section's first
+//! mapping symbol, which binutils takes as code too. It decodes the integer
+//! register operands of RV64GC exactly, as well as of extensions such as Zba
+//! and Zbb that share its integer opcodes and operand layouts. Rather than
+//! leave a native syscall or a physical-gp access behind, it refuses any other
+//! instruction, a jump into the middle of an instruction and a site that
+//! cannot reach its gate. It also refuses a gp gate inside a constrained LR/SC
+//! loop, since the gate's stores and jumps would break the loop's guarantee
+//! that it eventually succeeds. An ecall gate is allowed there, as the ecall
+//! already broke that guarantee: the ISA excludes it from such loops, and
+//! Linux clears the reservation whenever it returns from a trap.
 //!
 //! Only integer register fields can name gp; `f3` is not gp. Single- and
 //! double-precision floating-point arithmetic, such as fused multiply-add,
@@ -429,6 +433,8 @@ fn rewrite_range(
             (2, compressed_site(half, pc)?, None)
         };
         let role = match (&site, reservation) {
+            // The ecall it replaces already broke any loop around it.
+            (Site::Gate(GateKind::Ecall), _) => Role::Other,
             (Site::Gate(_), _) => Role::Gate,
             (_, Some(LR)) => Role::Lr,
             (_, Some(SC)) => Role::Sc,
@@ -529,7 +535,10 @@ fn mapping(symbol: &object::read::elf::ElfSymbol64<'_, '_>) -> Option<bool> {
 /// The code ranges of `file` and the addresses code may jump to indirectly.
 /// Code ranges come from `$x` mapping symbols, skipping `$d` data such as
 /// literal pools: without them, where instructions start is unknown,
-/// especially with compressed instructions.
+/// especially with compressed instructions. As in binutils, bytes before an
+/// executable section's first mapping symbol are code, such as the PLT
+/// entries the linker adds without one. A file without any mapping symbols is
+/// refused.
 pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
     let object::File::Elf64(elf) = file else {
         unreachable!()
@@ -561,6 +570,7 @@ pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
         .chain([file.entry()])
         .map(|address| address & !1)
         .collect();
+    let marked = elf.symbols().any(|s| mapping(&s).is_some());
     for section in file.sections() {
         let object::SectionFlags::Elf { sh_flags } = section.flags() else {
             continue;
@@ -581,10 +591,13 @@ pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
         marks.sort_unstable();
         marks.dedup();
         if marks.first().map(|m| m.0) != Some(section.address()) {
-            return Err(unsupported(
-                section.address(),
-                "missing initial RISC-V ELF mapping symbol",
-            ));
+            if !marked {
+                return Err(unsupported(
+                    section.address(),
+                    "missing RISC-V ELF mapping symbols",
+                ));
+            }
+            marks.insert(0, (section.address(), true));
         }
         marks.push((end, false));
         for pair in marks.windows(2) {
@@ -850,6 +863,7 @@ mod tests {
     }
 
     const NOP: u32 = 0x13;
+    const ECALL: u32 = 0x73;
     const LR_W: u32 = r_type(LR << 2, 0, A2, 2, A0, 0x2f);
     const SC_W: u32 = r_type(SC << 2, A1, A2, 2, A0, 0x2f);
 
@@ -886,6 +900,8 @@ mod tests {
         assert!(rewrite(&chained).is_err());
         // Loops that never reach the LR don't retry it.
         assert!(rewrite(&[lr, sc, ADDI_A0_GP, bnez_a0(-4)]).is_ok());
+        // The ecall that a gate replaces already broke any loop around it.
+        assert!(rewrite(&[lr, ECALL, sc, bnez_a0(-12)]).is_ok());
         // A constrained loop spans at most 16 instructions, so a longer one
         // may contain a gate.
         let mut words = [NOP; 17];

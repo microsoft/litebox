@@ -18,6 +18,13 @@ retries = 2
 [[profile.ci.overrides]]
 filter = 'package(litebox_runner_linux_userland) and test(test_static_exec_with_rewriter)'
 retries = 2
+# RV64 runs the runner's tests in an emulated VM (`dev_tools/run_riscv64_vm_tests.sh`), many times
+# slower than natively, where under load a runner can miss its broker's setup timeout, or a test
+# its timing bounds.
+[[profile.ci.overrides]]
+platform = 'cfg(target_arch = "riscv64")'
+filter = 'package(litebox_runner_linux_userland)'
+retries = 2
 # The integration tests of `litebox_containerd_shim` each start a shim daemon, which starts a
 # broker. LiteBox's broker gives each runner 5 s to set up (`SETUP_TIMEOUT` in
 # `litebox_broker_userland`), and under heavy load a guest `fork` then fails with `EIO`: bound how

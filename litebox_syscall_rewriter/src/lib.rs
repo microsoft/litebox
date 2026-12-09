@@ -29,7 +29,7 @@
 //! guests ahead of time, in static ET_EXEC files with ELF mapping symbols. It
 //! redirects ECALL and virtualizes gp using
 //! [`litebox_trampoline::riscv64::GateTls`]. The RV64 Linux userland platform
-//! runs such guests; there is not yet an RV64 runner.
+//! and runner run such guests.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;

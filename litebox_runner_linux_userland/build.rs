@@ -136,6 +136,13 @@ const NATIVE_SKIPPED_C_TESTS: &[(&str, &str)] = &[
     ),
 ];
 
+// Programs the LiteBox sweeps skip on RISC-V, and why. The native sweep still runs them.
+const RISCV64_SKIPPED_C_TESTS: &[(&str, &str)] = &[(
+    "fork_threads_parent.c",
+    "the RISC-V syscall rewriter can't yet reach a trampoline over 1 MiB away, as this test's \
+     4 MiB .bss puts it",
+)];
+
 fn main() -> std::io::Result<()> {
     println!("cargo:rerun-if-changed=tests");
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -182,9 +189,15 @@ fn main() -> std::io::Result<()> {
             .map_or_else(String::new, |(_, reason)| {
                 format!(", ignore_natively = {reason:?}")
             });
+        let riscv64_skip = RISCV64_SKIPPED_C_TESTS
+            .iter()
+            .find(|(skipped, _)| *skipped == name)
+            .map_or_else(String::new, |(_, reason)| {
+                format!(", ignore_on_riscv64 = {reason:?}")
+            });
         writeln!(
             generated,
-            "        $callback!({kind} r#{stem}, {source:?}{native_skip});"
+            "        $callback!({kind} r#{stem}, {source:?}{native_skip}{riscv64_skip});"
         )
         .unwrap();
     }
@@ -193,8 +206,9 @@ fn main() -> std::io::Result<()> {
     fs::write(out_dir.join("c_tests.rs"), generated)
 }
 
-/// Checks that each listed program is one of `files`, in at most one list of kinds, and not both
-/// dedicated and skipped natively, which would give it two native ignore reasons.
+/// Checks that each listed program is one of `files`, in at most one list of kinds, and, if
+/// skipped natively or on RISC-V, not of a kind that sweep already skips, which would give it two
+/// ignore reasons.
 fn check_lists(files: &[PathBuf]) {
     let kinds = [
         DEDICATED_C_TESTS,
@@ -203,7 +217,10 @@ fn check_lists(files: &[PathBuf]) {
         WITH_EXEC_CHILD_C_TESTS,
         BROKER_ONLY_C_TESTS,
     ];
-    let skipped = NATIVE_SKIPPED_C_TESTS.iter().map(|(name, _)| name);
+    let skipped = NATIVE_SKIPPED_C_TESTS
+        .iter()
+        .chain(RISCV64_SKIPPED_C_TESTS)
+        .map(|(name, _)| name);
     for name in kinds.iter().flat_map(|list| list.iter()).chain(skipped) {
         assert!(
             files.iter().any(|path| path.file_name().unwrap() == *name),
@@ -218,6 +235,14 @@ fn check_lists(files: &[PathBuf]) {
         assert!(
             !DEDICATED_C_TESTS.contains(name) && !HELPER_C_PROGRAMS.contains(name),
             "C program {name:?} is skipped natively but has no sweep test"
+        );
+    }
+    for (name, _) in RISCV64_SKIPPED_C_TESTS {
+        assert!(
+            !DEDICATED_C_TESTS.contains(name)
+                && !HELPER_C_PROGRAMS.contains(name)
+                && !BROKER_ONLY_C_TESTS.contains(name),
+            "C program {name:?} is skipped on RISC-V but the LiteBox sweeps never run it"
         );
     }
 }

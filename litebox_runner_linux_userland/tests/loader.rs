@@ -101,6 +101,34 @@ _Noreturn void exit_group(int code)
             : "memory");
     }
 }
+#elif defined(__riscv)
+int write(int fd, const char *buf, int length)
+{
+    register long a7 asm("a7") = 64; // RISC-V SYS_write
+    register long a0 asm("a0") = fd;
+    register long a1 asm("a1") = (long)buf;
+    register long a2 asm("a2") = length;
+
+    asm volatile("ecall"
+        : "+r" (a0)
+        : "r" (a7), "r" (a1), "r" (a2)
+        : "memory");
+
+    return (int)a0;
+}
+
+_Noreturn void exit_group(int code)
+{
+    for (;;) {
+        register long a7 asm("a7") = 94; // RISC-V SYS_exit_group
+        register long a0 asm("a0") = code;
+
+        asm volatile("ecall"
+            :
+            : "r" (a7), "r" (a0)
+            : "memory");
+    }
+}
 #else
 #error "Unsupported architecture"
 #endif

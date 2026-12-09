@@ -196,6 +196,8 @@ static int exec_and_remap(void) {
     static const unsigned char ret[] = {0xc3};
 #elif defined(__aarch64__)
     static const unsigned char ret[] = {0xc0, 0x03, 0x5f, 0xd6};
+#elif defined(__riscv)
+    static const unsigned char ret[] = {0x67, 0x80, 0x00, 0x00};
 #else
 #error "unsupported architecture"
 #endif

@@ -36,9 +36,10 @@ static int clone_form_failures;
 
 // Exits 11 if running on `clone_stack`, or 12 otherwise.
 static void __attribute__((noreturn, used)) exit_with_stack_status(void) {
+    // On RISC-V, the frame address is the caller's stack pointer, which may be the stack's top.
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
     int on_stack =
-        frame >= (uintptr_t)clone_stack && frame < (uintptr_t)clone_stack + sizeof(clone_stack);
+        frame > (uintptr_t)clone_stack && frame <= (uintptr_t)clone_stack + sizeof(clone_stack);
     _exit(on_stack ? 11 : 12);
 }
 
@@ -72,6 +73,18 @@ static long clone3_onto_clone_stack(void *args, size_t size) {
                      : "r"(x1), "r"(x8)
                      : "x30", "memory");
     ret = x0;
+#elif defined(__riscv)
+    register long a0 __asm__("a0") = (long)args;
+    register long a1 __asm__("a1") = (long)size;
+    register long a7 __asm__("a7") = SYS_clone3;
+    __asm__ volatile("ecall\n\t"
+                     "bnez a0, 1f\n\t"
+                     "call exit_with_stack_status\n\t"
+                     "1:"
+                     : "+r"(a0)
+                     : "r"(a1), "r"(a7)
+                     : "ra", "memory");
+    ret = a0;
 #else
 #error "unsupported architecture"
 #endif
@@ -249,6 +262,9 @@ int main(void) {
 #elif defined(__aarch64__)
     // `mov w0, #42; ret`
     static const unsigned char return_42[] = {0x40, 0x05, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
+#elif defined(__riscv)
+    // `li a0, 42; ret`
+    static const unsigned char return_42[] = {0x13, 0x05, 0xa0, 0x02, 0x67, 0x80, 0x00, 0x00};
 #else
 #error "unsupported architecture"
 #endif
