@@ -1029,9 +1029,6 @@ where
     }
 
     fn sync(&self, data_only: bool) -> ServiceResult<()> {
-        // TODO: this holds the entry lock across the host flush, stalling position-updating
-        // reads, writes and seeks on this description; move the backend handle out of the lock
-        // so it can be released first.
         let entry = self.entry.read();
         Ok(self
             .resolver

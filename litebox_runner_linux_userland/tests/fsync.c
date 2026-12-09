@@ -1,10 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// fsync and fdatasync succeed on regular files and directories, including device directories, fail
-// with EINVAL on objects without storage, and fail with EBADF on bad and O_PATH descriptors. An
-// optional argument names the directory to test in, instead of `test_dir()`.
-
 #include "helpers.h"
 
 #include <sys/epoll.h>

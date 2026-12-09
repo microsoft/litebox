@@ -825,9 +825,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Handle syscalls `fsync` and `fdatasync`.
-    ///
-    /// Like Linux, objects with no backing storage fail with `EINVAL`, and `O_PATH` descriptors
-    /// fail with `EBADF`.
     pub(crate) fn sys_fsync(&self, fd: i32, data_only: bool) -> Result<(), Errno> {
         self.fd_file_done(fd, FdFileOperation::Sync { data_only }, |error| {
             SyncError::from(error).into()

@@ -47,6 +47,7 @@ pub(super) fn sync_with_write_access(file: &File, data_only: bool) -> Result<()>
     match reopen(file, GENERIC_WRITE, FILE_FLAG_BACKUP_SEMANTICS) {
         Ok(writable) => super::sync_host_file(&writable, data_only),
         // Windows refuses write access to a file with the read-only attribute; Linux's fsync succeeds.
+        // TODO: flush instead of skipping, e.g. via a live write handle or when chmod sets the attribute.
         Err(error)
             if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed())
                 && file.metadata()?.permissions().readonly() =>

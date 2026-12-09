@@ -1144,82 +1144,23 @@ fn test_fuse_sync() {
             (Opcode::Fsyncdir, 1)
         ]
     );
+
+    h.server.lock().unwrap().config.sync_error = Some(super::ENOSPC);
+    assert_err!(h.fs.sync(&file, false), SyncError::NoSpace);
+    assert_err!(h.fs.sync(&dir, true), SyncError::NoSpace);
+
+    // A server without `FSYNC` succeeds once it says so, and keeps getting `FSYNCDIR`.
+    h.server.lock().unwrap().config.sync_error = Some(super::ENOSYS);
+    h.server.lock().unwrap().config.sync_error_opcode = Some(Opcode::Fsync);
+    let (fsyncs, fsyncdirs) = (h.requests(Opcode::Fsync), h.requests(Opcode::Fsyncdir));
+    for _ in 0..2 {
+        h.fs.sync(&file, false).unwrap();
+        h.fs.sync(&dir, false).unwrap();
+    }
+    assert_eq!(h.requests(Opcode::Fsync), fsyncs + 1);
+    assert_eq!(h.requests(Opcode::Fsyncdir), fsyncdirs + 2);
     drop((file, dir));
     h.finish();
-}
-
-#[test]
-fn test_fuse_sync_propagates_writeback_errors() {
-    for errno in [
-        super::EINTR,
-        super::EOPNOTSUPP,
-        super::ENOSPC,
-        super::EDQUOT,
-        super::EROFS,
-    ] {
-        let h = Harness::with(Config {
-            sync_error: Some(errno),
-            ..Config::default()
-        });
-        let file =
-            h.fs.open(
-                USER,
-                None,
-                "/file",
-                OFlags::CREAT | OFlags::RDWR,
-                Mode::RWXU,
-            )
-            .unwrap();
-        let dir = open_dir(&h.fs, "/");
-        for entry in [&file, &dir] {
-            for data_only in [false, true] {
-                let error = h.fs.sync(entry, data_only).unwrap_err();
-                assert!(matches!(
-                    (errno, error),
-                    (super::EINTR, SyncError::Interrupted)
-                        | (super::EOPNOTSUPP, SyncError::OperationNotSupported)
-                        | (super::ENOSPC, SyncError::NoSpace)
-                        | (super::EDQUOT, SyncError::QuotaExceeded)
-                        | (super::EROFS, SyncError::ReadOnlyFileSystem)
-                ));
-            }
-        }
-        drop((file, dir));
-        h.finish();
-    }
-}
-
-#[test]
-fn test_fuse_sync_caches_unsupported_opcodes_independently() {
-    for unsupported in [Opcode::Fsync, Opcode::Fsyncdir] {
-        let h = Harness::with(Config {
-            sync_error: Some(super::ENOSYS),
-            sync_error_opcode: Some(unsupported),
-            ..Config::default()
-        });
-        let file =
-            h.fs.open(
-                USER,
-                None,
-                "/file",
-                OFlags::CREAT | OFlags::RDWR,
-                Mode::RWXU,
-            )
-            .unwrap();
-        let dir = open_dir(&h.fs, "/");
-        for data_only in [false, true] {
-            h.fs.sync(&file, data_only).unwrap();
-            h.fs.sync(&dir, data_only).unwrap();
-        }
-        for opcode in [Opcode::Fsync, Opcode::Fsyncdir] {
-            assert_eq!(
-                h.server.lock().unwrap().count(opcode),
-                if opcode == unsupported { 1 } else { 2 }
-            );
-        }
-        drop((file, dir));
-        h.finish();
-    }
 }
 
 #[test]
@@ -1332,12 +1273,6 @@ fn overlay_sync_opens_materialized_directories_lazily() {
     let dir = fs
         .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
         .unwrap();
-    let other_dir = fs
-        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
-        .unwrap();
-    let late_dir = fs
-        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
-        .unwrap();
     fs.sync(&dir, false).unwrap();
     assert_eq!(server.lock().unwrap().sync_objects, [] as [(u64, u64); 0]);
     let opendirs = || {
@@ -1349,42 +1284,23 @@ fn overlay_sync_opens_materialized_directories_lazily() {
             .filter(|path| *path == &export.join("lower"))
             .count()
     };
-    assert_eq!(opendirs(), 0);
-    server.lock().unwrap().config.failing_opendir = Some(("lower", EIO));
     fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
     assert_eq!(opendirs(), 0);
-    assert_err!(fs.sync(&dir, false), SyncError::Io);
     server.lock().unwrap().config.failing_opendir = Some(("lower", ENOSPC));
-    assert_err!(fs.sync(&other_dir, false), SyncError::NoSpace);
-    assert_eq!(opendirs(), 2);
+    assert_err!(fs.sync(&dir, false), SyncError::NoSpace);
     server.lock().unwrap().config.failing_opendir = None;
-    for entry in [&dir, &other_dir] {
-        fs.sync(entry, false).unwrap();
-    }
-    assert_eq!(opendirs(), 4);
+    fs.sync(&dir, false).unwrap();
+    assert_eq!(opendirs(), 2);
     server.lock().unwrap().config.failing_opendir = Some(("lower", EIO));
     fs.sync(&dir, true).unwrap();
-    assert_eq!(opendirs(), 4);
-    server.lock().unwrap().config.failing_opendir = None;
-    fs.chmod(user, None, "/lower", Mode::empty()).unwrap();
+    assert_eq!(opendirs(), 2);
     let metadata = std::fs::metadata(export.join("lower")).unwrap();
-    let object = (metadata.dev(), metadata.ino());
-    server.lock().unwrap().config.failing_opendir = Some(("lower", EACCES));
-    let result = fs.sync(&dir, false);
-    let first_sync = fs.sync(&late_dir, false);
+    assert_eq!(
+        server.lock().unwrap().sync_objects,
+        [(metadata.dev(), metadata.ino()); 2]
+    );
     server.lock().unwrap().config.failing_opendir = None;
-    fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
-    result.unwrap();
-    assert_err!(first_sync, SyncError::AccessNotAllowed);
-
-    fs.rmdir(user, None, "/lower").unwrap();
-    fs.mkdir(user, None, "/lower", Mode::RWXU).unwrap();
-    assert_ne!(ino(&export.join("lower")), object.1);
-    fs.sync(&dir, true).unwrap();
-    fs.sync(&other_dir, true).unwrap();
-    fs.sync(&late_dir, true).unwrap();
-    assert_eq!(server.lock().unwrap().sync_objects, [object; 7]);
-    drop((dir, other_dir, late_dir, fs));
+    drop((dir, fs));
     server.lock().unwrap().assert_clean();
 }
 

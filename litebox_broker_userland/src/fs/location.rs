@@ -215,7 +215,6 @@ impl Location {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 impl Location {
-    /// Flushes the pinned directory, which this location must be, to stable storage.
     pub(super) fn sync_dir(&self, data_only: bool) -> io::Result<()> {
         super::sync_host_file(&self.directory.file, data_only)
     }

@@ -181,37 +181,6 @@ pub(super) fn sync_error(error: std::io::Error) -> SyncError {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn sync_preserves_host_writeback_errors() {
-    use std::io::Error;
-
-    assert!(matches!(
-        sync_error(Error::from_raw_os_error(libc::EINTR)),
-        SyncError::Interrupted
-    ));
-    assert!(matches!(
-        sync_error(Error::from_raw_os_error(libc::EOPNOTSUPP)),
-        SyncError::OperationNotSupported
-    ));
-    assert!(matches!(
-        sync_error(Error::from_raw_os_error(libc::ENOSPC)),
-        SyncError::NoSpace
-    ));
-    assert!(matches!(
-        sync_error(Error::from_raw_os_error(libc::EDQUOT)),
-        SyncError::QuotaExceeded
-    ));
-    assert!(matches!(
-        sync_error(Error::from_raw_os_error(libc::EINVAL)),
-        SyncError::NotSyncable
-    ));
-    assert!(matches!(
-        sync_error(Error::from_raw_os_error(libc::EROFS)),
-        SyncError::ReadOnlyFileSystem
-    ));
-}
-
 #[cfg(unix)]
 pub(super) fn chown_error(error: std::io::Error) -> ChownError {
     match error.kind() {

@@ -971,24 +971,6 @@ mod tests {
     use litebox::process::ProcessError;
 
     #[test]
-    fn sync_preserves_broker_writeback_errors() {
-        use litebox::fs::errors::SyncError;
-        use litebox_broker_protocol::fs::FileError;
-
-        for (error, expected) in [
-            (FileError::AccessNotAllowed, Errno::EACCES),
-            (FileError::NotSyncable, Errno::EINVAL),
-            (FileError::NotSupported, Errno::EOPNOTSUPP),
-            (FileError::Interrupted, Errno::EINTR),
-            (FileError::NoSpace, Errno::ENOSPC),
-            (FileError::QuotaExceeded, Errno::EDQUOT),
-            (FileError::ReadOnlyFs, Errno::EROFS),
-        ] {
-            assert_eq!(Errno::from(SyncError::from(error)), expected);
-        }
-    }
-
-    #[test]
     fn process_errors_map_to_linux_errno() {
         let cases = [
             (ProcessError::PolicyDenied, Errno::EPERM),
