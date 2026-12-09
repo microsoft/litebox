@@ -93,7 +93,7 @@ pub fn run(platform: &'static VmKernel, info: &BootInfo) {
 fn run_ta_with_default_commands(
     shim: &litebox_shim_optee::OpteeShim<VmKernel>,
     ldelf_bin: &[u8],
-    ta_bin: &[u8],
+    ta_bin: &'static [u8],
 ) {
     let ta_uuid = litebox_common_optee::parse_ta_head(ta_bin)
         .expect("Failed to parse TA header from ta_bin")
@@ -107,7 +107,7 @@ fn run_ta_with_default_commands(
         .unwrap();
     let session_id = session_token.session_id().unwrap();
     let loaded_program = shim
-        .load_ldelf(ldelf_bin, ta_uuid)
+        .load_ldelf(ldelf_bin, ta_uuid, None)
         .unwrap_or_else(|e| panic!("Failed to load ldelf: {e:?}"));
     let entrypoints = loaded_program.entrypoints.as_ref().unwrap();
     let mut ctx = PtRegs::default();

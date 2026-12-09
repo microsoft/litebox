@@ -90,7 +90,7 @@ pub fn check_user_memory_protection(platform: &VmKernel) {
 pub fn run_ta_with_test_commands(
     shim: &litebox_shim_optee::OpteeShim<VmKernel>,
     ldelf_bin: &[u8],
-    ta_bin: &[u8],
+    ta_bin: &'static [u8],
     json_str: &str,
 ) {
     let ta_commands: Vec<TaCommandBase64> = serde_json::from_str(json_str).unwrap();
@@ -131,7 +131,7 @@ pub fn run_ta_with_test_commands(
                 shim.session_manager()
                     .set_session_client_identity(open_session_id, Some(client_identity));
                 let loaded = shim
-                    .load_ldelf(ldelf_bin, ta_head.uuid)
+                    .load_ldelf(ldelf_bin, ta_head.uuid, None)
                     .unwrap_or_else(|e| panic!("Failed to load TA: {e:?}"));
                 let info = ta_info.insert(loaded);
                 let mut ctx = litebox_common_linux::PtRegs::default();
