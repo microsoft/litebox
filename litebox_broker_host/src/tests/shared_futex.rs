@@ -2,20 +2,21 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, SharedFutexRequest, SharedFutexResponse,
 };
 
-use crate::tests::handle_test_request;
+use crate::tests::{handle_test_request, test_broker};
 
-pub(super) fn active_requests_operate_shared_futexes(broker: &TestBroker) {
+#[test]
+fn active_requests_operate_shared_futexes() {
     use litebox_broker_protocol::shared_futex::{
         CreateFutexWaiterResponse, FutexArmRequest, FutexDisarmRequest, FutexDisarmResponse,
         FutexWakeRequest, FutexWakeResponse, IssueMemoryIdResponse, SharedFutexKey, SharedMemoryId,
     };
 
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

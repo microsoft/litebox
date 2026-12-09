@@ -21,12 +21,14 @@ use crate::tests::fd::{
     create_eventfd_operation, create_pipe_operation, read_request, write_request,
 };
 use crate::tests::{
-    TestSharedMemory, handle_test_request, handle_test_request_with_buffers, sequence,
+    TestSharedMemory, handle_test_request, handle_test_request_with_buffers, sequence, test_broker,
     test_readiness_sink, test_shared_buffers,
 };
 use crate::{AssociationState, BrokerHostAssociation, BrokerHostError, SharedBufferUsage};
 
-pub(super) fn active_request_closes_object_reference(broker: &TestBroker) {
+#[test]
+fn active_request_closes_object_reference() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -51,7 +53,8 @@ pub(super) fn active_request_closes_object_reference(broker: &TestBroker) {
     );
 }
 
-pub(super) fn shared_buffer_usage_rejects_invalid_sequences() {
+#[test]
+fn shared_buffer_usage_rejects_invalid_sequences() {
     let mut usage = SharedBufferUsage::new();
     usage
         .begin(RequestId(1), sequence([0], 3), SHARED_BUFFER_LAYOUT)
@@ -112,7 +115,9 @@ pub(super) fn shared_buffer_usage_rejects_invalid_sequences() {
     usage.end(RequestId(5), second);
 }
 
-pub(super) fn association_executes_distinct_slots_concurrently(broker: &TestBroker) {
+#[test]
+fn association_executes_distinct_slots_concurrently() {
+    let (broker, _) = test_broker();
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let (entered_sender, entered_receiver) = mpsc::sync_channel(2);
     let memory = BlockingReadSharedMemory {
@@ -121,7 +126,7 @@ pub(super) fn association_executes_distinct_slots_concurrently(broker: &TestBrok
         release: Arc::clone(&release),
     };
     let shared_buffers = Arc::new(SharedBufferPool::new(memory, SHARED_BUFFER_LAYOUT).unwrap());
-    let association = test_association(broker, Arc::clone(&shared_buffers));
+    let association = test_association(&broker, Arc::clone(&shared_buffers));
     let writer = || {
         let BrokerResult::Fd(FdResponse::Installed {
             second: Some(writer),
@@ -165,9 +170,11 @@ pub(super) fn association_executes_distinct_slots_concurrently(broker: &TestBrok
     });
 }
 
-pub(super) fn association_allows_slot_reuse_during_response_emission(broker: &TestBroker) {
+#[test]
+fn association_allows_slot_reuse_during_response_emission() {
+    let (broker, _) = test_broker();
     let shared_buffers = Arc::new(test_shared_buffers());
-    let association = test_association(broker, Arc::clone(&shared_buffers));
+    let association = test_association(&broker, Arc::clone(&shared_buffers));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let (started_sender, started_receiver) = mpsc::sync_channel(1);
 
@@ -195,9 +202,11 @@ pub(super) fn association_allows_slot_reuse_during_response_emission(broker: &Te
     });
 }
 
-pub(super) fn association_allows_out_of_order_responses(broker: &TestBroker) {
+#[test]
+fn association_allows_out_of_order_responses() {
+    let (broker, _) = test_broker();
     let shared_buffers = Arc::new(test_shared_buffers());
-    let association = test_association(broker, Arc::clone(&shared_buffers));
+    let association = test_association(&broker, Arc::clone(&shared_buffers));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let (first_started_sender, first_started_receiver) = mpsc::sync_channel(1);
     let (response_sender, response_receiver) = mpsc::sync_channel(2);
@@ -245,9 +254,11 @@ pub(super) fn association_allows_out_of_order_responses(broker: &TestBroker) {
     });
 }
 
-pub(super) fn association_preserves_the_initiating_failure(broker: &TestBroker) {
+#[test]
+fn association_preserves_the_initiating_failure() {
+    let (broker, _) = test_broker();
     let shared_buffers = Arc::new(test_shared_buffers());
-    let association = test_association(broker, Arc::clone(&shared_buffers));
+    let association = test_association(&broker, Arc::clone(&shared_buffers));
 
     assert!(matches!(
         association.execute_request(event_create_request(1), |_| Err::<(), _>(())),

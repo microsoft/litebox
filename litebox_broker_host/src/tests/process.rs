@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use alloc::{boxed::Box, vec, vec::Vec};
-use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder};
+use litebox_broker_core::test_support::TestBrokerBuilder;
 use litebox_broker_core::{
     BrokerError, BrokerProcess, CallerCredential, ChildImage, ObjectRights, PolicyEngine,
     ProcessImage, ProcessKey,
@@ -20,15 +20,18 @@ use litebox_broker_protocol::{ProcessId, SharedObjectToken};
 use std::sync::{Arc, Mutex};
 
 use crate::tests::{
-    handle_test_request, single_slot_sequence, test_readiness_sink, test_shared_buffers,
+    handle_test_request, single_slot_sequence, test_broker, test_readiness_sink,
+    test_shared_buffers,
 };
 use crate::{
     ProcessLauncher, RequestFailure, complete_request, handle_process_operation, handle_request,
 };
 
-pub(super) fn association_shared_buffer_sequences_stage_host_names(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequences_stage_host_names() {
     use litebox_broker_protocol::process::HostNameKind;
 
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -103,7 +106,9 @@ pub(super) fn association_shared_buffer_sequences_stage_host_names(broker: &Test
     assert_eq!(set(HostNameKind::Domain, MAX_HOST_NAME_SIZE + 1), malformed);
 }
 
-pub(super) fn active_request_allocates_and_releases_thread_id(broker: &TestBroker) {
+#[test]
+fn active_request_allocates_and_releases_thread_id() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
-use litebox_broker_core::test_support::{ManualTimerProvider, TestBroker};
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
@@ -10,11 +9,15 @@ use litebox_broker_protocol::timer::{CreateTimerRequest, TimerClock, TimerSettin
 use std::time::Duration;
 
 use crate::tests::fd::io_target;
-use crate::tests::{handle_test_request_with_buffers, single_slot_sequence, test_shared_buffers};
+use crate::tests::{
+    handle_test_request_with_buffers, single_slot_sequence, test_broker, test_shared_buffers,
+};
 
-pub(super) fn active_requests_operate_timers(broker: &TestBroker, clock: &ManualTimerProvider) {
+#[test]
+fn active_requests_operate_timers() {
     use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
 
+    let (broker, clock) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

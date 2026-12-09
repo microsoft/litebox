@@ -3,14 +3,13 @@
 
 use litebox_broker_core::CallerCredential;
 use litebox_broker_core::random::{RandomProvider, RandomProviderError};
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 
 use crate::tests::{
-    handle_test_request_with_buffers, single_slot_sequence, test_readiness_sink,
+    handle_test_request_with_buffers, single_slot_sequence, test_broker, test_readiness_sink,
     test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
@@ -28,7 +27,9 @@ impl RandomProvider for TestRandomProvider {
     }
 }
 
-pub(super) fn association_shared_buffer_sequence_stages_random_data(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequence_stages_random_data() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();

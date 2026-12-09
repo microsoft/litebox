@@ -21,14 +21,16 @@ use std::sync::Arc;
 use crate::tests::fd::{
     create_eventfd_operation, create_pipe_operation, read_request, write_request,
 };
-use crate::tests::{TestSharedMemory, test_readiness_sink, test_shared_buffers};
+use crate::tests::{TestSharedMemory, test_broker, test_readiness_sink, test_shared_buffers};
 use crate::{BrokerHostError, ConnectionTermination, Result, setup_connection};
 
 fn root_process_id(id: u32) -> ProcessId {
     ProcessId(id)
 }
 
-pub(super) fn setup_failure_leaves_the_process_with_the_caller(broker: &TestBroker) {
+#[test]
+fn setup_failure_leaves_the_process_with_the_caller() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -55,7 +57,9 @@ pub(super) fn setup_failure_leaves_the_process_with_the_caller(broker: &TestBrok
     process.retire(true);
 }
 
-pub(super) fn setup_rejects_a_peer_without_the_process_credential(broker: &TestBroker) {
+#[test]
+fn setup_rejects_a_peer_without_the_process_credential() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::HostGuaranteed)
         .unwrap();
@@ -86,7 +90,9 @@ pub(super) fn setup_rejects_a_peer_without_the_process_credential(broker: &TestB
     process.retire(true);
 }
 
-pub(super) fn setup_associates_the_given_process(broker: &TestBroker) {
+#[test]
+fn setup_associates_the_given_process() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -113,9 +119,9 @@ pub(super) fn setup_associates_the_given_process(broker: &TestBroker) {
     association.finish();
 }
 
-pub(super) fn test_channel_negotiates_routes_one_request_and_returns_peer_closed(
-    broker: &TestBroker,
-) {
+#[test]
+fn test_channel_negotiates_routes_one_request_and_returns_peer_closed() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -127,7 +133,7 @@ pub(super) fn test_channel_negotiates_routes_one_request_and_returns_peer_closed
     );
     channel.next_request_id = 41;
     assert_eq!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
         ConnectionTermination::PeerClosed
     );
     assert_eq!(
@@ -147,7 +153,9 @@ pub(super) fn test_channel_negotiates_routes_one_request_and_returns_peer_closed
     assert_eq!(channel.response_ids, [RequestId(41)]);
 }
 
-pub(super) fn test_channel_retries_after_version_mismatch(broker: &TestBroker) {
+#[test]
+fn test_channel_retries_after_version_mismatch() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([
             Ok(HostReceive::Message(BrokerHandshakeRequest {
@@ -160,7 +168,7 @@ pub(super) fn test_channel_retries_after_version_mismatch(broker: &TestBroker) {
         std::vec::Vec::from([Ok(HostReceive::PeerClosed)]),
     );
     assert_eq!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
         ConnectionTermination::PeerClosed
     );
     assert_eq!(
@@ -171,15 +179,17 @@ pub(super) fn test_channel_retries_after_version_mismatch(broker: &TestBroker) {
             },
             BrokerHandshakeResponse::Negotiated {
                 broker_protocol_version: BROKER_PROTOCOL_VERSION,
-                process_id: root_process_id(3),
-                initial_thread_id: ThreadId(4),
+                process_id: root_process_id(1),
+                initial_thread_id: ThreadId(2),
                 startup: None,
             }
         ]
     );
 }
 
-pub(super) fn test_channel_skips_setup_after_version_mismatch(broker: &TestBroker) {
+#[test]
+fn test_channel_skips_setup_after_version_mismatch() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([
             Ok(HostReceive::Message(BrokerHandshakeRequest {
@@ -192,7 +202,7 @@ pub(super) fn test_channel_skips_setup_after_version_mismatch(broker: &TestBroke
     let setup_called = Cell::new(false);
 
     assert_eq!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| {
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| {
             setup_called.set(true);
             Ok(())
         })
@@ -208,13 +218,15 @@ pub(super) fn test_channel_skips_setup_after_version_mismatch(broker: &TestBroke
     assert!(!setup_called.get());
 }
 
-pub(super) fn test_channel_rejects_active_request_before_negotiation(broker: &TestBroker) {
+#[test]
+fn test_channel_rejects_active_request_before_negotiation() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::ProtocolViolation)]),
         std::vec::Vec::new(),
     );
     assert_eq!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
         ConnectionTermination::ProtocolViolation
     );
     assert_eq!(
@@ -224,7 +236,9 @@ pub(super) fn test_channel_rejects_active_request_before_negotiation(broker: &Te
     assert_eq!(channel.results, []);
 }
 
-pub(super) fn test_channel_rejects_handshake_request_after_negotiation(broker: &TestBroker) {
+#[test]
+fn test_channel_rejects_handshake_request_after_negotiation() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -232,22 +246,24 @@ pub(super) fn test_channel_rejects_handshake_request_after_negotiation(broker: &
         std::vec::Vec::from([Ok(HostReceive::ProtocolViolation)]),
     );
     assert_eq!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
         ConnectionTermination::ProtocolViolation
     );
     assert_eq!(
         channel.handshake_responses,
         [BrokerHandshakeResponse::Negotiated {
             broker_protocol_version: BROKER_PROTOCOL_VERSION,
-            process_id: root_process_id(9),
-            initial_thread_id: ThreadId(10),
+            process_id: root_process_id(1),
+            initial_thread_id: ThreadId(2),
             startup: None,
         }]
     );
     assert_eq!(channel.results, []);
 }
 
-pub(super) fn test_channel_returns_channel_error_when_response_send_fails(broker: &TestBroker) {
+#[test]
+fn test_channel_returns_channel_error_when_response_send_fails() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -255,7 +271,7 @@ pub(super) fn test_channel_returns_channel_error_when_response_send_fails(broker
         std::vec::Vec::from([Ok(HostReceive::Message(create_eventfd_operation(0)))]),
     );
     channel.response_send_error = true;
-    match serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())) {
+    match serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())) {
         Err(BrokerHostError::Channel(())) => {}
         result => panic!("unexpected serve result: {result:?}"),
     }
@@ -263,7 +279,9 @@ pub(super) fn test_channel_returns_channel_error_when_response_send_fails(broker
     assert_eq!(channel.results, []);
 }
 
-pub(super) fn test_channel_continues_after_recoverable_request_failure(broker: &TestBroker) {
+#[test]
+fn test_channel_continues_after_recoverable_request_failure() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -275,7 +293,7 @@ pub(super) fn test_channel_continues_after_recoverable_request_failure(broker: &
         ]),
     );
     assert_eq!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())).unwrap(),
         ConnectionTermination::PeerClosed
     );
     assert_eq!(
@@ -289,7 +307,9 @@ pub(super) fn test_channel_continues_after_recoverable_request_failure(broker: &
     assert_eq!(channel.response_ids, [RequestId(0), RequestId(1)]);
 }
 
-pub(super) fn test_channel_aborts_on_stale_shared_buffer_request(broker: &TestBroker) {
+#[test]
+fn test_channel_aborts_on_stale_shared_buffer_request() {
+    let (broker, _) = test_broker();
     let stale_request = read_request(0, 0).operation;
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
@@ -302,7 +322,7 @@ pub(super) fn test_channel_aborts_on_stale_shared_buffer_request(broker: &TestBr
     );
     channel.request_id_step = 0;
     assert!(matches!(
-        serve_test_channel(broker, &mut channel, test_shared_buffers(), |_| Ok(())),
+        serve_test_channel(&broker, &mut channel, test_shared_buffers(), |_| Ok(())),
         Err(BrokerHostError::Broker(ErrorCode::MalformedRequest))
     ));
     assert_eq!(
@@ -312,7 +332,9 @@ pub(super) fn test_channel_aborts_on_stale_shared_buffer_request(broker: &TestBr
     assert_eq!(channel.response_ids, [RequestId(0)]);
 }
 
-pub(super) fn test_channel_aborts_without_response_on_shared_memory_failure(broker: &TestBroker) {
+#[test]
+fn test_channel_aborts_without_response_on_shared_memory_failure() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -322,7 +344,7 @@ pub(super) fn test_channel_aborts_without_response_on_shared_memory_failure(brok
     channel.enqueue_write_request_after_pipe_create = true;
     assert!(matches!(
         serve_test_channel(
-            broker,
+            &broker,
             &mut channel,
             SharedBufferPool::new(FailingSharedMemory, SHARED_BUFFER_LAYOUT).unwrap(),
             |_| Ok(()),
@@ -339,7 +361,9 @@ pub(super) fn test_channel_aborts_without_response_on_shared_memory_failure(brok
     ));
 }
 
-pub(super) fn test_channel_rejects_incompatible_shared_buffer_layout(broker: &TestBroker) {
+#[test]
+fn test_channel_rejects_incompatible_shared_buffer_layout() {
+    let (broker, _) = test_broker();
     let mut channel = FakeHostControlChannel::new(
         std::vec::Vec::from([Ok(HostReceive::Message(BrokerHandshakeRequest {
             protocol_version: BROKER_PROTOCOL_VERSION,
@@ -359,7 +383,7 @@ pub(super) fn test_channel_rejects_incompatible_shared_buffer_layout(broker: &Te
     let setup_called = Cell::new(false);
 
     assert!(matches!(
-        serve_test_channel(broker, &mut channel, shared_buffers, |_| {
+        serve_test_channel(&broker, &mut channel, shared_buffers, |_| {
             setup_called.set(true);
             Ok(())
         }),

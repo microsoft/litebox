@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use alloc::vec::Vec;
-use litebox_broker_core::test_support::TestBroker;
 use litebox_broker_core::{BrokerError, CallerCredential};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
@@ -18,18 +17,20 @@ use litebox_broker_protocol::{ObjectHandle, RequestId};
 use litebox_broker_transport::shared_memory::SharedBufferPool;
 
 use crate::tests::{
-    TestSharedMemory, handle_test_request_with_buffers, single_slot_sequence, test_readiness_sink,
-    test_shared_buffers,
+    TestSharedMemory, handle_test_request_with_buffers, single_slot_sequence, test_broker,
+    test_readiness_sink, test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
 
-pub(super) fn descriptor_tables_copy_and_commit_exec(broker: &TestBroker) {
+#[test]
+fn descriptor_tables_copy_and_commit_exec() {
     use litebox_broker_protocol::fd::{
         DupTarget, FD_LIST_STRIDE, FdCreate, FdInfo, FdOperation, FdRequest, FdResponse,
     };
     use litebox_broker_protocol::process::{ResourceKind, ResourceLimit};
     use litebox_broker_protocol::readiness::ReadinessFlags;
 
+    let (broker, _) = test_broker();
     let parent = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -205,7 +206,9 @@ pub(super) fn descriptor_tables_copy_and_commit_exec(broker: &TestBroker) {
     );
 }
 
-pub(super) fn active_requests_retry_partial_eventfd_writes(broker: &TestBroker) {
+#[test]
+fn active_requests_retry_partial_eventfd_writes() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
@@ -258,7 +261,9 @@ pub(super) fn active_requests_retry_partial_eventfd_writes(broker: &TestBroker) 
     assert_eq!(read(), 3);
 }
 
-pub(super) fn association_shared_buffer_sequences_stage_pipe_data(broker: &TestBroker) {
+#[test]
+fn association_shared_buffer_sequences_stage_pipe_data() {
+    let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
