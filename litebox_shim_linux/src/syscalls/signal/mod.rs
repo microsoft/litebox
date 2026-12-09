@@ -10,6 +10,8 @@ mod riscv64;
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
 
+mod signalfd;
+
 #[cfg(target_arch = "aarch64")]
 use aarch64 as arch;
 pub(crate) use arch::max_signal_frame_size;

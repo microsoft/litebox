@@ -395,6 +395,105 @@ pub struct SiginfoChild {
     pub stime: i64,
 }
 
+/// Linux's `struct signalfd_siginfo`, one record of a `signalfd` read.
+#[repr(C)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+#[allow(missing_docs)]
+pub struct SignalfdSiginfo {
+    pub ssi_signo: u32,
+    pub ssi_errno: i32,
+    pub ssi_code: i32,
+    pub ssi_pid: u32,
+    pub ssi_uid: u32,
+    pub ssi_fd: i32,
+    pub ssi_tid: u32,
+    pub ssi_band: u32,
+    pub ssi_overrun: u32,
+    pub ssi_trapno: u32,
+    pub ssi_status: i32,
+    pub ssi_int: i32,
+    pub ssi_ptr: u64,
+    pub ssi_utime: u64,
+    pub ssi_stime: u64,
+    pub ssi_addr: u64,
+    pub ssi_addr_lsb: u16,
+    #[doc(hidden)]
+    pub __pad2: u16,
+    pub ssi_syscall: i32,
+    pub ssi_call_addr: u64,
+    pub ssi_arch: u32,
+    #[doc(hidden)]
+    pub __pad: [u8; 28],
+}
+
+const _: () = assert!(core::mem::size_of::<SignalfdSiginfo>() == 128);
+
+impl From<&Siginfo> for SignalfdSiginfo {
+    /// Copies the fields of `info` that its layout defines, like Linux's `signalfd_copyinfo`.
+    fn from(info: &Siginfo) -> Self {
+        let data = info.data.as_bytes();
+        let u32_at =
+            |offset: usize| u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
+        let u64_at =
+            |offset: usize| u64::from_ne_bytes(data[offset..offset + 8].try_into().unwrap());
+        let mut record = Self {
+            ssi_signo: info.signo.cast_unsigned(),
+            ssi_errno: info.errno,
+            ssi_code: info.code,
+            ..Self::default()
+        };
+        let signal = Signal::try_from(info.signo).ok();
+        // Like Linux's `siginfo_layout`: a positive code below `SI_KERNEL` selects the signal's
+        // own layout, and others, the layout of their sender.
+        let own_layout = info.code > 0 && info.code < SI_KERNEL;
+        match signal {
+            Some(Signal::SIGCHLD) if own_layout => {
+                record.ssi_pid = u32_at(0);
+                record.ssi_uid = u32_at(4);
+                record.ssi_status = u32_at(8).cast_signed();
+                record.ssi_utime = u64_at(16);
+                record.ssi_stime = u64_at(24);
+            }
+            Some(
+                Signal::SIGSEGV
+                | Signal::SIGBUS
+                | Signal::SIGILL
+                | Signal::SIGFPE
+                | Signal::SIGTRAP,
+            ) if own_layout => record.ssi_addr = u64_at(0),
+            Some(Signal::SIGIO) if own_layout => {
+                record.ssi_band = u32_at(0);
+                record.ssi_fd = u32_at(8).cast_signed();
+            }
+            Some(Signal::SIGSYS) if own_layout => {
+                record.ssi_call_addr = u64_at(0);
+                record.ssi_syscall = u32_at(8).cast_signed();
+                record.ssi_arch = u32_at(12);
+            }
+            _ if info.code == SI_TIMER => {
+                record.ssi_tid = u32_at(0);
+                record.ssi_overrun = u32_at(4);
+                record.ssi_int = u32_at(8).cast_signed();
+                record.ssi_ptr = u64_at(8);
+            }
+            _ if info.code == SI_SIGIO => {
+                record.ssi_band = u32_at(0);
+                record.ssi_fd = u32_at(8).cast_signed();
+            }
+            _ => {
+                record.ssi_pid = u32_at(0);
+                record.ssi_uid = u32_at(4);
+                // Like Linux, real-time layouts also report their value.
+                if info.code < 0 {
+                    record.ssi_int = u32_at(8).cast_signed();
+                    record.ssi_ptr = u64_at(8);
+                }
+            }
+        }
+        record
+    }
+}
+
 impl SiginfoData {
     pub fn new_addr(addr: usize) -> Self {
         let mut pad = [0u32; 28];

@@ -52,7 +52,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Queues the signals raised outside this thread: platform signals, the fallback alarm's
     /// `SIGALRM`, signals other processes sent, and `SIGCHLD` for terminated children.
-    fn queue_async_signals(&self) {
+    pub(crate) fn queue_async_signals(&self) {
         self.global.platform.take_pending_signals(|signal| {
             self.queue_signals(signal);
         });

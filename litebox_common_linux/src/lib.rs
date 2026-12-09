@@ -979,6 +979,17 @@ bitflags::bitflags! {
 }
 
 bitflags::bitflags! {
+    /// `signalfd4` flags.
+    #[derive(Debug, Clone, Copy)]
+    pub struct SfdFlags: core::ffi::c_uint {
+        const CLOEXEC = OFlags::CLOEXEC.bits();
+        const NONBLOCK = OFlags::NONBLOCK.bits();
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
     /// `timerfd_create` flags.
     #[derive(Debug, Clone, Copy)]
     pub struct TfdFlags: core::ffi::c_uint {
@@ -3862,6 +3873,12 @@ pub enum SyscallRequest {
         clockid: i32,
         flags: TfdFlags,
     },
+    Signalfd4 {
+        fd: i32,
+        mask: UserPtr<SigSet>,
+        sizemask: usize,
+        flags: SfdFlags,
+    },
     TimerfdSettime {
         fd: i32,
         flags: TfdTimerFlags,
@@ -4549,6 +4566,14 @@ impl SyscallRequest {
             },
             Sysno::eventfd2 => sys_req!(Eventfd2 { initval, flags }),
             Sysno::timerfd_create => sys_req!(TimerfdCreate { clockid, flags }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::signalfd => SyscallRequest::Signalfd4 {
+                fd: ctx.sys_req_arg(0),
+                mask: ctx.sys_req_ptr(1),
+                sizemask: ctx.sys_req_arg(2),
+                flags: SfdFlags::empty(),
+            },
+            Sysno::signalfd4 => sys_req!(Signalfd4 { fd, mask:*, sizemask, flags }),
             Sysno::timerfd_settime => {
                 sys_req!(TimerfdSettime { fd, flags, new_value:*, old_value:* })
             }
@@ -5197,6 +5222,7 @@ reinterpret_truncated_from_usize_for! {
         EfdFlags,
         TfdFlags,
         TfdTimerFlags,
+        SfdFlags,
         PidfdFlags,
         RngFlags,
         TimerFlags,

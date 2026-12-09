@@ -939,8 +939,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if info.kind != FdKind::File {
                     espipe_for_non_seekable_offset(offset)?;
                 }
-                if info.kind == FdKind::Pidfd {
-                    return Err(Errno::EINVAL);
+                match info.kind {
+                    FdKind::Pidfd => return Err(Errno::EINVAL),
+                    FdKind::SignalMask => return self.read_signalfd(*info, buf),
+                    _ => {}
                 }
                 if info.kind == FdKind::Vsock {
                     return if buf.is_empty() {
@@ -1058,7 +1060,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 let len = match info.kind {
                     FdKind::PipeRead => return Err(Errno::EBADF),
-                    FdKind::Pidfd => return Err(Errno::EINVAL),
+                    FdKind::Pidfd | FdKind::SignalMask => return Err(Errno::EINVAL),
                     FdKind::File | FdKind::PipeWrite => buf.len(),
                     FdKind::Event if buf.len() >= size_of::<u64>() => size_of::<u64>(),
                     FdKind::Event | FdKind::Timer => 0,

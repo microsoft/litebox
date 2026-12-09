@@ -1,0 +1,230 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+// Tests: signalfd/signalfd4 creation and argument validation, reads of thread- and
+// process-directed signals with their siginfo, nonblocking reads, mask updates shared with a
+// fork child or made while another thread reads, poll and select readiness, and blocking reads
+// and polls woken by signals another process sends, including SIGCHLD.
+
+#include "helpers.h"
+
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <sys/select.h>
+#include <sys/signalfd.h>
+
+static sigset_t set_of(int first, int second) {
+    sigset_t set;
+    sigemptyset(&set);
+    if (first) {
+        sigaddset(&set, first);
+    }
+    if (second) {
+        sigaddset(&set, second);
+    }
+    return set;
+}
+
+// Reads up to `max` records from `fd`, returning how many it read.
+static int read_records(int fd, struct signalfd_siginfo *records, int max) {
+    ssize_t n = read(fd, records, max * sizeof(*records));
+    TEST_ASSERT(n >= 0, "read signalfd");
+    TEST_ASSERT(n % sizeof(*records) == 0, "whole records");
+    return (int)(n / sizeof(*records));
+}
+
+static void expect_one(int fd, int signo, int code, pid_t pid, const char *msg) {
+    struct signalfd_siginfo records[4];
+    TEST_ASSERT(read_records(fd, records, 4) == 1, msg);
+    TEST_ASSERT(records[0].ssi_signo == (uint32_t)signo, msg);
+    TEST_ASSERT(records[0].ssi_code == code, msg);
+    TEST_ASSERT(records[0].ssi_pid == (uint32_t)pid, msg);
+    TEST_ASSERT(records[0].ssi_uid == getuid(), msg);
+}
+
+static int readable(int fd, int timeout_ms) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int ready = poll(&pfd, 1, timeout_ms);
+    TEST_ASSERT(ready >= 0, "poll");
+    TEST_ASSERT(ready == 0 || pfd.revents == POLLIN, "poll revents");
+    return ready;
+}
+
+static void test_create_and_validate(void) {
+    sigset_t mask = set_of(SIGUSR1, 0);
+    int fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    TEST_ASSERT(fd >= 0, "signalfd");
+    int status = fcntl(fd, F_GETFL);
+    TEST_ASSERT((status & O_ACCMODE) == O_RDWR && (status & O_NONBLOCK), "status flags");
+    TEST_ASSERT(fcntl(fd, F_GETFD) == FD_CLOEXEC, "close-on-exec");
+
+    struct signalfd_siginfo record;
+    expect_errno(read(fd, &record, sizeof(record) - 1), EINVAL, "short buffer");
+    expect_errno(write(fd, &record, sizeof(record)), EINVAL, "write");
+    expect_errno(syscall(SYS_signalfd4, -1, &mask, 4, 0), EINVAL, "mask size");
+    expect_errno(signalfd(-1, &mask, 0x1), EINVAL, "flags");
+    int event = eventfd(0, 0);
+    TEST_ASSERT(event >= 0, "eventfd");
+    expect_errno(signalfd(event, &mask, 0), EINVAL, "not a signalfd");
+    TEST_ASSERT(close(event) == 0, "close eventfd");
+    expect_errno(signalfd(1000, &mask, 0), EBADF, "closed descriptor");
+    // Replacing the mask returns the same descriptor.
+    sigset_t other = set_of(SIGUSR2, 0);
+    TEST_ASSERT(signalfd(fd, &other, 0) == fd, "replace mask");
+    TEST_ASSERT(close(fd) == 0, "close");
+}
+
+static void test_reads(void) {
+    sigset_t mask = set_of(SIGUSR1, SIGRTMIN);
+    int fd = signalfd(-1, &mask, SFD_NONBLOCK);
+    TEST_ASSERT(fd >= 0, "signalfd");
+    struct signalfd_siginfo records[4];
+    expect_errno(read(fd, records, sizeof(records)), EAGAIN, "nothing pending");
+    TEST_ASSERT(readable(fd, 0) == 0, "not readable");
+
+    // Thread-directed, then process-directed.
+    TEST_ASSERT(raise(SIGUSR1) == 0, "raise");
+    TEST_ASSERT(readable(fd, 0) == 1, "readable");
+    expect_one(fd, SIGUSR1, SI_TKILL, getpid(), "raised");
+    TEST_ASSERT(kill(getpid(), SIGUSR1) == 0, "kill");
+    expect_one(fd, SIGUSR1, SI_USER, getpid(), "killed");
+
+    // Real-time signals queue, and one read returns several records.
+    TEST_ASSERT(kill(getpid(), SIGRTMIN) == 0, "kill rt");
+    TEST_ASSERT(kill(getpid(), SIGRTMIN) == 0, "kill rt again");
+    TEST_ASSERT(read_records(fd, records, 4) == 2, "two rt records");
+    TEST_ASSERT(records[0].ssi_signo == (uint32_t)SIGRTMIN, "rt signo");
+    TEST_ASSERT(records[1].ssi_signo == (uint32_t)SIGRTMIN, "rt signo again");
+
+    // A signal outside the mask stays pending.
+    TEST_ASSERT(raise(SIGUSR2) == 0, "raise outside mask");
+    expect_errno(read(fd, records, sizeof(records)), EAGAIN, "outside mask");
+    sigset_t pending;
+    TEST_ASSERT(sigpending(&pending) == 0 && sigismember(&pending, SIGUSR2), "still pending");
+    sigset_t usr2 = set_of(SIGUSR2, 0);
+    TEST_ASSERT(signalfd(fd, &usr2, 0) == fd, "replace mask");
+    expect_one(fd, SIGUSR2, SI_TKILL, getpid(), "after replacing mask");
+
+    // select reports it readable too.
+    TEST_ASSERT(raise(SIGUSR2) == 0, "raise for select");
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(fd, &readfds);
+    struct timeval zero = {0, 0};
+    TEST_ASSERT(select(fd + 1, &readfds, NULL, NULL, &zero) == 1 && FD_ISSET(fd, &readfds),
+                "select");
+    expect_one(fd, SIGUSR2, SI_TKILL, getpid(), "after select");
+    TEST_ASSERT(close(fd) == 0, "close");
+}
+
+// A fork child shares the descriptor's mask, but reads its own signals.
+static void test_fork_shares_mask(void) {
+    sigset_t mask = set_of(SIGUSR1, 0);
+    int fd = signalfd(-1, &mask, SFD_NONBLOCK);
+    TEST_ASSERT(fd >= 0, "signalfd");
+    TEST_ASSERT(raise(SIGUSR1) == 0, "raise in parent");
+    pid_t child = fork();
+    TEST_ASSERT(child >= 0, "fork");
+    if (child == 0) {
+        struct signalfd_siginfo record;
+        if (read(fd, &record, sizeof(record)) != -1 || errno != EAGAIN) {
+            _exit(1);
+        }
+        sigset_t usr2 = set_of(SIGUSR2, 0);
+        _exit(signalfd(fd, &usr2, 0) == fd ? 0 : 2);
+    }
+    int status;
+    TEST_ASSERT(waitpid(child, &status, 0) == child, "waitpid");
+    TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0, "child status");
+    // Take the blocked SIGCHLD the child's exit left pending.
+    sigset_t chld = set_of(SIGCHLD, 0);
+    struct timespec zero = {0, 0};
+    TEST_ASSERT(sigtimedwait(&chld, NULL, &zero) == SIGCHLD, "SIGCHLD pending");
+    struct signalfd_siginfo record;
+    expect_errno(read(fd, &record, sizeof(record)), EAGAIN, "mask the child replaced");
+    sigset_t usr1 = set_of(SIGUSR1, 0);
+    TEST_ASSERT(signalfd(fd, &usr1, 0) == fd, "restore mask");
+    expect_one(fd, SIGUSR1, SI_TKILL, getpid(), "parent's own signal");
+    TEST_ASSERT(close(fd) == 0, "close");
+}
+
+static void *read_one(void *fd) {
+    struct signalfd_siginfo record;
+    ssize_t n = read(*(int *)fd, &record, sizeof(record));
+    return (void *)(intptr_t)(n == sizeof(record) ? (int)record.ssi_signo : -1);
+}
+
+// A read blocked in one thread uses the mask another thread replaces.
+static void test_mask_replaced_while_reading(void) {
+    sigset_t mask = set_of(SIGUSR1, 0);
+    int fd = signalfd(-1, &mask, 0);
+    TEST_ASSERT(fd >= 0, "signalfd");
+    pthread_t reader;
+    TEST_ASSERT(pthread_create(&reader, NULL, read_one, &fd) == 0, "pthread_create");
+    struct timespec delay = {0, 50 * 1000 * 1000};
+    nanosleep(&delay, NULL);
+    TEST_ASSERT(kill(getpid(), SIGUSR2) == 0, "kill");
+    sigset_t usr2 = set_of(SIGUSR2, 0);
+    TEST_ASSERT(signalfd(fd, &usr2, 0) == fd, "replace mask");
+    void *signo;
+    TEST_ASSERT(pthread_join(reader, &signo) == 0, "pthread_join");
+    TEST_ASSERT((intptr_t)signo == SIGUSR2, "read the new mask's signal");
+    TEST_ASSERT(close(fd) == 0, "close");
+}
+
+// Blocking polls and reads wake for signals another process sends, and for SIGCHLD. The child
+// sends each signal only once the parent asks, so standard signals don't merge.
+static void test_wakeups(void) {
+    sigset_t mask = set_of(SIGUSR1, SIGCHLD);
+    int fd = signalfd(-1, &mask, 0);
+    TEST_ASSERT(fd >= 0, "signalfd");
+    int go[2];
+    TEST_ASSERT(pipe(go) == 0, "pipe");
+    pid_t parent = getpid();
+    pid_t child = fork();
+    TEST_ASSERT(child >= 0, "fork");
+    if (child == 0) {
+        close(go[1]);
+        char byte;
+        for (int i = 0; i < 2; i++) {
+            if (read(go[0], &byte, 1) != 1) {
+                _exit(1);
+            }
+            kill(parent, SIGUSR1);
+        }
+        if (read(go[0], &byte, 1) != 1) {
+            _exit(1);
+        }
+        _exit(7);
+    }
+    TEST_ASSERT(close(go[0]) == 0, "close read end");
+    TEST_ASSERT(write(go[1], "a", 1) == 1, "ask for first");
+    TEST_ASSERT(readable(fd, -1) == 1, "poll woken");
+    expect_one(fd, SIGUSR1, SI_USER, child, "first from child");
+    TEST_ASSERT(write(go[1], "b", 1) == 1, "ask for second");
+    expect_one(fd, SIGUSR1, SI_USER, child, "second from child, blocking read");
+    TEST_ASSERT(write(go[1], "c", 1) == 1, "ask for exit");
+    struct signalfd_siginfo record;
+    TEST_ASSERT(read(fd, &record, sizeof(record)) == sizeof(record), "read SIGCHLD");
+    TEST_ASSERT(record.ssi_signo == SIGCHLD, "SIGCHLD signo");
+    TEST_ASSERT(record.ssi_code == CLD_EXITED, "SIGCHLD code");
+    TEST_ASSERT(record.ssi_pid == (uint32_t)child, "SIGCHLD pid");
+    TEST_ASSERT(record.ssi_status == 7, "SIGCHLD status");
+    TEST_ASSERT(waitpid(child, NULL, 0) == child, "waitpid");
+    TEST_ASSERT(close(go[1]) == 0, "close write end");
+    TEST_ASSERT(close(fd) == 0, "close");
+}
+
+int main(void) {
+    sigset_t blocked = set_of(SIGUSR1, SIGUSR2);
+    sigaddset(&blocked, SIGRTMIN);
+    sigaddset(&blocked, SIGCHLD);
+    TEST_ASSERT(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0, "sigprocmask");
+    test_create_and_validate();
+    test_reads();
+    test_fork_shares_mask();
+    test_mask_replaced_while_reading();
+    test_wakeups();
+    printf("signalfd tests passed\n");
+    return 0;
+}

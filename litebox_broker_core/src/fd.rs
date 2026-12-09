@@ -686,7 +686,9 @@ impl BrokerProcess {
             if write {
                 let event = match &mut *object {
                     ObjectEntry::Event(event) => event,
-                    ObjectEntry::Timer(_) => return Err(BrokerError::InvalidArgument),
+                    ObjectEntry::Timer(_) | ObjectEntry::SignalMask(_) => {
+                        return Err(BrokerError::InvalidArgument);
+                    }
                     _ => return Err(BrokerError::UnsupportedOperation),
                 };
                 file.require(ObjectRights::WRITE)?;
@@ -1039,6 +1041,21 @@ impl BrokerProcess {
             file.require(ObjectRights::WAIT)?;
             timer.get()
         }))
+    }
+
+    /// Returns the bits of the signal mask at `fd`, after replacing them with `mask` if given.
+    pub fn fd_signal_mask(&self, fd: GuestFd, mask: Option<u64>) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let mut object = file.object.write();
+        let ObjectEntry::SignalMask(signal_mask) = &mut *object else {
+            return Err(BrokerError::InvalidArgument);
+        };
+        file.require(if mask.is_some() {
+            ObjectRights::WRITE
+        } else {
+            ObjectRights::WAIT
+        })?;
+        Ok(FdResponse::SignalMask(signal_mask.update(mask)))
     }
 
     /// Encodes a snapshot in the caller's shared buffer format.

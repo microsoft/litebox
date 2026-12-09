@@ -13,13 +13,13 @@ use litebox::{
 };
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FD_POLL_BITMAP_SIZE, GuestFd},
+    fd::{FD_POLL_BITMAP_SIZE, FdInfo, FdKind, GuestFd},
     readiness::ReadinessFlags,
     readiness_queue::{ReadinessQueueEntryFlags, ReadinessQueueInterest},
 };
 use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
-use super::fd_cache::fd_errno;
+use super::fd_cache::{Fd, fd_errno};
 use crate::{ShimPlatform, Task};
 
 bitflags::bitflags! {
@@ -87,6 +87,8 @@ struct PollEntry {
     mask: Events,
     revents: Events,
     object: Option<ObjectHandle>,
+    /// The signal file `fd` referred to at the last scan.
+    signalfd: Option<FdInfo>,
 }
 
 impl PollSet {
@@ -124,6 +126,7 @@ impl PollSet {
             mask: mask | Events::ALWAYS_POLLED,
             revents: Events::empty(),
             object: None,
+            signalfd: None,
         });
         Ok(())
     }
@@ -150,15 +153,29 @@ impl PollSet {
                 )
                 .map_err(|error| fd_errno(error, Errno::ENOMEM))?;
             let mut ready = false;
+            let mut signalfds = false;
             for entry in &mut self.entries {
                 entry.object = None;
+                entry.signalfd = None;
                 entry.revents = match entry.fd {
                     None => Events::empty(),
                     Some(fd) => match samples.binary_search_by_key(&fd, |sample| sample.fd) {
                         Ok(index) => {
                             let sample = samples[index];
                             entry.object = Some(sample.object);
-                            readiness_events(sample.readiness) & entry.mask
+                            match task.files.borrow().fd(fd) {
+                                // A signal file's readiness is the polling thread's pending
+                                // signals, which the broker cannot see.
+                                Ok(Fd::Broker(info))
+                                    if info.kind == FdKind::SignalMask
+                                        && info.handle == sample.object =>
+                                {
+                                    entry.signalfd = Some(info);
+                                    signalfds = true;
+                                    task.signalfd_poll(info) & entry.mask
+                                }
+                                _ => readiness_events(sample.readiness) & entry.mask,
+                            }
                         }
                         Err(_) => Events::NVAL,
                     },
@@ -171,8 +188,20 @@ impl PollSet {
             let interests = self
                 .entries
                 .iter()
+                .filter(|entry| entry.signalfd.is_none())
                 .filter_map(|entry| Some((entry.object?, entry.mask)));
-            match wait.wait(cx, sequence, interests) {
+            // A signal, even a blocked one, or a replaced mask wakes this thread without ending
+            // the wait, so check the signal files again on each wakeup.
+            let entries = &self.entries;
+            let retry = || {
+                signalfds
+                    && entries.iter().any(|entry| {
+                        entry
+                            .signalfd
+                            .is_some_and(|info| !(task.signalfd_poll(info) & entry.mask).is_empty())
+                    })
+            };
+            match wait.wait_or(cx, sequence, interests, retry) {
                 Ok(()) => {}
                 Err(FdIoError::Wait(WaitError::TimedOut)) => return Ok(()),
                 Err(FdIoError::Wait(WaitError::Interrupted)) => return Err(Errno::ERESTARTNOHAND),

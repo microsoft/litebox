@@ -213,6 +213,7 @@ pub(super) fn handle<Memory: SharedMemory>(
                     count: u32::try_from(events.len()).expect("bounded epoll events"),
                 }
             }
+            FdOperation::SignalMask { fd, mask } => target.fd_signal_mask(fd, mask)?,
             FdOperation::File {
                 fd,
                 operation: FdFileOperation::MapShared { end, write },
@@ -422,6 +423,18 @@ fn create<Memory: SharedMemory>(
             )?;
             let ([first], revision) =
                 pending.install(process, target, [(handle, FdKind::Timer)], readiness)?;
+            return Ok(FdResponse::Installed {
+                revision,
+                first,
+                second: None,
+                peer: None,
+            });
+        }
+        FdCreate::SignalMask { mask, flags } => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = litebox_broker_core::signal_mask::create(process, mask, flags)?;
+            let ([first], revision) =
+                pending.install(process, target, [(handle, FdKind::SignalMask)], readiness)?;
             return Ok(FdResponse::Installed {
                 revision,
                 first,

@@ -1692,6 +1692,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::TimerfdCreate { clockid, flags } => {
                 syscall!(sys_timerfd_create(clockid, flags))
             }
+            SyscallRequest::Signalfd4 {
+                fd,
+                mask,
+                sizemask,
+                flags,
+            } => syscall!(sys_signalfd4(fd, mask, sizemask, flags)),
             SyscallRequest::TimerfdSettime {
                 fd,
                 flags,
