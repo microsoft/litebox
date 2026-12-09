@@ -16,7 +16,9 @@ use crate::readiness::ReadinessFlags;
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
-use crate::socket::{AcceptSocketRequest, CreateSocketRequest, SocketError, SocketType};
+use crate::socket::{
+    AcceptSocketRequest, CreateSocketRequest, ShutdownMode, SocketError, SocketType,
+};
 use crate::terminal::{TerminalOperation, TerminalResponse};
 use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
 use crate::unix_socket::{AcceptUnixSocketRequest, CreateUnixSocketRequest, UnixSocketError};
@@ -126,7 +128,7 @@ wire_enum! {
         Vsock(CreateVsockSocketRequest),
         AcceptInet(AcceptSocketRequest),
         AcceptUnix { request: AcceptUnixSocketRequest, kind: SocketType, name: Option<SharedBufferSequence> },
-        AcceptVsock { handle: ObjectHandle, flags: FileOpenFlags },
+        AcceptVsock { listener: FdIoTarget, flags: FileOpenFlags },
         /// An eventfd; semaphore mode consumes one credit per read instead of the full count.
         Event { initial_count: u64, flags: FileOpenFlags, semaphore: bool },
         Timer(CreateTimerRequest),
@@ -146,6 +148,34 @@ wire_enum! {
         Retry(u64),
         /// File I/O at an explicit position, without advancing the cursor.
         Positioned { fd: GuestFd, handle: ObjectHandle, offset: u64 },
+    }
+}
+
+impl From<FdInfo> for FdIoTarget {
+    fn from(info: FdInfo) -> Self {
+        Self::Number {
+            fd: info.number,
+            handle: info.handle,
+        }
+    }
+}
+
+wire_enum! {
+    /// Operations on an open vsock socket.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum VsockOperation {
+        Bind(VsockAddress),
+        Listen(u32),
+        Connect(VsockAddress),
+        CheckConnect,
+        CancelConnect,
+        TakeError,
+        Name { peer: bool },
+        Shutdown(ShutdownMode),
+        /// Wait for data or EOF without consuming data.
+        Probe { nonblocking: bool },
+        /// Transfer one stream window. `more` marks a write followed by more data.
+        Io { buffer: SharedBufferSequence, write: bool, more: bool, nonblocking: bool },
     }
 }
 
@@ -212,6 +242,7 @@ wire_enum! {
         PidfdWait { target: PidfdWaitTarget, nohang: bool },
         /// Select no namespaces to check that the source still has joinable namespaces.
         PidfdJoin { fd: GuestFd, children_pid_namespace: bool, mount_view: bool },
+        Vsock { socket: FdIoTarget, operation: VsockOperation },
     }
 }
 
@@ -264,5 +295,11 @@ wire_enum! {
         Terminal(TerminalResponse),
         ChildExit(ChildExit),
         JoinedNamespaces(JoinedNamespaces),
+        VsockName(Option<VsockAddress>),
+        VsockError(Option<SocketError>),
+        /// A nonblocking connect started.
+        Connecting,
+        /// A blocking connect was canceled before it completed.
+        ConnectInterrupted,
     }
 }

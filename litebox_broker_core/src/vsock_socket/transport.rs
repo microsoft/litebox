@@ -1096,7 +1096,7 @@ mod tests {
 
     use crate::readiness::ReadinessSink;
     use crate::test_support::TestBrokerBuilder;
-    use crate::vsock_socket::{self as core_vsock, AcceptedBrokerVsockSocket};
+    use crate::vsock_socket::{AcceptedBrokerVsockSocket, create, test_handles as core_vsock};
     use crate::{BrokerProcess, CallerCredential, ObjectRights, PolicyEngine, VsockPolicy};
 
     const GUEST_CID: VsockCid = VsockCid(7);
@@ -1488,7 +1488,7 @@ mod tests {
                 socket_type: SocketType::Stream,
                 flags: FileOpenFlags::NONBLOCKING,
             };
-            core_vsock::create(&self.guest, request, self.sink.clone()).unwrap()
+            create(&self.guest, request, self.sink.clone()).unwrap()
         }
 
         fn bind(&self, socket: ObjectHandle, cid: VsockCid, port: u32) -> SocketOutcome<()> {

@@ -999,7 +999,7 @@ mod tests {
     use litebox_broker_core::readiness::ReadinessSink;
     use litebox_broker_core::socket::PlatformStreamReceive;
     use litebox_broker_core::test_support::TestBrokerBuilder;
-    use litebox_broker_core::vsock_socket as core_vsock;
+    use litebox_broker_core::vsock_socket::{create, test_handles as core_vsock};
     use litebox_broker_core::{
         BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine,
         Result as BrokerResult, VsockPolicy,
@@ -1151,7 +1151,7 @@ mod tests {
                 socket_type: litebox_broker_protocol::socket::SocketType::Stream,
                 flags: FileOpenFlags::NONBLOCKING,
             };
-            core_vsock::create(&self.guest, request, self.sink.clone()).unwrap()
+            create(&self.guest, request, self.sink.clone()).unwrap()
         }
 
         fn listen(&self, port: u32, backlog: u32) -> ObjectHandle {

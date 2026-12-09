@@ -81,17 +81,17 @@ struct Table {
     blocked: Vec<(u64, OpenFile)>,
 }
 
-struct OpenFile {
-    object: Arc<RwLock<ObjectEntry>>,
-    identity: ObjectHandle,
+pub(crate) struct OpenFile {
+    pub(crate) object: Arc<RwLock<ObjectEntry>>,
+    pub(crate) identity: ObjectHandle,
     rights: ObjectRights,
-    offset: Option<u64>,
+    pub(crate) offset: Option<u64>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
 }
 
 impl OpenFile {
-    fn require(&self, rights: ObjectRights) -> Result<()> {
+    pub(crate) fn require(&self, rights: ObjectRights) -> Result<()> {
         if self.rights.intersects(rights) {
             Ok(())
         } else {
@@ -576,7 +576,7 @@ impl BrokerProcess {
         Ok((fs_file, file.rights))
     }
 
-    fn io_target(&self, target: FdIoTarget) -> Result<OpenFile> {
+    pub(crate) fn io_target(&self, target: FdIoTarget) -> Result<OpenFile> {
         let mut table = self.files.0.lock();
         let (fd, handle, offset) = match target {
             FdIoTarget::Number { fd, handle } => (fd, handle, None),
@@ -591,7 +591,7 @@ impl BrokerProcess {
         Ok(file)
     }
 
-    fn retain_io(&self, file: OpenFile) -> Result<u64> {
+    pub(crate) fn retain_io(&self, file: OpenFile) -> Result<u64> {
         let mut table = self.files.0.lock();
         if table.closed {
             return Err(BrokerError::PeerClosed);
