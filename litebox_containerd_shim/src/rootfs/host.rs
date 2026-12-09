@@ -3,18 +3,39 @@
 
 //! Host files: those the spec names (the image, bind sources), the guest service, and the archive.
 
-use std::fs::{File, Metadata, OpenOptions};
+#[cfg(windows)]
+use std::fs::OpenOptions;
+use std::fs::{File, Metadata};
 use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::Path;
 
-/// Never waits for a FIFO's writer.
+/// Opens a directory or regular file to read. Directories open directly, to trigger automounts.
 #[cfg(unix)]
 pub(super) fn open(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Err(Errno::NOTDIR) => {}
+        directory => return Ok(File::from(directory?)),
+    }
+    let pin = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?;
+    reopen(&pin)
+}
+
+/// Reopens the `O_PATH` `pin` to read if it is a regular file: opening a device can have side
+/// effects (`/dev/watchdog`), and opening a FIFO can block.
+#[cfg(unix)]
+pub(super) fn reopen(pin: &OwnedFd) -> io::Result<File> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    if FileType::from_raw_mode(rustix::fs::fstat(pin)?.st_mode) != FileType::RegularFile {
+        return Err(io::Error::other("not a regular file"));
+    }
+    let path = format!("/proc/self/fd/{}", pin.as_raw_fd());
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(File::from(rustix::fs::open(path, flags, Mode::empty())?))
 }
 
 /// Opens directories too, and never lets a pipe server impersonate the shim.

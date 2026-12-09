@@ -12,7 +12,7 @@ use std::os::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 
-use super::{NEW_DIRECTORY, Node, Source, check_depth, components, directory_mode, join};
+use super::{NEW_DIRECTORY, Node, Source, check_depth, components, directory_mode, host, join};
 use crate::spec::SERVED_PATHS;
 use crate::{Result, internal};
 
@@ -29,7 +29,7 @@ impl Directory {
         Ok((Self(root), directory_mode(status.st_mode)))
     }
 
-    /// Opens the image's file at the relative `path`.
+    /// Opens the image's regular file at the relative `path`.
     pub(super) fn open(&self, path: &str) -> io::Result<File> {
         let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut directory = None;
@@ -38,14 +38,9 @@ impl Directory {
             let at = directory.as_ref().unwrap_or(&self.0);
             directory = Some(rustix::fs::openat(at, component, flags, Mode::empty())?);
         }
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let at = directory.as_ref().unwrap_or(&self.0);
-        Ok(File::from(rustix::fs::openat(
-            at,
-            name,
-            flags,
-            Mode::empty(),
-        )?))
+        host::reopen(&rustix::fs::openat(at, name, flags, Mode::empty())?)
     }
 }
 
@@ -128,7 +123,7 @@ mod tests {
     use tar_core::parse::{Limits, ParseEvent, Parser};
 
     use crate::rootfs::tests::code;
-    use crate::rootfs::{MAX_IMAGE_DEPTH, RootFs};
+    use crate::rootfs::{MAX_IMAGE_DEPTH, RootFs, host};
     use crate::spec::{Bind, Network};
 
     fn files(root: &Path, paths: &[&str]) {
@@ -239,6 +234,74 @@ mod tests {
                 node("usr/new", directory, 0o755),
             ]
         );
+    }
+
+    #[test]
+    fn a_file_the_host_replaces_with_a_fifo_is_left_out_unopened() {
+        use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+        use rustix::fs::{FileType, Mode, OFlags};
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("rootfs");
+        files(&image, &["kept", "fifo"]);
+        let guest = dir.path().join("guest");
+        File::create(&guest).unwrap();
+        let fs = RootFs::build(&image, &guest, &[], "/", &Network::Daemon).unwrap();
+        let fifo = image.join("fifo");
+        std::fs::remove_file(&fifo).unwrap();
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from(0o644), 0).unwrap();
+        // With both ends held, opening it cannot block.
+        let flags = OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let _ends = rustix::fs::open(&fifo, flags, Mode::empty()).unwrap();
+        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+        inotify::add_watch(&watch, &fifo, WatchFlags::OPEN).unwrap();
+        let archive = dir.path().join("rootfs.tar");
+        fs.write_archive(&archive, "/r").unwrap();
+        let mut events = [0; 256];
+        let read = rustix::io::read(&watch, &mut events);
+        assert_eq!(read, Err(rustix::io::Errno::AGAIN), "the FIFO was opened");
+        let data = std::fs::read(&archive).unwrap();
+        let (mut parser, mut offset, mut paths) = (Parser::new(Limits::default()), 0, Vec::new());
+        while let ParseEvent::Entry { consumed, entry } = parser.parse(&data[offset..]).unwrap() {
+            paths.push(String::from_utf8(entry.path.to_vec()).unwrap());
+            offset += consumed + usize::try_from(entry.size.next_multiple_of(512)).unwrap();
+        }
+        assert!(paths.iter().any(|path| path == "r/kept"), "{paths:?}");
+        assert!(!paths.iter().any(|path| path == "r/fifo"), "{paths:?}");
+    }
+
+    #[test]
+    fn host_files_open_only_if_regular_files_or_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let mode = rustix::fs::Mode::from(0o644);
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, rustix::fs::FileType::Fifo, mode, 0).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "content").unwrap();
+        assert!(host::open(&fifo).is_err());
+        assert!(host::open(Path::new("/dev/null")).is_err());
+        let content = std::io::read_to_string(host::open(&file).unwrap()).unwrap();
+        assert_eq!(content, "content");
+        assert!(host::open(dir.path()).unwrap().metadata().unwrap().is_dir());
+    }
+
+    #[test]
+    fn a_host_file_under_a_write_lease_fails_rather_than_waits() {
+        use std::os::fd::AsRawFd as _;
+        /// Missing from `libc`.
+        const F_SETSIG: libc::c_int = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, "content").unwrap();
+        let leased = File::open(&path).unwrap();
+        // Breaking the lease signals this process: with SIGURG, ignored.
+        // SAFETY: `fcntl` on a descriptor this test owns, with integer arguments.
+        unsafe {
+            assert_eq!(libc::fcntl(leased.as_raw_fd(), F_SETSIG, libc::SIGURG), 0);
+            let lease = libc::fcntl(leased.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK);
+            assert_eq!(lease, 0, "{}", std::io::Error::last_os_error());
+        }
+        let error = host::open(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
