@@ -2819,32 +2819,55 @@ fn an_unconnected_udp_socket_takes_datagrams_only_from_those_it_sent_to() {
 }
 
 #[test]
-fn a_udp_socket_s_contacted_destinations_are_bounded_until_it_connects() {
+fn a_udp_socket_takes_datagrams_from_its_most_recent_destinations() {
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
     let process = test.process();
     let socket = test.socket(&process, SocketType::Datagram);
+    let bound = address([0, 0, 0, 0], 7000);
+    assert_eq!(
+        core_socket::bind(&process, socket, bound),
+        Ok(SocketOutcome::Completed(bound))
+    );
+    let guest = SocketAddrV4::new(GUEST_IPV4_ADDRESS, 7000);
     let destination = |port| SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, port);
-    let send = |port| {
-        core_socket::send_to(
+    let mut send = |port| {
+        let sent = core_socket::send_to(
             &process,
             socket,
             b"x",
             SendFlags::NONE,
             Some(destination(port)),
-        )
+        );
+        pump(&test, &mut host, |_| true);
+        sent
     };
     for port in (1000..).take(udp::MAX_UDP_CONTACTED) {
         assert_eq!(send(port), Ok(SocketOutcome::Completed(1)));
-        pump(&test, &mut host, |_| true);
     }
-    assert_eq!(send(5000), Err(BrokerError::ResourceExhausted));
-    // Connected, it takes only its peer's datagrams, and records none.
-    assert_eq!(
-        core_socket::connect(&process, socket, destination(5000)),
-        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
-    );
+    // Sending to the first again makes the second the one sent to least recently.
+    assert_eq!(send(1000), Ok(SocketOutcome::Completed(1)));
     assert_eq!(send(5000), Ok(SocketOutcome::Completed(1)));
-    assert_eq!(send(5001), Ok(SocketOutcome::Completed(1)));
+
+    let arrive = |port, data: &[u8]| {
+        wire.to_guest
+            .lock()
+            .push_back(udp_frame(wire, destination(port), guest, data));
+        test.provider.poll();
+    };
+    arrive(1001, b"evicted");
+    arrive(1000, b"first");
+    arrive(5000, b"newest");
+    let receive = || receive_data_from(&process, socket, 100, ReceiveFromFlags::NONE);
+    for (port, data) in [(1000, &b"first"[..]), (5000, &b"newest"[..])] {
+        let SocketOutcome::Completed(datagram) = receive().unwrap() else {
+            panic!("receive failed");
+        };
+        assert_eq!(
+            (datagram.data, datagram.source_address),
+            (data.to_vec(), destination(port))
+        );
+    }
+    assert_eq!(receive().map(|_| ()), Err(BrokerError::WouldBlock));
 }

@@ -869,7 +869,7 @@ fn guest_udp_queue_pressure_drops_new_datagrams_successfully() {
 }
 
 #[test]
-fn udp_external_peer_authorization_is_bounded_without_eviction() {
+fn udp_reply_peers_evict_the_one_sent_to_least_recently() {
     // Allow a host-local peer for each of the socket's reply peers.
     let provider = Arc::new(
         UserlandSocketProvider::new(
@@ -882,7 +882,7 @@ fn udp_external_peer_authorization_is_bounded_without_eviction() {
         PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
             .with_socket_policy(gateway_udp_policy()),
         BrokerCoreLimits::new_with_all_limits(2, 0, 1, 1),
-        provider,
+        provider.clone(),
     )
     .unwrap();
     let process = broker
@@ -892,62 +892,60 @@ fn udp_external_peer_authorization_is_bounded_without_eviction() {
     let (retired, _retirements) = channel();
     let readiness = Arc::new(TestReadinessSink { published, retired });
     let handle = create_udp_socket(&process, readiness);
+    let send = |address| send_datagram(&process, handle, b"x", SendFlags::NONE, Some(address));
 
     let first = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    first.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     let first_address = gateway_address(socket_address_v4(first.local_addr().unwrap()));
-    assert_eq!(
-        send_datagram(&process, handle, b"x", SendFlags::NONE, Some(first_address),),
-        Ok(SocketOutcome::Completed(1))
-    );
+    assert_eq!(send(first_address), Ok(SocketOutcome::Completed(1)));
+    first.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     let mut byte = [0];
     let (_, host_source) = first.recv_from(&mut byte).unwrap();
     let host_source = socket_address_v4(host_source);
-
-    let mut peers = Vec::new();
-    while peers.len() < MAX_UDP_EXTERNAL_PEERS_PER_SOCKET - 1 {
+    let bind_peer = || loop {
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let address = gateway_address(socket_address_v4(peer.local_addr().unwrap()));
-        if address.port() == host_source.port() {
-            continue;
-        }
-        assert_eq!(
-            send_datagram(&process, handle, b"x", SendFlags::NONE, Some(address),),
-            Ok(SocketOutcome::Completed(1))
-        );
-        peers.push(peer);
-    }
-    let overflow = loop {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        if socket.local_addr().unwrap().port() != host_source.port() {
-            break socket;
+        if peer.local_addr().unwrap().port() != host_source.port() {
+            let address = gateway_address(socket_address_v4(peer.local_addr().unwrap()));
+            break (peer, address);
         }
     };
+    let peers: Vec<_> = (1..MAX_UDP_EXTERNAL_PEERS_PER_SOCKET)
+        .map(|_| {
+            let (peer, address) = bind_peer();
+            assert_eq!(send(address), Ok(SocketOutcome::Completed(1)));
+            peer
+        })
+        .collect();
+    // Sending to the first peer again makes the second the one sent to least recently.
+    assert_eq!(send(first_address), Ok(SocketOutcome::Completed(1)));
+    let (newest, newest_address) = bind_peer();
+    assert_eq!(send(newest_address), Ok(SocketOutcome::Completed(1)));
     assert_eq!(
-        send_datagram(
-            &process,
-            handle,
-            b"overflow",
-            SendFlags::NONE,
-            Some(gateway_address(socket_address_v4(
-                overflow.local_addr().unwrap(),
-            ))),
-        ),
-        Err(BrokerError::ResourceExhausted)
+        provider.core.udp_external_peer_count(),
+        MAX_UDP_EXTERNAL_PEERS_PER_SOCKET
     );
 
-    first.send_to(b"reply", host_source).unwrap();
-    wait_until_ready(&process, &publications, handle, ReadinessFlags::READ);
-    let mut reply = [0; 5];
+    peers[0].send_to(b"evicted", host_source).unwrap();
+    for (sender, expected, source_address) in [
+        (&first, &b"first"[..], first_address),
+        (&newest, &b"newest"[..], newest_address),
+    ] {
+        sender.send_to(expected, host_source).unwrap();
+        wait_until_ready(&process, &publications, handle, ReadinessFlags::READ);
+        let mut reply = [0; 6];
+        assert_eq!(
+            receive_datagram_into(&process, handle, &mut reply, ReceiveFromFlags::NONE),
+            Ok(SocketOutcome::Completed(PlatformDatagramReceive {
+                received: expected.len(),
+                datagram_length: expected.len(),
+                source_address,
+            }))
+        );
+        assert_eq!(&reply[..expected.len()], expected);
+    }
     assert_eq!(
-        receive_datagram_into(&process, handle, &mut reply, ReceiveFromFlags::NONE,),
-        Ok(SocketOutcome::Completed(PlatformDatagramReceive {
-            received: 5,
-            datagram_length: 5,
-            source_address: first_address,
-        }))
+        receive_datagram_into(&process, handle, &mut byte, ReceiveFromFlags::NONE),
+        Err(BrokerError::WouldBlock)
     );
-    assert_eq!(&reply, b"reply");
 }
 
 #[test]

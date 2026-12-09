@@ -53,6 +53,8 @@ use super::{
 use crate::publish::Protocol;
 
 pub(super) const MAX_REJECTED_UDP_DATAGRAMS_PER_COMMAND: usize = 64;
+/// How many external peers an unconnected socket accepts replies from. A send to another evicts
+/// the one sent to least recently.
 pub(super) const MAX_UDP_EXTERNAL_PEERS_PER_SOCKET: usize = 64;
 const MAX_UDP_QUEUE_DATAGRAMS_PER_SOCKET: usize = 64;
 const MAX_UDP_QUEUE_BYTES_PER_SOCKET: usize = 4 * MAX_UDP_DATAGRAM_SIZE as usize;
@@ -292,7 +294,9 @@ impl UdpTopology {
 
 impl Topology {
     /// Charges one external reply peer to `process_key` if the global
-    /// and per-process limits allow it.
+    /// and per-process limits allow it. If the peer replaces an evicted one,
+    /// `evicted_host_local` says whether that one was host-local, and its
+    /// charge is released at once.
     ///
     /// A peer on a host-local address also keeps native endpoints off its
     /// port (see [`UdpPorts::port_conflicts`]). Such peers are limited to one
@@ -304,38 +308,49 @@ impl Topology {
         &mut self,
         process_key: ProcessKey,
         host_local: bool,
+        evicted_host_local: Option<bool>,
         max_sockets: usize,
         max_sockets_per_process: usize,
     ) -> BrokerResult<()> {
         let local = usize::from(host_local);
-        let global = self
-            .udp
-            .external_peer_count
-            .checked_add(1)
-            .filter(|count| *count <= max_sockets.saturating_mul(MAX_UDP_EXTERNAL_PEERS_PER_SOCKET))
-            .ok_or(BrokerError::ResourceExhausted)?;
-        let global_local = self
-            .udp
-            .local_peer_count
-            .checked_add(local)
-            .filter(|count| *count <= max_sockets)
-            .ok_or(BrokerError::ResourceExhausted)?;
+        let released = usize::from(evicted_host_local.is_some());
+        let released_local = usize::from(evicted_host_local == Some(true));
+        // The released peer is among those counted, so the subtraction cannot underflow.
+        let charged = |count: usize, added: usize, released: usize, limit: usize| {
+            count
+                .checked_add(added)
+                .map(|count| count - released)
+                .filter(|count| *count <= limit)
+                .ok_or(BrokerError::ResourceExhausted)
+        };
+        let global = charged(
+            self.udp.external_peer_count,
+            1,
+            released,
+            max_sockets.saturating_mul(MAX_UDP_EXTERNAL_PEERS_PER_SOCKET),
+        )?;
+        let global_local = charged(
+            self.udp.local_peer_count,
+            local,
+            released_local,
+            max_sockets,
+        )?;
         let process = self
             .processes
             .get_mut(&process_key)
             .ok_or(BrokerError::Internal)?;
-        let process_count = process
-            .udp_external_peer_count
-            .checked_add(1)
-            .filter(|count| {
-                *count <= max_sockets_per_process.saturating_mul(MAX_UDP_EXTERNAL_PEERS_PER_SOCKET)
-            })
-            .ok_or(BrokerError::ResourceExhausted)?;
-        let process_local = process
-            .udp_local_peer_count
-            .checked_add(local)
-            .filter(|count| *count <= max_sockets_per_process)
-            .ok_or(BrokerError::ResourceExhausted)?;
+        let process_count = charged(
+            process.udp_external_peer_count,
+            1,
+            released,
+            max_sockets_per_process.saturating_mul(MAX_UDP_EXTERNAL_PEERS_PER_SOCKET),
+        )?;
+        let process_local = charged(
+            process.udp_local_peer_count,
+            local,
+            released_local,
+            max_sockets_per_process,
+        )?;
         process.udp_external_peer_count = process_count;
         process.udp_local_peer_count = process_local;
         self.udp.external_peer_count = global;
@@ -712,7 +727,8 @@ pub(super) struct UdpSocketState {
     pub(super) next_receive_origin: UdpReceiveOrigin,
     pub(super) native_endpoint: Option<UdpNativeEndpoint>,
     /// The external peers an unconnected socket accepts replies from, by
-    /// host address. Each holds a reference in `udp_ports`.
+    /// host address: at most [`MAX_UDP_EXTERNAL_PEERS_PER_SOCKET`], those it
+    /// sent to most recently. Each holds a reference in `udp_ports`.
     external_peers: HashMap<SocketAddrV4, UdpReplyPeer>,
     /// The error a send to an unreachable internal peer leaves, which the
     /// next call reports before any of the native endpoint's.
@@ -753,6 +769,8 @@ struct UdpReplyPeer {
     /// Whether the peer was host-local when added, so that it is charged as
     /// host-local and keeps native endpoints off its port.
     host_local: bool,
+    /// When the socket last sent to the peer.
+    last_sent: Instant,
 }
 
 /// How many of `peers` are charged as host-local.
@@ -1211,7 +1229,9 @@ impl SocketEntry<'_> {
     }
 
     /// Lets an unconnected socket accept replies from `external_destination`,
-    /// and returns whether the peer is new.
+    /// and returns whether the peer is new. A new peer evicts the one sent to
+    /// least recently from a full table, but only once nothing else can fail,
+    /// so a failed reservation leaves the table as it was.
     fn reserve_udp_external_peer(
         &mut self,
         external_destination: SocketAddrV4,
@@ -1219,40 +1239,55 @@ impl SocketEntry<'_> {
         let core = self.core();
         let process_key = self.process_key();
         let host_destination = core.udp_host_destination(external_destination);
+        let now = Instant::now();
         let udp = self.udp_state_mut()?;
-        if let Some(existing) = udp.external_peers.get(&host_destination) {
+        if let Some(existing) = udp.external_peers.get_mut(&host_destination) {
             if existing.address != external_destination {
                 return Err(BrokerError::Internal);
             }
+            existing.last_sent = now;
             return Ok(SocketOutcome::Completed(false));
         }
-        if udp.external_peers.len() >= MAX_UDP_EXTERNAL_PEERS_PER_SOCKET {
-            return Err(BrokerError::ResourceExhausted);
-        }
+        // Reserve even when evicting: an insert after a removal may still need to grow the table.
         udp.external_peers
             .try_reserve(1)
             .map_err(|_| BrokerError::OutOfMemory)?;
+        let evicted = if udp.external_peers.len() >= MAX_UDP_EXTERNAL_PEERS_PER_SOCKET {
+            udp.external_peers
+                .iter()
+                .min_by_key(|(_, peer)| peer.last_sent)
+                .map(|(host_address, peer)| (*host_address, *peer))
+        } else {
+            None
+        };
         // With host addressing, the broker stages no native endpoints, so a peer blocks no port.
         let host_local = !core.host_addressed() && is_local_ipv4_address(*host_destination.ip());
-        let local = usize::from(host_local);
-        lock(&core.topology).charge_udp_external_peer(
+        if let SocketOutcome::Failed(error) =
+            write_lock(&core.udp_ports).add_peer(host_destination, host_local)?
+        {
+            return Ok(SocketOutcome::Failed(error));
+        }
+        let charged = lock(&core.topology).charge_udp_external_peer(
             process_key,
             host_local,
+            evicted.map(|(_, peer)| peer.host_local),
             core.max_sockets,
             core.max_sockets_per_process,
-        )?;
-        let added = write_lock(&core.udp_ports).add_peer(host_destination, host_local);
-        if !matches!(added, Ok(SocketOutcome::Completed(()))) {
-            lock(&core.topology).release_udp_external_peers(process_key, 1, local);
+        );
+        if let Err(error) = charged {
+            write_lock(&core.udp_ports).remove_peer(host_destination, host_local);
+            return Err(error);
         }
-        if let SocketOutcome::Failed(error) = added? {
-            return Ok(SocketOutcome::Failed(error));
+        if let Some((host_address, peer)) = evicted {
+            udp.external_peers.remove(&host_address);
+            write_lock(&core.udp_ports).remove_peer(host_address, peer.host_local);
         }
         udp.external_peers.insert(
             host_destination,
             UdpReplyPeer {
                 address: external_destination,
                 host_local,
+                last_sent: now,
             },
         );
         Ok(SocketOutcome::Completed(true))
@@ -1413,7 +1448,8 @@ impl SocketEntry<'_> {
 
     /// Sends a datagram to an external host, staging the socket's native
     /// endpoint first if needed. With `authorize_reply`, the socket also
-    /// accepts replies from the destination.
+    /// accepts replies from the destination. A peer that this evicts stays
+    /// evicted even if the send fails.
     pub(super) fn send_to_external_udp(
         &mut self,
         data: RawParts<'_>,

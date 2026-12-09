@@ -58,7 +58,7 @@ const MAX_RECEIVED_BYTES_FROM_PROCESS: usize = 2 * MAX_UDP_DATAGRAM_SIZE as usiz
 
 /// An unconnected socket takes datagrams from beyond the guest from at most
 /// this many destinations it sent to, as the userland broker's unconnected
-/// sockets' peers; a send to more fails.
+/// sockets' peers: a send to another evicts the one sent to least recently.
 pub(super) const MAX_UDP_CONTACTED: usize = 64;
 
 struct Datagram {
@@ -86,7 +86,8 @@ pub(super) struct Udp {
     read_shutdown: bool,
     write_shutdown: bool,
     /// While unconnected, the destinations beyond the guest it sent to, whose
-    /// datagrams it takes; at most [`MAX_UDP_CONTACTED`].
+    /// datagrams it takes, least recently sent to first; at most
+    /// [`MAX_UDP_CONTACTED`].
     contacted: Vec<SocketAddrV4>,
 }
 
@@ -578,19 +579,26 @@ impl Stack {
             else {
                 return Err(BrokerError::Internal);
             };
-            // An unconnected socket takes the replies of those it sends to.
-            let contacted = udp.peer.is_none() && !udp.contacted.contains(&destination);
-            if contacted {
-                if udp.contacted.len() >= MAX_UDP_CONTACTED {
-                    return Err(BrokerError::ResourceExhausted);
+            // An unconnected socket takes the replies of those it sent to most recently. One it
+            // evicts stays evicted even if the send fails.
+            let mut added = false;
+            if udp.peer.is_none() {
+                if let Some(index) = udp.contacted.iter().position(|&c| c == destination) {
+                    udp.contacted[index..].rotate_left(1);
+                } else {
+                    if udp.contacted.len() >= MAX_UDP_CONTACTED {
+                        udp.contacted.remove(0);
+                    } else {
+                        udp.contacted
+                            .try_reserve(1)
+                            .map_err(|_| BrokerError::OutOfMemory)?;
+                    }
+                    udp.contacted.push(destination);
+                    added = true;
                 }
-                udp.contacted
-                    .try_reserve(1)
-                    .map_err(|_| BrokerError::OutOfMemory)?;
-                udp.contacted.push(destination);
             }
             let sent = udp.send_external(&mut self.sockets, data, source, destination);
-            if contacted && !matches!(sent, Ok(SocketOutcome::Completed(_))) {
+            if added && !matches!(sent, Ok(SocketOutcome::Completed(_))) {
                 udp.contacted.pop();
             }
             return sent;
