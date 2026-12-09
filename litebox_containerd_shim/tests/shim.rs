@@ -822,6 +822,98 @@ fn a_published_port_reaches_a_guest_server() {
     shim.finish(pid);
 }
 
+/// In a network namespace of the container's own, a guest server is at the namespace's address
+/// and port, and admits its clients by their own addresses.
+#[test]
+#[ignore = "needs root; CI runs it under `unshare --map-auto -rm`"]
+fn as_root_guest_sockets_are_those_of_the_container_s_own_network_namespace() {
+    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "serve"]));
+    shim.configure(|spec| {
+        // As Docker and CRI set it: a deprivileged broker binds port 80 only with it.
+        spec["linux"] = serde_json::json!({
+            "namespaces": [{"type": "network"}],
+            "sysctl": {"net.ipv4.ip_unprivileged_port_start": "0"},
+        });
+        spec["annotations"] = serde_json::json!({"io.litebox.ingress.tcp": "127.0.0.1/32"});
+    });
+    let broker = shim.create().unwrap();
+    shim.start("").unwrap();
+    shim.wait_output("c.out", "listening\n");
+    let namespace = File::open(format!("/proc/{broker}/ns/net")).unwrap();
+    let hello = std::thread::spawn(move || {
+        // SAFETY: `namespace` is a network namespace's descriptor; this thread alone joins it.
+        assert_eq!(
+            unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) },
+            0
+        );
+        let stream = std::net::TcpStream::connect("127.0.0.1:80").unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        std::io::read_to_string(stream).unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!(hello, "hello");
+    assert_eq!(shim.wait(""), 0);
+    shim.finish(broker);
+}
+
+/// A CRI pod's application container is on its sandbox's network, here a namespace of the
+/// sandbox's own, where a bound `resolv.conf` keeps its loopback nameservers.
+#[test]
+#[ignore = "needs root; CI runs it under `unshare --map-auto -rm`"]
+fn as_root_a_pod_s_application_container_is_on_its_sandbox_s_own_network() {
+    let mut shim = Shim::launch(Backend::Userland, &process(&["guest", "root", "wait"]));
+    let resolv = shim.path("resolv");
+    std::fs::write(&resolv, "nameserver 127.0.0.11\n").unwrap();
+    shim.configure(|spec| {
+        spec["linux"] = serde_json::json!({"namespaces": [{"type": "network"}]});
+        spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"});
+        spec["mounts"].as_array_mut().unwrap().push(
+            serde_json::json!({"destination": "/etc/resolv.conf", "type": "bind", "source": resolv}),
+        );
+    });
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let later = application(&shim, "d", &["guest", "read", "/bin", "/etc/resolv.conf"]);
+    // Its own spec has no network namespace, so it alone would be on the daemon's; the sandbox's
+    // decides.
+    let config = later.join("config.json");
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    spec["linux"] = serde_json::json!({"namespaces": [{"type": "pid"}, {"type": "mount"}]});
+    std::fs::write(&config, spec.to_string()).unwrap();
+    let create = CreateTaskRequest {
+        id: "d".to_owned(),
+        bundle: later.to_str().unwrap().to_owned(),
+        stdout: format!("file://{}", shim.path("d.out")),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.create(deadline(), &create).unwrap().pid, pid);
+    let start = StartRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.start(deadline(), &start).unwrap();
+    let wait = WaitRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
+    let output = shim.output("d.out");
+    assert!(
+        output.lines().any(|line| line == "nameserver 127.0.0.11"),
+        "{output}"
+    );
+    let delete = DeleteRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.delete(deadline(), &delete).unwrap();
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
+}
+
 fn execs_take_input_and_their_output_comes_before_their_exit(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "family"]));
     let pid = shim.create().unwrap();
@@ -1546,7 +1638,7 @@ fn as_root_the_broker_joins_or_creates_the_container_s_network_namespace(backend
         std::fs::metadata(path).unwrap().ino()
     };
     // Joined: one held by a child, killed alone before anything can panic, whose loopback the
-    // guest reaches as 10.0.2.1.
+    // userland guest reaches at 127.0.0.1 and the VMs' guests at 10.0.2.1.
     let mut holder = Command::new("unshare")
         .args(["--net", "sh", "-c", "ip link set lo up && exec sleep 60"])
         .spawn()
@@ -1569,11 +1661,18 @@ fn as_root_the_broker_joins_or_creates_the_container_s_network_namespace(backend
     .unwrap();
     let port = server.local_addr().unwrap().port();
     let server = serve_once(server);
-    let mut shim = Shim::launch(backend, &process(&["guest", "tcp", &port.to_string()]));
+    let loopback = match backend {
+        Backend::Userland => "127.0.0.1",
+        Backend::Vm | Backend::CloudHypervisor => "10.0.2.1",
+    };
+    let mut shim = Shim::launch(
+        backend,
+        &process(&["guest", "tcp", &format!("{loopback}:{port}")]),
+    );
     shim.configure(|spec| {
         spec["linux"] = serde_json::json!({"namespaces": [{"type": "network", "path": path}]});
         spec["annotations"] =
-            serde_json::json!({"io.litebox.egress.tcp": format!("10.0.2.1/32:{port}")});
+            serde_json::json!({"io.litebox.egress.tcp": format!("{loopback}/32:{port}")});
     });
     let broker = shim.create();
     let joined = broker.as_ref().map(|broker| namespace(broker));
@@ -2474,7 +2573,7 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         (
             "linux",
             serde_json::json!({"namespaces": [{"type": "network", "path": fifo}]}),
-            Code::INTERNAL,
+            Code::FAILED_PRECONDITION,
         ),
         // Not supported yet: mounts of other types, file binds in a directory bind, writable
         // directory binds.
@@ -2520,6 +2619,16 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
         shim.configure(|spec| spec[field] = value.clone());
         let failed = code(&shim.create().unwrap_err());
         assert_eq!(failed, expected, "{field}: {value}");
+        std::fs::write(shim.bundle.join("config.json"), &config).unwrap();
+    }
+    if backend == Backend::Userland {
+        // Guests bind the ports of a network namespace of the container's own directly.
+        shim.configure(|spec| {
+            spec["linux"] = serde_json::json!({"namespaces": [{"type": "network"}]});
+            spec["annotations"] =
+                serde_json::json!({"io.litebox.publish.tcp": "127.0.0.1:20881:80"});
+        });
+        assert_eq!(code(&shim.create().unwrap_err()), Code::INVALID_ARGUMENT);
         std::fs::write(shim.bundle.join("config.json"), &config).unwrap();
     }
     // An ID names the container's state directory: one of this namespace's, before anything is

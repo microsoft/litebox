@@ -3,6 +3,7 @@
 
 // Static guest for the shim tests. argv[1] selects the behavior; every mode first describes its
 // startup on stdout.
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -17,6 +18,21 @@
 #include <unistd.h>
 
 extern char **environ;
+
+// Parses `[IP:]PORT`; IP defaults to 10.0.2.1, the gateway of the broker's private network.
+static struct sockaddr_in endpoint(const char *text) {
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x0a000201)};
+    const char *colon = strrchr(text, ':');
+    if (colon) {
+        char ip[INET_ADDRSTRLEN] = {0};
+        size_t length = (size_t)(colon - text);
+        if (length >= sizeof ip || inet_pton(AF_INET, memcpy(ip, text, length), &addr.sin_addr) != 1)
+            exit(70);
+        text = colon + 1;
+    }
+    addr.sin_port = htons(atoi(text));
+    return addr;
+}
 
 static void describe(int argc, char **argv) {
     char cwd[256];
@@ -195,10 +211,9 @@ int main(int argc, char **argv) {
         dprintf(1, "listening\n");
         return write(accept(server, NULL, NULL), "hello", 5) == 5 ? 0 : 62;
     }
-    // Connects to 10.0.2.1 at a port over TCP, sends "ping", and prints the reply.
+    // Connects to an endpoint over TCP, sends "ping", and prints the reply.
     if (strcmp(mode, "tcp") == 0 && argc > 2) {
-        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[2])),
-                                   .sin_addr.s_addr = htonl(0x0a000201)};
+        struct sockaddr_in addr = endpoint(argv[2]);
         int client = socket(AF_INET, SOCK_STREAM, 0);
         if (connect(client, (struct sockaddr *)&addr, sizeof addr)) {
             printf("connect: %s\n", strerror(errno));
@@ -215,10 +230,9 @@ int main(int argc, char **argv) {
         printf("tcp=[%.*s]\n", (int)size, reply);
         return 0;
     }
-    // Connects to 10.0.2.1 at the port, prints what it reads until EOF, then sends "ping".
+    // Connects to an endpoint, prints what it reads until EOF, then sends "ping".
     if (strcmp(mode, "tcp-server-first") == 0 && argc > 2) {
-        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[2])),
-                                   .sin_addr.s_addr = htonl(0x0a000201)};
+        struct sockaddr_in addr = endpoint(argv[2]);
         int client = socket(AF_INET, SOCK_STREAM, 0);
         if (connect(client, (struct sockaddr *)&addr, sizeof addr)) return 71;
         char reply[64];
@@ -230,11 +244,9 @@ int main(int argc, char **argv) {
         printf("tcp=[%.*s]\n", (int)size, reply);
         return write(client, "ping", 4) == 4 ? 0 : 72;
     }
-    // Sends "ping" over a UDP socket connected to 10.0.2.1 at the port, then prints the
-    // receive's error.
+    // Sends "ping" over a UDP socket connected to an endpoint, then prints the receive's error.
     if (strcmp(mode, "udp-connected") == 0 && argc > 2) {
-        struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[2])),
-                                   .sin_addr.s_addr = htonl(0x0a000201)};
+        struct sockaddr_in addr = endpoint(argv[2]);
         int client = socket(AF_INET, SOCK_DGRAM, 0);
         if (connect(client, (struct sockaddr *)&addr, sizeof addr) || send(client, "ping", 4, 0) != 4)
             return 81;
@@ -243,13 +255,12 @@ int main(int argc, char **argv) {
         printf("recv: %s\n", strerror(errno));
         return 0;
     }
-    // Sends "ping" over UDP to 10.0.2.1 at a closed port, then at another, from one socket, then
-    // prints the reply.
+    // Sends "ping" over UDP to a closed endpoint, then to another, from one socket, then prints
+    // the reply.
     if (strcmp(mode, "udp-past-refused") == 0 && argc > 3) {
         int client = socket(AF_INET, SOCK_DGRAM, 0);
         for (int i = 2; i < 4; i++) {
-            struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[i])),
-                                       .sin_addr.s_addr = htonl(0x0a000201)};
+            struct sockaddr_in addr = endpoint(argv[i]);
             if (sendto(client, "ping", 4, 0, (struct sockaddr *)&addr, sizeof addr) != 4) return 81;
         }
         char reply[64];
@@ -258,12 +269,11 @@ int main(int argc, char **argv) {
         printf("udp=[%.*s]\n", (int)got, reply);
         return 0;
     }
-    // Sends "ping" over UDP to 10.0.2.1 at each port, from one socket, then prints each reply.
+    // Sends "ping" over UDP to each endpoint, from one socket, then prints each reply.
     if (strcmp(mode, "udp") == 0 && argc > 2) {
         int client = socket(AF_INET, SOCK_DGRAM, 0);
         for (int i = 2; i < argc; i++) {
-            struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(atoi(argv[i])),
-                                       .sin_addr.s_addr = htonl(0x0a000201)};
+            struct sockaddr_in addr = endpoint(argv[i]);
             if (sendto(client, "ping", 4, 0, (struct sockaddr *)&addr, sizeof addr) != 4) return 81;
         }
         for (int i = 2; i < argc; i++) {

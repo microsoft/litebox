@@ -22,11 +22,22 @@
 //! `LITEBOX_ROOT_BROKER=1` drops privileges only for runners: binds use the daemon's identity, and
 //! the state root must be at most 40 bytes long.
 //!
-//! Without an OCI network namespace, the broker inherits the daemon's. In a private namespace,
-//! guest TCP listeners and fixed-port UDP sockets automatically publish on `0.0.0.0` at their
-//! guest ports. Bind failures (including privileged ports) fail Create only for explicit
-//! `io.litebox.publish.tcp` and `.udp` ports. Limit ingress with `io.litebox.ingress.tcp` and `.udp`
-//! (comma-separated CIDRs); local peers appear as `10.0.2.1`. Network sysctls precede hooks.
+//! In the daemon's network namespace (the spec names none, or names the daemon's), guests get a
+//! private network whose gateway, `10.0.2.1`, is the namespace's loopback. There, clients outside
+//! the broker reach the userland backend's guest servers only through the `io.litebox.publish.tcp`
+//! and `.udp` ports, and a publish port that cannot be bound fails Create.
+//!
+//! In a network namespace of the container's own, new or joined, the userland backend's guest
+//! sockets are the namespace's: guests bind its addresses and ports directly, and the publish
+//! annotations are refused. A broker without `CAP_NET_BIND_SERVICE`, such as one running as
+//! `LITEBOX_USER`, binds ports below the namespace's `net.ipv4.ip_unprivileged_port_start` there
+//! only if that is lowered, as Docker and CRI do through the spec. The spec's network sysctls are
+//! set before hooks run.
+//!
+//! Guest servers accept clients from outside the broker only from the `io.litebox.ingress.tcp` and
+//! `.udp` CIDRs (comma-separated); without them, from none. Peers that guests send to or connect to
+//! may still answer. The ingress and egress annotations name peers by the addresses guests see: in
+//! a private network, the namespace's loopback is `10.0.2.1`.
 //!
 //! The VM backends run LiteBox's VM kernel in QEMU or Cloud Hypervisor (see `sandbox::linux::vm`)
 //! as `LITEBOX_USER`, with the group of `/dev/kvm` if present, regardless of `LITEBOX_ROOT_BROKER`.
@@ -55,8 +66,11 @@
 //!
 //! The container joins the HCN namespace of `windows.network.networkNamespace` (a CRI pod's).
 //! Linux network namespaces, `endpointList` and `networkSharedContainerName` are refused, as are
-//! `net.*` sysctls with a namespace (without one they are ignored). Guest listeners publish as in
-//! a private Linux namespace.
+//! `net.*` sysctls with a namespace (without one they are ignored). In it, guest TCP listeners and
+//! fixed-port UDP sockets bound to the guest's address or to every address also publish on
+//! `0.0.0.0` at the same port, unless a publish annotation for that protocol names the port. Only
+//! the annotations' ports fail Create if they cannot be bound. Loopback peers appear as
+//! `10.0.2.1`.
 //! At Create, the guest's `/etc/resolv.conf` is made from the DNS settings of the
 //! endpoints then in the namespace (`ctr run --cni` attaches its endpoint later), unless a bind
 //! gives one or they name no nameserver the guest can reach: IPv4 only, not reserved or multicast,

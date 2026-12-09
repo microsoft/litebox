@@ -30,12 +30,15 @@ const EGRESS_TCP: &str = "io.litebox.egress.tcp";
 const EGRESS_UDP: &str = "io.litebox.egress.udp";
 const INGRESS_TCP: &str = "io.litebox.ingress.tcp";
 const INGRESS_UDP: &str = "io.litebox.ingress.udp";
-/// `[HOST_IP:]HOST_PORT:GUEST_PORT,...`: TCP ports of the broker's network namespace, which is
-/// the node's only without one of the container's own, that the broker holds and serves while the
-/// guest listens on the guest ports. It binds them as it starts, maybe while hooks still set up a
-/// new namespace: only 0.0.0.0 or a loopback HOST_IP is sure to exist then.
+/// `[HOST_IP:]HOST_PORT:GUEST_PORT,...`: TCP ports of the broker's network namespace that the
+/// broker holds and serves while a guest listens on the guest port at the guest's address
+/// (10.0.2.15) or every address. The userland backend
+/// refuses them in a Linux namespace of the container's own, where guests bind its ports directly.
+/// The broker binds them as it starts, which on Windows may precede the namespace's endpoint
+/// (`ctr run --cni` attaches it later): only 0.0.0.0 or a loopback HOST_IP is sure to exist then.
 const PUBLISH_TCP: &str = "io.litebox.publish.tcp";
-/// The same for guest UDP ports, served while a guest socket is bound to them.
+/// The same for guest UDP ports, served while a guest socket is explicitly bound to one at the
+/// guest's address or every address.
 const PUBLISH_UDP: &str = "io.litebox.publish.udp";
 
 /// The CRI pod whose containers share the daemon and broker of its sandbox, the pause container
@@ -171,19 +174,21 @@ pub struct Bind {
 
 /// What the guests may reach outside the broker, as the broker's `CIDR:PORT[-PORT]` lists:
 /// `--allow-tcp-destination` and `--allow-udp-destination` (or the VM payload's `policy`). An
-/// allowed range reaches what the broker's network namespace ([`Network`]) reaches: the guests'
-/// gateway, 10.0.2.1, is that namespace's loopback: a pod's, shared by its containers, or in the
-/// daemon's namespace ([`Network::Daemon`]), the host's. The VMs' network takes 10.0.2.0/24: in
-/// QEMU, only the gateway and the DNS forwarder, 10.0.2.3, are reachable of it; in Cloud Hypervisor,
-/// passt sends the rest to the namespace's network, as any other address, but drops UDP to port 67
-/// (DHCP's), whatever the destination.
+/// allowed range reaches what the broker's network namespace ([`Network`]) reaches, by the
+/// addresses guests see. Userland guests in a Linux namespace of the container's own use its
+/// addresses as they are. Otherwise the guests' gateway, 10.0.2.1, is that namespace's loopback:
+/// a pod's, shared by its containers, or in the daemon's namespace ([`Network::Daemon`]), the
+/// host's. The VMs' network takes 10.0.2.0/24: in QEMU, only the gateway and the DNS forwarder,
+/// 10.0.2.3, are reachable of it; in Cloud Hypervisor, passt sends the rest to the namespace's
+/// network, as any other address, but drops UDP to port 67 (DHCP's), whatever the destination.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Egress {
     pub tcp: Vec<Destination>,
     pub udp: Vec<Destination>,
 }
 
-/// The networks whose clients published ports admit, as the broker's `--allow-tcp-source` and
+/// The source networks from which guest servers accept clients outside the broker, by the
+/// addresses guests see (see [`Egress`]), as the broker's `--allow-tcp-source` and
 /// `--allow-udp-source`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Ingress {

@@ -119,6 +119,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
+    use litebox_broker_core::socket::SocketAddressing;
     use tar_core::EntryType;
     use tar_core::parse::{Limits, ParseEvent, Parser};
 
@@ -180,7 +181,15 @@ mod tests {
         ];
         let guest = dir.path().join("guest");
         File::create(&guest).unwrap();
-        let fs = RootFs::build(&image, &guest, &binds, "/bin/../new", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &binds,
+            "/bin/../new",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         // `..` is physical, in the image.
         assert_eq!(fs.cwd, "/usr/new");
         assert_eq!(fs.binds[0].destination, "/usr/bin/data");
@@ -244,7 +253,15 @@ mod tests {
         files(&image, &["kept", "fifo"]);
         let guest = dir.path().join("guest");
         File::create(&guest).unwrap();
-        let fs = RootFs::build(&image, &guest, &[], "/", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         let fifo = image.join("fifo");
         std::fs::remove_file(&fifo).unwrap();
         rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from(0o644), 0).unwrap();
@@ -328,9 +345,24 @@ mod tests {
         let image = dir.path().join("rootfs");
         let deepest = image.join("d/".repeat(MAX_IMAGE_DEPTH));
         std::fs::create_dir_all(&deepest).unwrap();
-        RootFs::build(&image, Path::new("/dev/null"), &[], "/", &Network::Daemon).unwrap();
+        RootFs::build(
+            &image,
+            Path::new("/dev/null"),
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         std::fs::create_dir(deepest.join("d")).unwrap();
-        let built = RootFs::build(&image, Path::new("/dev/null"), &[], "/", &Network::Daemon);
+        let built = RootFs::build(
+            &image,
+            Path::new("/dev/null"),
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        );
         assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED);
     }
 }
