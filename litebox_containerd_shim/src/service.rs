@@ -1,11 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The shim's `containerd.task.v2.Task` service. A daemon serves one container, whose processes
-//! the guest service runs: the init process (exec ID "") and exec processes, which the guest
-//! service knows by the container's ID and IDs the shim never reuses. Every process's pid is the
-//! broker's host pid (the VMM's for the VM). Each event is queued at the change it reports, under
-//! the state's lock, or for `TaskDelete` under the lifecycle's, so that events leave in order.
+//! The shim's `containerd.task.v2.Task` service. A daemon serves one container, or a CRI pod's (see
+//! `start_shim`), whose processes the guest service runs: the init process (exec ID "") and exec
+//! processes, which the guest service knows by the container's ID and IDs the shim never reuses. A
+//! pod's containers share its sandbox's broker, whose pod archive holds the sandbox's root; each
+//! application container's is an image that the broker serves (see [`StateDir::images`]). Every
+//! process's pid is the broker's host pid (the VMM's for the VM). Each event is queued at the
+//! change it reports, under the state's lock, or for `TaskDelete` under the lifecycle's, so that
+//! events leave in order.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -34,11 +37,11 @@ use containerd_shim::publisher::RemotePublisher;
 use containerd_shim::{Config, ExitSignal, Flags, StartOpts, Task, TtrpcContext, TtrpcResult};
 use litebox_guest_service_protocol::guest_service::{
     CreateContainerRequest, ExecProcessRequest as GuestExecRequest, Process as GuestProcess,
-    ReleaseProcessRequest, SignalProcessRequest, StartContainerRequest, TtyWinResizeRequest,
-    WaitProcessRequest,
+    ReleaseProcessRequest, RemoveContainerRequest, SignalProcessRequest, StartContainerRequest,
+    TtyWinResizeRequest, WaitProcessRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
-use litebox_guest_service_protocol::{ContainerId, container_root};
+use litebox_guest_service_protocol::{ContainerId, IMAGES, container_root};
 use oci_spec::runtime::Spec;
 
 use crate::Backend;
@@ -46,7 +49,7 @@ use crate::hooks::Hooks;
 use crate::rootfs::RootFs;
 #[cfg(unix)]
 use crate::sandbox::RootMount;
-use crate::sandbox::{Broker, StateDir, remove_leftovers};
+use crate::sandbox::{Broker, Images, StateDir, remove_leftovers};
 use crate::spec::Bind;
 use crate::stdio::{GuestId, Host, Logger, Pumps};
 use crate::{Result, error, internal, invalid, spec, unsupported};
@@ -59,6 +62,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the guest service may take to answer a call made under the shim's locks, which it
 /// must answer within it: one that does not is taken for dead.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// As [`CONTROL_TIMEOUT`], for a pod's application container's `CreateContainer`, which unpacks its
+/// image.
+const IMAGE_TIMEOUT: Duration = Duration::from_mins(10);
 /// containerd's status for an unknown exit.
 const UNKNOWN_STATUS: u32 = 255;
 const KILLED_STATUS: u32 = 128 + 9;
@@ -134,6 +140,17 @@ fn set_home(process: &mut GuestProcess, passwd: &[u8], uid: u32) {
     }
 }
 
+/// The CRI pod whose daemon and broker run `spec`'s container, if any: not one with directory
+/// binds, which a pod's application container cannot have yet (see `Inner::create_later`), and
+/// which runs alone, as before.
+fn pod(spec: &Spec) -> Option<&str> {
+    let pod = spec::sandbox_id(spec).filter(|pod| ContainerId::new(pod).is_some())?;
+    let binds = spec::plan(spec).ok()?.binds;
+    (binds.iter())
+        .all(|bind| !crate::rootfs::is_directory(&bind.source))
+        .then_some(pod)
+}
+
 /// Runs the `delete` action's cleaner, and exits, if this executable's `args` ask for it.
 pub fn run_private_mode(args: &[OsString]) {
     let [_, mode, namespace, id, bundle] = args else {
@@ -201,8 +218,12 @@ fn delete(namespace: &str, id: &str, bundle: &str) -> std::result::Result<(), St
     remove_leftovers(&state_dir, Path::new(bundle))?;
     if let Some(spec) = spec {
         state_dir.remove();
+        state_dir.remove_daemon_dir();
         match spec {
-            Ok(spec) => Hooks::new(&spec, id, bundle, 0).poststop(|error| crate::report(error)),
+            Ok(spec) => {
+                Hooks::new(&spec, id, bundle, 0).poststop(|error| crate::report(error));
+                reclaim_pod(namespace, &spec, id, bundle);
+            }
             Err(error) => crate::report(format!(
                 "cannot run the poststop hooks: {:?}",
                 error.to_string()
@@ -212,12 +233,33 @@ fn delete(namespace: &str, id: &str, bundle: &str) -> std::result::Result<(), St
     Ok(())
 }
 
+/// Reclaims the state of the pod of `spec`'s container, `id`, if its sandbox was deleted first (see
+/// `StateDir::mark_sandbox_deleted`) and its daemon is dead.
+fn reclaim_pod(namespace: &str, spec: &Spec, id: &str, bundle: &str) {
+    let pod = spec::sandbox_id(spec).filter(|pod| *pod != id);
+    let Some(pod) = pod.and_then(ContainerId::new) else {
+        return;
+    };
+    let mut state_dir = StateDir::new(namespace, pod);
+    if state_dir.try_lock() && state_dir.sandbox_deleted() {
+        if let Err(error) = remove_leftovers(&state_dir, Path::new(bundle)) {
+            crate::report(error);
+        }
+        state_dir.remove();
+        state_dir.remove_daemon_dir();
+    }
+}
+
 pub struct Shim {
     backend: Backend,
     exit: Arc<ExitSignal>,
     namespace: String,
     id: String,
     bundle: String,
+    socket: String,
+    /// Set once the daemon has a working directory of its own (see `StateDir::create_daemon_dir`),
+    /// which it removes as it drops, after the crate read its `address`.
+    own_directory: OnceLock<()>,
     /// containerd's umask, while the daemon's socket is bound with its own.
     #[cfg(unix)]
     umask: OnceLock<rustix::fs::Mode>,
@@ -236,6 +278,8 @@ impl containerd_shim::Shim for Shim {
             namespace: args.namespace.clone(),
             id: args.id.clone(),
             bundle: args.bundle.clone(),
+            socket: args.socket.clone(),
+            own_directory: OnceLock::new(),
             #[cfg(unix)]
             umask: OnceLock::new(),
             #[cfg(windows)]
@@ -243,8 +287,11 @@ impl containerd_shim::Shim for Shim {
         }
     }
 
+    /// A CRI pod's containers share one daemon, as runc's shim's do, and its broker.
     fn start_shim(&mut self, opts: StartOpts) -> containerd_shim::Result<String> {
-        let grouping = opts.id.clone();
+        // The bundle is the working directory.
+        let spec = Spec::load("config.json").ok();
+        let grouping = spec.as_ref().and_then(pod).unwrap_or(&opts.id).to_owned();
         let (_, address) = containerd_shim::spawn(opts, &grouping, Vec::new())?;
         containerd_shim::util::write_address(&address)?;
         Ok(address)
@@ -283,6 +330,17 @@ impl containerd_shim::Shim for Shim {
             let owner_only = rustix::fs::Mode::from_raw_mode(0o077);
             let _ = self.umask.set(rustix::process::umask(owner_only));
         }
+        let state_dir = ContainerId::new(&self.id).map(|id| StateDir::new(&self.namespace, id));
+        match state_dir.map(|state_dir| state_dir.create_daemon_dir(&self.socket)) {
+            Some(Ok(directory)) => {
+                let _ = self.own_directory.set(());
+                if let Err(error) = std::env::set_current_dir(&directory) {
+                    log::warn!("cannot enter the daemon's directory: {error}");
+                }
+            }
+            Some(Err(error)) => log::warn!("cannot create the daemon's directory: {error}"),
+            None => {}
+        }
         let (events, outgoing) = mpsc::channel();
         let namespace = self.namespace.clone();
         std::thread::spawn(move || publish_events(&publisher, &namespace, &outgoing));
@@ -295,6 +353,18 @@ impl containerd_shim::Shim for Shim {
             exit: Arc::clone(&self.exit),
             namespace: self.namespace.clone(),
         }))
+    }
+}
+
+impl Drop for Shim {
+    fn drop(&mut self) {
+        if self.own_directory.get().is_some()
+            && let Some(id) = ContainerId::new(&self.id)
+        {
+            let state_dir = StateDir::new(&self.namespace, id);
+            state_dir.leave_daemon_dir();
+            state_dir.remove_daemon_dir();
+        }
     }
 }
 
@@ -341,7 +411,7 @@ struct Inner {
     lifecycle: Mutex<()>,
     /// Held only briefly: never across a hook, a logging program's readiness or its reaping, so
     /// that they can call the shim.
-    state: Mutex<Option<Container>>,
+    state: Mutex<State>,
     /// Notified when a process stops or is deleted.
     changed: Condvar,
     events: mpsc::Sender<Outgoing>,
@@ -349,11 +419,32 @@ struct Inner {
     namespace: String,
 }
 
+#[derive(Default)]
+struct State {
+    /// The broker of the first container, a pod's sandbox, until the last container's `Delete`.
+    sandbox: Option<Sandbox>,
+    containers: HashMap<String, Container>,
+}
+
+struct Sandbox {
+    /// The first container's, a pod's sandbox if it serves `images`.
+    id: String,
+    broker: Arc<Broker>,
+    state_dir: StateDir,
+    client: Arc<GuestServiceClient>,
+    /// A pod's, its application containers' roots.
+    images: Option<Arc<Images>>,
+    /// Its spec's, which its application containers share.
+    network: spec::Network,
+}
+
 struct Container {
     id: String,
     bundle: String,
-    broker: Broker,
-    state_dir: StateDir,
+    /// A pod's application container's, which only marks it for the `delete` action's cleanup: the
+    /// sandbox's is the pod's.
+    state_dir: Option<StateDir>,
+    broker: Arc<Broker>,
     hooks: Arc<Hooks>,
     client: Arc<GuestServiceClient>,
     /// The guest's `/etc/passwd`, for `HOME`.
@@ -396,11 +487,66 @@ impl Container {
     }
 }
 
-fn container<'a>(state: &'a mut Option<Container>, id: &str) -> Result<&'a mut Container> {
-    state
-        .as_mut()
-        .filter(|container| container.id == id)
+fn container<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Container> {
+    (state.containers.get_mut(id))
         .ok_or_else(|| error(Code::NOT_FOUND, format!("container {id} not found")))
+}
+
+/// The root file system of `request`'s container, from its root mounts or `plan`'s root, with
+/// `plan`'s process updated to it; and what `write` makes of it while the mounts last. Its DNS is
+/// `network`'s, else `plan`'s network's.
+fn build_root<T>(
+    request: &CreateTaskRequest,
+    plan: &mut spec::Plan,
+    guest_service: &Path,
+    network: Option<&spec::Network>,
+    write: impl FnOnce(&RootFs) -> Result<T>,
+) -> Result<(RootFs, T)> {
+    let bundle = Path::new(&request.bundle);
+    // On Windows, the mounts are the container's layers, not the guest's root.
+    #[cfg(unix)]
+    let mounted = (!request.rootfs.is_empty())
+        .then(|| RootMount::new(bundle, &request.rootfs))
+        .transpose()?;
+    #[cfg(unix)]
+    let image = mounted
+        .as_ref()
+        .map_or_else(|| bundle.join(&plan.root), |root| root.path().to_owned());
+    #[cfg(windows)]
+    let image = bundle.join(&plan.root);
+    let fs = RootFs::build(
+        &image,
+        guest_service,
+        &plan.binds,
+        &plan.process.cwd,
+        network.unwrap_or(&plan.network),
+    )?;
+    // The working directory as runc resolves it in the image.
+    plan.process.cwd.clone_from(&fs.cwd);
+    set_home(&mut plan.process, &fs.passwd, plan.uid);
+    let written = write(&fs)?;
+    #[cfg(unix)]
+    drop(mounted);
+    Ok((fs, written))
+}
+
+/// What a pod's application containers share of its sandbox's.
+struct Pod {
+    images: Arc<Images>,
+    broker: Arc<Broker>,
+    client: Arc<GuestServiceClient>,
+    network: spec::Network,
+}
+
+/// A created container's, for its [`Container`].
+struct Created {
+    host: Host,
+    state_dir: Option<StateDir>,
+    broker: Arc<Broker>,
+    client: Arc<GuestServiceClient>,
+    hooks: Hooks,
+    /// The guest's `/etc/passwd`, for `HOME`.
+    passwd: Vec<u8>,
 }
 
 fn task_io(stdin: &str, stdout: &str, stderr: &str, terminal: bool) -> TaskIO {
@@ -430,7 +576,7 @@ impl Process {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, Option<Container>> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("the state's lock is poisoned")
     }
 
@@ -482,11 +628,8 @@ impl Inner {
         let id = ContainerId::new(&request.id)
             .ok_or_else(|| invalid(format!("invalid container ID {:?}", request.id)))?;
         let _lifecycle = self.lock_lifecycle();
-        if self.lock().is_some() {
-            return Err(error(
-                Code::ALREADY_EXISTS,
-                "this shim created its container already",
-            ));
+        if self.lock().containers.contains_key(&request.id) {
+            return Err(error(Code::ALREADY_EXISTS, "the container exists"));
         }
         if !request.checkpoint.is_empty() || !request.parent_checkpoint.is_empty() {
             return Err(unsupported("checkpoints are not supported"));
@@ -494,24 +637,18 @@ impl Inner {
         let bundle = Path::new(&request.bundle);
         let spec = Spec::load(bundle.join("config.json"))
             .map_err(|failure| invalid(format!("invalid config.json: {failure}")))?;
-        let mut plan = spec::plan(&spec)?;
+        let plan = spec::plan(&spec)?;
         // containerd's `windows` snapshotter gives the layers as mounts rather than in the spec.
         #[cfg(windows)]
-        if !request.rootfs.is_empty() {
-            plan.layers = crate::sandbox::layer_folders(&request.rootfs)?;
-        }
-        // Before the root archive, which can take long.
-        Broker::check(self.backend, &plan)?;
+        let plan = {
+            let mut plan = plan;
+            if !request.rootfs.is_empty() {
+                plan.layers = crate::sandbox::layer_folders(&request.rootfs)?;
+            }
+            plan
+        };
         if plan.process.terminal != request.terminal {
             return Err(invalid("the request and the spec disagree on the terminal"));
-        }
-        let guest_service = crate::sandbox::guest_service();
-        if !guest_service.is_file() {
-            return Err(precondition(&format!(
-                "the guest service {} does not exist: install a static litebox-guest-service next \
-                 to the shim, or set LITEBOX_GUEST_SERVICE",
-                guest_service.display()
-            )));
         }
         let io = task_io(
             &request.stdin,
@@ -520,49 +657,136 @@ impl Inner {
             request.terminal,
         );
         let host = Host::open(&io, &request.id, &self.namespace)?;
+        // An application container only of this pod.
+        let sandbox = (self.lock().sandbox.as_ref()).map(|sandbox| {
+            let images = (sandbox.images.clone())
+                .filter(|_| spec::sandbox_id(&spec) == Some(sandbox.id.as_str()));
+            images.map(|images| Pod {
+                images,
+                broker: Arc::clone(&sandbox.broker),
+                client: Arc::clone(&sandbox.client),
+                network: sandbox.network.clone(),
+            })
+        });
+        let Created {
+            host,
+            state_dir,
+            broker,
+            client,
+            hooks,
+            passwd,
+        } = match sandbox {
+            None => self.create_first(request, id, &spec, plan, host),
+            Some(Some(pod)) => self.create_later(request, id, &spec, plan, host, pod),
+            Some(None) => {
+                return Err(error(
+                    Code::ALREADY_EXISTS,
+                    "this shim serves another container, of no pod or another pod",
+                ));
+            }
+        }?;
+        let pid = broker.pid();
+        // TODO: guest IDs of each creation's own, should a pod's container IDs be reused: CRI
+        // never reuses one, but a recreated container's output could reach its deleted
+        // namesake's copiers while they drain.
+        let guest = GuestId {
+            container_id: request.id.clone(),
+            exec_id: String::new(),
+        };
+        let mut init = Process::new(guest, io.clone(), None);
+        init.pumps = Some(Pumps::start(
+            &client,
+            &init.guest,
+            host.ends,
+            request.terminal,
+            Arc::clone(&init.closing),
+            Arc::clone(&init.deleted),
+        ));
+        init.logger = host.logger;
+        let mut state = self.lock();
+        let container = Container {
+            id: request.id.clone(),
+            bundle: request.bundle.clone(),
+            state_dir,
+            broker,
+            hooks: Arc::new(hooks),
+            client,
+            passwd,
+            processes: HashMap::from([(String::new(), init)]),
+            last_guest_id: 0,
+        };
+        state.containers.insert(request.id.clone(), container);
+        let event = TaskCreate {
+            container_id: request.id.clone(),
+            bundle: request.bundle.clone(),
+            rootfs: request.rootfs.clone(),
+            io: MessageField::some(io),
+            pid,
+            ..Default::default()
+        };
+        self.publish(topics::TASK_CREATE_EVENT_TOPIC, Box::new(event));
+        drop(state);
+        // The broker may have exited before the container was stored.
+        self.broker_exited();
+        Ok(CreateTaskResponse {
+            pid,
+            ..Default::default()
+        })
+    }
+
+    /// Creates the first container, in a broker of its own, which serves a pod's images if it is
+    /// the pod's sandbox.
+    fn create_first(
+        self: &Arc<Self>,
+        request: &CreateTaskRequest,
+        id: ContainerId<'_>,
+        spec: &Spec,
+        mut plan: spec::Plan,
+        host: Host,
+    ) -> Result<Created> {
+        // Before the root archive, which can take long.
+        Broker::check(self.backend, &plan)?;
+        let guest_service = crate::sandbox::guest_service();
+        if !guest_service.is_file() {
+            return Err(precondition(&format!(
+                "the guest service {} does not exist: install a static litebox-guest-service next \
+                 to the shim, or set LITEBOX_GUEST_SERVICE",
+                guest_service.display()
+            )));
+        }
+        // Only a pod's sandbox makes it a pod.
+        let pod = spec::sandbox_id(spec) == Some(request.id.as_str());
         let mut state_dir = StateDir::new(&self.namespace, id);
         state_dir.create(self.backend)?;
         let built = (|| {
-            // On Windows, the mounts are the container's layers, not the guest's root.
-            #[cfg(unix)]
-            let mounted = (!request.rootfs.is_empty())
-                .then(|| RootMount::new(bundle, &request.rootfs))
-                .transpose()?;
-            #[cfg(unix)]
-            let image = mounted
-                .as_ref()
-                .map_or_else(|| bundle.join(&plan.root), |root| root.path().to_owned());
-            #[cfg(windows)]
-            let image = bundle.join(&plan.root);
-            let fs = RootFs::build(
-                &image,
-                &guest_service,
-                &plan.binds,
-                &plan.process.cwd,
-                &plan.network,
-            )?;
-            // The working directory as runc resolves it in the image.
-            plan.process.cwd.clone_from(&fs.cwd);
-            set_home(&mut plan.process, &fs.passwd, plan.uid);
             // The guest service makes it the container's root.
             let root = container_root(&request.id);
-            let archive = fs.write_archive(&state_dir.archive(), &root)?;
-            let binds: Vec<Bind> = (fs.binds.iter())
+            let (fs, archive) = build_root(request, &mut plan, &guest_service, None, |fs| {
+                fs.write_archive(&state_dir.archive(), &root)
+            })?;
+            let mut binds: Vec<Bind> = (fs.binds.iter())
                 .map(|bind| Bind {
                     destination: format!("{root}{}", bind.destination),
                     ..bind.clone()
                 })
                 .collect();
-            #[cfg(unix)]
-            drop(mounted);
+            let images = pod.then(|| state_dir.create_images()).transpose()?;
+            if images.is_some() {
+                binds.push(Bind {
+                    source: state_dir.images(),
+                    destination: IMAGES.to_owned(),
+                    read_only: true,
+                });
+            }
             let inner = Arc::clone(self);
             let exited = move || inner.broker_exited();
             let broker = Broker::spawn(self.backend, &state_dir, archive, &binds, &plan, exited)?;
-            Ok::<_, crate::ttrpc::Error>((fs, broker))
+            Ok::<_, crate::ttrpc::Error>((fs, images, broker))
         })();
-        let (fs, broker) = built.inspect_err(|_| state_dir.remove())?;
+        let (fs, images, broker) = built.inspect_err(|_| state_dir.remove())?;
+        let network = plan.network.clone();
         // Once the broker runs, so that the hooks' state has its pid.
-        let hooks = Hooks::new(&spec, &request.id, &request.bundle, broker.pid());
+        let hooks = Hooks::new(spec, &request.id, &request.bundle, broker.pid());
         let created = hooks.create().and_then(|()| broker.connect(&state_dir));
         let created = created.and_then(|client| {
             client
@@ -589,76 +813,123 @@ impl Inner {
                 return Err(failure);
             }
         };
-        let pid = broker.pid();
-        let guest = GuestId {
-            container_id: request.id.clone(),
-            exec_id: String::new(),
-        };
-        let mut init = Process::new(guest, io.clone(), None);
-        init.pumps = Some(Pumps::start(
-            &client,
-            &init.guest,
-            host.ends,
-            request.terminal,
-            Arc::clone(&init.closing),
-            Arc::clone(&init.deleted),
-        ));
-        init.logger = host.logger;
-        let mut state = self.lock();
-        *state = Some(Container {
+        let broker = Arc::new(broker);
+        self.lock().sandbox = Some(Sandbox {
             id: request.id.clone(),
-            bundle: request.bundle.clone(),
-            broker,
+            broker: Arc::clone(&broker),
             state_dir,
-            hooks: Arc::new(hooks),
-            client,
-            passwd: fs.passwd,
-            processes: HashMap::from([(String::new(), init)]),
-            last_guest_id: 0,
+            client: Arc::clone(&client),
+            images: images.map(Arc::new),
+            network,
         });
-        let event = TaskCreate {
-            container_id: request.id.clone(),
-            bundle: request.bundle.clone(),
-            rootfs: request.rootfs.clone(),
-            io: MessageField::some(io),
-            pid,
-            ..Default::default()
-        };
-        self.publish(topics::TASK_CREATE_EVENT_TOPIC, Box::new(event));
-        drop(state);
-        // The broker may have exited before the container was stored.
-        self.broker_exited();
-        Ok(CreateTaskResponse {
-            pid,
-            ..Default::default()
+        Ok(Created {
+            host,
+            state_dir: None,
+            broker,
+            client,
+            hooks,
+            passwd: fs.passwd,
         })
     }
 
-    /// Once the container's broker exited, stops its processes that have not started, as a
-    /// failed `Start` does.
+    /// Creates a pod's application container from its image, written to the pod's `images` while
+    /// the guest service unpacks it.
+    fn create_later(
+        &self,
+        request: &CreateTaskRequest,
+        id: ContainerId<'_>,
+        spec: &Spec,
+        mut plan: spec::Plan,
+        host: Host,
+        Pod {
+            images,
+            broker,
+            client,
+            network,
+        }: Pod,
+    ) -> Result<Created> {
+        // Before any mount or hook, which the `delete` action cleans up after a dead daemon.
+        let mut state_dir = StateDir::new(&self.namespace, id);
+        state_dir.create(self.backend)?;
+        let name = format!("{}.tar", request.id);
+        let guest_service = crate::sandbox::guest_service();
+        // On the sandbox's network.
+        let built = build_root(request, &mut plan, &guest_service, Some(&network), |fs| {
+            // TODO: move them in once the broker can move a mount below a root.
+            if let Some(bind) = fs.binds.first() {
+                return Err(unsupported(format!(
+                    "the directory bind at {} is not supported in a pod's application container \
+                     yet",
+                    bind.destination
+                )));
+            }
+            let file = (images.create(&name))
+                .map_err(|error| internal(format!("cannot create the image {name}: {error}")))?;
+            fs.write_image(file, &name)
+        });
+        let created = built.and_then(|(fs, _)| {
+            let hooks = Hooks::new(spec, &request.id, &request.bundle, broker.pid());
+            let created = hooks.create().and_then(|()| {
+                let request = CreateContainerRequest {
+                    container_id: request.id.clone(),
+                    process: MessageField::some(plan.process),
+                    ..Default::default()
+                };
+                // TODO: hold the lifecycle's lock per container, so that unpacking holds up none of
+                // the pod's other containers' requests; and tell a slow unpack from a lost guest
+                // service rather than stop the broker past `IMAGE_TIMEOUT`.
+                let created = client.create_container(deadline(IMAGE_TIMEOUT), &request);
+                stop_unless_answered(&broker, created)
+                    .map(drop)
+                    .map_err(guest_error("cannot create the container"))
+            });
+            if let Err(failure) = created {
+                drop(host);
+                // As runc does when `create` fails.
+                hooks.poststop(|error| log::warn!("{error}"));
+                return Err(failure);
+            }
+            Ok((host, hooks, fs.passwd))
+        });
+        // Unpacked by now, or never to be.
+        if let Err(error) = images.remove(&name)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("cannot remove the image {name}: {error}");
+        }
+        let (host, hooks, passwd) = created.inspect_err(|_| state_dir.remove())?;
+        Ok(Created {
+            host,
+            state_dir: Some(state_dir),
+            broker,
+            client,
+            hooks,
+            passwd,
+        })
+    }
+
+    /// Once the broker exited, stops the processes that have not started, as a failed `Start`
+    /// does.
     fn broker_exited(&self) {
         let mut state = self.lock();
-        let Some(container) = state
-            .as_mut()
-            .filter(|container| container.broker.wait(Duration::ZERO))
-        else {
-            return;
-        };
-        let created: Vec<String> = container
-            .processes
-            .iter()
-            .filter(|(_, process)| !process.started)
-            .map(|(exec_id, _)| exec_id.clone())
-            .collect();
-        for exec_id in created {
-            self.stop(container, &exec_id, UNKNOWN_STATUS, exec_id.is_empty());
+        for container in state.containers.values_mut() {
+            if !container.broker.wait(Duration::ZERO) {
+                continue;
+            }
+            let created: Vec<String> = (container.processes.iter())
+                .filter(|(_, process)| !process.started)
+                .map(|(exec_id, _)| exec_id.clone())
+                .collect();
+            for exec_id in created {
+                self.stop(container, &exec_id, UNKNOWN_STATUS, exec_id.is_empty());
+            }
         }
     }
 
     fn start(self: &Arc<Self>, request: &StartRequest) -> Result<StartResponse> {
         let exec_id = request.exec_id.as_str();
         let _lifecycle = self.lock_lifecycle();
-        let startable = |state: &mut Option<Container>| {
+        let startable = |state: &mut State| {
             let container = container(state, &request.id)?;
             let init_running = container
                 .process("")
@@ -688,6 +959,8 @@ impl Inner {
                 Ok(host.ends)
             }));
         }
+        // Alone, it takes the broker with it if it cannot start; a pod's others go on.
+        let alone = state.containers.len() == 1;
         let container = container(&mut state, &request.id)?;
         let (pid, client) = (container.broker.pid(), Arc::clone(&container.client));
         let hooks = Arc::clone(&container.hooks);
@@ -697,16 +970,17 @@ impl Inner {
         let process = container.processes.get_mut(exec_id).expect("found above");
         let guest = process.guest.clone();
         let started = match files {
-            None => client
-                .start_container(
-                    deadline(CONTROL_TIMEOUT),
-                    &StartContainerRequest {
-                        container_id: guest.container_id.clone(),
-                        ..Default::default()
-                    },
-                )
-                .map(drop)
-                .map_err(guest_error("cannot start the container")),
+            None => {
+                let start = StartContainerRequest {
+                    container_id: guest.container_id.clone(),
+                    ..Default::default()
+                };
+                let started = client.start_container(deadline(CONTROL_TIMEOUT), &start);
+                // A pod's other containers go on unless the guest service is lost.
+                stop_unless_answered(broker, started)
+                    .map(drop)
+                    .map_err(guest_error("cannot start the container"))
+            }
             Some(files) => files.and_then(|files| {
                 let spec = process
                     .spec
@@ -741,7 +1015,9 @@ impl Inner {
             // As with runc, an init process that cannot start exits, and the container with it;
             // an exec process is just gone.
             if exec_id.is_empty() {
-                container.broker.stop();
+                if alone {
+                    container.broker.stop();
+                }
                 self.stop(container, exec_id, status, true);
             } else {
                 self.stop(container, exec_id, UNKNOWN_STATUS, false);
@@ -752,8 +1028,11 @@ impl Inner {
         process.started = true;
         let pumps = process.pumps.take().expect("a started process has pumps");
         let deleted = Arc::clone(&process.deleted);
+        let init = Arc::clone(&container.process("")?.exit);
         let (inner, watched) = (Arc::clone(self), exec_id.to_owned());
-        std::thread::spawn(move || inner.watch(&client, &watched, guest, &pumps, &deleted));
+        std::thread::spawn(move || {
+            inner.watch(&client, &init, &watched, guest, &pumps, &deleted);
+        });
         let event: (_, Box<dyn MessageDyn>) = if exec_id.is_empty() {
             let event = TaskStart {
                 container_id: request.id.clone(),
@@ -791,6 +1070,7 @@ impl Inner {
     fn watch(
         &self,
         client: &Arc<GuestServiceClient>,
+        init: &Arc<OnceLock<Exit>>,
         exec_id: &str,
         guest: GuestId,
         pumps: &Pumps,
@@ -811,16 +1091,17 @@ impl Inner {
         if !pumps.drain(DRAIN_TIMEOUT) {
             log::warn!("the output of process {exec_id:?} did not end by its exit");
         }
+        let id = guest.container_id.as_str();
         let mut state = self.lock();
         if let Err(error) = &exit {
             log::error!("cannot wait for process {exec_id:?}: {error:?}; stopping the broker");
-            if let Some(container) = state.as_ref() {
+            if let Some(container) = state.containers.get(id) {
                 container.broker.stop();
             }
         }
         if exec_id.is_empty() {
-            let running_execs = |state: &mut Option<Container>| {
-                state.as_ref().is_some_and(|container| {
+            let running_execs = |state: &mut State| {
+                state.containers.get(id).is_some_and(|container| {
                     container.processes.iter().any(|(id, process)| {
                         !id.is_empty() && process.started && process.exit.get().is_none()
                     })
@@ -832,7 +1113,7 @@ impl Inner {
                 .expect("not poisoned")
                 .0;
         }
-        if let Some(container) = state.as_mut() {
+        if let Some(container) = state.containers.get_mut(id) {
             self.stop(container, exec_id, status, true);
         }
         drop(state);
@@ -840,20 +1121,27 @@ impl Inner {
             if !pumps.finish(DRAIN_TIMEOUT, deleted) {
                 log::warn!("the output of process {exec_id:?} did not end; releasing the process");
             }
-            let release = ReleaseProcessRequest {
-                container_id: guest.container_id,
-                exec_id: guest.exec_id,
-                ..Default::default()
+            // Only in the same container, its init's exit tells, which no `Delete` and `Create`
+            // replaces meanwhile: a deleted container's processes went with it.
+            let _lifecycle = self.lock_lifecycle();
+            let ours = |state: &State| {
+                (state.containers.get(id))
+                    .and_then(|container| container.processes.get(""))
+                    .is_some_and(|process| Arc::ptr_eq(&process.exit, init))
             };
-            let released = client.release_process(deadline(CONTROL_TIMEOUT), &release);
-            let state = self.lock();
-            // A deleted container's broker stopped, which ends the output and fails the release.
-            let ours = state
-                .as_ref()
-                .filter(|container| Arc::ptr_eq(&container.client, client));
-            if let (Err(error), Some(container)) = (released, ours) {
-                log::error!("cannot release process {exec_id:?}: {error:?}; stopping the broker");
-                container.broker.stop();
+            if ours(&self.lock()) {
+                let release = ReleaseProcessRequest {
+                    container_id: id.to_owned(),
+                    exec_id: guest.exec_id,
+                    ..Default::default()
+                };
+                let released = client.release_process(deadline(CONTROL_TIMEOUT), &release);
+                if let (Err(error), Some(container)) = (released, self.lock().containers.get(id)) {
+                    log::error!(
+                        "cannot release process {exec_id:?}: {error:?}; stopping the broker"
+                    );
+                    container.broker.stop();
+                }
             }
         }
         pumps.stop();
@@ -979,12 +1267,49 @@ impl Inner {
         let Some(exit) = container.process("")?.exit.get().copied() else {
             return Err(precondition("the container is running"));
         };
-        let mut container = state.take().expect("found above");
+        // The last container's broker ends; another container leaves the guest service first,
+        // which may refuse, or is lost with it.
+        let (client, broker) = (Arc::clone(&container.client), Arc::clone(&container.broker));
+        // A sandbox deleted before its pod's other containers, as containerd deletes one whose
+        // pause exited, leaves the pod's state marked first, or is not deleted.
+        let others = state.containers.len() > 1;
+        if let Some(pod) = (state.sandbox.as_ref()).filter(|pod| others && pod.id == request.id)
+            && let Some(images) = &pod.images
+        {
+            (images.mark_sandbox_deleted())
+                .map_err(|error| internal(format!("cannot mark the pod's state: {error}")))?;
+        }
+        if state.containers.len() > 1 {
+            drop(state);
+            let remove = RemoveContainerRequest {
+                container_id: request.id.clone(),
+                ..Default::default()
+            };
+            let removed = client.remove_container(deadline(CONTROL_TIMEOUT), &remove);
+            if let Err(failure) = stop_unless_answered(&broker, removed) {
+                let gone = matches!(&failure, crate::ttrpc::Error::RpcStatus(status)
+                    if status.code() == Code::NOT_FOUND);
+                if answered(&failure) && !gone {
+                    return Err(guest_error("cannot remove the container")(failure));
+                }
+                log::warn!("cannot remove the container: {failure:?}");
+            }
+            state = self.lock();
+        }
+        let mut container = state
+            .containers
+            .remove(&request.id)
+            .expect("kept by the lifecycle");
+        let sandbox = (state.containers.is_empty())
+            .then(|| state.sandbox.take())
+            .flatten();
         drop(state);
         self.changed.notify_all();
-        container.broker.stop();
-        container.state_dir.clear();
-        // The outputs of an init that never ran end with the broker.
+        if let Some(sandbox) = &sandbox {
+            sandbox.broker.stop();
+            sandbox.state_dir.clear();
+        }
+        // The outputs of an init that never ran end with its broker, or its removal.
         if let Some(pumps) = container
             .processes
             .get("")
@@ -993,10 +1318,20 @@ impl Inner {
         {
             log::warn!("the output of the init process did not end in time");
         }
+        // As an exec's `Delete` does, ends their output's blocked writes to the host ends, which the
+        // broker, lasting for the pod's other containers, would otherwise keep.
+        for process in container.processes.values() {
+            process.deleted.store(true, Ordering::SeqCst);
+        }
         // Reaps their logging programs.
         container.processes.clear();
         container.hooks.poststop(|error| log::warn!("{error}"));
-        container.state_dir.remove();
+        if let Some(state_dir) = container.state_dir.take() {
+            state_dir.remove();
+        }
+        if let Some(sandbox) = sandbox {
+            sandbox.state_dir.remove();
+        }
         let event = TaskDelete {
             container_id: container.id,
             pid,
@@ -1023,8 +1358,7 @@ impl Inner {
                     ..Default::default()
                 });
             }
-            let deleted = state
-                .as_ref()
+            let deleted = (state.containers.get(&request.id))
                 .and_then(|container| container.processes.get(&request.exec_id))
                 .is_none_or(|process| !Arc::ptr_eq(&process.exit, &exit));
             if deleted {
@@ -1182,7 +1516,7 @@ impl Task for Service {
 
     fn shutdown(&self, _ctx: &TtrpcContext, _request: ShutdownRequest) -> TtrpcResult<Empty> {
         let _lifecycle = self.0.lock_lifecycle();
-        if self.0.lock().is_none() {
+        if self.0.lock().containers.is_empty() {
             let (done, flushed) = mpsc::sync_channel(1);
             if self.0.events.send(Outgoing::Flush(done)).is_ok() {
                 let _ = flushed.recv_timeout(Duration::from_secs(5));
@@ -1240,7 +1574,7 @@ mod tests {
         GuestService, GuestServiceClient, create_guest_service,
     };
 
-    use super::{answered, deadline};
+    use super::{answered, deadline, pod};
     use crate::error;
 
     struct TimingOut;
@@ -1249,6 +1583,25 @@ mod tests {
         fn exec_process(&self, _: &TtrpcContext, _: ExecProcessRequest) -> ttrpc::Result<Empty> {
             Err(error(Code::DEADLINE_EXCEEDED, "timeout"))
         }
+    }
+
+    #[test]
+    fn a_pod_s_containers_share_its_daemon_but_those_with_directory_binds() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hosts");
+        std::fs::write(&file, "").unwrap();
+        let spec = |source: &std::path::Path| -> oci_spec::runtime::Spec {
+            serde_json::from_value(serde_json::json!({
+                "ociVersion": "1.2.0",
+                "root": {"path": "rootfs"},
+                "process": {"args": ["sh"], "cwd": "/", "user": {"uid": 0, "gid": 0}},
+                "annotations": {"io.kubernetes.cri.sandbox-id": "pod"},
+                "mounts": [{"destination": "/data", "type": "bind", "source": source}],
+            }))
+            .unwrap()
+        };
+        assert_eq!(pod(&spec(&file)), Some("pod"));
+        assert_eq!(pod(&spec(dir.path())), None);
     }
 
     #[test]

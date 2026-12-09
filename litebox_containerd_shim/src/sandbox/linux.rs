@@ -182,6 +182,56 @@ pub fn grant_access(state: &StateDir, backend: Backend) -> io::Result<()> {
     }
 }
 
+/// A pod's images (see [`StateDir::images`]), staged and removed through the directory as opened
+/// before the broker ran, never by its path, which a broker that owns the state directory could
+/// redirect.
+pub struct Images {
+    directory: OwnedFd,
+    /// The broker's user's group, if another user's, which reads them.
+    group: Option<u32>,
+}
+
+impl Images {
+    pub fn create(&self, name: &str) -> io::Result<File> {
+        use rustix::fs::{Mode, OFlags};
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = File::from(rustix::fs::openat(
+            &self.directory,
+            name,
+            flags,
+            Mode::from_raw_mode(0o600),
+        )?);
+        if let Some(gid) = self.group {
+            std::os::unix::fs::fchown(&file, None, Some(gid))?;
+            file.set_permissions(Permissions::from_mode(0o640))?;
+        }
+        Ok(file)
+    }
+
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        rustix::fs::unlinkat(&self.directory, name, rustix::fs::AtFlags::empty())?;
+        Ok(())
+    }
+}
+
+/// Opens `state`'s new `images`, which the broker's user, if another, lists, whatever the daemon's
+/// umask.
+pub fn open_images(state: &StateDir, images: &Path) -> io::Result<Images> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = rustix::fs::open(images, flags, Mode::empty())?;
+    let group = match state.deprivileged {
+        Deprivileged::Broker(_, gid) => Some(gid),
+        Deprivileged::Nobody | Deprivileged::Runners(..) => None,
+    };
+    if let Some(gid) = group {
+        rustix::fs::fchown(&directory, None, Some(rustix::fs::Gid::from_raw(gid)))?;
+        rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o750))?;
+    }
+    Ok(Images { directory, group })
+}
+
 /// Lets the broker's user, if another, read `file` of `state`, whatever the daemon's umask.
 fn grant_read(state: &StateDir, file: &File) -> io::Result<()> {
     if let Deprivileged::Broker(_, gid) = state.deprivileged {

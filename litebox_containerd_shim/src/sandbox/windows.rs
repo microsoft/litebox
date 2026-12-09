@@ -395,6 +395,31 @@ fn claim_layers(state: &StateDir) -> Result<layers::Record> {
 
 /// The broker opens `file` by path, through the state directory's mapping, which admits it to the
 /// directory alone (see [`grant_access`]).
+/// A pod's images (see [`StateDir::images`]), which the broker only reads.
+pub struct Images(PathBuf);
+
+impl Images {
+    pub fn create(&self, name: &str) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.0.join(name))?;
+        grant_read(&file)?;
+        Ok(file)
+    }
+
+    pub fn remove(&self, name: &str) -> io::Result<()> {
+        std::fs::remove_file(self.0.join(name))
+    }
+}
+
+/// Opens `state`'s new `images`, which the broker lists.
+pub fn open_images(_: &StateDir, images: &Path) -> io::Result<Images> {
+    security::share_with(images, &format!("(A;;{READ:#x};;;{CONTAINER_USER_SID})"))?;
+    Ok(Images(images.to_owned()))
+}
+
 fn grant_read(file: &File) -> io::Result<()> {
     security::share_file(file, &format!("(A;;{READ:#x};;;{CONTAINER_USER_SID})"))
 }

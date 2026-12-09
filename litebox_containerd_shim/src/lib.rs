@@ -5,6 +5,13 @@
 //! (`io.containerd.litebox.v1`), `containerd-shim-litebox-vm-v1` (`io.containerd.litebox-vm.v1`),
 //! and `containerd-shim-litebox-ch-v1` (`io.containerd.litebox-ch.v1`).
 //!
+//! A CRI pod's containers (`io.kubernetes.cri.sandbox-id`) share one daemon, as runc's do, and the
+//! broker of the pod's sandbox, the pause container that holds the pod, whose spec alone sets the
+//! network, the publish, egress and ingress annotations, and the resources. The sandbox's root is
+//! in the pod archive; an application container's is an image of it that the broker serves
+//! read-only, as it does directory binds (in a VM, with mount privilege). An application container
+//! with directory binds, which it cannot have in the pod yet, runs alone instead, as before.
+//!
 //! # Linux
 //!
 //! With a root daemon, the guardian, broker and runners run without supplementary groups as
