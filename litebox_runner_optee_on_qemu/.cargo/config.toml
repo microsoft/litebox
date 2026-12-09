@@ -1,2 +1,8 @@
 [build]
 target = "x86_64-unknown-none"
+
+# The shim's `aes` SIMD backend fails to compile (LLVM error) for this
+# soft-float target. A RUSTFLAGS environment variable replaces these flags
+# (dev_tools/run_optee_on_qemu.sh appends them to it).
+[target.x86_64-unknown-none]
+rustflags = ["--cfg", "aes_force_soft"]
