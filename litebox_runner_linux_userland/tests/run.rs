@@ -269,6 +269,23 @@ fn test_mount_tmpfs() {
     assert!(String::from_utf8_lossy(&output).contains("mount tmpfs ok"));
 }
 
+/// The userland broker maps a guest-mounted tmpfs's files shared, as its root's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mounted_tmpfs_s_files_map_shared() {
+    let target = common::compile(
+        "./tests/tmpfs_shared_mapping.c",
+        "tmpfs_shared_mapping",
+        true,
+        false,
+    );
+    let output = Runner::new(&target, "tmpfs_shared_mapping")
+        .use_userland_broker()
+        .output();
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("tmpfs shared mapping ok"), "{output}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn fork_style_clone_copies_the_mount_view() {

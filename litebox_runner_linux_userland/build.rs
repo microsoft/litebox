@@ -34,6 +34,7 @@ const DEDICATED_C_TESTS: &[&str] = &[
     "sve_syscall_abi.c",
     "sve_x18.c",
     "tcp_broker_host_network.c",
+    "tmpfs_shared_mapping.c",
     "tty.c",
     "uts_ipc_namespace.c",
     "vfork_job_control_parent.c",
