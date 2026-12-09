@@ -3302,7 +3302,8 @@ mod tests {
 
     #[test]
     fn a_process_joining_a_mount_view_starts_at_its_root() {
-        use litebox_broker_protocol::process::JoinNamespacesRequest;
+        use litebox_broker_protocol::fd::FdResponse;
+        use litebox_broker_protocol::process::OpenProcessHandleRequest;
 
         let fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(
             crate::fs::composer::Composer::<TestPlatform>::builder()
@@ -3335,14 +3336,21 @@ mod tests {
         let source = alone();
         assert_eq!(move_mount(&source, "/c", "/", user), Ok(Ok(())));
         let join = |process: &BrokerProcess| {
-            let handle = process
-                .open_process_handle(source.id(), FileOpenFlags::NONE, &sink)
-                .unwrap();
-            process.join_namespaces(JoinNamespacesRequest {
-                source: handle,
-                children_pid_namespace: false,
-                mount_view: true,
-            })
+            let FdResponse::Installed { first, .. } = process
+                .create_pidfd(
+                    process,
+                    OpenProcessHandleRequest {
+                        process_id: source.id(),
+                        flags: FileOpenFlags::NONE,
+                    },
+                    true,
+                    &sink,
+                )
+                .unwrap()
+            else {
+                panic!("expected a pidfd")
+            };
+            process.join_pidfd_namespaces(process, first.number, false, true)
         };
 
         let joiner = alone();

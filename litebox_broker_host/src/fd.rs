@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::BrokerError;
-use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdFileOperation, FdKind, FdOperation, FdPeer,
     FdRequest, FdResponse, GuestFd,
@@ -15,10 +14,10 @@ use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
 
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
-    ProcessRequest, ProcessResponse, ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink,
-    RequestResult, SharedBufferPool, SharedBufferSequence, SharedMemory, SocketRequest,
-    SocketResponse, UnixSocketRequest, UnixSocketResponse, VsockSocketRequest, VsockSocketResponse,
-    handle_request, handle_unix_socket_request, write_shared_buffer,
+    ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool,
+    SharedBufferSequence, SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest,
+    UnixSocketResponse, VsockSocketRequest, VsockSocketResponse, handle_request,
+    handle_unix_socket_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -129,6 +128,29 @@ pub(super) fn handle<Memory: SharedMemory>(
             }
             FdOperation::Terminal { file, operation } => target.fd_terminal(file, operation)?,
             FdOperation::SetIoctlCloexec { fd, cloexec } => target.fd_ioctl_cloexec(fd, cloexec)?,
+            FdOperation::PidfdSignal { fd, signal } => {
+                match litebox_broker_core::signal::send_pidfd(target, fd, signal) {
+                    Ok(()) => FdResponse::Done,
+                    Err(BrokerError::PeerClosed) => FdResponse::PidfdMissing { thread: false },
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            FdOperation::PidfdWait {
+                target: wait,
+                nohang,
+            } => target.fd_pidfd_wait(process, wait, nohang)?,
+            FdOperation::PidfdJoin {
+                fd,
+                children_pid_namespace,
+                mount_view,
+            } => {
+                match process.join_pidfd_namespaces(target, fd, children_pid_namespace, mount_view)
+                {
+                    Ok(joined) => FdResponse::JoinedNamespaces(joined),
+                    Err(BrokerError::PeerClosed) => FdResponse::PidfdMissing { thread: false },
+                    Err(error) => return Err(error.into()),
+                }
+            }
         })
     })
 }
@@ -299,30 +321,14 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
             FdKind::Epoll,
         ),
-        FdCreate::Pidfd(request) => (
-            BrokerOperation::Process(ProcessRequest::OpenProcessHandle(request)),
-            FdKind::Pidfd,
-        ),
+        FdCreate::Pidfd(request) => {
+            return Ok(target.create_pidfd(process, request, cloexec, readiness)?);
+        }
     };
     let pending = target.reserve_fds::<1>(cloexec)?;
     let write_file = matches!(&operation, BrokerOperation::File(FileRequest::Open(request))
         if !request.flags.contains(FileOpenFlags::PATH) && matches!(request.access, FileAccessMode::WriteOnly | FileAccessMode::ReadWrite));
-    let pidfd_target =
-        if let BrokerOperation::Process(ProcessRequest::OpenProcessHandle(request)) = &operation {
-            Some(request.process_id)
-        } else {
-            None
-        };
-    let result = match handle_request(process, operation, buffers, readiness) {
-        Err(super::RequestFailure::Respond(super::ErrorCode::UnknownObject))
-            if pidfd_target.is_some() =>
-        {
-            let pid = pidfd_target.unwrap();
-            let thread = process.thread_info(ThreadId(pid.0)).is_ok();
-            return Ok(FdResponse::PidfdMissing { thread });
-        }
-        result => result?,
-    };
+    let result = handle_request(process, operation, buffers, readiness)?;
     let (handle, peer) = match result {
         BrokerResult::File(FileResponse::Open(response)) => {
             if write_file {
@@ -384,7 +390,6 @@ fn create<Memory: SharedMemory>(
         BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(response)) => {
             (response.handle, None)
         }
-        BrokerResult::Process(ProcessResponse::OpenProcessHandle(handle)) => (handle, None),
         BrokerResult::File(FileResponse::Failed(error)) => {
             return Ok(FdResponse::FileFailed(error));
         }

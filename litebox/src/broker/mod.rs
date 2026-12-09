@@ -22,9 +22,9 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
-    HostNameKind, HostNames, JoinNamespacesRequest, JoinedNamespaces, MAX_CHILD_MEMORY_WRITE_SIZE,
-    MAX_CHILD_OBJECT_DUPLICATES, MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus,
-    ProcessIdentity, ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
+    HostNameKind, HostNames, MAX_CHILD_MEMORY_WRITE_SIZE, MAX_CHILD_OBJECT_DUPLICATES,
+    MAX_HOST_NAME_SIZE, MAX_PROCESS_BOOTSTRAP_SIZE, ProcessExitStatus, ProcessIdentity,
+    ProcessInfo, ResourceKind, ResourceLimit, ThreadInfo,
 };
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
@@ -111,11 +111,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         request: CreateNamespacesRequest,
     ) -> core::result::Result<(), BrokerControlError>;
-
-    fn join_namespaces(
-        &self,
-        request: JoinNamespacesRequest,
-    ) -> core::result::Result<JoinedNamespaces, BrokerControlError>;
 
     fn cancel_child_process(
         &self,
@@ -231,12 +226,6 @@ pub(crate) trait BrokerControl: SegmentControl {
     ) -> core::result::Result<(), BrokerControlError>;
 
     fn open_signals(&self) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
-    fn open_process_handle(
-        &self,
-        process_id: litebox_broker_protocol::ProcessId,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
 
     fn send_signal(
         &self,
@@ -1153,13 +1142,6 @@ where
         self.request(|local| local.create_namespaces(request))
     }
 
-    fn join_namespaces(
-        &self,
-        request: JoinNamespacesRequest,
-    ) -> core::result::Result<JoinedNamespaces, BrokerControlError> {
-        self.request(|local| local.join_namespaces(request))
-    }
-
     fn cancel_child_process(
         &self,
         child_process_id: litebox_broker_protocol::ProcessId,
@@ -1354,14 +1336,6 @@ where
 
     fn open_signals(&self) -> core::result::Result<ObjectHandle, BrokerControlError> {
         self.request(BrokerLocal::open_signals)
-    }
-
-    fn open_process_handle(
-        &self,
-        process_id: litebox_broker_protocol::ProcessId,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(|local| local.open_process_handle(process_id, flags))
     }
 
     fn send_signal(

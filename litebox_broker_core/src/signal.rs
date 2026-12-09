@@ -15,6 +15,7 @@ use alloc::vec;
 
 use hashbrown::HashMap;
 
+use litebox_broker_protocol::fd::GuestFd;
 use litebox_broker_protocol::process::ChildExit;
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::signal::{MAX_SIGNAL, PendingSignal, SignalEvent, SignalTarget};
@@ -55,16 +56,13 @@ pub fn open(
 /// that one exists if `signal` is zero.
 ///
 /// A signal already pending for a target is not sent again. Returns
-/// `UnknownObject` if no process or thread is targeted. For a process handle,
-/// returns `PeerClosed` if its process was released or torn down, and
-/// `UnknownObject` if the caller's PID namespace doesn't see it.
+/// `UnknownObject` if no process or thread is targeted.
 pub fn send(process: &BrokerProcess, target: SignalTarget, signal: u32) -> Result<()> {
     if signal > MAX_SIGNAL {
         return Err(BrokerError::UnsupportedOperation);
     }
     let targets = match target {
         SignalTarget::Process(id) => vec![process.pid_namespace().registered_process(id)?],
-        SignalTarget::ProcessHandle(handle) => vec![process.process_handle_signal_target(handle)?],
         SignalTarget::Thread {
             process: id,
             thread,
@@ -97,16 +95,42 @@ pub fn send(process: &BrokerProcess, target: SignalTarget, signal: u32) -> Resul
     if targets.is_empty() {
         return Err(BrokerError::UnknownObject);
     }
-    if let Some(index) = signal.checked_sub(1) {
-        for target in &targets {
-            // A sender that the target's namespace doesn't see is 0.
-            let sender = process
-                .process_id_in_namespace(target.pid_namespace())
-                .unwrap_or(ProcessId(0));
-            target.signals.send(index as usize, sender);
-        }
+    for target in &targets {
+        send_to_process(process, target, signal);
     }
     Ok(())
+}
+
+/// Signals the process selected by `fd`, or probes it for signal zero.
+/// A process outside the caller's PID namespace is treated as gone.
+pub fn send_pidfd(process: &BrokerProcess, fd: GuestFd, signal: u32) -> Result<()> {
+    let (object, rights) = process.fd_object(fd)?;
+    if !rights.contains(ObjectRights::WAIT) {
+        return Err(BrokerError::InvalidRights);
+    }
+    let target = object.read().as_process()?.unreaped_process()?;
+    if target
+        .process_id_in_namespace(process.pid_namespace())
+        .is_none()
+    {
+        return Err(BrokerError::PeerClosed);
+    }
+    // A reaped process fails before the signal is checked.
+    if signal > MAX_SIGNAL {
+        return Err(BrokerError::InvalidArgument);
+    }
+    send_to_process(process, &target, signal);
+    Ok(())
+}
+
+fn send_to_process(process: &BrokerProcess, target: &BrokerProcess, signal: u32) {
+    if let Some(index) = signal.checked_sub(1) {
+        // A sender that the target's namespace doesn't see is 0.
+        let sender = process
+            .process_id_in_namespace(target.pid_namespace())
+            .unwrap_or(ProcessId(0));
+        target.signals.send(index as usize, sender);
+    }
 }
 
 /// Sends `signal` from `process` to `target`'s thread with ID `thread` in

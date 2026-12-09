@@ -7,7 +7,6 @@ use crate::syscalls::signal::{
     PendingSignals, SignalHandlersInner, SignalState, child_termination, siginfo_child,
     siginfo_kill_from, siginfo_tkill_from,
 };
-use crate::syscalls::{fd_cache::Fd, file::AnyTypedFd};
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
@@ -29,10 +28,10 @@ use litebox::platform::ArchSpecificRegister;
 use litebox::platform::RawConstPointer as _;
 use litebox::platform::TimerHandle;
 use litebox::platform::{ForkError, ForkResult, ProcessHandle, ProcessProvider};
-use litebox::process::{NamespacesToJoin, PendingChild, Process, ProcessError};
+use litebox::process::{PendingChild, ProcessError};
 use litebox::sync::{Mutex, RwLock};
 use litebox::utils::TruncateExt as _;
-use litebox_broker_protocol::fd::FdKind;
+use litebox_broker_protocol::fd::{FdOperation, FdResponse, GuestFd, PidfdWaitTarget};
 use litebox_broker_protocol::process::MAX_CHILD_MEMORY_WRITE_SIZE;
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CreateNamespacesRequest, PidNamespaceOptions,
@@ -51,11 +50,11 @@ use litebox_common_linux::{
     Rusage, SchedParam, TimeParam, Tms, WaitIdType, WaitOptions, clock_ticks, errno::Errno,
     program_startup::LinuxProgramStartup,
 };
-use litebox_common_linux::{OFlags, ProtFlags, SetIds};
 use litebox_common_linux::{
     PAGE_SIZE,
     vmem::{CreatePagesFlags, MappingError},
 };
+use litebox_common_linux::{ProtFlags, SetIds};
 use litebox_platform::sync::{RawMutex as _, RawMutexProvider};
 use litebox_platform::time::{Instant as _, SystemTime as _, TimeProvider};
 use zerocopy::{FromZeros as _, IntoBytes as _};
@@ -473,11 +472,11 @@ impl<Platform: ShimPlatform> Drop for ThreadState<Platform> {
 }
 
 /// The children a wait considers.
-enum WaitTarget<Platform: ShimPlatform> {
+enum WaitTarget {
     /// The children a selector matches.
     Children(ChildSelector),
     /// The child process a pidfd refers to.
-    Process(Arc<Process<Platform>>),
+    Pidfd(PidfdWaitTarget),
 }
 
 /// Keeps the other threads of a process paused for `fork` until dropped.
@@ -1200,30 +1199,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ///   namespace per process.
     /// - There is no `ptrace_may_access` check, so a target without namespaces fails with `ESRCH`
     ///   where Linux may first fail with `EPERM`.
-    /// - The pidfd isn't held for the whole call: if another thread closes it meanwhile, the call
-    ///   fails with `EBADF`.
     ///
     /// XXX: A process whose thread-group leader exited while other threads run still has
     /// namespaces to join, where Linux fails with `ESRCH`. The broker doesn't learn of the
     /// leader's exit, since the shim keeps its initial broker thread until the process ends.
     pub(crate) fn sys_setns(&self, fd: i32, nstype: CloneFlags) -> Result<usize, Errno> {
-        let pidfd = match self.fd(fd)? {
-            Fd::Typed(AnyTypedFd::Pidfd(pidfd)) => pidfd,
-            Fd::Broker(info) if matches!(info.kind, FdKind::Event | FdKind::Timer) => {
-                return Err(Errno::EBADF);
-            }
-            // Linux's `setns` doesn't look up `O_PATH` descriptors.
-            Fd::Broker(info)
-                if info.kind == FdKind::File
-                    && OFlags::from_bits_retain(
-                        self.sys_fcntl(fd, litebox_common_linux::FcntlArg::GETFL)?,
-                    )
-                    .contains(OFlags::PATH) =>
-            {
-                return Err(Errno::EBADF);
-            }
-            _ => return Err(Errno::EINVAL),
-        };
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+        // XXX: Linux checks the fd (EBADF) and its type before the flags; here an invalid fd with
+        // invalid flags fails with EINVAL.
         if nstype.is_empty() || nstype.intersects(!SETNS_PIDFD_FLAGS) {
             return Err(Errno::EINVAL);
         }
@@ -1231,20 +1214,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             log_unsupported!("setns with flags {:?}", nstype);
             return Err(Errno::EINVAL);
         }
-        let source = self
-            .global
-            .with_pidfd(&pidfd, |file| Ok(Arc::clone(file.process())))?;
-        let join = |namespaces| {
-            self.global
-                .litebox
-                .join_namespaces(&source, namespaces)
-                .map_err(|error| match error {
-                    ProcessError::NoSuchProcess => Errno::ESRCH,
-                    ProcessError::InvalidNamespace => Errno::EINVAL,
-                    error => error.into(),
-                })
-        };
-        let local_check = || {
+        let local_check = (|| {
             self.check_admin()?;
             if self.vfork.borrow().is_some() {
                 log_unsupported!("setns in a vfork child");
@@ -1255,16 +1225,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::EINVAL);
             }
             Ok(())
+        })();
+        // Like Linux, a target without namespaces fails with `ESRCH` first.
+        let join = local_check.is_ok();
+        let joined = match self.fd_request(FdOperation::PidfdJoin {
+            fd,
+            children_pid_namespace: join && nstype.contains(CloneFlags::NEWPID),
+            mount_view: join && nstype.contains(CloneFlags::NEWNS),
+        })? {
+            FdResponse::JoinedNamespaces(joined) => joined,
+            FdResponse::PidfdMissing { .. } => return Err(Errno::ESRCH),
+            _ => return Err(Errno::EIO),
         };
-        if let Err(errno) = local_check() {
-            // Like Linux, a target without namespaces fails with `ESRCH` first.
-            join(NamespacesToJoin::default())?;
-            return Err(errno);
-        }
-        let joined = join(NamespacesToJoin {
-            children_pid_namespace: nstype.contains(CloneFlags::NEWPID),
-            mount_view: nstype.contains(CloneFlags::NEWNS),
-        })?;
+        local_check?;
         self.thread
             .process
             .children_pid_namespace_nested
@@ -3512,7 +3485,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if !valid.contains(options) || !options.intersects(reported) {
             return Err(Errno::EINVAL);
         }
-        let mut nonblocking = false;
         let target = match WaitIdType::try_from(idtype).map_err(|_| Errno::EINVAL)? {
             WaitIdType::All => WaitTarget::Children(ChildSelector::Any),
             WaitIdType::Pid if id > 0 => {
@@ -3522,10 +3494,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 ProcessGroupId(id.cast_unsigned()),
             )),
             WaitIdType::Pgid if id == 0 => WaitTarget::Children(self.own_process_group_selector()?),
-            WaitIdType::Pidfd if id >= 0 => self.with_pidfd_at(id, |file| {
-                nonblocking = file.get_status_flags()?.contains(OFlags::NONBLOCK);
-                Ok(WaitTarget::Process(Arc::clone(file.process())))
-            })?,
+            WaitIdType::Pidfd if id >= 0 => {
+                WaitTarget::Pidfd(PidfdWaitTarget::Number(GuestFd(id.cast_unsigned())))
+            }
             WaitIdType::Pid | WaitIdType::Pgid | WaitIdType::Pidfd => return Err(Errno::EINVAL),
         };
         if options.contains(WaitOptions::WNOWAIT) {
@@ -3535,12 +3506,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if !options.contains(WaitOptions::WEXITED) {
             log_unsupported!("waitid without WEXITED");
             return Err(Errno::ENOSYS);
-        }
-        if nonblocking && !options.contains(WaitOptions::WNOHANG) {
-            return self
-                .wait_child_exit(target, options | WaitOptions::WNOHANG)?
-                .ok_or(Errno::EAGAIN)
-                .map(Some);
         }
         self.wait_child_exit(target, options)
     }
@@ -3559,7 +3524,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// `None` if `options` has `WNOHANG` and none has terminated yet.
     fn wait_child_exit(
         &self,
-        target: WaitTarget<Platform>,
+        mut target: WaitTarget,
         options: WaitOptions,
     ) -> Result<Option<ChildExit>, Errno> {
         // Every child is created with the default exit signal, so only __WALL selects it
@@ -3567,29 +3532,44 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if options.contains(WaitOptions::WCLONE) && !options.contains(WaitOptions::WALL) {
             return Err(Errno::ECHILD);
         }
-        let process = &self.thread.process;
-        let collect = || match &target {
-            WaitTarget::Children(selector) => self.global.litebox.collect_child_exit(*selector),
-            WaitTarget::Process(process) => process.collect_exit(),
-        };
-        let mut reap_child = || match collect() {
-            Ok(Some(exit)) => Ok(exit),
-            Ok(None) => Err(TryOpError::TryAgain),
-            // Without a process service, or a matching child, there is nothing to wait for.
-            Err(ProcessError::Unavailable | ProcessError::NoSuchProcess) => {
-                Err(TryOpError::Other(Errno::ECHILD))
+        let mut reap_child = |nohang| match &mut target {
+            WaitTarget::Children(selector) => {
+                match self.global.litebox.collect_child_exit(*selector) {
+                    Ok(Some(exit)) => Ok(exit),
+                    Ok(None) => Err(TryOpError::TryAgain),
+                    // Without a process service, or a matching child, there is nothing to wait for.
+                    Err(ProcessError::Unavailable | ProcessError::NoSuchProcess) => {
+                        Err(TryOpError::Other(Errno::ECHILD))
+                    }
+                    Err(error) => Err(TryOpError::Other(error.into())),
+                }
             }
-            Err(error) => Err(TryOpError::Other(error.into())),
+            WaitTarget::Pidfd(target) => match self
+                .fd_request(FdOperation::PidfdWait {
+                    target: *target,
+                    nohang,
+                })
+                .map_err(TryOpError::Other)?
+            {
+                FdResponse::ChildExit(exit) => Ok(exit),
+                FdResponse::Done => Err(TryOpError::TryAgain),
+                FdResponse::WouldBlock { retry, .. } => {
+                    *target = PidfdWaitTarget::Retry(retry);
+                    Err(TryOpError::TryAgain)
+                }
+                FdResponse::PidfdMissing { .. } => Err(TryOpError::Other(Errno::ECHILD)),
+                _ => Err(TryOpError::Other(Errno::EIO)),
+            },
         };
-        let exited = match process.child_exits.wait(
-            &self.wait_cx(),
-            options.contains(WaitOptions::WNOHANG),
-            Events::IN,
-            &mut reap_child,
-        ) {
-            // Like Linux, which checks for terminated children before pending signals, report a
-            // child whose termination queued the interrupting `SIGCHLD`.
-            Err(TryOpError::WaitError(WaitError::Interrupted)) => match reap_child() {
+        let nohang = options.contains(WaitOptions::WNOHANG);
+        let process = &self.thread.process;
+        let exited = match process
+            .child_exits
+            .wait(&self.wait_cx(), nohang, Events::IN, || reap_child(nohang))
+        {
+            // Report a child whose termination queued the interrupting `SIGCHLD`. If the child
+            // hasn't exited, this last attempt consumes the retry without retaining the pidfd.
+            Err(TryOpError::WaitError(WaitError::Interrupted)) => match reap_child(true) {
                 Err(TryOpError::TryAgain) => Err(TryOpError::WaitError(WaitError::Interrupted)),
                 result => result,
             },
@@ -5061,160 +5041,20 @@ mod tests {
         });
     }
 
-    /// Accumulates the events an observer is notified of.
-    struct RecordedEvents(StdMutex<litebox::event::Events>);
-
-    impl RecordedEvents {
-        fn new() -> Self {
-            Self(StdMutex::new(litebox::event::Events::empty()))
-        }
-
-        fn take(&self) -> litebox::event::Events {
-            core::mem::replace(
-                &mut *self.0.lock().unwrap(),
-                litebox::event::Events::empty(),
-            )
-        }
-    }
-
-    impl litebox::event::observer::Observer<litebox::event::Events> for RecordedEvents {
-        fn on_events(&self, events: &litebox::event::Events) {
-            *self.0.lock().unwrap() |= *events;
-        }
-    }
-
     #[test]
-    fn open_process_follows_a_child_through_exit_and_collection() {
-        use alloc::sync::Arc;
-        use litebox::event::{Events, IOPollable as _};
-        use litebox::process::ProcessError;
-        use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::process::{AllocateChildRequest, ProcessExitStatus};
+    fn closing_a_pidfd_releases_its_broker_reference() {
+        use litebox_common_linux::PidfdFlags;
+        use litebox_common_linux::signal::SigSet;
 
-        let platform = crate::syscalls::tests::test_platform();
-        let (litebox, _) = crate::syscalls::test_broker::litebox(platform);
-        let child = litebox
-            .allocate_child_process(AllocateChildRequest::default())
-            .unwrap();
-        let child_id = child.identity().process_id;
-        let process = litebox.open_process(child_id, FileOpenFlags::NONE).unwrap();
-        let observer = Arc::new(RecordedEvents::new());
-        process.register_observer(Arc::downgrade(&observer) as _, Events::IN | Events::HUP);
-        assert_eq!(process.check_io_events(), Events::empty());
-        assert_eq!(process.collect_exit(), Ok(None));
-
-        child.exit(ProcessExitStatus::Exited { code: 7 }).unwrap();
-        assert_eq!(observer.take(), Events::IN);
-        assert_eq!(process.check_io_events(), Events::IN);
-        // Like a Linux zombie, the process exists until its exit is collected.
-        assert_eq!(process.send_signal(0), Ok(()));
-
-        let exit = process.collect_exit().unwrap().unwrap();
-        assert_eq!(
-            (exit.process_id, exit.exit_status),
-            (child_id, ProcessExitStatus::Exited { code: 7 })
-        );
-        assert_eq!(observer.take(), Events::IN | Events::HUP);
-        assert_eq!(process.check_io_events(), Events::IN | Events::HUP);
-        assert_eq!(process.send_signal(0), Err(ProcessError::NoSuchProcess));
-        assert_eq!(process.collect_exit(), Err(ProcessError::NoSuchProcess));
-        assert!(matches!(
-            litebox.open_process(child_id, FileOpenFlags::NONE),
-            Err(ProcessError::NoSuchProcess)
-        ));
-    }
-
-    #[test]
-    fn open_process_signals_any_process_but_collects_only_a_child() {
-        use litebox::process::ProcessError;
-        use litebox_broker_protocol::ProcessId;
-        use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::signal::{PendingSignal, SignalEvent};
-
-        let platform = crate::syscalls::tests::test_platform();
-        let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
-        let process_id = ProcessId(u32::try_from(process_id).unwrap());
-        let signals = litebox.open_signals().unwrap();
-        let process = litebox
-            .open_process(process_id, FileOpenFlags::NONE)
-            .unwrap();
-
-        process.send_signal(10).unwrap();
-        assert_eq!(
-            signals.take(),
-            Ok(Some(SignalEvent::Signal(PendingSignal {
-                thread: None,
-                signal: 10,
-                sender: process_id,
-            })))
-        );
-        assert_eq!(process.collect_exit(), Err(ProcessError::NoSuchProcess));
-    }
-
-    #[test]
-    fn readiness_queue_follows_an_open_process_collected_by_id() {
-        use litebox::event::readiness_queue::{
-            ReadinessInterest, ReadinessQueue, ReadinessTarget, ReadyEntry,
-        };
-        use litebox::event::{Events, wait::WaitState};
-        use litebox_broker_protocol::fs::FileOpenFlags;
-        use litebox_broker_protocol::process::{
-            AllocateChildRequest, ChildSelector, ProcessExitStatus,
-        };
-        use litebox_broker_protocol::readiness_queue::ReadinessQueueEntryFlags;
-
-        let platform = crate::syscalls::tests::test_platform();
-        let (litebox, _) = crate::syscalls::test_broker::litebox(platform);
-        let child = litebox
-            .allocate_child_process(AllocateChildRequest::default())
-            .unwrap();
-        let child_id = child.identity().process_id;
-        let process = litebox.open_process(child_id, FileOpenFlags::NONE).unwrap();
-        let queue = ReadinessQueue::new(&litebox).unwrap();
-        let interest = ReadinessInterest {
-            events: Events::IN | Events::HUP,
-            flags: ReadinessQueueEntryFlags::empty(),
-            token: 1,
-        };
-        queue
-            .add(&ReadinessTarget::Process(&process), 0, interest)
-            .unwrap();
-        let wait = |events| {
-            let state = WaitState::new(platform);
-            let cx = state.context().with_timeout(Duration::from_secs(10));
-            assert_eq!(
-                queue.wait(&cx, 1).unwrap(),
-                [ReadyEntry { token: 1, events }]
-            );
-        };
-
-        child.exit(ProcessExitStatus::Exited { code: 0 }).unwrap();
-        wait(Events::IN);
-        assert!(
-            litebox
-                .collect_child_exit(ChildSelector::Process(child_id))
-                .unwrap()
-                .is_some()
-        );
-        wait(Events::IN | Events::HUP);
-    }
-
-    #[test]
-    fn dropping_an_open_process_releases_its_broker_reference() {
-        use litebox_broker_protocol::ProcessId;
-        use litebox_broker_protocol::fs::FileOpenFlags;
-
-        let platform = crate::syscalls::tests::test_platform();
-        let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
-        let process_id = ProcessId(u32::try_from(process_id).unwrap());
-        // Without the release, these would exhaust the broker's references.
-        for _ in 0..=crate::syscalls::test_broker::MAX_TEST_BROKER_REFERENCES {
-            drop(
-                litebox
-                    .open_process(process_id, FileOpenFlags::NONE)
-                    .unwrap(),
-            );
-        }
+        run_with_unwatched_signals(SigSet::empty(), |task| {
+            // Without the release, these would exhaust the broker's references.
+            for _ in 0..=crate::syscalls::test_broker::MAX_TEST_BROKER_REFERENCES {
+                let fd = task
+                    .sys_pidfd_open(task.sys_getpid(), PidfdFlags::empty())
+                    .unwrap();
+                task.do_close(super::GuestFd(fd)).unwrap();
+            }
+        });
     }
 
     #[test]

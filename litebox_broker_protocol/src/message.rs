@@ -15,8 +15,7 @@ use crate::fs::{
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostNameSizes, JoinNamespacesRequest, JoinedNamespaces,
-    OpenProcessHandleRequest, ProcessExitStatus, ProcessIdentity, ProcessInfo,
+    GetResourceLimitRequest, HostNameSizes, ProcessExitStatus, ProcessIdentity, ProcessInfo,
     ProcessStartupDescriptor, ResourceLimit, SetHostNameRequest, SetParentExitSignalRequest,
     SetResourceLimitRequest, StartChildProcessRequest, StartChildWithExistingRunnerRequest,
     ThreadInfo, WriteChildMemoryRequest,
@@ -82,6 +81,7 @@ wire_enum! {
         Thread(ThreadRequest),
         /// Close one broker object reference.
         CloseObject(ObjectHandle),
+        // XXX: Windows and macOS still need handle-addressed readiness and status operations.
         /// Check the current readiness of a broker-owned object.
         CheckReadiness(ObjectHandle),
         /// Read the access mode and status flags of a broker-owned object.
@@ -219,7 +219,6 @@ impl BrokerOperation {
             | Self::Process(
                 ProcessRequest::AllocateChild(_)
                 | ProcessRequest::CreateNamespaces(_)
-                | ProcessRequest::JoinNamespaces(_)
                 | ProcessRequest::ExitChild(_)
                 | ProcessRequest::CancelChild(_)
                 | ProcessRequest::ReportExitStatus(_)
@@ -232,7 +231,6 @@ impl BrokerOperation {
                 | ProcessRequest::GetChildrenCpuTime
                 | ProcessRequest::GetResourceLimit(_)
                 | ProcessRequest::SetResourceLimit(_)
-                | ProcessRequest::OpenProcessHandle(_)
                 | ProcessRequest::GetParentExitSignal(_)
                 | ProcessRequest::SetParentExitSignal(_),
             )
@@ -494,11 +492,6 @@ wire_enum! {
         ///
         /// The broker returns `UnknownObject` if the process is neither.
         SetHostName(SetHostNameRequest),
-        /// Open a handle to a process in the caller's PID namespace.
-        ///
-        /// The broker returns `UnknownObject` if no such process exists, and
-        /// `UnsupportedOperation` for flags outside `FileOpenFlags::STATUS`.
-        OpenProcessHandle(OpenProcessHandleRequest),
         /// Read the parent-exit signal of the caller or of its pending child.
         ///
         /// The broker returns `UnknownObject` if the process is neither.
@@ -511,15 +504,6 @@ wire_enum! {
         /// Apply the requested namespace changes to the caller or its pending
         /// child together, or leave all its namespaces unchanged.
         CreateNamespaces(CreateNamespacesRequest),
-        /// Make the caller join the namespaces of the process `source` refers to, which may be the
-        /// caller itself, all of them or none.
-        ///
-        /// The broker returns `UnknownObject` if the caller has no such handle, `InvalidRights` if
-        /// it isn't a process handle or lacks the wait right, `PeerClosed` if the source has no
-        /// namespaces to join (it exited or is still being created) or the caller
-        /// is exiting, and `InvalidArgument` for a PID namespace that is neither the caller's nor
-        /// nested in it.
-        JoinNamespaces(JoinNamespacesRequest),
     }
 }
 
@@ -824,16 +808,12 @@ wire_enum! {
         GetHostNames(HostNameSizes),
         /// The name was replaced.
         SetHostName,
-        /// A handle to the process was opened.
-        OpenProcessHandle(ObjectHandle),
         /// The process's parent-exit signal, or zero for none.
         GetParentExitSignal(u32),
         /// The parent-exit signal was set.
         SetParentExitSignal,
         /// All the requested namespace changes were applied.
         CreateNamespaces,
-        /// All the requested namespaces were joined.
-        JoinNamespaces(JoinedNamespaces),
     }
 }
 

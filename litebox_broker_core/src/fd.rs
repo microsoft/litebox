@@ -6,15 +6,15 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
-use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
     DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, GuestFd, MAX_FD_ENTRIES,
-    MAX_FD_IO_SIZE,
+    MAX_FD_IO_SIZE, PidfdWaitTarget,
 };
 use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
-use litebox_broker_protocol::process::ResourceKind;
+use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
 use litebox_broker_protocol::terminal::TerminalOperation;
 use litebox_broker_protocol::timer::TimerSetting;
+use litebox_broker_protocol::{ObjectHandle, ThreadId};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
 
@@ -815,7 +815,74 @@ impl BrokerProcess {
         }
     }
 
-    /// Returns metadata for an open file or synthesized metadata for a pipe, eventfd or timerfd.
+    /// Opens and installs a pidfd in this table.
+    pub fn create_pidfd(
+        &self,
+        caller: &Self,
+        request: OpenProcessHandleRequest,
+        cloexec: bool,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> Result<FdResponse> {
+        let pending = self.reserve_fds::<1>(cloexec)?;
+        let handle = match caller.open_process_handle(request.process_id, request.flags, readiness)
+        {
+            Err(BrokerError::UnknownObject) => {
+                let thread = caller.thread_info(ThreadId(request.process_id.0)).is_ok();
+                return Ok(FdResponse::PidfdMissing { thread });
+            }
+            result => result?,
+        };
+        let ([first], revision) =
+            pending.install(caller, self, [(handle, FdKind::Pidfd)], readiness)?;
+        Ok(FdResponse::Installed {
+            first,
+            second: None,
+            revision,
+            peer: None,
+        })
+    }
+
+    /// Collects a child's exit by pidfd, retaining the pidfd across blocking attempts.
+    pub fn fd_pidfd_wait(
+        &self,
+        caller: &Self,
+        target: PidfdWaitTarget,
+        nohang: bool,
+    ) -> Result<FdResponse> {
+        let file = match target {
+            PidfdWaitTarget::Number(fd) => self.open_fd_locked(&self.files.0.lock(), fd)?,
+            PidfdWaitTarget::Retry(retry) => self.files.0.lock().take_retry(retry)?,
+        };
+        file.require(ObjectRights::WAIT)?;
+        let (child, nonblocking) = {
+            let object = file.object.read();
+            let process = object.as_process()?;
+            let nonblocking = matches!(target, PidfdWaitTarget::Number(_))
+                && process
+                    .get_status_flags()
+                    .flags
+                    .contains(FileOpenFlags::NONBLOCKING);
+            (process.target.clone(), nonblocking)
+        };
+        match caller.collect_pidfd_exit(&child) {
+            Ok(exit) => Ok(FdResponse::ChildExit(exit)),
+            Err(BrokerError::UnknownObject) => Ok(FdResponse::PidfdMissing { thread: false }),
+            Err(BrokerError::WouldBlock) if nohang => Ok(FdResponse::Done),
+            Err(BrokerError::WouldBlock) if nonblocking => Err(BrokerError::NonBlockingWouldBlock),
+            Err(BrokerError::WouldBlock) => {
+                let object = file.identity;
+                let retry = self.retain_io(file)?;
+                Ok(FdResponse::WouldBlock {
+                    object,
+                    retry,
+                    transferred: 0,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Returns metadata for an open file or synthesized metadata for other descriptor kinds.
     pub fn fd_stat(&self, fd: GuestFd) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         let object = file.object.read();

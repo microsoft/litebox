@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
-    FdResponse, GuestFd,
+    FdResponse, GuestFd, PidfdWaitTarget,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -30,11 +30,11 @@ use crate::message::{
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest,
-    GetResourceLimitRequest, HostNameKind, HostNameSizes, JoinNamespacesRequest, JoinedNamespaces,
-    MAX_HOST_NAME_SIZE, PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo,
-    ProcessStartupDescriptor, ResourceKind, ResourceLimit, SetHostNameRequest,
-    SetResourceLimitRequest, StartChildProcessRequest, StartChildWithExistingRunnerRequest,
-    ThreadInfo, WriteChildMemoryRequest,
+    GetResourceLimitRequest, HostNameKind, HostNameSizes, JoinedNamespaces, MAX_HOST_NAME_SIZE,
+    PidNamespaceOptions, ProcessExitStatus, ProcessIdentity, ProcessInfo, ProcessStartupDescriptor,
+    ResourceKind, ResourceLimit, SetHostNameRequest, SetResourceLimitRequest,
+    StartChildProcessRequest, StartChildWithExistingRunnerRequest, ThreadInfo,
+    WriteChildMemoryRequest,
 };
 use crate::process_group::{
     ProcessGroupError, ProcessGroupMembership, SetControllingTerminalRequest,
@@ -729,11 +729,23 @@ fn request_codec_round_trips_all_variants() {
             copy_host_names: true,
             copy_mount_view: true,
         })),
-        BrokerOperation::Process(ProcessRequest::JoinNamespaces(JoinNamespacesRequest {
-            source: handle,
+        fd(FdOperation::PidfdJoin {
+            fd: GuestFd(3),
             children_pid_namespace: true,
-            mount_view: true,
-        })),
+            mount_view: false
+        }),
+        fd(FdOperation::PidfdSignal {
+            fd: GuestFd(3),
+            signal: 15
+        }),
+        fd(FdOperation::PidfdWait {
+            target: PidfdWaitTarget::Number(GuestFd(3)),
+            nohang: false
+        }),
+        fd(FdOperation::PidfdWait {
+            target: PidfdWaitTarget::Retry(u64::MAX),
+            nohang: true
+        }),
         BrokerOperation::Process(ProcessRequest::DuplicateObjectsToChild(
             DuplicateObjectsToChildRequest {
                 child_process_id: process_id(u32::MAX),
@@ -1632,7 +1644,7 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Process(ProcessResponse::SetChildExitRetention),
         BrokerResult::Process(ProcessResponse::SetOrphanAdoption),
         BrokerResult::Process(ProcessResponse::CreateNamespaces),
-        BrokerResult::Process(ProcessResponse::JoinNamespaces(JoinedNamespaces {
+        BrokerResult::Fd(FdResponse::JoinedNamespaces(JoinedNamespaces {
             children_pid_namespace_nested: true,
         })),
         BrokerResult::Process(ProcessResponse::CollectChildExit(ChildExit {
@@ -1659,7 +1671,7 @@ fn response_codec_round_trips_all_variants() {
                 system: Duration::from_micros(2)
             },
         })),
-        BrokerResult::Process(ProcessResponse::CollectChildExit(ChildExit {
+        BrokerResult::Fd(FdResponse::ChildExit(ChildExit {
             process_id: process_id(1),
             exit_status: ProcessExitStatus::Unknown,
             cpu_time: CpuTime::default(),

@@ -80,7 +80,7 @@ impl<Platform: ShimPlatform> ReceiveSocket<Platform> {
             AnyTypedFd::Inet(fd) => Ok(Self::Inet(fd.clone())),
             AnyTypedFd::Unix(fd) => Ok(Self::Unix(fd.clone())),
             AnyTypedFd::Vsock(fd) => Ok(Self::Vsock(fd.clone())),
-            _ => Err(Errno::ENOTSOCK),
+            AnyTypedFd::Epoll(_) => Err(Errno::ENOTSOCK),
         }
     }
 
@@ -177,7 +177,7 @@ impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
             .ok_or(Errno::ENOTSOCK)?;
         match fd {
             AnyTypedFd::Inet(_) | AnyTypedFd::Unix(_) | AnyTypedFd::Vsock(_) => Ok(fd),
-            _ => Err(Errno::ENOTSOCK),
+            AnyTypedFd::Epoll(_) => Err(Errno::ENOTSOCK),
         }
     }
 
@@ -193,7 +193,7 @@ impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
             AnyTypedFd::Inet(fd) => global.with_inet_socket(fd, inet_op),
             AnyTypedFd::Unix(fd) => global.with_unix_socket(fd, unix_op),
             AnyTypedFd::Vsock(fd) => global.with_vsock_socket(fd, vsock_op),
-            _ => Err(Errno::ENOTSOCK),
+            AnyTypedFd::Epoll(_) => Err(Errno::ENOTSOCK),
         }
     }
 }
@@ -687,7 +687,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 },
                 &**fd,
             ),
-            _ => return Err(Errno::ENOTSOCK),
+            AnyTypedFd::Epoll(_) => return Err(Errno::ENOTSOCK),
         };
         let files = self.files.borrow().clone();
         let mutation = files.mutation();

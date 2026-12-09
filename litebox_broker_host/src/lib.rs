@@ -594,9 +594,6 @@ fn handle_process_request<Memory: SharedMemory>(
         ProcessRequest::CreateNamespaces(request) => process
             .create_namespaces(request)
             .map(|()| ProcessResponse::CreateNamespaces),
-        ProcessRequest::JoinNamespaces(request) => process
-            .join_namespaces(request)
-            .map(ProcessResponse::JoinNamespaces),
         ProcessRequest::DuplicateObjectsToChild(request) => {
             return duplicate_objects_to_child(process, request, shared_buffers, readiness_sink)
                 .map(|()| ProcessResponse::DuplicateObjectsToChild);
@@ -659,9 +656,6 @@ fn handle_process_request<Memory: SharedMemory>(
                 .set_host_name(process_id, kind, name)
                 .map(|()| ProcessResponse::SetHostName)
         }
-        ProcessRequest::OpenProcessHandle(request) => process
-            .open_process_handle(request.process_id, request.flags, readiness_sink)
-            .map(ProcessResponse::OpenProcessHandle),
         ProcessRequest::GetParentExitSignal(process_id) => process
             .get_parent_exit_signal(process_id)
             .map(ProcessResponse::GetParentExitSignal),
