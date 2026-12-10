@@ -12,9 +12,9 @@ set -euo pipefail
 trap 'echo "Error at line $LINENO: $BASH_COMMAND" >&2' ERR
 
 # Verus release version and source revision
-VERUS_VERSION=0.2026.11.29.f823b28
-VERUS_REV=f823b28ad5034dfc7cd88674241558cf543682e0
-VERUS_RUST_VERSION=1.100.0
+VERUS_VERSION=0.2026.12.06.d8ac11a
+VERUS_REV=d8ac11accc6e2977d3f2b528d81cca437b47f18f
+VERUS_RUST_VERSION=1.100.1
 
 # Verusfmt version
 VERUSFMT_VERSION=v0.7.4
