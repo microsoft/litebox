@@ -1,9 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The CPUs: the boot CPU, and those [`VmKernel::start_cpus`] starts, each
-//! with a dense index ([`CpuId`]; the boot CPU's is 0) and a local APIC ID
-//! ([`apic_id`]), for IPIs.
+//! The CPUs: the boot CPU, and those [`VmKernel::start_cpus`] starts, or the
+//! host launches ([`VmKernel::prepare_launched_cpu`]), each with a dense index
+//! ([`CpuId`]; the boot CPU's is 0) and a local APIC ID ([`apic_id`]), for
+//! IPIs.
 //!
 //! An idle CPU halts ([`halt`]), polling briefly first. [`wake`],
 //! [`wake_idle`] and [`notify_all`] mark CPUs, and choose one of those idle,
@@ -47,7 +48,8 @@ const _: () = assert!(MAX_CPUS <= u64::BITS as usize);
 pub const NOTIFIED: core::time::Duration = core::time::Duration::from_millis(1);
 
 /// A CPU's dense index: the boot CPU's is 0; [`VmKernel::start_cpus`]
-/// numbers the others in the order it starts them.
+/// numbers the others in the order it starts them, and
+/// [`VmKernel::prepare_launched_cpu`] in the order it prepares them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CpuId(u8);
 
@@ -126,8 +128,21 @@ pub unsafe trait InterruptController: Sync {
     unsafe fn send_ipi(&self, apic_id: u32, ipi: Ipi) -> bool;
 }
 
-/// What a CPU [`VmKernel::start_cpus`] starts runs once online, with
-/// interrupts disabled; it never returns.
+/// Where a CPU that the host launches begins (see
+/// [`VmKernel::prepare_launched_cpu`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuLaunch {
+    /// The index it gets.
+    pub cpu: CpuId,
+    /// Its first instruction.
+    pub rip: u64,
+    /// Its stack pointer there: on its kernel stack, which holds what it
+    /// needs.
+    pub rsp: u64,
+}
+
+/// What a CPU [`VmKernel::start_cpus`] starts, or the host launches, runs
+/// once online, with interrupts disabled; it never returns.
 pub type CpuEntry = fn(&'static VmKernel, CpuId) -> !;
 
 /// The CPUs' shared state: lock-free, so that interrupt handlers may wake
