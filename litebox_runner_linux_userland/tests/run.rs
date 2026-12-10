@@ -739,7 +739,7 @@ fn fork_and_vfork_preserve_aarch64_state() {
 #[test]
 fn aarch64_hwcaps_expose_only_supported_host_features() {
     use litebox::arch::aarch64::CpuFeatures;
-    use litebox_common_linux::hwcap::LinuxHwcaps;
+    use litebox_common_linux::hwcap::aarch64::LinuxHwcaps;
 
     // Bits from Linux uapi `arch/arm64/include/uapi/asm/hwcap.h` that libc does not define.
     const HWCAP2_BTI: u64 = 1 << 17;

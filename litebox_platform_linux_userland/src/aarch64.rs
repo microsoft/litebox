@@ -1402,7 +1402,8 @@ impl litebox::platform::ArchSpecificProvider for LinuxUserland {
                 libc::getauxval(libc::AT_HWCAP2),
             )
         };
-        let host = litebox_common_linux::hwcap::LinuxHwcaps { hwcap, hwcap2 }.to_cpu_features();
+        let host =
+            litebox_common_linux::hwcap::aarch64::LinuxHwcaps { hwcap, hwcap2 }.to_cpu_features();
         // PAC keys are per host process and inherited by native fork; the TP mode
         // withholds any it reserves.
         // SVE state is kept at `guest_sve_vl`, if any. Excluded:
