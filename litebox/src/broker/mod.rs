@@ -9,11 +9,11 @@ use alloc::{
 use core::net::SocketAddrV4;
 
 use hashbrown::HashMap;
-use litebox_broker_local::{BrokerLocal, ReceivedUnixSocket};
+use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdPollEvent, FdRequest,
-    FdResponse, GuestFd,
+    FD_LIST_BUFFER_SIZE, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
+    GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -34,7 +34,7 @@ use litebox_broker_protocol::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
 };
-use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
+use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
 use litebox_broker_protocol::socket::{
@@ -42,13 +42,6 @@ use litebox_broker_protocol::socket::{
     ReceiveFlags as BrokerReceiveFlags, ReceiveFromFlags as BrokerReceiveFromFlags,
     ReceiveFromSocketResponse, ReceiveSocketResponse, SendFlags as BrokerSendFlags, ShutdownMode,
     SocketConnectionStatus, SocketError, SocketOptionName, SocketOptionValue, SocketOutcome,
-    SocketType,
-};
-
-use litebox_broker_protocol::unix_socket::{
-    CreateUnixSocketPairResponse, ENCODED_TRANSFERRED_OBJECT_SIZE,
-    MAX_ENCODED_UNIX_SOCKET_NAME_SIZE, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
-    ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UnixSocketAddress, UnixSocketError, UnixSocketName,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -567,105 +560,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         user: FileUser,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
-    fn create_unix_socket(
-        &self,
-        socket_type: SocketType,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
-    fn create_unix_socket_pair(
-        &self,
-        socket_type: SocketType,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<CreateUnixSocketPairResponse, BrokerControlError>;
-
-    fn bind_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        address: &UnixSocketAddress,
-        user: FileUser,
-        mode: FileMode,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError>;
-
-    fn listen_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        backlog: u32,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError>;
-
-    fn connect_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        address: &UnixSocketAddress,
-        user: FileUser,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError>;
-
-    fn accept_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<core::result::Result<ObjectHandle, UnixSocketError>, BrokerControlError>;
-
-    /// Sends `data` to `address`, or to the connected peer if `address` is
-    /// `None`, carrying the objects `objects` refer to, at most
-    /// [`MAX_UNIX_SOCKET_OBJECTS`].
-    ///
-    /// Data that does not fit in one transfer fails with
-    /// [`UnixSocketError::MessageTooLarge`], so stream callers send it in
-    /// chunks of at most [`UNIX_SOCKET_BUFFER_SIZE`] bytes.
-    fn send_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        address: Option<&UnixSocketAddress>,
-        objects: &[ObjectHandle],
-        data: &dyn WriteBuffer,
-        user: FileUser,
-    ) -> core::result::Result<core::result::Result<usize, UnixSocketError>, BrokerControlError>;
-
-    /// Receives into at most [`UNIX_SOCKET_BUFFER_SIZE`] bytes of `data`, with
-    /// handles to at most `options.max_objects` of the objects the data
-    /// carried.
-    ///
-    /// Returns the broker's response with the sender's name, if
-    /// `options.source` is set, and the received objects. The caller owns the
-    /// returned handles.
-    fn receive_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-        options: ReceiveOptions,
-    ) -> core::result::Result<
-        core::result::Result<ReceivedUnixSocket, UnixSocketError>,
-        BrokerControlError,
-    >;
-
-    fn shutdown_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        mode: ShutdownMode,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError>;
-
-    fn unix_socket_name(
-        &self,
-        handle: ObjectHandle,
-        peer: bool,
-    ) -> core::result::Result<
-        core::result::Result<UnixSocketName, UnixSocketError>,
-        BrokerControlError,
-    >;
-
-    fn set_unix_socket_option(
-        &self,
-        handle: ObjectHandle,
-        value: SocketOptionValue,
-    ) -> core::result::Result<(), BrokerControlError>;
-
-    fn get_unix_socket_option(
-        &self,
-        handle: ObjectHandle,
-        name: SocketOptionName,
-    ) -> core::result::Result<SocketOptionValue, BrokerControlError>;
-
     fn issue_shared_memory_id(&self) -> core::result::Result<SharedMemoryId, BrokerControlError>;
 
     fn create_futex_waiter(&self) -> core::result::Result<ObjectHandle, BrokerControlError>;
@@ -734,10 +628,12 @@ pub(crate) trait BrokerControl: SegmentControl {
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError>;
 
-    fn accept_unix_fd(
+    fn fd_unix_io(
         &self,
-        request: FdRequest,
-    ) -> Result<(FdResponse, Option<UnixSocketName>), BrokerControlError>;
+        pending_child: Option<ProcessId>,
+        operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, BrokerControlError>;
 
     fn list_fds(
         &self,
@@ -1844,154 +1740,6 @@ where
         self.request(|local| local.rmdir_file(lease.sequence(), dir, path, user))
     }
 
-    fn create_unix_socket(
-        &self,
-        socket_type: SocketType,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(|local| local.create_unix_socket(socket_type, flags))
-    }
-
-    fn create_unix_socket_pair(
-        &self,
-        socket_type: SocketType,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<CreateUnixSocketPairResponse, BrokerControlError> {
-        self.request(|local| local.create_unix_socket_pair(socket_type, flags))
-    }
-
-    fn bind_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        address: &UnixSocketAddress,
-        user: FileUser,
-        mode: FileMode,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError> {
-        let Some(address) = address.encode() else {
-            return Ok(Err(UnixSocketError::InvalidArgument));
-        };
-        let lease = self.acquire_shared_buffer(address.len())?;
-        self.request(|local| local.bind_unix_socket(handle, lease.sequence(), &address, user, mode))
-    }
-
-    fn listen_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        backlog: u32,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError> {
-        self.request(|local| local.listen_unix_socket(handle, backlog))
-    }
-
-    fn connect_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        address: &UnixSocketAddress,
-        user: FileUser,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError> {
-        let Some(address) = address.encode() else {
-            return Ok(Err(UnixSocketError::InvalidArgument));
-        };
-        let lease = self.acquire_shared_buffer(address.len())?;
-        self.request(|local| local.connect_unix_socket(handle, lease.sequence(), &address, user))
-    }
-
-    fn accept_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<core::result::Result<ObjectHandle, UnixSocketError>, BrokerControlError>
-    {
-        self.request(|local| local.accept_unix_socket(handle, flags))
-    }
-
-    fn send_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        address: Option<&UnixSocketAddress>,
-        objects: &[ObjectHandle],
-        data: &dyn WriteBuffer,
-        user: FileUser,
-    ) -> core::result::Result<core::result::Result<usize, UnixSocketError>, BrokerControlError>
-    {
-        if objects.len() > MAX_UNIX_SOCKET_OBJECTS as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let address = match address {
-            Some(address) => match address.encode() {
-                Some(address) => address,
-                None => return Ok(Err(UnixSocketError::InvalidArgument)),
-            },
-            None => Vec::new(),
-        };
-        let staged = address.len() + objects.len() * ObjectHandle::ENCODED_SIZE;
-        if data.len() > MAX_UNIX_SOCKET_TRANSFER_SIZE as usize - staged {
-            return Ok(Err(UnixSocketError::MessageTooLarge));
-        }
-        let lease = self.acquire_shared_buffer(staged + data.len())?;
-        self.request(|local| {
-            local.send_unix_socket(handle, lease.sequence(), &address, objects, data, user)
-        })
-    }
-
-    fn receive_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-        mut options: ReceiveOptions,
-    ) -> core::result::Result<
-        core::result::Result<ReceivedUnixSocket, UnixSocketError>,
-        BrokerControlError,
-    > {
-        let capacity = data.len().min(UNIX_SOCKET_BUFFER_SIZE as usize);
-        let data = &mut data.sub_buffer(0, capacity);
-        let name_size = if options.source {
-            MAX_ENCODED_UNIX_SOCKET_NAME_SIZE as usize
-        } else {
-            0
-        };
-        options.max_objects = options.max_objects.min(MAX_UNIX_SOCKET_OBJECTS as usize);
-        let lease = self.acquire_shared_buffer(
-            capacity + name_size + options.max_objects * ENCODED_TRANSFERRED_OBJECT_SIZE as usize,
-        )?;
-        self.request(|local| local.receive_unix_socket(handle, lease.sequence(), data, options))
-    }
-
-    fn shutdown_unix_socket(
-        &self,
-        handle: ObjectHandle,
-        mode: ShutdownMode,
-    ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError> {
-        self.request(|local| local.shutdown_unix_socket(handle, mode))
-    }
-
-    fn unix_socket_name(
-        &self,
-        handle: ObjectHandle,
-        peer: bool,
-    ) -> core::result::Result<
-        core::result::Result<UnixSocketName, UnixSocketError>,
-        BrokerControlError,
-    > {
-        let lease = self.acquire_shared_buffer(MAX_ENCODED_UNIX_SOCKET_NAME_SIZE as usize)?;
-        self.request(|local| local.unix_socket_name(handle, peer, lease.sequence()))
-    }
-
-    fn set_unix_socket_option(
-        &self,
-        handle: ObjectHandle,
-        value: SocketOptionValue,
-    ) -> core::result::Result<(), BrokerControlError> {
-        self.request(|local| local.set_unix_socket_option(handle, value))
-    }
-
-    fn get_unix_socket_option(
-        &self,
-        handle: ObjectHandle,
-        name: SocketOptionName,
-    ) -> core::result::Result<SocketOptionValue, BrokerControlError> {
-        self.request(|local| local.get_unix_socket_option(handle, name))
-    }
-
     fn issue_shared_memory_id(&self) -> core::result::Result<SharedMemoryId, BrokerControlError> {
         self.request(BrokerLocal::issue_shared_memory_id)
     }
@@ -2104,33 +1852,14 @@ where
         })
     }
 
-    fn accept_unix_fd(
+    fn fd_unix_io(
         &self,
-        mut request: FdRequest,
-    ) -> Result<(FdResponse, Option<UnixSocketName>), BrokerControlError> {
-        let FdOperation::Create {
-            object: FdCreate::AcceptUnix { name, .. },
-            ..
-        } = &mut request.operation
-        else {
-            return Err(BrokerControlError::Broker(ErrorCode::InvalidArgument));
-        };
-        let lease = self.acquire_shared_buffer(MAX_ENCODED_UNIX_SOCKET_NAME_SIZE as usize)?;
-        let buffer = lease.sequence();
-        *name = Some(buffer);
-        self.request(|local| {
-            let response = local.fd_request(request)?;
-            let peer = if let FdResponse::Installed {
-                peer: Some(FdPeer::Unix(len)),
-                ..
-            } = response
-            {
-                Some(local.fd_unix_peer(buffer, len)?)
-            } else {
-                None
-            };
-            Ok((response, peer))
-        })
+        pending_child: Option<ProcessId>,
+        operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, BrokerControlError> {
+        let lease = self.acquire_shared_buffer(bytes.len())?;
+        self.request(|local| local.fd_unix_io(pending_child, operation(lease.sequence()), bytes))
     }
 
     fn list_fds(

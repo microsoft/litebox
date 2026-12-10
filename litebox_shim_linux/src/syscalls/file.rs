@@ -44,7 +44,6 @@ use super::{
     fd_cache::{Fd, fd_errno},
     inet::InetSocketFd,
     process::RestartBlock,
-    unix::UnixSocketFd,
     vsock,
 };
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
@@ -193,14 +192,12 @@ pub(crate) use super::fd_cache::FilesState;
 /// A raw fd resolved once into a typed client of a broker object.
 pub(crate) enum AnyTypedFd<Platform: ShimPlatform> {
     Inet(Arc<InetSocketFd<Platform>>),
-    Unix(Arc<UnixSocketFd<Platform>>),
 }
 
 impl<Platform: ShimPlatform> Clone for AnyTypedFd<Platform> {
     fn clone(&self) -> Self {
         match self {
             Self::Inet(fd) => Self::Inet(fd.clone()),
-            Self::Unix(fd) => Self::Unix(fd.clone()),
         }
     }
 }
@@ -210,19 +207,13 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
     pub(crate) fn subsystem_name(&self) -> &'static str {
         match self {
             Self::Inet(_) => "inet",
-            Self::Unix(_) => "unix",
         }
     }
 
     /// Run the handler matching this fd's subsystem.
-    pub(crate) fn dispatch<R>(
-        &self,
-        inet: impl FnOnce(&InetSocketFd<Platform>) -> R,
-        unix: impl FnOnce(&UnixSocketFd<Platform>) -> R,
-    ) -> R {
+    pub(crate) fn dispatch<R>(&self, inet: impl FnOnce(&InetSocketFd<Platform>) -> R) -> R {
         match self {
             Self::Inet(fd) => inet(fd),
-            Self::Unix(fd) => unix(fd),
         }
     }
 }
@@ -356,10 +347,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    /// Names a path for interfaces that require an absolute name, querying the broker for the
-    /// working directory's current name if `path` is relative.
-    // XXX: Anchor mount and Unix socket requests on Cwd instead of forming an absolute name.
-    pub(super) fn absolute_name(&self, path: &str) -> Result<String, Errno> {
+    // XXX: Anchor mount requests on Cwd instead of forming an absolute name.
+    fn absolute_mount_target(&self, path: &str) -> Result<String, Errno> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -965,6 +954,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         )
                     };
                 }
+                if matches!(info.kind, FdKind::Unix(_)) {
+                    let len = buf.len();
+                    return self
+                        .unix_receive(
+                            *info,
+                            &self.wait_cx(),
+                            buf,
+                            litebox_common_linux::ReceiveFlags::empty(),
+                            None,
+                            None,
+                        )
+                        .map(|count| count.min(len));
+                }
                 self.read_broker_fd(*info, buf, offset)
             }
         }
@@ -988,46 +990,25 @@ impl<Platform: ShimPlatform> Task<Platform> {
     fn do_read(
         &self,
         fd: &AnyTypedFd<Platform>,
-        buf: impl ReadBuffer,
+        mut buf: impl ReadBuffer,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        // We need to do this cell dance because otherwise Rust can't recognize that the two
-        // closures are mutually exclusive.
-        let buf = core::cell::RefCell::new(buf);
-        let result = fd.dispatch(
-            |fd| {
-                espipe_for_non_seekable_offset(offset)?;
-                self.global.with_inet_socket(fd, |socket| {
-                    let mut buf = buf.borrow_mut();
-                    if buf.is_empty() {
-                        return Ok(0);
-                    }
-                    let received = socket.receive(
-                        &self.wait_cx(),
-                        &mut *buf,
-                        litebox_common_linux::ReceiveFlags::empty(),
-                        false,
-                        None,
-                    )?;
-                    Ok(received.min(buf.len()))
-                })
-            },
-            |fd| {
-                espipe_for_non_seekable_offset(offset)?;
-                self.global.with_unix_socket(fd, |socket| {
-                    socket.recvfrom(
-                        &self.wait_cx(),
-                        &mut *buf.borrow_mut(),
-                        litebox_common_linux::ReceiveFlags::empty(),
-                        None,
-                        None,
-                    )
-                })
-            },
-        );
-        // For datagrams, the returned size represents the actual size of the message,
-        // which may be larger than the buffer size.
-        result.map(|size| size.min(buf.borrow().len()))
+        fd.dispatch(|fd| {
+            espipe_for_non_seekable_offset(offset)?;
+            self.global.with_inet_socket(fd, |socket| {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let received = socket.receive(
+                    &self.wait_cx(),
+                    &mut buf,
+                    litebox_common_linux::ReceiveFlags::empty(),
+                    false,
+                    None,
+                )?;
+                Ok(received.min(buf.len()))
+            })
+        })
     }
 
     /// Handle syscall `write`
@@ -1063,6 +1044,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     let flags = litebox_common_linux::SendFlags::empty();
                     let result = self.vsock_send(*info, buf, flags, false);
                     self.send_sigpipe_on_epipe(&result, false, flags);
+                    return result;
+                }
+                if let FdKind::Unix(kind) = info.kind {
+                    let flags = litebox_common_linux::SendFlags::empty();
+                    let result = self.unix_send(*info, buf, flags, None, &[]);
+                    self.send_sigpipe_on_epipe(
+                        &result,
+                        kind != litebox_broker_protocol::socket::SocketType::Stream,
+                        flags,
+                    );
                     return result;
                 }
                 let len = match info.kind {
@@ -1109,33 +1100,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
         let is_message_oriented = core::cell::Cell::new(false);
-        let result = fd.dispatch(
-            |fd| {
-                espipe_for_non_seekable_offset(offset)?;
-                self.global.with_inet_socket(fd, |socket| {
-                    is_message_oriented.set(!socket.is_stream());
-                    socket.sendto(
-                        &self.wait_cx(),
-                        &buf,
-                        litebox_common_linux::SendFlags::empty(),
-                        None,
-                    )
-                })
-            },
-            |fd| {
-                espipe_for_non_seekable_offset(offset)?;
-                self.global.with_unix_socket(fd, |socket| {
-                    is_message_oriented.set(!socket.is_stream());
-                    socket.sendto(
-                        self,
-                        &buf,
-                        litebox_common_linux::SendFlags::empty(),
-                        None,
-                        &[],
-                    )
-                })
-            },
-        );
+        let result = fd.dispatch(|fd| {
+            espipe_for_non_seekable_offset(offset)?;
+            self.global.with_inet_socket(fd, |socket| {
+                is_message_oriented.set(!socket.is_stream());
+                socket.sendto(
+                    &self.wait_cx(),
+                    &buf,
+                    litebox_common_linux::SendFlags::empty(),
+                    None,
+                )
+            })
+        });
         self.send_sigpipe_on_epipe(
             &result,
             is_message_oriented.get(),
@@ -1253,7 +1229,7 @@ fn chown_id(id: u32) -> Option<u32> {
 
 fn fd_io_errno(error: FdIoError) -> Errno {
     match error {
-        FdIoError::File(_) => Errno::EIO,
+        FdIoError::File(_) | FdIoError::Unix(_) | FdIoError::TimedSocketInterrupted => Errno::EIO,
         FdIoError::Socket(error) => vsock::socket_errno(error),
         FdIoError::Broker(error) => fd_errno(error, Errno::ENOMEM),
         FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
@@ -1480,7 +1456,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
         // Mounting is name-based, so a relative target is named from the cwd handle's current path.
-        let target = self.absolute_name(target)?;
+        let target = self.absolute_mount_target(target)?;
         let context = self.fs_context();
         self.global
             .litebox
@@ -1819,7 +1795,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 (FileType::AnonymousInode, Mode::RUSR | Mode::WUSR, 4096)
             }
             // XXX: Socket metadata is synthesized locally to avoid a broker round trip.
-            Fd::Broker(info) if info.kind != FdKind::Vsock => {
+            Fd::Broker(info) if !matches!(info.kind, FdKind::Vsock | FdKind::Unix(_)) => {
                 return self.broker_stat(FileTarget::Fd(info.number));
             }
             Fd::Typed(_) | Fd::Broker(_) => {
@@ -2089,37 +2065,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         match arg {
             FcntlArg::GETFL => Ok(fd
-                .dispatch(
-                    |fd| {
-                        self.global
-                            .with_inet_socket(fd, super::inet::InetSocket::get_status_flags)
-                    },
-                    |fd| {
-                        self.global
-                            .with_unix_socket(fd, super::unix::UnixSocket::get_status_flags)
-                    },
-                )?
+                .dispatch(|fd| {
+                    self.global
+                        .with_inet_socket(fd, super::inet::InetSocket::get_status_flags)
+                })?
                 .bits()),
             FcntlArg::SETFL(flags) => {
                 let flags = flags & setfl_mask;
-                fd.dispatch(
-                    |fd| {
-                        if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
-                            log_unsupported!("unsupported flags");
-                        }
-                        self.global.with_inet_socket(fd, |socket| {
-                            socket.set_status_flags(setfl_mask, flags)
-                        })
-                    },
-                    |fd| {
-                        if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
-                            log_unsupported!("unsupported flags");
-                        }
-                        self.global.with_unix_socket(fd, |socket| {
-                            socket.set_status_flags(setfl_mask, flags)
-                        })
-                    },
-                )?;
+                fd.dispatch(|fd| {
+                    if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
+                        log_unsupported!("unsupported flags");
+                    }
+                    self.global
+                        .with_inet_socket(fd, |socket| socket.set_status_flags(setfl_mask, flags))
+                })?;
                 Ok(0)
             }
             FcntlArg::GETLK(_) | FcntlArg::SETLK(_) | FcntlArg::SETLKW(_) => Err(Errno::EBADF),
@@ -2467,18 +2426,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         return self.set_broker_status(info.number, OFlags::NONBLOCK, flags);
                     }
                 };
-                fd.dispatch(
-                    |fd| {
-                        self.global.with_inet_socket(fd, |socket| {
-                            socket.set_status_flags(OFlags::NONBLOCK, flags)
-                        })
-                    },
-                    |fd| {
-                        self.global.with_unix_socket(fd, |socket| {
-                            socket.set_status_flags(OFlags::NONBLOCK, flags)
-                        })
-                    },
-                )?;
+                fd.dispatch(|fd| {
+                    self.global.with_inet_socket(fd, |socket| {
+                        socket.set_status_flags(OFlags::NONBLOCK, flags)
+                    })
+                })?;
                 Ok(0)
             }
             IoctlArg::FIOCLEX => {

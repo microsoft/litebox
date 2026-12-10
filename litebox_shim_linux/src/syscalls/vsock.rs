@@ -196,7 +196,7 @@ pub(super) fn io_errno(error: FdIoError) -> Errno {
         FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
         FdIoError::Wait(WaitError::TimedOut) => Errno::ETIMEDOUT,
         FdIoError::Fault => Errno::EFAULT,
-        FdIoError::File(_) => Errno::EIO,
+        FdIoError::File(_) | FdIoError::Unix(_) | FdIoError::TimedSocketInterrupted => Errno::EIO,
     }
 }
 

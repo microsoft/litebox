@@ -6,7 +6,7 @@
 use alloc::sync::Arc;
 
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::ObjectKind;
+use litebox_broker_protocol::fd::FdKind;
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileMode, FileNodeInfo, FileOpenFlags, FileStatus, FileStatusFlags, FileType,
     FileUser,
@@ -130,23 +130,22 @@ impl ObjectEntry {
     /// A duplicable kind whose waiters need wake-ups for changes made by
     /// other processes must also implement [`Self::watch`].
     pub(crate) fn is_duplicable(&self) -> bool {
-        self.transferred_kind().is_some()
+        self.transferred_fd_kind().is_some()
     }
 
-    /// Returns what a reference to this object another process receives
-    /// refers to, or `None` if references to it may not be duplicated.
-    pub(crate) fn transferred_kind(&self) -> Option<ObjectKind> {
+    /// Returns the kind to install when another process receives this object.
+    pub(crate) fn transferred_fd_kind(&self) -> Option<FdKind> {
         Some(match self {
-            Self::Event(_) => ObjectKind::EventCounter,
-            Self::File(_) => ObjectKind::File,
-            Self::UnixSocket(socket) => ObjectKind::UnixSocket(socket.socket_type()),
-            Self::Pipe(pipe) if pipe.is_read_end() => ObjectKind::PipeReadEnd,
-            Self::Pipe(_) => ObjectKind::PipeWriteEnd,
-            Self::Socket(socket) => ObjectKind::InetSocket(socket.socket_type()),
-            Self::VsockSocket(_) => ObjectKind::VsockSocket,
-            Self::Timer(_) => ObjectKind::Timer,
-            Self::ReadinessQueue(_) => ObjectKind::ReadinessQueue,
-            Self::Process(_) => ObjectKind::Process,
+            Self::Event(_) => FdKind::Event,
+            Self::File(_) => FdKind::File,
+            Self::UnixSocket(socket) => FdKind::Unix(socket.socket_type()),
+            Self::Pipe(pipe) if pipe.is_read_end() => FdKind::PipeRead,
+            Self::Pipe(_) => FdKind::PipeWrite,
+            Self::Socket(socket) => FdKind::Inet(socket.socket_type()),
+            Self::VsockSocket(_) => FdKind::Vsock,
+            Self::Timer(_) => FdKind::Timer,
+            Self::ReadinessQueue(_) => FdKind::Epoll,
+            Self::Process(_) => FdKind::Pidfd,
             // Signals belong to their process and a futex waiter to its thread.
             Self::Signals(_) | Self::FutexWaiter(_) => return None,
         })

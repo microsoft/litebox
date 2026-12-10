@@ -13,21 +13,19 @@ use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_common_linux::errno::Errno;
 
 use super::file::AnyTypedFd;
-use super::{inet::InetSocket, unix::UnixSocket};
+use super::inet::InetSocket;
 use crate::{GlobalState, ShimPlatform, Task};
 
 // A late duplicate reply may be the only descriptor left for an object whose old
 // typed view is still in use by another syscall. Reuse its readiness registration.
 enum WeakFd<P: ShimPlatform> {
     Inet(Weak<InetSocket<P>>),
-    Unix(Weak<UnixSocket<P>>),
 }
 
 macro_rules! fd_variants {
     ($value:expr, $from:ident, $to:ident, $map:expr) => {
         match $value {
             $from::Inet(fd) => $map(fd).map($to::Inet),
-            $from::Unix(fd) => $map(fd).map($to::Unix),
         }
     };
 }
@@ -96,16 +94,6 @@ impl<P: ShimPlatform> FilesState<P> {
             })
     }
 
-    pub(super) fn transferable_handle(&self, raw: i32) -> Result<ObjectHandle, Errno> {
-        let number = GuestFd::try_from(raw).map_err(|_| Errno::EBADF)?;
-        let cache = self.cache.read();
-        let (_, handle, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
-        if matches!(fd, Fd::Typed(AnyTypedFd::Unix(_))) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Ok(*handle)
-    }
-
     pub(crate) fn mutation(&self) -> Mutation<'_, P> {
         self.cache.write().active += 1;
         Mutation(self)
@@ -162,7 +150,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         {
             return Ok(None);
         }
-        let fd = if !matches!(info.kind, FdKind::Inet(_) | FdKind::Unix(_)) {
+        let fd = if !matches!(info.kind, FdKind::Inet(_)) {
             Fd::Broker(info)
         } else if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
             Fd::Typed(fd)
@@ -233,9 +221,6 @@ impl<P: ShimPlatform> GlobalState<P> {
         Ok(match info.kind {
             FdKind::Inet(kind) => AnyTypedFd::Inet(Arc::new(
                 self.litebox.borrow_fd_inet_socket(handle, kind)?.into(),
-            )),
-            FdKind::Unix(kind) => AnyTypedFd::Unix(Arc::new(
-                self.litebox.borrow_fd_unix_socket(handle, kind)?.into(),
             )),
             _ => unreachable!("descriptor has no typed view"),
         })
@@ -375,9 +360,7 @@ impl<P: ShimPlatform> Task<P> {
             FdResponse::SocketFailed(error) => {
                 Err(litebox::inet_socket::errors::SocketAsyncError::from(error).into())
             }
-            FdResponse::UnixFailed(error) => {
-                Err(litebox::unix_socket::errors::UnixSocketError::Socket(error).into())
-            }
+            FdResponse::UnixFailed(error) => Err(error.into()),
             _ => Err(Errno::EIO),
         }
     }

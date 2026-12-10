@@ -28,10 +28,10 @@ use litebox_broker_protocol::{
     error::ErrorCode,
     fd::{
         FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd,
-        VsockOperation,
+        UnixOperation, VsockOperation,
     },
     fs::FileOpenFlags,
-    socket::{self, ShutdownMode},
+    socket::{self, ShutdownMode, SocketType},
     vsock_socket::VsockAddress,
 };
 use litebox_common_linux::{
@@ -49,7 +49,7 @@ use crate::syscalls::{
     fd_cache::Fd,
     file::AnyTypedFd,
     inet::{self, InetSocket},
-    unix::{self, UnixSocket, UnixSocketAddr},
+    unix::{self, UnixSocketAddr},
     vsock,
 };
 use crate::{GlobalState, ShimPlatform, Task};
@@ -61,7 +61,7 @@ const UIO_MAXIOV: usize = 1024;
 
 pub(super) enum SocketFd<Platform: ShimPlatform> {
     Inet(Arc<InetSocket<Platform>>),
-    Unix(Arc<UnixSocket<Platform>>),
+    Unix(FdInfo),
     Vsock(FdInfo),
 }
 
@@ -82,12 +82,12 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
     fn dispatch<R>(
         &self,
         inet_op: impl FnOnce(&InetSocket<Platform>) -> R,
-        unix_op: impl FnOnce(&UnixSocket<Platform>) -> R,
+        unix_op: impl FnOnce(FdInfo) -> R,
         vsock_op: impl FnOnce(FdInfo) -> R,
     ) -> R {
         match self {
             Self::Inet(fd) => inet_op(fd),
-            Self::Unix(fd) => unix_op(fd),
+            Self::Unix(fd) => unix_op(*fd),
             Self::Vsock(fd) => vsock_op(*fd),
         }
     }
@@ -96,7 +96,12 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
     fn plan(&self, flags: ReceiveFlags) -> Result<ReceivePlan, Errno> {
         match self {
             Self::Inet(socket) => socket.receive_plan(flags),
-            Self::Unix(socket) => Ok(socket.receive_plan()),
+            Self::Unix(fd) => Ok(ReceivePlan {
+                is_stream: fd.kind == FdKind::Unix(SocketType::Stream),
+                wait_all: false,
+                timeout: None,
+                copies_data: true,
+            }),
             // Vsock sockets don't support `MSG_WAITALL`.
             Self::Vsock(_) => Ok(ReceivePlan {
                 is_stream: true,
@@ -126,7 +131,7 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
         flags: ReceiveFlags,
         has_prior_progress: bool,
         source_addr: Option<&mut Option<SocketAddress>>,
-        objects: Option<&mut unix::ReceivedObjects>,
+        fds: Option<&mut unix::ReceivedFds>,
     ) -> Result<usize, Errno> {
         let want_source = source_addr.is_some();
         let (size, addr) = match self {
@@ -141,10 +146,10 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
                 )?;
                 (size, addr.map(SocketAddress::Inet))
             }
-            Self::Unix(socket) => {
+            Self::Unix(fd) => {
                 let mut addr = None;
                 let size =
-                    socket.recvfrom(cx, buf, flags, want_source.then_some(&mut addr), objects)?;
+                    task.unix_receive(*fd, cx, buf, flags, want_source.then_some(&mut addr), fds)?;
                 (size, addr.map(SocketAddress::Unix))
             }
             Self::Vsock(fd) => (task.vsock_receive(*fd, cx, buf, flags)?, None),
@@ -156,8 +161,8 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
     }
 
     fn needs_probe(&self, prefix: Option<&Result<usize, Errno>>, requested: usize) -> bool {
-        // For vsock, receiving into a nonempty valid prefix checks both state and data in one call.
-        let minimum = if matches!(self, Self::Vsock(_)) {
+        // Broker-addressed streams can receive into a nonempty valid prefix in one call.
+        let minimum = if matches!(self, Self::Vsock(_) | Self::Unix(_)) {
             1
         } else {
             requested
@@ -195,7 +200,7 @@ impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
     pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<SocketFd<Platform>, Errno> {
         match self.fd(GuestFd::try_from(sockfd).map_err(|_| Errno::EBADF)?)? {
             Fd::Typed(AnyTypedFd::Inet(fd)) => Ok(SocketFd::Inet(fd)),
-            Fd::Typed(AnyTypedFd::Unix(fd)) => Ok(SocketFd::Unix(fd)),
+            Fd::Broker(info) if matches!(info.kind, FdKind::Unix(_)) => Ok(SocketFd::Unix(info)),
             Fd::Broker(info) if info.kind == FdKind::Vsock => Ok(SocketFd::Vsock(info)),
             _ => Err(Errno::ENOTSOCK),
         }
@@ -656,49 +661,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
         want_peer: bool,
         publish: impl FnOnce(Option<SocketAddress>) -> Result<(), Errno>,
     ) -> Result<GuestFd, Errno> {
-        use litebox_broker_protocol::socket::{
-            AcceptSocketRequest, SocketOptionName as OptionName, SocketOptionValue,
-        };
-        use litebox_broker_protocol::unix_socket::AcceptUnixSocketRequest;
+        use litebox_broker_protocol::socket::AcceptSocketRequest;
         let status = open_flags(flags);
         let cloexec = flags.contains(SockFlags::CLOEXEC);
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
         let (response, unix_peer) = match socket {
             SocketFd::Vsock(fd) => (self.vsock_accept(*fd, status, cloexec)?, None),
-            SocketFd::Inet(fd) if fd.is_stream() => self.accept_typed(
-                FdCreate::AcceptInet(AcceptSocketRequest {
-                    handle: fd.inet_socket().handle(),
-                    flags: status,
-                }),
-                &**fd,
-                || fd.receive_timeout(),
-                cloexec,
-                false,
-                true,
-            )?,
-            SocketFd::Inet(_) => return Err(Errno::EOPNOTSUPP),
-            SocketFd::Unix(fd) => {
-                let unix = fd.unix_socket();
+            SocketFd::Unix(fd) => self.unix_accept(*fd, status, cloexec, want_peer)?,
+            SocketFd::Inet(fd) if fd.is_stream() => (
                 self.accept_typed(
-                    FdCreate::AcceptUnix {
-                        request: AcceptUnixSocketRequest {
-                            handle: unix.handle(),
-                            flags: status,
-                        },
-                        kind: unix.socket_type(),
-                        name: None,
-                    },
+                    FdCreate::AcceptInet(AcceptSocketRequest {
+                        handle: fd.inet_socket().handle(),
+                        flags: status,
+                    }),
                     &**fd,
-                    || match unix.get_option(OptionName::ReceiveTimeout)? {
-                        SocketOptionValue::ReceiveTimeout(timeout) => Ok(timeout),
-                        _ => Err(Errno::EIO),
-                    },
+                    || fd.receive_timeout(),
                     cloexec,
-                    want_peer,
-                    false,
-                )?
-            }
+                )?,
+                None,
+            ),
+            SocketFd::Inet(_) => return Err(Errno::EOPNOTSUPP),
         };
         let FdResponse::Installed {
             first,
@@ -716,9 +699,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Some(match peer {
                     Some(FdPeer::Inet(peer)) => SocketAddress::Inet(SocketAddr::V4(peer)),
                     Some(FdPeer::Vsock(peer)) => SocketAddress::Vsock(peer),
-                    Some(FdPeer::Unix(_)) => {
-                        SocketAddress::Unix(unix_peer.ok_or(Errno::EIO)?.into())
-                    }
+                    Some(FdPeer::Unix(_)) => SocketAddress::Unix(unix_peer.ok_or(Errno::EIO)?),
                     None => return Err(Errno::EIO),
                 })
             } else {
@@ -734,22 +715,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(first.number)
     }
 
-    /// Accepts on an Inet or Unix listener, waiting with its receive timeout.
+    /// Accepts on an Inet listener, waiting with its receive timeout.
     fn accept_typed(
         &self,
         object: FdCreate,
         listener: &dyn IOPollable,
         timeout: impl FnOnce() -> Result<Option<core::time::Duration>, Errno>,
         cloexec: bool,
-        unix_peer: bool,
-        is_inet: bool,
-    ) -> Result<
-        (
-            FdResponse,
-            Option<litebox_broker_protocol::unix_socket::UnixSocketName>,
-        ),
-        Errno,
-    > {
+    ) -> Result<FdResponse, Errno> {
         let mut attempt = || {
             let request = FdRequest {
                 pending_child: self.pending_fd_child(),
@@ -758,21 +731,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     cloexec,
                 },
             };
-            let result = if unix_peer {
-                self.global.litebox.accept_unix_fd(request)
-            } else {
-                self.global
-                    .litebox
-                    .fd_request(request)
-                    .map(|response| (response, None))
-            };
-            match result {
+            match self.global.litebox.fd_request(request) {
                 Err(ErrorCode::WouldBlock) => Err(TryOpError::TryAgain),
                 Err(error) => Err(TryOpError::Other(super::fd_cache::fd_errno(
                     error,
                     Errno::ENOBUFS,
                 ))),
-                Ok((FdResponse::SocketFailed(socket::SocketError::NotConnected), _)) if is_inet => {
+                Ok(FdResponse::SocketFailed(socket::SocketError::NotConnected)) => {
                     Err(TryOpError::Other(Errno::EINVAL))
                 }
                 Ok(result) => Ok(result),
@@ -837,7 +802,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
             |file| {
                 let addr = sockaddr.clone().unix().ok_or(Errno::EAFNOSUPPORT)?;
-                file.connect(self, addr)
+                self.unix_connect(file, addr)
             },
             |fd| self.vsock_connect(fd, sockaddr.clone().vsock()),
         )
@@ -870,7 +835,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
             |file| {
                 let addr = sockaddr.clone().unix().ok_or(Errno::EAFNOSUPPORT)?;
-                file.bind(self, addr)
+                self.unix_bind(file, addr)
             },
             |fd| {
                 self.vsock_control(
@@ -889,7 +854,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(super) fn do_listen(&self, socket: &SocketFd<Platform>, backlog: u16) -> Result<(), Errno> {
         socket.dispatch(
             |socket| socket.listen(backlog),
-            |file| file.listen(backlog),
+            |fd| self.unix_control(fd, UnixOperation::Listen(u32::from(backlog))),
             |fd| {
                 self.vsock_control(
                     fd,
@@ -960,8 +925,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .clone()
                     .map(|addr| addr.unix().ok_or(Errno::EAFNOSUPPORT))
                     .transpose()?;
-                is_message_oriented.set(!file.is_stream());
-                file.sendto(self, &buf, flags, addr, &[])
+                is_message_oriented.set(file.kind != FdKind::Unix(SocketType::Stream));
+                self.unix_send(file, &buf, flags, addr, &[])
             },
             |fd| self.vsock_send(fd, &buf, flags, sockaddr.is_some()),
         );
@@ -1034,14 +999,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 socket.sendto(&self.wait_cx(), &data, flags, sock_addr)
             },
             |file| {
-                let objects = self.passed_objects(&control)?;
+                let fds = unix::passed_fds(&control)?;
                 let unix_addr = if copied_destination {
                     Some(read_destination()?.unix().ok_or(Errno::EAFNOSUPPORT)?)
                 } else {
                     None
                 };
-                is_message_oriented.set(!file.is_stream());
-                file.sendto(self, &data, flags, unix_addr, &objects)
+                is_message_oriented.set(file.kind != FdKind::Unix(SocketType::Stream));
+                self.unix_send(file, &data, flags, unix_addr, &fds)
             },
             |fd| self.vsock_send(fd, &data, flags, copied_destination),
         );
@@ -1236,9 +1201,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         // A Unix socket passes descriptors in control messages; other ancillary data is
         // unsupported.
-        let mut objects = if let SocketFd::Unix(_) = socket {
-            Some(unix::ReceivedObjects {
-                limit: unix::max_received_fds(msg_controllen),
+        let control = UserPtrMut::from_usize(msg_control.as_usize());
+        let mut fds = if let SocketFd::Unix(_) = socket {
+            let max = unix::max_received_fds(msg_controllen);
+            // Probe only the bytes that will be written, not CMSG alignment padding.
+            let writable = if max == 0 {
+                0
+            } else {
+                user_write_prefix(
+                    &self.global.mm,
+                    control,
+                    0,
+                    CmsgHdr::LEN + max * size_of::<i32>(),
+                )
+                .unwrap_or(0)
+            };
+            Some(unix::ReceivedFds {
+                limit: unix::max_received_fds(writable),
                 ..Default::default()
             })
         } else {
@@ -1306,7 +1285,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 } else {
                     None
                 },
-                objects.as_mut(),
+                fds.as_mut(),
             ) {
                 Ok(size) => size,
                 // A fault after progress ends the call with that progress.
@@ -1343,14 +1322,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
         }
 
-        let control_used = match objects {
-            Some(objects) => {
-                let (used, truncated) = self.install_received_objects(
-                    objects,
-                    UserPtrMut::from_usize(msg_control.as_usize()),
-                    msg_controllen,
-                    flags.contains(ReceiveFlags::CMSG_CLOEXEC),
-                );
+        let control_used = match fds {
+            Some(fds) => {
+                let (used, truncated) =
+                    unix::write_received_fds(self, fds, control, msg_controllen);
                 if truncated {
                     ret_flags.insert(ReceiveFlags::CTRUNC);
                 }
@@ -1515,7 +1490,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<(), Errno> {
         socket.dispatch(
             |socket| socket.setsockopt(&self.global, optname, optval, optlen),
-            |file| file.setsockopt(&self.global, optname, optval, optlen),
+            |fd| self.unix_setsockopt(fd, optname, optval, optlen),
             // `sys_setsockopt` handles vsock sockets.
             |_| Err(Errno::ENOPROTOOPT),
         )
@@ -1567,7 +1542,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<usize, Errno> {
         socket.dispatch(
             |socket| socket.getsockopt(&self.global, optname, optval, len),
-            |file| file.getsockopt(&self.global, optname, optval, len),
+            |fd| self.unix_getsockopt(fd, optname, optval, len),
             // `sys_getsockopt` handles vsock sockets.
             |_| Err(Errno::ENOPROTOOPT),
         )
@@ -1590,7 +1565,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<SocketAddress, Errno> {
         socket.dispatch(
             |socket| Ok(SocketAddress::Inet(socket.get_local_addr())),
-            |unix| unix.get_local_addr().map(SocketAddress::Unix),
+            |fd| self.unix_name(fd, false).map(SocketAddress::Unix),
             |fd| self.vsock_name(fd, false).map(SocketAddress::Vsock),
         )
     }
@@ -1612,7 +1587,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<SocketAddress, Errno> {
         socket.dispatch(
             |socket| socket.get_peer_addr().map(SocketAddress::Inet),
-            |file| file.get_peer_addr().map(SocketAddress::Unix),
+            |fd| self.unix_name(fd, true).map(SocketAddress::Unix),
             |fd| self.vsock_name(fd, true).map(SocketAddress::Vsock),
         )
     }
@@ -1623,7 +1598,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let how = ShutdownHow::try_from(how).map_err(|_| Errno::EINVAL)?;
         socket.dispatch(
             |socket| socket.shutdown(how),
-            |file| file.shutdown(how),
+            |fd| self.unix_control(fd, UnixOperation::Shutdown(shutdown_mode(how))),
             |fd| self.vsock_control(fd, VsockOperation::Shutdown(shutdown_mode(how))),
         )
     }

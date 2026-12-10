@@ -41,23 +41,6 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
             .fd_request(request)?)
     }
 
-    /// Accepts and installs a Unix socket, returning its peer name in the same request.
-    pub fn accept_unix_fd(
-        &self,
-        request: FdRequest,
-    ) -> Result<
-        (
-            FdResponse,
-            Option<litebox_broker_protocol::unix_socket::UnixSocketName>,
-        ),
-        ErrorCode,
-    > {
-        Ok(self
-            .broker_control()
-            .ok_or(ErrorCode::PeerClosed)?
-            .accept_unix_fd(request)?)
-    }
-
     /// Lists the selected descriptor table, optionally sweeping CLOEXEC first.
     pub fn list_fds(
         &self,
