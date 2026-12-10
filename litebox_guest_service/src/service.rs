@@ -20,7 +20,9 @@ use litebox_guest_service_protocol::guest_service::{
     WaitProcessResponse, WriteStreamRequest, WriteStreamResponse,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc_async::GuestService;
-use litebox_guest_service_protocol::{ContainerId, container_image, container_root};
+use litebox_guest_service_protocol::{
+    ContainerId, container_image, container_root, container_volume,
+};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{oneshot, watch};
@@ -371,8 +373,14 @@ impl Shared {
     /// Clones the container's init process, which makes its root and opens its terminal (see
     /// [`Shared::created`]). The container is in the table already, with no process, and gone if
     /// this fails.
-    fn create(&self, id: &str, process: Process, setup: &CString) -> ttrpc::Result<Creating> {
-        let cloned = self.clone_init(id, &process, setup);
+    fn create(
+        &self,
+        id: &str,
+        process: Process,
+        volumes: Vec<String>,
+        setup: &CString,
+    ) -> ttrpc::Result<Creating> {
+        let cloned = self.clone_init(id, &process, volumes, setup);
         cloned
             .map(|(cloned, pipes)| Creating {
                 cloned,
@@ -386,10 +394,26 @@ impl Shared {
         &self,
         id: &str,
         process: &Process,
+        volumes: Vec<String>,
         setup: &CString,
     ) -> ttrpc::Result<(Cloned, Option<Streams>)> {
         let root_path = container_root(id);
         let image = (!Path::new(&root_path).exists()).then(|| container_image(id));
+        if image.is_none() && !volumes.is_empty() {
+            return Err(status(
+                Code::INVALID_ARGUMENT,
+                "volumes need a container made from its image",
+            ));
+        }
+        if let Some(volume) = (volumes.iter()).find(|volume| !volume.starts_with('/')) {
+            return Err(status(
+                Code::INVALID_ARGUMENT,
+                format!("the volume at {volume:?} is not at an absolute path"),
+            ));
+        }
+        let volumes = (volumes.into_iter().enumerate())
+            .map(|(index, destination)| (container_volume(id, index), destination))
+            .collect();
         if let Some(image) = &image {
             if !Path::new(image).exists() {
                 return Err(status(
@@ -416,6 +440,7 @@ impl Shared {
             setup,
             path: &root_path,
             image: image.as_deref(),
+            volumes,
         };
         // Registered before the reaper can reap it.
         let _launching = self.launching();
@@ -657,6 +682,12 @@ impl GuestService for Service {
             ));
         }
         let Some(setup) = self.shared.setup.clone() else {
+            if !request.volumes.is_empty() {
+                return Err(status(
+                    Code::INVALID_ARGUMENT,
+                    "volumes need the container's own root",
+                ));
+            }
             let mut table = self.lock();
             if table.containers.contains_key(&request.container_id) {
                 return Err(status(Code::ALREADY_EXISTS, "the container exists"));
@@ -670,6 +701,7 @@ impl GuestService for Service {
             return Ok(Empty::new());
         };
         let container_id = request.container_id;
+        let volumes = request.volumes;
         {
             let mut table = self.lock();
             if table.containers.contains_key(&container_id) {
@@ -684,7 +716,9 @@ impl GuestService for Service {
         let (shared, launches) = (Arc::clone(&self.shared), self.launches.clone());
         tokio::spawn(async move {
             let id = container_id.clone();
-            let creating = launch_on(&launches, move |shared| shared.create(&id, process, &setup));
+            let creating = launch_on(&launches, move |shared| {
+                shared.create(&id, process, volumes, &setup)
+            });
             shared.created(&container_id, creating.await?).await
         })
         .await

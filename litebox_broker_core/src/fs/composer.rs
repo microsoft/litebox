@@ -192,7 +192,7 @@ pub enum MountError {
 }
 
 // XXX(jayb): Arbitrary cap; Linux allows ~100k. Revisit once unmount exists.
-const RUNTIME_MOUNT_CAPACITY: usize = 16;
+const RUNTIME_MOUNT_CAPACITY: usize = 256;
 
 fn parse_mount_path(raw: &str) -> Result<Vec<String>, MountError> {
     if !raw.starts_with('/') || raw.contains('\0') {

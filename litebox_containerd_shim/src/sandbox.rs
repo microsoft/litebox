@@ -24,11 +24,11 @@ use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
 use litebox_guest_service_protocol::{ContainerId, GUEST_SERVICE_PORT};
 
 #[cfg(target_os = "linux")]
-pub(crate) use self::linux::{BrokerNetwork, Images, remove_leftovers, run_private_mode};
+pub(crate) use self::linux::{BrokerNetwork, Images, Volumes, remove_leftovers, run_private_mode};
 #[cfg(target_os = "linux")]
 use self::linux::{
-    Deprivileged, Tree, deprivileged, grant_access, mount_rootfs, open_images, socket_dir,
-    socket_root, temp_dir, unmount_rootfs,
+    Deprivileged, Tree, create_volumes, deprivileged, grant_access, mount_rootfs, open_images,
+    socket_dir, socket_root, temp_dir, unmount_rootfs,
 };
 #[cfg(unix)]
 use self::unix::{
@@ -37,13 +37,13 @@ use self::unix::{
 };
 #[cfg(windows)]
 pub(crate) use self::windows::{
-    BrokerNetwork, Images, init_log, layer_folders, remove_leftovers, run_private_mode,
+    BrokerNetwork, Images, Volumes, init_log, layer_folders, remove_leftovers, run_private_mode,
 };
 #[cfg(windows)]
 use self::windows::{
     Deprivileged, Lock, Tree, client, connect_bridge, create_dir, create_traversable,
-    default_state_root, deprivileged, grant_access, lock, open_images, private_root, socket_dir,
-    socket_root, temp_dir,
+    create_volumes, default_state_root, deprivileged, grant_access, lock, open_images,
+    private_root, socket_dir, socket_root, temp_dir,
 };
 use crate::rootfs::{GUEST_ID, GUEST_SERVICE_PATH};
 use crate::spec::{Bind, Plan};
@@ -101,6 +101,9 @@ pub struct StateDir {
     /// An exclusive lock on `path`: the daemon's from `create` until it drops this, after
     /// `remove`; the `delete` action leaves a locked state to its live daemon.
     lock: Option<Lock>,
+    /// The VM's or a pod's share, as this daemon mounted it there (see `linux::share`).
+    #[cfg(target_os = "linux")]
+    share: std::sync::OnceLock<std::os::fd::OwnedFd>,
 }
 
 impl StateDir {
@@ -125,6 +128,8 @@ impl StateDir {
             sockets,
             deprivileged: Deprivileged::default(),
             lock: None,
+            #[cfg(target_os = "linux")]
+            share: std::sync::OnceLock::new(),
         }
     }
 
@@ -325,6 +330,20 @@ impl StateDir {
         create_dir(&images)
             .and_then(|()| open_images(self, &images))
             .map_err(|error| internal(format!("cannot create {}: {error}", images.display())))
+    }
+
+    /// Creates a pod's [`Volumes`] before the broker runs, which serves them read-only at
+    /// `/run/volumes` (see `litebox_guest_service_protocol::container_volume`); `None` where a
+    /// pod's application containers cannot have directory binds: on Windows, or on the userland
+    /// backend without mount privilege.
+    pub fn create_volumes(&self, backend: Backend) -> Result<Option<Volumes>> {
+        create_volumes(self, backend)
+    }
+
+    /// A pod's [`Volumes`], in its share (see `linux/vm/share.rs`).
+    #[cfg(target_os = "linux")]
+    fn volumes(&self) -> PathBuf {
+        self.share().join("volumes")
     }
 
     fn payload(&self) -> PathBuf {

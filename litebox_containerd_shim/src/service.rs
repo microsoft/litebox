@@ -42,7 +42,7 @@ use litebox_guest_service_protocol::guest_service::{
     TtyWinResizeRequest, WaitProcessRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
-use litebox_guest_service_protocol::{ContainerId, IMAGES, container_root};
+use litebox_guest_service_protocol::{ContainerId, IMAGES, VOLUMES, container_root};
 use oci_spec::runtime::Spec;
 
 use crate::Backend;
@@ -50,7 +50,7 @@ use crate::hooks::Hooks;
 use crate::rootfs::RootFs;
 #[cfg(unix)]
 use crate::sandbox::RootMount;
-use crate::sandbox::{Broker, BrokerNetwork, Images, StateDir, remove_leftovers};
+use crate::sandbox::{Broker, BrokerNetwork, Images, StateDir, Volumes, remove_leftovers};
 use crate::spec::Bind;
 use crate::stdio::{GuestId, Host, Logger, Pumps};
 use crate::{Result, error, internal, invalid, spec, unsupported};
@@ -141,15 +141,19 @@ fn set_home(process: &mut GuestProcess, passwd: &[u8], uid: u32) {
     }
 }
 
-/// The CRI pod whose daemon and broker run `spec`'s container, if any: not one with directory
-/// binds, which a pod's application container cannot have yet (see `Inner::create_later`), and
-/// which runs alone, as before.
+/// The CRI pod whose daemon and broker run `spec`'s container, if any: on Windows, not one with
+/// directory binds, which a pod's application container cannot have there yet (see
+/// `Inner::create_later`), and which runs alone, as before.
 fn pod(spec: &Spec) -> Option<&str> {
     let pod = spec::sandbox_id(spec).filter(|pod| ContainerId::new(pod).is_some())?;
-    let binds = spec::plan(spec).ok()?.binds;
-    (binds.iter())
-        .all(|bind| !crate::rootfs::is_directory(&bind.source))
-        .then_some(pod)
+    #[cfg(windows)]
+    {
+        let binds = spec::plan(spec).ok()?.binds;
+        if (binds.iter()).any(|bind| crate::rootfs::is_directory(&bind.source)) {
+            return None;
+        }
+    }
+    Some(pod)
 }
 
 /// Runs the `delete` action's cleaner, and exits, if this executable's `args` ask for it.
@@ -435,6 +439,8 @@ struct Sandbox {
     client: Arc<GuestServiceClient>,
     /// A pod's, its application containers' roots.
     images: Option<Arc<Images>>,
+    /// A pod's, its application containers' directory binds.
+    volumes: Option<Arc<Volumes>>,
     /// Its spec's, which its application containers share.
     network: spec::Network,
     /// Its broker's, which its application containers share.
@@ -447,6 +453,8 @@ struct Container {
     /// A pod's application container's, which only marks it for the `delete` action's cleanup: the
     /// sandbox's is the pod's.
     state_dir: Option<StateDir>,
+    /// A pod's application container's, which holds its directory binds.
+    volumes: Option<Arc<Volumes>>,
     broker: Arc<Broker>,
     hooks: Arc<Hooks>,
     client: Arc<GuestServiceClient>,
@@ -538,6 +546,7 @@ fn build_root<T>(
 /// What a pod's application containers share of its sandbox's.
 struct Pod {
     images: Arc<Images>,
+    volumes: Option<Arc<Volumes>>,
     broker: Arc<Broker>,
     client: Arc<GuestServiceClient>,
     network: spec::Network,
@@ -548,6 +557,7 @@ struct Pod {
 struct Created {
     host: Host,
     state_dir: Option<StateDir>,
+    volumes: Option<Arc<Volumes>>,
     broker: Arc<Broker>,
     client: Arc<GuestServiceClient>,
     hooks: Hooks,
@@ -669,6 +679,7 @@ impl Inner {
                 .filter(|_| spec::sandbox_id(&spec) == Some(sandbox.id.as_str()));
             images.map(|images| Pod {
                 images,
+                volumes: sandbox.volumes.clone(),
                 broker: Arc::clone(&sandbox.broker),
                 client: Arc::clone(&sandbox.client),
                 network: sandbox.network.clone(),
@@ -678,6 +689,7 @@ impl Inner {
         let Created {
             host,
             state_dir,
+            volumes,
             broker,
             client,
             hooks,
@@ -715,6 +727,7 @@ impl Inner {
             id: request.id.clone(),
             bundle: request.bundle.clone(),
             state_dir,
+            volumes,
             broker,
             hooks: Arc::new(hooks),
             client,
@@ -788,6 +801,15 @@ impl Inner {
                     read_only: true,
                 });
             }
+            let volumes = pod.then(|| state_dir.create_volumes(self.backend));
+            let volumes = volumes.transpose()?.flatten();
+            if let Some(volumes) = &volumes {
+                binds.push(Bind {
+                    source: volumes.path().to_owned(),
+                    destination: VOLUMES.to_owned(),
+                    read_only: true,
+                });
+            }
             let inner = Arc::clone(self);
             let exited = move || inner.broker_exited();
             let broker = Broker::spawn(
@@ -799,9 +821,9 @@ impl Inner {
                 broker_network,
                 exited,
             )?;
-            Ok::<_, crate::ttrpc::Error>((fs, images, broker))
+            Ok::<_, crate::ttrpc::Error>((fs, images, volumes, broker))
         })();
-        let (fs, images, broker) = built.inspect_err(|_| state_dir.remove())?;
+        let (fs, images, volumes, broker) = built.inspect_err(|_| state_dir.remove())?;
         let network = plan.network.clone();
         // Once the broker runs, so that the hooks' state has its pid.
         let hooks = Hooks::new(spec, &request.id, &request.bundle, broker.pid());
@@ -838,12 +860,14 @@ impl Inner {
             state_dir,
             client: Arc::clone(&client),
             images: images.map(Arc::new),
+            volumes: volumes.map(Arc::new),
             network,
             addressing,
         });
         Ok(Created {
             host,
             state_dir: None,
+            volumes: None,
             broker,
             client,
             hooks,
@@ -862,6 +886,7 @@ impl Inner {
         host: Host,
         Pod {
             images,
+            volumes,
             broker,
             client,
             network,
@@ -874,11 +899,14 @@ impl Inner {
         let name = format!("{}.tar", request.id);
         let guest_service = crate::sandbox::guest_service();
         let write = |fs: &RootFs| {
-            // TODO: move them in once the broker can move a mount below a root.
-            if let Some(bind) = fs.binds.first() {
+            if let (Some(bind), None) = (fs.binds.first(), &volumes) {
+                let why = if cfg!(windows) {
+                    "is not supported in a pod's application container yet"
+                } else {
+                    "needs mount privilege in a pod's application container"
+                };
                 return Err(unsupported(format!(
-                    "the directory bind at {} is not supported in a pod's application container \
-                     yet",
+                    "the directory bind at {} {why}",
                     bind.destination
                 )));
             }
@@ -896,11 +924,22 @@ impl Inner {
             write,
         );
         let created = built.and_then(|(fs, _)| {
+            // Parents first, as the guest service binds them.
+            let mut binds: Vec<&Bind> = fs.binds.iter().collect();
+            binds.sort_by(|a, b| a.destination.cmp(&b.destination));
+            let volumes = volumes.filter(|_| !binds.is_empty());
+            if let Some(volumes) = &volumes
+                && let Err(failure) = volumes.stage(&request.id, &binds)
+            {
+                volumes.remove(&request.id);
+                return Err(failure);
+            }
             let hooks = Hooks::new(spec, &request.id, &request.bundle, broker.pid());
             let created = hooks.create().and_then(|()| {
                 let request = CreateContainerRequest {
                     container_id: request.id.clone(),
                     process: MessageField::some(plan.process),
+                    volumes: binds.iter().map(|bind| bind.destination.clone()).collect(),
                     ..Default::default()
                 };
                 // TODO: hold the lifecycle's lock per container, so that unpacking holds up none of
@@ -915,9 +954,12 @@ impl Inner {
                 drop(host);
                 // As runc does when `create` fails.
                 hooks.poststop(|error| log::warn!("{error}"));
+                if let Some(volumes) = &volumes {
+                    volumes.remove(&request.id);
+                }
                 return Err(failure);
             }
-            Ok((host, hooks, fs.passwd))
+            Ok((host, hooks, fs.passwd, volumes))
         });
         // Unpacked by now, or never to be.
         if let Err(error) = images.remove(&name)
@@ -925,10 +967,11 @@ impl Inner {
         {
             log::warn!("cannot remove the image {name}: {error}");
         }
-        let (host, hooks, passwd) = created.inspect_err(|_| state_dir.remove())?;
+        let (host, hooks, passwd, volumes) = created.inspect_err(|_| state_dir.remove())?;
         Ok(Created {
             host,
             state_dir: Some(state_dir),
+            volumes,
             broker,
             client,
             hooks,
@@ -1354,6 +1397,9 @@ impl Inner {
         // Reaps their logging programs.
         container.processes.clear();
         container.hooks.poststop(|error| log::warn!("{error}"));
+        if let Some(volumes) = &container.volumes {
+            volumes.remove(&container.id);
+        }
         if let Some(state_dir) = container.state_dir.take() {
             state_dir.remove();
         }
@@ -1614,7 +1660,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pod_s_containers_share_its_daemon_but_those_with_directory_binds() {
+    fn a_pod_s_containers_share_its_daemon_but_on_windows_those_with_directory_binds() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hosts");
         std::fs::write(&file, "").unwrap();
@@ -1629,7 +1675,8 @@ mod tests {
             .unwrap()
         };
         assert_eq!(pod(&spec(&file)), Some("pod"));
-        assert_eq!(pod(&spec(dir.path())), None);
+        let alone = if cfg!(windows) { None } else { Some("pod") };
+        assert_eq!(pod(&spec(dir.path())), alone);
     }
 
     #[test]

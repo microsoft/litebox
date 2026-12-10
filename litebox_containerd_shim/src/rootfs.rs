@@ -116,6 +116,7 @@ fn is_at_or_below(path: &str, base: &str) -> bool {
 }
 
 /// Whether a bind's `source` is a directory, as [`RootFs::build`] takes it.
+#[cfg(windows)]
 pub fn is_directory(source: &Path) -> bool {
     host::metadata(source).is_ok_and(|metadata| metadata.is_dir())
 }

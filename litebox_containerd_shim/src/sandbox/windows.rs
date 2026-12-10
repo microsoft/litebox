@@ -415,6 +415,31 @@ impl Images {
     }
 }
 
+/// None: a pod's application containers have no directory binds on Windows yet.
+pub enum Volumes {}
+
+impl Volumes {
+    pub fn path(&self) -> &Path {
+        match *self {}
+    }
+
+    pub fn stage(&self, _: &str, _: &[&crate::spec::Bind]) -> Result<()> {
+        match *self {}
+    }
+
+    pub fn remove(&self, _: &str) {
+        match *self {}
+    }
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the platforms' contract: Linux's can fail"
+)]
+pub fn create_volumes(_: &StateDir, _: crate::Backend) -> Result<Option<Volumes>> {
+    Ok(None)
+}
+
 /// Opens `state`'s new `images`, which the broker lists.
 pub fn open_images(_: &StateDir, images: &Path) -> io::Result<Images> {
     security::share_with(images, &format!("(A;;{READ:#x};;;{CONTAINER_USER_SID})"))?;
