@@ -40,6 +40,8 @@ const PML4_SHIFT: usize = P3_SHIFT + PAGE_TABLE_LEVEL_BITS;
 const PML4_INDEX_MASK: u64 = (1 << PAGE_TABLE_LEVEL_BITS) - 1;
 
 /// Kernel slots share fixed P3/P2/P1 tables; lower slots must be privately owned.
+/// Kernel leaves, the same in every table, are global: CR3 loads keep their
+/// translations, which only `invlpg` (or a global flush) drops.
 pub(crate) const KERNEL_PML4_START: usize =
     ((crate::KERNEL_OFFSET >> PML4_SHIFT) & PML4_INDEX_MASK) as usize;
 
@@ -541,8 +543,9 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     }
 
     /// Flushes the `stale` translations of the leaves the caller changed, on
-    /// every CPU that may cache them (see [`tlb`]). Not under `inner`, nor
-    /// any other spin lock; before freeing the leaves' old frames.
+    /// every CPU that may cache them (see [`tlb`]); the base table's only on
+    /// the calling CPU. Not under `inner`, nor any other spin lock; before
+    /// freeing the leaves' old frames.
     fn flush(&self, stale: Stale) {
         if let Some(pages) = stale.0 {
             M::flush_tlb(&self.cpus, self.p4, pages);
@@ -801,9 +804,10 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     }
 
     /// Maps `frame_range` at `PA + offset`: frames in `text` RX, in
-    /// `read_only` R/NX, the rest RW/NX. Requires an inactive table, or
-    /// addresses that nothing mapped before (so no CPU caches them). Kernel
-    /// mappings must not demand-fault.
+    /// `read_only` R/NX, the rest RW/NX, and global in the kernel slots.
+    /// Requires an inactive table (in the kernel slots, one first loaded with
+    /// PGE clear), or addresses that nothing mapped before (so no CPU caches
+    /// them). Kernel mappings must not demand-fault.
     ///
     /// # Safety
     ///
@@ -831,13 +835,17 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             let page =
                 Page::from_start_address(VirtAddr::new(frame.start_address().as_u64() + offset))
                     .expect("frames are page-aligned");
-            let flags = if text.contains(&frame.start_address()) {
+            let mut flags = if text.contains(&frame.start_address()) {
                 PageTableFlags::PRESENT
             } else if read_only.contains(&frame.start_address()) {
                 PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE
             } else {
                 PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE
             };
+            flags.set(
+                PageTableFlags::GLOBAL,
+                usize::from(page.p4_index()) >= KERNEL_PML4_START,
+            );
             // Safety: the caller's.
             unsafe {
                 inner.map_to_with_table_flags(page, frame, flags, table_flags, &mut allocator)
@@ -859,7 +867,10 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         assert!(entry.is_unused(), "{page:?} is mapped");
         entry.set_frame(
             frame,
-            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE,
+            PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::NO_EXECUTE
+                | PageTableFlags::GLOBAL,
         );
     }
 
@@ -908,6 +919,10 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         start: Page<Size4KiB>,
         frames: PhysFrameRange<Size4KiB>,
     ) -> Result<(), MapToError<Size4KiB>> {
+        debug_assert!(
+            usize::from(start.p4_index()) >= KERNEL_PML4_START,
+            "MMIO below the kernel slots, at {start:?}"
+        );
         let mut allocator = PageTableAllocator::<M>::new();
         let table_flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
@@ -918,7 +933,8 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             | PageTableFlags::WRITABLE
             | PageTableFlags::NO_EXECUTE
             | PageTableFlags::NO_CACHE
-            | PageTableFlags::WRITE_THROUGH;
+            | PageTableFlags::WRITE_THROUGH
+            | PageTableFlags::GLOBAL;
         let mut inner = self.inner.lock();
         for (page, frame) in Page::range(start, start + frames.count() as u64).zip(frames) {
             // Safety: device registers (the caller's contract), mapped only here.
@@ -962,8 +978,9 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     ///
     /// # Safety
     ///
-    /// The table must map the whole kernel (code, data, and stacks), as the base
-    /// table and the tables sharing its kernel entries do.
+    /// The table must map the whole kernel (code, data, and stacks), with the
+    /// base table's kernel-slot leaves, whose global translations outlive the
+    /// load, as the base table and the tables sharing its kernel entries do.
     pub(crate) unsafe fn load(&self) -> PhysFrame {
         let (frame, flags) = x86_64::registers::control::Cr3::read();
         // Safety: the caller guarantees the table maps the kernel, so the

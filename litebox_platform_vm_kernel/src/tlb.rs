@@ -8,12 +8,12 @@
 //! change returns, and so before their frames are freed.
 //!
 //! A table's [`Cpus`] (Linux's `mm_cpumask`) has a CPU's bit from before CR3
-//! points to the table until after it points elsewhere: with no PCID and no
-//! global pages, that CR3 write flushed the CPU's translations. An initiator
-//! ([`shootdown`]) changes the leaves, then reads the mask (sequentially
-//! consistent): a CPU that loads the table after the read sees the new
-//! leaves, one that loaded it before gets a request, and one that left in
-//! between answers a harmless one.
+//! points to the table until after it points elsewhere: with no PCID, that
+//! CR3 write flushed the CPU's translations of the table's user leaves, which
+//! are never global. An initiator ([`shootdown`]) changes the leaves, then
+//! reads the mask (sequentially consistent): a CPU that loads the table after
+//! the read sees the new leaves, one that loaded it before gets a request,
+//! and one that left in between answers a harmless one.
 //!
 //! An initiator publishes its one request (it waits for the last before
 //! making another), sends the IPIs (else panics: see
@@ -93,7 +93,10 @@ impl Cpus {
 
 /// Flushes `pages` of the table CR3 points to, on the calling CPU.
 fn flush_local(pages: PageRange<Size4KiB>) {
-    if pages.len() <= SINGLE_PAGE_FLUSH_CEILING {
+    // A CR3 reload keeps the kernel's translations, which are global.
+    if pages.len() <= SINGLE_PAGE_FLUSH_CEILING
+        || pages.end.start_address().as_u64() > crate::KERNEL_OFFSET
+    {
         pages.for_each(|page| tlb::flush(page.start_address()));
     } else {
         tlb::flush_all();
