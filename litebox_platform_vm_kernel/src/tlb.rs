@@ -224,6 +224,13 @@ pub(crate) fn shootdown(cpus: &Cpus, root: PhysFrame, pages: PageRange<Size4KiB>
     fence(Ordering::SeqCst);
     let me = cpu::current();
     let targets = cpus.0.load(Ordering::SeqCst) & cpu::online_mask() & !me.bit();
+    // The host's flush, if it has one (see `InterruptController::flush_tlbs`).
+    if targets != 0
+        && cpu::controller().is_some_and(|controller| controller.flush_tlbs(targets, root, pages))
+    {
+        flush_local(pages);
+        return;
+    }
     initiate(&SHOOTDOWNS, &ThisCpu(me), targets, root, pages);
 }
 

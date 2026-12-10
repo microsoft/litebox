@@ -39,6 +39,8 @@
 use crate::VmKernel;
 use crate::per_cpu::with_per_cpu_variables;
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use x86_64::structures::paging::page::PageRange;
+use x86_64::structures::paging::{PhysFrame, Size4KiB};
 
 /// At most this many CPUs run; any others are not started.
 pub const MAX_CPUS: usize = 64;
@@ -98,7 +100,7 @@ pub enum Ipi {
 }
 
 /// The runner's interrupt controller (e.g., the local APICs), for starting
-/// and waking CPUs.
+/// and waking CPUs, and flushing their TLBs.
 ///
 /// # Safety
 ///
@@ -126,6 +128,18 @@ pub unsafe trait InterruptController: Sync {
     /// from then on (see [`VmKernel::start_cpus`]: for good). [`Ipi::Wake`]
     /// and [`Ipi::FlushTlb`] need nothing.
     unsafe fn send_ipi(&self, apic_id: u32, ipi: Ipi) -> bool;
+
+    /// Flushes the translations of `pages` (of the table whose P4 frame is
+    /// `root`) that the CPUs `cpus` (bit `i`: CPU `i`; online, never the
+    /// calling one) may cache, and returns once they are flushed: true. False
+    /// (the default) has the kernel flush them with [`Ipi::FlushTlb`]s,
+    /// waiting for each to answer. A host that flushes other CPUs' TLBs itself
+    /// (e.g., with Hyper-V's flush hypercalls) does so even on CPUs that would
+    /// not answer an IPI (e.g., ones it lends the kernel only for calls).
+    fn flush_tlbs(&self, cpus: u64, root: PhysFrame, pages: PageRange<Size4KiB>) -> bool {
+        let _ = (cpus, root, pages);
+        false
+    }
 }
 
 /// Where a CPU that the host launches begins (see

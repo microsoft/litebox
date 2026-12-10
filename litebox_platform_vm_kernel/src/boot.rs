@@ -464,6 +464,18 @@ impl VmKernel {
 }
 
 impl VmKernel {
+    /// Sets the interrupt controller of a kernel whose host launches its CPUs
+    /// (see [`Self::prepare_launched_cpu`]), which [`Self::start_cpus`] would
+    /// otherwise set: before any CPU is launched, as each calls its
+    /// `init_cpu`.
+    ///
+    /// # Panics
+    ///
+    /// If an interrupt controller is set.
+    pub fn set_interrupt_controller(&self, controller: &'static dyn InterruptController) {
+        cpu::set_controller(controller);
+    }
+
     /// Prepares the next CPU for the host to launch itself (e.g., with
     /// Hyper-V's `HvCallEnableVpVtl`), instead of [`Self::start_cpus`]: its
     /// variables, stacks, and index. `apic_id` is the address an interrupt
