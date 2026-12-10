@@ -61,11 +61,23 @@ mod status {
 const RESET_POLL_LIMIT: u32 = 1_000_000;
 
 /// A structure's location, from its capability.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Location {
     bar: u8,
     offset: u32,
     length: u32,
+}
+
+impl Location {
+    /// Its offset and length in a BAR of `bar_size` bytes, if it fits there,
+    /// is at least `min_len` bytes long and its offset `align`-aligned.
+    fn within(self, bar_size: u64, min_len: usize, align: u64) -> Option<(u64, usize)> {
+        let (offset, length) = (u64::from(self.offset), u64::from(self.length));
+        if !offset.is_multiple_of(align) || length < min_len as u64 || offset + length > bar_size {
+            return None;
+        }
+        Some((offset, usize::try_from(length).ok()?))
+    }
 }
 
 /// The device's capabilities: the first of each structure type, as the
@@ -133,7 +145,7 @@ impl PciTransport {
     ) -> Result<Self, Error> {
         let locations = Locations::read(function);
         let mut bars = [None::<MemoryBar>; 6];
-        let mut map = |location: Location, what, min_len: usize| -> Result<Mmio, Error> {
+        let mut map = |location: Location, what, min_len: usize, align| -> Result<Mmio, Error> {
             let bad = Error::BadStructure(what);
             let slot = bars.get_mut(usize::from(location.bar)).ok_or(bad)?;
             let bar = match *slot {
@@ -141,24 +153,22 @@ impl PciTransport {
                 // Safety: the driver does not access the BARs yet.
                 None => *slot.insert(unsafe { function.memory_bar(location.bar) }.ok_or(bad)?),
             };
-            let (offset, length) = (u64::from(location.offset), u64::from(location.length));
-            // Fields are up to 4 bytes, naturally aligned; BARs are aligned
-            // to their size, so this aligns the addresses too.
-            if !offset.is_multiple_of(4) || length < min_len as u64 || offset + length > bar.size {
-                return Err(bad);
-            }
-            let length = usize::try_from(length).map_err(|_| bad)?;
+            // Fields are naturally aligned to `align` bytes at most; BARs are
+            // aligned to their size, so this aligns the addresses too.
+            let (offset, length) = location.within(bar.size, min_len, align).ok_or(bad)?;
             // Safety: within the BAR, so device registers.
             unsafe { hal.map_mmio(bar.address + offset, length) }.ok_or(Error::MapFailed)
         };
         let common = locations.common.ok_or(Error::MissingStructure("common"))?;
         let (notify, notify_off_multiplier) =
             locations.notify.ok_or(Error::MissingStructure("notify"))?;
-        let common = map(common, "common", common::LEN)?;
-        let notify = map(notify, "notify", 2)?;
+        let common = map(common, "common", common::LEN, 4)?;
+        // 2-byte aligned without `VIRTIO_F_NOTIFICATION_DATA` (never
+        // negotiated): notifications are 16-bit writes.
+        let notify = map(notify, "notify", 2, 2)?;
         let device = locations
             .device
-            .map(|device| map(device, "device", 0))
+            .map(|device| map(device, "device", 0, 4))
             .transpose()?;
         // Safety: the driver does not access the BARs yet; the message is the
         // caller's interrupt.
@@ -334,6 +344,27 @@ pub(super) mod tests {
 
     pub(in crate::virtio) use super::common::{DEVICE_STATUS, LEN as COMMON_LEN};
     pub(in crate::virtio) use super::status::{DRIVER_OK, FAILED};
+
+    /// The notify structure need only be 2-byte aligned (§4.1.4.4); the
+    /// others 4-byte.
+    #[test]
+    fn structures_are_checked_for_alignment_length_and_bounds() {
+        let at = |offset, length| Location {
+            bar: 0,
+            offset,
+            length,
+        };
+        assert_eq!(at(2, 2).within(0x1000, 2, 2), Some((2, 2)));
+        assert_eq!(at(2, 2).within(0x1000, 2, 4), None);
+        assert_eq!(at(1, 2).within(0x1000, 2, 2), None);
+        assert_eq!(at(0, 1).within(0x1000, 2, 2), None, "too short");
+        assert_eq!(at(0xffc, 4).within(0x1000, 4, 4), Some((0xffc, 4)));
+        assert_eq!(at(0xffc, 8).within(0x1000, 4, 4), None, "past the BAR");
+        assert_eq!(
+            at(u32::MAX - 3, u32::MAX).within(u64::MAX, 4, 4),
+            Some((u64::from(u32::MAX - 3), u32::MAX as usize))
+        );
+    }
 
     impl PciTransport {
         /// A transport on registers in plain memory, which the test plays
