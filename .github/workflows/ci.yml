@@ -551,6 +551,21 @@ jobs:
           RUSTFLAGS="$RUSTFLAGS -Cjump-tables=no" ./.github/tools/github_actions_run_cargo build -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs/Cargo.toml --target litebox_runner_lvbs/x86_64_vtl1.json
           RUSTFLAGS="$RUSTFLAGS -Cjump-tables=no" ./.github/tools/github_actions_run_cargo build -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs_legacy/Cargo.toml --target litebox_runner_lvbs_legacy/x86_64_vtl1.json
       - run: ./.github/tools/github_actions_run_cargo nextest -p litebox_platform_lvbs
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - name: Enable KVM
+        # As in the VM jobs: the runner user cannot open /dev/kvm by default.
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: LVBS runner under QEMU/KVM (Hyper-V enlightenments, no VSM)
+        run: |
+          ./dev_tools/run_lvbs_on_qemu.sh
+          ./dev_tools/run_lvbs_on_qemu.sh -r -t hello-ta -t kmpp-ta
       - run: |
           ./.github/tools/github_actions_run_cargo test --doc
           # We need to run `cargo test --doc` separately because doc tests
