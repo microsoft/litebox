@@ -39,6 +39,7 @@ members = [
     "litebox_runner_macos_userland",
     "litebox_runner_windows_on_linux_userland",
     "litebox_runner_windows_userland",
+    "litebox_runner_lvbs",
     "litebox_runner_lvbs_legacy",
     "litebox_runner_optee_on_qemu",
     "litebox_runner_optee_on_vm_userland",
@@ -124,8 +125,9 @@ default-members = [
     "dev_bench",
     "dev_tools/guest_service_test_client",
 ]
-# We exclude `litebox_runner_lvbs_legacy` from `default-members` because it requires
-# a custom target and `-Z build-std`, which requires a nightly toolchain.
+# We exclude `litebox_runner_lvbs` and `litebox_runner_lvbs_legacy` from
+# `default-members` because they require custom targets and `-Z build-std`, which
+# requires a nightly toolchain.
 # `litebox_runner_optee_on_qemu`, `litebox_runner_vm_kernel`,
 # `litebox_runner_optee_on_vm_userland`, and `litebox_runner_linux_on_vm_userland`
 # are excluded because they only build for `x86_64-unknown-none`.

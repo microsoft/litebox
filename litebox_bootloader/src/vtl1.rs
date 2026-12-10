@@ -387,6 +387,16 @@ fn vtl1() -> &'static (Vtl1, Clock) {
     VTL1.get().expect("set at boot")
 }
 
+/// See [`Vtl1`], which [`Kernel::vtl1`] also gives, e.g., for the other
+/// CPUs.
+///
+/// # Panics
+///
+/// Before the runner's `entry!` function runs.
+pub fn get() -> &'static Vtl1 {
+    &vtl1().0
+}
+
 /// [`VmKernel::boot`]'s `seed`: the rest of VTL1's memory, which the base page
 /// table now maps.
 fn seed_rest() {

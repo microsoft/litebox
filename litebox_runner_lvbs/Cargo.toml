@@ -1,0 +1,38 @@
+[package]
+name = "litebox_runner_lvbs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "LiteBox's stacked runners in Hyper-V VTL1 kernel space (LVBS)"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+arrayvec = { version = "0.7.6", default-features = false }
+hmac = { version = "0.12", default-features = false }
+litebox = { version = "0.1.0", path = "../litebox" }
+litebox_bootloader = { version = "0.1.0", path = "../litebox_bootloader", default-features = false, features = ["vtl1"] }
+litebox_common_linux = { version = "0.1.0", path = "../litebox_common_linux" }
+litebox_common_lvbs = { version = "0.1.0", path = "../litebox_common_lvbs" }
+litebox_hal = { version = "0.1.0", path = "../litebox_hal" }
+litebox_platform_vm_kernel = { version = "0.1.0", path = "../litebox_platform_vm_kernel" }
+litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+log = { version = "0.4", default-features = false }
+p384 = { version = "0.13.1", default-features = false, features = ["arithmetic", "pkcs8"] }
+sha2 = { version = "0.10", default-features = false }
+spin = { version = "0.10.0", default-features = false, features = ["once", "spin_mutex"] }
+x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+zeroize = { version = "1.8", default-features = false }
+
+# The SIMD backend fails to compile (LLVM error) for soft-float kernel targets.
+[target.'cfg(target_os = "none")'.dependencies]
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+[features]
+# Reserved for the OP-TEE service, which the `lvbs-*` cargo aliases (see
+# `.cargo/config.toml`) select as the legacy runner's do.
+allow-unsigned-dynamic-ta = []
+idks-production = []
+
+[lints]
+workspace = true

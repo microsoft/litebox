@@ -40,7 +40,9 @@ command = ["bash", "-c", """
 #!/bin/bash
 set -eo pipefail
 set -x
-TOOLCHAIN=$(awk -F'"' '/channel/{print $2}' litebox_runner_lvbs_legacy/rust-toolchain.toml)
+TOOLCHAIN=$(awk -F'"' '/channel/{print $2}' litebox_runner_lvbs/rust-toolchain.toml)
+cargo +$TOOLCHAIN clippy --lib --bins --examples --no-deps --all-features -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs/Cargo.toml --target litebox_runner_lvbs/x86_64_vtl1.json
+cargo +$TOOLCHAIN build -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs/Cargo.toml --target litebox_runner_lvbs/x86_64_vtl1.json
 cargo +$TOOLCHAIN clippy --lib --bins --examples --no-deps --all-features -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs_legacy/Cargo.toml --target litebox_runner_lvbs_legacy/x86_64_vtl1.json
 cargo +$TOOLCHAIN clippy --lib --bins --examples --no-deps --all-features -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_platform_lvbs/Cargo.toml --target litebox_runner_lvbs_legacy/x86_64_vtl1.json
 cargo +$TOOLCHAIN build -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs_legacy/Cargo.toml --target litebox_runner_lvbs_legacy/x86_64_vtl1.json
