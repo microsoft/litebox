@@ -13,11 +13,23 @@
 //! - Closing a session always succeeds (GlobalPlatform). As in OP-TEE OS, an
 //!   unknown TA is `ITEM_NOT_FOUND` and an unknown session `BAD_PARAMETERS`.
 //! - Client-visible session IDs are the manager's; runners see their own.
+//!
+//! Calls may come on several CPUs at once, each running its instance's
+//! process on its own: a lock keeps the manager's records, never held as a
+//! process runs or spawns, and each instance's process has its own, which a
+//! call only tries to take. A call that finds its instance busy (running
+//! another call) fails with [`Busy`], for its caller to retry (as OP-TEE's
+//! Linux driver does `OPTEE_SMC_RETURN_ETHREAD_LIMIT`), rather than wait in
+//! the secure world, as the legacy LVBS runner.
 
 use super::{Completion, EntryFunc, Invocation};
 use crate::Dead;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use litebox_common_optee::{TeeOrigin, TeeUuid};
+use spin::mutex::SpinMutex;
 
 /// `TEE_Result` values, as the manager compares and produces them.
 mod tee {
@@ -58,17 +70,25 @@ impl InstanceProcess for crate::Process {
     }
 }
 
+/// A call found its instance running another call: retry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Busy;
+
 type InstanceId = u64;
 
 struct Instance<P> {
-    process: P,
+    /// Tried by each call, held as it runs.
+    process: SpinMutex<P>,
     uuid: TeeUuid,
     policy: InstancePolicy,
-    sessions: usize,
+    /// Changed under the manager's lock.
+    sessions: AtomicUsize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Session {
+    /// Its open runs: its ID is taken, but it is not open yet.
+    Opening,
     Live {
         instance: InstanceId,
         local: u32,
@@ -77,12 +97,17 @@ enum Session {
     Dead,
 }
 
-pub struct TaManager<P, Spawn> {
+pub struct TaManager<P> {
+    records: SpinMutex<Records<P>>,
+}
+
+struct Records<P> {
     tas: BTreeMap<TeeUuid, InstancePolicy>,
-    spawn: Spawn,
-    instances: BTreeMap<InstanceId, Instance<P>>,
+    instances: BTreeMap<InstanceId, Arc<Instance<P>>>,
     single_instances: BTreeMap<TeeUuid, InstanceId>,
     sessions: BTreeMap<u32, Session>,
+    /// Instances being spawned, which count against [`MAX_INSTANCES`].
+    spawning: usize,
     next_instance: InstanceId,
     next_session: u32,
 }
@@ -102,85 +127,149 @@ fn tee_error(result: u32) -> Completion {
     }
 }
 
-impl<P, Spawn, E> TaManager<P, Spawn>
-where
-    P: InstanceProcess,
-    Spawn: FnMut(&TeeUuid) -> Result<P, E>,
-{
-    /// `spawn` must return a started process, or log why not.
-    pub fn new(spawn: Spawn) -> Self {
+impl<P: InstanceProcess> Default for TaManager<P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<P: InstanceProcess> TaManager<P> {
+    pub fn new() -> Self {
         Self {
-            tas: BTreeMap::new(),
-            spawn,
-            instances: BTreeMap::new(),
-            single_instances: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            next_instance: 1,
-            next_session: 1,
+            records: SpinMutex::new(Records {
+                tas: BTreeMap::new(),
+                instances: BTreeMap::new(),
+                single_instances: BTreeMap::new(),
+                sessions: BTreeMap::new(),
+                spawning: 0,
+                next_instance: 1,
+                next_session: 1,
+            }),
         }
     }
 
     /// Replaces the policy of a registered TA.
-    pub fn register(&mut self, uuid: TeeUuid, policy: InstancePolicy) {
-        self.tas.insert(uuid, policy);
+    pub fn register(&self, uuid: TeeUuid, policy: InstancePolicy) {
+        self.records.lock().tas.insert(uuid, policy);
     }
 
     pub fn instance_count(&self) -> usize {
-        self.instances.len()
+        self.records.lock().instances.len()
+    }
+
+    /// Whether opening a session to `uuid` would spawn an instance: unless a
+    /// single-instance TA's is live.
+    pub fn would_spawn(&self, uuid: &TeeUuid) -> bool {
+        !self.records.lock().single_instances.contains_key(uuid)
     }
 
     /// `uuid` is used only for [`EntryFunc::OpenSession`], whose completion
-    /// carries the new session; otherwise `invocation.session` names it.
-    pub fn call(&mut self, uuid: &TeeUuid, invocation: Invocation) -> Completion {
+    /// carries the new session; otherwise `invocation.session` names it. An
+    /// open that needs a new instance spawns it with `spawn`, which must
+    /// return a started process, or log why not.
+    ///
+    /// # Errors
+    ///
+    /// [`Busy`]: the instance runs another call (see the module docs).
+    pub fn call<E>(
+        &self,
+        uuid: &TeeUuid,
+        invocation: Invocation,
+        spawn: impl FnOnce(&TeeUuid) -> Result<P, E>,
+    ) -> Result<Completion, Busy> {
         match invocation.func {
-            EntryFunc::OpenSession => self.open_session(uuid, invocation),
+            EntryFunc::OpenSession => self.open_session(uuid, invocation, spawn),
             EntryFunc::InvokeCommand | EntryFunc::CloseSession => self.call_session(invocation),
         }
     }
 
-    fn open_session(&mut self, uuid: &TeeUuid, invocation: Invocation) -> Completion {
-        let Some(&policy) = self.tas.get(uuid) else {
-            return tee_error(tee::ERROR_ITEM_NOT_FOUND);
+    fn open_session<E>(
+        &self,
+        uuid: &TeeUuid,
+        invocation: Invocation,
+        spawn: impl FnOnce(&TeeUuid) -> Result<P, E>,
+    ) -> Result<Completion, Busy> {
+        let mut records = self.records.lock();
+        let Some(&policy) = records.tas.get(uuid) else {
+            return Ok(tee_error(tee::ERROR_ITEM_NOT_FOUND));
         };
-        let Some(session) = self.allocate_session() else {
-            return tee_error(tee::ERROR_BUSY);
-        };
-        let cached = self.single_instances.get(uuid).copied();
-        let (id, is_new) = if let Some(id) = cached {
-            if !policy.multi_session && self.instances[&id].sessions > 0 {
-                return tee_error(tee::ERROR_BUSY);
+        let cached = records.single_instances.get(uuid).copied();
+        let instance = if let Some(id) = cached {
+            let instance = records.instances[&id].clone();
+            if !policy.multi_session && instance.sessions.load(Ordering::Relaxed) > 0 {
+                return Ok(tee_error(tee::ERROR_BUSY));
             }
-            (id, false)
+            Some((id, instance))
         } else {
-            if self.instances.len() >= MAX_INSTANCES {
-                return tee_error(tee::ERROR_OUT_OF_MEMORY);
+            if records.instances.len() + records.spawning >= MAX_INSTANCES {
+                return Ok(tee_error(tee::ERROR_OUT_OF_MEMORY));
             }
-            let Ok(process) = (self.spawn)(uuid) else {
-                return tee_error(tee::ERROR_GENERIC);
+            None
+        };
+        let Some(session) = records.allocate_session() else {
+            return Ok(tee_error(tee::ERROR_BUSY));
+        };
+        let (id, instance, is_new) = if let Some((id, instance)) = instance {
+            (id, instance, false)
+        } else {
+            records.spawning += 1;
+            drop(records);
+            let spawned = spawn(uuid);
+            records = self.records.lock();
+            records.spawning -= 1;
+            let Ok(process) = spawned else {
+                records.sessions.remove(&session);
+                return Ok(tee_error(tee::ERROR_GENERIC));
             };
-            let id = self.next_instance;
-            self.next_instance += 1;
-            self.instances.insert(
-                id,
-                Instance {
-                    process,
+            // Another CPU's single instance, made meanwhile, wins.
+            if let Some(&id) = policy
+                .single_instance
+                .then(|| records.single_instances.get(uuid))
+                .flatten()
+            {
+                let instance = records.instances[&id].clone();
+                drop(records);
+                drop(process);
+                records = self.records.lock();
+                if !policy.multi_session && instance.sessions.load(Ordering::Relaxed) > 0 {
+                    records.sessions.remove(&session);
+                    return Ok(tee_error(tee::ERROR_BUSY));
+                }
+                (id, instance, false)
+            } else {
+                let id = records.next_instance;
+                records.next_instance += 1;
+                let instance = Arc::new(Instance {
+                    process: SpinMutex::new(process),
                     uuid: *uuid,
                     policy,
-                    sessions: 0,
-                },
-            );
-            if policy.single_instance {
-                self.single_instances.insert(*uuid, id);
+                    sessions: AtomicUsize::new(0),
+                });
+                records.instances.insert(id, instance.clone());
+                if policy.single_instance {
+                    records.single_instances.insert(*uuid, id);
+                }
+                log::info!(
+                    "started TA instance {id} ({} live)",
+                    records.instances.len()
+                );
+                (id, instance, true)
             }
-            log::info!("started TA instance {id} ({} live)", self.instances.len());
-            (id, true)
         };
-
-        let instance = self.instances.get_mut(&id).expect("instance exists");
-        match instance.process.call(invocation) {
+        drop(records);
+        let Some(mut process) = instance.process.try_lock() else {
+            let ended = self.records.lock().forget_opening(session, id, is_new);
+            drop(ended);
+            return Err(Busy);
+        };
+        let result = process.call(invocation);
+        drop(process);
+        let mut records = self.records.lock();
+        let mut ended = Vec::new();
+        let completion = match result {
             Ok(mut completion) if completion.result == tee::SUCCESS => {
-                instance.sessions += 1;
-                self.sessions.insert(
+                instance.sessions.fetch_add(1, Ordering::Relaxed);
+                records.sessions.insert(
                     session,
                     Session::Live {
                         instance: id,
@@ -191,61 +280,76 @@ where
                 completion
             }
             Ok(mut completion) => {
+                records.sessions.remove(&session);
                 if is_death(&completion) {
-                    self.end_dead_instance(id);
+                    records.end_dead_instance(id, &mut ended);
                 } else if is_new {
-                    self.end_instance(id);
+                    records.end_instance(id, &mut ended);
                 }
                 completion.session = 0;
                 completion
             }
             Err(dead) => {
                 log::warn!("TA instance {id} died: {dead:?}");
-                self.end_dead_instance(id);
+                records.sessions.remove(&session);
+                records.end_dead_instance(id, &mut ended);
                 tee_error(tee::ERROR_TARGET_DEAD)
             }
-        }
+        };
+        drop(records);
+        drop(ended);
+        Ok(completion)
     }
 
-    fn call_session(&mut self, mut invocation: Invocation) -> Completion {
+    fn call_session(&self, mut invocation: Invocation) -> Result<Completion, Busy> {
         let session = invocation.session;
         let closing = invocation.func == EntryFunc::CloseSession;
-        let (id, local) = match self.sessions.get(&session) {
-            None => return tee_error(tee::ERROR_BAD_PARAMETERS),
+        let mut records = self.records.lock();
+        let (id, local) = match records.sessions.get(&session) {
+            None | Some(Session::Opening) => return Ok(tee_error(tee::ERROR_BAD_PARAMETERS)),
             Some(Session::Dead) => {
                 if closing {
-                    self.sessions.remove(&session);
-                    return Completion {
+                    records.sessions.remove(&session);
+                    return Ok(Completion {
                         session,
                         ..tee_error(tee::SUCCESS)
-                    };
+                    });
                 }
-                return Completion {
+                return Ok(Completion {
                     session,
                     ..tee_error(tee::ERROR_TARGET_DEAD)
-                };
+                });
             }
             Some(&Session::Live { instance, local }) => (instance, local),
         };
+        let instance = records.instances[&id].clone();
+        drop(records);
+        let Some(mut process) = instance.process.try_lock() else {
+            return Err(Busy);
+        };
         invocation.session = local;
-        let instance = self
-            .instances
-            .get_mut(&id)
-            .expect("live sessions have instances");
-        let result = instance.process.call(invocation);
+        let result = process.call(invocation);
+        drop(process);
+        let mut records = self.records.lock();
+        let mut ended = Vec::new();
+        // Unless it ended meanwhile (e.g., died in another session's call).
+        let live = records.sessions.get(&session)
+            == Some(&Session::Live {
+                instance: id,
+                local,
+            });
         if closing {
-            self.sessions.remove(&session);
-            if let Some(instance) = self.instances.get_mut(&id) {
-                instance.sessions -= 1;
+            records.sessions.remove(&session);
+            if live {
                 let keep_alive = instance.policy.single_instance && instance.policy.keep_alive;
-                if instance.sessions == 0 && !keep_alive {
-                    self.end_instance(id);
+                if instance.sessions.fetch_sub(1, Ordering::Relaxed) == 1 && !keep_alive {
+                    records.end_instance(id, &mut ended);
                 }
             }
         }
         let mut completion = match result {
             Ok(completion) if is_death(&completion) => {
-                self.end_dead_instance(id);
+                records.end_dead_instance(id, &mut ended);
                 if closing {
                     tee_error(tee::SUCCESS)
                 } else {
@@ -258,7 +362,7 @@ where
             Ok(completion) => completion,
             Err(dead) => {
                 log::warn!("TA instance {id} died: {dead:?}");
-                self.end_dead_instance(id);
+                records.end_dead_instance(id, &mut ended);
                 if closing {
                     tee_error(tee::SUCCESS)
                 } else {
@@ -266,35 +370,61 @@ where
                 }
             }
         };
+        drop(records);
+        drop(ended);
         completion.session = session;
-        completion
+        Ok(completion)
+    }
+}
+
+impl<P> Records<P> {
+    /// An open that found its instance busy: its session is forgotten, and
+    /// its instance too, if new. What ended, to drop unlocked.
+    fn forget_opening(
+        &mut self,
+        session: u32,
+        id: InstanceId,
+        is_new: bool,
+    ) -> Vec<Arc<Instance<P>>> {
+        self.sessions.remove(&session);
+        let mut ended = Vec::new();
+        if is_new {
+            self.end_instance(id, &mut ended);
+        }
+        ended
     }
 
-    fn end_dead_instance(&mut self, id: InstanceId) {
+    /// Adds what ended to `ended`, to drop once the records are unlocked.
+    fn end_dead_instance(&mut self, id: InstanceId, ended: &mut Vec<Arc<Instance<P>>>) {
         for session in self.sessions.values_mut() {
             if matches!(session, Session::Live { instance, .. } if *instance == id) {
                 *session = Session::Dead;
             }
         }
-        self.end_instance(id);
+        self.end_instance(id, ended);
     }
 
-    fn end_instance(&mut self, id: InstanceId) {
+    /// As [`Self::end_dead_instance`].
+    fn end_instance(&mut self, id: InstanceId, ended: &mut Vec<Arc<Instance<P>>>) {
         if let Some(instance) = self.instances.remove(&id) {
             if self.single_instances.get(&instance.uuid) == Some(&id) {
                 self.single_instances.remove(&instance.uuid);
             }
-            drop(instance.process);
             log::info!("ended TA instance {id} ({} live)", self.instances.len());
+            ended.push(instance);
         }
     }
 
-    /// Nonzero. Closed sessions' IDs come back only after the counter wraps.
+    /// Nonzero, and reserved ([`Session::Opening`]). Closed sessions' IDs come
+    /// back only after the counter wraps.
     fn allocate_session(&mut self) -> Option<u32> {
         for _ in 0..=self.sessions.len() {
             let candidate = self.next_session;
             self.next_session = self.next_session.checked_add(1).unwrap_or(1);
-            if !self.sessions.contains_key(&candidate) {
+            if let alloc::collections::btree_map::Entry::Vacant(entry) =
+                self.sessions.entry(candidate)
+            {
+                entry.insert(Session::Opening);
                 return Some(candidate);
             }
         }
@@ -380,21 +510,37 @@ mod tests {
     const EXCLUSIVE: TeeUuid = uuid(3);
     const KEPT: TeeUuid = uuid(4);
 
-    type Manager =
-        TaManager<MockProcess, alloc::boxed::Box<dyn FnMut(&TeeUuid) -> Result<MockProcess, ()>>>;
+    /// The manager, spawning mock processes numbered from 1.
+    struct Manager {
+        inner: TaManager<MockProcess>,
+        log: Rc<RefCell<Log>>,
+        next_id: core::cell::Cell<u32>,
+    }
+
+    impl Manager {
+        fn call(&self, uuid: &TeeUuid, invocation: Invocation) -> Completion {
+            self.try_call(uuid, invocation).expect("not busy")
+        }
+
+        fn try_call(&self, uuid: &TeeUuid, invocation: Invocation) -> Result<Completion, Busy> {
+            self.inner.call(uuid, invocation, |_| {
+                self.next_id.set(self.next_id.get() + 1);
+                Ok::<_, ()>(MockProcess {
+                    id: self.next_id.get(),
+                    next_local: 0,
+                    log: self.log.clone(),
+                })
+            })
+        }
+
+        fn instance_count(&self) -> usize {
+            self.inner.instance_count()
+        }
+    }
 
     fn manager() -> (Manager, Rc<RefCell<Log>>) {
         let log = Rc::new(RefCell::new(Log::default()));
-        let spawn_log = log.clone();
-        let mut next_id = 0;
-        let mut manager: Manager = TaManager::new(alloc::boxed::Box::new(move |_: &TeeUuid| {
-            next_id += 1;
-            Ok(MockProcess {
-                id: next_id,
-                next_local: 0,
-                log: spawn_log.clone(),
-            })
-        }));
+        let manager = TaManager::new();
         manager.register(MULTI, InstancePolicy::default());
         manager.register(
             SHARED,
@@ -420,6 +566,11 @@ mod tests {
                 keep_alive: true,
             },
         );
+        let manager = Manager {
+            inner: manager,
+            log: log.clone(),
+            next_id: core::cell::Cell::new(0),
+        };
         (manager, log)
     }
 
@@ -556,5 +707,24 @@ mod tests {
         // A shared instance would also need a new process.
         assert_eq!(open(&mut m, &SHARED).result, tee::ERROR_OUT_OF_MEMORY);
         assert_eq!(open(&mut m, &uuid(9)).result, tee::ERROR_ITEM_NOT_FOUND);
+    }
+
+    #[test]
+    fn a_busy_instance_is_retried() {
+        let (mut m, log) = manager();
+        let a = open(&mut m, &SHARED);
+        let instance = m.inner.records.lock().instances[&1].clone();
+        let running = instance.process.lock();
+        let busy =
+            |m: &Manager, func, session| m.try_call(&SHARED, invocation(func, session)).map(|_| ());
+        assert_eq!(busy(&m, EntryFunc::InvokeCommand, a.session), Err(Busy));
+        assert_eq!(busy(&m, EntryFunc::CloseSession, a.session), Err(Busy));
+        assert_eq!(busy(&m, EntryFunc::OpenSession, 0), Err(Busy));
+        drop(running);
+        // Nothing changed: the busy open's session was not kept.
+        assert_eq!(log.borrow().calls.len(), 1);
+        assert_eq!(invoke(&mut m, a.session).result, tee::SUCCESS);
+        assert_eq!(close(&mut m, a.session).result, tee::SUCCESS);
+        assert_eq!(m.instance_count(), 0);
     }
 }

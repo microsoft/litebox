@@ -32,7 +32,8 @@ pub struct Request {
 type Spawn = Box<dyn FnMut(&TeeUuid) -> Result<Process, ()>>;
 
 pub struct Optee {
-    manager: TaManager<Process, Spawn>,
+    manager: TaManager<Process>,
+    spawn: Spawn,
 }
 
 impl Optee {
@@ -109,11 +110,11 @@ impl Optee {
             })?;
             Ok(process)
         });
-        let mut manager = TaManager::new(spawn);
+        let manager = TaManager::new();
         for (uuid, policy) in policies {
             manager.register(uuid, policy);
         }
-        Self { manager }
+        Self { manager, spawn }
     }
 
     /// Live TA instances, for tests.
@@ -127,6 +128,8 @@ impl Service for Optee {
     type Reply = Completion;
 
     fn call(&mut self, request: Request) -> Completion {
-        self.manager.call(&request.ta, request.invocation)
+        self.manager
+            .call(&request.ta, request.invocation, &mut self.spawn)
+            .expect("the client's calls take turns")
     }
 }
