@@ -5,8 +5,9 @@
 //! processes, chosen by the payload:
 //! - With [`init::RUNNER`]: [`init`], e.g., the guest service.
 //! - Otherwise, with the `optee` feature: OP-TEE TAs, one per TA instance,
-//!   as VTL1 serves them, OP-TEE's SMCs (`service::optee`), which a test
-//!   client (`client::script`) makes as the normal world's driver would.
+//!   as VTL1 serves them, OP-TEE's SMCs ([`optee`]), which a test client
+//!   (`litebox_optee_test_client`) makes as the normal world's driver
+//!   would.
 //!
 //! The VM exits ([`power::exit`]) with success if init exits with 0 or the
 //! OP-TEE tests pass. Runner processes' standard streams are the VM's console
@@ -26,15 +27,13 @@
 
 extern crate alloc;
 
-#[cfg(feature = "optee")]
-mod client;
 mod devices;
 mod init;
+#[cfg(feature = "optee")]
+mod optee;
 mod payload;
 #[cfg(debug_assertions)]
 mod self_check;
-#[cfg(feature = "optee")]
-mod service;
 #[cfg(debug_assertions)]
 mod test_hooks;
 
@@ -214,7 +213,7 @@ fn run_optee(
     });
     // No broker threads: TA processes' broker requests are their calls (see
     // `litebox_broker_vm_kernel::calls`), as in VTL1.
-    let mut service = service::optee::Optee::new(
+    let (mut optee, tas) = optee::new(
         kernel.platform,
         kernel.clock,
         wall_clock,
@@ -222,8 +221,8 @@ fn run_optee(
         payload,
         broker.handle(),
     );
-    client::script::run(payload, &mut service);
-    drop(service);
+    litebox_optee_test_client::script::run(&mut optee, &tas, payload.file("cmds.json"));
+    drop(optee);
     scheduler.shut_down_broker(broker);
     print_slices(scheduler);
     // Whatever the log level, for the test scripts.

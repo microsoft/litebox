@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Test client standing in for the normal world: runs the payload's
-//! `cmds.json` against its `tas/<name>.elf`, or without it opens and closes a
-//! session to the only TA twice.
+//! A client that runs a scenario's commands (`cmds.json`) against a
+//! [`Tee`] serving its TAs, or without them opens and closes a session to the
+//! only TA twice.
 //!
 //! `cmds.json` is the format of
 //! `litebox_runner_optee_on_linux_userland/tests/*-cmds.json` plus optional:
@@ -14,9 +14,7 @@
 //! - In output arguments: `expect_value_a`, `expect_value_b`, `expect_size`,
 //!   `expect_data_base64`.
 
-use crate::payload::Payload;
-use crate::service::Service;
-use crate::service::optee::{Optee, Request};
+use crate::Tee;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -29,21 +27,23 @@ use serde::Deserialize;
 
 const DEFAULT_SESSION: &str = "default";
 
+/// Runs `cmds` (a `cmds.json`) against `tee`, which serves `tas`, as (name,
+/// image).
+///
 /// # Panics
 ///
 /// On any failure, including an unexpected TA result.
-pub fn run(payload: &Payload, service: &mut Optee) {
+pub fn run(tee: &mut impl Tee, tas: &[(&str, &[u8])], cmds: Option<&[u8]>) {
     // A client knows its TAs' UUIDs.
-    let tas: Vec<(&'static str, TeeUuid)> = payload
-        .files_under("tas/")
-        .filter_map(|(name, image)| {
-            let name = name.strip_suffix(".elf")?;
+    let tas: Vec<(&str, TeeUuid)> = tas
+        .iter()
+        .map(|&(name, image)| {
             let head = litebox_common_optee::parse_ta_head(image)
                 .unwrap_or_else(|| panic!("malformed TA header: {name}"));
-            Some((name, head.uuid))
+            (name, head.uuid)
         })
         .collect();
-    let commands: Vec<TaCommand> = match payload.file("cmds.json") {
+    let commands: Vec<TaCommand> = match cmds {
         Some(json) => serde_json::from_slice(json).expect("malformed cmds.json"),
         None => alloc::vec![
             TaCommand::new(TaEntryFunc::OpenSession),
@@ -81,7 +81,7 @@ pub fn run(payload: &Payload, service: &mut Optee) {
                 .map_or(TeeUuid::NIL, parse_uuid_or_panic),
             params: cmd.params(),
         };
-        let completion = service.call(Request { ta, invocation });
+        let completion = tee.call(&ta, invocation);
         let expected = cmd.expect_result.unwrap_or(TeeResult::Success.into());
         assert!(
             completion.result == expected,
@@ -101,7 +101,7 @@ pub fn run(payload: &Payload, service: &mut Optee) {
         }
         if let Some(expected) = cmd.expect_instances {
             assert_eq!(
-                service.instance_count(),
+                tee.instance_count(),
                 expected,
                 "command {index}: live TA instances"
             );
@@ -115,7 +115,7 @@ pub fn run(payload: &Payload, service: &mut Optee) {
     }
 }
 
-fn target_ta(tas: &[(&'static str, TeeUuid)], name: Option<&str>) -> TeeUuid {
+fn target_ta(tas: &[(&str, TeeUuid)], name: Option<&str>) -> TeeUuid {
     if let Some(name) = name {
         tas.iter()
             .find(|(ta, _)| *ta == name)
