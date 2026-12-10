@@ -76,10 +76,12 @@ pub(crate) fn write_text(text: &[u8]) {
 }
 
 /// Kernel threads cannot copy to foreign memory; and text written as the
-/// ring is (e.g., a record logged from its copy) is dropped from it.
+/// ring is (e.g., a record logged from its copy) is dropped from it. The ring
+/// first: before it, early in the boot, the CPU's variables, which
+/// `in_kthread` reads, may not be there yet.
 fn write_ring(text: &[u8]) {
-    if !kthread::in_kthread()
-        && let Some(ring) = RING.get()
+    if let Some(ring) = RING.get()
+        && !kthread::in_kthread()
         && let Some(mut ring) = ring.try_lock()
     {
         ring.write(text);
