@@ -89,6 +89,7 @@ pub mod clock;
 pub mod cpu;
 pub mod cpu_time;
 mod dma;
+pub mod foreign;
 pub mod kthread;
 pub mod mm;
 mod per_cpu;
@@ -195,6 +196,8 @@ impl AddressSpaceId {
 //   0xFFFF_E280_0000_0000 .. 0xFFFF_E300_0000_0000  ioremap: device memory
 //   0xFFFF_E300_0000_0000 .. 0xFFFF_E300_2000_0000  share counts, by frame
 //                                                   number, where RAM is
+//   0xFFFF_E380_0000_0000 .. 0xFFFF_E380_0008_0000  foreign memory windows,
+//                                                   two pages per CPU
 //   0xFFFF_FFFF_8000_0000 .. 0xFFFF_FFFF_FFFF_FFFF  kernel image, at
 //                                                   PA + BootConfig::image_offset
 
@@ -219,6 +222,10 @@ const IOREMAP: core::ops::Range<u64> =
 /// The frames' share counts ([`mm::set_up_share_counts`]), the slot after
 /// [`IOREMAP`], as Linux's `vmemmap`.
 const SHARE_COUNTS: u64 = KERNEL_OFFSET + 2 * DIRECT_MAP_LIMIT;
+
+/// The CPUs' windows onto foreign memory (see [`foreign`]), the slot after
+/// [`SHARE_COUNTS`].
+const FOREIGN_WINDOWS: u64 = KERNEL_OFFSET + 3 * DIRECT_MAP_LIMIT;
 
 /// Exclusive; the last page of the low canonical half is a guard page.
 const USER_ADDR_MAX: usize = 0x0000_7FFF_FFFF_F000;
@@ -608,6 +615,7 @@ impl VmKernel {
         let trampoline_table =
             mm::PageTable::new_top_level().expect("a frame for the CPU trampoline's page table");
         base_pt.preallocate_kernel_slot(VirtAddr::new(IOREMAP.start));
+        base_pt.preallocate_kernel_slot(VirtAddr::new(FOREIGN_WINDOWS));
         let image_frames = PhysFrame::range(
             PhysFrame::containing_address(image.start),
             PhysFrame::containing_address(image.end),
