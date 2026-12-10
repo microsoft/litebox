@@ -6,8 +6,9 @@
 //! reads too: the kernel clock of `litebox_common_vm_abi` is [`Clock::nanos`],
 //! with `StartupInfo::clock_khz` being [`Clock::khz`]. Its frequency comes
 //! from the most authoritative source the machine has: CPUID, the
-//! hypervisor, or else calibration against the legacy PIT (which, e.g.,
-//! Firecracker and Cloud Hypervisor lack).
+//! hypervisor (KVM's and VMware's timing leaf, or Hyper-V's frequency MSR or
+//! reference counter), or else calibration against the legacy PIT (which, e.g., Firecracker and
+//! Cloud Hypervisor lack).
 
 use core::arch::x86_64::__cpuid_count as cpuid;
 
@@ -76,6 +77,10 @@ enum TscSource {
     Cpuid,
     /// The hypervisor's timing leaf 0x40000010 (KVM via QEMU, VMware).
     Hypervisor,
+    /// Hyper-V's `HV_X64_MSR_TSC_FREQUENCY`.
+    HyperV,
+    /// Calibration against Hyper-V's partition reference counter.
+    HyperVReference,
     /// Calibration against the PIT.
     Pit,
 }
@@ -87,6 +92,9 @@ fn tsc_khz() -> (u64, TscSource) {
     }
     if let Some(khz) = hypervisor_khz().filter(|khz| PLAUSIBLE_KHZ.contains(khz)) {
         return (khz, TscSource::Hypervisor);
+    }
+    if let Some((khz, source)) = hyperv_khz().filter(|(khz, _)| PLAUSIBLE_KHZ.contains(khz)) {
+        return (khz, source);
     }
     (calibrate_tsc_khz(), TscSource::Pit)
 }
@@ -113,6 +121,65 @@ fn hypervisor_khz() -> Option<u64> {
         return None;
     }
     Some(u64::from(cpuid(0x4000_0010, 0).eax))
+}
+
+/// Under Hyper-V: from its `HV_X64_MSR_TSC_FREQUENCY`, in Hz, where the
+/// partition may read it (`HV_ACCESS_FREQUENCY_MSRS`, CPUID 0x40000003 EAX bit
+/// 11), else by calibration against its partition reference counter
+/// (`HV_MSR_TIME_REF_COUNT_AVAILABLE`, bit 1), which every partition has, so
+/// that no Hyper-V partition (e.g., VTL1) falls back to the PIT.
+fn hyperv_khz() -> Option<(u64, TscSource)> {
+    const HYPER_V: [u32; 3] = [0x7263_694d, 0x666f_736f, 0x7648_2074]; // "Microsoft Hv"
+    const FEATURES: u32 = 0x4000_0003;
+    const TIME_REF_COUNT_AVAILABLE: u32 = 1 << 1;
+    const ACCESS_FREQUENCY_MSRS: u32 = 1 << 11;
+    const HV_X64_MSR_TSC_FREQUENCY: u32 = 0x4000_0022;
+    if cpuid(1, 0).ecx & (1 << 31) == 0 {
+        return None;
+    }
+    let leaf = cpuid(0x4000_0000, 0);
+    if [leaf.ebx, leaf.ecx, leaf.edx] != HYPER_V || leaf.eax < FEATURES {
+        return None;
+    }
+    let features = cpuid(FEATURES, 0).eax;
+    if features & ACCESS_FREQUENCY_MSRS != 0 {
+        // Safety: Hyper-V advertises the MSR (checked above); reading it has
+        // no side effects.
+        let hz =
+            unsafe { x86_64::registers::model_specific::Msr::new(HV_X64_MSR_TSC_FREQUENCY).read() };
+        Some((hz / 1000, TscSource::HyperV))
+    } else if features & TIME_REF_COUNT_AVAILABLE != 0 {
+        Some((
+            calibrate_against_reference_counter(),
+            TscSource::HyperVReference,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Measures the TSC for 10 ms of Hyper-V's partition reference counter
+/// (`HV_X64_MSR_TIME_REF_COUNT`, in 100 ns units), which the caller checked
+/// the partition has.
+fn calibrate_against_reference_counter() -> u64 {
+    const HV_X64_MSR_TIME_REF_COUNT: u32 = 0x4000_0020;
+    const UNITS_PER_MS: u64 = 10_000;
+    const CALIBRATION_UNITS: u64 = 10 * UNITS_PER_MS;
+    let read = || {
+        // Safety: the partition has the MSR (the caller's); reading it has no
+        // side effects.
+        unsafe { x86_64::registers::model_specific::Msr::new(HV_X64_MSR_TIME_REF_COUNT).read() }
+    };
+    let (start_ref, start) = (read(), now());
+    loop {
+        let (reference, ticks) = (read(), now());
+        let elapsed = reference.wrapping_sub(start_ref);
+        if elapsed >= CALIBRATION_UNITS {
+            let khz = u128::from(ticks - start) * u128::from(UNITS_PER_MS) / u128::from(elapsed);
+            return u64::try_from(khz).unwrap_or(u64::MAX);
+        }
+        core::hint::spin_loop();
+    }
 }
 
 /// Uses PIT channel 2 exclusively for ~50 ms.
