@@ -3,15 +3,16 @@
 
 use alloc::vec::Vec;
 
-use litebox_broker_protocol::ProcessId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
-    VsockOperation,
+    FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
+    GuestFd, VsockOperation,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
+use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
+use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 
 use crate::{BrokerLocal, BrokerLocalError, Result};
@@ -26,6 +27,82 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             BrokerResult::Fd(response) => Ok(response),
             response => panic!("unexpected broker fd response: {response:?}"),
         }
+    }
+
+    /// Samples all requested descriptors, overwriting `events` with the installed ones.
+    pub fn poll_fds(
+        &self,
+        pending_child: Option<ProcessId>,
+        nfds: u32,
+        buffer: SharedBufferSequence,
+        bitmap: &[u8],
+        events: &mut Vec<FdPollEvent>,
+    ) -> Result<(), Channel::Error> {
+        let bitmap_len = u32::try_from(bitmap.len())
+            .map_err(|_| BrokerLocalError::Broker(ErrorCode::InvalidArgument))?;
+        self.write_shared_buffer_at(buffer, 0, bitmap);
+        let FdResponse::Polled(count) = self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::Poll {
+                nfds,
+                bitmap_len,
+                buffer,
+            },
+        })?
+        else {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        };
+        let count = count as usize;
+        if count > buffer.length() as usize / FdPollEvent::SIZE {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        }
+        events.clear();
+        events
+            .try_reserve_exact(count)
+            .map_err(|_| BrokerLocalError::Broker(ErrorCode::OutOfMemory))?;
+        let mut record = [0; FdPollEvent::SIZE];
+        for index in 0..count {
+            self.read_shared_buffer_at(buffer, index * record.len(), &mut record);
+            events.push(FdPollEvent::decode(&record));
+        }
+        Ok(())
+    }
+
+    /// Takes ready events or returns the queue's identity for an interruptible local wait.
+    pub fn fd_epoll_take(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        buffer: SharedBufferSequence,
+        events: &mut [ReadyEvent],
+    ) -> Result<(ObjectHandle, usize), Channel::Error> {
+        let FdResponse::EpollReady { object, count } = self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::EpollTake {
+                queue,
+                expected,
+                buffer,
+            },
+        })?
+        else {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        };
+        let count = count as usize;
+        if count > buffer.length() as usize / READY_EVENT_SIZE as usize
+            || expected.is_some_and(|expected| expected != object)
+        {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        }
+        let events = events
+            .get_mut(..count)
+            .ok_or(BrokerLocalError::Broker(ErrorCode::Internal))?;
+        let mut record = [0; READY_EVENT_SIZE as usize];
+        for (index, event) in events.iter_mut().enumerate() {
+            self.read_shared_buffer_at(buffer, index * record.len(), &mut record);
+            *event = ReadyEvent::decode(&record);
+        }
+        Ok((object, count))
     }
 
     /// Attempts fd I/O, staging write data or copying back any bytes read.

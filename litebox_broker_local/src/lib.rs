@@ -26,7 +26,6 @@ mod fs;
 mod process;
 mod process_group;
 mod random;
-mod readiness_queue;
 mod segment;
 mod shared_futex;
 mod signal;

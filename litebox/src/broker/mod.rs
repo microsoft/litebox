@@ -12,8 +12,8 @@ use hashbrown::HashMap;
 use litebox_broker_local::{BrokerLocal, ReceivedUnixSocket};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdRequest, FdResponse,
-    GuestFd,
+    FD_LIST_BUFFER_SIZE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPeer, FdPollEvent, FdRequest,
+    FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -29,10 +29,7 @@ use litebox_broker_protocol::process::{
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::readiness::ReadinessFlags;
-use litebox_broker_protocol::readiness_queue::{
-    MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE, ReadinessQueueError, ReadinessQueueInterest,
-    ReadyEvent,
-};
+use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
 use litebox_broker_protocol::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
@@ -406,39 +403,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
     ) -> core::result::Result<(core::time::Duration, core::time::Duration), BrokerControlError>;
 
-    fn create_readiness_queue(&self) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
-    fn add_readiness_queue_entry(
-        &self,
-        queue: ObjectHandle,
-        target: ObjectHandle,
-        key: u64,
-        interest: ReadinessQueueInterest,
-    ) -> core::result::Result<core::result::Result<(), ReadinessQueueError>, BrokerControlError>;
-
-    fn modify_readiness_queue_entry(
-        &self,
-        queue: ObjectHandle,
-        target: ObjectHandle,
-        key: u64,
-        interest: ReadinessQueueInterest,
-    ) -> core::result::Result<core::result::Result<(), ReadinessQueueError>, BrokerControlError>;
-
-    fn remove_readiness_queue_entry(
-        &self,
-        queue: ObjectHandle,
-        target: ObjectHandle,
-        key: u64,
-    ) -> core::result::Result<core::result::Result<(), ReadinessQueueError>, BrokerControlError>;
-
-    /// Takes up to `events.len()` ready events, which must be between one and
-    /// [`MAX_READINESS_QUEUE_EVENTS`], returning how many it stored.
-    fn take_ready(
-        &self,
-        queue: ObjectHandle,
-        events: &mut [ReadyEvent],
-    ) -> core::result::Result<usize, BrokerControlError>;
-
     fn open_file(
         &self,
         dir: PathAnchor,
@@ -724,6 +688,23 @@ pub(crate) trait BrokerControl: SegmentControl {
 
     fn fd_request(&self, request: FdRequest) -> Result<FdResponse, BrokerControlError>;
 
+    fn poll_fds(
+        &self,
+        pending_child: Option<ProcessId>,
+        nfds: u32,
+        bitmap: &[u8],
+        distinct: usize,
+        events: &mut Vec<FdPollEvent>,
+    ) -> Result<(), BrokerControlError>;
+
+    fn fd_epoll_take(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        events: &mut [ReadyEvent],
+    ) -> Result<(ObjectHandle, usize), BrokerControlError>;
+
     fn fd_directory(
         &self,
         pending_child: Option<ProcessId>,
@@ -783,16 +764,27 @@ pub(crate) trait BrokerControl: SegmentControl {
 }
 
 pub(crate) struct BrokerPollableRegistry<Platform: RawSyncPrimitivesProvider> {
-    pollables: Mutex<Platform, HashMap<ObjectHandle, RegisteredPollable<Platform>>>,
+    state: Mutex<Platform, Pollables<Platform>>,
 }
 
-struct RegisteredPollable<Platform: RawSyncPrimitivesProvider> {
-    pollee: Weak<Pollee<Platform>>,
-    temporary_users: usize,
+const READINESS_HISTORY: usize = 64;
+
+struct Pollables<Platform: RawSyncPrimitivesProvider> {
+    typed: HashMap<ObjectHandle, Weak<Pollee<Platform>>>,
+    fds: HashMap<ObjectHandle, (Weak<Pollee<Platform>>, usize)>,
+    sequence: usize,
+    recent: [Option<ObjectHandle>; READINESS_HISTORY],
+}
+
+impl<P: RawSyncPrimitivesProvider> Pollables<P> {
+    fn record(&mut self, handle: Option<ObjectHandle>) {
+        self.recent[self.sequence % READINESS_HISTORY] = handle;
+        self.sequence = self.sequence.wrapping_add(1);
+    }
 }
 
 /// A lease on the local pollable shared by waiters on one broker-owned open file.
-pub struct FdPollable<Platform: RawSyncPrimitivesProvider> {
+pub(crate) struct FdPollable<Platform: RawSyncPrimitivesProvider> {
     registry: Arc<BrokerPollableRegistry<Platform>>,
     handle: ObjectHandle,
     pollee: Arc<Pollee<Platform>>,
@@ -801,18 +793,18 @@ pub struct FdPollable<Platform: RawSyncPrimitivesProvider> {
 impl<Platform: RawSyncPrimitivesProvider> FdPollable<Platform> {
     /// Returns the pollable to attach an observer to.
     #[must_use]
-    pub fn pollee(&self) -> &Pollee<Platform> {
+    pub(crate) fn pollee(&self) -> &Pollee<Platform> {
         &self.pollee
     }
 }
 
 impl<Platform: RawSyncPrimitivesProvider> Drop for FdPollable<Platform> {
     fn drop(&mut self) {
-        let mut pollables = self.registry.pollables.lock();
-        let registered = pollables.get_mut(&self.handle).unwrap();
-        registered.temporary_users -= 1;
-        if registered.temporary_users == 0 {
-            pollables.remove(&self.handle);
+        let mut state = self.registry.state.lock();
+        let (_, users) = state.fds.get_mut(&self.handle).unwrap();
+        *users -= 1;
+        if *users == 0 {
+            state.fds.remove(&self.handle);
         }
     }
 }
@@ -820,7 +812,12 @@ impl<Platform: RawSyncPrimitivesProvider> Drop for FdPollable<Platform> {
 impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     pub(crate) fn new() -> Self {
         Self {
-            pollables: Mutex::new(HashMap::new()),
+            state: Mutex::new(Pollables {
+                typed: HashMap::new(),
+                fds: HashMap::new(),
+                sequence: 0,
+                recent: [None; READINESS_HISTORY],
+            }),
         }
     }
 
@@ -828,19 +825,14 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
     where
         Platform: TimeProvider,
     {
-        let mut pollables = self.pollables.lock();
-        let registered = pollables
-            .entry(handle)
-            .or_insert_with(|| RegisteredPollable {
-                pollee: Weak::new(),
-                temporary_users: 0,
-            });
-        let pollee = registered.pollee.upgrade().unwrap_or_else(|| {
+        let mut state = self.state.lock();
+        let (registered, users) = state.fds.entry(handle).or_default();
+        let pollee = registered.upgrade().unwrap_or_else(|| {
             let pollee = Arc::new(Pollee::new());
-            registered.pollee = Arc::downgrade(&pollee);
+            *registered = Arc::downgrade(&pollee);
             pollee
         });
-        registered.temporary_users += 1;
+        *users += 1;
         FdPollable {
             registry: self.clone(),
             handle,
@@ -850,23 +842,40 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
 
     pub(crate) fn register_pollable(&self, handle: ObjectHandle, pollee: &Arc<Pollee<Platform>>) {
         // A borrowed view's last Arc can disappear just before its destructor unregisters.
-        self.pollables.lock().insert(
-            handle,
-            RegisteredPollable {
-                pollee: Arc::downgrade(pollee),
-                temporary_users: 0,
-            },
-        );
+        self.state
+            .lock()
+            .typed
+            .insert(handle, Arc::downgrade(pollee));
     }
 
     pub(crate) fn unregister_pollable(&self, handle: ObjectHandle, pollee: &Arc<Pollee<Platform>>) {
-        let mut pollables = self.pollables.lock();
-        if pollables.get(&handle).is_some_and(|current| {
-            current.temporary_users == 0
-                && core::ptr::eq(current.pollee.as_ptr(), Arc::as_ptr(pollee))
-        }) {
-            pollables.remove(&handle);
+        let mut state = self.state.lock();
+        if state
+            .typed
+            .get(&handle)
+            .is_some_and(|current| core::ptr::eq(current.as_ptr(), Arc::as_ptr(pollee)))
+        {
+            state.typed.remove(&handle);
         }
+    }
+
+    pub(crate) fn readiness_sequence(&self) -> usize {
+        self.state.lock().sequence
+    }
+
+    // Bounded notification history bridges the fd snapshot and observer attachment without an
+    // extra RPC; overflow conservatively reports a notification.
+    pub(crate) fn notified_since(
+        &self,
+        sequence: usize,
+        watched: impl Fn(ObjectHandle) -> bool,
+    ) -> bool {
+        let state = self.state.lock();
+        let count = state.sequence.wrapping_sub(sequence);
+        count > READINESS_HISTORY
+            || (0..count).any(|i| {
+                state.recent[sequence.wrapping_add(i) % READINESS_HISTORY].is_none_or(&watched)
+            })
     }
 
     pub(crate) fn notify_readiness(&self, handle: ObjectHandle, readiness: ReadinessFlags)
@@ -874,17 +883,22 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
         Platform: TimeProvider,
     {
         let events = readiness_events(readiness);
-        let pollee = {
-            let mut pollables = self.pollables.lock();
-            let pollee = pollables
-                .get(&handle)
-                .and_then(|entry| entry.pollee.upgrade());
-            if pollee.is_none() {
-                pollables.remove(&handle);
+        let pollees = {
+            let mut state = self.state.lock();
+            state.record(Some(handle));
+            let typed = state.typed.get(&handle).and_then(Weak::upgrade);
+            if typed.is_none() {
+                state.typed.remove(&handle);
             }
-            pollee
+            [
+                typed,
+                state
+                    .fds
+                    .get(&handle)
+                    .and_then(|(pollee, _)| pollee.upgrade()),
+            ]
         };
-        if let Some(pollee) = pollee {
+        for pollee in pollees.into_iter().flatten() {
             if events.is_empty() {
                 pollee.wake_observers();
             } else {
@@ -898,15 +912,14 @@ impl<Platform: RawSyncPrimitivesProvider> BrokerPollableRegistry<Platform> {
         Platform: TimeProvider,
     {
         let pollables = {
-            let mut pollables = Vec::new();
-            self.pollables.lock().retain(|_, registered| {
-                let Some(pollee) = registered.pollee.upgrade() else {
-                    return false;
-                };
-                pollables.push(pollee);
-                true
-            });
-            pollables
+            let mut state = self.state.lock();
+            state.record(None);
+            state
+                .typed
+                .values()
+                .chain(state.fds.values().map(|(pollee, _)| pollee))
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
         };
         for pollee in pollables {
             pollee.notify_observers(events);
@@ -1577,55 +1590,6 @@ where
         self.request(BrokerLocal::read_clocks)
     }
 
-    fn create_readiness_queue(&self) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(BrokerLocal::create_readiness_queue)
-    }
-
-    fn add_readiness_queue_entry(
-        &self,
-        queue: ObjectHandle,
-        target: ObjectHandle,
-        key: u64,
-        interest: ReadinessQueueInterest,
-    ) -> core::result::Result<core::result::Result<(), ReadinessQueueError>, BrokerControlError>
-    {
-        self.request(|local| local.add_readiness_queue_entry(queue, target, key, interest))
-    }
-
-    fn modify_readiness_queue_entry(
-        &self,
-        queue: ObjectHandle,
-        target: ObjectHandle,
-        key: u64,
-        interest: ReadinessQueueInterest,
-    ) -> core::result::Result<core::result::Result<(), ReadinessQueueError>, BrokerControlError>
-    {
-        self.request(|local| local.modify_readiness_queue_entry(queue, target, key, interest))
-    }
-
-    fn remove_readiness_queue_entry(
-        &self,
-        queue: ObjectHandle,
-        target: ObjectHandle,
-        key: u64,
-    ) -> core::result::Result<core::result::Result<(), ReadinessQueueError>, BrokerControlError>
-    {
-        self.request(|local| local.remove_readiness_queue_entry(queue, target, key))
-    }
-
-    fn take_ready(
-        &self,
-        queue: ObjectHandle,
-        events: &mut [ReadyEvent],
-    ) -> core::result::Result<usize, BrokerControlError> {
-        assert!(
-            (1..=MAX_READINESS_QUEUE_EVENTS as usize).contains(&events.len()),
-            "a take must request between one and MAX_READINESS_QUEUE_EVENTS events"
-        );
-        let lease = self.acquire_shared_buffer(events.len() * READY_EVENT_SIZE as usize)?;
-        self.request(|local| local.take_ready(queue, lease.sequence(), events))
-    }
-
     fn open_file(
         &self,
         dir: PathAnchor,
@@ -2062,6 +2026,32 @@ where
         self.request(|local| local.fd_request(request))
     }
 
+    fn poll_fds(
+        &self,
+        pending_child: Option<ProcessId>,
+        nfds: u32,
+        bitmap: &[u8],
+        distinct: usize,
+        events: &mut Vec<FdPollEvent>,
+    ) -> Result<(), BrokerControlError> {
+        let lease =
+            self.acquire_shared_buffer(bitmap.len().max(FdPollEvent::capacity(distinct)))?;
+        self.request(|local| local.poll_fds(pending_child, nfds, lease.sequence(), bitmap, events))
+    }
+
+    fn fd_epoll_take(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        events: &mut [ReadyEvent],
+    ) -> Result<(ObjectHandle, usize), BrokerControlError> {
+        let lease = self.acquire_shared_buffer(events.len() * READY_EVENT_SIZE as usize)?;
+        self.request(|local| {
+            local.fd_epoll_take(pending_child, queue, expected, lease.sequence(), events)
+        })
+    }
+
     fn fd_directory(
         &self,
         pending_child: Option<ProcessId>,
@@ -2302,6 +2292,42 @@ mod tests {
             read(GuestFd(2), 8),
             Err(FdIoError::Wait(WaitError::TimedOut))
         ));
+    }
+
+    #[test]
+    fn fd_wait_recovers_notifications_delivered_before_attaching() {
+        use crate::event::wait::{WaitError, WaitState};
+        use crate::guest_fd::FdIoError;
+
+        let platform = MockPlatform::new();
+        let litebox = crate::LiteBox::new(platform);
+        let registry = litebox.broker_pollable_registry();
+        let state = WaitState::new(platform);
+        let cx = state.context();
+        let mut wait = litebox.fd_readiness_wait(&cx);
+        let sequence = wait.begin_scan();
+        let first = ObjectHandle(7);
+        let second = ObjectHandle(8);
+        registry.notify_readiness(second, ReadinessFlags::READ);
+        assert!(matches!(
+            wait.wait(
+                &cx.with_timeout(Duration::from_millis(10)),
+                sequence,
+                [(first, Events::IN)]
+            ),
+            Err(FdIoError::Wait(WaitError::TimedOut))
+        ));
+
+        let sequence = wait.begin_scan();
+        registry.notify_readiness(second, ReadinessFlags::READ);
+        assert!(
+            wait.wait(
+                &cx.with_timeout(Duration::from_secs(1)),
+                sequence,
+                [(second, Events::IN)]
+            )
+            .is_ok()
+        );
     }
 
     #[test]

@@ -3,12 +3,12 @@
 
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::FdResponse;
-use litebox_broker_protocol::message::{
-    BrokerOperation, BrokerResult, ReadinessQueueRequest, ReadinessQueueResponse,
-};
+use litebox_broker_protocol::fd::{EpollControl, FdCreate, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
+use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::{
-    CreateReadinessQueueResponse, MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE, TakeReadyResponse,
+    MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE, ReadinessQueueError, ReadinessQueueInterest,
+    ReadyEvent,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 
@@ -21,61 +21,59 @@ use crate::{RequestFailure, handle_request};
 
 #[test]
 fn association_shared_buffer_sequences_stage_ready_events() {
-    use litebox_broker_protocol::readiness::ReadinessFlags;
-    use litebox_broker_protocol::readiness_queue::{
-        AddReadinessQueueEntryRequest, ReadinessQueueError, ReadinessQueueInterest, ReadyEvent,
-        TakeReadyRequest,
-    };
-
     let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
     let shared_buffers = test_shared_buffers();
-    let response = handle_test_request(
+    let fd_op = |operation| {
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation,
+        })
+    };
+    let BrokerResult::Fd(FdResponse::Installed { first: queue, .. }) = handle_test_request(
         &process,
-        BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
-    );
-    let BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(
-        CreateReadinessQueueResponse { handle: queue },
-    )) = response
+        fd_op(FdOperation::Create {
+            object: FdCreate::Epoll,
+            cloexec: false,
+        }),
+    ) else {
+        panic!("expected epoll fd");
+    };
+    let BrokerResult::Fd(FdResponse::Installed { first: event, .. }) =
+        handle_test_request(&process, create_eventfd_operation(1))
     else {
-        panic!("unexpected create response: {response:?}");
+        panic!("expected eventfd");
     };
-    let response = handle_test_request(&process, create_eventfd_operation(1));
-    let BrokerResult::Fd(FdResponse::Installed { first: event, .. }) = response else {
-        panic!("unexpected create response: {response:?}");
-    };
-    let add = BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Add(
-        AddReadinessQueueEntryRequest {
-            queue,
-            target: event.handle,
-            key: 0,
-            interest: ReadinessQueueInterest {
-                readiness: ReadinessFlags::READ,
-                token: 0x1122_3344_5566_7788,
-                ..ReadinessQueueInterest::default()
-            },
-        },
-    ));
+    let add = fd_op(FdOperation::EpollCtl {
+        queue: queue.number,
+        target: event.number,
+        control: EpollControl::Add(ReadinessQueueInterest {
+            readiness: ReadinessFlags::READ,
+            token: 0x1122_3344_5566_7788,
+            ..ReadinessQueueInterest::default()
+        }),
+    });
     assert_eq!(
         handle_test_request(&process, add.clone()),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Add)
+        BrokerResult::Fd(FdResponse::Done)
     );
     assert_eq!(
         handle_test_request(&process, add),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Failed(
+        BrokerResult::Fd(FdResponse::EpollCtlFailed(
             ReadinessQueueError::AlreadyRegistered
         ))
     );
 
-    let take = |buffer| {
+    let take = |buffer, expected| {
         handle_request(
             &process,
-            BrokerOperation::ReadinessQueue(ReadinessQueueRequest::TakeReady(TakeReadyRequest {
-                queue,
+            fd_op(FdOperation::EpollTake {
+                queue: queue.number,
+                expected,
                 buffer,
-            })),
+            }),
             &shared_buffers,
             &test_readiness_sink(),
         )
@@ -86,11 +84,17 @@ fn association_shared_buffer_sequences_stage_ready_events() {
             &[0xa5; 2 * READY_EVENT_SIZE as usize],
         )
         .unwrap();
+    let buffer = single_slot_sequence(3, 2 * READY_EVENT_SIZE);
     assert_eq!(
-        take(single_slot_sequence(3, 2 * READY_EVENT_SIZE)),
-        Ok(BrokerResult::ReadinessQueue(
-            ReadinessQueueResponse::TakeReady(TakeReadyResponse { count: 1 })
-        ))
+        take(buffer, Some(event.handle)),
+        Err(RequestFailure::Respond(ErrorCode::UnknownObject))
+    );
+    assert_eq!(
+        take(buffer, Some(queue.handle)),
+        Ok(BrokerResult::Fd(FdResponse::EpollReady {
+            object: queue.handle,
+            count: 1
+        }))
     );
     let mut output = [0u8; 2 * READY_EVENT_SIZE as usize];
     shared_buffers
@@ -113,11 +117,11 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         (MAX_READINESS_QUEUE_EVENTS + 1) * READY_EVENT_SIZE,
     ] {
         assert_eq!(
-            take(single_slot_sequence(3, length)),
+            take(single_slot_sequence(3, length), None),
             Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
         );
     }
 
-    process.close_object_reference(queue).unwrap();
+    process.close_fd(queue.number).unwrap();
     process.close_fd(event.number).unwrap();
 }

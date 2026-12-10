@@ -7373,10 +7373,8 @@ mod tests {
             })
         );
 
-        assert_eq!(
-            root.fd_poll(pidfd.number),
-            Ok(FdResponse::Readiness(ReadinessFlags::default()))
-        );
+        let poll = || root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].readiness;
+        assert_eq!(poll(), ReadinessFlags::default());
         run_to_exit(&child, EXITED);
         assert_eq!(other.check_readiness(duplicate), Ok(HANDLE_EXITED));
         assert_eq!(
@@ -7388,10 +7386,7 @@ mod tests {
         );
         root.collect_child_exit(ChildSelector::Process(child.id()))
             .unwrap();
-        assert_eq!(
-            root.fd_poll(pidfd.number),
-            Ok(FdResponse::Readiness(HANDLE_RELEASED))
-        );
+        assert_eq!(poll(), HANDLE_RELEASED);
         for sink in [&root_sink, &other_sink] {
             assert_eq!(published(sink), [HANDLE_EXITED, HANDLE_RELEASED]);
         }
@@ -7461,8 +7456,8 @@ mod tests {
 
         run_to_exit(&first, EXITED);
         assert_eq!(
-            root.fd_poll(pidfd.number),
-            Ok(FdResponse::Readiness(ReadinessFlags::default()))
+            root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].readiness,
+            ReadinessFlags::default()
         );
         run_to_exit(&other, EXITED);
         assert_eq!(published(&sink), [HANDLE_EXITED]);

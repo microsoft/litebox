@@ -422,14 +422,25 @@ fn run_fake_runner(args: &[OsString]) {
 
     let fd = create_eventfd(&local, 0);
     let poll = || {
+        use litebox_broker_protocol::fd::FdPollEvent;
+        let mut bitmap = vec![0; (fd.number.0 as usize / 8) + 1];
+        bitmap[fd.number.0 as usize / 8] = 1 << (fd.number.0 % 8);
+        let buffer = SharedBufferSequence::new(
+            &[SharedBufferSlotIndex(0)],
+            FdPollEvent::SIZE.max(bitmap.len()).try_into().unwrap(),
+        )
+        .unwrap();
+        let mut events = Vec::new();
         local
-            .fd_request(FdRequest {
-                pending_child: None,
-                operation: FdOperation::Poll(fd.number),
-            })
-            .unwrap()
+            .poll_fds(None, 1, buffer, &bitmap, &mut events)
+            .unwrap();
+        let [event] = events.as_slice() else {
+            panic!("expected one poll record");
+        };
+        assert_eq!((event.fd, event.object), (fd.number, fd.handle));
+        event.readiness
     };
-    assert_eq!(poll(), FdResponse::Readiness(ReadinessFlags::WRITE));
+    assert_eq!(poll(), ReadinessFlags::WRITE);
     let buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], 8).unwrap();
     assert_eq!(
         local
@@ -447,10 +458,7 @@ fn run_fake_runner(args: &[OsString]) {
             .unwrap(),
         FdResponse::Io(8)
     );
-    assert_eq!(
-        poll(),
-        FdResponse::Readiness(ReadinessFlags::READ | ReadinessFlags::WRITE)
-    );
+    assert_eq!(poll(), ReadinessFlags::READ | ReadinessFlags::WRITE);
 
     let FdResponse::Installed {
         first: reader,

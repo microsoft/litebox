@@ -1,22 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FdCreate, FdFileOperation, FdKind, FdOperation, FdPeer,
-    FdRequest, FdResponse, GuestFd, VsockOperation,
+    FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
+    FdOperation, FdPeer, FdPollEvent, FdRequest, FdResponse, GuestFd, VsockOperation,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
 };
+use litebox_broker_protocol::readiness_queue::{MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE};
 use litebox_broker_protocol::socket::{MAX_SOCKET_TRANSFER_SIZE, SocketType};
 use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
+use litebox_platform::buffer::WriteBuffer as _;
 
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
-    ReadinessQueueRequest, ReadinessQueueResponse, ReadinessSink, RequestResult, SharedBufferPool,
-    SharedBufferSequence, SharedMemory, SocketRequest, SocketResponse, UnixSocketRequest,
-    UnixSocketResponse, handle_request, handle_unix_socket_request, write_shared_buffer,
+    ReadinessSink, RequestResult, SharedBufferPool, SharedBufferSequence, SharedMemory,
+    SocketRequest, SocketResponse, UnixSocketRequest, UnixSocketResponse, handle_request,
+    handle_unix_socket_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -124,7 +127,71 @@ pub(super) fn handle<Memory: SharedMemory>(
             }
             FdOperation::TimerGet(fd) => target.fd_timer(fd, None)?,
             FdOperation::TimerSet { fd, setting } => target.fd_timer(fd, Some(setting))?,
-            FdOperation::Poll(fd) => target.fd_poll(fd)?,
+            FdOperation::Poll {
+                nfds,
+                bitmap_len,
+                buffer,
+            } => {
+                let bitmap_len = bitmap_len as usize;
+                if bitmap_len > FD_POLL_BITMAP_SIZE || bitmap_len > buffer.length() as usize {
+                    return Err(super::RequestFailure::Abort(
+                        super::ErrorCode::MalformedRequest,
+                    ));
+                }
+                let input = super::shared_buffer(buffers, buffer, FD_LIST_BUFFER_SIZE)?;
+                let mut bitmap = super::allocate_zeroed(bitmap_len)?;
+                input
+                    .copy_to_slice_at(0, &mut bitmap)
+                    .map_err(|_| BrokerError::Internal)?;
+                let events = target.fd_poll(nfds, &bitmap)?;
+                let length = events.len() * FdPollEvent::SIZE;
+                if length > buffer.length() as usize {
+                    return Err(BrokerError::InvalidArgument.into());
+                }
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(length)
+                    .map_err(|_| BrokerError::OutOfMemory)?;
+                for event in &events {
+                    bytes.extend_from_slice(&event.encode());
+                }
+                write_shared_buffer(buffers, buffer, &bytes, FD_LIST_BUFFER_SIZE)?;
+                FdResponse::Polled(u32::try_from(events.len()).expect("bounded fd table"))
+            }
+            FdOperation::EpollCtl {
+                queue,
+                target: fd,
+                control,
+            } => target.fd_epoll_ctl(queue, fd, control)?,
+            FdOperation::EpollTake {
+                queue,
+                expected,
+                buffer,
+            } => {
+                const MAX_LENGTH: u32 = MAX_READINESS_QUEUE_EVENTS * READY_EVENT_SIZE;
+                let length = buffer.length();
+                if length == 0 || length % READY_EVENT_SIZE != 0 {
+                    return Err(super::RequestFailure::Abort(
+                        super::ErrorCode::MalformedRequest,
+                    ));
+                }
+                super::validate_shared_buffer(buffer, MAX_LENGTH)?;
+                // Allocate before taking events, since a failure afterwards would lose them.
+                let mut encoded = Vec::new();
+                encoded
+                    .try_reserve_exact(length as usize)
+                    .map_err(|_| BrokerError::OutOfMemory)?;
+                let (object, events) =
+                    target.fd_epoll_take(queue, expected, (length / READY_EVENT_SIZE) as usize)?;
+                for event in &events {
+                    encoded.extend_from_slice(&event.encode());
+                }
+                write_shared_buffer(buffers, buffer, &encoded, MAX_LENGTH)?;
+                FdResponse::EpollReady {
+                    object,
+                    count: u32::try_from(events.len()).expect("bounded epoll events"),
+                }
+            }
             FdOperation::File {
                 fd,
                 operation: FdFileOperation::MapShared { end, write },
@@ -341,10 +408,18 @@ fn create<Memory: SharedMemory>(
                 peer: None,
             });
         }
-        FdCreate::Epoll => (
-            BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
-            FdKind::Epoll,
-        ),
+        FdCreate::Epoll => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = litebox_broker_core::readiness_queue::create(process, readiness)?;
+            let ([first], revision) =
+                pending.install(process, target, [(handle, FdKind::Epoll)], readiness)?;
+            return Ok(FdResponse::Installed {
+                revision,
+                first,
+                second: None,
+                peer: None,
+            });
+        }
         FdCreate::Pidfd(request) => {
             return Ok(target.create_pidfd(process, request, cloexec, readiness)?);
         }
@@ -403,9 +478,6 @@ fn create<Memory: SharedMemory>(
                 let _ = process.close_object_reference(response.handle);
             }
             (response.handle, peer?)
-        }
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(response)) => {
-            (response.handle, None)
         }
         BrokerResult::File(FileResponse::Failed(error)) => {
             return Ok(FdResponse::FileFailed(error));

@@ -20,7 +20,7 @@ use litebox::{
 use litebox_broker_protocol::ProcessGroupId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse,
     FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
@@ -28,11 +28,12 @@ use litebox_broker_protocol::fs::{
     FileNodeInfo, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags,
     FileTimeUpdate, FileTimestamp, FileType, FileUser, MountOperation, SetFileTimes,
 };
+use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
     ChangeTiming, TerminalOperation, TerminalResponse, TerminalSettings,
 };
 use litebox_common_linux::{
-    AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, FcntlArg,
+    AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, EpollOp, FcntlArg,
     FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, OFlags, PAGE_SIZE,
     Statx, StatxMask, TimeParam, errno::Errno,
 };
@@ -40,7 +41,6 @@ use litebox_platform::buffer::{Buffer as _, ReadBuffer, WriteBuffer};
 use litebox_platform::time::{Instant as _, TimeProvider};
 
 use super::{
-    epoll::EpollFd,
     fd_cache::{Fd, fd_errno},
     inet::InetSocketFd,
     process::RestartBlock,
@@ -212,7 +212,6 @@ pub(crate) use super::fd_cache::FilesState;
 /// A raw fd resolved once into a typed client of a broker object.
 pub(crate) enum AnyTypedFd<Platform: ShimPlatform> {
     Inet(Arc<InetSocketFd<Platform>>),
-    Epoll(Arc<EpollFd<Platform>>),
     Unix(Arc<UnixSocketFd<Platform>>),
 }
 
@@ -220,7 +219,6 @@ impl<Platform: ShimPlatform> Clone for AnyTypedFd<Platform> {
     fn clone(&self) -> Self {
         match self {
             Self::Inet(fd) => Self::Inet(fd.clone()),
-            Self::Epoll(fd) => Self::Epoll(fd.clone()),
             Self::Unix(fd) => Self::Unix(fd.clone()),
         }
     }
@@ -231,7 +229,6 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
     pub(crate) fn subsystem_name(&self) -> &'static str {
         match self {
             Self::Inet(_) => "inet",
-            Self::Epoll(_) => "epoll",
             Self::Unix(_) => "unix",
         }
     }
@@ -240,12 +237,10 @@ impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
     pub(crate) fn dispatch<R>(
         &self,
         inet: impl FnOnce(&InetSocketFd<Platform>) -> R,
-        epoll: impl FnOnce(&EpollFd<Platform>) -> R,
         unix: impl FnOnce(&UnixSocketFd<Platform>) -> R,
     ) -> R {
         match self {
             Self::Inet(fd) => inet(fd),
-            Self::Epoll(fd) => epoll(fd),
             Self::Unix(fd) => unix(fd),
         }
     }
@@ -968,6 +963,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match fd {
             Fd::Typed(fd) => self.do_read(fd, buf, offset),
             Fd::Broker(info) => {
+                if info.kind == FdKind::Epoll {
+                    return Err(Errno::EINVAL);
+                }
                 if info.kind != FdKind::File {
                     espipe_for_non_seekable_offset(offset)?;
                 }
@@ -1033,7 +1031,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     Ok(received.min(buf.len()))
                 })
             },
-            |_fd| Err(Errno::EINVAL),
             |fd| {
                 espipe_for_non_seekable_offset(offset)?;
                 self.global.with_unix_socket(fd, |socket| {
@@ -1074,6 +1071,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match fd {
             Fd::Typed(fd) => self.do_write(fd, buf, offset),
             Fd::Broker(info) => {
+                if info.kind == FdKind::Epoll {
+                    return Err(Errno::EINVAL);
+                }
                 // Timerfds reject writes without reading guest data or checking the offset.
                 if !matches!(info.kind, FdKind::Timer | FdKind::File) {
                     espipe_for_non_seekable_offset(offset)?;
@@ -1141,7 +1141,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     )
                 })
             },
-            |_fd| Err(Errno::EINVAL),
             |fd| {
                 espipe_for_non_seekable_offset(offset)?;
                 self.global.with_unix_socket(fd, |socket| {
@@ -1838,12 +1837,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
 impl<Platform: ShimPlatform> Task<Platform> {
     fn fd_stat(&self, fd: i32) -> Result<FileStatus, Errno> {
         let (file_type, mode, blksize) = match self.fd(fd)? {
+            Fd::Broker(info) if info.kind == FdKind::Epoll => {
+                (FileType::AnonymousInode, Mode::RUSR | Mode::WUSR, 4096)
+            }
             // XXX: Socket metadata is synthesized locally to avoid a broker round trip.
             Fd::Broker(info) if info.kind != FdKind::Vsock => {
                 return self.broker_stat(FileTarget::Fd(info.number));
-            }
-            Fd::Typed(AnyTypedFd::Epoll(_)) => {
-                (FileType::AnonymousInode, Mode::RUSR | Mode::WUSR, 4096)
             }
             Fd::Typed(_) | Fd::Broker(_) => {
                 (FileType::Socket, Mode::RWXU | Mode::RWXG | Mode::RWXO, 4096)
@@ -2119,10 +2118,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     },
                     |fd| {
                         self.global
-                            .with_epoll(fd, super::epoll::EpollFile::get_status_flags)
-                    },
-                    |fd| {
-                        self.global
                             .with_unix_socket(fd, super::unix::UnixSocket::get_status_flags)
                     },
                 )?
@@ -2137,13 +2132,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         self.global.with_inet_socket(fd, |socket| {
                             socket.set_status_flags(setfl_mask, flags)
                         })
-                    },
-                    |fd| {
-                        if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
-                            log_unsupported!("unsupported flags");
-                        }
-                        self.global
-                            .with_epoll(fd, |file| file.set_status_flags(setfl_mask, flags))
                     },
                     |fd| {
                         if flags.intersects(OFlags::DIRECT | OFlags::NOATIME) {
@@ -2508,10 +2496,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         })
                     },
                     |fd| {
-                        self.global
-                            .with_epoll(fd, |file| file.set_status_flags(OFlags::NONBLOCK, flags))
-                    },
-                    |fd| {
                         self.global.with_unix_socket(fd, |socket| {
                             socket.set_status_flags(OFlags::NONBLOCK, flags)
                         })
@@ -2599,7 +2583,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_epoll_ctl(
         &self,
         epfd: i32,
-        op: litebox_common_linux::EpollOp,
+        op: EpollOp,
         fd: i32,
         event: UserPtr<litebox_common_linux::EpollEvent>,
     ) -> Result<(), Errno> {
@@ -2613,20 +2597,32 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
 
-        let (epoll, file_descriptor) = {
-            let files = self.files.borrow();
-            let Some(AnyTypedFd::Epoll(epoll)) = files.fd(epfd)?.into_typed() else {
-                return Err(Errno::EBADF);
-            };
-            (epoll, super::epoll::EpollDescriptor::try_from(&files, fd)?)
+        let interest = |op| {
+            let event = event.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
+            super::epoll::readiness_interest(op, event)
         };
-
-        let event = if op == litebox_common_linux::EpollOp::EpollCtlDel {
-            None
-        } else {
-            Some(event.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?)
+        let control = match op {
+            EpollOp::EpollCtlAdd => EpollControl::Add(interest(op)?),
+            EpollOp::EpollCtlMod => EpollControl::Modify(interest(op)?),
+            EpollOp::EpollCtlDel => EpollControl::Delete,
         };
-        epoll.epoll_ctl(&self.global, op, fd, &file_descriptor, event)
+        match self.fd_request(FdOperation::EpollCtl {
+            queue: epfd,
+            target: fd,
+            control,
+        }) {
+            Ok(FdResponse::Done) => Ok(()),
+            Ok(FdResponse::EpollCtlFailed(ReadinessQueueError::AlreadyRegistered)) => {
+                Err(Errno::EEXIST)
+            }
+            Ok(FdResponse::EpollCtlFailed(ReadinessQueueError::NotRegistered)) => {
+                Err(Errno::ENOENT)
+            }
+            Ok(_) => Err(Errno::EIO),
+            Err(Errno::EOPNOTSUPP | Errno::EACCES) => Err(Errno::EPERM),
+            Err(Errno::ENOBUFS) => Err(Errno::ENOSPC),
+            Err(error) => Err(error),
+        }
     }
 
     /// Handle syscall `epoll_pwait`
@@ -2670,13 +2666,29 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             None
         };
-        let Some(AnyTypedFd::Epoll(epoll)) = self.files.borrow().fd(epfd)?.into_typed() else {
-            return Err(Errno::EBADF);
-        };
-        let epoll_events = epoll.wait(&self.wait_cx().with_timeout(timeout), maxevents)?;
-        if !epoll_events.is_empty() {
+        let epoll_events = self
+            .global
+            .litebox
+            .fd_epoll_wait(
+                self.pending_fd_child(),
+                epfd,
+                &self.wait_cx().with_timeout(timeout),
+                maxevents,
+            )
+            .map_err(|error| match error {
+                FdIoError::Wait(WaitError::Interrupted) => Errno::EINTR,
+                error => fd_io_errno(error),
+            })?;
+        for (index, event) in epoll_events.iter().enumerate() {
+            let index = isize::try_from(index).expect("bounded epoll event count");
             events
-                .copy_from_slice::<Platform>(0, &epoll_events)
+                .write_at_offset::<Platform>(
+                    index,
+                    litebox_common_linux::EpollEvent::new(
+                        litebox::guest_fd::readiness_events(event.readiness).bits(),
+                        event.token,
+                    ),
+                )
                 .ok_or(Errno::EFAULT)?;
         }
         Ok(epoll_events.len())
@@ -2752,37 +2764,31 @@ impl<Platform: ShimPlatform> Task<Platform> {
         nfds: usize,
         deadline: Option<<Platform as TimeProvider>::Instant>,
     ) -> Result<usize, Errno> {
-        // XXX: Linux rejects nfds above the soft RLIMIT_NOFILE, but that lives in the broker and
-        // reading it would cost a broker call on every poll.
         if nfds > crate::syscalls::process::RLIMIT_NOFILE_MAX {
             return Err(Errno::EINVAL);
         }
         let nfds_signed = isize::try_from(nfds).map_err(|_| Errno::EINVAL)?;
-        let mut set = super::epoll::PollSet::with_capacity(nfds).ok_or(Errno::ENOMEM)?;
+        let mut set = super::epoll::PollSet::with_capacity(nfds)?;
         for i in 0..nfds_signed {
             let fd = fds.read_at_offset::<Platform>(i).ok_or(Errno::EFAULT)?;
 
             let events = litebox::event::Events::from_bits_truncate(
                 fd.events.reinterpret_as_unsigned().into(),
             );
-            set.add_fd(GuestFd::try_from(fd.fd).ok(), events);
+            set.add_fd(GuestFd::try_from(fd.fd).ok(), events)?;
         }
-        let files = self.files.borrow().clone();
-
-        let result = match set.wait(&self.wait_cx().with_deadline(deadline), &files, self) {
-            Ok(()) => Ok(()),
-            Err(WaitError::Interrupted) => Err(Errno::ERESTARTNOHAND),
-            Err(WaitError::TimedOut) => {
-                // A timeout occurred. Scan one last time.
-                set.scan(&files, self);
-                Ok(())
-            }
-        };
+        let nfds = u32::try_from(nfds).expect("bounded poll count");
+        let result = set.wait(&self.wait_cx().with_deadline(deadline), self, nfds);
+        if let Err(error) = result
+            && error != Errno::ERESTARTNOHAND
+        {
+            return Err(error);
+        }
 
         // Like Linux, write just the revents back, even when interrupted.
         let fds_base_addr = fds.as_usize();
         let mut ready_count = 0;
-        for (i, revents) in set.revents().enumerate() {
+        for (i, (_, revents)) in set.revents().enumerate() {
             // TODO: This is not great from a provenance perspective. Consider
             // adding cast+add methods to UserPtr/UserPtrMut.
             let fd_addr = fds_base_addr + i * core::mem::size_of::<litebox_common_linux::Pollfd>();
@@ -2834,12 +2840,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         exceptfds: Option<&mut bitvec::vec::BitVec>,
         deadline: Option<<Platform as TimeProvider>::Instant>,
     ) -> Result<usize, Errno> {
-        // XXX: semantic issue likely should be fixed here to make sure EBADF is triggered early
-        // enough if needed. Previously, `file_table_len` used to be
-        // `self.files.borrow().file_descriptors.read().len()` before `file_descriptors` was
-        // removed to clean up the table handling.
-        let file_table_len = usize::MAX;
-        let mut set = super::epoll::PollSet::with_capacity(nfds as usize).ok_or(Errno::ENOMEM)?;
+        let mut set = super::epoll::PollSet::with_capacity(0)?;
         for i in 0..nfds {
             let mut events = litebox::event::Events::empty();
             if readfds.as_ref().is_some_and(|set| set[i as usize]) {
@@ -2852,30 +2853,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 events |= litebox::event::Events::PRI;
             }
             if !events.is_empty() {
-                if i as usize >= file_table_len {
-                    return Err(Errno::EBADF);
-                }
-                set.add_fd(Some(GuestFd(i)), events);
+                set.add_fd(Some(GuestFd(i)), events)?;
             }
         }
-
-        let files = self.files.borrow().clone();
-        match set.wait(&self.wait_cx().with_deadline(deadline), &files, self) {
-            Ok(()) => {}
-            // Like Linux, the call is reissued unless a handler runs.
-            Err(WaitError::Interrupted) => return Err(Errno::ERESTARTNOHAND),
-            Err(WaitError::TimedOut) => {
-                // A timeout occurred. Scan one last time.
-                set.scan(&files, self);
-            }
-        }
+        // Linux does not check select's nfds against RLIMIT_NOFILE, so pass the requested fd
+        // count instead. XXX: Unlike Linux, selecting more fds than the soft limit (possible
+        // after lowering it) still fails with EINVAL.
+        let requested = u32::try_from(set.revents().count()).expect("bounded select count");
+        set.wait(&self.wait_cx().with_deadline(deadline), self, requested)?;
 
         let mut ready_count = 0;
         let mut process_fdset =
             |fds: Option<&mut bitvec::vec::BitVec>, target_events: Events| -> Result<(), Errno> {
                 if let Some(fds) = fds {
                     fds.fill(false);
-                    for (fd, revents) in set.revents_with_fds() {
+                    for (fd, revents) in set.revents() {
                         if revents.contains(Events::NVAL) {
                             return Err(Errno::EBADF);
                         }

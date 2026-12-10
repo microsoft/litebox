@@ -27,10 +27,6 @@ use crate::process_group::{
     SetForegroundGroupRequest, SetProcessGroupRequest,
 };
 use crate::readiness::ReadinessFlags;
-use crate::readiness_queue::{
-    AddReadinessQueueEntryRequest, CreateReadinessQueueResponse, ModifyReadinessQueueEntryRequest,
-    ReadinessQueueError, RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
-};
 use crate::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
@@ -102,8 +98,6 @@ wire_enum! {
         Signal(SignalRequest),
         /// Unix socket request family.
         UnixSocket(UnixSocketRequest),
-        /// Readiness queue request family.
-        ReadinessQueue(ReadinessQueueRequest),
         /// Futex in shared memory request family.
         SharedFutex(SharedFutexRequest),
         /// Keyed shared segment request family.
@@ -123,6 +117,8 @@ impl BrokerOperation {
                     FdOperation::List(buffer)
                     | FdOperation::Exec(Some(buffer))
                     | FdOperation::Io { buffer, .. }
+                    | FdOperation::Poll { buffer, .. }
+                    | FdOperation::EpollTake { buffer, .. }
                     | FdOperation::Vsock {
                         operation: VsockOperation::Io { buffer, .. },
                         ..
@@ -195,11 +191,7 @@ impl BrokerOperation {
                 | UnixSocketRequest::Send(SendUnixSocketRequest { buffer, .. })
                 | UnixSocketRequest::Receive(ReceiveUnixSocketRequest { buffer, .. })
                 | UnixSocketRequest::GetName(GetUnixSocketNameRequest { buffer, .. }),
-            )
-            | Self::ReadinessQueue(ReadinessQueueRequest::TakeReady(TakeReadyRequest {
-                buffer,
-                ..
-            })) => Some(*buffer),
+            ) => Some(*buffer),
             Self::Thread(_)
             | Self::Fd(_)
             | Self::CloseObject(_)
@@ -257,12 +249,6 @@ impl BrokerOperation {
                 | UnixSocketRequest::Shutdown(_)
                 | UnixSocketRequest::SetOption(_)
                 | UnixSocketRequest::GetOption(_),
-            )
-            | Self::ReadinessQueue(
-                ReadinessQueueRequest::Create
-                | ReadinessQueueRequest::Add(_)
-                | ReadinessQueueRequest::Modify(_)
-                | ReadinessQueueRequest::Remove(_),
             ) => None,
         }
     }
@@ -308,23 +294,6 @@ wire_enum! {
         },
         /// Handshake failed with an ABI-neutral broker error.
         Error(ErrorCode),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned readiness queue request.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum ReadinessQueueRequest {
-        /// Create an empty readiness queue.
-        Create,
-        /// Add an entry watching another object.
-        Add(AddReadinessQueueEntryRequest),
-        /// Replace an entry's interest.
-        Modify(ModifyReadinessQueueEntryRequest),
-        /// Remove an entry.
-        Remove(RemoveReadinessQueueEntryRequest),
-        /// Take ready events without waiting.
-        TakeReady(TakeReadyRequest),
     }
 }
 
@@ -644,8 +613,6 @@ wire_enum! {
         Signal(SignalResponse),
         /// Unix socket response family.
         UnixSocket(UnixSocketResponse),
-        /// Readiness queue response family.
-        ReadinessQueue(ReadinessQueueResponse),
         /// Futex in shared memory response family.
         SharedFutex(SharedFutexResponse),
         /// Operation failed with an ABI-neutral broker error.
@@ -682,28 +649,6 @@ wire_enum! {
         Wake(FutexWakeResponse),
         /// Futex disarm operation response.
         Disarm(FutexDisarmResponse),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned readiness queue response.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum ReadinessQueueResponse {
-        /// Create operation response.
-        Create(CreateReadinessQueueResponse),
-        /// Add operation completed.
-        Add,
-        /// Modify operation completed.
-        Modify,
-        /// Remove operation completed.
-        Remove,
-        /// Take-ready operation response.
-        TakeReady(TakeReadyResponse),
-        /// The operation failed in a way the guest ABI reports.
-        ///
-        /// Waiting, resource, and request-validation failures use
-        /// [`BrokerResult::Error`] instead.
-        Failed(ReadinessQueueError),
     }
 }
 

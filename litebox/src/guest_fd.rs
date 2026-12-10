@@ -4,11 +4,16 @@
 //! I/O on descriptors without a typed shim view.
 
 use alloc::{sync::Arc, vec::Vec};
+use hashbrown::HashMap;
 use litebox_broker_protocol::{
     ObjectHandle, ProcessId,
     error::ErrorCode,
-    fd::{FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest, FdResponse, MAX_FD_IO_SIZE},
+    fd::{
+        FdInfo, FdIoTarget, FdKind, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd,
+        MAX_FD_IO_SIZE,
+    },
     fs::{FileError, MAX_FILE_TRANSFER_SIZE},
+    readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
     socket::{MAX_SOCKET_TRANSFER_SIZE, SocketError},
     terminal::{TerminalOperation, TerminalResponse},
 };
@@ -19,7 +24,7 @@ use litebox_platform::{
 
 use crate::{
     LiteBox,
-    broker::error::BrokerControlError,
+    broker::{BrokerPollableRegistry, FdPollable, error::BrokerControlError},
     event::{
         Events,
         polling::PolleeObserver,
@@ -28,7 +33,7 @@ use crate::{
     sync::RawSyncPrimitivesProvider,
 };
 
-pub use crate::broker::{FdPollable, readiness_events};
+pub use crate::broker::readiness_events;
 
 /// Failure of descriptor I/O or its interruptible wait.
 #[derive(Debug, thiserror::Error)]
@@ -45,10 +50,163 @@ pub enum FdIoError {
     Fault,
 }
 
+/// Watches the identities returned by fd operations, without subscribing at the broker.
+pub struct FdReadinessWait<P: RawSyncPrimitivesProvider + TimeProvider> {
+    registry: Arc<BrokerPollableRegistry<P>>,
+    observer: Arc<PolleeObserver<P>>,
+    watches: HashMap<ObjectHandle, FdWatch<P>>,
+}
+
+struct FdWatch<P: RawSyncPrimitivesProvider> {
+    pollable: FdPollable<P>,
+    mask: Events,
+    next_mask: Events,
+    changed: bool,
+}
+
+impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
+    /// Records the notification sequence before taking a broker readiness snapshot.
+    pub fn begin_scan(&self) -> usize {
+        self.observer.reset();
+        self.registry.readiness_sequence()
+    }
+
+    /// Keeps existing observers and arms new ones. A concurrent notification for a newly
+    /// watched identity requires a rescan even if it arrived before the observer was attached.
+    pub fn wait(
+        &mut self,
+        cx: &WaitContext<'_, P>,
+        sequence: usize,
+        interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
+    ) -> Result<(), FdIoError> {
+        if cx.deadline().is_some() && cx.remaining_timeout().is_none() {
+            return Err(WaitError::TimedOut.into());
+        }
+        for (object, mask) in interests {
+            let watch = if let Some(watch) = self.watches.get_mut(&object) {
+                watch
+            } else {
+                self.watches
+                    .try_reserve(1)
+                    .map_err(|_| ErrorCode::OutOfMemory)?;
+                self.watches.entry(object).or_insert_with(|| FdWatch {
+                    pollable: self.registry.temporary_pollable(object),
+                    mask: Events::empty(),
+                    next_mask: Events::empty(),
+                    changed: false,
+                })
+            };
+            watch.next_mask |= mask | Events::ALWAYS_POLLED;
+        }
+        let observer = Arc::downgrade(&self.observer);
+        let mut changed = false;
+        self.watches.retain(|_, watch| {
+            let mask = core::mem::replace(&mut watch.next_mask, Events::empty());
+            if mask.is_empty() {
+                watch
+                    .pollable
+                    .pollee()
+                    .unregister_observer(observer.clone());
+                return false;
+            }
+            watch.changed = !watch.mask.contains(mask);
+            changed |= watch.changed;
+            if mask != watch.mask {
+                watch
+                    .pollable
+                    .pollee()
+                    .register_observer(observer.clone(), mask);
+                watch.mask = mask;
+            }
+            true
+        });
+        let missed = changed
+            && self.registry.notified_since(sequence, |object| {
+                self.watches.get(&object).is_some_and(|watch| watch.changed)
+            });
+        cx.wait_until(|| missed || self.observer.is_ready())?;
+        Ok(())
+    }
+}
+
+impl<P: RawSyncPrimitivesProvider + TimeProvider> Drop for FdReadinessWait<P> {
+    fn drop(&mut self) {
+        let observer = Arc::downgrade(&self.observer);
+        for watch in self.watches.values() {
+            watch
+                .pollable
+                .pollee()
+                .unregister_observer(observer.clone());
+        }
+    }
+}
+
 impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
-    /// Attaches a local pollable for a descriptor that has no typed shim view.
-    #[must_use]
-    pub fn observe_fd(&self, object: ObjectHandle) -> FdPollable<P> {
+    /// Creates a local waiter for broker fd readiness notifications.
+    pub fn fd_readiness_wait(&self, cx: &WaitContext<'_, P>) -> FdReadinessWait<P> {
+        FdReadinessWait {
+            registry: self.broker_pollable_registry(),
+            observer: Arc::new(PolleeObserver::new(cx.waker().clone())),
+            watches: HashMap::new(),
+        }
+    }
+
+    /// Performs one poll/select scan, including the soft open-file limit check.
+    pub fn poll_fds(
+        &self,
+        pending_child: Option<ProcessId>,
+        nfds: u32,
+        bitmap: &[u8],
+        distinct: usize,
+        events: &mut Vec<FdPollEvent>,
+    ) -> Result<(), ErrorCode> {
+        Ok(self.broker_control().ok_or(ErrorCode::Internal)?.poll_fds(
+            pending_child,
+            nfds,
+            bitmap,
+            distinct,
+            events,
+        )?)
+    }
+
+    /// Takes ready epoll events, waiting locally between attempts on the original identity.
+    pub fn fd_epoll_wait(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        cx: &WaitContext<'_, P>,
+        max_events: usize,
+    ) -> Result<Vec<ReadyEvent>, FdIoError> {
+        let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        let capacity = max_events.min(MAX_READINESS_QUEUE_EVENTS as usize);
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(capacity)
+            .map_err(|_| ErrorCode::OutOfMemory)?;
+        events.resize(capacity, ReadyEvent::default());
+        let mut wait = self.fd_readiness_wait(cx);
+        let mut expected = None;
+        loop {
+            let sequence = wait.begin_scan();
+            let (object, count) = broker
+                .fd_epoll_take(pending_child, queue, expected, &mut events)
+                .map_err(ErrorCode::from)?;
+            if count != 0 {
+                events.truncate(count);
+                return Ok(events);
+            }
+            // XXX: Linux pins the epoll file across close/dup2 during a wait; we instead fail
+            // the retry if the fd now names a different queue.
+            expected = Some(object);
+            match wait.wait(cx, sequence, [(object, Events::IN)]) {
+                Ok(()) => {}
+                Err(FdIoError::Wait(WaitError::TimedOut)) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn observe_fd(&self, object: ObjectHandle) -> FdPollable<P> {
         self.broker_pollable_registry().temporary_pollable(object)
     }
 

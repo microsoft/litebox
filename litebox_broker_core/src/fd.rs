@@ -7,11 +7,13 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::fd::{
-    DupTarget, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdResponse, GuestFd, MAX_FD_ENTRIES,
-    MAX_FD_IO_SIZE, PidfdWaitTarget,
+    DupTarget, EpollControl, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdPollEvent, FdResponse,
+    GuestFd, MAX_FD_ENTRIES, MAX_FD_IO_SIZE, PidfdWaitTarget,
 };
 use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
+use litebox_broker_protocol::readiness::ReadinessFlags;
+use litebox_broker_protocol::readiness_queue::ReadyEvent;
 use litebox_broker_protocol::terminal::TerminalOperation;
 use litebox_broker_protocol::timer::TimerSetting;
 use litebox_broker_protocol::{ObjectHandle, ThreadId};
@@ -935,15 +937,100 @@ impl BrokerProcess {
         }
     }
 
-    /// Samples readiness for poll/select without subscribing to notifications.
-    pub fn fd_poll(&self, fd: GuestFd) -> Result<FdResponse> {
+    /// Resolves both descriptors before changing the broker-owned interest list.
+    pub fn fd_epoll_ctl(
+        &self,
+        queue: GuestFd,
+        target: GuestFd,
+        control: EpollControl,
+    ) -> Result<FdResponse> {
+        if queue == target {
+            return Err(BrokerError::InvalidArgument);
+        }
+        let (queue, file) = {
+            let table = self.files.0.lock();
+            let queue = self.open_fd_locked(&table, queue)?;
+            queue.require(ObjectRights::WRITE)?;
+            let queue = crate::readiness_queue::queue_from_object(&queue.object)?;
+            (queue, self.open_fd_locked(&table, target)?)
+        };
+        if file.require(ObjectRights::WAIT).is_err()
+            || matches!(*file.object.read(), ObjectEntry::ReadinessQueue(_))
+        {
+            return Err(BrokerError::UnsupportedOperation);
+        }
+        // XXX: Linux keys registrations by (fd, open file) and removes them when the
+        // last descriptor for that file closes. Keep the queue's existing weak entry lifetime.
+        let key = u64::from(target.0);
+        let result = match control {
+            EpollControl::Add(interest) => queue.add(self, &file.object, key, interest)?,
+            EpollControl::Modify(interest) => queue.modify(&file.object, key, interest),
+            EpollControl::Delete => queue.remove(&file.object, key),
+        };
+        Ok(result.map_or_else(FdResponse::EpollCtlFailed, |()| FdResponse::Done))
+    }
+
+    /// Takes ready events from the addressed queue, or returns its identity for a local wait.
+    pub fn fd_epoll_take(
+        &self,
+        fd: GuestFd,
+        expected: Option<ObjectHandle>,
+        count: usize,
+    ) -> Result<(ObjectHandle, Vec<ReadyEvent>)> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        if expected.is_some_and(|object| object != file.identity) {
+            return Err(BrokerError::UnknownObject);
+        }
+        file.require(ObjectRights::WAIT)?;
+        let queue = crate::readiness_queue::queue_from_object(&file.object)?;
+        Ok((file.identity, queue.take_ready(count)?))
+    }
+
+    /// Captures the requested installed descriptors and samples their readiness.
+    pub fn fd_poll(&self, nfds: u32, bitmap: &[u8]) -> Result<Vec<FdPollEvent>> {
+        if u64::from(nfds) > self.fd_limit()?
+            || bitmap
+                .iter()
+                .map(|byte| u64::from(byte.count_ones()))
+                .sum::<u64>()
+                > u64::from(nfds)
+        {
+            return Err(BrokerError::InvalidArgument);
+        }
+        let mut files = Vec::new();
+        if !bitmap.is_empty() {
+            let table = self.files.0.lock();
+            for slot in &table.slots {
+                let number = slot.number.0 as usize;
+                let Some(byte) = bitmap.get(number / 8) else {
+                    break;
+                };
+                if slot.file.is_some() && byte & (1 << (number % 8)) != 0 {
+                    files.try_reserve(1).map_err(|_| BrokerError::OutOfMemory)?;
+                    files.push((slot.number, self.open_fd_locked(&table, slot.number)?));
+                }
+            }
+        }
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(files.len())
+            .map_err(|_| BrokerError::OutOfMemory)?;
+        for (fd, file) in files {
+            events.push(FdPollEvent {
+                fd,
+                object: file.identity,
+                readiness: self.fd_readiness(&file).unwrap_or(ReadinessFlags::ERROR),
+            });
+        }
+        Ok(events)
+    }
+
+    fn fd_readiness(&self, file: &OpenFile) -> Result<ReadinessFlags> {
         let fs_file = match &*file.object.read() {
             ObjectEntry::File(fs_file) => Some(fs_file.clone()),
             _ => None,
         };
         if let Some(fs_file) = fs_file {
-            use litebox_broker_protocol::readiness::ReadinessFlags;
             let flags = match fs_file.status(self)? {
                 Ok(status) if status.file_type == FileType::RegularFile => {
                     ReadinessFlags::READ | ReadinessFlags::WRITE
@@ -951,11 +1038,11 @@ impl BrokerProcess {
                 Ok(_) => fs_file.readiness().unwrap_or(ReadinessFlags::WRITE),
                 Err(_) => ReadinessFlags::ERROR,
             };
-            return Ok(FdResponse::Readiness(flags));
+            return Ok(flags);
         }
         file.require(ObjectRights::WAIT)?;
         crate::socket::refresh_readiness(&file.object);
-        Ok(FdResponse::Readiness(object::readiness(&file.object)?))
+        object::readiness(&file.object)
     }
 
     /// Gets a timer schedule or replaces it and returns the previous one.
