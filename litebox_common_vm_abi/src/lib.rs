@@ -163,9 +163,9 @@
 //! - [`CallId::BrokerHandshake`] negotiates the association and activates the
 //!   control ring (`litebox_broker_transport::control_ring`) at the start of
 //!   [`StartupInfo::broker_control_ring`] and the shared buffers in
-//!   [`StartupInfo::broker_shared_memory`]. [`ABI_VERSION`] covers the ring
-//!   layout. A launched process's handshake also writes its startup data
-//!   into the shared buffers, which its reply locates.
+//!   [`StartupInfo::broker_shared_memory`]. A launched process's handshake
+//!   also writes its startup data into the shared buffers, which its reply
+//!   locates.
 //! - A process clone ([`CloneKind::Process`]) starts with its control ring
 //!   zeroed and fresh shared buffers. The kernel adopts it as the runner of a
 //!   child that its parent starts with an existing runner
@@ -214,9 +214,13 @@ pub mod program;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-/// Must change with any incompatible change to this crate or to the broker's
-/// control-ring layout.
-pub const ABI_VERSION: u32 = 1;
+/// Current kernel ABI version.
+///
+/// The ABI is currently unstable, so this stays at 0 and is not bumped on
+/// breaking changes (to this crate or to the broker's control-ring layout);
+/// the kernel and runner must be built from the same source revision. Bumping
+/// starts at 1 once the ABI is stabilized.
+pub const ABI_VERSION: u32 = 0;
 
 /// The section holding the runner's only `syscall` instruction.
 pub const GATE_SECTION: &str = ".kabi_gate";

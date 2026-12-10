@@ -1600,19 +1600,3 @@ impl ProcessLauncher for KernelProcessLauncher {
         Err(BrokerError::UnsupportedOperation)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::CONTROL_RING_LAYOUT;
-
-    #[test]
-    fn ring_layout_change_needs_an_abi_version_change() {
-        assert_eq!(
-            (
-                CONTROL_RING_LAYOUT.ready_token(),
-                litebox_common_vm_abi::ABI_VERSION
-            ),
-            (&b"litebox-control-ring-ready-v1"[..], 1)
-        );
-    }
-}
