@@ -7,36 +7,51 @@ repository = "https://github.com/microsoft/litebox"
 description = "A LiteBox shim that provides a Linux-compatible ABI"
 
 [dependencies]
-arrayvec = { version = "0.7.6", default-features = false }
+litebox_trampoline = { path = "../litebox_trampoline", version = "0.1.0" }
 bitvec = { version = "1.0.1", default-features = false, features = ["alloc"] }
 bitflags = "2.13.1"
 litebox = { path = "../litebox/", version = "0.1.0" }
+litebox_broker_protocol = { path = "../litebox_broker_protocol", version = "0.1.0" }
 litebox_common_linux = { path = "../litebox_common_linux/", version = "0.1.0" }
+litebox_platform = { path = "../litebox_platform", version = "0.1.0" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
 once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
 thiserror = { version = "2.0.6", default-features = false }
 syscalls = { version = "0.6", default-features = false }
-ringbuf = { version = "0.4.8", default-features = false, features = ["alloc"] }
-zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+zerocopy = { version = "0.8", default-features = false, features = ["alloc", "derive"] }
 litebox_syscall_rewriter = { version = "0.1.0", path = "../litebox_syscall_rewriter", default-features = false }
-object = { version = "0.41", default-features = false, features = ["elf", "read_core"] }
+object = { version = "0.36.7", default-features = false, features = ["elf", "read_core"] }
+rangemap = { version = "1.5.1", default-features = false }
 
 [features]
 alarm_fallback = []
+aarch64_virtualize_x18 = []
+# Lets AArch64 `fork` copy the process into a fresh runner where it cannot fork natively. That
+# runner's new pointer-authentication keys cannot authenticate return addresses the parent signed,
+# so runners disable pointer authentication if `syscalls::process::COPY_BASED_FORK` is set.
+aarch64_copy_based_fork = []
+aarch64_pacga = []
 
 [dev-dependencies]
-spin = { version = "0.9.8", default-features = false, features = ["spin_mutex"] }
+litebox_broker_core = { path = "../litebox_broker_core/", version = "0.1.0", features = ["test-support"] }
+litebox_broker_host = { path = "../litebox_broker_host/", version = "0.1.0", features = ["test-support"] }
+litebox_broker_local = { path = "../litebox_broker_local", version = "0.1.0" }
+litebox_broker_transport = { path = "../litebox_broker_transport", version = "0.1.0" }
 libc = "0.2.177"
-tempfile = "3"
 
 # The unit tests need a concrete platform to run against. The platform is selected
 # by the build target so the tests can run on whichever userland platform matches
 # the host.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+litebox_broker_userland = { path = "../litebox_broker_userland/", version = "0.1.0" }
 litebox_platform_linux_userland = { path = "../litebox_platform_linux_userland/", version = "0.1.0" }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
+litebox_broker_userland = { path = "../litebox_broker_userland/", version = "0.1.0" }
 litebox_platform_windows_userland = { path = "../litebox_platform_windows_userland/", version = "0.1.0" }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+litebox_platform_macos_userland = { path = "../litebox_platform_macos_userland", version = "0.1.0", features = ["subpage_compat"] }
 
 [lints]
 workspace = true

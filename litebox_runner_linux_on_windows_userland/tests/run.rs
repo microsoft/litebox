@@ -4,8 +4,7 @@
 #![cfg(all(target_os = "windows", target_arch = "x86_64"))]
 
 use std::{
-    collections::BTreeSet,
-    io::Read,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -24,178 +23,149 @@ fn checked_output(command: &mut Command) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn stage_and_rewrite(rootfs: &Path, wsl_root: &Path, mut pending: BTreeSet<String>) {
-    let mut elf_paths = BTreeSet::new();
-    while let Some(guest_path) = pending.pop_first() {
-        if !elf_paths.insert(guest_path.clone()) {
-            continue;
-        }
-        let relative_path = guest_path.trim_start_matches('/');
-        let resolved_path =
-            checked_output(Command::new("wsl.exe").args(["--exec", "readlink", "-f", &guest_path]));
-        let source = wsl_root.join(resolved_path.trim().trim_start_matches('/'));
-        assert!(source.is_file(), "Missing ELF source: {}", source.display());
-        let destination = rootfs.join(relative_path);
-        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        std::fs::copy(source, destination).unwrap();
-        let dependencies =
-            checked_output(Command::new("wsl.exe").args(["--exec", "ldd", &guest_path]));
-        for line in dependencies.lines() {
-            assert!(
-                !line.contains("not found"),
-                "Missing dependency for {guest_path}: {line}",
-            );
-            let dependency = line.split_once("=>").map_or(line, |(_, path)| path);
-            if let Some(path) = dependency
-                .split_whitespace()
-                .next()
-                .filter(|path| path.starts_with('/'))
-            {
-                pending.insert(path.to_owned());
-            }
-        }
-    }
-
+fn brokered_runner_command(initial_files: &Path) -> Command {
+    let runner = std::env::var_os("NEXTEST_BIN_EXE_litebox_runner_linux_on_windows_userland")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_litebox_runner_linux_on_windows_userland").into());
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for guest_path in elf_paths {
-        let source = rootfs.join(guest_path.trim_start_matches('/'));
-        let rewritten = source.with_extension("hooked");
-        checked_output(
-            Command::new(&cargo)
-                .current_dir(env!("CARGO_MANIFEST_DIR"))
-                .args(["run", "-p", "litebox_syscall_rewriter", "--"])
-                .arg(&source)
-                .arg("-o")
-                .arg(&rewritten),
-        );
-        std::fs::remove_file(&source).unwrap();
-        std::fs::rename(rewritten, source).unwrap();
-    }
+    let status = Command::new(cargo)
+        .args([
+            "build",
+            "-p",
+            "litebox_broker_userland",
+            "--bin",
+            "litebox-broker-userland",
+        ])
+        .status()
+        .expect("failed to build litebox-broker-userland");
+    assert!(status.success(), "failed to build litebox-broker-userland");
+
+    let broker = PathBuf::from(&runner).with_file_name("litebox-broker-userland.exe");
+    assert!(
+        broker.is_file(),
+        "broker executable not found at {}",
+        broker.display()
+    );
+    let mut command = Command::new(broker);
+    command
+        .arg("--fs-initial-files")
+        .arg(initial_files)
+        .arg("--runner")
+        .arg(runner);
+    command
 }
 
-fn stage_path(source: &Path, destination: &Path) {
-    if source.is_dir() {
-        std::fs::create_dir_all(destination).unwrap();
-        for entry in std::fs::read_dir(source).unwrap() {
-            let entry = entry.unwrap();
-            if matches!(
-                entry.file_name().to_str(),
-                Some("__pycache__" | "site-packages" | "dist-packages")
-            ) {
-                continue;
-            }
-            stage_path(&entry.path(), &destination.join(entry.file_name()));
-        }
-    } else if source.is_file() {
-        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
-        std::fs::copy(source, destination).unwrap();
-    }
-}
-
-fn find_elf_files(rootfs: &Path, directory: &Path, elf_paths: &mut BTreeSet<String>) {
-    for entry in std::fs::read_dir(directory).unwrap() {
-        let path = entry.unwrap().path();
+fn rootfs_fingerprint(root: &Path, args: &[&str]) -> u64 {
+    fn hash_input(root: &Path, path: &Path, hasher: &mut DefaultHasher) {
+        path.strip_prefix(root).unwrap().hash(hasher);
         if path.is_dir() {
-            find_elf_files(rootfs, &path, elf_paths);
-        } else {
-            let mut magic = [0; 4];
-            if std::fs::File::open(&path)
+            let mut children: Vec<_> = std::fs::read_dir(path)
                 .unwrap()
-                .read_exact(&mut magic)
-                .is_ok()
-                && magic == *b"\x7fELF"
-            {
-                elf_paths.insert(format!(
-                    "/{}",
-                    path.strip_prefix(rootfs)
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .replace('\\', "/")
-                ));
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            for child in children {
+                hash_input(root, &child, hasher);
+            }
+        } else {
+            std::fs::read(path).unwrap().hash(hasher);
+        }
+    }
+
+    let mut hasher = DefaultHasher::new();
+    "windows-oci-rootfs-v1".hash(&mut hasher);
+    args.hash(&mut hasher);
+    for input in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
+        hash_input(root, &root.join(input), &mut hasher);
+    }
+    for package in [
+        "litebox_packager",
+        "litebox_syscall_rewriter",
+        "litebox_trampoline",
+        "litebox_common_windows",
+    ] {
+        for input in ["Cargo.toml", "src", "build.rs"] {
+            let path = root.join(package).join(input);
+            if path.exists() {
+                hash_input(root, &path, &mut hasher);
             }
         }
     }
+    hasher.finish()
+}
+
+fn packaged_rootfs(test_directory: &str, image: &str) -> PathBuf {
+    let test_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test_directory);
+    std::fs::create_dir_all(&test_dir).unwrap();
+    let tar_path = test_dir.join("rootfs.tar");
+    let fingerprint_path = test_dir.join("rootfs.tar.fingerprint");
+    let args = [
+        "run",
+        "-p",
+        "litebox_packager",
+        "--",
+        "--oci-image",
+        image,
+        "--target-arch",
+        "x86-64",
+        "--target-host",
+        "windows",
+        "--output",
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let fingerprint = rootfs_fingerprint(root, &args);
+    // Length survives archive restores even when the filesystem rounds mtimes.
+    if let Ok(metadata) = std::fs::metadata(&tar_path)
+        && metadata.is_file()
+        && std::fs::read_to_string(&fingerprint_path).ok()
+            == Some(format!("{fingerprint:016x}:{}", metadata.len()))
+    {
+        println!("Using cached rootfs: {}", tar_path.display());
+        return tar_path;
+    }
+
+    if fingerprint_path.exists() {
+        std::fs::remove_file(&fingerprint_path).unwrap();
+    }
+    println!("Packaging rootfs: {}", tar_path.display());
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    checked_output(
+        Command::new(cargo)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(args)
+            .arg(&tar_path),
+    );
+    std::fs::write(
+        fingerprint_path,
+        format!(
+            "{fingerprint:016x}:{}",
+            std::fs::metadata(&tar_path).unwrap().len()
+        ),
+    )
+    .unwrap();
+    tar_path
 }
 
 #[test]
-#[ignore = "Requires WSL with x86-64 Linux python3 and ldd"]
 fn test_runner_with_python() {
-    let test_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("windows_python_rewriter");
-    std::fs::create_dir_all(&test_dir).unwrap();
-    let rootfs = test_dir.join("rootfs");
-    if rootfs.exists() {
-        std::fs::remove_dir_all(&rootfs).unwrap();
-    }
-    let configuration = checked_output(Command::new("wsl.exe").args([
-        "--exec",
-        "python3",
-        "-c",
-        "import platform, sys; assert platform.machine() == 'x86_64'; print(sys.executable); print(sys.prefix); print(*sys.path, sep=chr(10))",
-    ]));
-    let mut configuration = configuration.lines();
-    let python_path = configuration
-        .next()
-        .expect("Missing Python executable path");
-    let python_home = configuration.next().expect("Missing Python home");
-    let search_paths = configuration
-        .filter(|path| {
-            path.starts_with('/')
-                && (*path == python_home
-                    || path
-                        .strip_prefix(python_home)
-                        .is_some_and(|tail| tail.starts_with('/')))
-                && !path
-                    .split('/')
-                    .any(|part| matches!(part, "site-packages" | "dist-packages"))
-        })
-        .collect::<Vec<_>>();
-    let python_search_path = search_paths.join(":");
-    let python_guest_dir = python_path.rsplit_once('/').unwrap().0;
-    let wsl_root = checked_output(Command::new("wsl.exe").args(["--exec", "wslpath", "-w", "/"]));
-    let wsl_root = PathBuf::from(wsl_root.trim());
-    std::fs::create_dir_all(&rootfs).unwrap();
-    for guest_path in search_paths {
-        let relative_path = guest_path.trim_start_matches('/');
-        stage_path(&wsl_root.join(relative_path), &rootfs.join(relative_path));
-    }
-
-    let mut pending = BTreeSet::from([python_path.to_owned()]);
-    find_elf_files(&rootfs, &rootfs, &mut pending);
-    stage_and_rewrite(&rootfs, &wsl_root, pending);
-
-    let tar_path = test_dir.join("rootfs.tar");
-    checked_output(
-        Command::new("tar")
-            .arg("-cf")
-            .arg(&tar_path)
-            .arg("-C")
-            .arg(&rootfs)
-            .arg("."),
+    let tar_path = packaged_rootfs(
+        "windows_python_rewriter",
+        // python:3.12-slim-bookworm, pinned for reproducible guest files.
+        "docker.io/library/python@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258",
     );
-    let binary_path = std::env::var_os("NEXTEST_BIN_EXE_litebox_runner_linux_on_windows_userland")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_litebox_runner_linux_on_windows_userland").into());
     let output = checked_output(
-        Command::new(binary_path)
+        brokered_runner_command(&tar_path)
             .args([
-                "--unstable",
                 "--env",
-                "LD_LIBRARY_PATH=/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
+                "LD_LIBRARY_PATH=/usr/local/lib:/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
                 "--env",
-                &format!("LD_ORIGIN_PATH={python_guest_dir}"),
-                "--env",
-                &format!("PYTHONHOME={python_home}"),
-                "--env",
-                &format!("PYTHONPATH={python_search_path}"),
+                "PYTHONHOME=/usr/local",
                 "--env",
                 "PYTHONDONTWRITEBYTECODE=1",
                 "--env",
                 "HOME=/",
-                "--initial-files",
             ])
-            .arg(tar_path)
             .args([
-                python_path,
+                "/usr/local/bin/python3",
                 "-c",
                 "import math; print('Hello, World from litebox!'); assert math.sqrt(81) == 9",
             ]),
@@ -210,59 +180,25 @@ fn test_runner_with_python() {
 }
 
 #[test]
-#[ignore = "Requires WSL with bash, which, x86-64 Linux Node.js, ldd, and readlink"]
 fn test_node_with_rewriter() {
-    let node =
-        checked_output(Command::new("wsl.exe").args(["--exec", "bash", "-ic", "which node"]));
-    let configuration = checked_output(Command::new("wsl.exe").args([
-        "--exec",
-        node.trim(),
-        "-p",
-        "require('node:assert').strictEqual(process.arch, 'x64'); process.execPath",
-    ]));
-    let node_path = configuration.trim();
-    let test_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("windows_node_rewriter");
-    let rootfs = test_dir.join("rootfs");
-    if rootfs.exists() {
-        std::fs::remove_dir_all(&rootfs).unwrap();
-    }
-    std::fs::create_dir_all(rootfs.join("out")).unwrap();
-    let wsl_root = checked_output(Command::new("wsl.exe").args(["--exec", "wslpath", "-w", "/"]));
-    stage_and_rewrite(
-        &rootfs,
-        &PathBuf::from(wsl_root.trim()),
-        BTreeSet::from([node_path.to_owned()]),
+    let tar_path = packaged_rootfs(
+        "windows_node_rewriter",
+        // node:22-bookworm-slim, pinned for reproducible guest files.
+        "docker.io/library/node@sha256:c3de60bf2f9dd0ac6370e6117950ff62d6e339527e7472301c9c78a017978392",
     );
-    std::fs::write(
-        rootfs.join("out/hello_world.js"),
-        "const fs = require('node:fs');\nconst content = 'Hello World!';\nconsole.log(content);\n",
-    )
-    .unwrap();
-    let tar_path = test_dir.join("rootfs.tar");
-    checked_output(
-        Command::new("tar")
-            .arg("-cf")
-            .arg(&tar_path)
-            .arg("-C")
-            .arg(&rootfs)
-            .arg("."),
-    );
-    let binary_path = std::env::var_os("NEXTEST_BIN_EXE_litebox_runner_linux_on_windows_userland")
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_litebox_runner_linux_on_windows_userland").into());
     let output = checked_output(
-        Command::new(binary_path)
+        brokered_runner_command(&tar_path)
             .args([
-                "--unstable",
                 "--env",
                 "LD_LIBRARY_PATH=/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
                 "--env",
-                &format!("LD_ORIGIN_PATH={}", node_path.rsplit_once('/').unwrap().0),
-                "--env",
                 "HOME=/",
-                "--initial-files",
             ])
-            .arg(tar_path)
-            .args([node_path, "/out/hello_world.js"]),
+            .args([
+                "/usr/local/bin/node",
+                "-e",
+                "require('node:assert').strictEqual(process.arch, 'x64'); const fs = require('node:fs'); const content = 'Hello World!'; console.log(content);",
+            ]),
     );
     print!("{output}");
     assert!(

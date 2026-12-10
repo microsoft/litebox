@@ -4,158 +4,7 @@
 mod cache;
 mod common;
 
-use std::ffi::CString;
-
-use litebox::fs::{Mode, OFlags};
-use litebox_platform_linux_userland::LinuxUserland as Platform;
-
-struct TestLauncher {
-    platform: &'static Platform,
-    shim_builder: litebox_shim_linux::LinuxShimBuilder<Platform>,
-    fs: litebox_shim_linux::DefaultFS<Platform>,
-    context: litebox::fs::resolver::Context,
-}
-
-impl TestLauncher {
-    fn init_platform(
-        tar_data: &'static [u8],
-        initial_files: &[&str],
-        tun_device_name: Option<&str>,
-    ) -> Self {
-        let platform = Platform::new(tun_device_name);
-        let shim_builder = litebox_shim_linux::LinuxShimBuilder::new(platform);
-
-        let in_mem = litebox::fs::in_mem::InMem::new_initialized(
-            litebox_shim_linux::default_fs_entries().chain([(
-                "/",
-                litebox::fs::in_mem::InitialNode::Directory {
-                    mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                    owner: litebox::fs::UserInfo::ROOT,
-                },
-            )]),
-        );
-        let tar_data = if tar_data.is_empty() {
-            litebox::fs::tar_ro::EMPTY_TAR_FILE.into()
-        } else {
-            tar_data.into()
-        };
-        let fs = shim_builder.default_fs(in_mem, tar_data);
-        let mut this = Self {
-            platform,
-            shim_builder,
-            fs,
-            context: litebox::fs::resolver::Context::new(),
-        };
-
-        for each in initial_files {
-            this.install_dir_all(std::path::Path::new(each).parent().unwrap());
-            let data = std::fs::read(each).unwrap();
-            this.install_file(data, each);
-        }
-
-        this
-    }
-
-    fn install_dir_all(&mut self, path: &std::path::Path) {
-        let mut ancestors: Vec<_> = path
-            .ancestors()
-            .filter(|a| *a != std::path::Path::new("/") && !a.as_os_str().is_empty())
-            .collect();
-        ancestors.reverse();
-        for ancestor in ancestors {
-            if let Err(e) = self.install_dir(ancestor.to_str().unwrap()) {
-                assert!(
-                    matches!(e, litebox::fs::errors::MkdirError::AlreadyExists),
-                    "Failed to create directory {}: {e}",
-                    ancestor.display()
-                );
-            }
-        }
-    }
-
-    fn install_dir(&mut self, path: &str) -> Result<(), litebox::fs::errors::MkdirError> {
-        self.fs
-            .mkdir(&self.context, path, Mode::RWXU | Mode::RWXG | Mode::RWXO)
-    }
-
-    fn install_file(&mut self, contents: Vec<u8>, out: &str) {
-        let fd = self
-            .fs
-            .open(
-                &self.context,
-                out,
-                OFlags::CREAT | OFlags::WRONLY,
-                Mode::RWXG | Mode::RWXO | Mode::RWXU,
-            )
-            .unwrap();
-        self.fs.write(&fd, &contents, None).unwrap();
-        self.fs.close(&fd).unwrap();
-    }
-
-    fn test_load_exec_common(self, executable_path: &str) {
-        let argv = vec![
-            CString::new(executable_path).unwrap(),
-            CString::new("hello").unwrap(),
-        ];
-        let envp = vec![
-            CString::new("PATH=/bin").unwrap(),
-            CString::new("HOME=/").unwrap(),
-        ];
-        let fs = std::sync::Arc::new(self.fs);
-        let shim = self.shim_builder.build();
-        let program = shim
-            .load_program(fs, self.platform.init_task(), executable_path, argv, envp)
-            .unwrap();
-        unsafe {
-            litebox_platform_linux_userland::run_thread(
-                program.entrypoints,
-                &mut litebox_common_linux::PtRegs::default(),
-            );
-        }
-        assert_eq!(
-            program.process.wait(),
-            0,
-            "process exited with non-zero code"
-        );
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn test_load_exec_dynamic() {
-    let path = common::compile("./tests/hello.c", "hello_dylib", false, false);
-
-    let files_to_install = common::find_dependencies(path.to_str().unwrap());
-
-    let executable_path = "/hello_dylib";
-    let executable_data = std::fs::read(path).unwrap();
-
-    let mut launcher = TestLauncher::init_platform(
-        &[],
-        &files_to_install
-            .iter()
-            .map(std::string::String::as_str)
-            .collect::<Vec<_>>(),
-        None,
-    );
-    launcher.install_file(executable_data, executable_path);
-    launcher.test_load_exec_common(executable_path);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn test_load_exec_static() {
-    let path = common::compile("./tests/hello.c", "hello_exec", true, false);
-
-    let executable_path = "/hello_exec";
-    let executable_data = std::fs::read(path).unwrap();
-
-    let mut launcher = TestLauncher::init_platform(&[], &[], None);
-
-    launcher.install_file(executable_data, executable_path);
-
-    launcher.test_load_exec_common(executable_path);
-}
+use common::runner::Runner;
 
 const HELLO_WORLD_NOLIBC: &str = r#"
 // gcc tests/test.c -o test -static -nostdlib (-m32)
@@ -171,7 +20,7 @@ int write(int fd, const char *buf, int length)
         "syscall\n\t"
         "mov %%eax, %0"
         : "=r" (ret)
-        : "i" (1), // #define SYS_write 1
+        : "i" (1), // x86-64 SYS_write
           "r" (fd),
           "r" (buf),
           "r" (length)
@@ -182,13 +31,12 @@ int write(int fd, const char *buf, int length)
 
 _Noreturn void exit_group(int code)
 {
-    /* Infinite for-loop since this function can't return */
     for (;;) {
         asm("mov %0, %%eax\n\t"
             "mov %1, %%edi\n\t"
             "syscall\n\t"
             :
-            : "i" (231), // #define SYS_exit_group 231
+            : "i" (231), // x86-64 SYS_exit_group
               "r" (code)
             : "%eax", "%edi");
     }
@@ -205,7 +53,7 @@ int write(int fd, const char *buf, int length)
         "int $0x80\n\t"
         "mov %%eax, %0"
         : "=r" (ret)
-        : "i" (4), // #define SYS_write 4
+        : "i" (4), // i386 SYS_write
           "g" (fd),
           "g" (buf),
           "g" (length)
@@ -215,15 +63,70 @@ int write(int fd, const char *buf, int length)
 }
 _Noreturn void exit_group(int code)
 {
-    /* Infinite for-loop since this function can't return */
     for (;;) {
         asm("mov %0, %%eax\n\t"
             "mov %1, %%ebx\n\t"
             "int $0x80\n\t"
             :
-            : "i" (252), // #define SYS_exit_group 252
+            : "i" (252), // i386 SYS_exit_group
               "r" (code)
             : "%eax", "%ebx");
+    }
+}
+#elif defined(__aarch64__)
+int write(int fd, const char *buf, int length)
+{
+    register long x8 asm("x8") = 64; // AArch64 SYS_write
+    register long x0 asm("x0") = fd;
+    register long x1 asm("x1") = (long)buf;
+    register long x2 asm("x2") = length;
+
+    asm volatile("svc #0"
+        : "+r" (x0)
+        : "r" (x8), "r" (x1), "r" (x2)
+        : "memory");
+
+    return (int)x0;
+}
+
+_Noreturn void exit_group(int code)
+{
+    for (;;) {
+        register long x8 asm("x8") = 94; // AArch64 SYS_exit_group
+        register long x0 asm("x0") = code;
+
+        asm volatile("svc #0"
+            :
+            : "r" (x8), "r" (x0)
+            : "memory");
+    }
+}
+#elif defined(__riscv)
+int write(int fd, const char *buf, int length)
+{
+    register long a7 asm("a7") = 64; // RISC-V SYS_write
+    register long a0 asm("a0") = fd;
+    register long a1 asm("a1") = (long)buf;
+    register long a2 asm("a2") = length;
+
+    asm volatile("ecall"
+        : "+r" (a0)
+        : "r" (a7), "r" (a1), "r" (a2)
+        : "memory");
+
+    return (int)a0;
+}
+
+_Noreturn void exit_group(int code)
+{
+    for (;;) {
+        register long a7 asm("a7") = 94; // RISC-V SYS_exit_group
+        register long a0 asm("a0") = code;
+
+        asm volatile("ecall"
+            :
+            : "r" (a7), "r" (a0)
+            : "memory");
     }
 }
 #else
@@ -260,10 +163,8 @@ fn test_syscall_rewriter() {
     let rewrite_success = common::rewrite_with_cache(&path, &hooked_path, &[]);
     assert!(rewrite_success, "failed to run syscall rewriter");
 
-    let executable_path = "/hello_exec_nolibc.hooked";
-    let executable_data = std::fs::read(hooked_path).unwrap();
-
-    let mut launcher = TestLauncher::init_platform(&[], &[], None);
-    launcher.install_file(executable_data, executable_path);
-    launcher.test_load_exec_common(executable_path);
+    Runner::new_pre_rewritten(&hooked_path, "loader_pre_rewritten")
+        .env("PATH=/bin")
+        .arg("hello")
+        .run();
 }

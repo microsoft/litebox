@@ -3,17 +3,18 @@
 
 //! Runner for [`litebox_syscall_rewriter`]
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::io::Read as _;
 use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 
-/// Rewrite ELF files to hook syscalls
+/// Rewrite ELF or AArch64 Mach-O syscall/TLS accesses, or PE syscalls and GS TEB accesses.
 #[derive(Parser, Debug)]
+#[command(arg_required_else_help = true)]
 struct CliArgs {
-    /// Path to input ELF binary
+    /// Path to input binary
     input_binary: PathBuf,
     /// Path to output the generated binary (default = <INPUT_BINARY>.hooked)
     #[arg(short = 'o', long = "output")]
@@ -21,6 +22,29 @@ struct CliArgs {
     /// Absolute address to set in the trampoline (default = 0)
     #[arg(long)]
     trampoline_addr: Option<u64>,
+    /// Host TLS ABI for AArch64 gates (default: ELF=linux, Mach-O=macos, PE=windows)
+    #[arg(long, value_enum)]
+    target_host: Option<CliTargetHost>,
+    /// AArch64 ELF only: virtualize guest x18 on Linux (development/testing)
+    #[arg(long)]
+    virtualize_x18: bool,
+    /// AArch64 Linux ELF only: leave guest TPIDR_EL0 accesses native for a
+    /// host that gives the guest the physical register (still rewrites SVC;
+    /// incompatible with --virtualize-x18)
+    #[arg(long)]
+    native_tpidr_el0: bool,
+    /// x86-64 ELF only: keep syscalls that cannot be redirected instead of
+    /// failing. Only for kernels that reflect stray syscalls to the shim (the
+    /// LiteBox VM kernel); elsewhere they would reach the host kernel.
+    #[arg(long)]
+    keep_unpatchable: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliTargetHost {
+    Linux,
+    Macos,
+    Windows,
 }
 
 fn copy_file_permissions(
@@ -47,10 +71,42 @@ fn main() -> anyhow::Result<()> {
     let mut input_binary = std::fs::File::open(&cli_args.input_binary)?;
     let mut input_binary_bytes = vec![];
     input_binary.read_to_end(&mut input_binary_bytes)?;
-    let output_binary = litebox_syscall_rewriter::hook_syscalls_in_elf(
+    let host = match cli_args.target_host {
+        Some(CliTargetHost::Linux) => litebox_trampoline::TargetHost::Linux,
+        Some(CliTargetHost::Macos) => litebox_trampoline::TargetHost::MacOs,
+        Some(CliTargetHost::Windows) => litebox_trampoline::TargetHost::Windows,
+        None => {
+            litebox_syscall_rewriter::RewriteOptions::for_binary(&input_binary_bytes).target_host()
+        }
+    };
+    let unpatchable = if cli_args.keep_unpatchable {
+        litebox_syscall_rewriter::UnpatchableSyscalls::Keep
+    } else {
+        litebox_syscall_rewriter::UnpatchableSyscalls::Trap
+    };
+    let mut options = litebox_syscall_rewriter::RewriteOptions::new(host, cli_args.virtualize_x18)
+        .with_unpatchable_syscalls(unpatchable);
+    if cli_args.native_tpidr_el0 {
+        options = options.with_native_tpidr_el0();
+    }
+    let rewrite = litebox_syscall_rewriter::rewrite_binary_reporting(
         &input_binary_bytes,
         cli_args.trampoline_addr,
+        options,
     )?;
+    if !rewrite.kept_syscalls.is_empty() {
+        let addrs: Vec<String> = rewrite
+            .kept_syscalls
+            .iter()
+            .map(|addr| format!("{addr:#x}"))
+            .collect();
+        eprintln!(
+            "warning: kept {} unpatchable syscall(s) at [{}]",
+            addrs.len(),
+            addrs.join(", ")
+        );
+    }
+    let output_binary = rewrite.binary;
     let output_path = cli_args.output_binary.unwrap_or_else(|| {
         cli_args.input_binary.with_file_name(
             cli_args

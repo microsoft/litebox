@@ -1,0 +1,37 @@
+[package]
+name = "litebox_runner_lvbs_legacy"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "The legacy (pre-broker) LiteBox runner for Hyper-V VTL1 kernel space"
+
+[dependencies]
+litebox = { version = "0.1.0", path = "../litebox" }
+litebox_platform_lvbs = { version = "0.1.0", path = "../litebox_platform_lvbs", default-features = false }
+litebox_common_optee = { path = "../litebox_common_optee/", version = "0.1.0" }
+litebox_common_linux = { path = "../litebox_common_linux/", version = "0.1.0" }
+litebox_common_lvbs = { path = "../litebox_common_lvbs/", version = "0.1.0" }
+litebox_service_heki = { path = "../litebox_service_heki/", version = "0.1.0" }
+litebox_shim_optee = { path = "../litebox_shim_optee/", version = "0.1.0" }
+log = { version = "0.4", default-features = false }
+once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
+spin = { version = "0.10.0", default-features = false, features = ["spin_mutex"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
+
+[build-dependencies]
+x509-cert = { version = "0.2.5", default-features = false }
+
+[features]
+devbox = ["litebox_platform_lvbs/devbox"]
+preemption_test_quantum = ["litebox_platform_lvbs/preemption_test_quantum"]
+vault-slots-8 = ["litebox_platform_lvbs/vault-slots-8"]
+vault-slots-16 = ["litebox_platform_lvbs/vault-slots-16"]
+vault-slots-32 = ["litebox_platform_lvbs/vault-slots-32"]
+idks-production = ["litebox_shim_optee/idks-production"]
+allow-unsigned-dynamic-ta = ["litebox_shim_optee/allow-unsigned-dynamic-ta"]
+
+[lints]
+workspace = true

@@ -14,31 +14,55 @@
 
 extern crate alloc;
 
-use alloc::borrow::Cow;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use alloc::sync::Arc;
 use core::cell::{Cell, RefCell};
 use core::ops::Deref;
+use guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
 use litebox::{
     LiteBox,
-    net::Network,
-    pipes::Pipes,
-    platform::{RawConstPointer, RawPointerProvider, TimeProvider},
+    platform::{RawConstPointer, RawPointerProvider},
     shim::ContinueOperation,
     sync::Mutex,
     sync::futex::FutexManager,
     user_pointers::{UserPtr, UserPtrMut},
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _},
 };
+use litebox_broker_protocol::process::ProcessExitStatus;
 use litebox_common_linux::{
-    PAGE_SIZE, SyscallRequest,
+    FcntlArg, IoReadVec, IoWriteVec, IoctlArg, PAGE_SIZE, PrctlArg, SyscallRequest,
     errno::Errno,
     mm::VmemManager,
-    vmem::{CreatePagesFlags, MappingError},
+    vmem::{CreatePagesFlags, MappingError, VmemUnmapError},
 };
+use litebox_platform::time::TimeProvider;
+use syscalls::signal::SyscallRestart;
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "aarch64",
+    feature = "aarch64_pacga",
+    feature = "aarch64_virtualize_x18"
+))]
+compile_error!("aarch64_pacga is incompatible with aarch64_virtualize_x18 on Linux AArch64");
+
+#[cfg(target_arch = "aarch64")]
+const fn aarch64_rewrite_options() -> litebox_syscall_rewriter::RewriteOptions {
+    #[cfg(target_os = "macos")]
+    let host = litebox_trampoline::TargetHost::MacOs;
+    #[cfg(not(target_os = "macos"))]
+    let host = litebox_trampoline::TargetHost::Linux;
+    let options = litebox_syscall_rewriter::RewriteOptions::new(
+        host,
+        cfg!(feature = "aarch64_virtualize_x18"),
+    );
+    #[cfg(all(target_os = "linux", feature = "aarch64_pacga"))]
+    let options = options.with_native_tpidr_el0();
+    options
+}
 
 /// On debug builds, logs that the user attempted to use an unsupported feature.
 // DEVNOTE: this is before the `mod` declarations so that it can be used within them.
@@ -48,19 +72,13 @@ macro_rules! log_unsupported {
     };
 }
 
-pub(crate) mod channel;
+pub(crate) mod guest_buffer;
 pub mod loader;
 pub(crate) mod stdio;
 pub mod syscalls;
-pub mod transport;
 mod wait;
 
-pub type DefaultFS<Platform> = LinuxFS<Platform>;
-
-pub(crate) type LinuxFS<Platform> =
-    litebox::fs::resolver::Resolver<Platform, litebox::fs::composer::Composer>;
-
-pub(crate) type FileFd<Platform> = litebox::fd::TypedFd<LinuxFS<Platform>>;
+use syscalls::process::ForkLauncher;
 
 /// Aggregate bound capturing everything the shim requires of a platform.
 ///
@@ -68,22 +86,23 @@ pub(crate) type FileFd<Platform> = litebox::fd::TypedFd<LinuxFS<Platform>>;
 /// as `impl<Platform: ShimPlatform, ..>` rather than repeating a large `where` clause.
 pub trait ShimPlatform:
     litebox::platform::RawPointerProvider
-    + litebox::platform::TimeProvider
+    + TimeProvider
     + litebox::platform::PageManagementProvider<
         { PAGE_SIZE },
         Reservations = <Self as ShimPlatform>::VmemReservations,
     >
+    + litebox::platform::SharedObjectProvider<{ PAGE_SIZE }>
     + litebox_common_linux::vmem::VmemPageFaultHandler
-    + litebox::platform::RawMutexProvider
+    + litebox_platform::sync::RawMutexProvider
     + litebox::sync::RawSyncPrimitivesProvider
-    + litebox::platform::CrngProvider
     + litebox::platform::SystemInfoProvider
-    + litebox::platform::StdioProvider
     + litebox::platform::ArchSpecificProvider
+    + litebox::platform::GuestVectorStateProvider<
+        GuestVectorState = litebox_common_linux::GuestVectorState,
+    >
     + litebox::platform::ThreadProvider<ExecutionContext = litebox_common_linux::PtRegs>
     + litebox::platform::TimerProvider<Signal = litebox_common_linux::signal::Signal>
     + litebox::platform::SignalProvider<Signal = litebox_common_linux::signal::Signal>
-    + litebox::platform::IPInterfaceProvider
     + 'static
     + Sized
 {
@@ -93,24 +112,27 @@ pub trait ShimPlatform:
 impl<T> ShimPlatform for T
 where
     T: litebox::platform::RawPointerProvider
-        + litebox::platform::TimeProvider
+        + TimeProvider
         + litebox::platform::PageManagementProvider<{ PAGE_SIZE }>
+        + litebox::platform::SharedObjectProvider<{ PAGE_SIZE }>
         + litebox_common_linux::vmem::VmemPageFaultHandler
-        + litebox::platform::RawMutexProvider
+        + litebox_platform::sync::RawMutexProvider
         + litebox::sync::RawSyncPrimitivesProvider
-        + litebox::platform::CrngProvider
         + litebox::platform::SystemInfoProvider
-        + litebox::platform::StdioProvider
         + litebox::platform::ArchSpecificProvider
+        + litebox::platform::GuestVectorStateProvider<
+            GuestVectorState = litebox_common_linux::GuestVectorState,
+        >
         + litebox::platform::ThreadProvider<ExecutionContext = litebox_common_linux::PtRegs>
         + litebox::platform::TimerProvider<Signal = litebox_common_linux::signal::Signal>
         + litebox::platform::SignalProvider<Signal = litebox_common_linux::signal::Signal>
-        + litebox::platform::IPInterfaceProvider
         + 'static
         + Sized,
-    T::Reservations: litebox_common_linux::vmem::LinuxReservationStore<T, PAGE_SIZE>,
+    <T as litebox::platform::PageManagementProvider<{ PAGE_SIZE }>>::Reservations:
+        litebox_common_linux::vmem::LinuxReservationStore<T, PAGE_SIZE>,
 {
-    type VmemReservations = T::Reservations;
+    type VmemReservations =
+        <T as litebox::platform::PageManagementProvider<{ PAGE_SIZE }>>::Reservations;
 }
 
 // Linux-specific memory manager state and behavior.
@@ -127,8 +149,7 @@ pub struct MemoryManager<Platform: ShimPlatform> {
 }
 
 impl<Platform: ShimPlatform> MemoryManager<Platform> {
-    /// Creates a memory manager for `litebox`.
-    pub fn new(platform: &'static Platform) -> Self {
+    fn new(platform: &'static Platform) -> Self {
         Self {
             vmem: VmemManager::new(platform),
             brk: Mutex::new(ProgramBreakState {
@@ -144,7 +165,7 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     ///
     /// Panics if the initial program break has already been set or cannot be rounded up to a page
     /// boundary.
-    pub fn set_initial_brk(&self, brk: usize) {
+    fn set_initial_brk(&self, brk: usize) {
         let mut state = self.brk.lock();
         assert_eq!(state.initial, 0, "initial brk is already set");
         assert!(
@@ -155,7 +176,28 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
         state.current = brk;
     }
 
+    /// Returns the initial and current program break.
+    fn program_break(&self) -> (usize, usize) {
+        let state = self.brk.lock();
+        (state.initial, state.current)
+    }
+
+    /// Restores the program break of a process duplicated by `fork`, whose memory already
+    /// covers it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the initial program break has already been set.
+    fn restore_program_break(&self, initial: usize, current: usize) {
+        let mut state = self.brk.lock();
+        assert_eq!(state.initial, 0, "initial brk is already set");
+        state.initial = initial;
+        state.current = current;
+    }
+
     /// Sets or queries the Linux program break.
+    ///
+    /// Also returns the SysV attachments it ended.
     ///
     /// # Panics
     ///
@@ -165,8 +207,35 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     ///
     /// If shrinking the program break, the caller must ensure that the released region is no
     /// longer used.
-    pub unsafe fn brk(&self, requested: usize) -> Result<usize, MappingError> {
+    unsafe fn brk(
+        &self,
+        requested: usize,
+    ) -> litebox_common_linux::mm::EndedSysv<Result<usize, MappingError>> {
         let mut state = self.brk.lock();
+        let old_page_end = state.current.next_multiple_of(PAGE_SIZE);
+        // SAFETY: The caller's guarantee covers the released region.
+        let result = unsafe { self.brk_locked(&mut state, requested) };
+        let new_page_end = state.current.next_multiple_of(PAGE_SIZE);
+        // Unlike Linux's, shrinking removes whatever is mapped above the new break, SysV
+        // attachments included.
+        let ended = if new_page_end < old_page_end {
+            self.vmem.end_vacated_sysv(new_page_end..old_page_end)
+        } else {
+            litebox_common_linux::mm::EndedSysv::none(())
+        };
+        ended.map(|()| result)
+    }
+
+    /// Does [`Self::brk`]'s work, with `state` locked.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::brk`].
+    unsafe fn brk_locked(
+        &self,
+        state: &mut ProgramBreakState,
+        requested: usize,
+    ) -> Result<usize, MappingError> {
         assert_ne!(state.initial, 0, "initial brk is not set yet");
         if requested == 0 {
             return Ok(state.current);
@@ -218,11 +287,12 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
     /// # Safety
     ///
     /// The caller must ensure that the released regions are no longer used.
-    pub unsafe fn release_memory(&self) {
+    pub unsafe fn release_memory(&self) -> Result<(), VmemUnmapError> {
         let mut state = self.brk.lock();
-        unsafe { self.vmem.release_memory() };
+        unsafe { self.vmem.release_memory() }?;
         state.initial = 0;
         state.current = 0;
+        Ok(())
     }
 }
 
@@ -262,7 +332,10 @@ impl<Platform: ShimPlatform> litebox::shim::EnterShim for LinuxShimEntrypoints<P
     type ExecutionContext = litebox_common_linux::PtRegs;
 
     fn init(&self, ctx: &mut Self::ExecutionContext) -> ContinueOperation {
-        self.enter_shim(true, ctx, Task::handle_init_request)
+        self.enter_shim(true, ctx, |task, ctx| {
+            task.handle_init_request(ctx);
+            None
+        })
     }
 
     fn syscall(&self, ctx: &mut Self::ExecutionContext) -> ContinueOperation {
@@ -274,6 +347,7 @@ impl<Platform: ShimPlatform> litebox::shim::EnterShim for LinuxShimEntrypoints<P
         ctx: &mut Self::ExecutionContext,
         info: &litebox::shim::ExceptionInfo,
     ) -> ContinueOperation {
+        #[cfg(target_arch = "x86_64")]
         if info.kernel_mode && info.exception == litebox::shim::Exception::PAGE_FAULT {
             if unsafe {
                 self.task
@@ -288,28 +362,43 @@ impl<Platform: ShimPlatform> litebox::shim::EnterShim for LinuxShimEntrypoints<P
                 return ContinueOperation::Terminate;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if info.kernel_mode
+            && (info.exception == litebox::shim::Exception::DATA_ABORT_CURRENT_EL
+                || info.exception == litebox::shim::Exception::INSTRUCTION_ABORT_CURRENT_EL)
+        {
+            unimplemented!(
+                "aarch64: kernel-mode demand paging needs the ESR_EL1 ISS access bits, \
+                 which no aarch64 platform currently supplies (esr={:#x}, far={:#x})",
+                info.esr,
+                info.fault_address
+            );
+        }
         self.enter_shim(false, ctx, |task, ctx| {
             task.handle_exception_request(info, ctx);
+            None
         })
     }
 
     fn interrupt(&self, ctx: &mut Self::ExecutionContext) -> ContinueOperation {
-        self.enter_shim(false, ctx, |_, _| {})
+        self.enter_shim(false, ctx, |_, _| None)
     }
 }
 
 impl<Platform: ShimPlatform> LinuxShimEntrypoints<Platform> {
+    /// Runs `f`, which returns how an interrupted syscall restarts, then prepares to resume the
+    /// guest.
     fn enter_shim(
         &self,
         is_init: bool,
         ctx: &mut litebox_common_linux::PtRegs,
-        f: impl FnOnce(&Task<Platform>, &mut litebox_common_linux::PtRegs),
+        f: impl FnOnce(&Task<Platform>, &mut litebox_common_linux::PtRegs) -> Option<SyscallRestart>,
     ) -> ContinueOperation {
         if !is_init {
             self.task.enter_from_guest();
         }
-        f(&self.task, ctx);
-        if self.task.prepare_to_run_guest(ctx) {
+        let restart = f(&self.task, ctx);
+        if self.task.prepare_to_run_guest(ctx, restart) {
             ContinueOperation::Resume
         } else {
             ContinueOperation::Terminate
@@ -321,15 +410,86 @@ impl<Platform: ShimPlatform> LinuxShimEntrypoints<Platform> {
 pub struct LinuxShimBuilder<Platform: ShimPlatform> {
     platform: &'static Platform,
     litebox: LiteBox<Platform>,
+    process_id: i32,
+    fork_launcher: Option<ForkLauncher>,
+    memory_manager: Arc<MemoryManager<Platform>>,
 }
 
 impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
     /// Returns a new shim builder using the given platform.
-    pub fn new(platform: &'static Platform) -> Self {
+    pub fn new(platform: &'static Platform, process_id: i32) -> Self {
+        Self::new_with_litebox(platform, LiteBox::new(platform), process_id)
+    }
+
+    /// Returns a new shim builder using an already-created LiteBox instance.
+    pub fn new_with_litebox(
+        platform: &'static Platform,
+        litebox: LiteBox<Platform>,
+        process_id: i32,
+    ) -> Self {
         Self {
             platform,
-            litebox: LiteBox::new(platform),
+            litebox,
+            process_id,
+            fork_launcher: None,
+            memory_manager: Arc::new(MemoryManager::new(platform)),
         }
+    }
+
+    /// Returns a new shim builder using a native fork child's inherited memory manager.
+    ///
+    /// # Safety
+    ///
+    /// The manager must have no held locks, and `platform` must be able to manage
+    /// all inherited mappings and reservations. Only this shim may use the manager; the copied
+    /// parent runtime must never use or release it again.
+    pub unsafe fn new_for_native_fork(
+        platform: &'static Platform,
+        litebox: LiteBox<Platform>,
+        process_id: i32,
+        memory: Arc<MemoryManager<Platform>>,
+    ) -> Self {
+        // SAFETY: The caller guarantees exclusive use, unlocked state, and compatibility with
+        // the fresh platform. No operations use the copied platform after rebinding.
+        unsafe { memory.rebind_platform_after_clone(platform) };
+        Self {
+            platform,
+            litebox,
+            process_id,
+            fork_launcher: None,
+            memory_manager: memory,
+        }
+    }
+
+    /// Starts native fork children with the runner `make_runner` creates, ahead of copy-based
+    /// fork, if available ([`COPY_BASED_FORK`](syscalls::process::COPY_BASED_FORK)).
+    ///
+    /// `make_runner` receives this shim's memory manager, which a native child inherits and must
+    /// pass to [`Self::new_for_native_fork`].
+    ///
+    /// # Safety
+    ///
+    /// The runner must satisfy the clone-safety contract of [`ForkLauncher::new`].
+    #[must_use]
+    pub unsafe fn with_native_fork_runner<Runner>(
+        self,
+        make_runner: impl FnOnce(Arc<MemoryManager<Platform>>) -> Runner,
+    ) -> Self
+    where
+        Platform: litebox::platform::ProcessProvider + 'static,
+        Runner: syscalls::process::ForkRunner<Platform>,
+    {
+        let runner = make_runner(Arc::clone(&self.memory_manager));
+        // SAFETY: The caller guarantees the runner's clone-safety contract.
+        let launcher = unsafe { ForkLauncher::new::<Platform>(runner) };
+        self.with_fork_launcher(launcher)
+    }
+
+    /// Uses `launcher` to start native fork children, ahead of copy-based fork, if available.
+    #[must_use]
+    pub(crate) fn with_fork_launcher(mut self, launcher: ForkLauncher) -> Self {
+        self.fork_launcher = Some(launcher);
+        self
     }
 
     /// Returns the litebox object for the shim.
@@ -337,32 +497,17 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
         &self.litebox
     }
 
-    /// Create the default file system with the given in-memory layer and tar data.
-    ///
-    /// Prepend [`default_fs_entries`] when initializing the in-memory layer to provide
-    /// the shim's standard filesystem entries.
-    pub fn default_fs(
-        &self,
-        in_mem: litebox::fs::in_mem::InMem<Platform>,
-        tar_data: Cow<'static, [u8]>,
-    ) -> DefaultFS<Platform> {
-        default_fs(&self.litebox, in_mem, tar_data)
-    }
-
     /// Build the shim.
     pub fn build(self) -> LinuxShim<Platform> {
-        let mut net = Network::new(&self.litebox);
-        net.set_platform_interaction(litebox::net::PlatformInteraction::Manual);
+        let litebox = Arc::new(self.litebox);
         let global = Arc::new(GlobalState {
             platform: self.platform,
-            mm: MemoryManager::new(self.platform),
+            mm: self.memory_manager,
             futex_manager: FutexManager::new(),
-            pipes: Pipes::new(&self.litebox),
-            net: litebox::sync::Mutex::new(net),
             boot_time: self.platform.now(),
-            next_thread_id: 2.into(), // start from 2, as 1 is used by the main thread
-            litebox: self.litebox,
-            unix_addr_table: litebox::sync::RwLock::new(syscalls::unix::UnixAddrTable::new()),
+            process_id: self.process_id,
+            litebox,
+            fork_launcher: self.fork_launcher,
             elf_patch_cache: litebox::sync::Mutex::new(alloc::collections::BTreeMap::new()),
         });
         LinuxShim(global)
@@ -377,64 +522,282 @@ impl<Platform: ShimPlatform> Clone for LinuxShim<Platform> {
 }
 
 impl<Platform: ShimPlatform> LinuxShim<Platform> {
-    /// Loads the program at `path` as the shim's initial task, returning the
-    /// initial register state.
+    /// Loads a program using the initial thread allocated during broker negotiation.
     pub fn load_program(
         &self,
-        fs: alloc::sync::Arc<LinuxFS<Platform>>,
         task: litebox_common_linux::TaskParams,
+        initial_thread: litebox::thread::Thread,
         path: &str,
         argv: Vec<alloc::ffi::CString>,
         envp: Vec<alloc::ffi::CString>,
     ) -> Result<LoadedProgram<Platform>, loader::elf::ElfLoaderError> {
         let litebox_common_linux::TaskParams {
             pid,
-            ppid,
             uid,
             euid,
             gid,
             egid,
+            blocked_signals,
+            ignored_signals,
+            pending_signals,
+            inherited,
+            cwd,
+            umask,
+            resource_limits,
+            no_new_privs,
+            #[cfg(target_arch = "aarch64")]
+            sve_vl_inherit,
+            execfn,
         } = task;
+        if pid != self.0.process_id {
+            return Err(loader::elf::ElfLoaderError::InvalidProcessId);
+        }
+        let resource_limits = resource_limits
+            .unwrap_or_else(syscalls::process::ResourceLimits::<Platform>::default_values);
 
-        let files = syscalls::file::FilesState::new(fs);
-        files.set_max_fd(syscalls::process::RLIMIT_NOFILE_CUR);
-        let files = Arc::new(files);
         let credentials = Arc::new(syscalls::process::Credentials {
             uid,
             euid,
             gid,
             egid,
         });
-        let fs_state = Arc::new(syscalls::file::FsState::new(&credentials));
-        files.initialize_stdio_in_shared_descriptors_table(&self.0, &fs_state.context.read());
+        let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
+        let files = Arc::new(
+            if inherited {
+                syscalls::file::FilesState::from_broker(&self.0, None)
+            } else {
+                let files = syscalls::file::FilesState::new();
+                files.initialize_stdio(&self.0, &context).map(|()| files)
+            }
+            .map_err(loader::elf::ElfLoaderError::OpenError)?,
+        );
+        if let Some(litebox_common_linux::program_startup::InheritedCwd::Path(path)) = cwd {
+            if !path.starts_with('/') {
+                return Err(loader::elf::ElfLoaderError::OpenError(Errno::EINVAL));
+            }
+            self.0
+                .litebox
+                .chdir(&context, None, None, &path)
+                .map_err(|error| loader::elf::ElfLoaderError::OpenError(error.into()))?;
+        }
+        let fs_state = syscalls::file::FsState::new(context);
+        if let Some(umask) = umask {
+            fs_state.set_umask(umask);
+        }
+        let fs_state = Arc::new(fs_state);
 
+        let signals = syscalls::signal::SignalState::inherited(
+            blocked_signals,
+            ignored_signals,
+            pending_signals,
+        );
         let entrypoints = crate::LinuxShimEntrypoints {
             _not_send: core::marker::PhantomData,
             task: Task {
                 global: self.0.clone(),
-                thread: syscalls::process::ThreadState::new_process(pid),
+                litebox_thread: Cell::new(None),
+                thread: syscalls::process::ThreadState::new_process(
+                    pid,
+                    Some(initial_thread),
+                    &signals,
+                    resource_limits,
+                ),
                 wait_state: wait::WaitState::new(self.0.platform),
+                shared_futex_waiter: core::cell::OnceCell::new(),
+                vfork: RefCell::new(None),
                 pid,
-                ppid,
-                tid: pid,
                 credentials,
                 comm: [0; litebox_common_linux::TASK_COMM_LEN].into(), // set at load time
                 fs: fs_state.into(),
                 files: files.into(),
-                signals: syscalls::signal::SignalState::new_process(),
+                signals,
             },
         };
+        entrypoints.task.thread.no_new_privs.set(no_new_privs);
+        #[cfg(target_arch = "aarch64")]
+        entrypoints.task.thread.sve_vl_inherit.set(sve_vl_inherit);
+        // A program started by `execve` keeps an ignored `SIGCHLD`, while the broker starts
+        // each process without child reaping.
+        if entrypoints.task.signals.reaps_children() {
+            entrypoints.task.set_child_reaping(true);
+        }
+        entrypoints.task.adopt_orphans_if_first();
+        entrypoints.task.record_init_process();
+        entrypoints.task.open_signals();
 
+        // Capture the filename before shebang resolution replaces the path with the interpreter.
+        let execfn = alloc::ffi::CString::new(execfn.as_deref().unwrap_or(path))
+            .map_err(|_| loader::elf::ElfLoaderError::OpenError(Errno::EINVAL))?;
         let (path, argv) = entrypoints
             .task
             .resolve_shebang(alloc::string::String::from(path), argv)
             .map_err(loader::elf::ElfLoaderError::OpenError)?;
 
         entrypoints.task.load_program(
-            loader::elf::ElfLoader::new(&entrypoints.task, &path)?,
+            loader::elf::ElfLoader::new(&entrypoints.task, &path, &execfn)?,
             argv,
             envp,
         )?;
+        let process = LinuxShimProcess(entrypoints.task.process().clone());
+        Ok(LoadedProgram {
+            entrypoints,
+            process,
+        })
+    }
+
+    /// Continues a process duplicated by `fork` using the initial thread allocated during broker
+    /// negotiation.
+    ///
+    /// `load_image` fills page-aligned whole pages with the parent's process image from an
+    /// offset, possibly by mapping the image over them privately. The pages start zero-filled,
+    /// so ranges the image does not hold may be left untouched.
+    ///
+    /// Each memory region is restored at the parent's address and fails if the address is in
+    /// use. Regions formerly backed by files are restored as anonymous memory.
+    pub fn restore_fork(
+        &self,
+        startup: litebox_common_linux::program_startup::LinuxForkStartup,
+        initial_thread: litebox::thread::Thread,
+        load_image: impl FnMut(u64, &mut [u8]) -> Result<(), Errno>,
+    ) -> Result<LoadedProgram<Platform>, ForkRestoreError> {
+        self.restore_fork_with_memory(startup, initial_thread, |mm, regions| {
+            Task::restore_fork_image(mm, regions, load_image)
+        })
+    }
+
+    /// Continues a process whose address space was duplicated natively by the host, from the
+    /// encoded fork startup payload its parent sent through the broker.
+    ///
+    /// The shim must reuse the inherited memory manager through
+    /// [`LinuxShimBuilder::new_for_native_fork`]. Guest mappings and memory-management state are
+    /// retained without rebuilding their metadata, so a payload that carries memory regions or a
+    /// program break, as copy-based startup does, is rejected.
+    ///
+    /// # Safety
+    ///
+    /// The memory manager must be the one inherited with `startup` by a native clone. The copied
+    /// parent runtime must never use or release that manager or its mappings again.
+    pub unsafe fn restore_fork_from_native_clone(
+        &self,
+        startup: &[u8],
+        initial_thread: litebox::thread::Thread,
+    ) -> Result<LoadedProgram<Platform>, ForkRestoreError> {
+        let startup = decode_native_fork_startup(startup)?;
+        self.restore_fork_with_memory(startup, initial_thread, |_mm, _regions| Ok(()))
+    }
+
+    fn restore_fork_with_memory(
+        &self,
+        startup: litebox_common_linux::program_startup::LinuxForkStartup,
+        initial_thread: litebox::thread::Thread,
+        restore_memory: impl FnOnce(
+            &MemoryManager<Platform>,
+            &[litebox_common_linux::program_startup::ForkMemoryRegion],
+        ) -> Result<(), ForkRestoreError>,
+    ) -> Result<LoadedProgram<Platform>, ForkRestoreError> {
+        let litebox_common_linux::program_startup::LinuxForkStartup {
+            uid,
+            euid,
+            gid,
+            egid,
+            umask,
+            resource_limits,
+            dumpable,
+            no_new_privs,
+            comm,
+            blocked_signals,
+            signal_actions,
+            alternate_signal_stack,
+            registers,
+            vector_state,
+            #[cfg(target_arch = "aarch64")]
+            sve_vl_inherit,
+            thread_pointer,
+            syscall_entry_point,
+            set_child_tid,
+            clear_child_tid,
+            initial_program_break,
+            program_break,
+            regions,
+        } = startup;
+        let pid = self.0.process_id;
+        if syscall_entry_point != self.0.platform.get_syscall_entry_point() {
+            return Err(ForkRestoreError::IncompatibleRunner);
+        }
+        // Restoring keeps this runner's VL, but the duplicated guest code runs at the parent's.
+        #[cfg(target_arch = "aarch64")]
+        if vector_state.sve_vl() != self.0.platform.get_guest_sve_vl() {
+            return Err(ForkRestoreError::SveVectorLengthMismatch);
+        }
+
+        restore_memory(&self.0.mm, &regions)?;
+        if initial_program_break != 0 {
+            self.0
+                .mm
+                .restore_program_break(initial_program_break, program_break);
+        }
+
+        let files = syscalls::file::FilesState::from_broker(&self.0, None)
+            .map_err(ForkRestoreError::Descriptors)?;
+        let credentials = Arc::new(syscalls::process::Credentials {
+            uid,
+            euid,
+            gid,
+            egid,
+        });
+        let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
+        let fs_state = syscalls::file::FsState::new(context);
+        fs_state.set_umask(umask);
+
+        let signals = syscalls::signal::SignalState::forked(
+            blocked_signals,
+            &signal_actions,
+            alternate_signal_stack,
+        );
+        let thread = syscalls::process::ThreadState::new_process(
+            pid,
+            Some(initial_thread),
+            &signals,
+            resource_limits,
+        );
+        thread.no_new_privs.set(no_new_privs);
+        #[cfg(target_arch = "aarch64")]
+        thread.sve_vl_inherit.set(sve_vl_inherit);
+        thread.set_forked_init_state(
+            registers,
+            alloc::boxed::Box::new(vector_state),
+            thread_pointer,
+            set_child_tid,
+            clear_child_tid,
+        );
+        let entrypoints = crate::LinuxShimEntrypoints {
+            _not_send: core::marker::PhantomData,
+            task: Task {
+                global: self.0.clone(),
+                litebox_thread: Cell::new(None),
+                thread,
+                wait_state: wait::WaitState::new(self.0.platform),
+                shared_futex_waiter: core::cell::OnceCell::new(),
+                vfork: RefCell::new(None),
+                pid,
+                credentials,
+                comm: comm.into(),
+                fs: Arc::new(fs_state).into(),
+                files: Arc::new(files).into(),
+                signals,
+            },
+        };
+        entrypoints
+            .task
+            .process()
+            .dumpable
+            .store(dumpable, core::sync::atomic::Ordering::Relaxed);
+        // The broker starts each process without child reaping.
+        if entrypoints.task.signals.reaps_children() {
+            entrypoints.task.set_child_reaping(true);
+        }
+        entrypoints.task.record_init_process();
+        entrypoints.task.open_signals();
         let process = LinuxShimProcess(entrypoints.task.process().clone());
         Ok(LoadedProgram {
             entrypoints,
@@ -447,28 +810,8 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
         &self.0.mm
     }
 
-    /// Perform queued network interactions with the outside world.
-    ///
-    /// This function should be invoked in a loop, based on the returned advice.
-    pub fn perform_network_interaction(
-        &self,
-    ) -> litebox::net::PlatformInteractionReinvocationAdvice {
-        self.0.net.lock().perform_platform_interaction()
-    }
-
-    /// Establish a TCP connection to the given address.
-    ///
-    /// Returns a [`transport::ShimTransport`] that can be used as a
-    /// byte-stream transport (e.g., for a 9P filesystem client).
-    pub fn tcp_connection(
-        &self,
-        addr: core::net::SocketAddr,
-    ) -> Result<transport::ShimTransport<Platform>, Errno> {
-        transport::ShimTransport::connect(self.0.clone(), addr)
-    }
-
     pub fn litebox(&self) -> &LiteBox<Platform> {
-        &self.0.litebox
+        self.0.litebox.as_ref()
     }
 
     /// Returns the platform this shim was built with.
@@ -482,10 +825,52 @@ pub struct LoadedProgram<Platform: ShimPlatform> {
     pub process: LinuxShimProcess<Platform>,
 }
 
+/// Decodes native fork startup state, which leaves memory state to the inherited manager.
+fn decode_native_fork_startup(
+    startup: &[u8],
+) -> Result<litebox_common_linux::program_startup::LinuxForkStartup, ForkRestoreError> {
+    use litebox_common_linux::program_startup::LinuxProcessStartup;
+
+    match LinuxProcessStartup::decode(startup) {
+        Ok(LinuxProcessStartup::Fork(startup))
+            if startup.regions.is_empty()
+                && startup.initial_program_break == 0
+                && startup.program_break == 0 =>
+        {
+            Ok(*startup)
+        }
+        _ => Err(ForkRestoreError::InvalidStartup),
+    }
+}
+
+/// A failure to continue a process duplicated by `fork`.
+#[derive(Debug, thiserror::Error)]
+pub enum ForkRestoreError {
+    /// The startup payload is not native fork startup state.
+    #[error("invalid native fork startup")]
+    InvalidStartup,
+    /// The runner's code addresses differ from the parent's runner.
+    #[error("the runner's address layout differs from the parent's")]
+    IncompatibleRunner,
+    /// The runner's SVE vector length differs from the parent's.
+    #[cfg(target_arch = "aarch64")]
+    #[error("the runner's SVE vector length differs from the parent's")]
+    SveVectorLengthMismatch,
+    /// A memory region could not be restored at its address.
+    #[error("failed to restore the memory region at {0:#x}")]
+    Memory(usize, #[source] MappingError),
+    /// The process image could not be read.
+    #[error("failed to read the process image")]
+    Image(#[source] Errno),
+    /// The broker descriptor table could not be read.
+    #[error("failed to read the broker descriptor table")]
+    Descriptors(#[source] Errno),
+}
+
 /// A handle to a process loaded via [`LinuxShim::load_program`].
 ///
 /// This can be used to wait for the process to exit.
-pub struct LinuxShimProcess<Platform: ShimPlatform>(Arc<syscalls::process::Process<Platform>>);
+pub struct LinuxShimProcess<Platform: ShimPlatform>(Arc<syscalls::process::ProcessState<Platform>>);
 
 impl<Platform: ShimPlatform> LinuxShimProcess<Platform> {
     /// Wait for the process to exit, returning its exit code.
@@ -497,163 +882,24 @@ impl<Platform: ShimPlatform> LinuxShimProcess<Platform> {
         }
     }
 
+    /// Wait for the process to exit, returning its termination status.
+    pub fn wait_for_exit_status(&self) -> ProcessExitStatus {
+        match self.0.wait_for_exit() {
+            syscalls::process::ExitStatus::Exit(v) => ProcessExitStatus::Exited {
+                code: u32::from(v.cast_unsigned()),
+            },
+            syscalls::process::ExitStatus::Signal(signal) => ProcessExitStatus::Signaled {
+                signal: signal.as_i32().cast_unsigned(),
+            },
+        }
+    }
+
     /// Wait for the process to exit, returning an exit code suitable for a Unix shell.
     pub fn wait_for_unix_shell_exit_code(&self) -> i32 {
         match self.0.wait_for_exit() {
             syscalls::process::ExitStatus::Exit(v) => i32::from(v) & 0xff,
             syscalls::process::ExitStatus::Signal(signal) => signal.as_i32() + 128,
         }
-    }
-}
-
-/// Initial filesystem entries for the Linux shim.
-///
-/// Prepend these to caller-specific entries passed to [`litebox::fs::in_mem::InMem::new_initialized`].
-// TODO: Might want to have a real procfs instead of static symlinks for the stdio descriptors.
-pub fn default_fs_entries() -> impl Iterator<Item = (&'static str, litebox::fs::in_mem::InitialNode)>
-{
-    use litebox::fs::{Mode, UserInfo, in_mem::InitialNode};
-
-    ["/proc", "/proc/self", "/proc/self/fd"]
-        .into_iter()
-        .map(|path| {
-            (
-                path,
-                InitialNode::Directory {
-                    mode: Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
-                    owner: UserInfo::ROOT,
-                },
-            )
-        })
-        .chain(
-            [
-                ("/proc/self/fd/0", "/dev/stdin"),
-                ("/proc/self/fd/1", "/dev/stdout"),
-                ("/proc/self/fd/2", "/dev/stderr"),
-            ]
-            .into_iter()
-            .map(|(path, target)| {
-                (
-                    path,
-                    InitialNode::Symlink {
-                        mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: UserInfo::ROOT,
-                        target: target.into(),
-                    },
-                )
-            }),
-        )
-}
-
-/// Create the default file system with the given in-memory layer and tar data.
-fn default_fs<Platform: ShimPlatform>(
-    litebox: &LiteBox<Platform>,
-    in_mem: litebox::fs::in_mem::InMem<Platform>,
-    tar_data: Cow<'static, [u8]>,
-) -> LinuxFS<Platform> {
-    litebox::fs::resolver::Resolver::new(
-        litebox,
-        litebox::fs::composer::Composer::builder()
-            .mount_nestable("/", |allocators| {
-                litebox::fs::overlay::Overlay::new(
-                    litebox,
-                    in_mem,
-                    litebox::fs::tar_ro::TarRo::new(tar_data, allocators.next()),
-                    allocators.next(),
-                )
-            })
-            .mount("/dev", |allocator| {
-                litebox::fs::devices::Devices::new(litebox, allocator)
-            })
-            .build()
-            .unwrap(),
-    )
-}
-
-// Special override so that `GETFL` can return stdio-specific flags
-#[derive(Clone)]
-pub(crate) struct StdioStatusFlags(litebox::fs::OFlags);
-
-impl<Platform: ShimPlatform> syscalls::file::FilesState<Platform> {
-    fn initialize_stdio_in_shared_descriptors_table(
-        &self,
-        global: &GlobalState<Platform>,
-        context: &litebox::fs::resolver::Context,
-    ) {
-        use litebox::fs::{Mode, OFlags};
-        let stdin = self
-            .fs
-            .open(context, "/dev/stdin", OFlags::RDONLY, Mode::empty())
-            .unwrap();
-        let stdout = self
-            .fs
-            .open(context, "/dev/stdout", OFlags::WRONLY, Mode::empty())
-            .unwrap();
-        let stderr = self
-            .fs
-            .open(context, "/dev/stderr", OFlags::WRONLY, Mode::empty())
-            .unwrap();
-        let mut dt = global.litebox.descriptor_table_mut();
-        let mut rds = self.raw_descriptor_store.write();
-        for (raw_fd, fd, stream) in [
-            (0, stdin, litebox::platform::StdioStream::Stdin),
-            (1, stdout, litebox::platform::StdioStream::Stdout),
-            (2, stderr, litebox::platform::StdioStream::Stderr),
-        ] {
-            let status_flags = OFlags::APPEND | OFlags::RDWR;
-            debug_assert_eq!(OFlags::STATUS_FLAGS_MASK & status_flags, status_flags);
-            let old = dt.set_entry_metadata(&fd, StdioStatusFlags(status_flags));
-            assert!(old.is_none());
-            let old = dt.set_entry_metadata(&fd, stream);
-            assert!(old.is_none());
-            let success = rds.fd_into_specific_raw_integer(fd, raw_fd);
-            assert!(success);
-        }
-    }
-}
-
-impl<Platform: ShimPlatform> Task<Platform> {
-    fn close_on_exec(&self) {
-        let files = self.files.borrow();
-        let alive_fds: Vec<usize> = files.raw_descriptor_store.read().iter_alive().collect();
-        for raw_fd in alive_fds {
-            if let Ok(fd) = files.typed_fd_from_raw(raw_fd)
-                && syscalls::file::get_file_descriptor_flags(&fd, &self.global)
-                    .contains(litebox_common_linux::FileDescriptorFlags::FD_CLOEXEC)
-            {
-                let _ = self.do_close(raw_fd);
-            }
-        }
-    }
-}
-
-impl<Platform: ShimPlatform> syscalls::file::FilesState<Platform> {
-    /// Resolve a userland fd number, rejecting negative values with `EBADF`.
-    pub(crate) fn typed_fd(&self, fd: i32) -> Result<syscalls::file::AnyTypedFd<Platform>, Errno> {
-        self.typed_fd_from_raw(usize::try_from(fd).map_err(|_| Errno::EBADF)?)
-    }
-
-    pub(crate) fn typed_fd_from_raw(
-        &self,
-        fd: usize,
-    ) -> Result<syscalls::file::AnyTypedFd<Platform>, Errno> {
-        let rds = self.raw_descriptor_store.read();
-
-        macro_rules! resolve_fd {
-            ($subsystem:ty, $variant:ident) => {
-                if let Ok(fd) = rds.fd_from_raw_integer::<$subsystem>(fd) {
-                    return Ok(syscalls::file::AnyTypedFd::$variant(fd));
-                }
-            };
-        }
-
-        resolve_fd!(LinuxFS<Platform>, Fs);
-        resolve_fd!(Network<Platform>, Network);
-        resolve_fd!(Pipes<Platform>, Pipes);
-        resolve_fd!(syscalls::eventfd::EventfdSubsystem<Platform>, Eventfd);
-        resolve_fd!(syscalls::epoll::EpollSubsystem<Platform>, Epoll);
-        resolve_fd!(syscalls::unix::UnixSocketSubsystem<Platform>, Unix);
-        Err(Errno::EBADF)
     }
 }
 
@@ -684,44 +930,26 @@ impl ToSyscallResult for Result<u32, Errno> {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    /// A wrapper function around `do_pread_with_user_buf` that copies data in chunks to avoid OOMing.
-    fn pread_with_user_buf(
+    /// Handle syscalls `readlink` and `readlinkat`, copying the target into the guest's `buf`.
+    fn readlink_to_user(
         &self,
-        fd: i32,
+        dirfd: i32,
+        pathname: UserPtr<core::ffi::c_char>,
         buf: UserPtrMut<u8>,
-        count: usize,
-        offset: i64,
+        bufsiz: i32,
     ) -> Result<usize, Errno> {
-        self.with_typed_fd(fd, |fd| self.do_pread_with_user_buf(fd, buf, count, offset))
-    }
-
-    fn do_pread_with_user_buf(
-        &self,
-        fd: &syscalls::file::AnyTypedFd<Platform>,
-        buf: UserPtrMut<u8>,
-        count: usize,
-        offset: i64,
-    ) -> Result<usize, Errno> {
-        let mut kernel_buf = vec![0u8; count.min(MAX_KERNEL_BUF_SIZE)];
-        let mut read_total = 0;
-        while read_total < count {
-            let to_read = (count - read_total).min(kernel_buf.len());
-            let read_offset = offset
-                .checked_add(read_total.reinterpret_as_signed() as i64)
-                .and_then(|offset| usize::try_from(offset).ok())
-                .ok_or(Errno::EINVAL)?;
-            match self.do_read(fd, &mut kernel_buf[..to_read], Some(read_offset)) {
-                Ok(0) => break, // EOF
-                Ok(size) => {
-                    buf.copy_from_slice::<Platform>(read_total, &kernel_buf[..size])
-                        .ok_or(Errno::EFAULT)?;
-                    read_total += size;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        assert!(read_total <= count);
-        Ok(read_total)
+        // Like Linux, which checks the size before the path.
+        let bufsiz = usize::try_from(bufsiz)
+            .ok()
+            .filter(|&size| size > 0)
+            .ok_or(Errno::EINVAL)?;
+        let path = pathname.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+        let path = path.to_str().map_err(|_| Errno::EINVAL)?;
+        let mut kernel_buf = vec![0u8; bufsiz.min(MAX_KERNEL_BUF_SIZE)];
+        let size = self.sys_readlinkat(dirfd, path, &mut kernel_buf)?;
+        buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
+            .ok_or(Errno::EFAULT)?;
+        Ok(size)
     }
 
     /// Handle Linux syscalls and dispatch them to LiteBox implementations.
@@ -729,15 +957,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// # Panics
     ///
     /// Unsupported syscalls or arguments would trigger a panic for development purposes.
-    fn handle_syscall_request(&self, ctx: &mut litebox_common_linux::PtRegs) {
-        let return_value = match self.do_syscall(ctx) {
+    ///
+    /// Returns how the syscall restarts if a signal interrupted it. Its return value is then
+    /// `EINTR` until signal delivery decides.
+    fn handle_syscall_request(
+        &self,
+        ctx: &mut litebox_common_linux::PtRegs,
+    ) -> Option<SyscallRestart> {
+        let result = self.do_syscall(ctx);
+        let restart = result.err().and_then(SyscallRestart::from_errno);
+        let return_value = match result {
             Ok(v) => v,
-            Err(err) => (err.as_neg() as isize).reinterpret_as_unsigned(),
+            Err(err) => (err.without_restart().as_neg() as isize).reinterpret_as_unsigned(),
         };
-        #[cfg(target_arch = "x86_64")]
-        {
-            ctx.rax = return_value;
-        }
+        ctx.set_syscall_result(return_value);
+        restart
     }
 
     fn do_syscall(&self, ctx: &mut litebox_common_linux::PtRegs) -> Result<usize, Errno> {
@@ -748,11 +982,105 @@ impl<Platform: ShimPlatform> Task<Platform> {
             };
         }
 
-        #[cfg(target_arch = "x86_64")]
-        let syscall_number = ctx.orig_rax;
+        let syscall_number = ctx.syscall_number();
         let request = SyscallRequest::try_from_raw(syscall_number, ctx, log_unsupported_fmt)?;
+        // A vfork child runs in its parent's runner and makes broker requests as the parent, so it
+        // may only make syscalls known to behave as they would for the child. Any other request
+        // might act on the parent's state, so it terminates the shared runner instead. A request
+        // that fails to decode has already returned its error above, since nothing ran.
+        let is_vfork_child = self.vfork.borrow().is_some();
+        if is_vfork_child
+            && !matches!(
+                &request,
+                SyscallRequest::Exit { .. }
+                    | SyscallRequest::ExitGroup { .. }
+                    | SyscallRequest::Execve { .. }
+                    | SyscallRequest::Getpid
+                    | SyscallRequest::Getppid
+                    | SyscallRequest::Gettid
+                    // The child shares its parent's credentials until it calls `execve`.
+                    | SyscallRequest::Getuid
+                    | SyscallRequest::Geteuid
+                    | SyscallRequest::Getgid
+                    | SyscallRequest::Getegid
+                    | SyscallRequest::Getgroups { .. }
+                    | SyscallRequest::Getresuid { .. }
+                    | SyscallRequest::Getresgid { .. }
+                    | SyscallRequest::SetUserIds { .. }
+                    | SyscallRequest::SetGroupIds { .. }
+                    | SyscallRequest::Setpgid { .. }
+                    | SyscallRequest::Getpgid { .. }
+                    | SyscallRequest::Getpgrp
+                    | SyscallRequest::Setsid
+                    | SyscallRequest::Getsid { .. }
+                    | SyscallRequest::Unshare { .. }
+                    | SyscallRequest::Shmget { .. }
+                    | SyscallRequest::Shmat { .. }
+                    | SyscallRequest::Shmdt { .. }
+                    | SyscallRequest::Shmctl { .. }
+                    | SyscallRequest::Setns { .. }
+                    | SyscallRequest::Uname { .. }
+                    | SyscallRequest::Sethostname { .. }
+                    | SyscallRequest::Setdomainname { .. }
+                    | SyscallRequest::Ioctl {
+                        arg: IoctlArg::TIOCSCTTY(_) | IoctlArg::TIOCSPGRP(_),
+                        ..
+                    }
+                    | SyscallRequest::Getrlimit { .. }
+                    | SyscallRequest::Setrlimit { .. }
+                    | SyscallRequest::Prlimit { pid: 0, .. }
+                    | SyscallRequest::Prctl {
+                        args: PrctlArg::GetDumpable
+                            | PrctlArg::SetDumpable(_)
+                            | PrctlArg::GetNoNewPrivs
+                            | PrctlArg::SetNoNewPrivs
+                            | PrctlArg::GetPDeathSig(_)
+                            | PrctlArg::SetPDeathSig(_),
+                    }
+                    | SyscallRequest::Kill { .. }
+                    | SyscallRequest::PidfdOpen { .. }
+                    | SyscallRequest::PidfdSendSignal { .. }
+                    | SyscallRequest::RtSigaction { .. }
+                    | SyscallRequest::RtSigprocmask { .. }
+                    | SyscallRequest::RtSigreturn
+                    | SyscallRequest::Sigaltstack { .. }
+                    | SyscallRequest::Close { .. }
+                    | SyscallRequest::CloseRange { .. }
+                    | SyscallRequest::Dup { .. }
+                    | SyscallRequest::Fcntl {
+                        arg: FcntlArg::GETFD | FcntlArg::SETFD(_) | FcntlArg::DUPFD { .. },
+                        ..
+                    }
+                    | SyscallRequest::Openat { .. }
+                    | SyscallRequest::Pipe2 { .. }
+                    | SyscallRequest::Socket { .. }
+                    | SyscallRequest::Socketpair { .. }
+                    | SyscallRequest::Accept { .. }
+                    | SyscallRequest::Eventfd2 { .. }
+                    | SyscallRequest::TimerfdCreate { .. }
+                    | SyscallRequest::EpollCreate { .. }
+                    | SyscallRequest::Write { .. }
+                    | SyscallRequest::Chdir { .. }
+                    | SyscallRequest::Fchdir { .. }
+                    | SyscallRequest::Getcwd { .. }
+                    | SyscallRequest::Readlink { .. }
+                    | SyscallRequest::Readlinkat { .. }
+                    | SyscallRequest::Umask { .. }
+            )
+        {
+            log_unsupported!("syscall {syscall_number} in vfork child: {request:?}");
+            return Ok(self.abort_vfork_window());
+        }
 
         match request {
+            // The vfork child is the only thread of its process, so `exit` also ends the process.
+            SyscallRequest::Exit { status } | SyscallRequest::ExitGroup { status }
+                if is_vfork_child =>
+            {
+                // Like Linux, only the low byte of the status is reported.
+                let code = status.cast_unsigned() & 0xff;
+                Ok(self.exit_vfork_child(ProcessExitStatus::Exited { code }, ctx))
+            }
             SyscallRequest::Exit { status } => {
                 self.sys_exit(status);
                 Ok(0)
@@ -767,65 +1095,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 envp,
             } => self.sys_execve(pathname, argv, envp, ctx),
             SyscallRequest::Read { fd, buf, count } => {
-                // Note some applications (e.g., `node`) seem to assume that getting fewer bytes than
-                // requested indicates EOF.
-                if count <= MAX_KERNEL_BUF_SIZE {
-                    let mut kernel_buf = vec![0u8; count.min(MAX_KERNEL_BUF_SIZE)];
-                    self.sys_read(fd, &mut kernel_buf, None).and_then(|size| {
-                        buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
-                            .map(|()| size)
-                            .ok_or(Errno::EFAULT)
-                    })
-                } else {
-                    // If the read size is too large, we need to do some extra work to avoid OOMing.
-                    // We read data in chunks and update the file offset ourselves only if the read succeeds.
-                    self.with_typed_fd(fd, |fd| {
-                        self.do_seek(
-                            fd,
-                            0,
-                            litebox::fs::SeekWhence::RelativeToCurrentOffset,
-                        )
-                        .inspect_err(|e| {
-                            match *e {
-                                Errno::EBADF => (), // safe errors to return
-                                Errno::ESPIPE => {
-                                    unimplemented!("read on non-seekable fds with large buffers");
-                                }
-                                Errno::EINVAL => {
-                                    unreachable!("seekable file should not return EINVAL when getting current offset");
-                                }
-                                _ => {
-                                    unimplemented!("unexpected error from lseek: {}", e);
-                                }
-                            }
-                        })
-                        .and_then(|cur_loc| {
-                            self.do_pread_with_user_buf(
-                                fd,
-                                buf,
-                                count,
-                                i64::try_from(cur_loc).unwrap(),
-                            )
-                            .inspect(|read_total| {
-                                // Update the file offset to reflect the read we just did.
-                                self.do_seek(
-                                    fd,
-                                    (cur_loc + read_total).reinterpret_as_signed(),
-                                    litebox::fs::SeekWhence::RelativeToBeginning,
-                                )
-                                // Given that previous lseek and pread succeeded, this lseek should also succeed.
-                                .expect("lseek failed");
-                            })
-                        })
-                    })
-                }
+                let iov = IoReadVec {
+                    iov_base: buf,
+                    iov_len: count,
+                };
+                self.sys_read(fd, GuestReadBuffer::<Platform>::single(&iov), None)
             }
-            SyscallRequest::Write { fd, buf, count } => match buf.to_owned_slice::<Platform>(count)
-            {
-                Some(buf) => self.sys_write(fd, &buf, None),
-                None => Err(Errno::EFAULT),
-            },
+            SyscallRequest::Write { fd, buf, count } => {
+                let iov = IoWriteVec {
+                    iov_base: buf,
+                    iov_len: count,
+                };
+                self.sys_write(fd, GuestWriteBuffer::<Platform>::single(&iov), None)
+            }
             SyscallRequest::Close { fd } => syscall!(sys_close(fd)),
+            SyscallRequest::CloseRange { first, last, flags } => {
+                syscall!(sys_close_range(first, last, flags))
+            }
             SyscallRequest::Lseek { fd, offset, whence } => {
                 use litebox::utils::TruncateExt as _;
                 syscalls::file::try_into_whence(whence.trunc())
@@ -842,6 +1128,103 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     let path = path.to_str().map_err(|_| Errno::EINVAL)?;
                     syscall!(sys_mkdirat(dirfd, path, mode))
                 }),
+            SyscallRequest::Mount {
+                source,
+                target,
+                filesystemtype,
+                mountflags,
+                data,
+            } => {
+                // Like Linux, read the options whether or not the operation uses them.
+                let options = match data {
+                    Some(data) => data.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)? != 0,
+                    None => false,
+                };
+                let target = target.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+                let filesystemtype = filesystemtype
+                    .map(|filesystemtype| {
+                        filesystemtype
+                            .to_cstring::<Platform>()
+                            .ok_or(Errno::EFAULT)?
+                            .into_string()
+                            .map_err(|_| Errno::EINVAL)
+                    })
+                    .transpose()?;
+                // Only a move uses the source, which must then be UTF-8.
+                let source = source
+                    .map(|source| source.to_cstring::<Platform>().ok_or(Errno::EFAULT))
+                    .transpose()?
+                    .and_then(|source| source.into_string().ok());
+                let target = target.to_str().map_err(|_| Errno::EINVAL)?;
+                syscall!(sys_mount(
+                    source.as_deref(),
+                    target,
+                    filesystemtype.as_deref(),
+                    mountflags,
+                    options
+                ))
+            }
+            SyscallRequest::Symlinkat {
+                target,
+                dirfd,
+                linkpath,
+            } => {
+                let target = target.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+                let linkpath = linkpath.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+                let target = target.to_str().map_err(|_| Errno::EINVAL)?;
+                let linkpath = linkpath.to_str().map_err(|_| Errno::EINVAL)?;
+                syscall!(sys_symlinkat(target, dirfd, linkpath))
+            }
+            SyscallRequest::Fchmod { fd, mode } => syscall!(sys_fchmod(fd, mode)),
+            SyscallRequest::Fchmodat {
+                dirfd,
+                pathname,
+                mode,
+            } => pathname
+                .to_cstring::<Platform>()
+                .map_or(Err(Errno::EFAULT), |path| {
+                    let path = path.to_str().map_err(|_| Errno::EINVAL)?;
+                    syscall!(sys_fchmodat(dirfd, path, mode))
+                }),
+            SyscallRequest::Utimensat {
+                dirfd,
+                pathname,
+                times,
+                flags,
+            } => {
+                syscall!(sys_utimensat(dirfd, pathname, times, flags))
+            }
+            #[cfg(target_arch = "x86_64")]
+            SyscallRequest::Utime { pathname, times } => syscall!(sys_utime(pathname, times)),
+            #[cfg(target_arch = "x86_64")]
+            SyscallRequest::Utimes { pathname, times } => {
+                syscall!(sys_futimesat(
+                    litebox_common_linux::AT_FDCWD,
+                    Some(pathname),
+                    times
+                ))
+            }
+            #[cfg(target_arch = "x86_64")]
+            SyscallRequest::Futimesat {
+                dirfd,
+                pathname,
+                times,
+            } => {
+                syscall!(sys_futimesat(dirfd, pathname, times))
+            }
+            SyscallRequest::Fchown { fd, owner, group } => syscall!(sys_fchown(fd, owner, group)),
+            SyscallRequest::Fchownat {
+                dirfd,
+                pathname,
+                owner,
+                group,
+                flags,
+            } => pathname
+                .to_cstring::<Platform>()
+                .map_or(Err(Errno::EFAULT), |path| {
+                    let path = path.to_str().map_err(|_| Errno::EINVAL)?;
+                    syscall!(sys_fchownat(dirfd, path, owner, group, flags))
+                }),
             SyscallRequest::Chdir { pathname } => {
                 pathname
                     .to_cstring::<Platform>()
@@ -850,35 +1233,57 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         syscall!(sys_chdir(path))
                     })
             }
+            SyscallRequest::Fchdir { fd } => syscall!(sys_fchdir(fd)),
             SyscallRequest::RtSigprocmask {
                 how,
                 set,
                 oldset,
                 sigsetsize,
             } => self.sys_rt_sigprocmask(how, set, oldset, sigsetsize),
+            SyscallRequest::RtSigpending { set, sigsetsize } => {
+                self.sys_rt_sigpending(set, sigsetsize)
+            }
+            SyscallRequest::RtSigtimedwait {
+                set,
+                info,
+                timeout,
+                sigsetsize,
+            } => self.sys_rt_sigtimedwait(set, info, timeout, sigsetsize),
+            SyscallRequest::RtSigsuspend { mask, sigsetsize } => {
+                self.sys_rt_sigsuspend(mask, sigsetsize)
+            }
             SyscallRequest::RtSigaction {
                 signum,
                 act,
                 oldact,
                 sigsetsize,
             } => self.sys_rt_sigaction(signum, act, oldact, sigsetsize),
-            SyscallRequest::RtSigreturn => self.sys_rt_sigreturn(ctx),
+            SyscallRequest::RtSigreturn => Ok(self.sys_rt_sigreturn(ctx)),
             SyscallRequest::Ioctl { fd, arg } => syscall!(sys_ioctl(fd, arg)),
             SyscallRequest::Pread64 {
                 fd,
                 buf,
                 count,
                 offset,
-            } => self.pread_with_user_buf(fd, buf, count, offset),
+            } => {
+                let iov = IoReadVec {
+                    iov_base: buf,
+                    iov_len: count,
+                };
+                self.sys_pread64(fd, GuestReadBuffer::<Platform>::single(&iov), offset)
+            }
             SyscallRequest::Pwrite64 {
                 fd,
                 buf,
                 count,
                 offset,
-            } => match buf.to_owned_slice::<Platform>(count) {
-                Some(buf) => self.sys_pwrite64(fd, &buf, offset),
-                None => Err(Errno::EFAULT),
-            },
+            } => {
+                let iov = IoWriteVec {
+                    iov_base: buf,
+                    iov_len: count,
+                };
+                self.sys_pwrite64(fd, GuestWriteBuffer::<Platform>::single(&iov), offset)
+            }
             SyscallRequest::Sendfile {
                 out_fd,
                 in_fd,
@@ -908,6 +1313,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .sys_mremap(old_addr, old_size, new_size, flags, new_addr)
                 .map(|ptr| ptr.as_usize()),
             SyscallRequest::Munmap { addr, length } => syscall!(sys_munmap(addr, length)),
+            SyscallRequest::Shmget { key, size, shmflg } => syscall!(sys_shmget(key, size, shmflg)),
+            SyscallRequest::Shmat {
+                shmid,
+                shmaddr,
+                shmflg,
+            } => self
+                .sys_shmat(shmid, shmaddr, shmflg)
+                .map(|ptr| ptr.as_usize()),
+            SyscallRequest::Shmdt { shmaddr } => syscall!(sys_shmdt(shmaddr)),
+            SyscallRequest::Shmctl { shmid, cmd, buf } => syscall!(sys_shmctl(shmid, cmd, buf)),
             SyscallRequest::Brk { addr } => self.sys_brk(addr),
             SyscallRequest::Readv { fd, iovec, iovcnt } => self.sys_readv(fd, iovec, iovcnt),
             SyscallRequest::Writev { fd, iovec, iovcnt } => self.sys_writev(fd, iovec, iovcnt),
@@ -941,6 +1356,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 length,
                 behavior,
             } => syscall!(sys_madvise(addr, length, behavior)),
+            SyscallRequest::Msync {
+                addr,
+                length,
+                flags,
+            } => syscall!(sys_msync(addr, length, flags)),
             SyscallRequest::Dup {
                 oldfd,
                 newfd,
@@ -1033,7 +1453,29 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 addrlen,
             } => syscall!(sys_getpeername(sockfd, addr, addrlen)),
             SyscallRequest::Uname { buf } => syscall!(sys_uname(buf)),
+            SyscallRequest::Sethostname { name, len } => syscall!(sys_sethostname(name, len)),
+            SyscallRequest::Setdomainname { name, len } => {
+                syscall!(sys_setdomainname(name, len))
+            }
+            SyscallRequest::Statfs { pathname, buf } => {
+                pathname
+                    .to_cstring::<Platform>()
+                    .map_or(Err(Errno::EFAULT), |path| {
+                        let path = path.to_str().map_err(|_| Errno::EINVAL)?;
+                        self.sys_statfs(path).and_then(|statfs| {
+                            buf.write_at_offset::<Platform>(0, statfs)
+                                .ok_or(Errno::EFAULT)
+                                .map(|()| 0)
+                        })
+                    })
+            }
+            SyscallRequest::Fstatfs { fd, buf } => self.sys_fstatfs(fd).and_then(|statfs| {
+                buf.write_at_offset::<Platform>(0, statfs)
+                    .ok_or(Errno::EFAULT)
+                    .map(|()| 0)
+            }),
             SyscallRequest::Fcntl { fd, arg } => syscall!(sys_fcntl(fd, arg)),
+            SyscallRequest::Flock { fd, operation } => syscall!(sys_flock(fd, operation)),
             SyscallRequest::Getcwd { buf, size: count } => {
                 let mut kernel_buf = vec![0u8; count.min(MAX_KERNEL_BUF_SIZE)];
                 self.sys_getcwd(&mut kernel_buf).and_then(|size| {
@@ -1070,17 +1512,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 pathname,
                 buf,
                 bufsiz,
-            } => pathname
-                .to_cstring::<Platform>()
-                .map_or(Err(Errno::EFAULT), |path| {
-                    let mut kernel_buf = vec![0u8; bufsiz.min(MAX_KERNEL_BUF_SIZE)];
-                    let path = path.to_str().map_err(|_| Errno::EINVAL)?;
-                    self.sys_readlink(path, &mut kernel_buf).and_then(|size| {
-                        buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
-                            .map(|()| size)
-                            .ok_or(Errno::EFAULT)
-                    })
-                }),
+            } => self.readlink_to_user(litebox_common_linux::AT_FDCWD, pathname, buf, bufsiz),
+            SyscallRequest::Poll { fds, nfds, timeout } => self.sys_poll(fds, nfds, timeout),
             SyscallRequest::Ppoll {
                 fds,
                 nfds,
@@ -1101,18 +1534,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 pathname,
                 buf,
                 bufsiz,
-            } => pathname
-                .to_cstring::<Platform>()
-                .map_or(Err(Errno::EFAULT), |path| {
-                    let mut kernel_buf = vec![0u8; bufsiz.min(MAX_KERNEL_BUF_SIZE)];
-                    let path = path.to_str().map_err(|_| Errno::EINVAL)?;
-                    self.sys_readlinkat(dirfd, path, &mut kernel_buf)
-                        .and_then(|size| {
-                            buf.copy_from_slice::<Platform>(0, &kernel_buf[..size])
-                                .map(|()| size)
-                                .ok_or(Errno::EFAULT)
-                        })
-                }),
+            } => self.readlink_to_user(dirfd, pathname, buf, bufsiz),
             SyscallRequest::Gettimeofday { tv, tz } => syscall!(sys_gettimeofday(tv, tz)),
             SyscallRequest::ClockGettime { clockid, tp } => {
                 litebox_common_linux::ClockId::try_from(clockid)
@@ -1143,6 +1565,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .and_then(|clock_id| {
                     syscall!(sys_clock_nanosleep(clock_id, flags, request, remain))
                 }),
+            SyscallRequest::Getrusage { who, usage } => syscall!(sys_getrusage(who, usage)),
+            SyscallRequest::Times { buf } => syscall!(sys_times(buf)),
             SyscallRequest::Time { tloc } => self
                 .sys_time(tloc)
                 .and_then(|second| usize::try_from(second).or(Err(Errno::EOVERFLOW))),
@@ -1158,6 +1582,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     syscall!(sys_openat(dirfd, path, flags, mode))
                 }),
             SyscallRequest::Ftruncate { fd, length } => syscall!(sys_ftruncate(fd, length)),
+            SyscallRequest::Fsync { fd, data_only } => syscall!(sys_fsync(fd, data_only)),
             SyscallRequest::Mknodat {
                 dirfd,
                 pathname,
@@ -1169,6 +1594,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     let path = path.to_str().map_err(|_| Errno::EINVAL)?;
                     syscall!(sys_mknodat(dirfd, path, mode_and_type, dev))
                 }),
+            SyscallRequest::Renameat2 {
+                olddirfd,
+                oldpath,
+                newdirfd,
+                newpath,
+                flags,
+            } => {
+                let oldpath = oldpath.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+                let newpath = newpath.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+                let oldpath = oldpath.to_str().map_err(|_| Errno::EINVAL)?;
+                let newpath = newpath.to_str().map_err(|_| Errno::EINVAL)?;
+                syscall!(sys_renameat2(olddirfd, oldpath, newdirfd, newpath, flags))
+            }
             SyscallRequest::Unlinkat {
                 dirfd,
                 pathname,
@@ -1208,7 +1646,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .ok_or(Errno::EFAULT)
                     .map(|()| 0)
             }),
-            #[cfg(target_arch = "x86_64")]
             SyscallRequest::Newfstatat {
                 dirfd,
                 pathname,
@@ -1252,25 +1689,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::Eventfd2 { initval, flags } => {
                 syscall!(sys_eventfd2(initval, flags))
             }
-            SyscallRequest::Pipe2 { pipefd, flags } => {
-                self.sys_pipe2(flags).and_then(|(read_fd, write_fd)| {
-                    pipefd
-                        .write_at_offset::<Platform>(0, read_fd)
-                        .ok_or(Errno::EFAULT)?;
-                    pipefd
-                        .write_at_offset::<Platform>(1, write_fd)
-                        .ok_or(Errno::EFAULT)?;
-                    Ok(0)
-                })
+            SyscallRequest::TimerfdCreate { clockid, flags } => {
+                syscall!(sys_timerfd_create(clockid, flags))
             }
+            SyscallRequest::TimerfdSettime {
+                fd,
+                flags,
+                new_value,
+                old_value,
+            } => syscall!(sys_timerfd_settime(fd, flags, new_value, old_value)),
+            SyscallRequest::TimerfdGettime { fd, curr_value } => {
+                syscall!(sys_timerfd_gettime(fd, curr_value))
+            }
+            SyscallRequest::Pipe2 { pipefd, flags } => syscall!(sys_pipe2(pipefd, flags)),
             SyscallRequest::Clone { args } => self.sys_clone(ctx, &args),
-            SyscallRequest::Clone3 { args } => self.sys_clone3(ctx, args),
+            SyscallRequest::Clone3 { args, size } => self.sys_clone3(ctx, args, size),
+            SyscallRequest::Fork => self.sys_fork(ctx),
+            SyscallRequest::Vfork => self.sys_vfork(ctx),
             SyscallRequest::SetThreadArea { user_desc } => {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    let _ = user_desc;
-                    Err(Errno::ENOSYS) // x86_64 does not support set_thread_area
-                }
+                // Neither x86-64 nor AArch64 supports `set_thread_area`.
+                let _ = user_desc;
+                Err(Errno::ENOSYS)
             }
             SyscallRequest::SetTidAddress { tidptr } => {
                 Ok(self.sys_set_tid_address(tidptr).reinterpret_as_unsigned() as usize)
@@ -1305,12 +1744,57 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::GetRandom { buf, count, flags } => {
                 self.sys_getrandom(buf, count, flags)
             }
+            SyscallRequest::Wait4 {
+                pid,
+                wstatus,
+                options,
+                rusage,
+            } => self.sys_wait4(pid, wstatus, options, rusage),
+            SyscallRequest::Waitid {
+                idtype,
+                id,
+                infop,
+                options,
+                rusage,
+            } => self.sys_waitid(idtype, id, infop, options, rusage),
             SyscallRequest::Getpid => Ok(self.sys_getpid().reinterpret_as_unsigned() as usize),
             SyscallRequest::Getppid => Ok(self.sys_getppid().reinterpret_as_unsigned() as usize),
+            SyscallRequest::Setpgid { pid, pgid } => self.sys_setpgid(pid, pgid),
+            SyscallRequest::Getpgid { pid } => self.sys_getpgid(pid),
+            SyscallRequest::Getpgrp => self.sys_getpgrp(),
+            SyscallRequest::Setsid => self.sys_setsid(),
+            SyscallRequest::Unshare { flags } => self.sys_unshare(flags),
+            SyscallRequest::Setns { fd, nstype } => self.sys_setns(fd, nstype),
+            SyscallRequest::Getsid { pid } => self.sys_getsid(pid),
             SyscallRequest::Getuid => Ok(self.sys_getuid() as usize),
             SyscallRequest::Getgid => Ok(self.sys_getgid() as usize),
             SyscallRequest::Geteuid => Ok(self.sys_geteuid() as usize),
             SyscallRequest::Getegid => Ok(self.sys_getegid() as usize),
+            SyscallRequest::SetUserIds { ids } => syscall!(sys_set_user_ids(ids)),
+            SyscallRequest::SetGroupIds { ids } => syscall!(sys_set_group_ids(ids)),
+            SyscallRequest::Getresuid { ruid, euid, suid } => {
+                let credentials = &self.credentials;
+                Self::sys_getres_ids(credentials.uid, credentials.euid, [ruid, euid, suid])
+            }
+            SyscallRequest::Getresgid { rgid, egid, sgid } => {
+                let credentials = &self.credentials;
+                Self::sys_getres_ids(credentials.gid, credentials.egid, [rgid, egid, sgid])
+            }
+            SyscallRequest::Getgroups { size, list } => {
+                // Supplementary groups are not tracked yet, so report just the real group ID, as
+                // a login does for a user with no other memberships.
+                litebox_util_log::warn!(
+                    "getgroups is not implemented yet; reporting only the real group ID"
+                );
+                match size {
+                    0 => Ok(1),
+                    1.. => list
+                        .write_at_offset::<Platform>(0, self.sys_getgid())
+                        .ok_or(Errno::EFAULT)
+                        .map(|()| 1),
+                    _ => Err(Errno::EINVAL),
+                }
+            }
             SyscallRequest::Sysinfo { buf } => {
                 let sysinfo = self.sys_sysinfo();
                 buf.write_at_offset::<Platform>(0, sysinfo)
@@ -1332,6 +1816,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         .ok_or(Errno::EFAULT)
                 }
             }
+            SyscallRequest::SchedGetParam { pid, param } => {
+                syscall!(sys_sched_getparam(pid, param))
+            }
+            SyscallRequest::SchedGetScheduler { pid } => syscall!(sys_sched_getscheduler(pid)),
             SyscallRequest::SchedYield => {
                 // Do nothing until we have more scheduler integration with the
                 // platform.
@@ -1345,9 +1833,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::Kill { pid, sig } => self.sys_kill(pid, sig),
             SyscallRequest::Tkill { tid, sig } => self.sys_tkill(tid, sig),
             SyscallRequest::Tgkill { tgid, tid, sig } => self.sys_tgkill(tgid, tid, sig),
+            SyscallRequest::PidfdOpen { pid, flags } => syscall!(sys_pidfd_open(pid, flags)),
+            SyscallRequest::PidfdSendSignal {
+                pidfd,
+                sig,
+                info,
+                flags,
+            } => self.sys_pidfd_send_signal(pidfd, sig, info, flags),
             SyscallRequest::Sigaltstack { ss, old_ss } => self.sys_sigaltstack(ss, old_ss, ctx),
             SyscallRequest::Alarm { seconds } => syscall!(sys_alarm(seconds)),
             SyscallRequest::Pause => syscall!(sys_pause()),
+            SyscallRequest::RestartSyscall => syscall!(sys_restart_syscall()),
             SyscallRequest::GetITimer { which, curr_value } => {
                 syscall!(sys_getitimer(which, curr_value))
             }
@@ -1369,36 +1865,33 @@ struct GlobalState<Platform: ShimPlatform> {
     /// The platform instance used throughout the shim.
     platform: &'static Platform,
     /// The LiteBox instance used throughout the shim.
-    litebox: litebox::LiteBox<Platform>,
+    litebox: Arc<litebox::LiteBox<Platform>>,
     /// The memory manager for managing virtual memory.
-    mm: MemoryManager<Platform>,
+    mm: Arc<MemoryManager<Platform>>,
     /// The futex manager for handling futex operations.
     futex_manager: FutexManager<Platform>,
-    /// The anonymous pipe implementation.
-    pipes: Pipes<Platform>,
-    /// The network subsystem.
-    net: litebox::sync::Mutex<Platform, Network<Platform>>,
     /// The time when the shim was started.
     boot_time: <Platform as TimeProvider>::Instant,
-    /// Next thread ID to assign.
-    // TODO: better management of thread IDs
-    next_thread_id: core::sync::atomic::AtomicI32,
-    /// UNIX domain socket address table
-    unix_addr_table: litebox::sync::RwLock<Platform, syscalls::unix::UnixAddrTable<Platform>>,
+    /// Process ID assigned to this shim.
+    process_id: i32,
+    /// Native fork launcher, or `None` to use only copy-based fork, if available.
+    fork_launcher: Option<ForkLauncher>,
     /// Per-process collection of ELF patching state for runtime syscall rewriting.
-    elf_patch_cache: litebox::sync::Mutex<Platform, syscalls::mm::ElfPatchCache<Platform>>,
+    elf_patch_cache: litebox::sync::Mutex<Platform, loader::patch::ElfPatchCache>,
 }
 
 struct Task<Platform: ShimPlatform> {
     global: Arc<GlobalState<Platform>>,
+    /// The broker thread whose ID is this task's thread ID. The main thread has none, since its
+    /// thread ID is the process ID.
+    litebox_thread: Cell<Option<litebox::thread::Thread>>,
     wait_state: wait::WaitState<Platform>,
-    thread: syscalls::process::ThreadState<Platform>,
+    /// This thread's waiter for futexes in shared memory, created on first use.
+    shared_futex_waiter:
+        core::cell::OnceCell<litebox::sync::futex::shared::SharedFutexWaiter<Platform>>,
+    vfork: RefCell<Option<VforkState<Platform>>>,
     /// Process ID
     pid: i32,
-    /// Parent Process ID
-    ppid: i32,
-    /// Thread ID
-    tid: i32,
     /// Task credentials. These are set per task but are Arc'd to save space
     /// since most tasks never change their credentials.
     credentials: Arc<syscalls::process::Credentials>,
@@ -1410,11 +1903,57 @@ struct Task<Platform: ShimPlatform> {
     files: RefCell<Arc<syscalls::file::FilesState<Platform>>>,
     /// Signal state
     signals: syscalls::signal::SignalState<Platform>,
+    /// Declared last so a runner waiting for process completion cannot cut off the other
+    /// fields' broker teardown calls, even when those calls return errors.
+    thread: syscalls::process::ThreadState<Platform>,
+}
+
+struct VforkState<Platform: ShimPlatform> {
+    child: litebox::process::PendingChild,
+    /// The child's ID in its parent's PID namespace. The child's requests go to the broker as its
+    /// parent's, so they name the child by this ID.
+    child_pid: i32,
+    /// The child's ID in its own PID namespace, if that differs from its parent's. The child
+    /// sees itself, and the group and session it leads, under this ID instead of `child_pid`.
+    child_own_pid: Option<i32>,
+    /// Whether the child is an init process (see `ProcessState::init_process`). While the child
+    /// runs, its exemption from default actions follows this rather than the parent's flag.
+    child_init_process: bool,
+    /// The child's resource limits.
+    resource_limits: litebox_common_linux::ResourceLimitValues,
+    /// The child's `no_new_privs`, which starts as the calling thread's.
+    no_new_privs: bool,
+    parent_context: litebox_common_linux::PtRegs,
+    /// The parent's floating-point and vector state, which the child may change.
+    parent_vector_state: litebox_common_linux::GuestVectorState,
+    parent_fs: Arc<syscalls::file::FsState<Platform>>,
+    parent_files: Arc<syscalls::file::FilesState<Platform>>,
+    parent_signals: syscalls::signal::VforkParentSignals<Platform>,
+}
+
+impl<Platform: ShimPlatform> GlobalState<Platform> {
+    fn create_thread(&self) -> Result<litebox::thread::Thread, litebox::thread::CreateError> {
+        self.litebox.create_thread()
+    }
 }
 
 impl<Platform: ShimPlatform> Drop for Task<Platform> {
     fn drop(&mut self) {
+        // Cancel the pending child and let the broker release its table.
+        drop(self.vfork.get_mut().take());
         self.prepare_for_exit();
+        // Remove the local identity before the broker can release it for reuse.
+        self.thread.remove_thread_id();
+        if let Some(thread) = self.litebox_thread.take() {
+            let thread_id = thread.id();
+            if let Err(error) = thread.exit() {
+                litebox_util_log::error!(
+                    error:% = error,
+                    thread_id;
+                    "failed to record thread exit"
+                );
+            }
+        }
     }
 }
 
@@ -1425,33 +1964,36 @@ mod test_utils {
 
     impl<Platform: ShimPlatform> GlobalState<Platform> {
         /// Make a new task with default values for testing.
-        pub(crate) fn new_test_task(
-            self: Arc<Self>,
-            fs: alloc::sync::Arc<LinuxFS<Platform>>,
-        ) -> Task<Platform> {
-            let pid = self
-                .next_thread_id
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            let files = Arc::new(syscalls::file::FilesState::new(fs));
+        pub(crate) fn new_test_task(self: Arc<Self>) -> Task<Platform> {
+            let pid = self.process_id;
+            let files = Arc::new(syscalls::file::FilesState::new());
             let credentials = Arc::new(syscalls::process::Credentials {
                 uid: 0,
                 euid: 0,
                 gid: 0,
                 egid: 0,
             });
-            let fs_state = Arc::new(syscalls::file::FsState::new(&credentials));
-            files.initialize_stdio_in_shared_descriptors_table(&self, &fs_state.context.read());
+            let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
+            files.initialize_stdio(&self, &context).unwrap();
+            let fs_state = Arc::new(syscalls::file::FsState::new(context));
+            let signals = syscalls::signal::SignalState::new_process();
             Task {
                 wait_state: wait::WaitState::new(self.platform),
-                thread: syscalls::process::ThreadState::new_process(pid),
+                shared_futex_waiter: core::cell::OnceCell::new(),
+                litebox_thread: Cell::new(None),
+                thread: syscalls::process::ThreadState::new_process(
+                    pid,
+                    None,
+                    &signals,
+                    syscalls::process::ResourceLimits::<Platform>::default_values(),
+                ),
+                vfork: RefCell::new(None),
                 pid,
-                ppid: 0,
-                tid: pid,
                 credentials,
                 comm: Cell::new(*b"test\0\0\0\0\0\0\0\0\0\0\0\0"),
                 fs: fs_state.into(),
                 files: files.into(),
-                signals: syscalls::signal::SignalState::new_process(),
+                signals,
                 global: self,
             }
         }
@@ -1460,22 +2002,27 @@ mod test_utils {
     impl<Platform: ShimPlatform> Task<Platform> {
         /// Returns a clone of this task with a new TID for testing.
         pub(crate) fn clone_for_test(&self) -> Option<Self> {
-            let tid = self
-                .global
-                .next_thread_id
-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let litebox_thread = self.global.create_thread().ok()?;
+            let tid = i32::try_from(litebox_thread.id())
+                .expect("the assigned thread ID must fit Linux pid_t");
+            let signals = self.signals.clone_for_new_task();
+            let Some(thread) = self.thread.new_thread(tid, &signals) else {
+                let _ = litebox_thread.exit();
+                return None;
+            };
             let task = Task {
                 wait_state: wait::WaitState::new(self.global.platform),
+                shared_futex_waiter: core::cell::OnceCell::new(),
                 global: self.global.clone(),
-                thread: self.thread.new_thread(tid)?,
+                litebox_thread: Cell::new(Some(litebox_thread)),
+                thread,
+                vfork: RefCell::new(None),
                 pid: self.pid,
-                ppid: self.ppid,
-                tid,
                 credentials: self.credentials.clone(),
                 comm: self.comm.clone(),
                 fs: self.fs.clone(),
                 files: self.files.clone(),
-                signals: self.signals.clone_for_new_task(),
+                signals,
             };
             Some(task)
         }

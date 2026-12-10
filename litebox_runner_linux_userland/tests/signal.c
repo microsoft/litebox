@@ -25,6 +25,8 @@ static void segv_handler(int sig, siginfo_t *info, void *ucontext) {
             ctx->uc_mcontext.gregs[REG_EIP] = (greg_t)recover_ip;
 #elif defined(__aarch64__)
             ctx->uc_mcontext.pc = (uintptr_t)recover_ip;
+#elif defined(__riscv)
+            ctx->uc_mcontext.__gregs[REG_PC] = (unsigned long)recover_ip;
 #else
             /* Unsupported arch: fail fast */
             _exit(3);

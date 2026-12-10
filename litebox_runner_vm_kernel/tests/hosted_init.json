@@ -1,0 +1,131 @@
+[
+  {
+    "name": "pod_rootfs",
+    "argv": [
+      "/hosted/pod_rootfs"
+    ],
+    "as_init": true,
+    "kernel_args": "litebox.pod_archive=1 litebox.guest_uid=0 litebox.guest_gid=0",
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "pod root file system ok"
+    ]
+  },
+  {
+    "name": "root_init_as_init",
+    "argv": [
+      "/hosted/root_init"
+    ],
+    "as_init": true,
+    "expect_status": "exited 0",
+    "expect_console": "root-init started\nroot-init survived\n"
+  },
+  {
+    "name": "root_init",
+    "argv": [
+      "/hosted/root_init"
+    ],
+    "expect_status": [
+      "signaled 9",
+      "signaled 15"
+    ],
+    "expect_console": "root-init started\n"
+  },
+  {
+    "name": "process_tree_parent",
+    "argv": [
+      "/hosted/process_tree_parent"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "process-tree failures=0"
+    ]
+  },
+  {
+    "name": "process_group_parent",
+    "argv": [
+      "/hosted/process_group_parent"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "process-group failures=0"
+    ]
+  },
+  {
+    "name": "fork_inet_parent",
+    "argv": [
+      "/hosted/fork_inet_parent",
+      "/hosted/vfork_exec_child"
+    ],
+    "expect_status": "exited 0"
+  },
+  {
+    "name": "held_lower_dir",
+    "argv": [
+      "/hosted/held_lower_dir",
+      "/held/lower"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "held lower directory ok"
+    ]
+  },
+  {
+    "name": "pid_namespace_unprivileged",
+    "argv": [
+      "/hosted/pid_namespace",
+      "unprivileged"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "pid-namespace unprivileged code=0"
+    ]
+  },
+  {
+    "name": "uts_ipc_namespace_unprivileged",
+    "argv": [
+      "/hosted/uts_ipc_namespace",
+      "unprivileged"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "uts-ipc-namespace unprivileged failures=0"
+    ]
+  },
+  {
+    "name": "mount_namespace_clone_unprivileged",
+    "argv": [
+      "/hosted/mount_namespace_clone",
+      "mount_ns_unprivileged"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "mount namespace clone ok"
+    ]
+  },
+  {
+    "name": "mount_namespace_unshare_unprivileged",
+    "argv": [
+      "/hosted/mount_namespace_unshare",
+      "mount_unshare_unprivileged"
+    ],
+    "expect_status": "exited 0",
+    "expect_console_contains": [
+      "mount namespace unshare ok"
+    ]
+  },
+  {
+    "name": "faccessat",
+    "argv": [
+      "/hosted/faccessat"
+    ],
+    "expect_status": "exited 0"
+  },
+  {
+    "name": "faccessat2",
+    "argv": [
+      "/hosted/faccessat2"
+    ],
+    "expect_status": "exited 0"
+  }
+]

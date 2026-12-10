@@ -28,7 +28,7 @@ static int open_alphabet_file(const char *path) {
 }
 
 static void test_happy_path(void) {
-    const char *path = "/tmp/test_preadv_happy.bin";
+    const char *path = test_path("test_preadv_happy.bin");
     int fd = open_alphabet_file(path);
 
     char buf1[5];
@@ -64,7 +64,7 @@ static void test_happy_path(void) {
 }
 
 static void test_short_read_at_eof(void) {
-    const char *path = "/tmp/test_preadv_eof.bin";
+    const char *path = test_path("test_preadv_eof.bin");
     int fd = open_alphabet_file(path);
 
     char buf1[10];
@@ -94,7 +94,7 @@ static void test_short_read_at_eof(void) {
 }
 
 static void test_zero_iovcnt(void) {
-    const char *path = "/tmp/test_preadv_zero.bin";
+    const char *path = test_path("test_preadv_zero.bin");
     int fd = open_alphabet_file(path);
 
     struct iovec iov[1] = {{.iov_base = NULL, .iov_len = 0}};
@@ -114,10 +114,11 @@ static void test_bad_fd(void) {
     TEST_ASSERT(n == -1 && errno == EBADF, "preadv on fd -1 should fail with EBADF");
 
     // Open then close to get a known-invalid fd value.
-    int fd = open("/tmp/test_preadv_bad.bin", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    const char *path = test_path("test_preadv_bad.bin");
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     TEST_ASSERT(fd >= 0, "open for closed-fd test failed");
     close(fd);
-    unlink("/tmp/test_preadv_bad.bin");
+    unlink(path);
 
     errno = 0;
     n = raw_preadv(fd, iov, 1, 0);
@@ -126,7 +127,7 @@ static void test_bad_fd(void) {
 }
 
 static void test_negative_offset(void) {
-    const char *path = "/tmp/test_preadv_negoff.bin";
+    const char *path = test_path("test_preadv_negoff.bin");
     int fd = open_alphabet_file(path);
 
     char buf[4];
@@ -141,19 +142,20 @@ static void test_negative_offset(void) {
     unlink(path);
 }
 
-static void test_pipe_espipe(void) {
-    int p[2];
-    TEST_ASSERT(pipe(p) == 0, "pipe creation failed");
+static void test_socket_espipe(void) {
+    int sockets[2];
+    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0,
+                "socketpair creation failed");
 
     char buf[4];
     struct iovec iov[1] = {{.iov_base = buf, .iov_len = sizeof(buf)}};
     errno = 0;
-    ssize_t n = raw_preadv(p[0], iov, 1, 0);
+    ssize_t n = raw_preadv(sockets[0], iov, 1, 0);
     TEST_ASSERT(n == -1 && errno == ESPIPE,
-           "preadv on a pipe should fail with ESPIPE");
+           "preadv on a socket should fail with ESPIPE");
 
-    close(p[0]);
-    close(p[1]);
+    close(sockets[0]);
+    close(sockets[1]);
 }
 
 int main(void) {
@@ -163,7 +165,7 @@ int main(void) {
     test_zero_iovcnt();
     test_bad_fd();
     test_negative_offset();
-    test_pipe_espipe();
+    test_socket_espipe();
     printf("All preadv tests passed.\n");
     return 0;
 }

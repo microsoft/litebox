@@ -24,14 +24,10 @@
 
 use alloc::sync::Arc;
 use core::{marker::PhantomData, sync::atomic::Ordering};
+use litebox_platform::sync::{ImmediatelyWokenUp, RawMutex, UnblockedOrTimedOut};
+use litebox_platform::time::{Instant as _, TimeProvider};
 
-use crate::{
-    platform::{
-        ImmediatelyWokenUp, Instant as _, RawMutex, ThreadProvider, TimeProvider,
-        UnblockedOrTimedOut,
-    },
-    sync::RawSyncPrimitivesProvider,
-};
+use crate::{platform::ThreadProvider, sync::RawSyncPrimitivesProvider};
 use thiserror::Error;
 
 /// The wait state for a thread.
@@ -200,6 +196,16 @@ impl<Platform: RawSyncPrimitivesProvider> WaitStateInner<Platform> {
         self.condvar
             .underlying_atomic()
             .store(new_state.0, ordering);
+    }
+}
+
+impl<Platform: RawSyncPrimitivesProvider> alloc::task::Wake for WaitStateInner<Platform> {
+    fn wake(self: Arc<Self>) {
+        WaitStateInner::wake(&self);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        WaitStateInner::wake(self);
     }
 }
 
@@ -383,7 +389,10 @@ impl<'a, Platform: RawSyncPrimitivesProvider + TimeProvider> WaitContext<'a, Pla
     /// evaluating the wait and interrupt conditions so that wakeups are not
     /// missed.
     fn start_wait(&self) {
-        self.waker.0.platform.update_waker(Some(self.waker.clone()));
+        self.waker
+            .0
+            .platform
+            .update_waker(Some(core::task::Waker::from(Arc::clone(&self.waker.0))));
         self.waker
             .0
             .set_state(ThreadState::WAITING, Ordering::SeqCst);
@@ -407,15 +416,20 @@ impl<'a, Platform: RawSyncPrimitivesProvider + TimeProvider> WaitContext<'a, Pla
         // Check for timeout before checking for an interrupt. This is important
         // for things like sleep(), where we want to return `TimedOut` rather than
         // `Interrupted` if the deadline has already passed.
+        if self.deadline.is_some() && self.remaining_timeout().is_none() {
+            return Err(WaitError::TimedOut);
+        }
+        if self.check_interrupt.check_for_interrupt() {
+            return Err(WaitError::Interrupted);
+        }
+
+        // The interrupt check may block (for example, while another thread
+        // pauses this one), so compute the remaining timeout after it.
         let timeout = if self.deadline.is_some() {
             Some(self.remaining_timeout().ok_or(WaitError::TimedOut)?)
         } else {
             None
         };
-        if self.check_interrupt.check_for_interrupt() {
-            return Err(WaitError::Interrupted);
-        }
-
         if let Some(timeout) = timeout {
             let r = self
                 .waker

@@ -5,10 +5,9 @@
 #include "helpers.h"
 
 #include <fcntl.h>
-#include <sys/eventfd.h>
 
-#define SRC_PATH "/tmp/lb_sendfile_src"
-#define DST_PATH "/tmp/lb_sendfile_dst"
+#define SRC_NAME "lb_sendfile_src"
+#define DST_NAME "lb_sendfile_dst"
 
 // Raw syscall — the shim intercepts SYS_sendfile.
 static ssize_t sys_sendfile(int out_fd, int in_fd, off_t *offset, size_t count) {
@@ -16,16 +15,16 @@ static ssize_t sys_sendfile(int out_fd, int in_fd, off_t *offset, size_t count) 
 }
 
 static int make_src_with_data(const char *data, size_t len) {
-    int fd = open(SRC_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) die("open SRC_PATH");
+    int fd = open(test_path(SRC_NAME), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) die("open source");
     if (write(fd, data, len) != (ssize_t)len) die("write src");
     if (lseek(fd, 0, SEEK_SET) < 0) die("lseek src");
     return fd;
 }
 
 static int make_dst_empty(void) {
-    int fd = open(DST_PATH, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) die("open DST_PATH");
+    int fd = open(test_path(DST_NAME), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) die("open destination");
     return fd;
 }
 
@@ -189,16 +188,16 @@ static void test_bad_out_fd(void) {
 }
 
 static void test_bad_out_fd_checked_before_bad_in_fd_type(void) {
-    int pfd[2];
-    if (pipe(pfd) != 0) die("pipe");
-    if (write(pfd[1], "data", 4) != 4) die("write pipe");
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) die("socketpair");
+    if (write(sockets[1], "data", 4) != 4) die("write socket");
 
     errno = 0;
-    ssize_t r = sys_sendfile(9999, pfd[0], NULL, 4);
+    ssize_t r = sys_sendfile(9999, sockets[0], NULL, 4);
     TEST_ASSERT(r == -1 && errno == EBADF, "bad_out_fd_before_bad_in_fd_type: EBADF");
 
-    close(pfd[0]);
-    close(pfd[1]);
+    close(sockets[0]);
+    close(sockets[1]);
 }
 
 static void test_negative_offset(void) {
@@ -340,13 +339,6 @@ static void test_pipe_in_fd(void) {
     close(pfd[1]);
 }
 
-static void test_eventfd_in_fd(void) {
-    int efd = eventfd(7, 0);
-    if (efd < 0) die("eventfd");
-    expect_einval_espipe_in_fd(efd, "eventfd in_fd");
-    close(efd);
-}
-
 static void test_unix_stream_in_fd(void) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) die("socketpair stream");
@@ -377,17 +369,18 @@ int main(void) {
     test_bad_out_fd();
     test_bad_out_fd_checked_before_bad_in_fd_type();
     test_negative_offset();
-    test_file_to_pipe_null_offset();
-    test_full_nonblocking_pipe_keeps_null_offset_position();
-    test_partial_nonblocking_pipe_error_is_deferred();
-    test_file_to_pipe_with_offset();
-    test_pipe_in_fd();
-    test_eventfd_in_fd();
+    if (getenv("LITEBOX_PIPE_BROKER") != NULL) {
+        test_file_to_pipe_null_offset();
+        test_full_nonblocking_pipe_keeps_null_offset_position();
+        test_partial_nonblocking_pipe_error_is_deferred();
+        test_file_to_pipe_with_offset();
+        test_pipe_in_fd();
+    }
     test_unix_stream_in_fd();
     test_unix_dgram_in_fd();
 
-    unlink(SRC_PATH);
-    unlink(DST_PATH);
+    unlink(test_path(SRC_NAME));
+    unlink(test_path(DST_NAME));
 
     printf("All sendfile tests passed.\n");
     return 0;

@@ -19,7 +19,8 @@ use ctr::Ctr128BE;
 use hashbrown::{HashMap, HashSet};
 use litebox::{
     LiteBox,
-    platform::{Instant as _, RawConstPointer as _, RawMutPointer as _, TimeProvider},
+    event::wait::WaitState,
+    platform::{RawConstPointer as _, RawMutPointer as _},
     shim::ContinueOperation,
     utils::TruncateExt,
 };
@@ -32,6 +33,7 @@ use litebox_common_optee::{
     TeeIdentity, TeeLogin, TeeObjHandle, TeeObjectInfo, TeeObjectType, TeeOperationMode, TeeResult,
     TeeUuid, UteeAttribute,
 };
+use litebox_platform::time::{Instant as _, TimeProvider};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zerocopy::FromBytes;
@@ -64,15 +66,14 @@ fn syscall_context_from_pt_regs(ctx: &litebox_common_linux::PtRegs) -> SyscallCo
 /// Platform capabilities required by the OP-TEE shim.
 pub trait OpteeShimPlatform:
     litebox::platform::RawPointerProvider
-    + litebox::platform::TimeProvider
+    + litebox_platform::time::TimeProvider
     + litebox::platform::PageManagementProvider<
         { PAGE_SIZE },
         Reservations = <Self as OpteeShimPlatform>::VmemReservations,
     >
     + litebox_common_linux::vmem::VmemPageFaultHandler
-    + litebox::platform::RawMutexProvider
+    + litebox_platform::sync::RawMutexProvider
     + litebox::sync::RawSyncPrimitivesProvider
-    + litebox::platform::CrngProvider
     + litebox::platform::SystemInfoProvider
     + litebox::platform::ArchSpecificProvider
     + litebox::platform::DerivedKeyProvider
@@ -86,12 +87,11 @@ pub trait OpteeShimPlatform:
 impl<T> OpteeShimPlatform for T
 where
     T: litebox::platform::RawPointerProvider
-        + litebox::platform::TimeProvider
+        + litebox_platform::time::TimeProvider
         + litebox::platform::PageManagementProvider<{ PAGE_SIZE }>
         + litebox_common_linux::vmem::VmemPageFaultHandler
-        + litebox::platform::RawMutexProvider
+        + litebox_platform::sync::RawMutexProvider
         + litebox::sync::RawSyncPrimitivesProvider
-        + litebox::platform::CrngProvider
         + litebox::platform::SystemInfoProvider
         + litebox::platform::ArchSpecificProvider
         + litebox::platform::DerivedKeyProvider
@@ -102,16 +102,13 @@ where
     type VmemReservations = T::Reservations;
 }
 
-// OP-TEE-specific memory manager.
-
 /// OP-TEE memory manager.
 pub struct MemoryManager<Platform: OpteeShimPlatform> {
     vmem: VmemManager<Platform, PAGE_SIZE>,
 }
 
 impl<Platform: OpteeShimPlatform> MemoryManager<Platform> {
-    /// Creates a memory manager for `litebox`.
-    pub fn new(platform: &'static Platform) -> Self {
+    fn new(platform: &'static Platform) -> Self {
         Self {
             vmem: VmemManager::new(platform),
         }
@@ -180,11 +177,11 @@ impl<Platform: OpteeShimPlatform> litebox::shim::EnterShim for OpteeShimEntrypoi
         ContinueOperation::Terminate
     }
 
+    /// Resumes: OP-TEE has no signals, so an interrupt is for what the
+    /// platform handles itself, before this (e.g., broker notifications, which
+    /// it dispatches).
     fn interrupt(&self, _ctx: &mut Self::ExecutionContext) -> ContinueOperation {
-        #[cfg(debug_assertions)]
-        todo!("OP-TEE shim doesn't support interrupt");
-        #[cfg(not(debug_assertions))]
-        ContinueOperation::Terminate
+        ContinueOperation::Resume
     }
 }
 
@@ -205,6 +202,7 @@ pub struct OpteeShimBuilder<Platform: OpteeShimPlatform> {
     session_manager: &'static session::SessionManager<Platform>,
     litebox: LiteBox<Platform>,
     ta_signing_cert: &'static [u8],
+    log_file: Option<litebox::fs::File<Platform>>,
 }
 
 impl<Platform: OpteeShimPlatform> OpteeShimBuilder<Platform> {
@@ -215,11 +213,21 @@ impl<Platform: OpteeShimPlatform> OpteeShimBuilder<Platform> {
         platform: &'static Platform,
         session_manager: &'static session::SessionManager<Platform>,
     ) -> Self {
+        Self::new_with_litebox(platform, session_manager, LiteBox::new(platform))
+    }
+
+    /// Creates a builder backed by an existing LiteBox instance.
+    pub fn new_with_litebox(
+        platform: &'static Platform,
+        session_manager: &'static session::SessionManager<Platform>,
+        litebox: LiteBox<Platform>,
+    ) -> Self {
         Self {
             platform,
             session_manager,
-            litebox: LiteBox::new(platform),
+            litebox,
             ta_signing_cert: &[],
+            log_file: None,
         }
     }
 
@@ -227,6 +235,16 @@ impl<Platform: OpteeShimPlatform> OpteeShimBuilder<Platform> {
     #[must_use]
     pub fn with_ta_signing_cert(mut self, ta_signing_cert: &'static [u8]) -> Self {
         self.ta_signing_cert = ta_signing_cert;
+        self
+    }
+
+    /// Where TA and ldelf messages (`utee_log`) go, as written, instead of
+    /// the log: a file of [`Self::litebox`], such as the broker's
+    /// `/dev/stdout`. A message waits while the file has no room, as a write to
+    /// a Linux terminal does; one the file fails to take is logged.
+    #[must_use]
+    pub fn with_log_file(mut self, log_file: litebox::fs::File<Platform>) -> Self {
+        self.log_file = Some(log_file);
         self
     }
 
@@ -251,11 +269,12 @@ impl<Platform: OpteeShimPlatform> OpteeShimBuilder<Platform> {
             session_manager: self.session_manager,
             boot_instant: TimeProvider::now(self.platform),
             mm: MemoryManager::new(self.platform),
-            _litebox: self.litebox,
+            litebox: self.litebox,
             embedded_ta_uuid_map: embedded_ta_uuid_map(),
             ta_signing_cert: self.ta_signing_cert,
             ta_signing_key,
             pta_busy: spin::mutex::SpinMutex::new(HashSet::new()),
+            log_file: self.log_file,
             page_table_keepalive: None,
         });
         OpteeShim(global)
@@ -271,11 +290,11 @@ struct GlobalState<Platform: OpteeShimPlatform> {
     /// Monotonic baseline captured when this instance was created; the
     /// arbitrary origin for GP "system time" (`TEE_GetSystemTime`).
     /// See [`GlobalState::system_time`].
-    boot_instant: <Platform as litebox::platform::TimeProvider>::Instant,
+    boot_instant: <Platform as TimeProvider>::Instant,
     /// The memory manager for managing virtual memory.
     mm: MemoryManager<Platform>,
     /// The LiteBox instance used throughout the shim.
-    _litebox: litebox::LiteBox<Platform>,
+    litebox: litebox::LiteBox<Platform>,
     /// TA binaries embedded in the runner image and shared across shim instances.
     embedded_ta_uuid_map: &'static TaUuidMap,
     ta_signing_cert: &'static [u8],
@@ -288,6 +307,8 @@ struct GlobalState<Platform: OpteeShimPlatform> {
     /// blocking/queuing the caller until the PTA is free. We currently reject
     /// instead of serialize; revisit if a PTA needs true serialization.
     pta_busy: spin::mutex::SpinMutex<HashSet<PseudoTa>>,
+    /// See [`OpteeShimBuilder::with_log_file`].
+    log_file: Option<litebox::fs::File<Platform>>,
     /// Keeps the TA page table alive; declared last to drop after all other shim state.
     // TODO: Replace type erasure with a typed platform page-table handle.
     page_table_keepalive: Option<Box<dyn Send + Sync>>,
@@ -422,6 +443,7 @@ impl<Platform: OpteeShimPlatform> OpteeShim<Platform> {
             task: Task {
                 global: self.0.clone(),
                 thread: ThreadState::new(),
+                wait_state: WaitState::new(self.0.platform),
                 ta_app_id: ta_uuid,
                 ta_svn: ta.ta_svn,
                 ta_digest,
@@ -478,19 +500,6 @@ impl<Platform: OpteeShimPlatform> OpteeShim<Platform> {
             return false;
         };
         self.0.embedded_ta_uuid_map.insert(ta)
-    }
-
-    /// Release all user-space memory mappings owned by this shim instance.
-    ///
-    /// This must be called before switching to the base page table and deleting
-    /// the task page table so that every mapped physical page is properly freed.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that no references to the released memory regions
-    /// are held after this call.
-    pub unsafe fn release_user_mappings(&self) {
-        unsafe { self.memory_manager().release_memory() };
     }
 
     /// Return whether an embedded TA is registered for the given UUID.
@@ -993,8 +1002,10 @@ impl<Platform: OpteeShimPlatform> Task<Platform> {
             crate::loader::ta_stack::allocate_stack(self, self.get_ta_stack_base_addr()).ok_or(
                 ElfLoaderError::MappingError(litebox_common_linux::vmem::MappingError::OutOfMemory),
             )?;
+        let mut stack_canary = [0; 16];
+        self.global.litebox.fill_random(&mut stack_canary)?;
         let layout = ta_stack
-            .init(self.global.platform, params, shm_info)
+            .init(self.global.platform, params, shm_info, stack_canary)
             .ok_or(ElfLoaderError::InvalidStackAddr)?;
 
         Ok(ThreadInitState::Ta {
@@ -1346,6 +1357,7 @@ impl TeeObjMap {
 /// It has primary and secondary cryptography object and a cipher.
 ///
 /// NOTE: This data structure is unstable and can be changed in the future.
+#[derive(Clone)]
 pub(crate) struct TeeCrypState {
     algo: TeeAlgorithm,
     mode: TeeOperationMode,
@@ -1398,6 +1410,7 @@ impl TeeCrypState {
 
 #[allow(clippy::enum_variant_names)]
 #[non_exhaustive]
+#[derive(Clone)]
 pub(crate) enum Cipher {
     Aes128Ctr(Ctr128BE<Aes128>),
     Aes192Ctr(Ctr128BE<Aes192>),
@@ -1418,12 +1431,12 @@ impl TeeCrypStateMap {
         }
     }
 
-    pub fn allocate(&self, tee_cryp_state: TeeCrypState) -> Option<TeeCrypStateHandle> {
+    pub fn allocate(&self, tee_cryp_state: &TeeCrypState) -> Option<TeeCrypStateHandle> {
         let mut inner = self.inner.lock();
         let handle = TeeCrypStateHandle(next_free_handle(inner.keys().map(|h| h.0).max(), |h| {
             inner.contains_key(&TeeCrypStateHandle(h))
         })?);
-        inner.insert(handle, tee_cryp_state);
+        inner.insert(handle, tee_cryp_state.clone());
         Some(handle)
     }
 
@@ -1450,14 +1463,8 @@ impl TeeCrypStateMap {
         self.inner.lock().contains_key(&handle)
     }
 
-    /// Copies everything except the cipher (keystream state must not be duplicated).
-    pub fn get_copy_without_cipher(&self, handle: TeeCrypStateHandle) -> Option<TeeCrypState> {
-        self.inner.lock().get(&handle).map(|s| TeeCrypState {
-            algo: s.algo,
-            mode: s.mode,
-            objs: s.objs,
-            cipher: None,
-        })
+    pub fn get_copy(&self, handle: TeeCrypStateHandle) -> Option<TeeCrypState> {
+        self.inner.lock().get(&handle).cloned()
     }
 
     pub fn get_mut(
@@ -1617,7 +1624,7 @@ fn embedded_ta_uuid_map() -> &'static TaUuidMap {
     EMBEDDED_TA_UUID_MAP.get_or_init(|| alloc::boxed::Box::new(TaUuidMap::new()))
 }
 
-struct TaVerifyKey(rsa::PublicKey);
+struct TaVerifyKey(rsa::RsaPublicKey);
 
 impl TaVerifyKey {
     fn from_der(der: &[u8]) -> Result<Self, SignedTaError> {
@@ -1628,10 +1635,10 @@ impl TaVerifyKey {
 
         let certificate =
             Certificate::from_der(der).map_err(|_| SignedTaError::InvalidCertificateDer)?;
-        rsa::PublicKey::try_from(
+        rsa::RsaPublicKey::try_from(
             certificate
-                .tbs_certificate()
-                .subject_public_key_info()
+                .tbs_certificate
+                .subject_public_key_info
                 .owned_to_ref(),
         )
         .map(Self)
@@ -1774,7 +1781,7 @@ fn verify_shdr_signature(
     message_digest: &[u8],
     signature: &[u8],
     algorithm: u32,
-    rsa_public_key: &rsa::PublicKey,
+    rsa_public_key: &rsa::RsaPublicKey,
 ) -> Result<(), SignedTaError> {
     use rsa::signature::hazmat::PrehashVerifier;
 
@@ -1797,6 +1804,9 @@ fn verify_shdr_signature(
 struct Task<Platform: OpteeShimPlatform> {
     global: Arc<GlobalState<Platform>>,
     thread: ThreadState,
+    /// For the waits of the TA's thread, its only one (e.g., a log message's,
+    /// for room in the log file).
+    wait_state: WaitState<Platform>,
     /// TA UUID
     ta_app_id: TeeUuid,
     /// TA security version number
@@ -1976,6 +1986,7 @@ mod test_utils {
             Task {
                 global: self.clone(),
                 thread: ThreadState::new(),
+                wait_state: WaitState::new(self.platform),
                 ta_app_id: TeeUuid::default(),
                 ta_svn: 0,
                 ta_digest: [0; TA_DIGEST_LEN],
@@ -2000,16 +2011,15 @@ mod test_utils {
 mod dynamic_ta_tests {
     use super::*;
     use core::{str::FromStr, time::Duration};
-    use litebox::platform::CrngProvider;
     use rsa::{
-        PrivateKey,
+        RsaPrivateKey,
         pkcs8::EncodePublicKey,
         pss::SigningKey,
-        rand_core::{TryCryptoRng, TryRng, utils},
+        rand_core::{CryptoRng, RngCore, impls},
         traits::PublicKeyParts,
     };
     use x509_cert::{
-        builder::{Builder, CertificateBuilder, profile::cabf::Root},
+        builder::{Builder, CertificateBuilder, Profile},
         der::Encode,
         name::Name,
         serial_number::SerialNumber,
@@ -2021,26 +2031,37 @@ mod dynamic_ta_tests {
     const HELLO_TA: &[u8] =
         include_bytes!("../../litebox_runner_optee_on_linux_userland/tests/hello-ta.elf");
 
-    struct TestRng(&'static litebox_platform_linux_userland::LinuxUserland);
+    /// SplitMix64: deterministic, as the tests need only well-distributed bits
+    /// for a throwaway key, not secrecy (and test platforms have no CRNG).
+    struct TestRng(u64);
 
-    impl TryRng for TestRng {
-        type Error = core::convert::Infallible;
-
-        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-            utils::next_word_via_fill(self)
+    impl RngCore for TestRng {
+        fn next_u32(&mut self) -> u32 {
+            impls::next_u32_via_fill(self)
         }
 
-        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-            utils::next_word_via_fill(self)
+        fn next_u64(&mut self) -> u64 {
+            impls::next_u64_via_fill(self)
         }
 
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-            self.0.fill_bytes_crng(dest);
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            for chunk in dest.chunks_mut(8) {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+            }
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rsa::rand_core::Error> {
+            self.fill_bytes(dest);
             Ok(())
         }
     }
 
-    impl TryCryptoRng for TestRng {}
+    impl CryptoRng for TestRng {}
 
     #[test]
     fn raw_elf_requires_unsigned_feature_and_matching_uuid() {
@@ -2077,22 +2098,20 @@ mod dynamic_ta_tests {
     #[test]
     fn signed_ta_requires_valid_signature_certificate_and_matching_uuid() {
         let builder = crate::syscalls::tests::shim_builder();
-        let mut rng = TestRng(builder.platform);
-        let private_key = PrivateKey::new(&mut rng, 1024).unwrap();
+        let mut rng = TestRng(0x5eed);
+        let private_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
         let public_key_der = private_key.to_public_key().to_public_key_der().unwrap();
         let public_key = SubjectPublicKeyInfoOwned::try_from(public_key_der.as_bytes()).unwrap();
         let certificate = CertificateBuilder::new(
-            Root::new(
-                false,
-                Name::from_str("CN=LiteBox TA Test,O=LiteBox,C=US").unwrap(),
-            )
-            .unwrap(),
+            Profile::Root,
             SerialNumber::from(1u32),
             Validity::from_now(Duration::from_hours(24)).unwrap(),
+            Name::from_str("CN=LiteBox TA Test").unwrap(),
             public_key,
+            &SigningKey::<Sha256>::new(private_key.clone()),
         )
         .unwrap()
-        .build_with_rng(&SigningKey::<Sha256>::new(private_key.clone()), &mut rng)
+        .build_with_rng(&mut rng)
         .unwrap();
         let cert = Box::leak(certificate.to_der().unwrap().into_boxed_slice());
         let uuid = litebox_common_optee::parse_ta_head(HELLO_TA).unwrap().uuid;
@@ -2112,7 +2131,7 @@ mod dynamic_ta_tests {
         hasher.update(HELLO_TA);
         let digest = hasher.finalize();
         let signature = private_key
-            .sign_with_rng(&mut rng, rsa::Pss::<Sha256>::new(), &digest)
+            .sign_with_rng(&mut rng, rsa::Pss::new::<Sha256>(), &digest)
             .unwrap();
         let mut signed_ta = header.as_bytes().to_vec();
         signed_ta.extend_from_slice(&digest);

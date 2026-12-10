@@ -4,12 +4,9 @@
 //! ELF loader for LiteBox
 
 use alloc::{ffi::CString, vec::Vec};
+use core::ffi::CStr;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
-use litebox::{
-    fs::{Mode, OFlags},
-    platform::RawConstPointer,
-    utils::{ReinterpretSignedExt, TruncateExt},
-};
+use litebox::platform::RawConstPointer;
 use litebox_common_linux::{
     MapFlags, PAGE_SIZE,
     errno::Errno,
@@ -29,19 +26,16 @@ use crate::{ShimPlatform, Task};
 // An opened elf file
 struct ElfFile<'a, Platform: ShimPlatform> {
     task: &'a Task<Platform>,
-    fd: i32,
+    file_fd: litebox::fs::File<Platform>,
     load_high: bool,
     reserve_runtime_trampoline: bool,
 }
 
 impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
     fn new(task: &'a Task<Platform>, path: &str) -> Result<Self, Errno> {
-        let fd = task
-            .sys_open(path, OFlags::RDONLY, Mode::empty())?
-            .reinterpret_as_signed();
         Ok(ElfFile {
             task,
-            fd,
+            file_fd: task.open_program_file(path)?,
             load_high: false,
             reserve_runtime_trampoline: false,
         })
@@ -50,7 +44,7 @@ impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
 
 impl<Platform: ShimPlatform> Drop for ElfFile<'_, Platform> {
     fn drop(&mut self) {
-        self.task.sys_close(self.fd).expect("failed to close fd");
+        self.task.finalize_elf_patch(self.file_fd.handle());
     }
 }
 
@@ -63,25 +57,33 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::ReadAt for &'_ ElfFil
                 return Ok(());
             }
             // Try to read the remaining bytes
-            let bytes_read = self.task.sys_read(self.fd, buf, Some(offset.trunc()))?;
+            let file_offset = usize::try_from(offset).map_err(|_| Errno::EOVERFLOW)?;
+            let bytes_read = self.file_fd.read(&mut *buf, Some(file_offset), None)?;
             if bytes_read == 0 {
                 // reached the end of the file
                 return Err(Errno::ENODATA);
             } else {
                 // Successfully read some bytes
                 buf = &mut buf[bytes_read..];
-                offset += bytes_read as u64;
+                offset = offset
+                    .checked_add(bytes_read as u64)
+                    .ok_or(Errno::EOVERFLOW)?;
             }
         }
     }
 
     fn size(&mut self) -> Result<u64, Self::Error> {
-        Ok(self.task.sys_fstat(self.fd)?.st_size as u64)
+        Ok(self.file_fd.status()?.size)
     }
 }
 
 impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile<'_, Platform> {
     type Error = Errno;
+
+    // TODO: move AArch64 gate finalization into the common loader, then remove
+    // this architecture-specific trampoline ownership split. RISC-V trampolines
+    // have no callback slot for the common loader to write.
+    const POPULATES_TRAMPOLINE: bool = cfg!(any(target_arch = "aarch64", target_arch = "riscv64"));
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<usize, Self::Error> {
         // Allocate a mapping which should be large enough to fit `len` bytes.
@@ -90,7 +92,7 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
             .checked_add(align.max(PAGE_SIZE) - PAGE_SIZE)
             .and_then(|len| {
                 len.checked_add(if self.reserve_runtime_trampoline {
-                    litebox_common_linux::vmem::DEFAULT_RESERVED_SPACE_SIZE
+                    litebox_common_linux::loader::RUNTIME_TRAMPOLINE_RESERVATION_SIZE
                 } else {
                     0
                 })
@@ -148,13 +150,22 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
         offset: u64,
         prot: &litebox_common_linux::loader::Protection,
     ) -> Result<(), Self::Error> {
-        self.task.sys_mmap(
-            address,
+        let file = super::patch::MappedFile::Private(&self.file_fd);
+        let len = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::ENOMEM)?;
+        let offset = usize::try_from(offset).map_err(|_| Errno::EOVERFLOW)?;
+        if !offset.is_multiple_of(PAGE_SIZE) || !address.is_multiple_of(PAGE_SIZE) || len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
+        self.task.do_mmap_resolved_file(
+            Some(address),
             len,
             prot.flags(),
             MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
-            self.fd,
-            offset.trunc(),
+            &file,
+            offset,
         )?;
         Ok(())
     }
@@ -197,6 +208,8 @@ pub struct ElfLoadInfo {
 /// Loader for ELF files
 pub(crate) struct ElfLoader<'a, Platform: ShimPlatform> {
     path: &'a str,
+    /// The filename the program was executed with, exposed as `AT_EXECFN`.
+    execfn: &'a CStr,
     main: FileAndParsed<'a, Platform>,
     interp: Option<FileAndParsed<'a, Platform>>,
 }
@@ -213,17 +226,27 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
             .map_err(ElfLoaderError::ParseError)?;
 
         let syscall_entry_point = task.global.platform.get_syscall_entry_point();
+        #[cfg(target_arch = "aarch64")]
+        let parse_entry_point = {
+            // TODO: split trampoline detection from x86 callback-slot setup in
+            // the common parser. AArch64 has no callback slot to initialize.
+            const AARCH64_UNUSED_ENTRY_POINT: usize = 1;
+            syscall_entry_point.max(AARCH64_UNUSED_ENTRY_POINT)
+        };
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        let parse_entry_point = syscall_entry_point;
 
         // Try to parse an embedded trampoline. For pre-patched binaries this
-        // succeeds and load_trampoline() will map it. For unpatched binaries
-        // (UnpatchedBinary error), the runtime patching during mmap will patch
-        // code segments as they are mapped.
-        if syscall_entry_point != 0 {
-            match parsed.parse_trampoline(&mut &file, syscall_entry_point) {
-                Ok(()) | Err(litebox_common_linux::loader::ElfParseError::UnpatchedBinary) => {
-                    // Ok: pre-patched trampoline found, or unpatched binary
-                    // that the runtime mmap hook will handle.
-                }
+        // succeeds and the trampoline is mapped while the ELF is loaded. For
+        // unpatched binaries (UnpatchedBinary error), the runtime patching
+        // during mmap will patch code segments as they are mapped; RISC-V does
+        // not support runtime patching yet, so its unpatched binaries are
+        // refused.
+        if parse_entry_point != 0 {
+            match parsed.parse_trampoline(&mut &file, parse_entry_point) {
+                Ok(()) => {}
+                #[cfg(not(target_arch = "riscv64"))]
+                Err(litebox_common_linux::loader::ElfParseError::UnpatchedBinary) => {}
                 Err(e) => return Err(ElfLoaderError::ParseError(e)),
             }
         }
@@ -239,21 +262,45 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         let syscall_entry_point = self.file.task.global.platform.get_syscall_entry_point();
         // When the platform requires syscall rewriting but the binary has no
         // embedded trampoline, reserve space so that brk starts past the
-        // runtime trampoline region.
-        let reserve = if syscall_entry_point != 0 && !self.parsed.has_trampoline() {
-            Some(litebox_common_linux::vmem::DEFAULT_RESERVED_SPACE_SIZE)
-        } else {
-            None
-        };
-        self.file.reserve_runtime_trampoline = reserve.is_some();
-        let result = self.parsed.load(&mut self.file, &mut &*platform, reserve);
-        Ok(result?)
+        // runtime trampoline region. RISC-V does not support runtime rewriting
+        // yet.
+        let reserve = cfg!(not(target_arch = "riscv64"))
+            && syscall_entry_point != 0
+            && !self.parsed.has_trampoline();
+        self.file.reserve_runtime_trampoline = reserve;
+        let result = self.parsed.load(&mut self.file, &mut &*platform, reserve)?;
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        if self.parsed.has_trampoline() {
+            let patch_key = self.file.file_fd.handle();
+            if !self
+                .file
+                .task
+                .global
+                .elf_patch_cache
+                .lock()
+                .get(&patch_key)
+                .is_some_and(crate::loader::patch::ElfPatchState::trampoline_is_populated)
+            {
+                litebox_util_log::error!("trampoline was not populated while loading the ELF");
+                return Err(ElfLoaderError::LoadError(
+                    litebox_common_linux::loader::ElfLoadError::InvalidProgramHeader,
+                ));
+            }
+        }
+        Ok(result)
     }
 }
 
 impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
     /// Parses an ELF file from the given path.
-    pub fn new(task: &'a Task<Platform>, path: &'a str) -> Result<Self, ElfLoaderError> {
+    ///
+    /// `execfn` is the filename the program was executed with, as `execve` received it. It can
+    /// differ from `path`: it may be relative, or name a script that `path`'s interpreter runs.
+    pub fn new(
+        task: &'a Task<Platform>,
+        path: &'a str,
+        execfn: &'a CStr,
+    ) -> Result<Self, ElfLoaderError> {
         // Parse the main ELF file.
         let main = FileAndParsed::new(task, path)?;
 
@@ -270,7 +317,12 @@ impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
             None
         };
 
-        Ok(Self { path, main, interp })
+        Ok(Self {
+            path,
+            execfn,
+            main,
+            interp,
+        })
     }
 
     /// Load an ELF file and prepare the stack for the new process.
@@ -319,7 +371,7 @@ impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
         )
         .ok_or(ElfLoaderError::InvalidStackAddr)?;
         stack
-            .init(argv, envp, aux)
+            .init(self.execfn, argv, envp, aux)
             .ok_or(ElfLoaderError::InvalidStackAddr)?;
 
         Ok(ElfLoadInfo {
@@ -332,10 +384,19 @@ impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
     pub fn comm(&self) -> &[u8] {
         self.path.rsplit('/').next().unwrap_or("unknown").as_bytes()
     }
+
+    /// The main ELF file, which outlives the loader's descriptor.
+    pub(crate) fn executable_file(&self) -> &litebox::fs::File<Platform> {
+        &self.main.file.file_fd
+    }
 }
 
 #[derive(Error, Debug)]
 pub enum ElfLoaderError {
+    #[error("task process ID does not match the shim")]
+    InvalidProcessId,
+    #[error("inherited descriptors cannot be installed")]
+    InvalidInheritedFds,
     #[error("failed to open the ELF file")]
     OpenError(#[from] Errno),
     #[error("failed to parse the ELF file")]
@@ -352,6 +413,9 @@ impl From<ElfLoaderError> for litebox_common_linux::errno::Errno {
     fn from(value: ElfLoaderError) -> Self {
         match value {
             ElfLoaderError::OpenError(e) => e,
+            ElfLoaderError::InvalidProcessId | ElfLoaderError::InvalidInheritedFds => {
+                litebox_common_linux::errno::Errno::EINVAL
+            }
             ElfLoaderError::ParseError(e) => e.into(),
             ElfLoaderError::InvalidStackAddr | ElfLoaderError::MappingError(_) => {
                 litebox_common_linux::errno::Errno::ENOMEM
@@ -368,10 +432,7 @@ mod tests {
     use alloc::{vec, vec::Vec};
 
     use crate::syscalls::tests::TestPlatform;
-    use litebox::{
-        fs::{Mode, OFlags},
-        platform::PageManagementProvider,
-    };
+    use litebox::platform::PageManagementProvider;
 
     use super::*;
 
@@ -380,7 +441,12 @@ mod tests {
     const PROGRAM_HEADER_SIZE_U16: u16 = 56;
     const ET_EXEC: u16 = 2;
     const ET_DYN: u16 = 3;
-    const EM_X86_64: u16 = 62;
+    #[cfg(target_arch = "x86_64")]
+    const EM_HOST: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const EM_HOST: u16 = 183;
+    #[cfg(target_arch = "riscv64")]
+    const EM_HOST: u16 = 243;
     const PT_LOAD: u32 = 1;
     const PT_INTERP: u32 = 3;
     const PF_X: u32 = 1;
@@ -417,7 +483,7 @@ mod tests {
         buf.extend_from_slice(&[2, 1, 1, 0]);
         buf.extend_from_slice(&[0; 8]);
         push_u16(buf, elf_type);
-        push_u16(buf, EM_X86_64);
+        push_u16(buf, EM_HOST);
         push_u32(buf, 1);
         push_u64(buf, entry);
         push_u64(buf, u64::from(ELF_HEADER_SIZE_U16));
@@ -443,7 +509,12 @@ mod tests {
         push_u64(buf, ph.align);
     }
 
-    fn minimal_elf(elf_type: u16, interp: Option<&[u8]>) -> Vec<u8> {
+    fn elf_with_load_sizes(
+        elf_type: u16,
+        interp: Option<&[u8]>,
+        filesz: u64,
+        memsz: u64,
+    ) -> Vec<u8> {
         let phnum = if interp.is_some() { 2 } else { 1 };
         let page_size = u64::try_from(PAGE_SIZE).expect("PAGE_SIZE fits u64");
         let entry = if elf_type == ET_EXEC {
@@ -464,8 +535,8 @@ mod tests {
                 } else {
                     0
                 },
-                filesz: page_size,
-                memsz: page_size,
+                filesz,
+                memsz,
                 align: page_size,
             },
         );
@@ -487,46 +558,129 @@ mod tests {
         if let Some(interp) = interp {
             buf[INTERP_PATH_OFFSET..INTERP_PATH_OFFSET + interp.len()].copy_from_slice(interp);
         }
+        // RISC-V currently loads only ELFs rewritten ahead of time: mark this
+        // one as rewritten, with no syscalls.
+        #[cfg(target_arch = "riscv64")]
+        buf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
+            &litebox_trampoline::TrampolineHeader64 {
+                magic: *litebox_trampoline::TRAMPOLINE_MAGIC,
+                file_offset: 0.into(),
+                vaddr: 0.into(),
+                trampoline_size: 0.into(),
+            },
+        ));
         buf
     }
 
-    fn write_file(task: &Task<TestPlatform>, path: &str, data: &[u8]) {
-        let fd = task
-            .sys_open(path, OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
-            .expect("failed to create test ELF");
-        let fd = i32::try_from(fd).expect("fd fits i32");
-        task.sys_write(fd, data, None)
-            .expect("failed to write test ELF");
-        task.sys_close(fd).expect("failed to close test ELF");
+    fn minimal_elf(elf_type: u16, interp: Option<&[u8]>) -> Vec<u8> {
+        let page_size = u64::try_from(PAGE_SIZE).expect("PAGE_SIZE fits u64");
+        elf_with_load_sizes(elf_type, interp, page_size, page_size)
+    }
+
+    #[test]
+    fn elf_loader_rejects_load_segment_larger_than_memory_during_parse() {
+        let task = crate::syscalls::tests::init_platform();
+        let page_size = u64::try_from(PAGE_SIZE).expect("PAGE_SIZE fits u64");
+        crate::syscalls::tests::create_file(
+            &task,
+            "/invalid",
+            &elf_with_load_sizes(ET_DYN, None, page_size, page_size - 1),
+        );
+
+        assert!(matches!(
+            ElfLoader::new(&task, "/invalid", c"/invalid"),
+            Err(ElfLoaderError::ParseError(
+                litebox_common_linux::loader::ElfParseError::BadFormat
+            ))
+        ));
+    }
+
+    #[test]
+    fn elf_loader_rejects_empty_program_header_table_during_parse() {
+        let task = crate::syscalls::tests::init_platform();
+        let mut elf = Vec::new();
+        append_elf_header(&mut elf, ET_DYN, 0, 0);
+        elf.resize(PAGE_SIZE, 0);
+        crate::syscalls::tests::create_file(&task, "/empty", &elf);
+
+        assert!(matches!(
+            ElfLoader::new(&task, "/empty", c"/empty"),
+            Err(ElfLoaderError::ParseError(
+                litebox_common_linux::loader::ElfParseError::BadFormat
+            ))
+        ));
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn elf_loader_refuses_elf_not_rewritten_ahead_of_time() {
+        let task = crate::syscalls::tests::init_platform();
+        let mut elf = minimal_elf(ET_DYN, None);
+        elf.truncate(PAGE_SIZE);
+        crate::syscalls::tests::create_file(&task, "/unrewritten", &elf);
+
+        assert!(matches!(
+            ElfLoader::new(&task, "/unrewritten", c"/unrewritten"),
+            Err(ElfLoaderError::ParseError(
+                litebox_common_linux::loader::ElfParseError::UnpatchedBinary
+            ))
+        ));
+    }
+
+    #[test]
+    fn elf_loader_ignores_the_descriptor_limit() {
+        let task = crate::syscalls::tests::init_platform();
+        crate::syscalls::tests::create_file(&task, "/no-fds", &minimal_elf(ET_DYN, None));
+        task.do_prlimit(
+            litebox_common_linux::RlimitResource::NOFILE,
+            Some(litebox_common_linux::Rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            }),
+        )
+        .unwrap();
+
+        ElfLoader::new(&task, "/no-fds", c"/no-fds")
+            .expect("loading a program needs no free descriptor");
     }
 
     #[test]
     fn initial_stack_is_placed_top_down() {
-        let task = crate::syscalls::tests::init_platform(None);
-        let addr_max = <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::TASK_ADDR_MAX;
-        write_file(&task, "/pie", &minimal_elf(ET_DYN, None));
+        let task = crate::syscalls::tests::init_platform();
+        let placement_max =
+            <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::PLACEMENT_ADDR_MAX;
+        // Upper half of the self-placement range.
+        let high = placement_max / 2;
+        crate::syscalls::tests::create_file(&task, "/stack-pie", &minimal_elf(ET_DYN, None));
 
-        let mut elf_loader = ElfLoader::new(&task, "/pie").expect("loader should parse test ELF");
+        let mut elf_loader = ElfLoader::new(&task, "/stack-pie", c"/stack-pie")
+            .expect("loader should parse test ELF");
         let load_info = elf_loader
             .load(
-                vec![CString::new("/pie").unwrap()],
+                vec![CString::new("/stack-pie").unwrap()],
                 Vec::new(),
                 task.init_auxv(),
             )
             .expect("loader should initialize the process stack");
 
         assert!(
-            load_info.user_stack_top >= addr_max / 2,
-            "initial stack ended at {:#x}, below the top-down address range (>= {:#x})",
+            load_info.user_stack_top >= high,
+            "initial stack ended at {:#x}, below the top-down address range (>= {high:#x})",
             load_info.user_stack_top,
-            addr_max / 2,
+        );
+        assert!(
+            load_info.user_stack_top <= placement_max,
+            "initial stack ended at {:#x}, above the placement limit {placement_max:#x}",
+            load_info.user_stack_top,
         );
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
     fn elf_placement_keeps_main_low_and_interpreter_high() {
-        let task = crate::syscalls::tests::init_platform(None);
-        let addr_max = <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::TASK_ADDR_MAX;
+        let task = crate::syscalls::tests::init_platform();
+        // Upper half of the self-placement range.
+        let high = <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::PLACEMENT_ADDR_MAX / 2;
 
         // Occupy the preferred address and verify that fallback placement remains low.
         let hint = crate::loader::DEFAULT_LOW_ADDR;
@@ -540,12 +694,12 @@ mod tests {
                 0,
             )
             .expect("the low ELF hint must be available for this test");
-        write_file(&task, "/pie", &minimal_elf(ET_DYN, None));
+        crate::syscalls::tests::create_file(&task, "/pie", &minimal_elf(ET_DYN, None));
         let mut pie = ElfFile::new(&task, "/pie").expect("test PIE should open");
         let reserved =
             litebox_common_linux::loader::MapMemory::reserve(&mut pie, PAGE_SIZE, PAGE_SIZE)
                 .expect("PIE reservation should retry in the low address space");
-        assert!(reserved < addr_max / 2);
+        assert!(reserved < high);
         task.sys_munmap(UserPtrMut::from_usize(reserved), PAGE_SIZE)
             .expect("failed to release test PIE reservation");
         task.sys_munmap(occupied, PAGE_SIZE)
@@ -566,7 +720,7 @@ mod tests {
         let reserved =
             litebox_common_linux::loader::MapMemory::reserve(&mut pie, PAGE_SIZE, PAGE_SIZE)
                 .expect("PIE reservation should include runtime-trampoline space");
-        assert!(reserved < addr_max / 2);
+        assert!(reserved < high);
         assert_ne!(
             reserved, hint,
             "trampoline space must force rejection of the hint"
@@ -576,10 +730,15 @@ mod tests {
         task.sys_munmap(trampoline_blocker, PAGE_SIZE)
             .expect("failed to release trampoline blocker");
 
-        write_file(&task, "/main", &minimal_elf(ET_EXEC, Some(INTERP_PATH)));
-        write_file(&task, "/ld.so", &minimal_elf(ET_DYN, None));
+        crate::syscalls::tests::create_file(
+            &task,
+            "/main",
+            &minimal_elf(ET_EXEC, Some(INTERP_PATH)),
+        );
+        crate::syscalls::tests::create_file(&task, "/ld.so", &minimal_elf(ET_DYN, None));
 
-        let mut loader = ElfLoader::new(&task, "/main").expect("loader should parse test ELFs");
+        let mut loader =
+            ElfLoader::new(&task, "/main", c"/main").expect("loader should parse test ELFs");
         let main = loader
             .main
             .load_mapped(task.global.platform)
@@ -599,13 +758,76 @@ mod tests {
         // host mappings seeded into the userland VMA tree can sit near the top
         // and push that gap below the very top slot (see `mm/linux.rs`). Assert
         // the invariant that matters — placement in the high half of the
-        // address space, far above the low-heap region — not one exact slot.
+        // self-placement range, far above the low-heap region — not one exact slot.
         assert!(
-            interp.base_addr >= addr_max / 2,
-            "ET_EXEC interpreter loaded at {:#x}, near the low-heap region {:#x} rather than top-down high (>= {:#x})",
+            interp.base_addr >= high,
+            "ET_EXEC interpreter loaded at {:#x}, near the low-heap region {:#x} rather than top-down high (>= {high:#x})",
             interp.base_addr,
             crate::loader::DEFAULT_LOW_ADDR,
-            addr_max / 2,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn runtime_trampoline_stays_below_main_brk() {
+        let task = crate::syscalls::tests::init_platform();
+        assert_ne!(
+            litebox::platform::SystemInfoProvider::get_syscall_entry_point(task.global.platform),
+            0
+        );
+        let mut elf = minimal_elf(ET_DYN, None);
+        elf[128..].fill(0x90);
+        for slot in elf[128..].as_chunks_mut::<16>().0 {
+            slot[..2].copy_from_slice(&[0x0f, 0x05]);
+        }
+        crate::syscalls::tests::create_file(&task, "/brk-main", &elf);
+
+        let mut loader =
+            ElfLoader::new(&task, "/brk-main", c"/brk-main").expect("loader should parse test ELF");
+        let info = loader
+            .main
+            .load_mapped(task.global.platform)
+            .expect("main should load");
+        // The x86-64 runtime trampoline fills the loader's reservation exactly.
+        let reservation = litebox_common_linux::loader::runtime_trampoline_reservation(
+            info.base_addr + PAGE_SIZE,
+        )
+        .unwrap();
+        assert_eq!(
+            task.global.mm.get_memory_permissions(
+                NonZeroAddress::new(reservation.start).unwrap(),
+                NonZeroPageSize::new(reservation.len()).unwrap(),
+            ),
+            Some(
+                litebox::platform::page_mgmt::MemoryRegionPermissions::READ
+                    | litebox::platform::page_mgmt::MemoryRegionPermissions::EXEC
+            ),
+            "the runtime trampoline should be mapped at {reservation:#x?}",
+        );
+        assert!(
+            reservation.end <= info.brk,
+            "trampoline {reservation:#x?} caps the brk heap starting at {:#x}",
+            info.brk,
+        );
+    }
+
+    /// RISC-V does not support runtime rewriting yet, so an ELF rewritten with
+    /// no syscalls gets no runtime trampoline reservation below its brk heap.
+    #[cfg(target_arch = "riscv64")]
+    #[test]
+    fn syscall_free_elf_reserves_no_runtime_trampoline() {
+        let task = crate::syscalls::tests::init_platform();
+        crate::syscalls::tests::create_file(&task, "/no-syscalls", &minimal_elf(ET_DYN, None));
+
+        let mut loader = ElfLoader::new(&task, "/no-syscalls", c"/no-syscalls")
+            .expect("loader should parse test ELF");
+        let info = loader
+            .main
+            .load_mapped(task.global.platform)
+            .expect("main should load");
+        assert!(
+            info.brk - info.base_addr
+                < litebox_common_linux::loader::RUNTIME_TRAMPOLINE_RESERVATION_SIZE
         );
     }
 }

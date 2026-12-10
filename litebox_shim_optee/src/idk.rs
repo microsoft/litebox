@@ -6,8 +6,8 @@ use crate::{
     NormalWorldMutPtr, TA_DIGEST_LEN, TaDigest, Task, UserConstPtr, UserMutPtr, syscalls::Cleanup,
 };
 use alloc::vec::Vec;
-use ecdsa::hazmat::sign_prehashed_rfc6979;
-use hmac::{Hmac, KeyInit, Mac};
+use ecdsa::hazmat::{SignPrimitive as _, bits2field};
+use hmac::{Hmac, Mac};
 use litebox::{
     platform::{
         ComputeParams, DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _,
@@ -22,7 +22,7 @@ use num_enum::TryFromPrimitive;
 use p384::{
     NistP384, NonZeroScalar, PublicKey,
     ecdsa::Signature,
-    elliptic_curve::sec1::ToSec1Point,
+    elliptic_curve::sec1::ToEncodedPoint,
     pkcs8::{
         der::{Encode, asn1::BitStringRef},
         spki::{AssociatedAlgorithmIdentifier, SubjectPublicKeyInfo},
@@ -463,7 +463,7 @@ fn identity_signing_public_key_op(key: &[u8], params: ComputeParams<'_>) -> Resu
         return Err(Errno::EINVAL);
     }
     let secret = identity_signing_key(key)?;
-    let point = PublicKey::from_secret_scalar(&secret).to_sec1_point(false);
+    let point = PublicKey::from_secret_scalar(&secret).to_encoded_point(false);
     let spki = SubjectPublicKeyInfo {
         algorithm: PublicKey::ALGORITHM_IDENTIFIER,
         subject_public_key: BitStringRef::from_bytes(point.as_bytes()).map_err(|_| Errno::EIO)?,
@@ -479,15 +479,15 @@ fn identity_signing_public_key_op(key: &[u8], params: ComputeParams<'_>) -> Resu
 
 /// `key`: IDK_S. `input`: SHA-384 digest. `output`: raw big-endian `r || s`.
 fn identity_signing_op(key: &[u8], params: ComputeParams<'_>) -> Result<(), Errno> {
-    if params.output.len() != IDKS_ENDORSEMENT_SIGNATURE_LEN
-        || params.input.len() != <Sha384 as Digest>::output_size()
-    {
+    if params.output.len() != IDKS_ENDORSEMENT_SIGNATURE_LEN {
         return Err(Errno::EINVAL);
     }
     // Same signature as `SigningKey::sign_prehash`, but signing with the scalar directly
     // skips the public-key computation that constructing a `SigningKey` performs.
-    let (signature, _): (Signature, _) =
-        sign_prehashed_rfc6979::<NistP384, Sha384>(&*identity_signing_key(key)?, params.input, &[]);
+    let z = bits2field::<NistP384>(params.input).map_err(|_| Errno::EINVAL)?;
+    let (signature, _): (Signature, _) = identity_signing_key(key)?
+        .try_sign_prehashed_rfc6979::<Sha384>(&z, &[])
+        .map_err(|_| Errno::EINVAL)?;
     params.output.copy_from_slice(&signature.to_bytes());
     Ok(())
 }

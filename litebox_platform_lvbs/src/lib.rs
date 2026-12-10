@@ -15,16 +15,21 @@ use litebox::mm::vmap::{
     PhysPageAddrArray, PhysPageMapInfo, PhysPageMapPermissions, PhysPointerError, VmapManager,
 };
 use litebox::platform::{
-    ArchSpecificError, ArchSpecificProvider, ArchSpecificRegister, IPInterfaceProvider,
-    ImmediatelyWokenUp, PageManagementProvider, RawMutex as _, RawMutexProvider,
-    RawPointerProvider, StdioProvider, TimeProvider, UnblockedOrTimedOut,
-    page_mgmt::DeallocationError,
+    ArchSpecificError, ArchSpecificProvider, ArchSpecificRegister, PageManagementProvider,
+    RawPointerProvider, page_mgmt::DeallocationError,
 };
 use litebox::{
     platform::page_mgmt::FixedAddressBehavior, shim::ContinueOperation, utils::TruncateExt,
 };
 use litebox_common_linux::errno::Errno;
 use litebox_common_lvbs::PAGE_SIZE;
+use litebox_platform::sync::{
+    ImmediatelyWokenUp, RawMutex as RawMutexTrait, RawMutexProvider, UnblockedOrTimedOut,
+    WaitWakerProvider,
+};
+use litebox_platform::time::{
+    Instant as InstantTrait, SystemTime as SystemTimeTrait, TimeProvider,
+};
 use x86_64::{
     VirtAddr,
     structures::paging::{
@@ -820,7 +825,9 @@ impl<Host: HostInterface> RawMutexProvider for LinuxKernel<Host> {
     type RawMutex = RawMutex<Host>;
 }
 
-/// An implementation of [`litebox::platform::RawMutex`]
+impl<Host: HostInterface> WaitWakerProvider for LinuxKernel<Host> {}
+
+/// An implementation of [`litebox_platform::sync::RawMutex`].
 pub struct RawMutex<Host: HostInterface> {
     inner: AtomicU32,
     host: core::marker::PhantomData<fn(Host) -> Host>,
@@ -830,7 +837,7 @@ unsafe impl<Host: HostInterface> Send for RawMutex<Host> {}
 unsafe impl<Host: HostInterface> Sync for RawMutex<Host> {}
 
 /// TODO: common mutex implementation could be moved to a shared crate
-impl<Host: HostInterface> litebox::platform::RawMutex for RawMutex<Host> {
+impl<Host: HostInterface> RawMutexTrait for RawMutex<Host> {
     const INIT: Self = Self::new();
 
     fn underlying_atomic(&self) -> &core::sync::atomic::AtomicU32 {
@@ -853,7 +860,7 @@ impl<Host: HostInterface> litebox::platform::RawMutex for RawMutex<Host> {
         &self,
         val: u32,
         time: core::time::Duration,
-    ) -> Result<litebox::platform::UnblockedOrTimedOut, ImmediatelyWokenUp> {
+    ) -> Result<UnblockedOrTimedOut, ImmediatelyWokenUp> {
         self.block_or_maybe_timeout(val, Some(time))
     }
 }
@@ -893,14 +900,14 @@ impl<Host: HostInterface> RawMutex<Host> {
     }
 }
 
-/// An implementation of [`litebox::platform::Instant`].
+/// An implementation of [`litebox_platform::time::Instant`].
 ///
 /// Backed by the Hyper-V partition reference counter, which is monotonic
 /// and normalized by the hypervisor across TSC scaling and live migration.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(u64);
 
-/// An implementation of [`litebox::platform::SystemTime`]
+/// An implementation of [`litebox_platform::time::SystemTime`].
 pub struct SystemTime();
 
 impl<Host: HostInterface> TimeProvider for LinuxKernel<Host> {
@@ -916,7 +923,7 @@ impl<Host: HostInterface> TimeProvider for LinuxKernel<Host> {
     }
 }
 
-impl litebox::platform::Instant for Instant {
+impl InstantTrait for Instant {
     fn checked_duration_since(&self, earlier: &Self) -> Option<core::time::Duration> {
         let ticks = self.0.checked_sub(earlier.0)?;
         // Each reference-counter tick is `REF_COUNTER_TICK_NANOS` (100) ns.
@@ -929,6 +936,14 @@ impl litebox::platform::Instant for Instant {
         let ticks = nanos / crate::arch::timer::REF_COUNTER_TICK_NANOS;
         Some(Instant(self.0.checked_add(ticks)?))
     }
+
+    fn saturating_add(&self, duration: core::time::Duration) -> Self {
+        let ticks = duration.as_nanos() / u128::from(crate::arch::timer::REF_COUNTER_TICK_NANOS);
+        Instant(
+            self.0
+                .saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX)),
+        )
+    }
 }
 
 impl Instant {
@@ -937,7 +952,7 @@ impl Instant {
     }
 }
 
-impl litebox::platform::SystemTime for SystemTime {
+impl SystemTimeTrait for SystemTime {
     const UNIX_EPOCH: Self = SystemTime();
 
     fn duration_since(
@@ -945,34 +960,6 @@ impl litebox::platform::SystemTime for SystemTime {
         _earlier: &Self,
     ) -> Result<core::time::Duration, core::time::Duration> {
         unimplemented!()
-    }
-}
-
-impl<Host: HostInterface> IPInterfaceProvider for LinuxKernel<Host> {
-    fn send_ip_packet(&self, packet: &[u8]) -> Result<(), litebox::platform::SendError> {
-        match Host::send_ip_packet(packet) {
-            Ok(n) => {
-                if n != packet.len() {
-                    unimplemented!()
-                }
-                Ok(())
-            }
-            Err(e) => {
-                unimplemented!("Error: {:?}", e)
-            }
-        }
-    }
-
-    fn receive_ip_packet(
-        &self,
-        packet: &mut [u8],
-    ) -> Result<usize, litebox::platform::ReceiveError> {
-        match Host::receive_ip_packet(packet) {
-            Ok(n) => Ok(n),
-            Err(e) => {
-                unimplemented!("Error: {:?}", e)
-            }
-        }
     }
 }
 
@@ -1021,11 +1008,6 @@ pub trait HostInterface: 'static {
         timeout: Option<core::time::Duration>,
     ) -> Result<(), Errno>;
 
-    /// For Network
-    fn send_ip_packet(packet: &[u8]) -> Result<usize, Errno>;
-
-    fn receive_ip_packet(packet: &mut [u8]) -> Result<usize, Errno>;
-
     /// For Debugging
     fn log(msg: &str);
 
@@ -1057,7 +1039,7 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
         _covering_reservations: impl FnOnce() -> Reservations,
         range: core::ops::Range<usize>,
         permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
-        populate_pages_immediately: bool,
+        options: litebox::platform::page_mgmt::AllocationOptions,
     ) -> Result<UserMutPtr<u8>, litebox::platform::page_mgmt::AllocationError>
     where
         Reservations: Iterator<Item = &'reservation LvbsReservation<ALIGN>>,
@@ -1070,7 +1052,11 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
         let current_pt = self.page_table_manager.current_page_table();
         unsafe { current_pt.mprotect_pages(range, flags) }
             .expect("failed to protect committed pages");
-        current_pt.map_pages(range, flags, populate_pages_immediately)
+        current_pt.map_pages(
+            range,
+            flags,
+            options.contains(litebox::platform::page_mgmt::AllocationOptions::POPULATE),
+        )
     }
 
     unsafe fn reserve_and_commit_pages<Reservations>(
@@ -1078,8 +1064,7 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
         replaced_reservations: impl FnOnce() -> Reservations,
         suggested_range: core::ops::Range<usize>,
         initial_permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
-        can_grow_down: bool,
-        populate_pages_immediately: bool,
+        options: litebox::platform::page_mgmt::AllocationOptions,
         fixed_address_behavior: FixedAddressBehavior,
     ) -> Result<
         litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>,
@@ -1088,22 +1073,18 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
     where
         Reservations: Iterator<Item = litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>>,
     {
-        debug_assert!(
-            suggested_range.end <= <Self as PageManagementProvider<ALIGN>>::TASK_ADDR_MAX
-        );
-        if !suggested_range
-            .start
-            .is_multiple_of(<Self as PageManagementProvider<ALIGN>>::RESERVATION_ALIGNMENT)
-            || !suggested_range.end.is_multiple_of(ALIGN)
-            || suggested_range.is_empty()
-        {
-            return Err(litebox::platform::page_mgmt::AllocationError::Unaligned);
-        }
+        debug_assert!(!suggested_range.is_empty());
         if suggested_range.start == 0
             && matches!(fixed_address_behavior, FixedAddressBehavior::Hint(_))
         {
             return Err(litebox::platform::page_mgmt::AllocationError::UnsupportedByPlatform);
         }
+        debug_assert!(
+            suggested_range.start >= <Self as PageManagementProvider<ALIGN>>::TASK_ADDR_MIN
+        );
+        debug_assert!(
+            suggested_range.end <= <Self as PageManagementProvider<ALIGN>>::TASK_ADDR_MAX
+        );
         let range = PageRange::new(suggested_range.start, suggested_range.end)
             .ok_or(litebox::platform::page_mgmt::AllocationError::Unaligned)?;
         let current_pt = self.page_table_manager.current_page_table();
@@ -1117,13 +1098,17 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
             }
         }
         let flags = u32::from(initial_permissions.bits())
-            | if can_grow_down {
+            | if options.contains(litebox::platform::page_mgmt::AllocationOptions::GROWS_DOWN) {
                 litebox_common_linux::vmem::VmFlags::VM_GROWSDOWN.bits()
             } else {
                 0
             };
         let flags = litebox_common_linux::vmem::VmFlags::from_bits(flags).unwrap();
-        current_pt.map_pages(range, flags, populate_pages_immediately)?;
+        current_pt.map_pages(
+            range,
+            flags,
+            options.contains(litebox::platform::page_mgmt::AllocationOptions::POPULATE),
+        )?;
         // SAFETY: The page table now exclusively owns this exact aligned extent.
         Ok(unsafe { LvbsReservation::new(suggested_range) })
     }
@@ -1204,6 +1189,13 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
     }
 }
 
+/// Host-shared-object mappings are unsupported: the broker delivers no host objects to this platform.
+impl<Host: HostInterface, const ALIGN: usize> litebox::platform::SharedObjectProvider<ALIGN>
+    for LinuxKernel<Host>
+{
+    type SharedObject = core::convert::Infallible;
+}
+
 impl<Host: HostInterface> litebox_common_linux::vmem::VmemPageFaultHandler for LinuxKernel<Host> {
     unsafe fn handle_page_fault(
         &self,
@@ -1220,24 +1212,6 @@ impl<Host: HostInterface> litebox_common_linux::vmem::VmemPageFaultHandler for L
 
     fn access_error(error_code: u64, flags: litebox_common_linux::vmem::VmFlags) -> bool {
         mm::PageTable::<PAGE_SIZE>::access_error(error_code, flags)
-    }
-}
-
-impl<Host: HostInterface> StdioProvider for LinuxKernel<Host> {
-    fn read_from_stdin(&self, _buf: &mut [u8]) -> Result<usize, litebox::platform::StdioReadError> {
-        unimplemented!()
-    }
-
-    fn write_to(
-        &self,
-        _stream: litebox::platform::StdioOutStream,
-        _buf: &[u8],
-    ) -> Result<usize, litebox::platform::StdioWriteError> {
-        unimplemented!()
-    }
-
-    fn is_a_tty(&self, _stream: litebox::platform::StdioStream) -> bool {
-        unimplemented!()
     }
 }
 
@@ -2096,6 +2070,7 @@ unsafe extern "C" fn exception_handler(
             error_code: error_code.trunc(),
             cr2,
             kernel_mode: true,
+            bus_error: false,
         }
     } else {
         use crate::host::per_cpu_variables::with_per_cpu_variables;
@@ -2105,6 +2080,7 @@ unsafe extern "C" fn exception_handler(
             error_code: ctx.orig_rax.trunc(),
             cr2,
             kernel_mode: false,
+            bus_error: false,
         }
     };
     // A user-mode STIMER_VECTOR fire is the preemption timeout: acknowledge it and fall

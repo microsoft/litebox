@@ -3,32 +3,249 @@
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser;
-use litebox::fs::Mode;
+use litebox::platform::{ForkError, ProcessHandle as _, ProcessProvider};
+use litebox::process::ProcessError;
 use litebox_platform_linux_userland::LinuxUserland as Platform;
-use memmap2::Mmap;
-use std::os::linux::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use litebox_platform_linux_userland::SeccompScope;
+use std::convert::Infallible;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::path::PathBuf;
+use std::sync::Arc;
 
-extern crate alloc;
+use litebox_broker_local_userland as broker;
+use litebox_broker_transport_linux_userland::existing_runner::ExistingRunnerDescriptor;
+use litebox_common_linux::program_startup::{
+    LinuxForkStartup, LinuxProcessStartup, LinuxProgramStartup, PendingSignalQueues,
+};
+use litebox_common_linux::signal::{SigSet, Signal};
 
 // Use a stable non-root guest identity instead of mirroring the host user. This keeps shim
-// credentials aligned with the in-memory filesystem default user and avoids truncating high host IDs.
+// credentials aligned with packaged guest files and avoids truncating high host IDs.
 const DEFAULT_GUEST_UID: u16 = 1000;
 const DEFAULT_GUEST_GID: u16 = 1000;
+const MANAGED_PROXY_ENV_KEYS: [&str; 5] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "FTP_PROXY",
+    "NO_PROXY",
+];
 
-/// Run Linux programs with LiteBox on unmodified Linux
+/// Descriptor number of a native clone's broker control socket.
+///
+/// A runner's broker association occupies the lowest descriptors after the standard streams, as
+/// the broker starts runners with nothing else open: the control socket, the shared-memory and
+/// control-ring memfds, the shared-object socket, and the control socket's shutdown duplicate, in
+/// that order. A clone that keeps only its standard streams and the control socket the broker
+/// created for it, moved to this number, recreates that layout, which the inherited syscall
+/// filter is bound to.
+const NATIVE_FORK_STREAM_FD: RawFd = 3;
+/// Shared-memory and control-ring descriptors of a native fork-capable runner.
+const NATIVE_FORK_POSITIONAL_IO_FDS: [RawFd; 2] = [4, 5];
+/// Shared-object socket of a native fork-capable runner.
+const NATIVE_FORK_SHARED_OBJECT_FD: RawFd = 6;
+/// Shutdown descriptor of a native fork-capable runner.
+const NATIVE_FORK_SHUTDOWN_FD: RawFd = 7;
+#[derive(Clone)]
+struct NativeForkRunner {
+    memory: Arc<litebox_shim_linux::MemoryManager<Platform>>,
+    /// Receives the control sockets the broker creates for clones.
+    platform: &'static Platform,
+}
+
+impl NativeForkRunner {
+    /// Configures `builder` to start native fork children.
+    fn install(
+        builder: litebox_shim_linux::LinuxShimBuilder<Platform>,
+        platform: &'static Platform,
+    ) -> litebox_shim_linux::LinuxShimBuilder<Platform> {
+        // SAFETY: `run_child` abandons the copied task, resets platform state,
+        // and negotiates over its own socket before running the guest in a fresh shim.
+        unsafe { builder.with_native_fork_runner(|memory| Self { memory, platform }) }
+    }
+
+    /// Bootstraps the clone on its rewound stack and runs the guest to its exit.
+    ///
+    /// # Safety
+    ///
+    /// As for [`ForkRunner::run_child`](litebox_shim_linux::syscalls::process::ForkRunner::run_child).
+    unsafe fn continue_child(&self, control: OwnedFd) -> ! {
+        // SAFETY: The clone contains only this thread, and this function never returns through
+        // the copied guest task or its thread-registration guard.
+        let status = match unsafe { Platform::prepare_fork_child() }
+            .context("failed to prepare native fork child")
+            .and_then(|()| self.bootstrap_child(control))
+        {
+            Ok(status) => status,
+            Err(error) => {
+                litebox_util_log::error!("native fork child bootstrap failed: {error:#}");
+                127
+            }
+        };
+        // Do not run destructors or atexit handlers copied from the multithreaded parent runtime.
+        // SAFETY: `_exit` terminates this process immediately with a conventional shell status.
+        unsafe { libc::_exit(status) }
+    }
+
+    /// Rebuilds the runtime in a clone and returns the guest's exit status.
+    fn bootstrap_child(&self, control: OwnedFd) -> Result<i32> {
+        // SAFETY: The clone has a single thread, and nothing uses the closed descriptors.
+        unsafe {
+            litebox_platform_linux_userland::process::close_descriptors_except(&[
+                control.as_raw_fd()
+            ])
+        }
+        .context("failed to close inherited descriptors")?;
+        let control = litebox_platform_linux_userland::process::move_descriptor(
+            control,
+            NATIVE_FORK_STREAM_FD,
+        )
+        .context("failed to place the broker control socket")?;
+        // SAFETY: clone copied only this thread, the inherited handlers remain installed, and
+        // this path never returns through or destroys the copied parent runtime.
+        let platform = unsafe { Platform::new_after_process_clone() };
+        #[cfg(target_arch = "x86_64")]
+        platform.set_guest_tls_mode(litebox_platform_linux_userland::GuestTlsMode::Linux);
+        let control = std::os::unix::net::UnixStream::from(control);
+        let (connection, startup) =
+            litebox_platform_linux_userland::with_guest_signals_blocked(|| {
+                // A broker that identifies senders only by process ID rejects data already queued
+                // when it admits this clone, as it may predate the pin that keeps this clone's
+                // process ID from naming another process. Others admit the clone at once.
+                litebox_broker_transport_linux_userland::unix_socket::wait_for_broker_admission(
+                    &control,
+                )
+                .context("the broker did not admit the native fork child")?;
+                broker::connect_stream(control)
+            })?;
+        let broker::BrokerConnection {
+            local,
+            notifications,
+            coordinator,
+            positional_io_fds,
+            shutdown_fd,
+            shared_object_channel,
+            process_image,
+        } = connection;
+        if positional_io_fds != NATIVE_FORK_POSITIONAL_IO_FDS
+            || shutdown_fd != NATIVE_FORK_SHUTDOWN_FD
+            || shared_object_channel.as_raw_fd() != NATIVE_FORK_SHARED_OBJECT_FD
+        {
+            anyhow::bail!("native fork child received broker descriptors at unexpected numbers");
+        }
+        if process_image.is_some() {
+            anyhow::bail!("native fork child unexpectedly received a process image");
+        }
+        platform.set_shared_object_channel(shared_object_channel);
+        let (litebox, process_id, initial_thread) =
+            litebox::LiteBox::new_process_with_broker_local(platform, local);
+        if let Some(reader) = litebox.broker_clock_reader() {
+            platform.set_broker_clock_reader(reader);
+        }
+        let process_id =
+            i32::try_from(process_id.0).context("process ID does not fit Linux pid_t")?;
+        coordinator.install_dispatch(litebox.broker_failure_dispatcher());
+        litebox_platform_linux_userland::with_guest_signals_blocked(|| {
+            broker::start_notification_receiver(
+                notifications,
+                coordinator,
+                litebox.broker_notification_dispatcher(),
+            )
+        })?;
+        // SAFETY: Sibling guests were paused with memory-manager locks released before the
+        // clone. The fresh platform supports the inherited mappings, and the old runtime is
+        // abandoned.
+        let builder = unsafe {
+            litebox_shim_linux::LinuxShimBuilder::new_for_native_fork(
+                platform,
+                litebox,
+                process_id,
+                Arc::clone(&self.memory),
+            )
+        };
+        let shim = Self::install(builder, platform).build();
+        let startup = startup.context("native fork child has no startup data")?;
+        // SAFETY: The startup describes this clone, whose inherited memory manager the fresh shim
+        // now owns; this path never returns to the copied parent runtime.
+        let program =
+            unsafe { shim.restore_fork_from_native_clone(&startup.payload, initial_thread) }
+                .context("failed to restore native fork state")?;
+        Ok(run_program(&shim, program))
+    }
+}
+
+impl litebox_shim_linux::syscalls::process::ForkRunner<Platform> for NativeForkRunner {
+    /// The runner's end of the control socket the broker created for the clone.
+    type ControlChannel = OwnedFd;
+
+    fn create_control_channel(
+        &self,
+        child: &litebox::process::PendingChild,
+    ) -> Result<OwnedFd, ForkError<ProcessError>> {
+        let token = child.request_child_connection().map_err(|error| {
+            litebox_util_log::error!("failed to connect native fork child: {error}");
+            match error {
+                // A broker that cannot create the connection requests copy-based startup.
+                ProcessError::Unavailable => ForkError::Unsupported,
+                error => ForkError::Failed(error),
+            }
+        })?;
+        let control = self.platform.take_shared_object(token.0).map_err(|error| {
+            litebox_util_log::error!("failed to receive native fork control socket: {error}");
+            ForkError::Failed(ProcessError::ServiceFailed)
+        })?;
+        // The socket must stay clear of the descriptors the clone recreates.
+        if control.as_raw_fd() <= NATIVE_FORK_SHUTDOWN_FD {
+            litebox_util_log::warn!("native fork control socket overlaps broker descriptors");
+            return Err(ForkError::Unsupported);
+        }
+        Ok(control)
+    }
+
+    fn encode_runner_descriptor(
+        &self,
+        process: &<Platform as ProcessProvider>::ProcessHandle,
+        _control: &OwnedFd,
+    ) -> Result<Vec<u8>, ProcessError> {
+        let process_id = process.process_id().map_err(|error| {
+            litebox_util_log::error!("failed to identify native fork child: {error}");
+            ProcessError::ServiceFailed
+        })?;
+        ExistingRunnerDescriptor { process_id }
+            .encode()
+            .map_err(|_| ProcessError::OutOfMemory)
+    }
+
+    unsafe fn run_child(&self, control: OwnedFd) -> ! {
+        // TODO: Free the parent runner's runtime (its shim, `LiteBox`, guest tasks, and broker
+        // endpoint) and the stacks of its other threads. They stay in the clone, owned by the
+        // frames the clone abandons and by threads the clone lacks, and every later generation of
+        // a fork chain inherits them again, because guest `execve` keeps the runner process.
+        // Dropping the runtime would send the parent's requests (e.g., closing its handles or
+        // cancelling this pending child) on the clone's association, close the descriptors the
+        // clone's own association reuses, and might wait on locks of threads the clone lacks.
+        let runner = self.clone();
+        let continue_child = move || -> Infallible {
+            // SAFETY: `run_child`'s caller meets `continue_child`'s requirements.
+            unsafe { runner.continue_child(control) }
+        };
+        // SAFETY: The clone contains only this thread, which abandons the copied frames, including
+        // those below the depth at which it first entered the guest.
+        unsafe { litebox_platform_linux_userland::process::rewind_stack_and_run(continue_child) }
+    }
+}
+
+/// Runs a Linux program with LiteBox on unmodified Linux and returns its exit code.
 ///
 /// Detailed logging can be controlled via the `LITEBOX_LOG` environment variable. For example:
 /// - `LITEBOX_LOG=debug` to show debug and higher level logs
 /// - `LITEBOX_LOG=litebox=debug,litebox::fs=trace` for multiple filters at different levels
 #[derive(Parser, Debug)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct CliArgs {
-    /// The program and arguments passed to it (e.g., `python3 --version`).
+    /// The program and arguments passed to it (e.g., `/usr/bin/python3 --version`).
     ///
-    /// By default this is a path on the host filesystem. When --program-from-tar
-    /// is set, it refers to a path inside the tar archive instead.
-    #[arg(required = true, trailing_var_arg = true, value_hint = clap::ValueHint::CommandWithArguments)]
+    /// The program path must be absolute and refer to a file in the broker-owned file system.
+    #[arg(trailing_var_arg = true, value_hint = clap::ValueHint::CommandWithArguments)]
     pub program_and_arguments: Vec<String>,
     /// Environment variables passed to the program (`K=V` pairs; can be invoked multiple times)
     #[arg(long = "env")]
@@ -36,71 +253,49 @@ pub struct CliArgs {
     /// Forward the existing environment variables
     #[arg(long = "forward-env")]
     pub forward_environment_variables: bool,
+    /// The guest user ID the program runs as, both real and effective. User 0 is guest root, with
+    /// the privileges LiteBox grants root, such as creating PID namespaces, and none on the host.
+    /// Provisional until the guest credential model is designed.
+    #[arg(
+        long = "guest-uid",
+        value_name = "UID",
+        default_value_t = DEFAULT_GUEST_UID,
+        requires = "unstable",
+        help_heading = "Unstable Options"
+    )]
+    pub guest_uid: u16,
+    /// The guest group ID the program runs as, both real and effective. Provisional until the
+    /// guest credential model is designed.
+    #[arg(
+        long = "guest-gid",
+        value_name = "GID",
+        default_value_t = DEFAULT_GUEST_GID,
+        requires = "unstable",
+        help_heading = "Unstable Options"
+    )]
+    pub guest_gid: u16,
     /// Allow using unstable options
     #[arg(short = 'Z', long = "unstable")]
     pub unstable: bool,
-    /// Pre-fill files into the initial file system state
-    // TODO: Might want to extend this to support full directories at some point?
-    #[arg(long = "insert-file", value_hint = clap::ValueHint::FilePath,
-          requires = "unstable", help_heading = "Unstable Options")]
-    pub insert_files: Vec<PathBuf>,
-    /// Pre-fill the files in this tar file into the initial file system state
-    #[arg(long = "initial-files", value_name = "PATH_TO_TAR", value_hint = clap::ValueHint::FilePath,
-          requires = "unstable", help_heading = "Unstable Options")]
-    pub initial_files: Option<PathBuf>,
-    /// Apply syscall-rewriter to the ELF file before running it
-    ///
-    /// This is meant as a convenience feature; real deployments would likely prefer ahead-of-time
-    /// rewrite things to amortize costs.
+    /// Broker-supplied Unix socket path for the local control channel.
     #[arg(
-        long = "rewrite-syscalls",
+        long = "broker-control-channel",
+        value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath,
+        hide = true,
         requires = "unstable",
         help_heading = "Unstable Options"
     )]
-    pub rewrite_syscalls: bool,
-    /// Connect to a TUN device with this name
+    pub broker_control_channel: Option<PathBuf>,
+    /// Broker-supplied proxy URL for managed HTTP and HTTPS egress.
     #[arg(
-        long = "tun-device-name",
-        requires = "unstable",
+        long = "broker-proxy-url",
+        value_name = "URL",
+        hide = true,
+        requires = "broker_control_channel",
         help_heading = "Unstable Options"
     )]
-    pub tun_device_name: Option<String>,
-    /// Load the program binary from the tar file instead of from the host filesystem.
-    ///
-    /// When set, the program path refers to a path inside the tar filesystem.
-    /// The binary must already be rewritten (incompatible with --rewrite-syscalls).
-    /// This is used by `litebox-packager` to create fully self-contained tar bundles.
-    #[arg(
-        long = "program-from-tar",
-        requires_all = ["unstable", "initial_files"],
-        conflicts_with = "rewrite_syscalls",
-        help_heading = "Unstable Options"
-    )]
-    pub program_from_tar: bool,
-}
-
-struct MmappedFile {
-    data: &'static [u8],
-    abs_path: PathBuf,
-}
-
-fn mmapped_file(path: impl AsRef<Path>) -> Result<MmappedFile> {
-    let path = path.as_ref();
-    let abs_path = std::path::absolute(path)
-        .map_err(|e| anyhow!("Could not get absolute path for {}: {}", path.display(), e))?;
-    let file = std::fs::File::open(&abs_path)?;
-    let data = {
-        // SAFETY: We assume that the file given to us is not going to change _externally_ while in
-        // the middle of execution. Since we are mapping it as read-only and mapping it only once,
-        // we are not planning to change it either. With both these in mind, this call is safe.
-        //
-        // We need to leak the `Mmap` object, so that it stays alive until the end of the program,
-        // rather than being unmapped at function finish (i.e., to get the `'static` lifetime).
-        Box::leak(Box::new(unsafe { Mmap::map(&file) }.map_err(|e| {
-            anyhow!("Could not read tar file at {}: {}", path.display(), e)
-        })?))
-    };
-    Ok(MmappedFile { data, abs_path })
+    pub broker_proxy_url: Option<String>,
 }
 
 /// Run Linux programs with LiteBox on unmodified Linux
@@ -110,8 +305,82 @@ fn mmapped_file(path: impl AsRef<Path>) -> Result<MmappedFile> {
 /// Can panic if any particulars of the environment are not set up as expected. Ideally, would not
 /// panic. If it does actually panic, then ping the authors of LiteBox, and likely a better error
 /// message could be thrown instead.
-pub fn run(cli_args: CliArgs) -> Result<()> {
+pub fn run(cli_args: CliArgs) -> Result<i32> {
+    // Only out-of-process runners continue forked children. The shim's own setting decides, as it
+    // may come from the shim's feature alone.
+    #[cfg(target_arch = "aarch64")]
+    if litebox_shim_linux::syscalls::process::COPY_BASED_FORK {
+        disable_pointer_authentication();
+    }
+    run_with_seccomp(cli_args, SeccompScope::AllThreads)
+}
+
+/// Checks that the standard streams refer to the null device, as the broker starts release
+/// runners.
+///
+/// The guest can use the runner's descriptors through raw system calls, so a standard stream
+/// connected to a terminal, pipe, or socket would let it read or send data the broker never sees.
+fn ensure_null_standard_streams() -> Result<()> {
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: `stat` is plain data, for which all zeros is valid.
+        let mut status: libc::stat = unsafe { core::mem::zeroed() };
+        // SAFETY: `status` is writable storage for one `stat`.
+        if unsafe { libc::fstat(fd, &raw mut status) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to inspect standard descriptor {fd}"));
+        }
+        let is_null_device =
+            status.st_mode & libc::S_IFMT == libc::S_IFCHR && status.st_rdev == libc::makedev(1, 3);
+        anyhow::ensure!(
+            is_null_device,
+            "standard descriptor {fd} must refer to /dev/null"
+        );
+    }
+    Ok(())
+}
+
+/// Disables pointer-authentication address keys for this thread and threads it creates later.
+///
+/// A copy-based fork child continues in a fresh runner, whose `exec` chose new keys, so return
+/// addresses the parent signed would fail to authenticate. Disabled keys leave pointers unsigned
+/// in every runner. A native fork child inherits its parent's keys, so without copy-based fork
+/// they stay enabled. The generic key cannot be disabled.
+///
+/// Frames that signed their return address before the call must not return.
+#[cfg(target_arch = "aarch64")]
+fn disable_pointer_authentication() {
+    let keys =
+        libc::PR_PAC_APIAKEY | libc::PR_PAC_APIBKEY | libc::PR_PAC_APDAKEY | libc::PR_PAC_APDBKEY;
+    // SAFETY: no frame that signed its return address before this call returns.
+    let result = unsafe { libc::prctl(libc::PR_PAC_SET_ENABLED_KEYS, keys, 0, 0, 0) };
+    // Failure means no pointer authentication or no kernel support; nothing to do either way.
+    let _ = result;
+}
+
+/// Like [`run`], but the seccomp filter confines only the calling thread and
+/// threads it creates afterward, leaving the broker's threads unconfined.
+///
+/// # Panics
+///
+/// See [`run`].
+pub fn run_in_broker_process(cli_args: CliArgs) -> Result<i32> {
+    run_with_seccomp(cli_args, SeccompScope::CallingThread)
+}
+
+fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i32> {
+    if cli_args.broker_proxy_url.is_some() && cli_args.broker_control_channel.is_none() {
+        return Err(anyhow!(
+            "--broker-proxy-url requires --broker-control-channel"
+        ));
+    }
+    // An out-of-process release runner, unlike a debug one, keeps no host endpoint for
+    // diagnostics. An in-process runner shares the broker's descriptors.
+    if seccomp_scope == SeccompScope::AllThreads && !cfg!(debug_assertions) {
+        ensure_null_standard_streams()?;
+    }
+
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_timer(tracing_subscriber::fmt::time::uptime())
         .with_level(true)
         .with_env_filter(
@@ -121,303 +390,401 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
         )
         .init();
 
-    if !cli_args.insert_files.is_empty() {
-        unimplemented!(
-            "this should (hopefully soon) have a nicer interface to support loading in files"
-        )
-    }
-
-    // When loading from tar, the program path is a guest-internal path and must
-    // be absolute — LiteBox does not resolve programs via PATH.
-    if cli_args.program_from_tar && !cli_args.program_and_arguments[0].starts_with('/') {
-        anyhow::bail!(
-            "--program-from-tar requires an absolute path (e.g., /usr/bin/ls), \
-             got: {}",
-            cli_args.program_and_arguments[0]
-        );
-    }
-
-    let mut cow_eligible_regions: Vec<MmappedFile> = Vec::new();
-
-    // When --program-from-tar is set, the program binary is already in the tar file,
-    // so we skip reading it from the host filesystem and skip extracting ancestor modes.
-    #[allow(clippy::type_complexity)]
-    let (ancestor_modes_and_users, prog_data): (
-        Vec<(litebox::fs::Mode, u32)>,
-        Option<alloc::borrow::Cow<'static, [u8]>>,
-    ) = if cli_args.program_from_tar {
-        (Vec::new(), None)
-    } else {
-        let prog = std::path::absolute(Path::new(&cli_args.program_and_arguments[0])).unwrap();
-        if !prog.exists() {
-            let mut msg = format!("program not found on host filesystem: {}", prog.display());
-            if cli_args.initial_files.is_some() {
-                msg.push_str(
-                    "\nhint: if the program is inside the tar archive, \
-                     add --program-from-tar",
-                );
-            }
-            anyhow::bail!(msg);
-        }
-        let ancestors: Vec<_> = prog.ancestors().collect();
-        let modes: Vec<_> = ancestors
-            .into_iter()
-            .rev()
-            .skip(1)
-            .map(|path| {
-                let metadata = path.metadata().unwrap();
-                (
-                    litebox::fs::Mode::from_bits(metadata.st_mode()).unwrap(),
-                    metadata.st_uid(),
-                )
-            })
-            .collect();
-        let file = mmapped_file(&prog)?;
-        let data = if cli_args.rewrite_syscalls {
-            let rewritten = litebox_syscall_rewriter::hook_syscalls_in_elf(file.data, None)
-                .with_context(|| format!("failed to rewrite {}", prog.display()))?;
-            rewritten.into()
-        } else {
-            let data = file.data.into();
-            cow_eligible_regions.push(file);
-            data
-        };
-        (modes, Some(data))
-    };
-    let tar_data: &'static [u8] = if let Some(tar_file) = cli_args.initial_files.as_ref() {
-        if tar_file.extension().and_then(|x| x.to_str()) != Some("tar") {
-            anyhow::bail!("Expected a .tar file, found {}", tar_file.display());
-        }
-        mmapped_file(tar_file)?.data
-    } else {
-        litebox::fs::tar_ro::EMPTY_TAR_FILE
-    };
-
+    let control_socket_path = cli_args
+        .broker_control_channel
+        .as_deref()
+        .context("file operations require --broker-control-channel")?;
+    let (connection, startup) =
+        litebox_platform_linux_userland::with_guest_signals_blocked(|| {
+            broker::connect(control_socket_path)
+        })?;
+    // The platform replaces some of these dispositions with its own handlers.
+    let inherited_ignored_signals = inherited_ignored_signals();
     // TODO(jb): Clean up platform initialization once we have https://github.com/MSRSSP/litebox/issues/24
-    let platform = Platform::new(cli_args.tun_device_name.as_deref());
+    let platform = Platform::new();
+    #[cfg(target_arch = "x86_64")]
+    platform.set_guest_tls_mode(litebox_platform_linux_userland::GuestTlsMode::Linux);
 
-    for file in cow_eligible_regions {
-        platform.register_cow_region(file.data, file.abs_path);
+    let mut broker_positional_io_fds = Vec::new();
+    let mut broker_shutdown_fds = Vec::new();
+    let broker::BrokerConnection {
+        local: broker_local,
+        notifications: broker_notifications,
+        coordinator: broker_association_coordinator,
+        positional_io_fds,
+        shutdown_fd,
+        shared_object_channel,
+        process_image,
+    } = connection;
+    broker_positional_io_fds.extend(positional_io_fds);
+    broker_shutdown_fds.push(shutdown_fd);
+    let shared_object_fd = shared_object_channel.as_raw_fd();
+    platform.set_shared_object_channel(shared_object_channel);
+    let (litebox, process_id, initial_thread) =
+        litebox::LiteBox::new_process_with_broker_local(platform, broker_local);
+    if let Some(reader) = litebox.broker_clock_reader() {
+        platform.set_broker_clock_reader(reader);
     }
-
-    let shim_builder = litebox_shim_linux::LinuxShimBuilder::new(platform);
-    // SAFETY: `gettid` takes no pointer arguments and has no Rust-side aliasing requirements.
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) }
-        .try_into()
-        .context("failed to convert gettid result to i32")?;
-    // SAFETY: `getppid` takes no arguments and has no Rust-side aliasing requirements.
-    let ppid = unsafe { libc::getppid() };
-    let task_params = litebox_common_linux::TaskParams {
-        pid: tid,
-        ppid,
-        uid: u32::from(DEFAULT_GUEST_UID),
-        euid: u32::from(DEFAULT_GUEST_UID),
-        gid: u32::from(DEFAULT_GUEST_GID),
-        egid: u32::from(DEFAULT_GUEST_GID),
-    };
-    let initial_file_system = {
-        // The in-memory layer is pre-populated at construction, which lets us set up root-owned
-        // directories and files without ever acting as root at runtime.
-        //
-        // A host uid of 0 anywhere along the path means the entry stays root-owned; as soon as a
-        // path component belongs to a non-root host user, that component and everything below it
-        // is owned by the guest user.
-        let owner_of = |parent_host_user: u32, host_user: u32| {
-            if parent_host_user == 0 && host_user == 0 {
-                litebox::fs::UserInfo::ROOT
-            } else {
-                litebox::fs::UserInfo {
-                    user: DEFAULT_GUEST_UID,
-                    group: DEFAULT_GUEST_GID,
-                }
-            }
-        };
-        let mut entries: Vec<(String, litebox::fs::in_mem::InitialNode)> = Vec::new();
-
-        // When loading the program from the tar, we don't need to create ancestor
-        // directories or write the program binary into the in-memory FS -- the program
-        // is already in the tar layer.
-        if let Some(prog_data) = prog_data {
-            let prog = std::path::absolute(Path::new(&cli_args.program_and_arguments[0])).unwrap();
-            let ancestors: Vec<_> = prog.ancestors().collect();
-            let mut prev_user = 0;
-            for (path, &mode_and_user) in ancestors
-                .into_iter()
-                .skip(1)
-                .rev()
-                .skip(1)
-                .zip(&ancestor_modes_and_users)
-            {
-                entries.push((
-                    path.to_str().unwrap().to_owned(),
-                    litebox::fs::in_mem::InitialNode::Directory {
-                        mode: mode_and_user.0,
-                        owner: owner_of(prev_user, mode_and_user.1),
-                    },
-                ));
-                prev_user = mode_and_user.1;
-            }
-            let last = ancestor_modes_and_users.last().ok_or_else(|| {
-                anyhow!("program path has no ancestor directories (is it the root path?)")
-            })?;
-            entries.push((
-                prog.to_str().unwrap().to_owned(),
-                litebox::fs::in_mem::InitialNode::File {
-                    mode: last.0,
-                    owner: owner_of(prev_user, last.1),
-                    data: prog_data,
-                },
-            ));
-        }
-
-        let tmp_mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
-        if let Some((_, node)) = entries.iter_mut().find(|(path, _)| path == "/tmp") {
-            // `/tmp` is an ancestor of the program, so it keeps the owner derived above and only
-            // has its mode widened.
-            let litebox::fs::in_mem::InitialNode::Directory { mode, .. } = node else {
-                unreachable!("ancestors are always directories")
-            };
-            *mode = tmp_mode;
-        } else {
-            entries.push((
-                "/tmp".to_owned(),
-                litebox::fs::in_mem::InitialNode::Directory {
-                    mode: tmp_mode,
-                    owner: litebox::fs::UserInfo::ROOT,
-                },
-            ));
-        }
-
-        let in_mem = litebox::fs::in_mem::InMem::new_initialized(
-            litebox_shim_linux::default_fs_entries()
-                .map(|(path, node)| (path.to_owned(), node))
-                .chain(entries),
-        );
-        shim_builder.default_fs(in_mem, tar_data.into())
-    };
-
-    // We need to get the file path before enabling seccomp.
-    // For --program-from-tar the path is already validated as absolute above,
-    // so use it directly instead of resolving against the host CWD.
-    let prog = if cli_args.program_from_tar {
-        PathBuf::from(&cli_args.program_and_arguments[0])
-    } else {
-        std::path::absolute(Path::new(&cli_args.program_and_arguments[0])).unwrap()
-    };
-    let prog_path = prog.to_str().ok_or_else(|| {
-        anyhow!(
-            "Could not convert program path {:?} to a string",
-            cli_args.program_and_arguments[0]
+    let process_id = i32::try_from(process_id.0).context("process ID does not fit Linux pid_t")?;
+    broker_association_coordinator.install_dispatch(litebox.broker_failure_dispatcher());
+    litebox_platform_linux_userland::with_guest_signals_blocked(|| {
+        broker::start_notification_receiver(
+            broker_notifications,
+            broker_association_coordinator,
+            litebox.broker_notification_dispatcher(),
         )
     })?;
-
-    let initial_file_system = std::sync::Arc::new(initial_file_system);
-
+    // A runner whose broker descriptors a clone could not recreate, such as one started from a
+    // process image, forks only by copying, if available.
+    let native_fork_stream_fd = (seccomp_scope == SeccompScope::AllThreads
+        && std::env::var_os("LITEBOX_DISABLE_NATIVE_FORK").is_none()
+        && positional_io_fds == NATIVE_FORK_POSITIONAL_IO_FDS
+        && shared_object_fd == NATIVE_FORK_SHARED_OBJECT_FD
+        && shutdown_fd == NATIVE_FORK_SHUTDOWN_FD)
+        .then_some(NATIVE_FORK_STREAM_FD);
+    let shim_builder =
+        litebox_shim_linux::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+    let shim_builder = if native_fork_stream_fd.is_some() {
+        NativeForkRunner::install(shim_builder, platform)
+    } else {
+        shim_builder
+    };
     let shim = shim_builder.build();
-
-    let shutdown = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
-    let net_worker = if cli_args.tun_device_name.is_some() {
-        let shim = shim.clone();
-        let shutdown_clone = shutdown.clone();
-        // Finish sched_setaffinity before the process-wide seccomp filter blocks it.
-        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let ready_clone = ready.clone();
-        let child = litebox_platform_linux_userland::spawn_host_thread(move || {
-            const DEFAULT_TIMEOUT: core::time::Duration = core::time::Duration::from_micros(100);
-            const MAX_TIMEOUT: core::time::Duration = core::time::Duration::from_millis(1);
-            pin_thread_to_cpu(0);
-            ready_clone.wait();
-
-            while !shutdown_clone.load(core::sync::atomic::Ordering::Relaxed) {
-                let timeout = loop {
-                    match shim.perform_network_interaction() {
-                        litebox::net::PlatformInteractionReinvocationAdvice::CallAgainImmediately => {}
-                        litebox::net::PlatformInteractionReinvocationAdvice::WaitOnDeviceOrSocketInteraction{ timeout } => {
-                            break timeout;
-                        }
-                    }
-                };
-                // TODO: We only wait for ingress packets on the TUN device and thus may block processing egress packets for up to `timeout`.
-                // Set a maximum timeout to ensure we don't wait too long. Alternatively, shim could notify us when there are egress packets to process,
-                // but that would require more invasive changes.
-                platform.wait_on_tun(Some(timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT)));
+    let startup = match startup {
+        Some(startup) => Some(
+            LinuxProcessStartup::decode(&startup.payload)
+                .context("invalid child Linux process startup")?,
+        ),
+        None => None,
+    };
+    let (task_params, prog_path, argv, envp) = match startup {
+        Some(LinuxProcessStartup::Fork(startup)) => {
+            // The process image is loaded before seccomp forbids inspecting it.
+            let program = restore_fork(&shim, *startup, initial_thread, process_image)?;
+            litebox_platform_linux_userland::LinuxUserland::enable_seccomp_filter(
+                &broker_positional_io_fds,
+                &broker_shutdown_fds,
+                seccomp_scope,
+                native_fork_stream_fd,
+                Some(shared_object_fd),
+            );
+            return Ok(run_program(&shim, program));
+        }
+        Some(LinuxProcessStartup::Program(startup)) => {
+            let LinuxProgramStartup {
+                uid,
+                euid,
+                gid,
+                egid,
+                blocked_signals,
+                ignored_signals,
+                pending_signals,
+                umask,
+                resource_limits,
+                no_new_privs,
+                #[cfg(target_arch = "aarch64")]
+                sve_vl_inherit,
+                path,
+                execfn,
+                argv,
+                envp,
+            } = *startup;
+            (
+                litebox_common_linux::TaskParams {
+                    pid: process_id,
+                    uid,
+                    euid,
+                    gid,
+                    egid,
+                    blocked_signals,
+                    ignored_signals,
+                    pending_signals,
+                    inherited: true,
+                    cwd: None,
+                    umask: Some(umask),
+                    resource_limits: Some(resource_limits),
+                    no_new_privs,
+                    #[cfg(target_arch = "aarch64")]
+                    sve_vl_inherit,
+                    execfn: Some(execfn),
+                },
+                path,
+                argv,
+                envp,
+            )
+        }
+        None => {
+            let prog_path = cli_args
+                .program_and_arguments
+                .first()
+                .context("program path missing")?
+                .clone();
+            if !prog_path.starts_with('/') {
+                anyhow::bail!(
+                    "program path must be absolute (e.g., /usr/bin/ls), got: {prog_path}"
+                );
             }
-            // Final flush
-            // TODO: keep running until all sockets are closed?
-            while shim.perform_network_interaction().call_again_immediately() {}
-        });
-        ready.wait();
-        Some(child)
-    } else {
-        None
+            let argv = cli_args
+                .program_and_arguments
+                .iter()
+                .map(|value| std::ffi::CString::new(value.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .context("invalid program argument")?;
+            let proxy_url = cli_args.broker_proxy_url;
+            let mut environment = cli_args.environment_variables;
+            if cli_args.forward_environment_variables {
+                environment.extend(std::env::vars().map(|(key, value)| format!("{key}={value}")));
+            }
+            apply_broker_proxy_environment(&mut environment, proxy_url.as_deref());
+            let envp = environment
+                .iter()
+                .map(|value| std::ffi::CString::new(value.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .context("invalid environment variable")?;
+            (
+                litebox_common_linux::TaskParams {
+                    pid: process_id,
+                    uid: u32::from(cli_args.guest_uid),
+                    euid: u32::from(cli_args.guest_uid),
+                    gid: u32::from(cli_args.guest_gid),
+                    egid: u32::from(cli_args.guest_gid),
+                    blocked_signals: SigSet::empty(),
+                    ignored_signals: inherited_ignored_signals,
+                    pending_signals: PendingSignalQueues::default(),
+                    inherited: false,
+                    cwd: None,
+                    umask: None,
+                    resource_limits: None,
+                    no_new_privs: false,
+                    #[cfg(target_arch = "aarch64")]
+                    sve_vl_inherit: false,
+                    execfn: None,
+                },
+                prog_path,
+                argv,
+                envp,
+            )
+        }
     };
 
-    let argv = cli_args
-        .program_and_arguments
-        .iter()
-        .map(|x| std::ffi::CString::new(x.bytes().collect::<Vec<u8>>()).unwrap())
-        .collect();
-    let envp: Vec<_> = cli_args
-        .environment_variables
-        .iter()
-        .map(|x| std::ffi::CString::new(x.bytes().collect::<Vec<u8>>()).unwrap())
-        .collect();
-    let envp = if cli_args.forward_environment_variables {
-        envp.into_iter()
-            .chain(std::env::vars().map(|(k, v)| {
-                std::ffi::CString::new(k.bytes().chain(*b"=").chain(v.bytes()).collect::<Vec<u8>>())
-                    .unwrap()
-            }))
-            .collect()
-    } else {
-        envp
-    };
+    litebox_platform_linux_userland::LinuxUserland::enable_seccomp_filter(
+        &broker_positional_io_fds,
+        &broker_shutdown_fds,
+        seccomp_scope,
+        native_fork_stream_fd,
+        Some(shared_object_fd),
+    );
 
-    #[cfg(target_arch = "x86_64")]
-    litebox_platform_linux_userland::LinuxUserland::enable_seccomp_filter();
+    let program = shim.load_program(task_params, initial_thread, &prog_path, argv, envp)?;
+    Ok(run_program(&shim, program))
+}
 
-    let program = shim.load_program(initial_file_system, task_params, prog_path, argv, envp)?;
+/// Returns the signals this process inherited as ignored, which the initial program keeps, as it
+/// would across `execve`.
+///
+/// `SIGPIPE` is left out because the Rust runtime ignores it at startup, hiding the launcher's
+/// disposition.
+fn inherited_ignored_signals() -> SigSet {
+    let mut ignored = SigSet::empty();
+    for signal in !SigSet::empty() {
+        if signal == Signal::SIGPIPE {
+            continue;
+        }
+        // SAFETY: `sigaction` is plain data, for which all zeros is valid.
+        let mut action: libc::sigaction = unsafe { core::mem::zeroed() };
+        // SAFETY: a null new action only reads the current disposition into `action`.
+        let result =
+            unsafe { libc::sigaction(signal.as_i32(), core::ptr::null(), &raw mut action) };
+        // Signals the C library reserves for itself fail and are never ignored.
+        if result == 0 && action.sa_sigaction == libc::SIG_IGN {
+            ignored.add(signal);
+        }
+    }
+    ignored
+}
 
+/// Runs the loaded `program` until it exits, returning its exit code.
+fn run_program(
+    shim: &litebox_shim_linux::LinuxShim<Platform>,
+    program: litebox_shim_linux::LoadedProgram<Platform>,
+) -> i32 {
     #[cfg(feature = "lock_tracing")]
     litebox::sync::start_recording();
 
+    let platform = shim.platform();
+    // SAFETY: The loaded program provides the guest entrypoints and initializes the context.
     unsafe {
-        litebox_platform_linux_userland::run_thread(
+        platform.run_initial_thread(
             program.entrypoints,
             &mut litebox_common_linux::PtRegs::default(),
         );
     }
-
-    #[cfg(feature = "lock_tracing")]
-    {
-        litebox::sync::stop_recording();
-        let events = litebox::sync::flush_to_jsonl();
-        if !events.is_empty() {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::File::create("/tmp/locks.jsonl") {
-                for line in &events {
-                    let _ = writeln!(file, "{line}");
+    // The guest's other threads may outlive its first thread, which ran here, so the host must
+    // deliver guest signals (e.g., an alarm's) to them rather than to this thread.
+    litebox_platform_linux_userland::with_guest_signals_blocked(|| {
+        let exit_status = program.process.wait_for_exit_status();
+        #[cfg(feature = "lock_tracing")]
+        {
+            litebox::sync::stop_recording();
+            let events = litebox::sync::flush_to_jsonl();
+            if !events.is_empty() {
+                use std::io::Write;
+                if let Ok(mut file) = std::fs::File::create("/tmp/locks.jsonl") {
+                    for line in &events {
+                        let _ = writeln!(file, "{line}");
+                    }
                 }
             }
         }
-    }
 
-    if let Some(net_worker) = net_worker {
-        shutdown.store(true, core::sync::atomic::Ordering::Relaxed);
-        net_worker.join().unwrap();
-    }
-    std::process::exit(program.process.wait_for_unix_shell_exit_code())
+        // The shell exit code cannot tell a signal death from an exit with code
+        // 128+signal, so report the guest status for the parent to observe. If the
+        // report fails, the broker falls back to the runner's host exit status.
+        let _ = shim.litebox().report_exit_status(exit_status);
+        program.process.wait_for_unix_shell_exit_code()
+    })
 }
 
-/// Pin the current thread to a specific CPU core
-fn pin_thread_to_cpu(cpu: usize) {
-    unsafe {
-        let mut set = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(cpu, &mut set);
+/// Continues the process a parent duplicated by `fork`, whose memory contents are in
+/// `process_image`, if any.
+fn restore_fork(
+    shim: &litebox_shim_linux::LinuxShim<Platform>,
+    startup: LinuxForkStartup,
+    initial_thread: litebox::thread::Thread,
+    process_image: Option<std::os::fd::OwnedFd>,
+) -> Result<litebox_shim_linux::LoadedProgram<Platform>> {
+    let process_image = process_image
+        .map(|image| {
+            let image = std::fs::File::from(image);
+            let len = image.metadata()?.len();
+            std::io::Result::Ok((image, len))
+        })
+        .transpose()
+        .context("failed to inspect the process image")?;
+    shim.restore_fork(startup, initial_thread, |offset, pages| {
+        let Some((image, image_len)) = &process_image else {
+            return Ok(());
+        };
+        map_process_image(image, *image_len, offset, pages).map_err(|error| {
+            error
+                .raw_os_error()
+                .and_then(|errno| litebox_common_linux::errno::Errno::try_from(errno).ok())
+                .unwrap_or(litebox_common_linux::errno::Errno::EIO)
+        })
+    })
+    .context("failed to continue the forked process")
+}
 
-        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set) != 0 {
-            eprintln!("Warning: Failed to pin thread to CPU core {cpu}");
+/// Maps `image`, which is `image_len` bytes long, privately over the page-aligned whole `pages`
+/// from `offset`, so they share the image's memory until written instead of copying it.
+///
+/// The pages start zero-filled, and those past the image's end stay so, as accessing a mapping
+/// there would fault.
+fn map_process_image(
+    image: &std::fs::File,
+    image_len: u64,
+    offset: u64,
+    pages: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let Some(available) = image_len.checked_sub(offset).filter(|&len| len > 0) else {
+        return Ok(());
+    };
+    let len = usize::try_from(available).map_or(pages.len(), |len| len.min(pages.len()));
+    let offset = libc::off_t::try_from(offset)
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    // SAFETY: `pages` is exclusively borrowed and page-aligned, and the readable and writable
+    // private mapping replacing its first `len` bytes keeps them valid, only changing their
+    // contents.
+    let mapped = unsafe {
+        libc::mmap(
+            pages.as_mut_ptr().cast(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_FIXED,
+            image.as_raw_fd(),
+            offset,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn apply_broker_proxy_environment(environment: &mut Vec<String>, proxy_url: Option<&str>) {
+    environment.retain(|entry| {
+        let key = entry
+            .split_once('=')
+            .map_or(entry.as_str(), |(key, _value)| key);
+        proxy_url.is_none()
+            || !MANAGED_PROXY_ENV_KEYS
+                .iter()
+                .any(|managed| managed.eq_ignore_ascii_case(key))
+    });
+
+    if let Some(proxy_url) = proxy_url {
+        for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+            environment.push(format!("{key}={proxy_url}"));
         }
+        environment.push("NO_PROXY=".to_owned());
+        environment.push("no_proxy=".to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programmatic_proxy_url_requires_broker_channel() {
+        let mut args = CliArgs::try_parse_from(["runner", "/bin/true"]).unwrap();
+        args.broker_proxy_url = Some("http://10.0.2.1:49152".to_owned());
+
+        let error = run(args).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "--broker-proxy-url requires --broker-control-channel"
+        );
+    }
+
+    #[test]
+    fn child_runner_cli_does_not_require_root_program() {
+        let args = CliArgs::try_parse_from([
+            "runner",
+            "--unstable",
+            "--broker-control-channel",
+            "/tmp/broker.sock",
+        ])
+        .unwrap();
+
+        assert_eq!(args.program_and_arguments, [] as [String; 0]);
+    }
+
+    #[test]
+    fn broker_proxy_replaces_proxy_environment() {
+        let mut environment = vec![
+            "PATH=/bin".to_owned(),
+            "HTTPS_PROXY=http://wrong.example:8080".to_owned(),
+            "No_Proxy=*".to_owned(),
+            "ALL_PROXY=http://wrong.example:8080".to_owned(),
+        ];
+
+        apply_broker_proxy_environment(&mut environment, Some("http://10.0.2.1:49152"));
+
+        assert_eq!(
+            environment,
+            [
+                "PATH=/bin",
+                "HTTP_PROXY=http://10.0.2.1:49152",
+                "http_proxy=http://10.0.2.1:49152",
+                "HTTPS_PROXY=http://10.0.2.1:49152",
+                "https_proxy=http://10.0.2.1:49152",
+                "NO_PROXY=",
+                "no_proxy=",
+            ]
+        );
     }
 }

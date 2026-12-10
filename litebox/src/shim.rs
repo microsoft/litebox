@@ -115,13 +115,18 @@ pub struct ExceptionInfo {
     /// Whether the exception occurred in kernel mode (e.g., a demand page
     /// fault during a kernel-mode access to a user-space address).
     pub kernel_mode: bool,
+    /// Whether the exception is a bus error, as Linux classifies one: for
+    /// example, an access to a mapped file past EOF. Platforms whose host
+    /// raises bus errors for other faults, such as protection faults, must not
+    /// report those as bus errors.
+    pub bus_error: bool,
 }
 
 /// Information about a hardware exception on aarch64.
 #[cfg(target_arch = "aarch64")]
 #[derive(Copy, Clone, Debug)]
 pub struct ExceptionInfo {
-    /// The aarch64 exception class from ESR_EL1[31:26].
+    /// The aarch64 exception class from `ESR_EL1[31:26]`.
     pub exception: Exception,
     /// The fault address (FAR_EL1).
     pub fault_address: usize,
@@ -129,6 +134,57 @@ pub struct ExceptionInfo {
     pub esr: u64,
     /// Whether the exception occurred in kernel mode.
     pub kernel_mode: bool,
+    /// Whether the exception is a bus error, as Linux classifies one: for
+    /// example, an access to a mapped file past EOF. Platforms whose host
+    /// raises bus errors for other faults, such as protection faults, must not
+    /// report those as bus errors.
+    pub bus_error: bool,
+}
+
+/// Information about a synchronous RV64 exception.
+#[cfg(target_arch = "riscv64")]
+#[derive(Copy, Clone, Debug)]
+pub struct ExceptionInfo {
+    /// Synchronous exception code (the code field of `scause`).
+    pub exception: Exception,
+    /// Faulting virtual address for a memory exception, when available.
+    pub fault_address: usize,
+    /// Whether the fault occurred in the runtime rather than in guest code.
+    pub kernel_mode: bool,
+    /// Whether the backing memory object could not service the access.
+    pub bus_error: bool,
+}
+
+/// A RISC-V synchronous exception code (no interrupt bit).
+#[cfg(target_arch = "riscv64")]
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Exception(pub usize);
+
+#[cfg(target_arch = "riscv64")]
+impl Exception {
+    /// Instruction address misaligned.
+    pub const INSTRUCTION_ADDRESS_MISALIGNED: Self = Self(0);
+    /// Instruction access fault.
+    pub const INSTRUCTION_ACCESS_FAULT: Self = Self(1);
+    /// Illegal instruction.
+    pub const ILLEGAL_INSTRUCTION: Self = Self(2);
+    /// Breakpoint (`ebreak`).
+    pub const BREAKPOINT: Self = Self(3);
+    /// Load address misaligned.
+    pub const LOAD_ADDRESS_MISALIGNED: Self = Self(4);
+    /// Load access fault.
+    pub const LOAD_ACCESS_FAULT: Self = Self(5);
+    /// Store/AMO address misaligned.
+    pub const STORE_ADDRESS_MISALIGNED: Self = Self(6);
+    /// Store/AMO access fault.
+    pub const STORE_ACCESS_FAULT: Self = Self(7);
+    /// Instruction page fault.
+    pub const INSTRUCTION_PAGE_FAULT: Self = Self(12);
+    /// Load page fault.
+    pub const LOAD_PAGE_FAULT: Self = Self(13);
+    /// Store/AMO page fault.
+    pub const STORE_PAGE_FAULT: Self = Self(15);
 }
 
 /// An x86 exception type.
@@ -151,7 +207,7 @@ impl Exception {
     pub const PAGE_FAULT: Self = Self(14);
 }
 
-/// An aarch64 exception class from ESR_EL1[31:26].
+/// An aarch64 exception class from `ESR_EL1[31:26]`.
 #[cfg(target_arch = "aarch64")]
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

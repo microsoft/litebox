@@ -7,22 +7,21 @@ repository = "https://github.com/microsoft/litebox"
 description = "Package Linux ELF programs and their shared libraries for execution under LiteBox"
 
 [dependencies]
+litebox_trampoline = { path = "../litebox_trampoline", version = "0.1.0" }
 anyhow = "1.0.97"
 clap = { version = "4.5.33", features = ["derive"] }
 litebox_syscall_rewriter = { version = "0.1.0", path = "../litebox_syscall_rewriter" }
 rayon = "1.10"
 tar = "0.4"
-object = { version = "0.41", default-features = false, features = ["elf", "read_core"] }
-
-# OCI image support — only on x86_64 (the images we pull are amd64 and the
-# native-tls feature pulls in openssl-sys which requires a matching libssl).
-[target.'cfg(target_arch = "x86_64")'.dependencies]
+object = { version = "0.36.7", default-features = false, features = ["elf", "read_core"] }
 flate2 = "1.1"
-oci-client = { version = "0.18", default-features = false, features = ["native-tls"] }
-oci-spec = { version = "0.10", features = ["image"] }
-tempfile = "3"
+# Supported build platforms are expected to provide a `native-tls` backend.
+oci-client = { version = "0.16", default-features = false, features = ["native-tls"] }
+oci-spec = { version = "0.9", features = ["image"] }
 tokio = { version = "1", features = ["rt"] }
-walkdir = "2.0"
+
+[dev-dependencies]
+tar-core = "0.1"
 
 [lints]
 workspace = true

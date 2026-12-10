@@ -7,22 +7,19 @@ repository = "https://github.com/microsoft/litebox"
 description = "A security-focused framework for building sandboxes and operating systems"
 
 [dependencies]
-arrayvec = { version = "0.7.6", default-features = false, optional = true }
 bitflags = "2.13.1"
-either = { version = "1.13.0", default-features = false }
 hashbrown = "0.15.2"
-smallvec = "1.13.2"
-smoltcp = { version = "0.12.0", default-features = false, features = ["log", "proto-ipv4", "medium-ip", "socket", "socket-tcp", "socket-udp", "socket-icmp", "socket-raw", "alloc"] }
-spin = { version = "0.9.8", default-features = false, features = ["spin_mutex", "once"] }
-tar-no-std = { version = "0.3.3", default-features = false, features = ["alloc"] }
+spin = { version = "0.9.8", default-features = false, features = ["once", "spin_mutex"] }
 thiserror = { version = "2.0.6", default-features = false }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "alloc"] }
-rangemap = { version = "1.5.1", features = ["const_fn"] }
-ringbuf = { version = "0.4.8", default-features = false, features = ["alloc"] }
 buddy_system_allocator = { version = "0.11.0", default-features = false, features = ["use_spin"] }
 # Depend on (currently unreleased) slabmalloc `main`, which contains some fixes on top of `0.11.0`
 slabmalloc = { git = "https://github.com/gz/rust-slabmalloc.git", rev = "19480b2e82704210abafe575fb9699184c1be110" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+litebox_broker_local = { version = "0.1.0", path = "../litebox_broker_local" }
+litebox_broker_protocol = { version = "0.1.0", path = "../litebox_broker_protocol" }
+litebox_broker_transport = { version = "0.1.0", path = "../litebox_broker_transport" }
+litebox_platform = { version = "0.1.0", path = "../litebox_platform" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60.2", features = [
@@ -34,12 +31,12 @@ windows-sys = { version = "0.60.2", features = [
 ]}
 
 [features]
-lock_tracing = ["dep:arrayvec", "spin/mutex"]
+lock_tracing = ["litebox_platform/lock_tracing"]
 panic_on_unclosed_fd_drop = []
 enforce_singleton_litebox_instance = []
 
+[dev-dependencies]
+litebox_broker_local = { version = "0.1.0", path = "../litebox_broker_local", features = ["test-support"] }
+
 [lints]
 workspace = true
-
-[dev-dependencies]
-tempfile = "3"

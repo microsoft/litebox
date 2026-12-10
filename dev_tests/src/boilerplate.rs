@@ -107,6 +107,14 @@ const HEADERS_REQUIRED_PREFIX: &[(&str, &str)] = &[
         "// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n",
     ),
     (
+        "proto",
+        "// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n",
+    ),
+    (
+        "ps1",
+        "# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT license.\n\n",
+    ),
+    (
         "py",
         "#!/usr/bin/env python3\n\n# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT license.\n",
     ),
@@ -131,14 +139,13 @@ const HEADERS_REQUIRED_PREFIX: &[(&str, &str)] = &[
 // tests. Please do NOT modify this unless you have a very compelling reason to.
 const SKIP_FILES: &[&str] = &[
     "LICENSE",
-    "litebox/src/sync/mutex.rs",
-    "litebox/src/sync/rwlock.rs",
-    "litebox_runner_linux_on_windows_userland/tests/test-bins/hello_exec_nolibc",
-    "litebox_runner_linux_on_windows_userland/tests/test-bins/hello_thread",
-    "litebox_runner_linux_on_windows_userland/tests/test-bins/hello_thread_static",
-    "litebox_runner_linux_on_windows_userland/tests/test-bins/hello_world_dyn",
-    "litebox_runner_linux_on_windows_userland/tests/test-bins/hello_world_static",
-    "litebox_runner_linux_on_windows_userland/tests/test-bins/thread_static",
+    "litebox_platform/src/sync/mutex.rs",
+    "litebox_platform/src/sync/rwlock.rs",
+    "litebox_runner_linux_on_macos_userland/tests/test-bins/hello_thread",
+    "litebox_runner_linux_on_macos_userland/tests/test-bins/hello_world_dyn",
+    "litebox_runner_linux_on_macos_userland/tests/test-bins/ld-linux-aarch64.so.1",
     "litebox_syscall_rewriter/tests/hello",
     "litebox_syscall_rewriter/tests/hello-32",
+    "litebox_syscall_rewriter/tests/hello-aarch64",
+    "litebox_syscall_rewriter/tests/lone-syscall",
 ];

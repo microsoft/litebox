@@ -1,32 +1,24 @@
 {
-	"llvm-target": "x86_64-unknown-none",
-	"data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
 	"arch": "x86_64",
-	"target-endian": "little",
-	"target-pointer-width": 64,
-	"target-c-int-width": 32,
-	"os": "none",
-	"executables": true,
-	"linker-flavor": "ld.lld",
-	"linker": "rust-lld",
-	"pre-link-args": {
-		"ld": [
-			"-Tlitebox_runner_lvbs/x86_64_vtl1.ld",
-			"--gc-sections",
-			"--static",
-			"--pie"
-		],
-		"ld.lld": [
-			"--script=litebox_runner_lvbs/x86_64_vtl1.ld",
-			"--gc-sections",
-			"--static",
-			"--pie"
-		]
-	},
-	"relocation-model": "pie",
-	"panic-strategy": "abort",
+	"code-model": "kernel",
+	"cpu": "x86-64",
+	"crt-objects-fallback": "false",
+	"data-layout": "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
 	"disable-redzone": true,
-	"stack-probes": { "kind": "inline" },
-	"features": "-avx,-avx2,-avx512f,+sha,+ssse3,+sse4.1,+aes",
-	"dynamic-linking": false
+	"features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
+	"linker": "rust-lld",
+	"linker-flavor": "gnu-lld",
+	"llvm-target": "x86_64-unknown-none-elf",
+	"max-atomic-width": 64,
+	"os": "none",
+	"panic-strategy": "abort",
+	"plt-by-default": false,
+	"position-independent-executables": true,
+	"relro-level": "full",
+	"rustc-abi": "softfloat",
+	"stack-probes": {
+		"kind": "inline"
+	},
+	"static-position-independent-executables": true,
+	"target-pointer-width": 64
 }

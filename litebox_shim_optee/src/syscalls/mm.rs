@@ -4,6 +4,7 @@
 //! Implementation of memory management related syscalls, eg., `mmap`, `munmap`, etc.
 
 use litebox::user_pointers::UserPtrMut;
+use litebox_common_linux::mm::MmapPlacement;
 use litebox_common_linux::vmem::MappingError;
 use litebox_common_linux::{MapFlags, ProtFlags, errno::Errno};
 use litebox_common_optee::PAGE_SIZE;
@@ -33,12 +34,13 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
                 len,
                 prot,
                 flags,
-                litebox_common_linux::mm::MmapPlacement {
+                MmapPlacement {
                     direction: litebox::platform::page_mgmt::AllocationDirection::BottomUp,
-                    ensure_space_after: false,
+                    allowed_range: None,
                 },
                 op,
             )
+            .without_sysv()
             .map(UserPtrMut::to_platform_ptr::<Platform>)
     }
 
@@ -105,6 +107,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
         self.global
             .mm
             .sys_munmap(UserPtrMut::from_platform_ptr::<Platform>(addr), len)
+            .without_sysv()
     }
 
     /// Handle syscall `mprotect`

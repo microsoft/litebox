@@ -253,6 +253,7 @@ impl<Platform: crate::OpteeShimPlatform> TaStack<Platform> {
         platform: &Platform,
         params: &[UteeParamOwned],
         shm_info: &[Option<ShmInfo<ALIGN>>],
+        stack_canary: [u8; 16],
     ) -> Option<TaParamLayout>
     where
         Platform: litebox::mm::vmap::VmapManager<ALIGN>,
@@ -322,10 +323,7 @@ impl<Platform: crate::OpteeShimPlatform> TaStack<Platform> {
 
         self.set_utee_params()?;
 
-        // Random 16-byte stack canary
-        let mut canary = [0u8; 16];
-        <Platform as litebox::platform::CrngProvider>::fill_bytes_crng(platform, &mut canary);
-        self.push_bytes(&canary)?;
+        self.push_bytes(&stack_canary)?;
 
         // `reenter_thread` *jumps* into the TA entry point (which is a function) rather than
         // calls it. Adjust the stack pointer to ensure post-call stack alignment.

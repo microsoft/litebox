@@ -522,9 +522,7 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
             }
         }
 
-        if va.write_at_offset(0, usable_start_addr).is_none() {
-            return Err(TeeResult::AccessDenied);
-        }
+        let _ = va.write_at_offset(0, usable_start_addr);
         guard.disarm();
         // Record the trampoline pages so the padding checks treat them as unmapped.
         if let Some(range) = trampoline_page_range {

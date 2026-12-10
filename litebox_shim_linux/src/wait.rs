@@ -6,7 +6,9 @@
 //! Use a dedicated module to prevent code from accidentally accessing
 //! `wait_state` without going through `wait_cx()`.
 
+use crate::syscalls::signal::SyscallRestart;
 use crate::{ShimPlatform, Task};
+use litebox_common_linux::errno::Errno;
 
 pub(crate) struct WaitState<Platform: ShimPlatform>(litebox::event::wait::WaitState<Platform>);
 
@@ -32,29 +34,51 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.wait_state.0.finish_running_guest();
     }
 
-    /// Prepares to return to run guest code. Returns `false` if the task should
-    /// exit instead.
+    /// Prepares to return to run guest code, restarting the interrupted syscall `ctx` returns from
+    /// if `restart` is set. Returns `false` if the task should exit instead.
     #[must_use]
-    pub(crate) fn prepare_to_run_guest(&self, ctx: &mut litebox_common_linux::PtRegs) -> bool {
+    pub(crate) fn prepare_to_run_guest(
+        &self,
+        ctx: &mut litebox_common_linux::PtRegs,
+        restart: Option<SyscallRestart>,
+    ) -> bool {
         self.wait_state.0.prepare_to_run_guest(|| {
-            self.global.platform.take_pending_signals(|signal| {
-                self.queue_signals(signal);
-            });
-            #[cfg(feature = "alarm_fallback")]
-            self.check_alarm_deadline();
-            self.process_signals(ctx);
+            self.wait_while_paused();
+            self.queue_async_signals();
+            self.process_signals(ctx, restart);
             !self.is_exiting()
         })
+    }
+
+    /// Queues the signals raised outside this thread: platform signals, the fallback alarm's
+    /// `SIGALRM`, signals other processes sent, and `SIGCHLD` for terminated children.
+    fn queue_async_signals(&self) {
+        self.global.platform.take_pending_signals(|signal| {
+            self.queue_signals(signal);
+        });
+        #[cfg(feature = "alarm_fallback")]
+        self.check_alarm_deadline();
+        self.take_signals(false);
+    }
+}
+
+/// Converts the error of a failed wait with an optional `timeout`.
+///
+/// Like Linux (e.g., `sock_intr_errno`), an interrupted wait with a timeout fails with `EINTR`
+/// instead of restarting, since restarting it would restart its whole timeout.
+pub(crate) fn wait_errno(timeout: Option<core::time::Duration>, error: impl Into<Errno>) -> Errno {
+    let errno = error.into();
+    if timeout.is_some() {
+        errno.without_restart()
+    } else {
+        errno
     }
 }
 
 impl<Platform: ShimPlatform> litebox::event::wait::CheckForInterrupt for Task<Platform> {
     fn check_for_interrupt(&self) -> bool {
-        self.global.platform.take_pending_signals(|sig| {
-            self.queue_signals(sig);
-        });
-        #[cfg(feature = "alarm_fallback")]
-        self.check_alarm_deadline();
+        self.wait_while_paused();
+        self.queue_async_signals();
         self.is_exiting() || self.has_pending_signals()
     }
 }

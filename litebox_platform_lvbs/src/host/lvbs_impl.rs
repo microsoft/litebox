@@ -6,8 +6,6 @@
 use crate::{Errno, HostInterface, host::per_cpu_variables::with_per_cpu_variables};
 use core::fmt::Write as _;
 use digest::Digest;
-use litebox_common_lvbs::PRK_LEN;
-use rand_core::{Rng, SeedableRng};
 use zeroize::Zeroizing;
 
 pub type LvbsLinuxKernel = crate::LinuxKernel<HostLvbsInterface>;
@@ -73,20 +71,6 @@ impl crate::mm::MemoryProvider for LvbsLinuxKernel {
     }
 }
 
-impl LvbsLinuxKernel {
-    // TODO: replace it with actual implementation (e.g., atomically increment PID/TID)
-    pub fn init_task(&self) -> litebox_common_linux::TaskParams {
-        litebox_common_linux::TaskParams {
-            pid: 1,
-            ppid: 1,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-        }
-    }
-}
-
 unsafe impl litebox::platform::ThreadLocalStorageProvider for LvbsLinuxKernel {
     fn get_thread_local_storage() -> *mut () {
         let tls = with_per_cpu_variables(|pcv| pcv.tls.get());
@@ -99,74 +83,6 @@ unsafe impl litebox::platform::ThreadLocalStorageProvider for LvbsLinuxKernel {
             pcv.tls.set(x86_64::VirtAddr::new(value as u64));
             old.as_u64() as *mut ()
         })
-    }
-}
-
-impl litebox::platform::CrngProvider for LvbsLinuxKernel {
-    fn fill_bytes_crng(&self, buf: &mut [u8]) {
-        static RANDOM: spin::mutex::SpinMutex<Option<LvbsCrng>> = spin::mutex::SpinMutex::new(None);
-
-        let mut random = RANDOM.lock();
-        random
-            .get_or_insert_with(|| {
-                let rdrand = rdrand_seed().expect("RDRAND unavailable during CRNG initialization");
-                LvbsCrng::from_seed(
-                    crng_seed_in_vault(rdrand).expect("Platform root key not initialized"),
-                )
-            })
-            .fill_bytes(buf, rdrand_seed);
-    }
-}
-
-type CrngSeed = <rand_chacha::ChaCha20Rng as SeedableRng>::Seed;
-
-const CRNG_RESEED_INTERVAL_BYTES: usize = 1024 * 1024;
-const CRNG_RESEED_BACKOFF_BYTES: usize = 64 * 1024;
-const CRNG_RESEED_STATE_BYTES: usize = 32;
-const RDRAND_RETRY_ATTEMPTS: u32 = 10;
-
-struct LvbsCrng {
-    random: rand_chacha::ChaCha20Rng,
-    bytes_until_reseed: usize,
-    reseed_counter: usize,
-}
-
-impl LvbsCrng {
-    fn from_seed(seed: CrngSeed) -> Self {
-        Self {
-            random: rand_chacha::ChaCha20Rng::from_seed(seed),
-            bytes_until_reseed: CRNG_RESEED_INTERVAL_BYTES,
-            reseed_counter: 0,
-        }
-    }
-
-    fn fill_bytes(&mut self, mut buf: &mut [u8], rdrand_seed: impl Fn() -> Option<CrngSeed>) {
-        while !buf.is_empty() {
-            let len = buf.len().min(self.bytes_until_reseed);
-            let (chunk, rest) = buf.split_at_mut(len);
-            self.random.fill_bytes(chunk);
-            buf = rest;
-            self.bytes_until_reseed -= len;
-
-            if self.bytes_until_reseed == 0 {
-                match rdrand_seed() {
-                    Some(seed) => self.reseed(seed),
-                    None => self.bytes_until_reseed = CRNG_RESEED_BACKOFF_BYTES,
-                }
-            }
-        }
-    }
-
-    fn reseed(&mut self, rdrand_seed: CrngSeed) {
-        self.reseed_counter += 1;
-        let mut current_state = Zeroizing::new([0u8; CRNG_RESEED_STATE_BYTES]);
-        self.random.fill_bytes(&mut *current_state);
-        self.random = rand_chacha::ChaCha20Rng::from_seed(crng_reseed_from_rdrand_and_state(
-            rdrand_seed,
-            self.reseed_counter,
-            &current_state,
-        ));
-        self.bytes_until_reseed = CRNG_RESEED_INTERVAL_BYTES;
     }
 }
 
@@ -224,7 +140,7 @@ impl litebox::platform::DerivedKeyProvider for LvbsLinuxKernel {
         );
         let stage = Then::<_, _, PBK_LEN>(
             PerBootKey {
-                nonce: per_boot_nonce(self),
+                nonce: per_boot_nonce().ok_or(DerivedKeyError::KeyUnavailable)?,
             },
             kdf_op,
         );
@@ -238,15 +154,32 @@ const PER_BOOT_NONCE_LEN: usize = 32;
 
 /// Random per-boot nonce from which, with the PRK, the per-boot key is derived.
 /// It is not secret: it reveals nothing without the PRK.
-fn per_boot_nonce(platform: &LvbsLinuxKernel) -> &'static [u8; PER_BOOT_NONCE_LEN] {
-    use litebox::platform::CrngProvider as _;
-
+fn per_boot_nonce() -> Option<&'static [u8; PER_BOOT_NONCE_LEN]> {
     static PER_BOOT_NONCE: spin::Once<[u8; PER_BOOT_NONCE_LEN]> = spin::Once::new();
-    PER_BOOT_NONCE.call_once(|| {
-        let mut nonce = [0u8; PER_BOOT_NONCE_LEN];
-        platform.fill_bytes_crng(&mut nonce);
-        nonce
-    })
+    PER_BOOT_NONCE
+        .try_call_once(|| {
+            let mut nonce = [0u8; PER_BOOT_NONCE_LEN];
+            for chunk in nonce.chunks_mut(8) {
+                chunk.copy_from_slice(&rdrand_u64().ok_or(())?.to_le_bytes()[..chunk.len()]);
+            }
+            Ok::<_, ()>(nonce)
+        })
+        .ok()
+}
+
+const RDRAND_RETRY_ATTEMPTS: u32 = 10;
+
+fn rdrand_u64() -> Option<u64> {
+    for _ in 0..RDRAND_RETRY_ATTEMPTS {
+        let mut word = 0;
+        // Safety: `RDRAND` is available on the LVBS target CPUs. A false
+        // carry flag means random data is temporarily unavailable.
+        if unsafe { core::arch::x86_64::_rdrand64_step(&mut word) } == 1 {
+            return Some(word);
+        }
+        core::hint::spin_loop();
+    }
+    None
 }
 
 /// Vault stage deriving the per-boot key (PBK) from the PRK and the per-boot
@@ -281,77 +214,11 @@ fn per_boot_key_from_prk_and_nonce(
     )
 }
 
-/// Derive the initial CRNG seed inside the vault.
-///
-/// TODO: We don't need to use the vault to initialize CRNG seed if
-/// we get an additional nonce from the TPM/VTL0.
-fn crng_seed_in_vault(rdrand: CrngSeed) -> Option<CrngSeed> {
-    let mut ctx = (rdrand, CrngSeed::default());
-    crate::vault::with_prk(&mut ctx, |prk, ctx| {
-        ctx.1 = crng_seed_from_prk_and_rdrand(prk, ctx.0);
-    })
-    .ok()?;
-    Some(ctx.1)
-}
-
-fn rdrand_seed() -> Option<CrngSeed> {
-    let mut seed = CrngSeed::default();
-    for chunk in seed.chunks_mut(8) {
-        let mut word = 0;
-        let mut ok = false;
-        for _ in 0..RDRAND_RETRY_ATTEMPTS {
-            // Safety: `RDRAND` is available on the LVBS target CPUs. A false
-            // carry flag means random data is temporarily unavailable.
-            if unsafe { core::arch::x86_64::_rdrand64_step(&mut word) } == 1 {
-                ok = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !ok {
-            return None;
-        }
-        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
-    }
-    Some(seed)
-}
-
-fn crng_seed_from_prk_and_rdrand(prk: &[u8; PRK_LEN], rdrand_seed: CrngSeed) -> CrngSeed {
-    sha2::Sha256::new()
-        .chain_update(b"litebox-lvbs-crng-seed-v1")
-        .chain_update(prk)
-        .chain_update(rdrand_seed)
-        .finalize()
-        .into()
-}
-
-fn crng_reseed_from_rdrand_and_state(
-    rdrand_seed: CrngSeed,
-    reseed_counter: usize,
-    current_state: &[u8; CRNG_RESEED_STATE_BYTES],
-) -> CrngSeed {
-    sha2::Sha256::new()
-        .chain_update(b"litebox-lvbs-crng-reseed-v1")
-        .chain_update(rdrand_seed)
-        .chain_update(reseed_counter.to_le_bytes())
-        .chain_update(current_state)
-        .finalize()
-        .into()
-}
-
 pub struct HostLvbsInterface;
 
 impl HostLvbsInterface {}
 
 impl HostInterface for HostLvbsInterface {
-    fn send_ip_packet(_packet: &[u8]) -> Result<usize, Errno> {
-        unimplemented!()
-    }
-
-    fn receive_ip_packet(_packet: &mut [u8]) -> Result<usize, Errno> {
-        unimplemented!()
-    }
-
     fn log(msg: &str) {
         crate::crash_log::crash_logger()
             .write_str(msg)
@@ -389,33 +256,5 @@ impl HostInterface for HostLvbsInterface {
 
     fn switch(_result: u64) -> ! {
         unimplemented!()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-
-    const TEST_PRK: [u8; PRK_LEN] = [0x42; PRK_LEN];
-    const INIT_SEED: CrngSeed = [0xA5; 32];
-    const RESEED_SEED: CrngSeed = [0x5A; 32];
-
-    #[test]
-    fn crosses_reseed_boundary_twice_with_accurate_budget() {
-        let mut crng = LvbsCrng::from_seed(crng_seed_from_prk_and_rdrand(&TEST_PRK, INIT_SEED));
-        let mut buf = vec![0u8; CRNG_RESEED_INTERVAL_BYTES * 2 + 7];
-        crng.fill_bytes(&mut buf, || Some(RESEED_SEED));
-        assert_eq!(crng.reseed_counter, 2);
-        assert_eq!(crng.bytes_until_reseed, CRNG_RESEED_INTERVAL_BYTES - 7);
-    }
-
-    #[test]
-    fn rdrand_failure_engages_backoff_without_reseed() {
-        let mut crng = LvbsCrng::from_seed(crng_seed_from_prk_and_rdrand(&TEST_PRK, INIT_SEED));
-        let mut buf = vec![0u8; CRNG_RESEED_INTERVAL_BYTES];
-        crng.fill_bytes(&mut buf, || None);
-        assert_eq!(crng.reseed_counter, 0);
-        assert_eq!(crng.bytes_until_reseed, CRNG_RESEED_BACKOFF_BYTES);
     }
 }

@@ -20,13 +20,18 @@ pub mod arch;
 pub mod event;
 pub mod fd;
 pub mod fs;
+pub mod guest_fd;
+pub mod inet_socket;
 pub mod mm;
-pub mod net;
-pub mod pipes;
 pub mod platform;
+pub mod process;
+pub mod random;
+pub mod segment;
 pub mod shim;
 pub mod sync;
+pub mod thread;
 pub mod tls;
+pub mod unix_socket;
 pub mod user_pointers;
 
 // The core [`LiteBox`] object itself, re-exported here publicly, just to keep management of the
@@ -40,3 +45,5 @@ mod utilities;
 
 // Public utilities that might be used in other LiteBox crates.
 pub mod utils;
+
+mod broker;

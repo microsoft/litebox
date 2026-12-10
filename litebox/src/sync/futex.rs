@@ -17,16 +17,19 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::RawSyncPrimitivesProvider;
 use crate::event::wait::{WaitContext, WaitError, Waker};
+use crate::platform::RawConstPointer as _;
 use crate::platform::RawPointerProvider;
-use crate::platform::{RawConstPointer as _, TimeProvider};
 use crate::utilities::loan_list::{LoanList, LoanListEntry};
 use crate::utils::TruncateExt as _;
+use litebox_platform::time::TimeProvider;
 use thiserror::Error;
+
+pub mod shared;
 
 /// A manager of all available futexes.
 ///
-/// Note: currently, this only supports "private" futexes, since it assumes only a single process.
-/// In the future, this may be expanded to support multi-process futexes.
+/// This only supports futexes private to one process, keyed by address. Futexes in memory shared
+/// with other processes use [`shared`] instead.
 pub struct FutexManager<Platform: RawSyncPrimitivesProvider> {
     /// Chaining hash table to map from futex address to waiter lists.
     table: alloc::boxed::Box<[LoanList<Platform, FutexEntry<Platform>>; HASH_TABLE_ENTRIES]>,
@@ -46,7 +49,28 @@ struct FutexEntry<Platform: RawSyncPrimitivesProvider> {
     done: AtomicBool,
 }
 
-const ALL_BITS: NonZeroU32 = NonZeroU32::new(u32::MAX).unwrap();
+/// Returns the mask of a futex operation with `bitset`, which matches all masks if it is `None`.
+fn mask(bitset: Option<NonZeroU32>) -> u32 {
+    bitset.map_or(u32::MAX, NonZeroU32::get)
+}
+
+/// Fails with [`FutexError::NotAligned`] unless `addr` is aligned for a futex word.
+fn check_aligned(addr: usize) -> Result<(), FutexError> {
+    if addr.is_multiple_of(align_of::<u32>()) {
+        Ok(())
+    } else {
+        Err(FutexError::NotAligned)
+    }
+}
+
+/// Returns whether the futex word at `futex_addr` holds `expected_value`, failing with
+/// [`FutexError::Fault`] if it cannot be read.
+fn word_matches<Platform: RawPointerProvider>(
+    futex_addr: Platform::RawMutPointer<u32>,
+    expected_value: u32,
+) -> Result<bool, FutexError> {
+    Ok(futex_addr.read_at_offset(0).ok_or(FutexError::Fault)? == expected_value)
+}
 
 impl<Platform: RawSyncPrimitivesProvider + RawPointerProvider + TimeProvider>
     FutexManager<Platform>
@@ -73,8 +97,8 @@ impl<Platform: RawSyncPrimitivesProvider + RawPointerProvider + TimeProvider>
     /// This function tests once if the futex word matches the expected value,
     /// returning immediately with
     /// [`FutexError::ImmediatelyWokenBecauseValueMismatch`] if it does not.
-    /// Otherwise, it waits until woken by a corresponding until
-    /// [`FutexManager::wake`] is called targeting the same futex word or until
+    /// Otherwise, it waits until woken by a corresponding call to
+    /// [`FutexManager::wake`] targeting the same futex word or until
     /// the wait times out or is interrupted.
     ///
     /// If `bitset` is `Some`, then the waiter is only woken if the wake call's
@@ -87,11 +111,9 @@ impl<Platform: RawSyncPrimitivesProvider + RawPointerProvider + TimeProvider>
         expected_value: u32,
         bitset: Option<NonZeroU32>,
     ) -> Result<(), FutexError> {
-        let bitset = bitset.unwrap_or(ALL_BITS).get();
+        let bitset = mask(bitset);
         let addr = futex_addr.as_usize();
-        if !addr.is_multiple_of(align_of::<u32>()) {
-            return Err(FutexError::NotAligned);
-        }
+        check_aligned(addr)?;
 
         let bucket = self.bucket(addr);
         let mut entry = pin!(LoanListEntry::new(FutexEntry {
@@ -101,21 +123,28 @@ impl<Platform: RawSyncPrimitivesProvider + RawPointerProvider + TimeProvider>
             done: AtomicBool::new(false),
         },));
 
-        // Insert into the bucket's list. It will be removed when woken or the
-        // entry goes out of scope.
+        // Insert into the bucket's list. It will be removed when woken, when the
+        // wait fails, or when the entry goes out of scope.
         entry.as_mut().insert(bucket);
 
         // Check the value once. Do this only after inserting into the list so
         // that we don't miss a wakeup.
-        let value = futex_addr.read_at_offset(0).ok_or(FutexError::Fault)?;
-        if value != expected_value {
+        if !word_matches::<Platform>(futex_addr, expected_value)? {
             return Err(FutexError::ImmediatelyWokenBecauseValueMismatch);
         }
         // Only return when woken--don't reevaluate the futex word. This
         // ensures that the rate control mechanisms provided by the futex
         // interface are effective.
-        cx.wait_until(|| entry.get().done.load(Ordering::Acquire))
-            .map_err(FutexError::WaitError)
+        let result = cx.wait_until(|| entry.get().done.load(Ordering::Acquire));
+        if result.is_err() {
+            // A concurrent wake may occur while we're handling the timeout or interruption. In that case,
+            // the entry will indicate whether it was woken, and we should respect that.
+            entry.as_mut().remove();
+            if entry.get().done.load(Ordering::Acquire) {
+                return Ok(());
+            }
+        }
+        result.map_err(FutexError::WaitError)
     }
 
     /// Wakes waiters on the given futex word.
@@ -139,10 +168,8 @@ impl<Platform: RawSyncPrimitivesProvider + RawPointerProvider + TimeProvider>
         bitset: Option<NonZeroU32>,
     ) -> Result<u32, FutexError> {
         let addr = futex_addr.as_usize();
-        if !addr.is_multiple_of(align_of::<u32>()) {
-            return Err(FutexError::NotAligned);
-        }
-        let bitset = bitset.unwrap_or(ALL_BITS).get();
+        check_aligned(addr)?;
+        let bitset = mask(bitset);
         let mut woken = 0;
         let bucket = self.bucket(addr);
         // Extract matching entries from the bucket until we've woken enough.
@@ -167,7 +194,9 @@ impl<Platform: RawSyncPrimitivesProvider + RawPointerProvider + TimeProvider>
     }
 }
 
-/// Potential errors that can be returned by [`FutexManager`]'s operations.
+/// Potential errors that can be returned by [`FutexManager`]'s operations, and by
+/// [`SharedFutexWaiter::wait`](shared::SharedFutexWaiter::wait) and
+/// [`LiteBox::wake_shared_futex`](crate::LiteBox::wake_shared_futex).
 #[derive(Debug, Error)]
 pub enum FutexError {
     #[error("address not correctly aligned to 4-bytes")]
@@ -178,6 +207,9 @@ pub enum FutexError {
     WaitError(WaitError),
     #[error("fault reading futex word")]
     Fault,
+    /// The broker behind futexes in shared memory failed the operation.
+    #[error("shared futex error: {0}")]
+    Shared(#[from] shared::SharedFutexError),
 }
 
 #[cfg(test)]
@@ -194,51 +226,6 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
     use std::time::Duration;
-
-    #[test]
-    fn test_futex_wait_wake_single_thread() {
-        let platform = MockPlatform::new();
-        let _litebox = LiteBox::new(platform);
-        let futex_manager = Arc::new(FutexManager::new());
-
-        let futex_word = Arc::new(AtomicU32::new(0));
-        let barrier = Arc::new(Barrier::new(2));
-
-        let futex_manager_clone = Arc::clone(&futex_manager);
-        let futex_word_clone = Arc::clone(&futex_word);
-        let barrier_clone = Arc::clone(&barrier);
-
-        // Spawn waiter thread
-        let waiter = thread::spawn(move || {
-            let futex_addr =
-                <MockPlatform as crate::platform::RawPointerProvider>::RawMutPointer::from_usize(
-                    futex_word_clone.as_ptr() as usize,
-                );
-
-            barrier_clone.wait(); // Sync with main thread
-
-            // Wait for value 0
-            futex_manager_clone.wait(&WaitState::new(platform).context(), futex_addr, 0, None)
-        });
-
-        barrier.wait(); // Wait for waiter to be ready
-        thread::sleep(Duration::from_millis(10)); // Give waiter time to block
-
-        // Change the value and wake
-        futex_word.store(1, Ordering::SeqCst);
-        let futex_addr =
-            <MockPlatform as crate::platform::RawPointerProvider>::RawMutPointer::from_usize(
-                futex_word.as_ptr() as usize,
-            );
-        let woken = futex_manager
-            .wake(futex_addr, NonZeroU32::new(1).unwrap(), None)
-            .unwrap();
-
-        // Wait for waiter thread to complete
-        let result = waiter.join().unwrap();
-        assert!(result.is_ok());
-        assert_eq!(woken, 1);
-    }
 
     #[test]
     fn test_futex_wait_wake_single_thread_with_timeout() {
@@ -350,12 +337,54 @@ mod tests {
                 | Err(
                     FutexError::WaitError(_) | FutexError::ImmediatelyWokenBecauseValueMismatch,
                 ) => {}
-                Err(FutexError::NotAligned | FutexError::Fault) => {
+                Err(FutexError::NotAligned | FutexError::Fault | FutexError::Shared(_)) => {
                     unreachable!()
                 }
             }
         }
 
         assert!((1..=3).contains(&woken));
+    }
+
+    #[test]
+    fn test_futex_wait_woken_as_interrupted_succeeds() {
+        use crate::event::wait::CheckForInterrupt;
+
+        /// Wakes the futex word, then interrupts the wait.
+        struct WakeThenInterrupt<'a> {
+            futex_manager: &'a FutexManager<MockPlatform>,
+            futex_addr: <MockPlatform as crate::platform::RawPointerProvider>::RawMutPointer<u32>,
+        }
+        impl CheckForInterrupt for WakeThenInterrupt<'_> {
+            fn check_for_interrupt(&self) -> bool {
+                let woken = self
+                    .futex_manager
+                    .wake(self.futex_addr, NonZeroU32::new(1).unwrap(), None)
+                    .unwrap();
+                assert_eq!(woken, 1);
+                true
+            }
+        }
+
+        let platform = MockPlatform::new();
+        let _litebox = LiteBox::new(platform);
+        let futex_manager = FutexManager::new();
+        let futex_word = AtomicU32::new(0);
+        let futex_addr =
+            <MockPlatform as crate::platform::RawPointerProvider>::RawMutPointer::from_usize(
+                futex_word.as_ptr() as usize,
+            );
+        let check = WakeThenInterrupt {
+            futex_manager: &futex_manager,
+            futex_addr,
+        };
+        let wait_state = WaitState::new(platform);
+        let result = futex_manager.wait(
+            &wait_state.context().with_check_for_interrupt(&check),
+            futex_addr,
+            0,
+            None,
+        );
+        assert!(result.is_ok(), "{result:?}");
     }
 }

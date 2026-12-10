@@ -1,0 +1,152 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+// The protocol between the LiteBox guest service and the containerd shim: ttrpc over protobuf,
+// modelled on Kata Containers' agent API (`agent.proto`), with only what the containerd shim uses.
+//
+// The containerd shim is the guest service's only client: the guest's processes cannot reach its
+// vsock port. As containerd does, it sends a container's lifecycle requests (`CreateContainer`,
+// `StartContainer`, `RemoveContainer`) one at a time, each answered: one not answered by its
+// deadline makes it take the guest service for dead. The guest service relies on that rather than
+// guard against other interleavings.
+//
+// The guest service runs as guest root, over a pod's archive, and runs its containers together. A
+// container's init process, its first, has PID and mount namespaces of its own, which its exec
+// processes join, with the container's root file system as their root: the pod archive's
+// `/run/containers/<ID>/rootfs` if it has one, else the image `/run/images/<ID>.tar` unpacked. The
+// pod archive holds the root of the container that holds the pod, a CRI pod's sandbox (pause)
+// container; its application containers' come as images. A process is named by its container's ID
+// and its exec ID: the empty one for the container's init process, and for an exec process one that
+// the containerd shim never reuses in the container. Failures are answered with ttrpc statuses. A
+// request whose deadline passes is answered `DEADLINE_EXCEEDED`, but may still take effect:
+// `StartContainer` and `ExecProcess` go on to start their process.
+//
+// Lifecycle: `CreateContainer` creates the container's init process in its root, and fails if the
+// container has neither a root nor an image, or the root cannot be made. The first `StartContainer`
+// runs its program: later ones fail with `FAILED_PRECONDITION`. `ExecProcess` runs an exec process
+// at once; if the container ends meanwhile, it may succeed for a process that never ran, as runc's
+// does, which then exits 137. `WaitProcess` waits for a process's exit and reports it, as often as
+// asked. `ReleaseProcess` releases an exited process: later requests naming it fail with
+// `NOT_FOUND`, and its transfers in flight end (reads return no data, writes fail). When the init
+// process exits, every other process of its container is killed, and the init's exit is reported
+// last. If the init process's launch fails, it has ended (its `WaitProcess` reports 127), and so
+// has the container. `RemoveContainer` releases the processes of a container that never started or
+// whose processes all exited, and forgets it.
+
+syntax = "proto3";
+
+package litebox.guest_service.v1;
+
+service GuestService {
+    rpc CreateContainer(CreateContainerRequest) returns (Empty);
+    rpc StartContainer(StartContainerRequest) returns (Empty);
+    rpc RemoveContainer(RemoveContainerRequest) returns (Empty);
+    rpc ExecProcess(ExecProcessRequest) returns (Empty);
+    rpc SignalProcess(SignalProcessRequest) returns (Empty);
+    rpc WaitProcess(WaitProcessRequest) returns (WaitProcessResponse);
+    rpc ReleaseProcess(ReleaseProcessRequest) returns (Empty);
+    rpc WriteStdin(WriteStreamRequest) returns (WriteStreamResponse);
+    rpc ReadStdout(ReadStreamRequest) returns (ReadStreamResponse);
+    rpc ReadStderr(ReadStreamRequest) returns (ReadStreamResponse);
+    rpc CloseStdin(CloseStdinRequest) returns (Empty);
+    rpc TtyWinResize(TtyWinResizeRequest) returns (Empty);
+}
+
+message Empty {}
+
+// A process to run: `args[0]` is searched in the `PATH` of `env` (runc's default without one),
+// unless it has a `/`. `StartContainer` and `ExecProcess` fail with `NOT_FOUND` when it names no
+// executable file.
+message Process {
+    repeated string args = 1;
+    repeated string env = 2;
+    // Absolute.
+    string cwd = 3;
+    // A terminal of `rows` x `columns` is the process's stdin, stdout and stderr; it has no
+    // stderr stream.
+    bool terminal = 4;
+    uint32 rows = 5;
+    uint32 columns = 6;
+}
+
+message CreateContainerRequest {
+    string container_id = 1;
+    Process process = 2;
+}
+
+message StartContainerRequest {
+    string container_id = 1;
+}
+
+message RemoveContainerRequest {
+    string container_id = 1;
+}
+
+message ExecProcessRequest {
+    string container_id = 1;
+    string exec_id = 2;
+    Process process = 3;
+}
+
+message SignalProcessRequest {
+    string container_id = 1;
+    string exec_id = 2;
+    uint32 signal = 3;
+    // Signals every process of the container instead.
+    bool all = 4;
+}
+
+message WaitProcessRequest {
+    string container_id = 1;
+    string exec_id = 2;
+}
+
+message WaitProcessResponse {
+    // The exit code, or 128 plus the number of the signal that killed the process.
+    int32 status = 1;
+    // The number of the signal that killed the process, or 0 if it exited: an exit code of 128 or
+    // more is not a signal's.
+    int32 signal = 2;
+}
+
+// Fails with `FAILED_PRECONDITION` while the process runs.
+message ReleaseProcessRequest {
+    string container_id = 1;
+    string exec_id = 2;
+}
+
+message WriteStreamRequest {
+    string container_id = 1;
+    string exec_id = 2;
+    bytes data = 3;
+}
+
+message WriteStreamResponse {
+    uint32 len = 1;
+}
+
+message ReadStreamRequest {
+    string container_id = 1;
+    string exec_id = 2;
+    // The most bytes to read: at least 1; a read returns at most 64 KiB.
+    uint32 len = 3;
+}
+
+message ReadStreamResponse {
+    // Empty at the stream's end.
+    bytes data = 1;
+}
+
+// For a terminal, this hangs the terminal up and ends its output stream; it fails with
+// `FAILED_PRECONDITION` until the terminal's process started.
+message CloseStdinRequest {
+    string container_id = 1;
+    string exec_id = 2;
+}
+
+message TtyWinResizeRequest {
+    string container_id = 1;
+    string exec_id = 2;
+    uint32 row = 3;
+    uint32 column = 4;
+}
