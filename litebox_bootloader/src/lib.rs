@@ -37,7 +37,7 @@ use litebox_hal::acpi::{self, MappedMemory};
 use litebox_hal::clock::Clock;
 use litebox_platform_vm_kernel::cpu::{CpuEntry, InterruptController, MAX_CPUS};
 use litebox_platform_vm_kernel::{
-    BootConfig, DIRECT_MAP_LIMIT, KERNEL_IMAGE_OFFSET, KERNEL_OFFSET, VmKernel,
+    BootConfig, DIRECT_MAP_LIMIT, KERNEL_IMAGE_OFFSET, KERNEL_OFFSET, VmKernel, Xcr0,
 };
 use x86_64::PhysAddr;
 
@@ -181,9 +181,11 @@ fn kernel_start(boot_info: impl FnOnce() -> BootInfo) -> ! {
                 clock,
                 ram: &ram,
                 image: to_pa(text_start_address())..to_pa(image_end_address()),
+                image_offset: KERNEL_IMAGE_OFFSET,
                 text: to_pa(text_start_address())..to_pa(text_end_address()),
                 read_only: to_pa(rodata_start_address())..to_pa(rodata_end_address()),
                 ignored_vectors: &litebox_hal::interrupt::SPURIOUS_VECTORS,
+                xcr0: Xcr0::Guest,
             },
             seed_above_boot_mapping,
             kernel_main,

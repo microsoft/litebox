@@ -199,6 +199,12 @@ pub(crate) struct PerCpuVariablesAsm {
     user_xsave_area_addr: Cell<usize>,
     /// The running thread's XSAVE area's tracking state.
     user_xsaved: Cell<XsaveState>,
+    /// The components user XSAVE areas hold ([`XsaveLayout::get`]), as
+    /// XSAVE's and XRSTOR's EDX:EAX: XCR0's, but those litebox never saves,
+    /// which an inherited XCR0 may enable (see `crate::Xcr0::Inherited`).
+    ///
+    /// [`XsaveLayout::get`]: litebox::arch::x86_64::xstate::XsaveLayout::get
+    user_xsave_mask: Cell<u64>,
     exception_trapno: Cell<u8>,
     /// 1 while inside `run_thread_arch`, i.e., while a valid thread context
     /// exists for kernel page faults to use.
@@ -251,6 +257,9 @@ impl PerCpuVariablesAsm {
     }
     pub(crate) const fn user_xsaved_offset() -> usize {
         offset_of!(PerCpuVariablesAsm, user_xsaved)
+    }
+    pub(crate) const fn user_xsave_mask_offset() -> usize {
+        offset_of!(PerCpuVariablesAsm, user_xsave_mask)
     }
     pub(crate) const fn exception_trapno_offset() -> usize {
         offset_of!(PerCpuVariablesAsm, exception_trapno)
@@ -325,13 +334,17 @@ pub(crate) enum Interrupted {
 }
 
 /// `cpu`'s variables and stacks, for [`install`]; they live as long as the
-/// CPU.
+/// CPU. After the boot CPU enabled extended states (see
+/// `arch::enable_extended_states`).
 ///
 /// # Panics
 /// Panics if the allocation fails.
 pub(crate) fn allocate_per_cpu_variables(cpu: CpuId) -> &'static PerCpuVariables {
+    let asm = PerCpuVariablesAsm::default();
+    asm.user_xsave_mask
+        .set(litebox::arch::x86_64::xstate::XsaveLayout::get().mask);
     Box::leak(Box::new(PerCpuVariables {
-        asm: PerCpuVariablesAsm::default(),
+        asm,
         cpu,
         gdt: Cell::new(None),
         tls: Cell::new(core::ptr::null_mut()),

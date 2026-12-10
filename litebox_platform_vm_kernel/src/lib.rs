@@ -102,8 +102,9 @@ mod tlb;
 /// must keep the clock and allocator alive until reset.
 pub struct BootConfig<'a> {
     /// Until [`VmKernel::boot`]'s `seed` runs, it must hand out only frames
-    /// below 4 GiB: the CPU trampoline's top-level page table is allocated
-    /// then, and 32-bit code loads it ([`VmKernel::start_cpus`]).
+    /// below 4 GiB if the runner starts the other CPUs itself: the CPU
+    /// trampoline's top-level page table is allocated then, and 32-bit code
+    /// loads it ([`VmKernel::start_cpus`]).
     pub page_allocator: &'static dyn mm::PageAllocator,
     /// The kernel clock; see [`clock::ClockSource`] for what it must be.
     pub clock: &'static dyn clock::ClockSource,
@@ -112,8 +113,12 @@ pub struct BootConfig<'a> {
     /// `PA + KERNEL_OFFSET`.
     pub ram: &'a [core::ops::Range<PhysAddr>],
     /// Page-aligned physical kernel image, within `ram`, mapped only at
-    /// `PA + KERNEL_IMAGE_OFFSET`: `text` RX, `read_only` R/NX, the rest RW/NX.
+    /// `PA + image_offset`: `text` RX, `read_only` R/NX, the rest RW/NX.
     pub image: core::ops::Range<PhysAddr>,
+    /// The image's `VA - PA`, which must put it at or above
+    /// [`KERNEL_IMAGE_OFFSET`]: that offset itself for an image below 2 GiB,
+    /// or `KERNEL_IMAGE_OFFSET - base` for one loaded at `base`.
+    pub image_offset: u64,
     /// Page-aligned physical kernel code range.
     pub text: core::ops::Range<PhysAddr>,
     /// Page-aligned physical constants, written no more after relocation.
@@ -121,6 +126,22 @@ pub struct BootConfig<'a> {
     pub read_only: core::ops::Range<PhysAddr>,
     /// External vectors that require neither handling nor acknowledgement.
     pub ignored_vectors: &'a [u8],
+    /// The extended state components user mode gets.
+    pub xcr0: Xcr0,
+}
+
+/// See [`BootConfig::xcr0`]. The kernel itself is soft-float, and uses none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Xcr0 {
+    /// Every component the boot CPU supports but those user mode never gets
+    /// (see `arch`): the kernel sets XCR0 so on every CPU.
+    Guest,
+    /// XCR0 as the boot CPU has it, with at least x87 and SSE, which every
+    /// CPU must have too, and which the kernel never changes: e.g., Hyper-V's
+    /// VTL1 shares XCR0 with VTL0. User mode gets its components but those
+    /// litebox never saves (`XsaveLayout::EXCLUDED_FEATURES`, AMX), which,
+    /// unsaved, may leak between threads if XCR0 enables them.
+    Inherited,
 }
 
 /// See [`set_interrupt_handler`].
@@ -175,14 +196,15 @@ impl AddressSpaceId {
 //   0xFFFF_E300_0000_0000 .. 0xFFFF_E300_2000_0000  share counts, by frame
 //                                                   number, where RAM is
 //   0xFFFF_FFFF_8000_0000 .. 0xFFFF_FFFF_FFFF_FFFF  kernel image, at
-//                                                   PA + KERNEL_IMAGE_OFFSET
+//                                                   PA + BootConfig::image_offset
 
 /// `VA = PA + KERNEL_OFFSET` for kernel-owned RAM but the kernel image (the
 /// direct map). Must be 512 GiB aligned (one PML4 slot).
 pub const KERNEL_OFFSET: u64 = 0xFFFF_E200_0000_0000;
 
-/// `VA = PA + KERNEL_IMAGE_OFFSET` for the kernel image, which must lie
-/// below 2 GiB (Linux's `__START_KERNEL_map`).
+/// `VA = PA + KERNEL_IMAGE_OFFSET` for a kernel image below 2 GiB (Linux's
+/// `__START_KERNEL_map`); one elsewhere sits above it (see
+/// [`BootConfig::image_offset`]).
 pub const KERNEL_IMAGE_OFFSET: u64 = 0xFFFF_FFFF_8000_0000;
 
 /// The direct map's size (one PML4 slot): [`BootConfig::ram`] must lie
@@ -424,7 +446,7 @@ pub struct VmKernel {
     page_table_manager: PageTableManager,
     clock: &'static dyn clock::ClockSource,
     /// Guest RAM owned by this kernel (mapped at `PA + KERNEL_OFFSET`, but the
-    /// kernel image at `PA + KERNEL_IMAGE_OFFSET`).
+    /// kernel image at `PA + BootConfig::image_offset`).
     ram_frame_ranges: alloc::vec::Vec<PhysFrameRange<Size4KiB>>,
     /// The next free address in [`IOREMAP`].
     ioremap_next: spin::Mutex<u64>,
@@ -432,6 +454,8 @@ pub struct VmKernel {
     /// takes it: allocated during boot so that its top level is below 4 GiB
     /// (see [`BootConfig::page_allocator`]).
     trampoline_table: spin::Mutex<Option<mm::PageTable<PAGE_SIZE>>>,
+    /// See [`BootConfig::xcr0`]: as the boot CPU did it, the other CPUs do.
+    xcr0: Xcr0,
 }
 
 /// Confines user pointers to the user range and opens SMAP around accesses.
@@ -529,9 +553,11 @@ impl VmKernel {
     fn initialize(
         ram: &[core::ops::Range<PhysAddr>],
         image: &core::ops::Range<PhysAddr>,
+        image_offset: u64,
         text: &core::ops::Range<PhysAddr>,
         read_only: &core::ops::Range<PhysAddr>,
         clock: &'static dyn clock::ClockSource,
+        xcr0: Xcr0,
     ) -> &'static Self {
         let mut ram_frame_ranges: alloc::vec::Vec<PhysFrameRange<Size4KiB>> = ram
             .iter()
@@ -560,9 +586,11 @@ impl VmKernel {
             }),
             "the kernel image is outside guest RAM"
         );
+        let image_va = image.start.as_u64().wrapping_add(image_offset);
         assert!(
-            image.end.as_u64() <= KERNEL_IMAGE_OFFSET.wrapping_neg(),
-            "the kernel image extends past 2 GiB"
+            image_va >= KERNEL_IMAGE_OFFSET
+                && image_va.checked_add(image.end - image.start - 1).is_some(),
+            "the kernel image's addresses are not within the top 2 GiB"
         );
         assert!(
             read_only.is_empty() || text.end <= read_only.start || read_only.end <= text.start,
@@ -599,8 +627,7 @@ impl VmKernel {
         }
         // Safety: the image's frames stay, and only these addresses, which it
         // runs at, reach them: the direct map leaves them out.
-        let mapped =
-            unsafe { base_pt.map_kernel(image_frames, KERNEL_IMAGE_OFFSET, text, read_only) };
+        let mapped = unsafe { base_pt.map_kernel(image_frames, image_offset, text, read_only) };
         if let Err(e) = mapped {
             panic!("failed to map the kernel image: {e:?}");
         }
@@ -617,6 +644,7 @@ impl VmKernel {
             ram_frame_ranges,
             ioremap_next: spin::Mutex::new(IOREMAP.start),
             trampoline_table: spin::Mutex::new(Some(trampoline_table)),
+            xcr0,
         }));
         kthread::init(&platform.page_table_manager.base_page_table);
         cpu_time::init(clock);
@@ -1547,8 +1575,10 @@ macro_rules! RESTORE_CALLEE_SAVED_REGISTERS_ASM {
 
 // User extended state is saved at every kernel entry and restored at every
 // return to user mode, in the running thread's area (see
-// `PerCpuVariablesAsm::install_user_xsave`). EDX:EAX all ones requests every
-// XCR0 component. The REX.W forms keep the x87 last instruction and data
+// `PerCpuVariablesAsm::install_user_xsave`). EDX:EAX is the areas' layout's
+// mask (`PerCpuVariablesAsm::user_xsave_mask`): every XCR0 component, but
+// those litebox never saves (see `XsaveLayout::EXCLUDED_FEATURES`), which an
+// inherited XCR0 may enable. The REX.W forms keep the x87 last instruction and data
 // pointers 64 bits wide. XSAVEOPT is valid only after an XRSTOR from the same
 // buffer (see XsaveState). The kernel is soft-float and keeps no extended
 // state of its own: after a thread's run, its state stays in the registers
@@ -1559,8 +1589,8 @@ macro_rules! XSAVE_ASM {
     () => {
         "
         mov rcx, gs:[{user_xsave_area_off}]
-        mov eax, -1
-        mov edx, -1
+        mov eax, dword ptr gs:[{user_xsave_mask_off}]
+        mov edx, dword ptr gs:[{user_xsave_mask_off} + 4]
         cmp byte ptr gs:[{user_xsaved_off}], 2
         jne 2f
         xsaveopt64 [rcx]
@@ -1579,8 +1609,8 @@ macro_rules! XRSTOR_ASM {
     () => {
         "
         mov rcx, gs:[{user_xsave_area_off}]
-        mov eax, -1
-        mov edx, -1
+        mov eax, dword ptr gs:[{user_xsave_mask_off}]
+        mov edx, dword ptr gs:[{user_xsave_mask_off} + 4]
         xrstor64 [rcx]
         cmp byte ptr gs:[{user_xsaved_off}], 0
         je 9f
@@ -1828,6 +1858,7 @@ unsafe extern "C" fn run_thread_arch(thread_ctx: &ThreadContext, ctx: *mut PtReg
         user_context_top_off = const { PerCpuVariablesAsm::user_context_top_addr_offset() },
         user_xsave_area_off = const { PerCpuVariablesAsm::user_xsave_area_addr_offset() },
         user_xsaved_off = const { PerCpuVariablesAsm::user_xsaved_offset() },
+        user_xsave_mask_off = const { PerCpuVariablesAsm::user_xsave_mask_offset() },
         USER_CONTEXT_SIZE = const core::mem::size_of::<PtRegs>(),
         scratch_off = const { PerCpuVariablesAsm::scratch_offset() },
         user_rflags_off = const { PerCpuVariablesAsm::user_rflags_offset() },
@@ -1976,5 +2007,6 @@ unsafe extern "C" fn switch_to_user(_ctx: &PtRegs) -> ! {
         "switch_to_user_end:",
         user_xsave_area_off = const { PerCpuVariablesAsm::user_xsave_area_addr_offset() },
         user_xsaved_off = const { PerCpuVariablesAsm::user_xsaved_offset() },
+        user_xsave_mask_off = const { PerCpuVariablesAsm::user_xsave_mask_offset() },
     );
 }
