@@ -19,6 +19,8 @@ pub mod clock;
 pub mod devices;
 pub mod dma;
 #[cfg(target_arch = "x86_64")]
+pub mod hyperv;
+#[cfg(target_arch = "x86_64")]
 pub mod interrupt;
 #[cfg(target_arch = "x86_64")]
 pub mod kvmclock;
