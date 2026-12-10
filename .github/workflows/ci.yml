@@ -147,9 +147,73 @@ jobs:
         # Fixtures are cached separately above; keep them out of rust-cache.
         run: rm -rf -- target/tmp
 
-  test_vmm:
-    name: Build and Test on VMMs (KVM)
+  # Note: these VMM jobs share one rust-cache key; on a miss only the first job's save is kept.
+  test_vmm_qemu_linux:
+    name: Build and Test Linux on QEMU (KVM)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -Dwarnings
+      VHOST_DEVICE_VSOCK_VERSION: 0.3.0
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
+      - name: Install QEMU and virtiofsd
+        # virtiofsd serves the virtiofs test's share (in /usr/libexec, not on the PATH).
+        run: |
+          if ! sudo apt-get install -y --no-install-recommends qemu-system-x86 virtiofsd; then
+            sudo timeout --kill-after=10s 90s apt-get update
+            sudo apt-get install -y --no-install-recommends qemu-system-x86 virtiofsd
+          fi
+          /usr/libexec/virtiofsd --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: linux-x86_64-stable
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Enable KVM
+        # GitHub-hosted x64 Linux runners support KVM, but the runner user
+        # cannot open /dev/kvm by default.
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Restore vhost-device-vsock
+        id: vhost-device-vsock
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/vhost-device-vsock
+          key: vhost-device-vsock-${{ env.VHOST_DEVICE_VSOCK_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install vhost-device-vsock
+        # The VM scripts' vsock device; it has no release binaries.
+        if: steps.vhost-device-vsock.outputs.cache-hit != 'true'
+        run: |
+          env -u RUSTFLAGS cargo install --locked --root ~/vhost-device-vsock \
+            vhost-device-vsock --version "$VHOST_DEVICE_VSOCK_VERSION"
+      - name: Put vhost-device-vsock on the PATH
+        run: echo "$HOME/vhost-device-vsock/bin" >> "$GITHUB_PATH"
+      - name: Run static and dynamic Linux programs in a QEMU VM with stacked runners on 2 CPUs with RAM above 4 GiB (KVM)
+        run: |
+          VM_MEM=6G VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh
+      - name: Run threaded Linux programs in a QEMU VM with stacked runners on 4 CPUs, release (KVM)
+        run: |
+          VM_CPUS=4 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp -t sched -t fork -t pthread
+      - name: Save vhost-device-vsock
+        if: github.event_name != 'merge_group' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/vhost-device-vsock
+          key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
+
+  test_vmm_optee_and_shim:
+    name: Build and Test OP-TEE and containerd shim on VMMs (KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RUSTFLAGS: -Dwarnings
       VHOST_DEVICE_VSOCK_VERSION: 0.3.0
@@ -162,16 +226,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Rust
         run: |
-          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
+          rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
       - name: Set up Nextest
         uses: taiki-e/install-action@ba47c86ac325773530516bb756137ac718732518 # v2.86.5
         with:
           tool: nextest@${{ env.NEXTEST_VERSION }}
-      - name: Install QEMU and virtiofsd
-        # virtiofsd serves the virtiofs test's share (in /usr/libexec, not on the PATH).
+      - name: Install QEMU, virtiofsd and shim test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 virtiofsd
+          packages=(qemu-system-x86 virtiofsd)
+          command -v newuidmap >/dev/null || packages+=(uidmap)
+          if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
+            sudo timeout --kill-after=10s 90s apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
           /usr/libexec/virtiofsd --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -207,15 +274,25 @@ jobs:
           echo "$CLOUD_HYPERVISOR_SHA256  $HOME/cloud-hypervisor/cloud-hypervisor" | sha256sum -c -
           chmod +x ~/cloud-hypervisor/cloud-hypervisor
           echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
+      - name: Restore passt
+        id: passt
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/passt/passt
+            ~/passt/passt.avx2
+          key: passt-${{ env.PASST_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
       - name: Install passt
         # Cloud Hypervisor's network device.
+        if: steps.passt.outputs.cache-hit != 'true'
         run: |
           git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$PASST_VERSION" \
             https://passt.top/passt ~/passt
           test "$(git -C ~/passt rev-parse HEAD)" = "$PASST_COMMIT"
           # passt runs passt.avx2 where it can.
           make -C ~/passt passt passt.avx2
-          echo "$HOME/passt" >> "$GITHUB_PATH"
+      - name: Put passt on the PATH
+        run: echo "$HOME/passt" >> "$GITHUB_PATH"
       - name: Run OP-TEE TAs in a QEMU VM (KVM)
         # Also builds the runner.
         run: |
@@ -231,14 +308,6 @@ jobs:
         run: |
           QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_optee_on_vm_userland.sh -u -t concurrent-sessions -t ta-death -t hello-ta
-      - name: Run static and dynamic Linux programs in a QEMU VM with stacked runners on 2 CPUs with RAM above 4 GiB (KVM)
-        run: |
-          VM_MEM=6G VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh
-      - name: Run threaded Linux programs in a QEMU VM with stacked runners on 4 CPUs, release (KVM)
-        run: |
-          VM_CPUS=4 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
-            ./dev_tools/run_linux_on_vm_userland.sh -r -t smp -t sched -t fork -t pthread
       - name: Allow unprivileged user namespaces
         # For the containerd shim's privileged tests; Ubuntu's AppArmor restricts them.
         run: |
@@ -261,6 +330,62 @@ jobs:
         run: |
           VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_optee_on_vm_userland.sh -u -t concurrent-sessions -t ta-death -t hello-ta
+      - name: Save vhost-device-vsock
+        if: github.event_name != 'merge_group' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/vhost-device-vsock
+          key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
+      - name: Save passt
+        if: github.event_name != 'merge_group' && steps.passt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/passt/passt
+            ~/passt/passt.avx2
+          key: ${{ steps.passt.outputs.cache-primary-key }}
+
+  test_vmm_cloud_hypervisor:
+    name: Build and Test on Cloud Hypervisor (KVM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -Dwarnings
+      CLOUD_HYPERVISOR_VERSION: v54.1
+      CLOUD_HYPERVISOR_SHA256: f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$(awk -F'"' '/channel/{print $2}' rust-toolchain.toml)" --profile minimal --no-self-update --target x86_64-unknown-linux-gnu,x86_64-unknown-none
+      - name: Install virtiofsd
+        run: |
+          if ! sudo apt-get install -y --no-install-recommends virtiofsd; then
+            sudo timeout --kill-after=10s 90s apt-get update
+            sudo apt-get install -y --no-install-recommends virtiofsd
+          fi
+          /usr/libexec/virtiofsd --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: linux-x86_64-stable
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Enable KVM
+        # GitHub-hosted x64 Linux runners support KVM, but the runner user
+        # cannot open /dev/kvm by default.
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Install Cloud Hypervisor
+        run: |
+          mkdir -p ~/cloud-hypervisor
+          curl -fsSL --retry 3 -o ~/cloud-hypervisor/cloud-hypervisor \
+            "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/$CLOUD_HYPERVISOR_VERSION/cloud-hypervisor-static"
+          echo "$CLOUD_HYPERVISOR_SHA256  $HOME/cloud-hypervisor/cloud-hypervisor" | sha256sum -c -
+          chmod +x ~/cloud-hypervisor/cloud-hypervisor
+          echo "$HOME/cloud-hypervisor" >> "$GITHUB_PATH"
       - name: Run Linux programs, with the userland runner's C tests, and OP-TEE TAs in a Cloud Hypervisor VM with stacked runners on 2 CPUs
         # TIMEOUT: the hosted test's one boot takes some 70s.
         run: |
@@ -279,12 +404,6 @@ jobs:
         run: |
           VMM=cloud-hypervisor VM_CPUS=4 CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_linux_on_vm_userland.sh -r -t smp
-      - name: Save vhost-device-vsock
-        if: github.event_name != 'merge_group' && steps.vhost-device-vsock.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/vhost-device-vsock
-          key: ${{ steps.vhost-device-vsock.outputs.cache-primary-key }}
 
   build_and_test_riscv64:
     name: Build and Test (RV64 Linux, QEMU user mode)
