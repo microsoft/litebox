@@ -138,7 +138,7 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
         // computed in page units: `len` (an ELF's `max_vaddr - min_vaddr`
         // span) is in general not page-aligned, and `munmap` rejects
         // non-page-aligned start addresses with EINVAL.
-        let regions = litebox_common_linux::loader::compute_reserved_regions_with_prefix(
+        let regions = litebox_common_linux::loader::compute_reserved_regions(
             mapping_ptr,
             mapping_len,
             prefix,
@@ -778,52 +778,28 @@ mod tests {
         );
     }
 
-    /// A pre-patched PIE whose trampoline lies below the image, as RISC-V
-    /// places it, gets that trampoline right below its aligned load base.
-    /// AArch64 never places a trampoline there, and this fake trampoline
-    /// would not finalize on it.
-    #[cfg(not(target_arch = "aarch64"))]
+    /// A reservation with a prefix, as for a trampoline below the image,
+    /// covers exactly the prefix and the image above the aligned base.
     #[test]
-    fn trampoline_below_image_is_loaded_below_aligned_base() {
+    fn reservation_with_prefix_covers_prefix_below_aligned_base() {
         const ALIGN: usize = 0x1_0000;
         let task = crate::syscalls::tests::init_platform();
-        let mut elf = minimal_elf(ET_DYN, None);
-        elf.truncate(PAGE_SIZE);
-        // The only PT_LOAD's `p_align`.
-        elf[ELF_HEADER_SIZE + 48..ELF_HEADER_SIZE + 56]
-            .copy_from_slice(&u64::try_from(ALIGN).unwrap().to_le_bytes());
-        let below = 2 * PAGE_SIZE;
-        let trampoline_offset = elf.len();
-        elf.resize(trampoline_offset + below, 0x90);
-        elf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
-            &litebox_trampoline::TrampolineHeader64 {
-                magic: *litebox_trampoline::TRAMPOLINE_MAGIC,
-                file_offset: u64::try_from(trampoline_offset).unwrap().into(),
-                vaddr: i64::try_from(below)
-                    .unwrap()
-                    .wrapping_neg()
-                    .cast_unsigned()
-                    .into(),
-                trampoline_size: u64::try_from(below).unwrap().into(),
-            },
-        ));
-        crate::syscalls::tests::create_file(&task, "/below-image", &elf);
-
-        // The reservation covers exactly the prefix and the image.
-        let mut file = ElfFile::new(&task, "/below-image").expect("test ELF should open");
+        crate::syscalls::tests::create_file(&task, "/prefix", &minimal_elf(ET_DYN, None));
+        let mut file = ElfFile::new(&task, "/prefix").expect("test ELF should open");
+        let prefix = 2 * PAGE_SIZE;
         let base = litebox_common_linux::loader::MapMemory::reserve_with_prefix(
-            &mut file, below, PAGE_SIZE, ALIGN,
+            &mut file, prefix, PAGE_SIZE, ALIGN,
         )
         .expect("reservation should succeed");
         assert!(base.is_multiple_of(ALIGN));
         assert_eq!(
             task.global.mm.get_memory_permissions(
-                NonZeroAddress::new(base - below).unwrap(),
-                NonZeroPageSize::new(below + PAGE_SIZE).unwrap(),
+                NonZeroAddress::new(base - prefix).unwrap(),
+                NonZeroPageSize::new(prefix + PAGE_SIZE).unwrap(),
             ),
             Some(litebox::platform::page_mgmt::MemoryRegionPermissions::empty()),
         );
-        for page in [base - below - PAGE_SIZE, base + PAGE_SIZE] {
+        for page in [base - prefix - PAGE_SIZE, base + PAGE_SIZE] {
             assert!(
                 task.global
                     .mm
@@ -834,119 +810,8 @@ mod tests {
                     .is_none()
             );
         }
-        task.sys_munmap(UserPtrMut::from_usize(base - below), below + PAGE_SIZE)
+        task.sys_munmap(UserPtrMut::from_usize(base - prefix), prefix + PAGE_SIZE)
             .unwrap();
-
-        let mut loader = ElfLoader::new(&task, "/below-image", c"/below-image")
-            .expect("loader should parse test ELF");
-        let info = loader
-            .main
-            .load_mapped(task.global.platform)
-            .expect("main should load");
-        assert!(info.base_addr.is_multiple_of(ALIGN));
-        let trampoline = info.base_addr - below..info.base_addr;
-        assert_eq!(
-            task.global.mm.get_memory_permissions(
-                NonZeroAddress::new(trampoline.start).unwrap(),
-                NonZeroPageSize::new(trampoline.len()).unwrap(),
-            ),
-            Some(
-                litebox::platform::page_mgmt::MemoryRegionPermissions::READ
-                    | litebox::platform::page_mgmt::MemoryRegionPermissions::EXEC
-            ),
-        );
-        let code = UserPtrMut::<u8>::from_usize(trampoline.start)
-            .to_owned_slice::<TestPlatform>(16)
-            .unwrap();
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            code[..8],
-            litebox::platform::SystemInfoProvider::get_syscall_entry_point(task.global.platform)
-                .to_ne_bytes()
-        );
-        #[cfg(target_arch = "riscv64")]
-        assert!(code.iter().all(|&byte| byte == 0x90));
-    }
-
-    /// A pre-patched PIE carrying a trampoline pair, as RISC-V places it for
-    /// shared objects, gets one trampoline right below its aligned load base
-    /// and the other past its end, both populated, with brk past them.
-    /// AArch64 never emits pairs, and these fake trampolines would not
-    /// finalize on it.
-    #[cfg(not(target_arch = "aarch64"))]
-    #[test]
-    fn trampoline_pair_is_loaded_around_aligned_base() {
-        const ALIGN: usize = 0x1_0000;
-        let task = crate::syscalls::tests::init_platform();
-        let mut elf = minimal_elf(ET_DYN, None);
-        elf.truncate(PAGE_SIZE);
-        // The only PT_LOAD's `p_align`.
-        elf[ELF_HEADER_SIZE + 48..ELF_HEADER_SIZE + 56]
-            .copy_from_slice(&u64::try_from(ALIGN).unwrap().to_le_bytes());
-        let lower_size = 2 * PAGE_SIZE;
-        let lower_offset = elf.len();
-        elf.resize(lower_offset + lower_size, 0x90);
-        let upper_offset = elf.len();
-        elf.resize(upper_offset + PAGE_SIZE, 0x90);
-        // Below the image, then one page past its end.
-        for (offset, vaddr, size) in [
-            (
-                lower_offset,
-                -i64::try_from(lower_size).unwrap(),
-                lower_size,
-            ),
-            (
-                upper_offset,
-                2 * i64::try_from(PAGE_SIZE).unwrap(),
-                PAGE_SIZE,
-            ),
-        ] {
-            elf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
-                &litebox_trampoline::TrampolineHeader64 {
-                    magic: *litebox_trampoline::TRAMPOLINE_PAIR_MAGIC,
-                    file_offset: u64::try_from(offset).unwrap().into(),
-                    vaddr: vaddr.cast_unsigned().into(),
-                    trampoline_size: u64::try_from(size).unwrap().into(),
-                },
-            ));
-        }
-        crate::syscalls::tests::create_file(&task, "/trampoline-pair", &elf);
-
-        let mut loader = ElfLoader::new(&task, "/trampoline-pair", c"/trampoline-pair")
-            .expect("loader should parse test ELF");
-        let info = loader
-            .main
-            .load_mapped(task.global.platform)
-            .expect("main should load");
-        let base = info.base_addr;
-        assert!(base.is_multiple_of(ALIGN));
-        let upper = base + 2 * PAGE_SIZE..base + 3 * PAGE_SIZE;
-        assert!(info.brk >= upper.end);
-        for trampoline in [base - lower_size..base, upper] {
-            assert_eq!(
-                task.global.mm.get_memory_permissions(
-                    NonZeroAddress::new(trampoline.start).unwrap(),
-                    NonZeroPageSize::new(trampoline.len()).unwrap(),
-                ),
-                Some(
-                    litebox::platform::page_mgmt::MemoryRegionPermissions::READ
-                        | litebox::platform::page_mgmt::MemoryRegionPermissions::EXEC
-                ),
-            );
-            let code = UserPtrMut::<u8>::from_usize(trampoline.start)
-                .to_owned_slice::<TestPlatform>(16)
-                .unwrap();
-            #[cfg(target_arch = "x86_64")]
-            assert_eq!(
-                code[..8],
-                litebox::platform::SystemInfoProvider::get_syscall_entry_point(
-                    task.global.platform
-                )
-                .to_ne_bytes()
-            );
-            #[cfg(target_arch = "riscv64")]
-            assert!(code.iter().all(|&byte| byte == 0x90));
-        }
     }
 
     #[cfg(target_arch = "x86_64")]

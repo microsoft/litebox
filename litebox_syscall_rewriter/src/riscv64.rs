@@ -28,7 +28,7 @@
 //!    describes, from the start of each FDE to its end.
 //! 3. Then, still without mapping symbols, the code that control flow reaches
 //!    from addresses certain to hold code:
-//!    - the entry point and `.dynsym` functions;
+//!    - the entry point and the functions in `.symtab` and `.dynsym`;
 //!    - in an `ET_EXEC` file, the words of its init, fini and preinit array
 //!      sections, which load at their link addresses;
 //!    - the targets of direct jumps and branches, and of `auipc` and `jalr`

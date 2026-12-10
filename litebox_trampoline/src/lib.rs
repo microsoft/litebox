@@ -57,7 +57,7 @@ pub struct TrampolineHeader64 {
     pub trampoline_size: U64<LittleEndian>,
 }
 
-/// Footer size for the supported x86-64 and AArch64 images.
+/// Size of one footer header; a two-trampoline footer has two.
 pub const TRAMPOLINE_HEADER_SIZE: usize = size_of::<TrampolineHeader64>();
 
 /// The magic bytes of both headers of a two-trampoline footer.

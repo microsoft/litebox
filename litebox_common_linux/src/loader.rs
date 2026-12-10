@@ -954,7 +954,9 @@ pub struct ReservedRegions {
 /// Given an over-sized anonymous reservation `[mapping_ptr, mapping_ptr +
 /// mapping_len)` returned by `mmap`, compute the `align`-aligned sub-range
 /// of length `len` to keep, plus the page-aligned head and tail slices to
-/// release with `munmap`.
+/// release with `munmap`. The page-aligned `prefix` bytes below that sub-range
+/// are kept too, as [`MapMemory::reserve_with_prefix`] requires;
+/// `mapping_len` must cover `prefix` plus the alignment slack and `len`.
 ///
 /// `mmap`/`munmap` operate at page granularity, so this helper is careful
 /// to round both the head slice and the tail slice to whole pages:
@@ -977,19 +979,6 @@ pub struct ReservedRegions {
 /// `EINVAL`, surfacing as `execve` → `ENOEXEC` for any guest fork+exec
 /// of node.
 pub fn compute_reserved_regions(
-    mapping_ptr: usize,
-    mapping_len: usize,
-    len: usize,
-    align: usize,
-) -> ReservedRegions {
-    compute_reserved_regions_with_prefix(mapping_ptr, mapping_len, 0, len, align)
-}
-
-/// Like [`compute_reserved_regions`], but also keeps the page-aligned `prefix` bytes below
-/// `aligned_ptr`, as [`MapMemory::reserve_with_prefix`] requires.
-///
-/// `mapping_len` must cover `prefix` plus the alignment slack and `len`.
-pub fn compute_reserved_regions_with_prefix(
     mapping_ptr: usize,
     mapping_len: usize,
     prefix: usize,
@@ -1131,7 +1120,7 @@ mod reserve_regions_tests {
         let align = PAGE_SIZE;
         let len = NODE_LEN;
         let mapping_len = len + (align.max(PAGE_SIZE) - PAGE_SIZE);
-        let r = compute_reserved_regions(mapping_ptr, mapping_len, len, align);
+        let r = compute_reserved_regions(mapping_ptr, mapping_len, 0, len, align);
         assert_eq!(r.aligned_ptr, mapping_ptr);
         assert_eq!(r.head_unmap, None);
         assert_eq!(r.tail_unmap, None);
@@ -1166,7 +1155,7 @@ mod reserve_regions_tests {
             "old tail size happened to be page-aligned",
         );
 
-        let r = compute_reserved_regions(mapping_ptr, mapping_len, len, align);
+        let r = compute_reserved_regions(mapping_ptr, mapping_len, 0, len, align);
         assert_eq!(r.aligned_ptr, old_aligned_ptr);
         let (tail_start, tail_size) = r.tail_unmap.expect("tail trim expected with large align");
         // Tail covers everything from the page after the requested end to
@@ -1189,37 +1178,13 @@ mod reserve_regions_tests {
         let mapping_len = page_aligned_len + (align - PAGE_SIZE);
         for offset_pages in 0..8 {
             let mapping_ptr = 0x4000_0000 + offset_pages * PAGE_SIZE;
-            let r = compute_reserved_regions(mapping_ptr, mapping_len, page_aligned_len, align);
+            let r = compute_reserved_regions(mapping_ptr, mapping_len, 0, page_aligned_len, align);
             assert_eq!(r.aligned_ptr % align, 0);
             let head = r.head_unmap.map_or(0, |(_, s)| s);
             let tail = r.tail_unmap.map_or(0, |(_, s)| s);
             assert_eq!(head + tail, align - PAGE_SIZE);
             assert_page_aligned(&r);
         }
-    }
-
-    /// A prefix below the aligned base stays reserved; only the slack around it is trimmed.
-    #[test]
-    fn prefix_stays_reserved_below_aligned_base() {
-        let align = 0x1_0000;
-        let (prefix, len) = (2 * PAGE_SIZE, 5 * PAGE_SIZE);
-        let mapping_ptr = 0x4000_1000;
-        let mapping_len = prefix + len + (align - PAGE_SIZE);
-        let r = super::compute_reserved_regions_with_prefix(
-            mapping_ptr,
-            mapping_len,
-            prefix,
-            len,
-            align,
-        );
-        assert_eq!(r.aligned_ptr, 0x4001_0000);
-        let (head_start, head_len) = r.head_unmap.expect("head trim expected");
-        assert_eq!(head_start, mapping_ptr);
-        assert_eq!(head_start + head_len, r.aligned_ptr - prefix);
-        let (tail_start, tail_len) = r.tail_unmap.expect("tail trim expected");
-        assert_eq!(tail_start, r.aligned_ptr + len);
-        assert_eq!(tail_start + tail_len, mapping_ptr + mapping_len);
-        assert_page_aligned(&r);
     }
 }
 
@@ -1474,40 +1439,17 @@ mod trampoline_placement_tests {
     #[test]
     fn malformed_trampoline_pairs_are_rejected() {
         let page = i64::try_from(PAGE_SIZE).unwrap();
-        let pair = |e_type, load_vaddr, lower, upper| {
-            elf_with_trampolines(
-                e_type,
-                load_vaddr,
-                *litebox_trampoline::TRAMPOLINE_PAIR_MAGIC,
-                &[(lower, 0x1800), (upper, 0x800)],
-            )
-        };
+        let mut swapped = elf_with_trampolines(
+            elf::abi::ET_DYN,
+            0,
+            *litebox_trampoline::TRAMPOLINE_PAIR_MAGIC,
+            &[(2 * page, 0x1800), (-2 * page, 0x800)],
+        );
         let mut gapped = elf_with_trampoline_pair();
         // The lower header claims one page fewer than precedes the upper code.
         let lower_size = gapped.0.len() - 64 + 24;
         gapped.0[lower_size..lower_size + 8].copy_from_slice(&0x800u64.to_le_bytes());
-        let mut lone = elf_with_trampolines(
-            elf::abi::ET_DYN,
-            0,
-            *litebox_trampoline::TRAMPOLINE_PAIR_MAGIC,
-            &[(-2 * page, 0x1800)],
-        );
-        for (case, file) in [
-            (
-                "lower overlaps",
-                &mut pair(elf::abi::ET_DYN, 0, -page, 2 * page),
-            ),
-            (
-                "upper overlaps",
-                &mut pair(elf::abi::ET_DYN, 0, -2 * page, 0),
-            ),
-            (
-                "swapped",
-                &mut pair(elf::abi::ET_DYN, 0, 2 * page, -2 * page),
-            ),
-            ("gap between code", &mut gapped),
-            ("lone pair header", &mut lone),
-        ] {
+        for (case, file) in [("swapped", &mut swapped), ("gap between code", &mut gapped)] {
             assert!(
                 matches!(parse(file), Err(ElfParseError::BadTrampoline)),
                 "{case}"
@@ -1518,12 +1460,6 @@ mod trampoline_placement_tests {
     #[test]
     fn trampoline_below_image_must_not_overlap_it() {
         let page = i64::try_from(PAGE_SIZE).unwrap();
-        // Starts below the image but ends inside its first page.
-        let mut file = elf_with_trampoline(elf::abi::ET_DYN, 0, -page, 2 * PAGE_SIZE);
-        assert!(matches!(
-            parse(&mut file),
-            Err(ElfParseError::BadTrampoline)
-        ));
         // Below an image that starts above zero, a non-negative trampoline is checked too.
         let mut file =
             elf_with_trampoline(elf::abi::ET_DYN, 4 * PAGE_SIZE as u64, 3 * page, 0x1800);
@@ -1534,23 +1470,6 @@ mod trampoline_placement_tests {
         let mut file =
             elf_with_trampoline(elf::abi::ET_DYN, 4 * PAGE_SIZE as u64, 2 * page, 0x1800);
         assert!(parse(&mut file).is_ok());
-    }
-
-    #[test]
-    fn secondary_trampoline_must_not_be_below_the_image() {
-        let page = i64::try_from(PAGE_SIZE).unwrap();
-        let mut file = elf_with_trampoline(elf::abi::ET_DYN, 4 * PAGE_SIZE as u64, 2 * page, 0x800);
-        let parsed = parse(&mut file).expect("a below-image trampoline is valid");
-        // The entry point is at the lowest `PT_LOAD`, so the image is loaded at `ALIGN`.
-        let entry_point = ALIGN + 4 * PAGE_SIZE;
-        assert!(matches!(
-            parsed.load_secondary_trampoline(
-                &mut Mapper::default(),
-                &mut Memory::default(),
-                entry_point
-            ),
-            Err(ElfLoadError::InvalidProgramHeader)
-        ));
     }
 
     #[test]

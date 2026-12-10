@@ -88,6 +88,7 @@ impl<Platform: crate::OpteeShimPlatform> litebox_common_linux::loader::MapMemory
         let regions = litebox_common_linux::loader::compute_reserved_regions(
             mapping_ptr,
             mapping_len,
+            0,
             len,
             align,
         );
