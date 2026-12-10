@@ -17,6 +17,12 @@ spin = { version = "0.10.0", default-features = false, features = [
 arrayvec = { version = "0.7.6", default-features = false }
 hashbrown = "0.15.2"
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+sha2 = { version = "0.10", default-features = false }
+zeroize = { version = "1.8", default-features = false }
+
+# The SIMD backend fails to compile (LLVM error) for soft-float kernel targets.
+[target.'cfg(target_os = "none")'.dependencies]
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
