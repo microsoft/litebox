@@ -231,6 +231,11 @@ jobs:
         run: |
           QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
             ./dev_tools/run_optee_on_vm_userland.sh -u -t concurrent-sessions -t ta-death -t hello-ta
+      - name: Run unmodified OP-TEE TAs as dynamic TAs, as from LVBS's VTL0, in a QEMU VM with stacked runners on 2 CPUs (KVM)
+        # The userland runner verifies them, unsigned allowed (`allow-unsigned-dynamic-ta`).
+        run: |
+          VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \
+            ./dev_tools/run_optee_on_vm_userland.sh -u -d
       - name: Run static and dynamic Linux programs in a QEMU VM with stacked runners on 2 CPUs with RAM above 4 GiB (KVM)
         run: |
           VM_MEM=6G VM_CPUS=2 QEMU_ACCEL=kvm CARGO_BUILD="$PWD/.github/tools/github_actions_run_cargo build" \

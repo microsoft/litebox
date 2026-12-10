@@ -22,5 +22,19 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 # has no such feature: `.cargo/config.toml` sets `--cfg aes_force_soft`.
 sha2 = { version = "0.10.9", default-features = false, features = ["force-soft"] }
 
+[features]
+# The TA image is a dynamic TA from an untrusted source (e.g., LVBS's VTL0),
+# verified against the TA signing certificate (DER) that the
+# `LITEBOX_TA_VERIFY_CERT` environment variable names at build time, rather
+# than trusted as built in.
+dynamic-tas = []
+# With `dynamic-tas`, also accepts raw ELF TAs, unsigned (for tests).
+allow-unsigned-dynamic-ta = [
+  "dynamic-tas",
+  "litebox_shim_optee/allow-unsigned-dynamic-ta",
+]
+# Production IDKS endorsements (see `litebox_shim_optee`).
+idks-production = ["litebox_shim_optee/idks-production"]
+
 [lints]
 workspace = true

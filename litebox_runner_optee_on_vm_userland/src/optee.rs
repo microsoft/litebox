@@ -4,6 +4,10 @@
 //! Serves entry requests for the process's one TA instance, in the message
 //! format of [`litebox_common_optee::envelope`].
 //!
+//! The TA image is built in, trusted, or, with the `dynamic-tas` feature, a
+//! dynamic TA from an untrusted source, verified against the TA signing
+//! certificate ([`TA_SIGNING_CERT`]) as it loads.
+//!
 //! Lockdown: after the broker connects, no new association; once the TA's
 //! code is mapped, or the first open fails before that, and before the TA
 //! first runs, only [`SERVING_CALLS`] and no new executable memory. The TA's
@@ -106,6 +110,8 @@ struct Runner {
     shim: OpteeShim<Platform>,
     session_manager: &'static SessionManager<Platform>,
     ldelf: &'static [u8],
+    /// The TA image, with `dynamic-tas`: verified as it loads.
+    ta: &'static [u8],
     ta_uuid: TeeUuid,
     window: MessageWindow,
     /// One instance per process: the kernel starts a process for each. Set
@@ -133,6 +139,11 @@ const SERVING_CALLS: CallSet = CallSet::EMPTY
 /// The session manager tells instances apart by page-table ID; with one
 /// instance per process, any constant works.
 const INSTANCE_ID: usize = 1;
+
+/// The TA signing certificate (DER) that verifies dynamic TAs, from the build
+/// (see `build.rs`); empty without one.
+#[cfg(feature = "dynamic-tas")]
+const TA_SIGNING_CERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ta-signing-cert.der"));
 
 pub fn serve(info: &StartupInfo) -> ! {
     let platform: &'static Platform = Box::leak(Box::new(VmUserland::new(info)));
@@ -163,6 +174,10 @@ pub fn serve(info: &StartupInfo) -> ! {
     // The receiver's, made before the shim takes the LiteBox.
     let dispatch = builder.litebox().broker_notification_dispatcher();
     let dispatch_failure = builder.litebox().broker_failure_dispatcher();
+    #[cfg(feature = "dynamic-tas")]
+    {
+        builder = builder.with_ta_signing_cert(TA_SIGNING_CERT);
+    }
     let shim = builder.build();
 
     // Safety: mapped read-only for the process's lifetime; nothing writes
@@ -174,16 +189,19 @@ pub fn serve(info: &StartupInfo) -> ! {
     );
     let ta_uuid =
         TeeUuid::read_from_bytes(&info.identity[..size_of::<TeeUuid>()]).expect("16-byte UUID");
-    // TA images come from the trusted payload; signatures are not verified.
+    // Built in, the TA image comes from the trusted payload, its signature not
+    // verified; dynamic, it is verified as it loads.
     assert!(
-        litebox_common_optee::parse_ta_head(ta).is_some_and(|head| head.uuid == ta_uuid)
-            && shim.store_embedded_ta_bin(ta),
+        cfg!(feature = "dynamic-tas")
+            || (litebox_common_optee::parse_ta_head(ta).is_some_and(|head| head.uuid == ta_uuid)
+                && shim.store_embedded_ta_bin(ta)),
         "the TA image does not match the process's TA UUID"
     );
     let mut runner = Runner {
         shim,
         session_manager,
         ldelf,
+        ta,
         ta_uuid,
         // Safety: mapped for the process's lifetime; only `Runner` uses it.
         window: unsafe { MessageWindow::new(info.message_window) },
@@ -612,7 +630,11 @@ impl Runner {
     fn load(&mut self) -> Result<Box<LoadedProgram<Platform>>, TeeResult> {
         let program = Box::new(
             self.shim
-                .load_ldelf(self.ldelf, self.ta_uuid, None)
+                .load_ldelf(
+                    self.ldelf,
+                    self.ta_uuid,
+                    cfg!(feature = "dynamic-tas").then(|| self.ta.to_vec()),
+                )
                 .map_err(|e| {
                     litebox_util_log::error!(error:? = e; "failed to load ldelf");
                     TeeResult::GenericError

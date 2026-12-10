@@ -19,11 +19,13 @@
 # input, so must the line fed to it (but under Cloud Hypervisor, whose file
 # console takes no input).
 #
-# Usage: dev_tools/run_optee_on_vm_userland.sh [-t <test>]... [-u] [-r] [-v]
+# Usage: dev_tools/run_optee_on_vm_userland.sh [-t <test>]... [-u] [-d] [-r] [-v]
 #   -t   test to run, e.g. ta-death or hello-ta; append @default to a TA to
 #        omit its cmds.json (repeatable; default: every scenario, plus
 #        hello-ta@default for the default-commands path)
 #   -u   use unmodified ldelf and TAs; the kernel reflects their syscalls
+#   -d   load the TAs as dynamic TAs, as from LVBS's VTL0, unsigned (the
+#        userland runner's allow-unsigned-dynamic-ta feature)
 #   -r   build and run the release kernel
 #   -v   print the full guest log and console output for passing runs too
 #
@@ -56,12 +58,14 @@ source "$SCRIPT_DIR/vm_test_lib.sh"
 tas=()
 profile=debug
 cargo_flags=()
+userland_flags=()
 verbose=0
 rewrite=1
-while getopts "t:urvh" opt; do
+while getopts "t:udrvh" opt; do
     case $opt in
         t) tas+=("$OPTARG") ;;
         u) rewrite=0 ;;
+        d) userland_flags+=(--features allow-unsigned-dynamic-ta) ;;
         r) profile=release; cargo_flags+=(--release) ;;
         v) verbose=1 ;;
         *) awk 'NR >= 6 { if (!/^#/) exit; print }' "$0"; exit 2 ;;
@@ -79,7 +83,7 @@ echo "[*] building litebox_runner_vm_kernel and litebox_runner_optee_on_vm_userl
 (cd "$KERNEL_DIR" && $CARGO_BUILD "${cargo_flags[@]}" --features optee)
 # RUSTFLAGS would replace the codegen flags in its .cargo/config.toml.
 # shellcheck disable=SC2086
-(cd "$USERLAND_DIR" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}")
+(cd "$USERLAND_DIR" && env -u RUSTFLAGS $CARGO_BUILD "${cargo_flags[@]}" "${userland_flags[@]}")
 built=("$KERNEL" "$USERLAND")
 if [[ $rewrite -eq 1 ]]; then
     # shellcheck disable=SC2086
