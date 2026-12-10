@@ -86,7 +86,7 @@ pub(super) const PUBLISHED_EVENT_TOKEN_FLAG: u64 = 1 << 62;
 /// token lets event handling recognize these stale events and ignore them.
 pub(super) const LISTENER_EVENT_TOKEN_FLAG: u64 = 1 << 61;
 
-/// Most clients that one accept or one event of an idle host socket resets.
+/// Most clients that one accept or one event of an idle host socket resets or finds reset.
 const MAX_RESETS_AT_ONCE: usize = 64;
 
 /// How many times a host-addressed bind at port 0 retries with a new port that the host chooses.
@@ -642,6 +642,9 @@ struct TcpListener {
     /// A host-addressed listener's port. Each in-memory connection takes a share of it when it is
     /// queued.
     port: Option<ListenerPort>,
+    /// The last accept took a queued connection, so the next one takes a host client first if one
+    /// waits.
+    host_next: bool,
 }
 
 /// A host-addressed listener's [`HostPortReservation`], with the `SO_REUSEADDR` the listener last
@@ -3294,6 +3297,7 @@ impl SocketEntry<'_> {
                     backlog,
                     queue: VecDeque::new(),
                     port: None,
+                    host_next: false,
                 },
             );
         }
@@ -3367,6 +3371,7 @@ impl SocketEntry<'_> {
                     port: Arc::clone(&port_share.port),
                     reuse_address: port_share.reuse_address,
                 }),
+                host_next: false,
             },
         );
         drop(topology);
@@ -3380,8 +3385,11 @@ impl SocketEntry<'_> {
         Ok(SocketOutcome::Completed(local_address))
     }
 
-    /// Accepts the first queued connection into `accepted`, a new closed
-    /// socket.
+    /// Accepts a waiting connection into `accepted`, a new closed socket: the first queued
+    /// connection, or a host client.
+    ///
+    /// When both wait, accepts alternate between them, so neither starves the other. If a host
+    /// client cannot be taken on its turn, the accept takes the queued connection instead.
     ///
     /// No other thread can reach `accepted` before it is registered, so
     /// holding its `state` along with the listener's cannot deadlock.
@@ -3395,19 +3403,41 @@ impl SocketEntry<'_> {
         let options = self.tcp_state()?.options;
         let mut state = lock(&accepted.state);
         let mut topology = self.topology();
-        let listener = topology
-            .tcp
-            .listeners
-            .get(&self.id())
-            .ok_or(BrokerError::Internal)?;
-        let Some(connector_process_key) = listener
-            .queue
-            .front()
-            .map(|connection| connection.connector_process_key)
-        else {
-            publish_listener_queue(listener);
+        let mut resets = 0;
+        let connector_process_key = loop {
+            let listener = topology
+                .tcp
+                .listeners
+                .get_mut(&self.id())
+                .ok_or(BrokerError::Internal)?;
+            let queued = listener
+                .queue
+                .front()
+                .map(|connection| connection.connector_process_key);
+            // READ of the listener's own readiness means a host client waits.
+            let host_turn = listener.host_next && self.own().contains(ReadinessFlags::READ);
+            if let Some(connector_process_key) = queued
+                && !host_turn
+            {
+                break connector_process_key;
+            }
+            listener.host_next = false;
+            if queued.is_none() {
+                publish_listener_queue(listener);
+            }
             drop(topology);
-            return self.accept_host_connection(accepted, &mut state, options);
+            // With `host_next` cleared, the next pass takes a queued connection. If the queue
+            // empties meanwhile, it tries the host again, so the accept reports the host's outcome.
+            match self.accept_host_connection(
+                accepted,
+                &mut state,
+                options,
+                queued.is_some(),
+                &mut resets,
+            ) {
+                Err(BrokerError::WouldBlock) if queued.is_some() => topology = self.topology(),
+                result => return result,
+            }
         };
         let core = self.core();
         core.register(accepted)?;
@@ -3432,6 +3462,7 @@ impl SocketEntry<'_> {
             port_share,
             ..
         } = listener.queue.pop_front().ok_or(BrokerError::Internal)?;
+        listener.host_next = true;
         publish_listener_queue(listener);
         if let Some(link) = topology.tcp.links.get_mut(&connector_socket_id) {
             link.peer = TcpLinkPeer::Accepted(Arc::clone(&accepted.inbox));
@@ -3478,11 +3509,19 @@ impl SocketEntry<'_> {
 
     /// Accepts a host connection from a published, mirrored or host-addressed listener into
     /// `accepted`. The new socket is charged to the listener's process.
+    ///
+    /// If `queued`, the caller can take a queued connection instead, so any failure to take a host
+    /// client returns `WouldBlock`. That includes a failed charge: a queued connection already
+    /// counts against the quotas and may still fit.
+    ///
+    /// `resets` counts the host clients the accept has reset or found reset, across its attempts.
     fn accept_host_connection(
         &mut self,
         accepted: &Arc<UserlandSocket>,
         state: &mut SocketState,
         options: TcpOptions,
+        queued: bool,
+        resets: &mut usize,
     ) -> BrokerResult<SocketOutcome<AcceptedEndpoints>> {
         let TcpDescriptor::Listener(listener) = &self.tcp_state()?.descriptor else {
             return Err(BrokerError::WouldBlock);
@@ -3507,24 +3546,31 @@ impl SocketEntry<'_> {
                 Ok(options.reuse_address)
             }
         };
-        core.charge_socket(process_key)?;
-        // Resets a client without showing it to the guest, and returns whether the accept may go
-        // on to the next client. An accept that stops early announces READ again for the clients
-        // it left.
-        let mut refused = 0;
-        let mut refuse = |host: &Socket| {
-            let _ = host.set_linger_zero();
-            refused += 1;
-            refused < MAX_RESETS_AT_ONCE
+        if let Err(error) = core.charge_socket(process_key) {
+            return Err(if queued {
+                BrokerError::WouldBlock
+            } else {
+                error
+            });
+        }
+        // Passes over a client without showing it to the guest, resetting it unless it already
+        // reset.
+        let skip = |host: Option<&Socket>, resets: &mut usize| {
+            if let Some(host) = host {
+                let _ = host.set_linger_zero();
+            }
+            *resets += 1;
         };
         let admitted = loop {
+            // An accept that stops early announces READ again for the clients it left.
+            if *resets >= MAX_RESETS_AT_ONCE {
+                break None;
+            }
             let error = match listener.accept() {
                 // A client from outside the allowed sources is refused.
                 Ok((host, peer)) if !core.admits(&core.tcp_sources, peer) => {
-                    if refuse(&host) {
-                        continue;
-                    }
-                    break None;
+                    skip(Some(&host), resets);
+                    continue;
                 }
                 Ok((host, peer)) => {
                     let accepted = apply_tcp_options(&host, options)
@@ -3550,19 +3596,21 @@ impl SocketEntry<'_> {
                             let pairs = &mut topology.tcp.host_addressed_pairs;
                             if pairs.memory_pair_in_use(local_address, peer) {
                                 drop(topology);
-                                if refuse(&host) {
-                                    continue;
-                                }
-                                break None;
+                                skip(Some(&host), resets);
+                                continue;
                             }
                             let connection = if matches!(host.connection_ended(), Ok(true)) {
                                 pairs.end_accepted_host_pair(local_address, peer);
                                 None
                             } else if let Err(error) = pairs.try_reserve_host_pair() {
                                 drop(topology);
-                                let _ = host.set_linger_zero();
+                                skip(Some(&host), resets);
                                 core.release_socket_charge(process_key);
-                                return Err(error);
+                                return Err(if queued {
+                                    BrokerError::WouldBlock
+                                } else {
+                                    error
+                                });
                             } else {
                                 Some(pairs.insert_host_pair(local_address, peer, true))
                             };
@@ -3570,17 +3618,27 @@ impl SocketEntry<'_> {
                             break Some((host, peer, local_address, reuse_address, connection));
                         }
                         // The client reset since the accept (Windows reports it here).
-                        Err(Errno::NOTCONN | Errno::CONNRESET | Errno::CONNABORTED) => continue,
+                        Err(Errno::NOTCONN | Errno::CONNRESET | Errno::CONNABORTED) => {
+                            skip(None, resets);
+                            continue;
+                        }
                         Err(error) => error,
                     }
                 }
                 // Windows reports a client that reset before the accept to it.
-                Err(Errno::INTR | Errno::CONNABORTED | Errno::CONNRESET) => continue,
+                Err(Errno::INTR | Errno::CONNABORTED | Errno::CONNRESET) => {
+                    skip(None, resets);
+                    continue;
+                }
                 Err(error) => error,
             };
             core.release_socket_charge(process_key);
             if error == Errno::AGAIN {
                 clear_readiness(self, ReadinessFlags::READ);
+                return Err(BrokerError::WouldBlock);
+            }
+            // The guest never sees the host client, and a later accept meets a lasting error again.
+            if queued {
                 return Err(BrokerError::WouldBlock);
             }
             let reported = if core.host_addressed() {

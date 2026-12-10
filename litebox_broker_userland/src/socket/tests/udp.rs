@@ -1311,7 +1311,7 @@ fn provider_preserves_udp_datagram_semantics() {
         send_datagram(&process, handle, b"refused", SendFlags::NONE, None,),
         Ok(SocketOutcome::Completed(7))
     );
-    // Leave the error with the transport so that the failed send queues it.
+    // Leave the error with the transport. The send's own check fails before it.
     wait_for_readiness_publication(&publications, handle, ReadinessFlags::ERROR);
     assert_eq!(
         send_datagram(
@@ -1332,6 +1332,23 @@ fn provider_preserves_udp_datagram_semantics() {
             .check_readiness(handle)
             .unwrap()
             .contains(ReadinessFlags::ERROR)
+    );
+    while publications.try_recv().is_ok() {}
+    assert_eq!(
+        send_datagram(&process, handle, b"refused", SendFlags::NONE, None),
+        Ok(SocketOutcome::Completed(7))
+    );
+    wait_for_readiness_publication(&publications, handle, ReadinessFlags::ERROR);
+    // A send that stays in memory reports the transport's error first too.
+    assert_eq!(
+        send_datagram(
+            &process,
+            handle,
+            b"internal",
+            SendFlags::NONE,
+            Some(SocketAddrV4::new(GUEST_IPV4_ADDRESS, 9)),
+        ),
+        Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
     );
     while publications.try_recv().is_ok() {}
     assert_eq!(

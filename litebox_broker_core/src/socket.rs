@@ -1206,8 +1206,12 @@ pub fn get_name(
 pub fn take_error(process: &BrokerProcess, handle: ObjectHandle) -> Result<Option<SocketError>> {
     let object = process
         .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    read_socket(&object, |_| ())?;
-    let error = take_pending_error(&object, true);
+    let (resource, udp) = read_socket(&object, |socket| {
+        (socket.resource(), is_udp(socket.create_request))
+    })?;
+    let error_queries = resource.error_queries.lock();
+    let error = take_pending_error(&object, udp, true);
+    drop(error_queries);
     sync_readiness(&object);
     Ok(error)
 }
@@ -1785,14 +1789,16 @@ fn transport_send(
 
 /// Sends `data` as one complete datagram without waiting for readiness.
 ///
-/// A pending error fails the send and is consumed, and a socket shut down for
-/// writing fails with `Shutdown`. Without `destination`, an unconnected
-/// socket fails with `DestinationAddressRequired`. The first valid send with
-/// an explicit destination on an unbound datagram socket reserves and binds a
-/// guest-visible local endpoint before invoking the platform. A temporarily
-/// full socket fails with a pending error if there is one, and otherwise with
-/// [`BrokerError::WouldBlock`], or with [`BrokerError::NonBlockingWouldBlock`]
-/// if the socket is non-blocking.
+/// A pending error fails the send and is consumed, but only once the send's
+/// own checks pass: an invalid `destination`, a missing one on an unconnected
+/// socket (`DestinationAddressRequired`), or one the socket's binding cannot
+/// reach fails the send first and leaves the error pending. A socket shut
+/// down for writing without a pending error fails with `Shutdown`. The first
+/// valid send with an explicit destination on an unbound datagram socket
+/// reserves and binds a guest-visible local endpoint before invoking the
+/// platform. A temporarily full socket fails with a pending error if there is
+/// one, and otherwise with [`BrokerError::WouldBlock`], or with
+/// [`BrokerError::NonBlockingWouldBlock`] if the socket is non-blocking.
 pub fn send_to(
     process: &BrokerProcess,
     handle: ObjectHandle,
@@ -1819,74 +1825,106 @@ fn send_datagram(
     if !read_socket(object, |socket| is_udp(socket.create_request))? {
         return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
     }
+    let destination = match destination {
+        Some(destination) if destination.port() == 0 => {
+            return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
+        }
+        Some(destination) => match process
+            .core
+            .socket_addressing
+            .normalize_destination(destination)
+        {
+            Ok(destination) => Some(destination),
+            Err(error) => return Ok(SocketOutcome::Failed(error)),
+        },
+        None => None,
+    };
     let resource = read_socket(object, SocketObject::resource)?;
     let datagram_connects = resource.datagram_connects.lock();
-    // Another operation may have queued an error while this waited for a
-    // connect. No connect finishes between claiming the error and reading
-    // the socket's state.
-    if let Some(error) = take_pending_error(object, false) {
-        return Ok(SocketOutcome::Failed(error));
-    }
-    let (write_shutdown, view) =
-        read_socket(object, |socket| (socket.write_shutdown, socket.view()))?;
-    drop(datagram_connects);
-    if write_shutdown {
-        return Ok(SocketOutcome::Failed(SocketError::Shutdown));
-    }
-    if destination.is_none() && view != SocketConnectionStatus::Connected {
+    // Until the transfer finishes, no query takes the transport's error, so
+    // the transfer reports an error that the queue lacks.
+    let _error_queries = resource.error_queries.lock();
+    if destination.is_none()
+        && read_socket(object, SocketObject::view)? != SocketConnectionStatus::Connected
+    {
         return Ok(SocketOutcome::Failed(
             SocketError::DestinationAddressRequired,
         ));
     }
-    finish_datagram_transfer(
-        object,
-        transport_send_to(process, object, data, flags, destination),
-    )
+    let PreparedDatagramSend {
+        platform_socket,
+        egress,
+        nonblocking,
+    } = match prepare_datagram_send(process, object, destination)? {
+        SocketOutcome::Completed(prepared) => prepared,
+        SocketOutcome::Failed(error) => return Ok(SocketOutcome::Failed(error)),
+    };
+    // As on Linux, a pending error fails the send once the send's own checks
+    // pass, and before a shutdown does. Another operation may have queued
+    // the error while this waited for a connect. No connect finishes between
+    // reading the socket's state and claiming the error.
+    if let Some(error) = take_pending_error(object, true, false) {
+        return Ok(SocketOutcome::Failed(error));
+    }
+    let write_shutdown = read_socket(object, |socket| socket.write_shutdown)?;
+    drop(datagram_connects);
+    if write_shutdown {
+        return finish_datagram_transfer(object, Ok(SocketOutcome::Failed(SocketError::Shutdown)));
+    }
+    let length = data.len();
+    let sent = platform_socket
+        .send_to(data, flags, destination, egress)
+        .map_err(|error| would_block_error(error, nonblocking))
+        .and_then(|outcome| match outcome {
+            SocketOutcome::Completed(sent) if sent != length => Err(BrokerError::Internal),
+            outcome => Ok(outcome),
+        });
+    finish_datagram_transfer(object, sent)
 }
 
-/// Reports a datagram transfer's pending error in place of a would-block
-/// failure, and records any error that follows a failed transfer.
+/// Reports a datagram transfer's pending error in place of a would-block or
+/// shutdown failure, and records any error that follows another failed
+/// transfer. The caller must hold the socket's error-query lock.
 fn finish_datagram_transfer<T>(
     object: &RwLock<ObjectEntry>,
     result: Result<SocketOutcome<T>>,
 ) -> Result<SocketOutcome<T>> {
     match result {
         Err(error @ (BrokerError::WouldBlock | BrokerError::NonBlockingWouldBlock)) => {
-            match take_pending_error(object, false) {
+            match take_pending_error(object, true, false) {
                 Some(error) => Ok(SocketOutcome::Failed(error)),
                 None => Err(error),
             }
         }
+        // Whether the broker or the transport observed shutdown first, an
+        // error that poll has not yet queued takes precedence.
+        Ok(SocketOutcome::Failed(SocketError::Shutdown)) => Ok(SocketOutcome::Failed(
+            take_pending_error(object, true, true).unwrap_or(SocketError::Shutdown),
+        )),
         Ok(SocketOutcome::Failed(error)) => {
-            refresh(object, true);
+            refresh_error_queue(object, true, true);
             Ok(SocketOutcome::Failed(error))
         }
         result => result,
     }
 }
 
-/// Sends one datagram, first binding an unbound socket.
-fn transport_send_to(
+/// A datagram send that passed core's checks.
+struct PreparedDatagramSend {
+    platform_socket: Arc<dyn PlatformSocket>,
+    egress: SocketEgressVerdict,
+    nonblocking: bool,
+}
+
+/// Checks a datagram send to a validated `destination` against policy and
+/// the socket's state, first binding an unbound socket.
+fn prepare_datagram_send(
     process: &BrokerProcess,
     object: &RwLock<ObjectEntry>,
-    data: &dyn WriteBuffer,
-    flags: SendFlags,
     destination: Option<SocketAddrV4>,
-) -> Result<SocketOutcome<usize>> {
-    let length = data.len();
+) -> Result<SocketOutcome<PreparedDatagramSend>> {
     let create_request = read_socket(object, |socket| socket.create_request)?;
-    let addressing = process.core.socket_addressing;
-    let host_addressing = addressing == SocketAddressing::Host;
-    let destination = match destination {
-        Some(destination) if destination.port() == 0 => {
-            return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
-        }
-        Some(destination) => match addressing.normalize_destination(destination) {
-            Ok(destination) => Some(destination),
-            Err(error) => return Ok(SocketOutcome::Failed(error)),
-        },
-        None => None,
-    };
+    let host_addressing = process.core.socket_addressing == SocketAddressing::Host;
     // A destination that policy denies may still be served, which the
     // platform checks as it sends: with isolated addressing, by a reply to
     // one of the socket's senders; with host addressing, also by a socket of
@@ -1974,16 +2012,11 @@ fn transport_send_to(
     {
         return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
     }
-    let outcome = resource
-        .platform_socket
-        .send_to(data, flags, destination, egress)
-        .map_err(|error| would_block_error(error, nonblocking))?;
-    if let SocketOutcome::Completed(sent) = outcome
-        && sent != length
-    {
-        return Err(BrokerError::Internal);
-    }
-    Ok(outcome)
+    Ok(SocketOutcome::Completed(PreparedDatagramSend {
+        platform_socket: Arc::clone(&resource.platform_socket),
+        egress,
+        nonblocking,
+    }))
 }
 
 /// Receives TCP stream bytes into the start of `output` without waiting for
@@ -2153,17 +2186,14 @@ fn receive_datagram(
     if !read_socket(object, |socket| is_udp(socket.create_request))? {
         return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
     }
-    if let Some(error) = take_pending_error(object, false) {
+    let resource = read_socket(object, SocketObject::resource)?;
+    // Until the transfer finishes, no query takes the transport's error, so
+    // the transfer reports an error that the queue lacks.
+    let _error_queries = resource.error_queries.lock();
+    if let Some(error) = take_pending_error(object, true, false) {
         return Ok(SocketOutcome::Failed(error));
     }
-    match transport_receive_from(object, output, flags) {
-        // Whether the broker or the transport observed shutdown first, an
-        // error that poll has not yet queued takes precedence.
-        Ok(SocketOutcome::Failed(SocketError::Shutdown)) => Ok(SocketOutcome::Failed(
-            take_pending_error(object, true).unwrap_or(SocketError::Shutdown),
-        )),
-        result => finish_datagram_transfer(object, result),
-    }
+    finish_datagram_transfer(object, transport_receive_from(object, output, flags))
 }
 
 fn transport_receive_from(
@@ -2920,13 +2950,16 @@ fn refresh_after_failure(object: &RwLock<ObjectEntry>) {
 /// transport if the broker queue is empty; without it, `None` means only
 /// that the broker queue was empty. In either mode, taking the last queued
 /// error triggers a check for the next transport error.
-fn take_pending_error(object: &RwLock<ObjectEntry>, check_transport: bool) -> Option<SocketError> {
-    let (resource, udp) = read_socket(object, |socket| {
-        (check_transport || !socket.errors.is_empty())
-            .then(|| (socket.resource(), is_udp(socket.create_request)))
-    })
-    .ok()??;
-    let _error_queries = resource.error_queries.lock();
+///
+/// The caller must hold the socket's error-query lock. Taking it waits for a
+/// concurrent query that has taken an error from the transport but not yet
+/// queued it. The guest may already have seen that error as ERROR readiness,
+/// so the caller must not miss it.
+fn take_pending_error(
+    object: &RwLock<ObjectEntry>,
+    udp: bool,
+    check_transport: bool,
+) -> Option<SocketError> {
     if check_transport {
         refresh_error_queue(object, udp, true);
     }
@@ -3617,11 +3650,12 @@ pub(crate) struct SocketResource {
     port_binding: Mutex<Option<Arc<GuestPortBinding>>>,
     guest_source_lease: Mutex<Option<GuestSourceLease>>,
     /// Orders transport error queries with operations that claim an error and
-    /// refill the queue. The object lock protects the queue itself.
+    /// refill the queue, and with a datagram transfer from its checks through
+    /// its completion. The object lock protects the queue itself.
     error_queries: Mutex<()>,
     /// Held by a datagram connect from its platform call until core records
     /// the outcome, by [`read_socket_after_connect`], by a datagram send while
-    /// it claims a queued error and reads the socket's state, and by a
+    /// it checks the socket's state and claims a queued error, and by a
     /// datagram shutdown. Once the platform connects, other operations already
     /// use the new peer, so a read of the socket's connection state must not
     /// report the old one. Taken before `error_queries` when both are held.
