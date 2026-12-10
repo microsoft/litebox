@@ -143,7 +143,7 @@ impl CliTargetArch {
     /// RISC-V has no runtime patcher, so LiteBox refuses to map unrewritten RISC-V code,
     /// including that of shared libraries, which distributions such as Debian install without
     /// execute permission.
-    fn rewrites_non_executable_shared_objects(self) -> bool {
+    fn must_rewrite_non_executable_shared_objects(self) -> bool {
         self == Self::Riscv64
     }
 
@@ -503,7 +503,7 @@ fn rewrite_executables(
     for (path, node) in &rootfs.nodes {
         if let RootfsNode::File(file) = node
             && (file.mode & 0o111 != 0
-                || (target_arch.rewrites_non_executable_shared_objects()
+                || (target_arch.must_rewrite_non_executable_shared_objects()
                     && elf_type(&file.data) == Some(object::elf::ET_DYN)))
         {
             executable_indices

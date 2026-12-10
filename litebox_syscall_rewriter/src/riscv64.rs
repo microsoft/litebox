@@ -29,10 +29,8 @@
 //! 3. Then, still without mapping symbols, the code that control flow reaches
 //!    from addresses certain to hold code:
 //!    - the entry point and `.dynsym` functions;
-//!    - the IFUNC resolvers that `R_RISCV_IRELATIVE` relocations name;
-//!    - `DT_INIT`, `DT_FINI`, and the entries of the init, fini and preinit
-//!      arrays, which section types or dynamic tags locate, as relocations
-//!      fill them or, in an `ET_EXEC` file, as the file holds them;
+//!    - in an `ET_EXEC` file, the words of its init, fini and preinit array
+//!      sections, which load at their link addresses;
 //!    - the targets of direct jumps and branches, and of `auipc` and `jalr`
 //!      pairs, in any code found.
 //!
@@ -41,8 +39,8 @@
 //!    own ends, and ends at a jump that does not link, such as a return, at a
 //!    trap, where other code starts, or at the end of executable code.
 //!
-//! The targets of other relocations are never taken as code: libcrypto, for
-//! one, keeps the SHA-2 and SM3 constants in `.text` right after a return,
+//! No other address that data holds is taken as code: libcrypto, for one,
+//! keeps the SHA-2 and SM3 constants in `.text` right after a return,
 //! referenced through GOT entries, and some of their words decode as ecalls or
 //! gp accesses that patching would corrupt. A run that meets an encoding the
 //! rewriter does not know, or overlaps other code, is refused rather than cut
@@ -50,11 +48,18 @@
 //! data, and its earlier instructions may then be data that patching would
 //! corrupt.
 //!
-//! Bytes that no tier reaches stay untouched. A stripped file's code that has
-//! no unwind information and is reached only through jumps via a register,
-//! other than `auipc` and `jalr` pairs, such as calls through function
-//! pointers, is not yet supported: its sites stay native, as they do in
-//! hand-written libcrypto code. The second tier takes every byte of an FDE's range as
+//! Bytes that no tier reaches stay untouched; a file with executable sections
+//! but no code found gets an empty trampoline footer. A file with an executable
+//! segment but no executable section, such as one without section headers, is
+//! refused. A stripped file's code
+//! that has no unwind information and is reached only through jumps via a
+//! register, other than `auipc` and `jalr` pairs, such as calls through
+//! function pointers, or the dynamic linker's calls to IFUNC resolvers,
+//! `DT_INIT` and `DT_FINI`, and an `ET_DYN` file's init and fini arrays, is not
+//! yet supported: its sites stay native, as they do in hand-written
+//! libcrypto code. Compiled code in an `ET_DYN` file, such as the C runtime's
+//! `frame_dummy`, is position-independent, so the linker relaxes none of its
+//! accesses to use gp. The second tier takes every byte of an FDE's range as
 //! code, decoded in one sweep from its start, so data embedded in such a
 //! function, such as an inline-assembly `.word`, is misread as instructions,
 //! and may be patched or desynchronize the decoding of the code after it.
@@ -66,21 +71,18 @@
 //! A widened site moves a compressed neighbor into its gate, which breaks a
 //! jump to the site or the neighbor. So the rewriter never widens across an
 //! address that code may jump to: a symbol, the entry point, an FDE start, an
-//! IFUNC resolver, an init or fini entry, a direct or `auipc`-pair jump target,
-//! an address that any other dynamic relocation names, an address computed from
-//! an `auipc` or `lui`, or a landing pad that the LSDA of a C++ function names.
-//! It never widens anywhere in a function whose landing pads it cannot read,
-//! nor anywhere at all if an LSDA gives its own landing-pad base, as LLVM does
-//! for a function split into fragments, since its pads may then lie outside the
-//! function. Jump tables of PC-relative offsets and addresses that non-PIE data
-//! holds without a relocation are not yet tracked, nor is a computed address
-//! along control flow: register values are followed down the instruction
-//! stream, not merged where branches join, so an address computed only on a
-//! path that jumps past later code is missed.
+//! `ET_EXEC` file's init or fini array entry, a direct or `auipc`-pair jump
+//! target, or an address computed from an `auipc` or `lui`. Nor does it widen
+//! anywhere in an FDE with an LSDA: it does not read the landing pads, which
+//! the unwinder jumps to, and GCC and LLVM place each in a function, or a
+//! split-off part of one, whose FDE has an LSDA. Addresses that data holds,
+//! such as jump tables and computed-goto label tables, are not yet tracked, nor
+//! is a computed address along control flow: register values are followed down
+//! the instruction stream, not merged where branches join, so an address
+//! computed only on a path that jumps past later code is missed.
 //!
 //! A target inside a 32-bit instruction is refused if code certainly jumps
-//! there. Other relocations' addresses, computed addresses, landing pads and,
-//! in an `ET_DYN` file, absolute symbols and symbol-index-0 addends, which
+//! there. Computed addresses and, in an `ET_DYN` file, absolute symbols, which
 //! glibc and musl relocate differently, only stop widening.
 //!
 //! # Trampoline placement
@@ -128,10 +130,8 @@ use alloc::{
 use core::ops::Range;
 use litebox_trampoline::riscv64::gate::{self, GP, GateKind, Neighbor, RD, RS1, RS2, reg};
 use litebox_trampoline::{TRAMPOLINE_FILE_ALIGNMENT, TRAMPOLINE_PAIR_MAGIC, TrampolineHeader64};
-use object::read::elf::{
-    FileHeader as _, ProgramHeader as _, Rela as _, SectionHeader as _, Sym as _,
-};
-use object::{Object, ObjectSection, ObjectSymbol};
+use object::read::elf::{FileHeader as _, SectionHeader as _};
+use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
 use zerocopy::IntoBytes as _;
 
 fn unsupported(pc: u64, reason: &str) -> Error {
@@ -464,7 +464,7 @@ fn direct_target(bytes: &[u8], pc: u64) -> Option<u64> {
 
 /// Whether control never falls through the instruction `bytes` start with:
 /// it is a jump that does not link, such as a return, or a trap.
-fn ends_flow(bytes: &[u8]) -> bool {
+fn is_flow_end(bytes: &[u8]) -> bool {
     let Some(&low) = bytes.first_chunk() else {
         return true;
     };
@@ -906,7 +906,7 @@ fn rewrite_range(
                 // or not at all. This covers every constraint on where a gate
                 // may go, so emitting it cannot then fail for want of reach.
                 let jump = |gate: u64| {
-                    if !in_reach(pc, gate) || !gate::relocates(kind, pc, gate) {
+                    if !in_reach(pc, gate) || !gate::can_relocate(kind, pc, gate) {
                         None
                     } else if width == 4 || gate::compressed_jump_reaches(pc, gate) {
                         Some(None)
@@ -980,28 +980,21 @@ fn widening(
 #[derive(Default)]
 struct Targets {
     /// Addresses that code certainly jumps to, with bit 0 clear: symbols, the
-    /// entry point, FDE starts, init and fini entries, and the targets of
+    /// entry point, FDE starts, `ET_EXEC` array entries, and the targets of
     /// direct jumps and branches and of `auipc` and `jalr` pairs. One inside
     /// a 32-bit instruction is refused.
     certain: BTreeSet<u64>,
-    /// A superset of the addresses that code may jump to, indirectly or by
-    /// unwinding, including `certain`. A widened site never absorbs a
-    /// neighbor across one.
+    /// The addresses that code may jump to as far as this knows, including
+    /// `certain`. A widened site never absorbs a neighbor across one.
     possible: BTreeSet<u64>,
-    /// Sorted, disjoint ranges in which any address may be a target: the
-    /// functions whose landing pads are unknown, or all executable sections if
-    /// an LSDA may put them anywhere.
+    /// The ranges of FDEs with an LSDA, in which any address may be a landing
+    /// pad.
     opaque: Vec<Range<u64>>,
 }
 
 impl Targets {
     fn may_jump_to(&self, address: u64) -> bool {
-        self.possible.contains(&address) || {
-            let at = self.opaque.partition_point(|range| range.end <= address);
-            self.opaque
-                .get(at)
-                .is_some_and(|range| range.contains(&address))
-        }
+        self.possible.contains(&address) || self.opaque.iter().any(|range| range.contains(&address))
     }
 }
 
@@ -1178,192 +1171,16 @@ fn fde_ranges(fdes: &[Fde], sections: &[Executable<'_>]) -> Vec<Range<u64>> {
     merged
 }
 
-/// A dynamic relocation, reduced to the address it names.
-struct Relocation {
-    /// Where it applies.
-    offset: u64,
-    /// The address in the file that it names, relative to the load bias in an
-    /// `ET_DYN` file, if any: not for a symbol that another file defines, an
-    /// IFUNC's result, or an [`uncertain`](Self::uncertain) value, nor for a
-    /// relocation of another kind.
-    value: Option<u64>,
-    /// The address in the file that it names under some dynamic linkers only,
-    /// so one that code may jump to but not certainly code: in an `ET_DYN`
-    /// file, S + A for symbol index 0, where S is 0, or for an absolute
-    /// (`SHN_ABS`) symbol. glibc stores the load bias plus the addend for
-    /// symbol index 0, as for the object's own local symbol, but an absolute
-    /// symbol's value plus the addend as is; musl adds the load bias to an
-    /// absolute symbol's value, but stores the bare addend for symbol index 0.
-    uncertain: Option<u64>,
-    /// Whether `value` is an `R_RISCV_IRELATIVE` relocation's IFUNC resolver,
-    /// which the dynamic linker calls and whose result it stores, rather than
-    /// the address it stores.
-    resolver: bool,
-}
-
-/// The file bytes at `address` in `elf`'s image, up to the end of the
-/// file-backed part of its segment.
-fn image_bytes<'data>(
-    elf: &object::read::elf::ElfFile64<'data>,
-    address: u64,
-) -> Option<&'data [u8]> {
+/// The words of the init, fini and preinit array sections of `elf`, if an
+/// `ET_EXEC` file, which loads at its link addresses: the code that its C
+/// runtime or the dynamic linker calls at startup and exit, as the file holds
+/// it. An `ET_DYN` file's relocations fill its arrays instead.
+fn array_entries(elf: &object::read::elf::ElfFile64<'_>) -> Result<Vec<u64>> {
     let endian = elf.endian();
-    elf.elf_program_headers().iter().find_map(|header| {
-        if header.p_type(endian) != object::elf::PT_LOAD {
-            return None;
-        }
-        let offset = address.checked_sub(header.p_vaddr(endian))?;
-        let size = header.p_filesz(endian);
-        if offset >= size {
-            return None;
-        }
-        let start = usize::try_from(header.p_offset(endian).checked_add(offset)?).ok()?;
-        let end = usize::try_from(header.p_offset(endian).checked_add(size)?).ok()?;
-        elf.data().get(start..end)
-    })
-}
-
-/// The dynamic relocations of `elf`, sorted by offset, but for
-/// `R_RISCV_NONE`, which writes nothing. Those that name an address are
-/// relative ones, those of `R_RISCV_IRELATIVE` resolvers, and `R_RISCV_64`
-/// and `R_RISCV_JUMP_SLOT` against symbol index 0 or a defined symbol other
-/// than an IFUNC, whose slot holds its resolver's result instead. In an
-/// `ET_DYN` file, the address is [uncertain](Relocation::uncertain) for
-/// symbol index 0 or an absolute symbol.
-fn relocations(elf: &object::read::elf::ElfFile64<'_>) -> Result<Vec<Relocation>> {
-    use object::elf::{
-        R_RISCV_64, R_RISCV_IRELATIVE, R_RISCV_JUMP_SLOT, R_RISCV_NONE, R_RISCV_RELATIVE,
-    };
-    let endian = elf.endian();
-    let data = elf.data();
-    let parse = |error: object::read::Error| Error::ParseError(error.to_string());
-    let symbols = elf.elf_dynamic_symbol_table();
-    let fixed = elf.elf_header().e_type(endian) == object::elf::ET_EXEC;
-    let mut relocations = Vec::new();
-    for header in elf.elf_section_table().iter() {
-        if header.sh_flags(endian) & u64::from(object::elf::SHF_ALLOC) == 0 {
-            continue;
-        }
-        for rela in header
-            .rela(endian, data)
-            .map_err(parse)?
-            .map_or(&[][..], |r| r.0)
-        {
-            let addend = rela.r_addend(endian).cast_unsigned();
-            let kind = rela.r_type(endian, false);
-            let (value, uncertain) = match kind {
-                R_RISCV_NONE => continue,
-                R_RISCV_RELATIVE | R_RISCV_IRELATIVE => (Some(addend), None),
-                R_RISCV_64 | R_RISCV_JUMP_SLOT => {
-                    // S, if this file defines it, and whether dynamic linkers
-                    // disagree on adding the load bias to it.
-                    let symbol = match rela.symbol(endian, false) {
-                        None => Some((0, true)),
-                        // The value for an IFUNC is what its resolver returns.
-                        Some(index) => symbols
-                            .symbol(index)
-                            .ok()
-                            .filter(|symbol| {
-                                !symbol.is_undefined(endian)
-                                    && symbol.st_type() != object::elf::STT_GNU_IFUNC
-                            })
-                            .map(|symbol| (symbol.st_value(endian), symbol.is_absolute(endian))),
-                    };
-                    match symbol {
-                        Some((value, true)) if !fixed => (None, Some(value.wrapping_add(addend))),
-                        Some((value, _)) => (Some(value.wrapping_add(addend)), None),
-                        None => (None, None),
-                    }
-                }
-                _ => (None, None),
-            };
-            relocations.push(Relocation {
-                offset: rela.r_offset(endian),
-                value,
-                uncertain,
-                resolver: kind == R_RISCV_IRELATIVE,
-            });
-        }
-        if header.sh_type(endian) != object::elf::SHT_RELR {
-            continue;
-        }
-        for offset in relr_offsets(header.data(endian, data).map_err(parse)?)? {
-            let value = image_bytes(elf, offset).and_then(<[u8]>::first_chunk);
-            relocations.push(Relocation {
-                offset,
-                value: value.map(|&value| u64::from_le_bytes(value)),
-                uncertain: None,
-                resolver: false,
-            });
-        }
+    if elf.elf_header().e_type(endian) != object::elf::ET_EXEC {
+        return Ok(Vec::new());
     }
-    relocations.sort_unstable_by_key(|r| r.offset);
-    Ok(relocations)
-}
-
-/// The addresses that the `SHT_RELR` section `bytes` relocates: an even word
-/// is one, and an odd word is a bitmap of the 63 words after the last one
-/// relocated or covered by a bitmap. Unlike `object`'s iterator, this refuses
-/// addresses that overflow rather than wrapping or panicking.
-fn relr_offsets(bytes: &[u8]) -> Result<Vec<u64>> {
-    const WORD: u64 = 8;
-    let malformed = || Error::ParseError("malformed SHT_RELR section".into());
-    let (words, []) = bytes.as_chunks() else {
-        return Err(malformed());
-    };
-    let mut offsets = Vec::new();
-    // Where the next bitmap starts, if anywhere.
-    let mut next: Option<u64> = None;
-    for &word in words {
-        let word = u64::from_le_bytes(word);
-        if word & 1 == 0 {
-            offsets.push(word);
-            next = word.checked_add(WORD);
-        } else {
-            let base = next.ok_or_else(malformed)?;
-            for bit in (1..64).filter(|bit| (word >> bit) & 1 != 0) {
-                offsets.push(base.checked_add((bit - 1) * WORD).ok_or_else(malformed)?);
-            }
-            next = base.checked_add(63 * WORD);
-        }
-    }
-    Ok(offsets)
-}
-
-/// The code that the dynamic linker or C runtime calls at startup and exit: the
-/// IFUNC resolvers of `R_RISCV_IRELATIVE` relocations, the entries of the init,
-/// fini and preinit arrays, and `DT_INIT` and `DT_FINI`. The arrays are the
-/// sections of their types, which a static file's C runtime runs, and in a file
-/// with a dynamic table those that its `DT_INIT_ARRAY`, `DT_FINI_ARRAY` and
-/// `DT_PREINIT_ARRAY` locate, which the dynamic linker runs. As in the dynamic
-/// linker, the dynamic table is the image's bytes at the last `PT_DYNAMIC`
-/// segment, whatever the section headers say, and the last of each tag before
-/// the first `DT_NULL` counts. The dynamic linker calls an array entry at the
-/// address its slot holds after relocation, as is: unlike `DT_INIT` and
-/// `DT_FINI`, no load bias is added. So a slot names the address that a
-/// relocation of it names, if any. A slot that no relocation fills names the
-/// word it holds, unless 0, only in an `ET_EXEC` file, which loads at its link
-/// addresses. In an `ET_DYN` file, such a word is an absolute address, not one
-/// of the file's own. `relocations` are sorted by offset.
-fn startup_code(
-    elf: &object::read::elf::ElfFile64<'_>,
-    relocations: &[Relocation],
-) -> Result<Vec<u64>> {
-    use object::elf::{
-        DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_NULL,
-        DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ,
-    };
-    let endian = elf.endian();
-    let data = elf.data();
-    let parse = |error: object::read::Error| Error::ParseError(error.to_string());
-    let fixed = elf.elf_header().e_type(endian) == object::elf::ET_EXEC;
-    let mut entries: Vec<u64> = relocations
-        .iter()
-        .filter(|r| r.resolver)
-        .filter_map(|r| r.value)
-        .collect();
-    // The address and bytes of each array.
-    let mut arrays = Vec::new();
+    let mut entries = Vec::new();
     for header in elf.elf_section_table().iter() {
         if matches!(
             header.sh_type(endian),
@@ -1371,206 +1188,20 @@ fn startup_code(
                 | object::elf::SHT_FINI_ARRAY
                 | object::elf::SHT_PREINIT_ARRAY
         ) {
-            arrays.push((
-                header.sh_addr(endian),
-                header.data(endian, data).map_err(parse)?,
-            ));
+            let bytes = header
+                .data(endian, elf.data())
+                .map_err(|error| Error::ParseError(error.to_string()))?;
+            entries.extend(
+                bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|&word| u64::from_le_bytes(word) & !1)
+                    .filter(|&address| address != 0),
+            );
         }
     }
-    let table = elf
-        .elf_program_headers()
-        .iter()
-        .rev()
-        .find(|header| header.p_type(endian) == object::elf::PT_DYNAMIC);
-    if let Some(header) = table {
-        let address = header.p_vaddr(endian);
-        let table = image_bytes(elf, address).ok_or_else(|| {
-            Error::ParseError(format!("dynamic table at {address:#x} outside the image"))
-        })?;
-        // Entries past the first DT_NULL are unused, maybe stale. Memory
-        // past the file's bytes is zero, a DT_NULL.
-        let dynamic: Vec<_> = table
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|entry| entry.split_at(8))
-            .map(|(tag, value)| {
-                let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
-                (word(tag), word(value))
-            })
-            .take_while(|&(tag, _)| tag != u64::from(DT_NULL))
-            .collect();
-        let value = |wanted: u32| {
-            dynamic
-                .iter()
-                .rev()
-                .find(|&&(tag, _)| tag == u64::from(wanted))
-                .map(|&(_, value)| value)
-        };
-        entries.extend([DT_INIT, DT_FINI].into_iter().filter_map(value));
-        for (array, size) in [
-            (DT_INIT_ARRAY, DT_INIT_ARRAYSZ),
-            (DT_FINI_ARRAY, DT_FINI_ARRAYSZ),
-            (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ),
-        ] {
-            let Some(start) = value(array) else {
-                continue;
-            };
-            let malformed = || Error::ParseError(format!("malformed dynamic array at {start:#x}"));
-            let size = value(size).ok_or_else(malformed)?;
-            if size == 0 {
-                continue;
-            }
-            let bytes = usize::try_from(size)
-                .ok()
-                .filter(|size| size % 8 == 0)
-                .and_then(|size| image_bytes(elf, start)?.get(..size))
-                .ok_or_else(malformed)?;
-            arrays.push((start, bytes));
-        }
-    }
-    // A section and a dynamic tag usually locate the same array.
-    arrays.sort_unstable_by_key(|&(start, bytes)| (start, bytes.len()));
-    arrays.dedup_by_key(|&mut (start, bytes)| (start, bytes.len()));
-    for (start, bytes) in arrays {
-        let end = start.saturating_add(bytes.len() as u64);
-        let relocated = &relocations[relocations.partition_point(|r| r.offset < start)
-            ..relocations.partition_point(|r| r.offset < end)];
-        entries.extend(
-            relocated
-                .iter()
-                .filter(|r| !r.resolver)
-                .filter_map(|r| r.value),
-        );
-        let words = if fixed { bytes.as_chunks().0 } else { &[] };
-        for (slot, &word) in (0..).zip(words) {
-            let Some(offset) = start.checked_add(slot * 8) else {
-                break;
-            };
-            let word = u64::from_le_bytes(word);
-            if word != 0
-                && relocated
-                    .binary_search_by_key(&offset, |r| r.offset)
-                    .is_err()
-            {
-                entries.push(word);
-            }
-        }
-    }
-    Ok(entries.into_iter().map(|address| address & !1).collect())
-}
-
-/// Reads an LSDA value in the DWARF exception-header `encoding`, which must
-/// be absolute and direct.
-fn read_encoded(
-    reader: &mut gimli::EndianSlice<'_, gimli::LittleEndian>,
-    encoding: u8,
-) -> Option<u64> {
-    use gimli::Reader as _;
-    if encoding & 0xf0 != 0 {
-        return None;
-    }
-    match encoding {
-        0x00 | 0x04 => reader.read_u64().ok(),
-        0x01 => reader.read_uleb128().ok(),
-        0x02 => reader.read_u16().ok().map(u64::from),
-        0x03 => reader.read_u32().ok().map(u64::from),
-        0x09 => reader.read_sleb128().ok().map(i64::cast_unsigned),
-        0x0a => reader.read_i16().ok().map(|v| i64::from(v).cast_unsigned()),
-        0x0b => reader.read_i32().ok().map(|v| i64::from(v).cast_unsigned()),
-        0x0c => reader.read_i64().ok().map(i64::cast_unsigned),
-        _ => None,
-    }
-}
-
-/// Where an LSDA puts its function's landing pads.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum LandingPads {
-    /// At these addresses.
-    At(Vec<u64>),
-    /// Somewhere in the function, relative to whose start the LSDA names
-    /// them, in a way this does not read: the LSDA is truncated or encodes
-    /// its call-site table otherwise.
-    InFunction,
-    /// Anywhere: the LSDA gives its own landing-pad base, as LLVM does for a
-    /// function split into fragments with an FDE each.
-    Anywhere,
-}
-
-/// The DWARF exception-header encoding of an omitted value.
-const OMIT: u8 = 0xff;
-
-/// Where the LSDA `bytes` put the landing pads of the function at `start`.
-fn landing_pads(bytes: &[u8], start: u64) -> LandingPads {
-    use gimli::Reader as _;
-    let mut lsda = gimli::EndianSlice::new(bytes, gimli::LittleEndian);
-    match lsda.read_u8() {
-        Ok(OMIT) => call_sites(lsda, start).map_or(LandingPads::InFunction, LandingPads::At),
-        Ok(_) => LandingPads::Anywhere,
-        Err(_) => LandingPads::InFunction,
-    }
-}
-
-/// The landing pads that the rest of an LSDA, after its omitted landing-pad
-/// base, names for the function at `start`, if this reads them.
-fn call_sites(
-    mut lsda: gimli::EndianSlice<'_, gimli::LittleEndian>,
-    start: u64,
-) -> Option<Vec<u64>> {
-    use gimli::Reader as _;
-    if lsda.read_u8().ok()? != OMIT {
-        lsda.read_uleb128().ok()?;
-    }
-    let encoding = lsda.read_u8().ok()?;
-    let length = usize::try_from(lsda.read_uleb128().ok()?).ok()?;
-    let mut table = lsda.split(length).ok()?;
-    let mut pads = Vec::new();
-    while !table.is_empty() {
-        read_encoded(&mut table, encoding)?;
-        read_encoded(&mut table, encoding)?;
-        let pad = read_encoded(&mut table, encoding)?;
-        table.read_uleb128().ok()?;
-        if pad != 0 {
-            pads.push(start.wrapping_add(pad));
-        }
-    }
-    Some(pads)
-}
-
-/// The landing pads of `functions`, each a range and where its LSDA puts
-/// them, and the sorted, disjoint ranges in which any address may be one:
-/// the functions whose pads are unknown, or all executable `sections` if an
-/// LSDA may put them anywhere.
-fn unwind_targets(
-    functions: impl IntoIterator<Item = (Range<u64>, LandingPads)>,
-    sections: &[Executable<'_>],
-) -> (Vec<u64>, Vec<Range<u64>>) {
-    let mut pads = Vec::new();
-    let mut opaque = Vec::new();
-    for (function, landing_pads) in functions {
-        match landing_pads {
-            LandingPads::At(at) => pads.extend(at),
-            LandingPads::InFunction => opaque.push(function),
-            LandingPads::Anywhere => {
-                return (
-                    pads,
-                    sections
-                        .iter()
-                        .map(|section| section.vaddr..section.end())
-                        .collect(),
-                );
-            }
-        }
-    }
-    opaque.sort_unstable_by_key(|range| range.start);
-    opaque.dedup_by(|next, previous| {
-        let overlapping = next.start <= previous.end;
-        if overlapping {
-            previous.end = previous.end.max(next.end);
-        }
-        overlapping
-    });
-    (pads, opaque)
+    Ok(entries)
 }
 
 /// The code that control flow reaches outside the FDEs, from addresses known
@@ -1683,7 +1314,7 @@ impl Descent<'_, '_> {
             self.starts.insert(pc);
             work.extend(scan.step(rest, pc));
             pc += width;
-            if ends_flow(rest) {
+            if is_flow_end(rest) {
                 falls_through = false;
                 break;
             }
@@ -1710,8 +1341,9 @@ fn coalesce(mut ranges: Vec<TextSectionInfo>) -> Vec<TextSectionInfo> {
 }
 
 /// The code ranges of `file` and the addresses code may jump to, as the
-/// [module docs](self) describe.
-fn code(file: &object::File<'_>) -> Result<Code> {
+/// [module docs](self) describe, or `None` if it has neither executable
+/// sections nor executable segments.
+fn code(file: &object::File<'_>) -> Result<Option<Code>> {
     let object::File::Elf64(elf) = file else {
         unreachable!()
     };
@@ -1723,9 +1355,21 @@ fn code(file: &object::File<'_>) -> Result<Code> {
         )));
     }
     let sections = executable_sections(file)?;
+    if sections.is_empty() {
+        let executable = file.segments().any(|segment| {
+            matches!(segment.flags(), object::SegmentFlags::Elf { p_flags }
+                if p_flags & object::elf::PF_X != 0)
+                && segment.file_range().1 != 0
+        });
+        if executable {
+            return Err(Error::UnsupportedExecutable(
+                "RV64 executable segments without executable sections".into(),
+            ));
+        }
+        return Ok(None);
+    }
     let fdes = fdes(file)?;
-    let relocations = relocations(elf)?;
-    let startup = startup_code(elf, &relocations)?;
+    let arrays = array_entries(elf)?;
     // An entry point of 0 means there is none, as in most shared objects.
     let entry = Some(file.entry())
         .filter(|&entry| entry != 0)
@@ -1783,7 +1427,7 @@ fn code(file: &object::File<'_>) -> Result<Code> {
         let entries: BTreeSet<u64> = functions
             .map(|s| s.address() & !1)
             .chain(entry)
-            .chain(startup.iter().copied())
+            .chain(arrays.iter().copied())
             .chain(scan.targets.iter().copied())
             .collect();
         let mut descent = Descent {
@@ -1803,48 +1447,27 @@ fn code(file: &object::File<'_>) -> Result<Code> {
                 .collect(),
         )
     };
-    if ranges.is_empty() {
-        return Err(Error::UnsupportedExecutable(
-            "missing RV64 code sections".into(),
-        ));
-    }
     let mut certain = scan.targets;
     certain.extend(symbols.iter().map(|s| s.address() & !1));
     certain.extend(entry);
-    certain.extend(startup);
+    certain.extend(arrays);
     certain.extend(fdes.iter().map(|fde| fde.start));
     let mut possible = scan.materialized;
     possible.extend(certain.iter().copied());
     possible.extend(uncertain.iter().map(|s| s.address() & !1));
-    possible.extend(
-        relocations
-            .iter()
-            .filter_map(|r| r.value.or(r.uncertain))
-            .map(|value| value & !1),
-    );
-    // An LSDA this cannot find is taken to name pads in its function, as
-    // every LSDA that GCC emits does.
-    let functions = fdes.iter().map(|fde| {
-        let pads = match fde.lsda {
-            None => LandingPads::At(Vec::new()),
-            Some(gimli::Pointer::Direct(lsda)) => image_bytes(elf, lsda)
-                .map_or(LandingPads::InFunction, |bytes| {
-                    landing_pads(bytes, fde.start)
-                }),
-            Some(gimli::Pointer::Indirect(_)) => LandingPads::InFunction,
-        };
-        (fde.start..fde.end, pads)
-    });
-    let (pads, opaque) = unwind_targets(functions, &sections);
-    possible.extend(pads);
-    Ok(Code {
+    let opaque = fdes
+        .iter()
+        .filter(|fde| fde.has_lsda)
+        .map(|fde| fde.start..fde.end)
+        .collect();
+    Ok(Some(Code {
         ranges,
         targets: Targets {
             certain,
             possible,
             opaque,
         },
-    })
+    }))
 }
 
 /// Rewrites `code` in `buf` with trampolines at `bases`, in the order that
@@ -1953,7 +1576,11 @@ pub(super) fn rewrite_elf(input_binary: &[u8], file: &object::File<'_>) -> Resul
     let object::File::Elf64(elf) = file else {
         unreachable!()
     };
-    let code = code(file)?;
+    // As on the other architectures, a file without executable code passes
+    // through unchanged.
+    let Some(code) = code(file)? else {
+        return Ok(input_binary.to_vec());
+    };
     let image = elf.data();
     let past_end =
         super::find_addr_for_trampoline_code(file, litebox_trampoline::TargetHost::Linux)?.addr();
@@ -2748,7 +2375,7 @@ mod tests {
         let (code, _) = widen(&halves, &targets).unwrap();
         assert_eq!(code[..2], C_LD_A5.to_le_bytes());
         assert!(widen(&halves, &possible(&[2, 4], Vec::new())).is_err());
-        // Any address in a function with unknown landing pads may be one.
+        // Any address in an FDE with an LSDA may be a landing pad.
         assert!(widen(&halves, &possible(&[], alloc::vec![0..6])).is_err());
         assert!(widen(&halves, &possible(&[], alloc::vec![6..8])).is_ok());
     }
@@ -2927,12 +2554,12 @@ mod tests {
     type Section<'a> = (u32, u32, u64, &'a [u8]);
 
     /// The code of a minimal RV64 file of type `e_type`, entered at `entry`,
-    /// with `sections`, a segment loading each allocated one, and `PT_DYNAMIC`
-    /// for a dynamic one. Each section links to the section-name string table,
-    /// so a symbol named 0 is unnamed and one named 17 is `$x`.
+    /// with `sections` and a segment loading each allocated one. Each section
+    /// links to the section-name string table, so a symbol named 0 is unnamed
+    /// and one named 17 is `$x`.
     fn code_in(e_type: u16, entry: u64, sections: &[Section<'_>]) -> Result<Code> {
         let file = file_in(e_type, entry, sections);
-        code(&object::File::parse(file.as_bytes()).unwrap())
+        code(&object::File::parse(file.as_bytes()).unwrap()).map(Option::unwrap)
     }
 
     /// The file whose code [`code_in`] finds, in words, since `object` reads
@@ -2965,21 +2592,15 @@ mod tests {
                 elf.resize(elf.len().next_multiple_of(8), 0);
             }
             headers.extend(header(1, kind, flags, address, elf.len(), bytes.len()));
-            let mut segment = |kind: u32| {
+            if flags & object::elf::SHF_ALLOC != 0 {
                 let size = bytes.len() as u64;
-                segments.extend(kind.to_le_bytes());
+                segments.extend(object::elf::PT_LOAD.to_le_bytes());
                 segments.extend([0; 4]);
                 segments.extend(
                     [elf.len() as u64, address, address, size, size, 1]
                         .map(u64::to_le_bytes)
                         .concat(),
                 );
-            };
-            if flags & object::elf::SHF_ALLOC != 0 {
-                segment(object::elf::PT_LOAD);
-            }
-            if kind == object::elf::SHT_DYNAMIC {
-                segment(object::elf::PT_DYNAMIC);
             }
             elf.extend_from_slice(bytes);
         }
@@ -3178,129 +2799,43 @@ mod tests {
         let bytes = [0x73, 0, 0, 0, 0x82, 0x80];
         for e_type in [object::elf::ET_DYN, object::elf::ET_EXEC] {
             let sections = [(object::elf::SHT_PROGBITS, flags, 0, &bytes[..])];
-            let Err(Error::UnsupportedExecutable(error)) = code_in(e_type, 0, &sections) else {
-                panic!("entered at 0");
-            };
-            assert!(error.contains("missing RV64 code sections"), "{error}");
+            let code = code_in(e_type, 0, &sections).unwrap();
+            assert_eq!(code.ranges.len(), 0, "entered at 0");
         }
     }
 
     #[test]
-    fn dynamic_entries_end_at_the_first_null() {
-        use object::elf::{DT_INIT, DT_NULL, ET_DYN, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE};
-        let ecall_ret = [0x73, 0, 0, 0, 0x82, 0x80];
-        let text = (
-            object::elf::SHT_PROGBITS,
-            SHF_ALLOC | SHF_EXECINSTR,
-            0x1000,
-            &ecall_ret[..],
+    fn only_files_without_executable_code_pass_through() {
+        use object::elf::{ET_DYN, PF_X, SHF_ALLOC, SHT_PROGBITS};
+        let mut file = file_in(
+            ET_DYN,
+            0,
+            &[(SHT_PROGBITS, SHF_ALLOC, 0x1000, &[0x73, 0, 0, 0])],
         );
-        let dynamic = |entries: [(u32, u64); 2]| {
-            entries
-                .map(|(tag, value)| [u64::from(tag), value].map(u64::to_le_bytes).concat())
-                .concat()
-        };
-        let code = |entries| {
-            let dynamic = dynamic(entries);
-            let table = (
-                object::elf::SHT_DYNAMIC,
-                SHF_ALLOC | SHF_WRITE,
-                0x2000,
-                &dynamic[..],
-            );
-            code_in(ET_DYN, 0, &[text, table])
-        };
-        let code_at_init = code([(DT_INIT, 0x1000), (DT_NULL, 0)]).unwrap();
-        assert_eq!(code_at_init.ranges[0].vaddr, 0x1000);
-        // A stale DT_INIT in the unused entries after the terminator.
-        let Err(Error::UnsupportedExecutable(error)) = code([(DT_NULL, 0), (DT_INIT, 0x1000)])
-        else {
-            panic!("an entry past DT_NULL taken as code");
-        };
-        assert!(error.contains("missing RV64 code sections"), "{error}");
+        let bytes = file.as_bytes();
+        assert_eq!(crate::hook_syscalls_in_elf(bytes, None).unwrap(), bytes);
+        // Code in a segment that no executable section covers is refused.
+        let bytes = file.as_mut_bytes();
+        let segment =
+            usize::try_from(u64::from_le_bytes(bytes[32..40].try_into().unwrap())).unwrap();
+        bytes[segment + 4..segment + 8].copy_from_slice(&PF_X.to_le_bytes());
+        let error = crate::hook_syscalls_in_elf(file.as_bytes(), None).unwrap_err();
+        assert!(
+            error.to_string().contains("without executable sections"),
+            "{error}"
+        );
     }
 
     #[test]
-    fn descent_starts_at_resolvers_and_init_array_entries() {
+    fn array_words_name_code_only_in_an_exec() {
         use object::elf::{
-            ET_DYN, R_RISCV_64, R_RISCV_IRELATIVE, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_DYNSYM,
-            SHT_INIT_ARRAY, SHT_PROGBITS, SHT_RELA,
-        };
-        let rela = |offset: u64, symbol: u64, kind: u32, addend: u64| {
-            [offset, symbol << 32 | u64::from(kind), addend]
-                .map(u64::to_le_bytes)
-                .concat()
+            ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_INIT_ARRAY, SHT_PROGBITS,
         };
         let ecall_ret = [0x73, 0, 0, 0, 0x82, 0x80];
-        let text = (
-            SHT_PROGBITS,
-            SHF_ALLOC | SHF_EXECINSTR,
-            0x1000,
-            &ecall_ret[..],
-        );
-        let ranges = |sections: &[Section<'_>]| {
-            code_in(ET_DYN, 0, sections).map(|code| {
-                code.ranges
-                    .iter()
-                    .map(|range| (range.vaddr, range.size))
-                    .collect::<Vec<_>>()
-            })
-        };
-        // A private IFUNC resolver, named by no symbol.
-        let resolver = rela(0x3000, 0, R_RISCV_IRELATIVE, 0x1000);
-        let relocations = (SHT_RELA, SHF_ALLOC, 0x3000, &resolver[..]);
-        assert_eq!(ranges(&[text, relocations]).unwrap(), [(0x1000, 6)]);
-        // An init-array entry relocated against a global symbol that is not
-        // a function, so neither a relative relocation nor `.dynsym` names it.
-        let mut symbols = alloc::vec![0; 24];
-        symbols.extend([0, 0, 0, 0, 0x10, 0, 1, 0]); // STB_GLOBAL, STT_NOTYPE, in section 1
-        symbols.extend([0x1000u64, 0].map(u64::to_le_bytes).concat());
-        let symbols = (SHT_DYNSYM, SHF_ALLOC, 0x2000, &symbols[..]);
-        let array = (SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, 0x3000, &[0; 8][..]);
-        let entry = rela(0x3000, 1, R_RISCV_64, 0);
-        let relocations = (SHT_RELA, SHF_ALLOC, 0x4000, &entry[..]);
-        assert_eq!(
-            ranges(&[text, symbols, array, relocations]).unwrap(),
-            [(0x1000, 6)]
-        );
-        // Other relocations do not name code, even against the same symbol.
-        let data = rela(0x3008, 1, R_RISCV_64, 0);
-        let relocations = (SHT_RELA, SHF_ALLOC, 0x4000, &data[..]);
-        let Err(Error::UnsupportedExecutable(error)) = ranges(&[text, symbols, array, relocations])
-        else {
-            panic!("data relocations taken as code");
-        };
-        assert!(error.contains("missing RV64 code sections"), "{error}");
-    }
-
-    #[test]
-    fn array_entries_are_relocated_values_or_exec_words() {
-        use object::elf::{
-            ET_DYN, ET_EXEC, R_RISCV_64, R_RISCV_NONE, R_RISCV_RELATIVE, SHF_ALLOC, SHF_EXECINSTR,
-            SHF_WRITE, SHT_DYNSYM, SHT_INIT_ARRAY, SHT_PROGBITS, SHT_RELA,
-        };
-        let ecall_ret = [0x73, 0, 0, 0, 0x82, 0x80];
-        // An undefined global symbol, an absolute one at 0x1000, and an IFUNC
-        // whose resolver is at 0xff8.
-        let mut symbols = alloc::vec![0; 24];
-        symbols.extend([0, 0, 0, 0, 0x10, 0, 0, 0]);
-        symbols.extend([0; 16]);
-        symbols.extend([0, 0, 0, 0, 0x10, 0, 0xf1, 0xff]);
-        symbols.extend(0x1000u64.to_le_bytes());
-        symbols.extend([0; 8]);
-        symbols.extend([0, 0, 0, 0, 0x1a, 0, 1, 0]);
-        symbols.extend(0xff8u64.to_le_bytes());
-        symbols.extend([0; 8]);
         // Where code is found in a file with `ecall; ret` at `text` and an init
-        // array holding `word`, whose slot a relocation of `kind` against
-        // `symbol`, with `addend`, fills, if any.
-        let found = |e_type, text: u64, word: u64, relocation: Option<(u32, u64, u64)>| {
+        // array holding `word`.
+        let found = |e_type, text: u64, word: u64| {
             let word = word.to_le_bytes();
-            let rela = relocation.map_or(Vec::new(), |(kind, symbol, addend)| {
-                [0x3000, symbol << 32 | u64::from(kind), addend]
-                    .map(u64::to_le_bytes)
-                    .concat()
-            });
             let sections = [
                 (
                     SHT_PROGBITS,
@@ -3308,120 +2843,16 @@ mod tests {
                     text,
                     &ecall_ret[..],
                 ),
-                (SHT_DYNSYM, SHF_ALLOC, 0x2000, &symbols[..]),
                 (SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, 0x3000, &word[..]),
-                (SHT_RELA, SHF_ALLOC, 0x4000, &rela[..]),
             ];
-            match code_in(e_type, 0, &sections) {
-                Ok(code) => Some(code.ranges[0].vaddr),
-                Err(Error::UnsupportedExecutable(error))
-                    if error.contains("missing RV64 code sections") =>
-                {
-                    None
-                }
-                Err(error) => panic!("{error:?}"),
-            }
+            let code = code_in(e_type, 0, &sections).unwrap();
+            code.ranges.first().map(|range| range.vaddr)
         };
-        let relative = |addend| Some((R_RISCV_RELATIVE, 0, addend));
-        // A zero-filled slot that a dynamic relocation fills, in an ET_EXEC.
-        assert_eq!(found(ET_EXEC, 0x1000, 0, relative(0x1000)), Some(0x1000));
-        // A slot that no relocation fills names its word only in an ET_EXEC.
-        assert_eq!(found(ET_EXEC, 0x1000, 0x1000, None), Some(0x1000));
-        assert_eq!(found(ET_DYN, 0x1000, 0x1000, None), None);
-        // A relocation replaces the word in its slot, even one against a
-        // symbol that another file defines.
-        assert_eq!(found(ET_EXEC, 0x1000, 0x1000, relative(0x5000)), None);
-        let undefined = Some((R_RISCV_64, 1, 0));
-        assert_eq!(found(ET_EXEC, 0x1000, 0x1000, undefined), None);
-        // An absolute symbol certainly names an address in an ET_EXEC only.
-        let absolute = Some((R_RISCV_64, 2, 0));
-        assert_eq!(found(ET_EXEC, 0x1000, 0, absolute), Some(0x1000));
-        assert_eq!(found(ET_DYN, 0x1000, 0, absolute), None);
-        // Symbol index 0 makes the addend the value, certainly an address in
-        // the file only in an ET_EXEC.
-        let addend = Some((R_RISCV_64, 0, 0x1000));
-        assert_eq!(found(ET_EXEC, 0x1000, 0, addend), Some(0x1000));
-        assert_eq!(found(ET_DYN, 0x1000, 0, addend), None);
-        // An IFUNC's value is its resolver's result.
-        let ifunc = Some((R_RISCV_64, 3, 8));
-        assert_eq!(found(ET_EXEC, 0x1000, 0, ifunc), None);
-        // R_RISCV_NONE writes nothing.
-        let none = Some((R_RISCV_NONE, 0, 0));
-        assert_eq!(found(ET_EXEC, 0x1000, 0x1000, none), Some(0x1000));
+        assert_eq!(found(ET_EXEC, 0x1000, 0x1000), Some(0x1000));
+        // Relocations fill an `ET_DYN` file's arrays.
+        assert_eq!(found(ET_DYN, 0x1000, 0x1000), None);
         // A zero word names no function, even with code at 0.
-        assert_eq!(found(ET_EXEC, 0, 0, None), None);
-    }
-
-    #[test]
-    fn dynamic_arrays_are_the_dynamic_linkers() {
-        use object::elf::{
-            DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_NULL,
-            DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ, ET_DYN, ET_EXEC, R_RISCV_RELATIVE, SHF_ALLOC,
-            SHF_EXECINSTR, SHF_WRITE, SHT_DYNAMIC, SHT_PROGBITS, SHT_RELA,
-        };
-        let ecall_ret = [0x73, 0, 0, 0, 0x82, 0x80];
-        // Where code is found in a file with `ecall; ret` at 0x1000, dynamic
-        // `tags`, and plain data at 0x3000 holding `word`, which a relative
-        // relocation fills with `relocated`, if any.
-        let found = |e_type, tags: &[(u32, u64)], word: u64, relocated: Option<u64>| {
-            let dynamic: Vec<u8> = tags
-                .iter()
-                .chain(&[(DT_NULL, 0)])
-                .flat_map(|&(tag, value)| [u64::from(tag), value].map(u64::to_le_bytes))
-                .flatten()
-                .collect();
-            let word = word.to_le_bytes();
-            let rela = relocated.map_or(Vec::new(), |addend| {
-                [0x3000, u64::from(R_RISCV_RELATIVE), addend]
-                    .map(u64::to_le_bytes)
-                    .concat()
-            });
-            let sections = [
-                (
-                    SHT_PROGBITS,
-                    SHF_ALLOC | SHF_EXECINSTR,
-                    0x1000,
-                    &ecall_ret[..],
-                ),
-                (SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, 0x2000, &dynamic[..]),
-                (SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0x3000, &word[..]),
-                (SHT_RELA, SHF_ALLOC, 0x4000, &rela[..]),
-            ];
-            match code_in(e_type, 0, &sections) {
-                Ok(code) => Ok(Some(code.ranges[0].vaddr)),
-                Err(Error::UnsupportedExecutable(error))
-                    if error.contains("missing RV64 code sections") =>
-                {
-                    Ok(None)
-                }
-                Err(Error::ParseError(error)) => Err(error),
-                Err(error) => panic!("{error:?}"),
-            }
-        };
-        for (array, size) in [
-            (DT_INIT_ARRAY, DT_INIT_ARRAYSZ),
-            (DT_FINI_ARRAY, DT_FINI_ARRAYSZ),
-            (DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ),
-        ] {
-            let tags = [(array, 0x3000), (size, 8)];
-            assert_eq!(found(ET_EXEC, &tags, 0x1000, None), Ok(Some(0x1000)));
-            assert_eq!(found(ET_DYN, &tags, 0, Some(0x1000)), Ok(Some(0x1000)));
-        }
-        // The last of a tag counts.
-        let tags = [
-            (DT_INIT_ARRAY, 0x5000),
-            (DT_INIT_ARRAY, 0x3000),
-            (DT_INIT_ARRAYSZ, 8),
-        ];
-        assert_eq!(found(ET_EXEC, &tags, 0x1000, None), Ok(Some(0x1000)));
-        // A partial slot, an array outside the image, and one without a size.
-        for tags in [
-            &[(DT_INIT_ARRAY, 0x3000), (DT_INIT_ARRAYSZ, 4)][..],
-            &[(DT_INIT_ARRAY, 0x5000), (DT_INIT_ARRAYSZ, 8)],
-            &[(DT_INIT_ARRAY, 0x3000)],
-        ] {
-            assert!(found(ET_EXEC, tags, 0x1000, None).is_err(), "{tags:x?}");
-        }
+        assert_eq!(found(ET_EXEC, 0, 0), None);
     }
 
     #[test]
@@ -3451,54 +2882,14 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_arrays_are_refused() {
-        use object::elf::{
-            ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_INIT_ARRAY, SHT_PROGBITS,
-        };
-        let ecall_ret = [0x73, 0, 0, 0, 0x82, 0x80];
-        let word = 0x1000u64.to_le_bytes();
-        let sections = [
-            (
-                SHT_PROGBITS,
-                SHF_ALLOC | SHF_EXECINSTR,
-                0x1000,
-                &ecall_ret[..],
-            ),
-            (SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, 0x3000, &word[..]),
-        ];
-        let mut file = file_in(ET_EXEC, 0x1000, &sections);
-        assert!(code(&object::File::parse(file.as_bytes()).unwrap()).is_ok());
-        // Move the array's bytes past the end of the file.
-        let bytes = file.as_mut_bytes();
-        let headers = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().unwrap()));
-        let sh_offset = headers.unwrap() + 2 * 64 + 24;
-        bytes[sh_offset..sh_offset + 8].copy_from_slice(&0x10_0000u64.to_le_bytes());
-        assert!(matches!(
-            code(&object::File::parse(file.as_bytes()).unwrap()),
-            Err(Error::ParseError(_))
-        ));
-    }
-
-    #[test]
-    fn absolute_values_are_only_possible_targets_in_a_shared_object() {
-        use object::elf::{
-            ET_DYN, ET_EXEC, R_RISCV_64, SHF_ALLOC, SHF_EXECINSTR, SHT_DYNSYM, SHT_PROGBITS,
-            SHT_RELA,
-        };
+    fn absolute_symbols_are_only_possible_targets_in_a_shared_object() {
+        use object::elf::{ET_DYN, ET_EXEC, SHF_ALLOC, SHF_EXECINSTR, SHT_DYNSYM, SHT_PROGBITS};
         let nop_ecall_ret = [0x13, 0, 0, 0, 0x73, 0, 0, 0, 0x82, 0x80];
         // An absolute global symbol at 0x1002, inside the nop.
         let mut symbols = alloc::vec![0; 24];
         symbols.extend([0, 0, 0, 0, 0x10, 0, 0xf1, 0xff]);
         symbols.extend(0x1002u64.to_le_bytes());
         symbols.extend([0; 8]);
-        // Data relocations naming 0x1004 through symbol index 0 and 0x1008
-        // through the absolute symbol.
-        let rela = [
-            [0x3000, u64::from(R_RISCV_64), 0x1005],
-            [0x3008, 1 << 32 | u64::from(R_RISCV_64), 6],
-        ]
-        .map(|entry| entry.map(u64::to_le_bytes).concat())
-        .concat();
         let targets = |e_type| {
             let sections = [
                 (
@@ -3508,142 +2899,14 @@ mod tests {
                     &nop_ecall_ret[..],
                 ),
                 (SHT_DYNSYM, SHF_ALLOC, 0x2000, &symbols[..]),
-                (SHT_RELA, SHF_ALLOC, 0x4000, &rela[..]),
             ];
             code_in(e_type, 0x1000, &sections).unwrap().targets
         };
-        // glibc and musl disagree on adding the load bias to these.
+        // glibc and musl disagree on adding the load bias to its value.
         let shared = targets(ET_DYN);
-        for address in [0x1002, 0x1004, 0x1008] {
-            assert!(!shared.certain.contains(&address), "{address:#x}");
-            assert!(shared.possible.contains(&address), "{address:#x}");
-        }
-        let fixed = targets(ET_EXEC);
-        assert!(fixed.certain.contains(&0x1002));
-        assert!(
-            fixed
-                .possible
-                .is_superset(&BTreeSet::from([0x1004, 0x1008]))
-        );
-    }
-
-    #[test]
-    fn the_dynamic_table_is_the_segments() {
-        use object::elf::{DT_INIT, DT_NULL, ET_DYN, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE};
-        use object::elf::{SHT_DYNAMIC, SHT_PROGBITS};
-        let ecall_ret = [0x73, 0, 0, 0, 0x82, 0x80];
-        let dynamic = [u64::from(DT_INIT), 0x1000, u64::from(DT_NULL), 0]
-            .map(u64::to_le_bytes)
-            .concat();
-        let sections = [
-            (
-                SHT_PROGBITS,
-                SHF_ALLOC | SHF_EXECINSTR,
-                0x1000,
-                &ecall_ret[..],
-            ),
-            (SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, 0x2000, &dynamic[..]),
-        ];
-        let mut file = file_in(ET_DYN, 0, &sections);
-        // Retype the dynamic section, as if the section headers had none.
-        let bytes = file.as_mut_bytes();
-        let headers = usize::try_from(u64::from_le_bytes(bytes[40..48].try_into().unwrap()));
-        let sh_type = headers.unwrap() + 2 * 64 + 4;
-        bytes[sh_type..sh_type + 4].copy_from_slice(&SHT_PROGBITS.to_le_bytes());
-        let code = code(&object::File::parse(file.as_bytes()).unwrap()).unwrap();
-        assert_eq!(code.ranges[0].vaddr, 0x1000);
-    }
-
-    #[test]
-    fn relr_sections_are_decoded_without_overflow() {
-        let words = |words: &[u64]| {
-            words
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect::<Vec<_>>()
-        };
-        // An address, a bitmap of the words after it, and one of the 63 after
-        // those.
-        assert_eq!(
-            relr_offsets(&words(&[0x1000, 0b1011, 0b11])).unwrap(),
-            [0x1000, 0x1008, 0x1018, 0x1200]
-        );
-        let malformed = |words: &[u8]| matches!(relr_offsets(words), Err(Error::ParseError(_)));
-        assert!(malformed(&words(&[0b11])));
-        assert!(malformed(&words(&[0x1000])[..4]));
-        assert!(malformed(&words(&[0xffff_ffff_ffff_fff0, 0b101])));
-        // A bitmap after the last address cannot start in the address space,
-        // which `object`'s iterator overflows on.
-        let relr = words(&[0xffff_ffff_ffff_fff8, 0b11]);
-        let sections = [
-            (
-                object::elf::SHT_PROGBITS,
-                object::elf::SHF_ALLOC | object::elf::SHF_EXECINSTR,
-                0x1000,
-                &[0x82, 0x80][..],
-            ),
-            (object::elf::SHT_RELR, object::elf::SHF_ALLOC, 0x2000, &relr),
-        ];
-        assert!(matches!(
-            code_in(object::elf::ET_DYN, 0x1000, &sections),
-            Err(Error::ParseError(_))
-        ));
-    }
-
-    #[test]
-    fn landing_pads_come_from_call_site_tables() {
-        // No landing-pad base or type table; two uleb128 call sites, one with
-        // a landing pad at 0x40.
-        let lsda = [0xff, 0xff, 0x01, 8, 0x10, 8, 0x40, 1, 0x20, 4, 0, 0];
-        assert_eq!(
-            landing_pads(&lsda, 0x1000),
-            LandingPads::At(alloc::vec![0x1040])
-        );
-        // With a type table and udata4 call sites.
-        let mut udata4 = alloc::vec![0xff, 0x9b, 0x05, 0x03, 13];
-        for value in [0u32, 4, 0x80] {
-            udata4.extend(value.to_le_bytes());
-        }
-        udata4.push(0);
-        assert_eq!(
-            landing_pads(&udata4, 0x1000),
-            LandingPads::At(alloc::vec![0x1080])
-        );
-        // A PC-relative call-site table, and a truncated one, are not read.
-        assert_eq!(
-            landing_pads(&[0xff, 0xff, 0x1b, 4, 0, 0, 0, 0], 0),
-            LandingPads::InFunction
-        );
-        assert_eq!(landing_pads(&lsda[..10], 0), LandingPads::InFunction);
-    }
-
-    #[test]
-    fn a_landing_pad_base_makes_all_code_opaque() {
-        let bytes = [0; 0x100];
-        let sections = [0x1000, 0x2000].map(|vaddr| Executable {
-            index: object::SectionIndex(1),
-            vaddr,
-            file_offset: 0,
-            bytes: &bytes,
-        });
-        let unknown = landing_pads(&[0xff, 0xff, 0x1b, 4, 0, 0, 0, 0], 0x1010);
-        let functions = [
-            (0x1000..0x1010, LandingPads::At(alloc::vec![0x1008])),
-            (0x1010..0x1020, unknown),
-        ];
-        assert_eq!(
-            unwind_targets(functions.clone(), &sections),
-            (alloc::vec![0x1008], alloc::vec![0x1010..0x1020])
-        );
-        // An absolute landing-pad base, in a fragment of the function at
-        // 0x1020, may put its pads in either section.
-        let based = landing_pads(&[0x00, 0, 0x20, 0, 0, 0, 0, 0, 0], 0x1020);
-        assert_eq!(based, LandingPads::Anywhere);
-        let functions = functions.into_iter().chain([(0x1020..0x1030, based)]);
-        assert_eq!(
-            unwind_targets(functions, &sections).1,
-            [0x1000..0x1100, 0x2000..0x2100]
-        );
+        assert!(!shared.certain.contains(&0x1002));
+        assert!(shared.possible.contains(&0x1002));
+        assert!(targets(ET_EXEC).certain.contains(&0x1002));
     }
 
     #[test]

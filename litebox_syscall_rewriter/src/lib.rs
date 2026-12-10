@@ -396,16 +396,16 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 /// (`SVC`) instructions. See the `aarch64` module docs.
 ///
 /// Returns the rewritten binary. Binaries that cannot or do not need to be
-/// patched (relocatable objects, non-ELF files, already-hooked binaries) are returned unchanged.
-/// ELFs without executable sections pass through on x86-64 and AArch64. An RV64
-/// file must have at least one code range, found from ELF mapping symbols or,
-/// in a stripped file, from unwind information and control flow; otherwise
-/// rewriting returns an error.
+/// patched (relocatable objects, non-ELF files, already-hooked binaries, ELFs
+/// without executable code) are returned unchanged: on x86-64, ELFs without
+/// executable sections; on AArch64 and RV64, ELFs without executable sections
+/// or segments.
 ///
 /// Returns `Err` for genuinely broken inputs (corrupt ELF, unsupported
 /// executables like Bun, arithmetic overflow) and for binaries that contain
 /// patch sites that could not be redirected. On RV64, a site out of reach of
-/// its gate or an unsupported instruction returns an error. On x86-64 and
+/// its gate, an unsupported instruction, or an executable segment without
+/// executable sections returns an error. On x86-64 and
 /// AArch64, an unpatchable site is replaced with a trapping instruction so it
 /// faults instead of escaping to the host kernel: `icebp; hlt` on x86-64, and
 /// `BRK` on AArch64 (where a patch site is an `SVC`, `MSR TPIDR_EL0`,
@@ -501,7 +501,7 @@ fn hook_syscalls_in_elf_inner(
                     "RV64 gates require Linux defaults and a per-thread callback".into(),
                 ));
             }
-            if footer_marks_hooked(buf, true) {
+            if has_trampoline_footer(buf, true) {
                 return Ok(input_binary.to_vec());
             }
             return riscv64::rewrite_elf(input_binary, &file);
@@ -1298,7 +1298,7 @@ fn text_sections(
 
 /// Check if the binary is already hooked by looking for TRAMPOLINE_MAGIC at the end of the file.
 fn is_already_hooked(input_binary: &[u8]) -> bool {
-    footer_marks_hooked(input_binary, false)
+    has_trampoline_footer(input_binary, false)
 }
 
 /// Whether `input_binary` ends with a valid trampoline footer. With `rv64`,
@@ -1306,7 +1306,7 @@ fn is_already_hooked(input_binary: &[u8]) -> bool {
 /// them: a trampoline below an `ET_DYN` image may start below address 0 and
 /// end above it. The footer may then also describe a pair of trampolines
 /// ([`litebox_trampoline::TRAMPOLINE_PAIR_MAGIC`]).
-fn footer_marks_hooked(input_binary: &[u8], rv64: bool) -> bool {
+fn has_trampoline_footer(input_binary: &[u8], rv64: bool) -> bool {
     let tail = &input_binary[input_binary
         .len()
         .saturating_sub(litebox_trampoline::TRAMPOLINE_FOOTER_MAX_SIZE)..];
@@ -3988,14 +3988,14 @@ mod tests {
             file
         };
         let valid = file(0x1000, 0x2000, 0x1000);
-        assert!(footer_marks_hooked(&valid, true));
+        assert!(has_trampoline_footer(&valid, true));
         assert!(!is_already_hooked(&valid));
         // The upper code must start on the first page after the lower code.
-        assert!(!footer_marks_hooked(&file(0x1000, 0x3000, 0x1000), true));
+        assert!(!has_trampoline_footer(&file(0x1000, 0x3000, 0x1000), true));
         // The lower pages must end at or below the upper ones.
-        assert!(!footer_marks_hooked(&file(0x2000, 0x3000, 0x0), true));
-        assert!(footer_marks_hooked(&file(0x800, 0x2000, 0), true));
-        assert!(!footer_marks_hooked(&file(0, 0x2000, 0x1000), true));
+        assert!(!has_trampoline_footer(&file(0x2000, 0x3000, 0x0), true));
+        assert!(has_trampoline_footer(&file(0x800, 0x2000, 0), true));
+        assert!(!has_trampoline_footer(&file(0, 0x2000, 0x1000), true));
     }
 
     #[test]
@@ -4023,13 +4023,13 @@ mod tests {
         // Below an image whose lowest PT_LOAD starts at 0x2000, a trampoline
         // spans -0x1000..0x2000.
         let lower = (0x1000, -0x1000, 0x3000);
-        assert!(footer_marks_hooked(&file(0x4000, &[lower]), true));
-        assert!(footer_marks_hooked(
+        assert!(has_trampoline_footer(&file(0x4000, &[lower]), true));
+        assert!(has_trampoline_footer(
             &file(0x4040, &[lower, (0x4000, 0x3000, 0x40)]),
             true
         ));
         // An upper trampoline below the lower one is not a valid pair.
-        assert!(!footer_marks_hooked(
+        assert!(!has_trampoline_footer(
             &file(0x2040, &[(0x1000, 0, 0x1000), (0x2000, -0x2000, 0x40)]),
             true
         ));

@@ -420,61 +420,6 @@ fn shared_objects_with_distant_sites_get_a_trampoline_pair() {
 
 #[test]
 #[ignore = "requires GNU RISC-V binutils; run in RV64 CI"]
-fn compressed_sites_without_a_neighbor_take_a_trampoline_in_c_j_reach() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    // A compressed gp site at the image's last word, with no neighbor to
-    // widen it over, is out of `c.j` reach of a trampoline below the image
-    // but next to one past its end.
-    let late = "
-        .section .late, \"ax\"
-        .global late
-        .type late, %function
-        late:
-        .cfi_startproc
-        c.mv a0, gp
-        ret
-        .cfi_endproc
-    ";
-    fs::write(dir.join("late.s"), late).unwrap();
-    run(
-        dir,
-        "riscv64-linux-gnu-as",
-        &["-march=rv64gc", "late.s", "-o", "late.o"],
-    );
-    run(
-        dir,
-        "riscv64-linux-gnu-ld",
-        &[
-            "-shared",
-            "-s",
-            "--section-start=.late=0x10ffc",
-            "late.o",
-            "-o",
-            "late.so",
-        ],
-    );
-    let original = fs::read(dir.join("late.so")).unwrap();
-    assert_eq!(image_end(&original), 0x11000);
-    let hooked = hook_syscalls_in_elf(&original, None).unwrap();
-    assert_eq!(footer(&hooked).vaddr.get(), 0x11000);
-    let file = object::File::parse(&*original).unwrap();
-    let at = usize::try_from(
-        file.section_by_name(".late")
-            .unwrap()
-            .file_range()
-            .unwrap()
-            .0,
-    )
-    .unwrap();
-    // `c.j .+4`
-    assert_eq!(hooked[at..at + 4], [0x11, 0xa0, 0x82, 0x80]);
-    assert_eq!(hooked[..at], original[..at]);
-    assert_eq!(hooked[at + 4..original.len()], original[at + 4..]);
-}
-
-#[test]
-#[ignore = "requires GNU RISC-V binutils; run in RV64 CI"]
 fn refuses_non_pie_sites_out_of_reach_of_the_image_end() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

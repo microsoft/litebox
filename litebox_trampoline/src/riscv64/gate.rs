@@ -299,7 +299,7 @@ pub fn emit_widened(
 /// the `auipc`'s result with an `auipc` and an `addi`, which reach ±2 GiB.
 /// The other gates relocate any instruction. Whether the jumps between the
 /// site and the gate reach is a separate question.
-pub fn relocates(kind: GateKind, pc: u64, gate: u64) -> bool {
+pub fn can_relocate(kind: GateKind, pc: u64, gate: u64) -> bool {
     match kind {
         GateKind::AuipcGp(upper) => relocated_auipc(pc, upper, gate).is_some(),
         GateKind::Ecall | GateKind::Gp { .. } => true,
