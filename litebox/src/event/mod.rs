@@ -5,7 +5,6 @@
 
 pub mod observer;
 pub mod polling;
-pub mod readiness_queue;
 pub mod wait;
 
 bitflags::bitflags! {

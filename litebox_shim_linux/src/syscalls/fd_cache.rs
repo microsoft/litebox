@@ -13,14 +13,13 @@ use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_common_linux::errno::Errno;
 
 use super::file::AnyTypedFd;
-use super::{epoll::EpollFile, inet::InetSocket, unix::UnixSocket};
+use super::{inet::InetSocket, unix::UnixSocket};
 use crate::{GlobalState, ShimPlatform, Task};
 
 // A late duplicate reply may be the only descriptor left for an object whose old
 // typed view is still in use by another syscall. Reuse its readiness registration.
 enum WeakFd<P: ShimPlatform> {
     Inet(Weak<InetSocket<P>>),
-    Epoll(Weak<EpollFile<P>>),
     Unix(Weak<UnixSocket<P>>),
 }
 
@@ -28,7 +27,6 @@ macro_rules! fd_variants {
     ($value:expr, $from:ident, $to:ident, $map:expr) => {
         match $value {
             $from::Inet(fd) => $map(fd).map($to::Inet),
-            $from::Epoll(fd) => $map(fd).map($to::Epoll),
             $from::Unix(fd) => $map(fd).map($to::Unix),
         }
     };
@@ -51,15 +49,6 @@ pub(crate) struct FilesState<P: ShimPlatform> {
 pub(crate) enum Fd<P: ShimPlatform> {
     Typed(AnyTypedFd<P>),
     Broker(FdInfo),
-}
-
-impl<P: ShimPlatform> Fd<P> {
-    pub(super) fn into_typed(self) -> Option<AnyTypedFd<P>> {
-        match self {
-            Self::Typed(fd) => Some(fd),
-            Self::Broker(_) => None,
-        }
-    }
 }
 
 struct Cache<P: ShimPlatform> {
@@ -173,16 +162,7 @@ impl<P: ShimPlatform> Mutation<'_, P> {
         {
             return Ok(None);
         }
-        let fd = if matches!(
-            info.kind,
-            FdKind::File
-                | FdKind::Event
-                | FdKind::Timer
-                | FdKind::PipeRead
-                | FdKind::PipeWrite
-                | FdKind::Pidfd
-                | FdKind::Vsock
-        ) {
+        let fd = if !matches!(info.kind, FdKind::Inet(_) | FdKind::Unix(_)) {
             Fd::Broker(info)
         } else if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
             Fd::Typed(fd)
@@ -257,16 +237,7 @@ impl<P: ShimPlatform> GlobalState<P> {
             FdKind::Unix(kind) => AnyTypedFd::Unix(Arc::new(
                 self.litebox.borrow_fd_unix_socket(handle, kind)?.into(),
             )),
-            FdKind::File
-            | FdKind::Event
-            | FdKind::Timer
-            | FdKind::PipeRead
-            | FdKind::PipeWrite
-            | FdKind::Pidfd
-            | FdKind::Vsock => {
-                unreachable!("descriptor has no typed view")
-            }
-            FdKind::Epoll => AnyTypedFd::Epoll(Arc::new(self.borrow_epoll(handle)?)),
+            _ => unreachable!("descriptor has no typed view"),
         })
     }
 }

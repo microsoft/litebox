@@ -42,10 +42,9 @@ use litebox_broker_protocol::fs::{
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
     FileRequest, FileResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
-    ProcessResponse, ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest,
-    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
-    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
-    UnixSocketResponse,
+    ProcessResponse, SegmentRequest, SegmentResponse, SharedFutexRequest, SharedFutexResponse,
+    SignalRequest, SignalResponse, SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
+    UnixSocketRequest, UnixSocketResponse,
 };
 use litebox_broker_protocol::process::{
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
@@ -55,9 +54,6 @@ use litebox_broker_protocol::process::{
     StartChildProcessRequest, StartChildWithExistingRunnerRequest, WriteChildMemoryRequest,
 };
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
-use litebox_broker_protocol::readiness_queue::{
-    CreateReadinessQueueResponse, MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE, TakeReadyResponse,
-};
 use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_LAYOUT, SHARED_BUFFER_SLOT_COUNT, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
     SharedBufferSlotIndex,
@@ -522,10 +518,6 @@ fn handle_request<Memory: SharedMemory>(
         }
         BrokerOperation::Signal(request) => {
             handle_signal_request(process, request, readiness_sink).map(BrokerResult::Signal)
-        }
-        BrokerOperation::ReadinessQueue(request) => {
-            handle_readiness_queue_request(process, request, shared_buffers, readiness_sink)
-                .map(BrokerResult::ReadinessQueue)
         }
         BrokerOperation::ProcessGroup(request) => {
             handle_process_group_request(process, request).map(BrokerResult::ProcessGroup)
@@ -2026,78 +2018,6 @@ fn handle_signal_request(
         }
     };
     response.map_err(RequestFailure::from)
-}
-
-fn handle_readiness_queue_request<Memory: SharedMemory>(
-    process: &BrokerProcess,
-    request: ReadinessQueueRequest,
-    shared_buffers: &SharedBufferPool<Memory>,
-    readiness_sink: &Arc<dyn ReadinessSink>,
-) -> RequestResult<ReadinessQueueResponse> {
-    use litebox_broker_core::readiness_queue;
-
-    match request {
-        ReadinessQueueRequest::Create => {
-            let handle = readiness_queue::create(process, readiness_sink)?;
-            Ok(ReadinessQueueResponse::Create(
-                CreateReadinessQueueResponse { handle },
-            ))
-        }
-        ReadinessQueueRequest::Add(request) => Ok(readiness_queue::add(
-            process,
-            request.queue,
-            request.target,
-            request.key,
-            request.interest,
-        )?
-        .map_or_else(ReadinessQueueResponse::Failed, |()| {
-            ReadinessQueueResponse::Add
-        })),
-        ReadinessQueueRequest::Modify(request) => Ok(readiness_queue::modify(
-            process,
-            request.queue,
-            request.target,
-            request.key,
-            request.interest,
-        )?
-        .map_or_else(ReadinessQueueResponse::Failed, |()| {
-            ReadinessQueueResponse::Modify
-        })),
-        ReadinessQueueRequest::Remove(request) => {
-            Ok(
-                readiness_queue::remove(process, request.queue, request.target, request.key)?
-                    .map_or_else(ReadinessQueueResponse::Failed, |()| {
-                        ReadinessQueueResponse::Remove
-                    }),
-            )
-        }
-        ReadinessQueueRequest::TakeReady(request) => {
-            const MAX_LENGTH: u32 = MAX_READINESS_QUEUE_EVENTS * READY_EVENT_SIZE;
-            let length = request.buffer.length();
-            if length == 0 || length % READY_EVENT_SIZE != 0 {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            // Validate and allocate before taking events, which a later
-            // failure would lose.
-            validate_shared_buffer(request.buffer, MAX_LENGTH)?;
-            let mut encoded = Vec::new();
-            encoded
-                .try_reserve_exact(length as usize)
-                .map_err(|_| RequestFailure::Respond(ErrorCode::OutOfMemory))?;
-            let events = readiness_queue::take_ready(
-                process,
-                request.queue,
-                (length / READY_EVENT_SIZE) as usize,
-            )?;
-            for event in &events {
-                encoded.extend_from_slice(&event.encode());
-            }
-            write_shared_buffer(shared_buffers, request.buffer, &encoded, MAX_LENGTH)?;
-            Ok(ReadinessQueueResponse::TakeReady(TakeReadyResponse {
-                count: u32::try_from(events.len()).expect("takes are bounded"),
-            }))
-        }
-    }
 }
 
 fn handle_process_group_request(

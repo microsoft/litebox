@@ -12,9 +12,7 @@
 use bitflags::bitflags;
 use thiserror::Error;
 
-use crate::ObjectHandle;
 use crate::readiness::ReadinessFlags;
-use crate::shared_buffer::SharedBufferSequence;
 
 /// Maximum number of ready events one take-ready request returns.
 pub const MAX_READINESS_QUEUE_EVENTS: u32 = 4096;
@@ -45,94 +43,6 @@ wire_struct! {
         pub flags: ReadinessQueueEntryFlags,
         /// Caller-chosen value returned with each of the entry's events.
         pub token: u64,
-    }
-}
-
-wire_struct! {
-    /// Response to a readiness queue create request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct CreateReadinessQueueResponse {
-        /// Created queue handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Request to add an entry to a readiness queue.
-    ///
-    /// Fails with [`ReadinessQueueError::AlreadyRegistered`] if the queue has an
-    /// entry for `target` and `key`. The broker returns `UnsupportedOperation` if
-    /// `target` has no readiness to watch or is itself a readiness queue.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct AddReadinessQueueEntryRequest {
-        /// Queue handle.
-        pub queue: ObjectHandle,
-        /// Object to watch.
-        pub target: ObjectHandle,
-        /// Caller-chosen key distinguishing entries for the same object.
-        pub key: u64,
-        /// Watched readiness and reporting mode.
-        pub interest: ReadinessQueueInterest,
-    }
-}
-
-wire_struct! {
-    /// Request to replace an entry's interest, re-enabling a disabled one-shot
-    /// entry.
-    ///
-    /// Fails with [`ReadinessQueueError::NotRegistered`] if the queue has no entry
-    /// for `target` and `key`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ModifyReadinessQueueEntryRequest {
-        /// Queue handle.
-        pub queue: ObjectHandle,
-        /// Watched object.
-        pub target: ObjectHandle,
-        /// Key the entry was added with.
-        pub key: u64,
-        /// New watched readiness and reporting mode.
-        pub interest: ReadinessQueueInterest,
-    }
-}
-
-wire_struct! {
-    /// Request to remove an entry from a readiness queue.
-    ///
-    /// Fails with [`ReadinessQueueError::NotRegistered`] if the queue has no entry
-    /// for `target` and `key`.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct RemoveReadinessQueueEntryRequest {
-        /// Queue handle.
-        pub queue: ObjectHandle,
-        /// Watched object.
-        pub target: ObjectHandle,
-        /// Key the entry was added with.
-        pub key: u64,
-    }
-}
-
-wire_struct! {
-    /// Request to take ready events from a readiness queue without waiting.
-    ///
-    /// The broker writes up to `buffer.length() / READY_EVENT_SIZE` encoded
-    /// [`ReadyEvent`]s to `buffer`. The buffer length must be a nonzero multiple
-    /// of [`READY_EVENT_SIZE`] holding at most [`MAX_READINESS_QUEUE_EVENTS`]
-    /// events. Waiters wait for the queue's `READ` readiness instead.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TakeReadyRequest {
-        /// Queue handle.
-        pub queue: ObjectHandle,
-        /// Destination for the encoded events.
-        pub buffer: SharedBufferSequence,
-    }
-}
-
-wire_struct! {
-    /// Response to a take-ready request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TakeReadyResponse {
-        /// Number of events written to the request's buffer, possibly zero.
-        pub count: u32,
     }
 }
 

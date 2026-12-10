@@ -5,7 +5,6 @@ use litebox_broker_local::BrokerLocalError;
 use litebox_broker_protocol::error::ErrorCode;
 use thiserror::Error;
 
-use crate::event::{polling::TryOpError, readiness_queue::ReadinessQueueError};
 use crate::sync::futex::FutexError;
 use crate::sync::futex::shared::SharedFutexError;
 
@@ -94,34 +93,6 @@ impl<E> From<BrokerLocalError<E>> for BrokerControlError {
             | BrokerLocalError::UnexpectedResponseId { .. } => Self::AssociationFailed,
             BrokerLocalError::Broker(error) => Self::Broker(error),
             BrokerLocalError::Fault => Self::Fault,
-        }
-    }
-}
-
-impl From<BrokerObjectError> for TryOpError<ReadinessQueueError> {
-    fn from(error: BrokerObjectError) -> Self {
-        match error {
-            BrokerObjectError::WouldBlock => Self::TryAgain,
-            error => Self::Other(error.into()),
-        }
-    }
-}
-
-impl From<BrokerObjectError> for ReadinessQueueError {
-    fn from(error: BrokerObjectError) -> Self {
-        match error {
-            BrokerObjectError::WouldBlock => Self::WouldBlock,
-            BrokerObjectError::ResourceExhausted => Self::ResourceExhausted,
-            BrokerObjectError::OutOfMemory => Self::OutOfMemory,
-            BrokerObjectError::PermissionDenied => Self::PermissionDenied,
-            // A target the queue cannot watch through this reference, such
-            // as one opened without the right to observe it.
-            BrokerObjectError::InvalidObject | BrokerObjectError::UnsupportedOperation => {
-                Self::UnsupportedTarget
-            }
-            BrokerObjectError::Control
-            | BrokerObjectError::PeerClosed
-            | BrokerObjectError::Fault => Self::Io,
         }
     }
 }

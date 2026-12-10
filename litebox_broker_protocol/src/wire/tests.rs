@@ -6,8 +6,9 @@ use core::time::Duration;
 
 use crate::error::ErrorCode;
 use crate::fd::{
-    DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
-    FdResponse, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, VsockOperation,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation,
+    FdRequest, FdResponse, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget,
+    VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -22,10 +23,10 @@ use crate::fs::{
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
-    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification,
-    ReadinessQueueRequest, ReadinessQueueResponse, SegmentRequest, SegmentResponse,
-    SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, SocketRequest,
-    SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest, UnixSocketResponse,
+    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification, SegmentRequest,
+    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
+    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
+    UnixSocketResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -42,9 +43,7 @@ use crate::process_group::{
 };
 use crate::readiness::ReadinessFlags;
 use crate::readiness_queue::{
-    AddReadinessQueueEntryRequest, CreateReadinessQueueResponse, ModifyReadinessQueueEntryRequest,
     ReadinessQueueEntryFlags, ReadinessQueueError, ReadinessQueueInterest,
-    RemoveReadinessQueueEntryRequest, TakeReadyRequest, TakeReadyResponse,
 };
 use crate::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
@@ -228,7 +227,11 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
         fd(FdOperation::CancelIo(u64::MAX)),
-        fd(FdOperation::Poll(GuestFd(3))),
+        fd(FdOperation::Poll {
+            nfds: 3,
+            bitmap_len: 1,
+            buffer: sequence(2, 48)
+        }),
         fd(FdOperation::Stat(FileTarget::Fd(GuestFd(3)))),
         fd(FdOperation::Stat(FileTarget::Cwd)),
         fd(FdOperation::GetStatus(GuestFd(3))),
@@ -238,38 +241,34 @@ fn request_codec_round_trips_all_variants() {
             flags: FileOpenFlags::APPEND
         }),
         BrokerOperation::ReadClocks,
-        BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
-        BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Add(
-            AddReadinessQueueEntryRequest {
-                queue: handle,
-                target: ObjectHandle(u64::MAX),
-                key: u64::MAX,
-                interest: ReadinessQueueInterest {
-                    readiness: ReadinessFlags(u32::MAX),
-                    flags: ReadinessQueueEntryFlags::all(),
-                    token: u64::MAX,
-                },
-            },
-        )),
-        BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Modify(
-            ModifyReadinessQueueEntryRequest {
-                queue: handle,
-                target: ObjectHandle(7),
-                key: 0,
-                interest: ReadinessQueueInterest::default(),
-            },
-        )),
-        BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Remove(
-            RemoveReadinessQueueEntryRequest {
-                queue: handle,
-                target: ObjectHandle(7),
-                key: 3,
-            },
-        )),
-        BrokerOperation::ReadinessQueue(ReadinessQueueRequest::TakeReady(TakeReadyRequest {
-            queue: handle,
+        fd(FdOperation::Create {
+            object: FdCreate::Epoll,
+            cloexec: true
+        }),
+        fd(FdOperation::EpollCtl {
+            queue: GuestFd(3),
+            target: GuestFd(u32::MAX),
+            control: EpollControl::Add(ReadinessQueueInterest {
+                readiness: ReadinessFlags(u32::MAX),
+                flags: ReadinessQueueEntryFlags::all(),
+                token: u64::MAX,
+            }),
+        }),
+        fd(FdOperation::EpollCtl {
+            queue: GuestFd(3),
+            target: GuestFd(7),
+            control: EpollControl::Modify(ReadinessQueueInterest::default()),
+        }),
+        fd(FdOperation::EpollCtl {
+            queue: GuestFd(3),
+            target: GuestFd(7),
+            control: EpollControl::Delete,
+        }),
+        fd(FdOperation::EpollTake {
+            queue: GuestFd(3),
+            expected: Some(handle),
             buffer: sequence(4, 48),
-        })),
+        }),
         BrokerOperation::SharedFutex(SharedFutexRequest::IssueMemoryId),
         BrokerOperation::SharedFutex(SharedFutexRequest::CreateWaiter),
         BrokerOperation::SharedFutex(SharedFutexRequest::Arm(FutexArmRequest {
@@ -1352,7 +1351,7 @@ fn response_codec_round_trips_all_variants() {
             blksize: 4096,
             times: None,
         })),
-        BrokerResult::Fd(FdResponse::Readiness(ReadinessFlags::READ)),
+        BrokerResult::Fd(FdResponse::Polled(u32::MAX)),
         BrokerResult::ReadClocks(ReadClocksResponse {
             monotonic: Duration::new(1, 2),
             realtime: Duration::new(u64::MAX, 999_999_999),
@@ -1402,9 +1401,6 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::File(
             FileError::NoSuchFileOrDirectory
         ))),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Create(
-            CreateReadinessQueueResponse { handle }
-        )),
         BrokerResult::SharedFutex(SharedFutexResponse::IssueMemoryId(IssueMemoryIdResponse {
             memory: SharedMemoryId(u128::MAX - 1)
         })),
@@ -1421,18 +1417,16 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::SharedFutex(SharedFutexResponse::Disarm(FutexDisarmResponse {
             woken: false
         })),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Add),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Modify),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Remove),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::TakeReady(TakeReadyResponse {
-            count: u32::MAX
-        })),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Failed(
+        BrokerResult::Fd(FdResponse::EpollCtlFailed(
             ReadinessQueueError::AlreadyRegistered
         )),
-        BrokerResult::ReadinessQueue(ReadinessQueueResponse::Failed(
+        BrokerResult::Fd(FdResponse::EpollCtlFailed(
             ReadinessQueueError::NotRegistered
         )),
+        BrokerResult::Fd(FdResponse::EpollReady {
+            object: handle,
+            count: u32::MAX
+        }),
         BrokerResult::Signal(SignalResponse::Open(OpenSignalsResponse { handle })),
         BrokerResult::Signal(SignalResponse::Sent),
         BrokerResult::Signal(SignalResponse::Take(SignalEvent::Signal(PendingSignal {
@@ -1873,7 +1867,7 @@ fn decode_rejects_malformed_handshake_request_frames() {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::Fd(FdRequest {
                 pending_child: None,
-                operation: FdOperation::Poll(GuestFd(3)),
+                operation: FdOperation::Stat(FileTarget::Fd(GuestFd(3))),
             }),
         })),
         Err(WireError::WrongMessagePhase)
@@ -2014,15 +2008,6 @@ fn decode_rejects_malformed_request_frames() {
         decode_request(&unknown_signal_request),
         Err(WireError::InvalidTag)
     );
-    let mut unknown_readiness_queue_request = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Create),
-    });
-    unknown_readiness_queue_request[10] = 0xff;
-    assert_eq!(
-        decode_request(&unknown_readiness_queue_request),
-        Err(WireError::InvalidTag)
-    );
     let mut unknown_shared_futex_request = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::SharedFutex(SharedFutexRequest::CreateWaiter),
@@ -2053,18 +2038,18 @@ fn decode_rejects_malformed_request_frames() {
     }
     let mut unknown_readiness_queue_flags = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::ReadinessQueue(ReadinessQueueRequest::Add(
-            AddReadinessQueueEntryRequest {
-                queue: ObjectHandle(1),
-                target: ObjectHandle(2),
-                key: 3,
-                interest: ReadinessQueueInterest::default(),
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::EpollCtl {
+                queue: GuestFd(1),
+                target: GuestFd(2),
+                control: EpollControl::Add(ReadinessQueueInterest::default()),
             },
-        )),
+        }),
     });
-    // Phase, request ID, operation tag, family tag, two handles, key, and
-    // readiness precede the entry flags.
-    unknown_readiness_queue_flags[39] = 1 << 7;
+    // The entry flags precede the eight-byte token at the end of the frame.
+    let flags = unknown_readiness_queue_flags.len() - 9;
+    unknown_readiness_queue_flags[flags] = 1 << 7;
     assert_eq!(
         decode_request(&unknown_readiness_queue_flags),
         Err(WireError::InvalidTag)
@@ -2223,7 +2208,7 @@ fn decode_rejects_malformed_request_frames() {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            operation: FdOperation::Poll(GuestFd(3)),
+            operation: FdOperation::Stat(FileTarget::Fd(GuestFd(3))),
         }),
     });
     frame.push(0xff);
@@ -2995,7 +2980,7 @@ fn decode_rejects_malformed_response_frames() {
 
     let mut unknown_readiness_queue_error = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::ReadinessQueue(ReadinessQueueResponse::Failed(
+        result: BrokerResult::Fd(FdResponse::EpollCtlFailed(
             ReadinessQueueError::NotRegistered,
         )),
     });
@@ -3049,9 +3034,7 @@ fn decode_rejects_malformed_response_frames() {
 
     let mut frame = encode_response(&BrokerResponse {
         request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Fd(FdResponse::Readiness(
-            ReadinessFlags::READ | ReadinessFlags::WRITE,
-        )),
+        result: BrokerResult::Fd(FdResponse::Polled(3)),
     });
     frame.push(0xff);
     assert_eq!(decode_response(&frame), Err(WireError::TrailingBytes));

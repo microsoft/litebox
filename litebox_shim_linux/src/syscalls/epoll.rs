@@ -1,39 +1,26 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! epoll instances (`epoll_create(2)`) backed by LiteBox readiness queues.
+//! Linux readiness masks and transient poll/select sets.
 
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::vec::Vec;
 use litebox::{
     event::{
-        Events, IOPollable,
-        observer::Observer,
-        polling::TryOpError,
-        readiness_queue::{ReadinessInterest, ReadinessQueue, ReadinessTarget},
-        wait::{WaitContext, WaitError, Waker},
+        Events,
+        wait::{WaitContext, WaitError},
     },
-    guest_fd::{FdPollable, readiness_events},
-    process::ProcessError,
+    guest_fd::{FdIoError, readiness_events},
 };
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FdInfo, FdOperation, FdResponse, GuestFd},
-    readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadinessQueueEntryFlags},
+    fd::{FD_POLL_BITMAP_SIZE, GuestFd},
+    readiness::ReadinessFlags,
+    readiness_queue::{ReadinessQueueEntryFlags, ReadinessQueueInterest},
 };
-use litebox_common_linux::{EpollEvent, EpollOp, OFlags, errno::Errno};
+use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
-use super::{
-    fd_cache::Fd,
-    file::{FilesState, linux_status_flags, status_flags_change},
-    inet::InetSocketFd,
-    unix::UnixSocketFd,
-};
-use crate::{GlobalState, ShimPlatform, Task};
-
-pub(crate) type EpollFd<Platform> = EpollFile<Platform>;
+use super::fd_cache::fd_errno;
+use crate::{ShimPlatform, Task};
 
 bitflags::bitflags! {
     /// Linux's epoll flags.
@@ -46,170 +33,11 @@ bitflags::bitflags! {
     }
 }
 
-pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
-    Epoll(Arc<EpollFd<Platform>>),
-    Inet(Arc<InetSocketFd<Platform>>),
-    Unix(Arc<UnixSocketFd<Platform>>),
-    Broker(FdInfo),
-}
-
-impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
-    pub fn try_from(files: &FilesState<Platform>, number: GuestFd) -> Result<Self, Errno> {
-        use super::file::AnyTypedFd;
-        let fd = match files.fd(number)? {
-            Fd::Broker(info) => return Ok(Self::Broker(info)),
-            Fd::Typed(fd) => fd,
-        };
-        Ok(match fd {
-            AnyTypedFd::Inet(fd) => Self::Inet(fd),
-            AnyTypedFd::Epoll(fd) => Self::Epoll(fd),
-            AnyTypedFd::Unix(fd) => Self::Unix(fd),
-        })
-    }
-
-    /// Returns the interesting events now and monitors their occurrence in the future if the
-    /// observer is provided.
-    fn poll(
-        &self,
-        task: &Task<Platform>,
-        mask: Events,
-        observer: Option<Weak<dyn Observer<Events>>>,
-        lease: &mut Option<FdPollable<Platform>>,
-    ) -> Events {
-        let poll = |iop: &dyn IOPollable, observer| {
-            if let Some(observer) = observer {
-                iop.register_observer(observer, mask);
-            }
-            iop.check_io_events() & (mask | Events::ALWAYS_POLLED)
-        };
-        match self {
-            Self::Epoll(fd) => poll(&**fd, observer),
-            Self::Inet(fd) => poll(&**fd, observer),
-            Self::Unix(fd) => poll(&**fd, observer),
-            Self::Broker(info) => {
-                if let Some(observer) = observer {
-                    let pollable = task.global.litebox.observe_fd(info.handle);
-                    pollable.pollee().register_observer(observer, mask);
-                    *lease = Some(pollable);
-                }
-                // XXX: A close and reuse can make Poll sample a new object while the observer
-                // still follows the cached handle.
-                match task.fd_request(FdOperation::Poll(info.number)) {
-                    Ok(FdResponse::Readiness(flags)) => {
-                        readiness_events(flags) & (mask | Events::ALWAYS_POLLED)
-                    }
-                    Err(Errno::EBADF) => Events::NVAL,
-                    _ => Events::ERR,
-                }
-            }
-        }
-    }
-
-    /// Runs `f` on the object this descriptor refers to, as a readiness queue target.
-    ///
-    /// Fails with `EPERM` for an epoll descriptor: epoll instances cannot be nested.
-    fn with_target<R>(
-        &self,
-        global: &GlobalState<Platform>,
-        f: impl FnOnce(&ReadinessTarget<'_, Platform>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        match self {
-            EpollDescriptor::Broker(info) => f(&ReadinessTarget::Installed(info.handle)),
-            EpollDescriptor::Unix(fd) => global.with_unix_socket(fd, |socket| {
-                f(&ReadinessTarget::UnixSocket(socket.unix_socket()))
-            }),
-            EpollDescriptor::Inet(fd) => global.with_inet_socket(fd, |socket| {
-                f(&ReadinessTarget::InetSocket(socket.inet_socket()))
-            }),
-            EpollDescriptor::Epoll(_) => Err(Errno::EPERM),
-        }
-    }
-}
-
-/// An epoll instance, whose interest list and status flags its readiness queue owns, so
-/// processes that share it through `fork` share one interest list.
-///
-/// Interests are keyed by their target's open file description and the descriptor number they
-/// were added under, like Linux. Unlike Linux, epoll instances cannot be nested, `EPOLLPRI` is
-/// never reported, `EPOLLWAKEUP` is ignored, and `EPOLLEXCLUSIVE` only affects argument
-/// validation.
-pub(crate) struct EpollFile<Platform: ShimPlatform> {
-    queue: Arc<ReadinessQueue<Platform>>,
-}
-
-impl<Platform: ShimPlatform> EpollFile<Platform> {
-    /// Takes up to `maxevents` ready events, waiting for one if there are none.
-    ///
-    /// Returns no events if `cx` times out.
-    pub(crate) fn wait(
-        &self,
-        cx: &WaitContext<'_, Platform>,
-        maxevents: usize,
-    ) -> Result<Vec<EpollEvent>, Errno> {
-        // Allocate up front, since waiting consumes the events it takes.
-        let mut events = Vec::new();
-        events
-            .try_reserve_exact(maxevents.min(MAX_READINESS_QUEUE_EVENTS as usize))
-            .map_err(|_| Errno::ENOMEM)?;
-        match self.queue.wait(cx, maxevents) {
-            Ok(entries) => {
-                events.extend(
-                    entries
-                        .into_iter()
-                        .map(|entry| EpollEvent::new(entry.events.bits(), entry.token)),
-                );
-                Ok(events)
-            }
-            Err(TryOpError::WaitError(WaitError::TimedOut)) => Ok(Vec::new()),
-            Err(TryOpError::WaitError(WaitError::Interrupted)) => Err(Errno::EINTR),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub(crate) fn epoll_ctl(
-        &self,
-        global: &GlobalState<Platform>,
-        op: EpollOp,
-        fd: GuestFd,
-        file: &EpollDescriptor<Platform>,
-        event: Option<EpollEvent>,
-    ) -> Result<(), Errno> {
-        let key = u64::from(fd.0);
-        match op {
-            EpollOp::EpollCtlAdd => {
-                let interest = readiness_interest(op, event.unwrap())?;
-                file.with_target(global, |target| {
-                    Ok(self.queue.add(target, key, interest)?)
-                })
-            }
-            EpollOp::EpollCtlMod => {
-                let interest = readiness_interest(op, event.unwrap())?;
-                file.with_target(global, |target| {
-                    Ok(self.queue.modify(target, key, interest)?)
-                })
-            }
-            EpollOp::EpollCtlDel => {
-                file.with_target(global, |target| Ok(self.queue.remove(target, key)?))
-            }
-        }
-    }
-
-    /// Returns the access mode and status flags of the epoll instance.
-    pub(crate) fn get_status_flags(&self) -> Result<OFlags, Errno> {
-        linux_status_flags(self.queue.get_status_flags()?)
-    }
-
-    /// Changes the status flags in `mask` of the epoll instance to their values in `flags`,
-    /// ignoring flags other than `O_NONBLOCK` and `O_APPEND`.
-    pub(crate) fn set_status_flags(&self, mask: OFlags, flags: OFlags) -> Result<(), Errno> {
-        let (mask, flags) = status_flags_change(mask, flags);
-        self.queue.set_status_flags(mask, flags)?;
-        Ok(())
-    }
-}
-
 /// Converts the event of an `EPOLL_CTL_ADD` or `EPOLL_CTL_MOD` into a readiness queue interest.
-fn readiness_interest(op: EpollOp, event: EpollEvent) -> Result<ReadinessInterest, Errno> {
+pub(super) fn readiness_interest(
+    op: EpollOp,
+    event: EpollEvent,
+) -> Result<ReadinessQueueInterest, Errno> {
     let flags = EpollFlags::from_bits_retain(event.events);
     if flags.contains(EpollFlags::EXCLUSIVE) {
         // Like Linux, `EPOLLEXCLUSIVE` is allowed only when adding, and only together with
@@ -221,182 +49,141 @@ fn readiness_interest(op: EpollOp, event: EpollEvent) -> Result<ReadinessInteres
         }
     }
     let mut entry_flags = ReadinessQueueEntryFlags::empty();
-    if flags.contains(EpollFlags::EDGE_TRIGGER) {
-        entry_flags |= ReadinessQueueEntryFlags::EDGE_TRIGGERED;
-    }
-    if flags.contains(EpollFlags::ONE_SHOT) {
-        entry_flags |= ReadinessQueueEntryFlags::ONE_SHOT;
-    }
+    entry_flags.set(
+        ReadinessQueueEntryFlags::EDGE_TRIGGERED,
+        flags.contains(EpollFlags::EDGE_TRIGGER),
+    );
+    entry_flags.set(
+        ReadinessQueueEntryFlags::ONE_SHOT,
+        flags.contains(EpollFlags::ONE_SHOT),
+    );
     // Like Linux, errors and hangups are always reported.
-    let events = Events::from_bits_truncate(event.events)
-        & (Events::IN | Events::OUT | Events::RDHUP)
-        | Events::ERR
-        | Events::HUP;
-    Ok(ReadinessInterest {
-        events,
+    let events = Events::from_bits_truncate(event.events);
+    let mut readiness = ReadinessFlags::ERROR | ReadinessFlags::CLOSED;
+    for (event, flag) in [
+        (Events::IN, ReadinessFlags::READ),
+        (Events::OUT, ReadinessFlags::WRITE),
+        (Events::RDHUP, ReadinessFlags::HANGUP),
+    ] {
+        if events.contains(event) {
+            readiness = readiness | flag;
+        }
+    }
+    Ok(ReadinessQueueInterest {
+        readiness,
         flags: entry_flags,
         token: event.data,
     })
 }
 
-impl<Platform: ShimPlatform> IOPollable for EpollFile<Platform> {
-    fn register_observer(&self, observer: Weak<dyn Observer<Events>>, mask: Events) {
-        self.queue.register_observer(observer, mask);
-    }
-
-    fn check_io_events(&self) -> Events {
-        self.queue.check_io_events()
-    }
+pub(super) struct PollSet {
+    entries: Vec<PollEntry>,
+    bitmap: Vec<u8>,
+    distinct: usize,
 }
 
-impl<Platform: ShimPlatform> GlobalState<Platform> {
-    /// Runs `f` on the epoll instance at `fd`, without holding the descriptor table.
-    pub(crate) fn with_epoll<R>(
-        &self,
-        fd: &EpollFd<Platform>,
-        f: impl FnOnce(&EpollFile<Platform>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        f(fd)
-    }
-
-    pub(crate) fn borrow_epoll(
-        &self,
-        handle: ObjectHandle,
-    ) -> Result<EpollFd<Platform>, ProcessError> {
-        Ok(EpollFile {
-            queue: Arc::new(self.litebox.borrow_fd_readiness_queue(handle)?),
-        })
-    }
-}
-
-/// A poll set used for transient polling of a set of files. Designed for use
-/// with the `poll` and `ppoll` syscalls.
-pub(crate) struct PollSet<Platform: ShimPlatform> {
-    entries: Vec<PollEntry<Platform>>,
-}
-
-struct PollEntry<Platform: ShimPlatform> {
+struct PollEntry {
     fd: Option<GuestFd>,
     mask: Events,
     revents: Events,
-    observer: Option<Arc<PollEntryObserver<Platform>>>,
-    lease: Option<FdPollable<Platform>>,
+    object: Option<ObjectHandle>,
 }
 
-struct PollEntryObserver<Platform: ShimPlatform>(Waker<Platform>);
-
-impl<Platform: ShimPlatform> Clone for PollEntryObserver<Platform> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<Platform: ShimPlatform> PollSet<Platform> {
-    /// Returns a new empty `PollSet` with the given interest capacity.
-    pub fn with_capacity(capacity: usize) -> Option<Self> {
+impl PollSet {
+    pub(super) fn with_capacity(capacity: usize) -> Result<Self, Errno> {
         let mut entries = Vec::new();
-        entries.try_reserve_exact(capacity).ok()?;
-        Some(Self { entries })
+        entries
+            .try_reserve_exact(capacity)
+            .map_err(|_| Errno::ENOMEM)?;
+        Ok(Self {
+            entries,
+            bitmap: Vec::new(),
+            distinct: 0,
+        })
     }
 
-    /// Adds an fd to the poll set with the given event mask.
-    ///
-    /// If fd is absent, its entry is ignored during polling.
-    pub fn add_fd(&mut self, fd: Option<GuestFd>, mask: Events) {
+    pub(super) fn add_fd(&mut self, fd: Option<GuestFd>, mask: Events) -> Result<(), Errno> {
+        if let Some(fd) = fd {
+            let index = fd.0 as usize / 8;
+            if index < FD_POLL_BITMAP_SIZE {
+                if index >= self.bitmap.len() {
+                    self.bitmap
+                        .try_reserve(index + 1 - self.bitmap.len())
+                        .map_err(|_| Errno::ENOMEM)?;
+                    self.bitmap.resize(index + 1, 0);
+                }
+                let bit = 1 << (fd.0 % 8);
+                let byte = &mut self.bitmap[index];
+                self.distinct += usize::from(*byte & bit == 0);
+                *byte |= bit;
+            }
+        }
+        self.entries.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         self.entries.push(PollEntry {
             fd,
             mask: mask | Events::ALWAYS_POLLED,
             revents: Events::empty(),
-            observer: None,
-            lease: None,
+            object: None,
         });
+        Ok(())
     }
 
-    fn scan_once(
+    pub(super) fn wait<P: ShimPlatform>(
         &mut self,
-        files: &FilesState<Platform>,
-        task: &Task<Platform>,
-        waker: Option<&Waker<Platform>>,
-    ) -> bool {
-        // XXX: Batch the broker readiness samples for the whole scan.
-        let mut is_ready = false;
-        for entry in &mut self.entries {
-            let Some(fd) = entry.fd else { continue };
-            entry.revents = if let Ok(poll_descriptor) = EpollDescriptor::try_from(files, fd) {
-                let observer = if !is_ready && let Some(waker) = waker {
-                    // TODO: a separate allocation is necessary here
-                    // because registering an observer twice with two
-                    // different event masks results in the last one
-                    // replacing the first. If this is changed to
-                    // instead combine the new event mask into the existing
-                    // registration's mask, then we can use a single observer
-                    // for all entries.
-                    let observer = Arc::new(PollEntryObserver(waker.clone()));
-                    let weak = Arc::downgrade(&observer);
-                    entry.observer = Some(observer);
-                    Some(weak as _)
-                } else {
-                    // The poll set is already ready, or we have already
-                    // registered the observer for this entry.
-                    None
+        cx: &WaitContext<'_, P>,
+        task: &Task<P>,
+        nfds: u32,
+    ) -> Result<(), Errno> {
+        let litebox = &task.global.litebox;
+        let mut wait = litebox.fd_readiness_wait(cx);
+        let pending_child = task.pending_fd_child();
+        let mut samples = Vec::new();
+        loop {
+            let sequence = wait.begin_scan();
+            litebox
+                .poll_fds(
+                    pending_child,
+                    nfds,
+                    &self.bitmap,
+                    self.distinct,
+                    &mut samples,
+                )
+                .map_err(|error| fd_errno(error, Errno::ENOMEM))?;
+            let mut ready = false;
+            for entry in &mut self.entries {
+                entry.object = None;
+                entry.revents = match entry.fd {
+                    None => Events::empty(),
+                    Some(fd) => match samples.binary_search_by_key(&fd, |sample| sample.fd) {
+                        Ok(index) => {
+                            let sample = samples[index];
+                            entry.object = Some(sample.object);
+                            readiness_events(sample.readiness) & entry.mask
+                        }
+                        Err(_) => Events::NVAL,
+                    },
                 };
-                // TODO: add machinery to unregister the observer to avoid leaks.
-                poll_descriptor.poll(task, entry.mask, observer, &mut entry.lease)
-            } else {
-                Events::NVAL
-            };
-            if !entry.revents.is_empty() {
-                is_ready = true;
+                ready |= !entry.revents.is_empty();
+            }
+            if ready {
+                return Ok(());
+            }
+            let interests = self
+                .entries
+                .iter()
+                .filter_map(|entry| Some((entry.object?, entry.mask)));
+            match wait.wait(cx, sequence, interests) {
+                Ok(()) => {}
+                Err(FdIoError::Wait(WaitError::TimedOut)) => return Ok(()),
+                Err(FdIoError::Wait(WaitError::Interrupted)) => return Err(Errno::ERESTARTNOHAND),
+                Err(FdIoError::Broker(error)) => return Err(fd_errno(error, Errno::ENOMEM)),
+                Err(_) => return Err(Errno::EIO),
             }
         }
-        is_ready
     }
 
-    /// Scans the poll set for ready fds once.
-    pub fn scan(&mut self, files: &FilesState<Platform>, task: &Task<Platform>) {
-        self.scan_once(files, task, None);
-    }
-
-    /// Waits for any of the fds in the poll set to become ready.
-    pub fn wait(
-        &mut self,
-        cx: &WaitContext<'_, Platform>,
-        files: &FilesState<Platform>,
-        task: &Task<Platform>,
-    ) -> Result<(), WaitError> {
-        if self.scan_once(files, task, None) {
-            return Ok(());
-        }
-
-        let mut register = true;
-        cx.wait_until(|| {
-            if self.scan_once(files, task, register.then_some(cx.waker())) {
-                return true;
-            }
-            // Don't register observers again in the next iteration.
-            register = false;
-            false
-        })
-    }
-
-    /// Returns the accumulated `revents` for each entry in the poll set.
-    ///
-    /// These are only valid after a call to `wait_or_timeout`.
-    pub fn revents(&self) -> impl Iterator<Item = Events> + '_ {
-        self.entries.iter().map(|entry| entry.revents)
-    }
-
-    /// Returns the accumulated `revents` and corresponding fds for each entry in the poll set.
-    ///
-    /// These are only valid after a call to `wait_or_timeout`.
-    pub fn revents_with_fds(&self) -> impl Iterator<Item = (Option<GuestFd>, Events)> + '_ {
+    pub(super) fn revents(&self) -> impl Iterator<Item = (Option<GuestFd>, Events)> + '_ {
         self.entries.iter().map(|entry| (entry.fd, entry.revents))
-    }
-}
-
-impl<Platform: ShimPlatform> Observer<Events> for PollEntryObserver<Platform> {
-    fn on_events(&self, _events: &Events) {
-        self.0.wake();
     }
 }
 
@@ -405,17 +192,12 @@ mod test {
     use crate::syscalls::tests::TestPlatform;
     use crate::{Task, UserPtr, UserPtrMut};
     use litebox::event::Events;
-    use litebox::event::wait::WaitState;
     use litebox_broker_protocol::fd::GuestFd;
-    use litebox_common_linux::{EpollCreateFlags, EpollEvent, EpollOp, OFlags, errno::Errno};
-
-    use crate::syscalls::file::FilesState;
+    use litebox_common_linux::{
+        EpollCreateFlags, EpollEvent, EpollOp, OFlags, Pollfd, TimeParam, errno::Errno,
+    };
 
     extern crate std;
-
-    fn platform() -> &'static TestPlatform {
-        crate::syscalls::tests::test_platform()
-    }
 
     fn epoll_create(task: &Task<TestPlatform>) -> i32 {
         i32::try_from(task.sys_epoll_create(EpollCreateFlags::empty()).unwrap()).unwrap()
@@ -486,56 +268,54 @@ mod test {
     #[test]
     fn test_poll() {
         let task = crate::syscalls::tests::init_platform();
-
-        let mut set = super::PollSet::with_capacity(0).unwrap();
         let (rfd_u, wfd_u) = task
-            .do_pipe2(litebox_common_linux::OFlags::empty(), |_, _| Ok(()))
+            .do_pipe2(OFlags::empty(), |_, _| Ok(()))
             .expect("pipe2 failed");
         let rfd = i32::try_from(rfd_u.0).unwrap();
         let wfd = i32::try_from(wfd_u.0).unwrap();
-        let no_fds = FilesState::new();
-        let fds = task.files.borrow().clone();
-        set.add_fd(Some(rfd_u), Events::IN);
-
-        let revents = |set: &super::PollSet<TestPlatform>| {
-            let revents: std::vec::Vec<_> = set.revents().collect();
-            assert_eq!(revents.len(), 1);
-            revents[0]
+        let poll = |fds: &mut [Pollfd], timeout| {
+            task.sys_poll(
+                UserPtrMut::from_ptr(fds.as_mut_ptr()),
+                fds.len(),
+                TimeParam::Milliseconds(timeout),
+            )
+            .unwrap()
         };
-
-        set.wait(&WaitState::new(platform()).context(), &no_fds, &task)
-            .unwrap();
-        assert_eq!(revents(&set), Events::NVAL);
-
-        task.sys_write(wfd, [1], None).unwrap();
-        set.wait(&WaitState::new(platform()).context(), &fds, &task)
-            .unwrap();
-        assert_eq!(revents(&set), Events::IN);
-
-        let mut buf = [0; 1];
-        assert_eq!(task.sys_read(rfd, &mut buf, None).unwrap(), 1);
-        assert_eq!(buf, [1]);
-        set.wait(
-            &WaitState::new(platform())
-                .context()
-                .with_timeout(core::time::Duration::from_millis(100)),
-            &fds,
-            &task,
-        )
-        .unwrap_err();
-        assert!(revents(&set).is_empty());
+        let mut fds = [
+            Pollfd {
+                fd: rfd,
+                events: 1,
+                revents: 0,
+            },
+            Pollfd {
+                fd: rfd,
+                events: 4,
+                revents: 0,
+            },
+            Pollfd {
+                fd: -1,
+                events: 1,
+                revents: 99,
+            },
+            Pollfd {
+                fd: i32::MAX,
+                events: 1,
+                revents: 0,
+            },
+        ];
+        assert_eq!(poll(&mut fds, 0), 1);
+        assert_eq!(fds.map(|fd| fd.revents), [0, 0, 0, 32]);
+        assert_eq!(poll(&mut fds[..3], 10), 0);
 
         let writer = task.spawn_clone_for_test(move |task| {
             std::thread::sleep(core::time::Duration::from_millis(100));
             assert_eq!(task.sys_write(wfd, [1], None).unwrap(), 1);
         });
-
-        set.wait(&WaitState::new(platform()).context(), &fds, &task)
-            .unwrap();
-        assert_eq!(revents(&set), Events::IN);
-
-        let _ = task.sys_close(rfd);
-        let _ = task.sys_close(wfd);
+        assert_eq!(poll(&mut fds[..3], 1000), 1);
+        assert_eq!(fds.map(|fd| fd.revents), [1, 0, 0, 32]);
+        let mut buf = [0; 1];
+        assert_eq!(task.sys_read(rfd, &mut buf, None).unwrap(), 1);
+        assert_eq!(buf, [1]);
         writer.join().unwrap();
     }
 
@@ -648,33 +428,51 @@ mod test {
     }
 
     #[test]
-    fn test_pselect_ignores_the_descriptor_limit() {
+    fn test_poll_checks_the_soft_descriptor_limit() {
+        use litebox_common_linux::{Rlimit, RlimitResource, Timespec};
         let task = crate::syscalls::tests::init_platform();
-        let limit = litebox_common_linux::Rlimit {
-            rlim_cur: 3,
-            rlim_max: 3,
-        };
-        task.do_prlimit(litebox_common_linux::RlimitResource::NOFILE, Some(limit))
-            .unwrap();
+        task.do_prlimit(
+            RlimitResource::NOFILE,
+            Some(Rlimit {
+                rlim_cur: 3,
+                rlim_max: 64,
+            }),
+        )
+        .unwrap();
+        let mut pollfds = [Pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 4];
+        for (nfds, expected) in [(3, Ok(0)), (4, Err(Errno::EINVAL))] {
+            assert_eq!(
+                task.sys_poll(
+                    UserPtrMut::from_ptr(pollfds.as_mut_ptr()),
+                    nfds,
+                    TimeParam::Milliseconds(0)
+                ),
+                expected
+            );
+        }
 
         // Like Linux, `select` accepts sets larger than the descriptor limit, up to `INT_MAX` fds.
         let mut readfds = [0usize];
-        let mut timeout = litebox_common_linux::Timespec::from(core::time::Duration::ZERO);
+        let mut timeout = Timespec::from(core::time::Duration::ZERO);
         for (nfds, readfds) in [
+            (4, None),
             (
                 usize::BITS,
                 Some(UserPtrMut::from_ptr(readfds.as_mut_ptr())),
             ),
             (i32::MAX as u32, None),
         ] {
-            let timeout = UserPtrMut::from_ptr(&raw mut timeout);
             assert_eq!(
                 task.sys_pselect(
                     nfds,
                     readfds,
                     None,
                     None,
-                    litebox_common_linux::TimeParam::Timespec64(timeout),
+                    TimeParam::Timespec64(UserPtrMut::from_ptr(&raw mut timeout)),
                     None,
                 ),
                 Ok(0)

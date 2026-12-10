@@ -11,8 +11,9 @@ use crate::fs::{
     FileStatus, FileStatusFlags, FileUser, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
     SetFileTimes,
 };
-use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest};
+use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest, ResourceLimit};
 use crate::readiness::ReadinessFlags;
+use crate::readiness_queue::{ReadinessQueueError, ReadinessQueueInterest};
 use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
@@ -103,6 +104,55 @@ impl FdInfo {
     /// Reads one descriptor from a shared-buffer snapshot.
     pub fn read(bytes: &[u8]) -> Result<Self, WireError> {
         Self::decode(&mut Decoder::new(bytes))
+    }
+}
+
+/// Maximum byte length of a poll descriptor bitmap.
+pub const FD_POLL_BITMAP_SIZE: usize = ResourceLimit::MAX_OPEN_FILES.div_ceil(8);
+
+/// One installed descriptor in a poll reply, sorted by descriptor number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdPollEvent {
+    pub fd: GuestFd,
+    pub object: ObjectHandle,
+    pub readiness: ReadinessFlags,
+}
+
+// Replies only include installed fds, so this guarantees a maximal poll reply fits in one
+// shared buffer.
+const _: () = assert!(FdPollEvent::SIZE <= FD_LIST_STRIDE);
+
+impl FdPollEvent {
+    /// Byte stride of the fixed-size records in a poll reply.
+    pub const SIZE: usize = 13;
+
+    /// Maximum output capacity for a poll of `count` distinct descriptors.
+    #[must_use]
+    pub fn capacity(count: usize) -> usize {
+        count.min(MAX_FD_ENTRIES) * Self::SIZE
+    }
+
+    /// Encodes one reply record. All readiness flags used by poll fit in one byte.
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let mut bytes = [0; Self::SIZE];
+        bytes[..4].copy_from_slice(&self.fd.0.to_le_bytes());
+        bytes[4..12].copy_from_slice(&self.object.0.to_le_bytes());
+        bytes[12] = self.readiness.0.to_le_bytes()[0];
+        bytes
+    }
+
+    /// Decodes one reply record.
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+        let mut fd = [0; 4];
+        fd.copy_from_slice(&bytes[..4]);
+        let mut object = [0; 8];
+        object.copy_from_slice(&bytes[4..12]);
+        Self {
+            fd: GuestFd(u32::from_le_bytes(fd)),
+            object: ObjectHandle(u64::from_le_bytes(object)),
+            readiness: ReadinessFlags(u32::from(bytes[12])),
+        }
     }
 }
 
@@ -226,6 +276,16 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// How to change an epoll registration.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EpollControl {
+        Add(ReadinessQueueInterest),
+        Modify(ReadinessQueueInterest),
+        Delete,
+    }
+}
+
+wire_enum! {
     /// Operations on one broker descriptor table.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FdOperation {
@@ -251,7 +311,10 @@ wire_enum! {
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
-        Poll(GuestFd),
+        /// The buffer starts with `bitmap_len` bytes (bit `fd % 8` of byte `fd / 8`).
+        /// The reply overwrites it with one record per requested installed descriptor.
+        /// `nfds` is the syscall's count; it must be at least the number of bits set.
+        Poll { nfds: u32, bitmap_len: u32, buffer: SharedBufferSequence },
         File { fd: GuestFd, operation: FdFileOperation },
         FileAttribute { target: FileTarget, operation: FileAttributeOperation },
         Terminal { file: FdIoTarget, operation: TerminalOperation },
@@ -264,6 +327,9 @@ wire_enum! {
         /// Select no namespaces to check that the source still has joinable namespaces.
         PidfdJoin { fd: GuestFd, children_pid_namespace: bool, mount_view: bool },
         Vsock { socket: FdIoTarget, operation: VsockOperation },
+        EpollCtl { queue: GuestFd, target: GuestFd, control: EpollControl },
+        /// Takes events without waiting. A retry must still address the original queue.
+        EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
     }
 }
 
@@ -307,7 +373,8 @@ wire_enum! {
         Stat(FileStatus),
         Status(FileStatusFlags),
         Timer(TimerSpec),
-        Readiness(ReadinessFlags),
+        /// Number of `FdPollEvent` records written to the shared buffer.
+        Polled(u32),
         /// Some or all bytes were accepted. Continue without waiting for readiness.
         Continue { retry: u64, transferred: u32 },
         Offset(u64),
@@ -322,5 +389,8 @@ wire_enum! {
         Connecting,
         /// A blocking connect was canceled before it completed.
         ConnectInterrupted,
+        EpollCtlFailed(ReadinessQueueError),
+        /// Ready events written to the shared buffer, and the identity to wait on if empty.
+        EpollReady { object: ObjectHandle, count: u32 },
     }
 }

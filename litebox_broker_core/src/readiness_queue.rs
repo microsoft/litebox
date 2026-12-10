@@ -27,7 +27,9 @@ use litebox_broker_protocol::readiness_queue::{
 use spin::Mutex;
 use spin::rwlock::RwLock;
 
-use crate::object::{self, ObjectEntry, ObjectRights, StatusFlags};
+#[cfg(test)]
+use crate::object::ObjectRights;
+use crate::object::{self, ObjectEntry, StatusFlags};
 use crate::quota::QuotaReservation;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::{BrokerError, BrokerProcess, Result};
@@ -61,7 +63,8 @@ pub fn create(
 ///
 /// Fails with `UnsupportedOperation` if the target never publishes its
 /// readiness or is a readiness queue.
-pub fn add(
+#[cfg(test)]
+pub(crate) fn add(
     process: &BrokerProcess,
     queue: ObjectHandle,
     target: ObjectHandle,
@@ -76,7 +79,8 @@ pub fn add(
 /// Replaces the interest of the entry watching `target` under `key`,
 /// re-enabling it and queueing it if the target has the new watched
 /// readiness.
-pub fn modify(
+#[cfg(test)]
+fn modify(
     process: &BrokerProcess,
     queue: ObjectHandle,
     target: ObjectHandle,
@@ -89,7 +93,8 @@ pub fn modify(
 }
 
 /// Removes the entry watching `target` under `key`.
-pub fn remove(
+#[cfg(test)]
+fn remove(
     process: &BrokerProcess,
     queue: ObjectHandle,
     target: ObjectHandle,
@@ -106,7 +111,8 @@ pub fn remove(
 /// A level-triggered entry stays queued after reporting an event, a one-shot
 /// entry is disabled until modified, and an edge-triggered entry is queued
 /// again by its target's next publication.
-pub fn take_ready(
+#[cfg(test)]
+pub(crate) fn take_ready(
     process: &BrokerProcess,
     queue: ObjectHandle,
     max_events: usize,
@@ -115,17 +121,20 @@ pub fn take_ready(
     queue.take_ready(max_events)
 }
 
+#[cfg(test)]
 fn authorized_queue(
     process: &BrokerProcess,
     handle: ObjectHandle,
     rights: ObjectRights,
 ) -> Result<Arc<Queue>> {
-    let object = process.authorized_object(handle, rights)?;
-    let queue = match &*object.read() {
-        ObjectEntry::ReadinessQueue(queue) => Arc::clone(&queue.queue),
-        _ => return Err(BrokerError::InvalidRights),
-    };
-    Ok(queue)
+    queue_from_object(process.authorized_object(handle, rights)?.as_ref())
+}
+
+pub(crate) fn queue_from_object(object: &RwLock<ObjectEntry>) -> Result<Arc<Queue>> {
+    match &*object.read() {
+        ObjectEntry::ReadinessQueue(queue) => Ok(Arc::clone(&queue.queue)),
+        _ => Err(BrokerError::InvalidRights),
+    }
 }
 
 /// A readiness queue, whose references share its entries and status flags.
@@ -163,7 +172,7 @@ impl ReadinessQueueObject {
     }
 }
 
-struct Queue {
+pub(crate) struct Queue {
     state: Mutex<QueueState>,
     /// Registrations of the queue's references, woken when an entry is
     /// queued.
@@ -226,7 +235,7 @@ impl Queue {
         })
     }
 
-    fn add(
+    pub(crate) fn add(
         &self,
         process: &BrokerProcess,
         target: &Arc<RwLock<ObjectEntry>>,
@@ -286,7 +295,7 @@ impl Queue {
         Ok(Ok(()))
     }
 
-    fn modify(
+    pub(crate) fn modify(
         &self,
         target: &Arc<RwLock<ObjectEntry>>,
         key: u64,
@@ -309,7 +318,11 @@ impl Queue {
         Ok(())
     }
 
-    fn remove(&self, target: &Arc<RwLock<ObjectEntry>>, key: u64) -> ReadinessQueueResult<()> {
+    pub(crate) fn remove(
+        &self,
+        target: &Arc<RwLock<ObjectEntry>>,
+        key: u64,
+    ) -> ReadinessQueueResult<()> {
         let removed = {
             let mut state = self.state.lock();
             let Some(&id) = state.entry_ids.get(&EntryKey::new(key, target)) else {
@@ -321,7 +334,7 @@ impl Queue {
         Ok(())
     }
 
-    fn take_ready(&self, max_events: usize) -> Result<Vec<ReadyEvent>> {
+    pub(crate) fn take_ready(&self, max_events: usize) -> Result<Vec<ReadyEvent>> {
         let mut events = Vec::new();
         events
             .try_reserve_exact(max_events)
