@@ -11,8 +11,13 @@ use litebox_platform_vm_kernel::kthread::{local as word, set_local as set_word};
 const PUBLISHING: usize = 1;
 
 /// Runs `f`, which serves the requests of the association with readiness
-/// `association`.
+/// `association`. In a call, outside a kernel thread (see `calls`), the
+/// association is not recorded ([`served`] is `None`): it has no
+/// notifications to wait for.
 pub(crate) fn serve<T>(association: &Arc<KernelReadiness>, f: impl FnOnce() -> T) -> T {
+    if !threaded() {
+        return f();
+    }
     let outer = word();
     let address = core::ptr::from_ref(association).expose_provenance();
     debug_assert_eq!(address & PUBLISHING, 0, "an `Arc` is aligned");
@@ -39,8 +44,11 @@ pub(crate) fn served() -> Option<Arc<KernelReadiness>> {
 }
 
 /// Runs `f`, which publishes the console's `WRITE` to its waiters alone (see
-/// [`publishing_console`]).
+/// [`publishing_console`]); outside a kernel thread, to everyone.
 pub(crate) fn publish_console<T>(f: impl FnOnce() -> T) -> T {
+    if !threaded() {
+        return f();
+    }
     let outer = word();
     // Safety: the word's value with the publishing bit, which `served` masks.
     unsafe { set_word(outer | PUBLISHING) };
@@ -54,6 +62,16 @@ pub(crate) fn publish_console<T>(f: impl FnOnce() -> T) -> T {
 /// waiters alone.
 pub(crate) fn publishing_console() -> bool {
     word() & PUBLISHING != 0
+}
+
+#[cfg(not(test))]
+fn threaded() -> bool {
+    litebox_platform_vm_kernel::kthread::in_kthread()
+}
+
+#[cfg(test)]
+fn threaded() -> bool {
+    true
 }
 
 #[cfg(test)]

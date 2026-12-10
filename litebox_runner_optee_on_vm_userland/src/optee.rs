@@ -126,7 +126,9 @@ const SERVING_CALLS: CallSet = CallSet::EMPTY
     .with(CallId::DeriveKey)
     .with(CallId::Log)
     // The broker's, and the platform's waits (e.g., a TA's `TEE_Wait`).
-    .with(CallId::Futex);
+    .with(CallId::Futex)
+    // The broker's, where the kernel serves its calls.
+    .with(CallId::BrokerCall);
 
 /// The session manager tells instances apart by page-table ID; with one
 /// instance per process, any constant works.
@@ -770,8 +772,9 @@ fn check_guest_memory_access() {
 }
 
 /// Self-check (debug builds): standard input through the broker, which TAs
-/// never read. Waits briefly for input (on broker notifications), and echoes
-/// what arrived to standard output, waiting for room as it needs.
+/// never read. Waits briefly for input (on broker notifications, in short
+/// steps, as without them it polls), and echoes what arrived to standard
+/// output, waiting for room as it needs.
 fn check_stdin(
     platform: &Platform,
     litebox: &litebox::LiteBox<Platform>,
@@ -779,6 +782,13 @@ fn check_stdin(
 ) {
     use litebox::fs::errors::{ReadError, WriteError};
     const WAIT_MS: u64 = 20;
+    // A wait's step: then it looks again.
+    let step = || {
+        platform
+            .now()
+            .checked_add(core::time::Duration::from_millis(1))
+            .expect("the clock is far from overflowing")
+    };
 
     let context = litebox::fs::Context::new();
     let open = |path, access| {
@@ -803,11 +813,12 @@ fn check_stdin(
         match stdin.read(&mut input, None, None) {
             Ok(len) => break len,
             Err(ReadError::WouldBlock) => {
+                if platform.now() >= deadline {
+                    break 0;
+                }
                 let dispatch = litebox.broker_notification_dispatcher();
-                match notifications.receive(Some(deadline), dispatch) {
-                    Ok(0) => break 0,
-                    Ok(_) => {}
-                    Err(error) => panic!("waiting for standard input: {error}"),
+                if let Err(error) = notifications.receive(Some(step().min(deadline)), dispatch) {
+                    panic!("waiting for standard input: {error}");
                 }
             }
             Err(error) => panic!("reading standard input: {error:?}"),
@@ -826,7 +837,7 @@ fn check_stdin(
                 Ok(count) => written += count,
                 Err(WriteError::WouldBlock) => {
                     let dispatch = litebox.broker_notification_dispatcher();
-                    if let Err(error) = notifications.receive(None, dispatch) {
+                    if let Err(error) = notifications.receive(Some(step()), dispatch) {
                         panic!("waiting for room in standard output: {error}");
                     }
                 }

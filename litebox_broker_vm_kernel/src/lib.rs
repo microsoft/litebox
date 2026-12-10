@@ -42,6 +42,10 @@
 //! A process the kernel starts on its own (a root) has no parent, as in the
 //! userland broker.
 //!
+//! A broker whose threads never start ([`Broker::start`]), for a kernel that
+//! runs none (e.g., in VTL1), serves only [`calls::CallAssociation`]s: in
+//! its processes' calls.
+//!
 //! # `policy`
 //!
 //! The socket policy ([`policy::parse`]), a rule a line:
@@ -79,6 +83,7 @@
 
 extern crate alloc;
 
+pub mod calls;
 mod inbox;
 mod memory;
 pub mod policy;
@@ -218,7 +223,11 @@ pub(crate) struct Runtime {
     events: &'static dyn Events,
     platform: &'static VmKernel,
     stopping: AtomicBool,
+    /// Once the broker's threads start ([`Broker::start`]).
     run_queue: spin::Once<&'static dyn RunQueue>,
+    /// Without threads, a CPU polls the sources, which the others then skip
+    /// (see [`BrokerHandle::poll_devices`]).
+    polling: AtomicBool,
 }
 
 impl Runtime {
@@ -301,6 +310,7 @@ impl Broker {
                 platform: config.platform,
                 stopping: AtomicBool::new(false),
                 run_queue: spin::Once::new(),
+                polling: AtomicBool::new(false),
             }),
         }))
     }
@@ -441,12 +451,38 @@ impl BrokerHandle {
         )
     }
 
+    /// Without the broker's threads (see `calls`), also polls its sources,
+    /// if a device interrupted or their deadline passed.
     pub fn poll_devices(&self) -> bool {
-        let interrupted = self.runtime.events.poll();
-        if interrupted {
-            self.runtime.deadline.wake_source();
+        let runtime = &self.runtime;
+        let interrupted = runtime.events.poll();
+        if runtime.run_queue.get().is_some() {
+            if interrupted {
+                runtime.deadline.wake_source();
+            }
+            return interrupted;
+        }
+        let due = runtime
+            .deadline
+            .get()
+            .is_some_and(|deadline| runtime.platform.now() >= deadline);
+        if (interrupted || due) && !runtime.polling.swap(true, Ordering::Acquire) {
+            if let Some(state) = self.state.upgrade() {
+                state.poll_sources(false);
+            }
+            runtime.polling.store(false, Ordering::Release);
         }
         interrupted
+    }
+
+    /// Whether the broker's threads started ([`Broker::start`]): otherwise,
+    /// its associations are served by calls ([`Self::associate_calls`]).
+    pub fn has_threads(&self) -> bool {
+        self.runtime.run_queue.get().is_some()
+    }
+
+    fn state(&self) -> Result<Arc<BrokerState>, Status> {
+        self.state.upgrade().ok_or(Status::Denied)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -1369,9 +1405,13 @@ impl Default for Enforcement {
     }
 }
 
-/// On a broker thread: installing takes the broker core's locks.
+/// On a broker thread, or in a call (see `calls`), where no kernel thread
+/// exists: installing takes the broker core's locks.
 fn install_enforcement(process: &BrokerProcess, enforcement: &Arc<Enforcement>) {
-    debug_assert!(kthread::in_kthread(), "kernel code reached broker code");
+    debug_assert!(
+        kthread::in_kthread() || kthread::live() == 0,
+        "kernel code reached broker code"
+    );
     let requested = enforcement.clone();
     process.install_shutdown(Arc::new(move || {
         requested.shutdown.store(true, Ordering::SeqCst);

@@ -87,6 +87,8 @@ const SERVING_CALLS: CallSet = CallSet::EMPTY
     .with(CallId::Log)
     .with(CallId::Clone)
     .with(CallId::Futex)
+    // The broker's, where the kernel serves its calls.
+    .with(CallId::BrokerCall)
     .with(CallId::InterruptThread)
     // CPU-time clocks, `getrusage`, and `times`.
     .with(CallId::ResourceUsage);

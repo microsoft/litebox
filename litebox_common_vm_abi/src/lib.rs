@@ -204,6 +204,12 @@
 //! - A malformed ring or request kills the process. Before the handshake, a
 //!   futex operation on the control ring is [`Status::Denied`]; one on a word
 //!   that is not waitable, [`Status::InvalidArgument`].
+//!
+//! Or, where the kernel runs no broker of its own (e.g., in VTL1, which runs
+//! only in its callers' calls), [`StartupInfo::broker_control_ring`] is
+//! empty: the runner sends each request in a [`CallId::BrokerCall`], which
+//! returns its response, served at once, on the calling thread. There are no
+//! notifications: what waits for readiness polls.
 
 #![no_std]
 
@@ -463,6 +469,10 @@ kernel_calls! {
     15 => InterruptThread(InterruptThreadRequest) -> ();
     /// As Linux's `getrusage`, one [`Resource`] at a time.
     16 => ResourceUsage(ResourceUsageRequest) -> ResourceUsage;
+    /// A `litebox_broker_protocol` request frame, after the handshake, and its
+    /// response frame, only where the control ring is empty. See
+    /// [Broker](crate#broker).
+    17 => BrokerCall(BrokerCallFrame) -> WireFrame;
 }
 
 /// One bit per [`CallId`] value.
@@ -728,7 +738,8 @@ impl ProtectRequest {
     }
 }
 
-/// Inline wire frame; holds any broker handshake message.
+/// Inline wire frame; holds any broker handshake message, and any request or
+/// response (`litebox_broker_protocol::wire::MAX_ENCODED_ACTIVE_MESSAGE_SIZE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct WireFrame {
@@ -757,6 +768,10 @@ impl WireFrame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(transparent)]
 pub struct BrokerHandshakeFrame(pub WireFrame);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(transparent)]
+pub struct BrokerCallFrame(pub WireFrame);
 
 /// `context.len` ≤ [`MAX_KDF_CONTEXT_LEN`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -1157,7 +1172,8 @@ pub struct StartupInfo {
     pub message_window: UserRange,
     /// Broker payloads. See [Broker](crate#broker).
     pub broker_shared_memory: UserRange,
-    /// Broker control ring, at its start. See [Broker](crate#broker).
+    /// Broker control ring, at its start; empty where the kernel serves
+    /// [`CallId::BrokerCall`]s instead. See [Broker](crate#broker).
     pub broker_control_ring: UserRange,
 }
 

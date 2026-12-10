@@ -43,6 +43,7 @@ extern crate alloc;
 /// The longest request [`Process::call`] accepts, and the longest reply.
 pub const MAX_MESSAGE_LEN: u64 = layout::MESSAGE_WINDOW.len;
 
+mod broker;
 mod claim;
 mod fork;
 mod layout;
@@ -58,6 +59,7 @@ mod usage;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use broker::Broker;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
 use core::sync::atomic::AtomicU64;
@@ -66,7 +68,7 @@ use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::process::ProcessExitStatus;
-use litebox_broker_vm_kernel::{Association, BrokerHandle, PendingRunnerAssociation, Ticket, Wait};
+use litebox_broker_vm_kernel::{BrokerHandle, EnterError, PendingRunnerAssociation, Ticket, Wait};
 use litebox_common_linux::PtRegs;
 use litebox_common_vm_abi::envelope::Envelope;
 use litebox_common_vm_abi::{
@@ -203,7 +205,7 @@ struct Inner {
     /// See [`loader::LoadedRunner::executable`].
     executable: Vec<Range<u64>>,
     mappings: Mappings,
-    broker: Association,
+    broker: Broker,
     timer: &'static dyn ProcessTimer,
     /// The configuration of its children's runner processes (see
     /// [`ProcessConfig::started_runner`]).
@@ -565,6 +567,8 @@ impl Inner {
         lazy(layout::MESSAGE_WINDOW)?;
         lazy(layout::HEAP)?;
         let images = map_images(&mappings, config.images)?;
+        // A broker without threads serves calls (see `broker`), with no ring.
+        let ring = broker.has_threads();
 
         let info = StartupInfo {
             abi_version: ABI_VERSION,
@@ -578,16 +582,36 @@ impl Inner {
             upcall_stack: layout::UPCALL_STACK,
             message_window: layout::MESSAGE_WINDOW,
             broker_shared_memory: layout::BROKER_SHARED_MEMORY,
-            broker_control_ring: layout::BROKER_CONTROL_RING,
+            broker_control_ring: if ring {
+                layout::BROKER_CONTROL_RING
+            } else {
+                UserRange::default()
+            },
         };
         map_read_only(&mappings, layout::STARTUP_INFO, info.as_bytes())?;
         // Last: an association dropped after a later failure would leave its end
         // to a broker thread.
-        let (shared_memory, control_ring) =
-            pin_broker_memory(platform, address_space, &mappings, Placement::NoReplace)?;
-        let broker = broker
-            .associate(shared_memory, control_ring, launch)
-            .map_err(SpawnError::Map)?;
+        let (shared_memory, control_ring) = pin_broker_memory(
+            platform,
+            address_space,
+            &mappings,
+            Placement::NoReplace,
+            ring,
+        )?;
+        let broker = if let Some(control_ring) = control_ring {
+            Broker::Ring(
+                broker
+                    .associate(shared_memory, control_ring, launch)
+                    .map_err(SpawnError::Map)?,
+            )
+        } else {
+            // No children (see `broker`).
+            if let Some(launch) = launch {
+                launch.fail(BrokerError::UnsupportedOperation);
+                return Err(SpawnError::Map(Status::Unsupported));
+            }
+            Broker::Calls(broker.associate_calls(shared_memory))
+        };
 
         Ok(Self {
             platform,
@@ -665,7 +689,10 @@ impl Inner {
     }
 
     pub(crate) fn spawn_launched(&self, spawned: &mut Vec<Self>) {
-        let broker = self.broker.broker();
+        // A call association has no children.
+        let Some(broker) = self.broker.broker() else {
+            return;
+        };
         for launch in self.broker.take_pending_associations() {
             if let Some(clone) = launch.clone_to_adopt() {
                 self.adopt(clone, launch);
@@ -770,12 +797,14 @@ fn region_range(region: UserRange) -> Range<usize> {
 /// remaps, or protects either: the runner's calls are confined to the
 /// runner-managed area, the kernel maps both only here, and a fork leaves
 /// pinned leaves as they are.
+/// The broker's shared buffers, pinned, and, with `ring`, its control ring.
 fn pin_broker_memory(
     platform: &VmKernel,
     address_space: AddressSpaceId,
     mappings: &Mappings,
     placement: Placement,
-) -> Result<(PinnedUserPages, PinnedUserPages), SpawnError> {
+    ring: bool,
+) -> Result<(PinnedUserPages, Option<PinnedUserPages>), SpawnError> {
     let shared_memory = region_range(layout::BROKER_SHARED_MEMORY);
     let control_ring = region_range(layout::BROKER_CONTROL_RING);
     mappings
@@ -787,6 +816,13 @@ fn pin_broker_memory(
             Sharing::Private,
         )
         .map_err(SpawnError::Map)?;
+    // Safety: see above, and it is mapped read-write; unregistering the
+    // address space frees nothing while pinned.
+    let shared_memory = unsafe { platform.pin_user_pages_lazily(address_space, shared_memory) }
+        .map_err(SpawnError::Pin)?;
+    if !ring {
+        return Ok((shared_memory, None));
+    }
     mappings
         .map(
             control_ring.clone(),
@@ -796,14 +832,10 @@ fn pin_broker_memory(
             Sharing::Private,
         )
         .map_err(SpawnError::Map)?;
-    // Safety: see above, and it is mapped read-write; unregistering the
-    // address space frees nothing while pinned.
-    let shared_memory = unsafe { platform.pin_user_pages_lazily(address_space, shared_memory) }
-        .map_err(SpawnError::Pin)?;
     // Safety: as for the shared buffers.
     let control_ring =
         unsafe { platform.pin_user_pages(address_space, control_ring) }.map_err(SpawnError::Pin)?;
-    Ok((shared_memory, control_ring))
+    Ok((shared_memory, Some(control_ring)))
 }
 
 /// Read-only, packed in [`layout::IMAGES`] with a guard page after each.
@@ -1136,6 +1168,20 @@ impl Inner {
             Request::Map(r) => respond(&r, slot, self.map(&r)),
             Request::Unmap(r) => respond(&r, slot, self.unmap(&r)),
             Request::Protect(r) => respond(&r, slot, self.protect(&r)),
+            // Served at once (see `broker`).
+            Request::BrokerHandshake(r) if let Some(calls) = self.broker.calls() => {
+                respond(&r, slot, calls.handshake(&r.0))
+            }
+            Request::BrokerCall(r) => match self.broker.calls().map(|calls| calls.call(&r.0)) {
+                Some(Ok(response)) => respond(&r, slot, Ok(response)),
+                Some(Err(EnterError::Status(status))) => Flow::Return(Err(status)),
+                Some(Err(EnterError::Failed)) => {
+                    self.kill("broker association failed");
+                    Flow::Stop
+                }
+                // The broker serves the ring.
+                None => Flow::Return(Err(Status::Unsupported)),
+            },
             Request::BrokerHandshake(r) => match self.broker.handshake(&r.0) {
                 Ok(()) => {
                     thread

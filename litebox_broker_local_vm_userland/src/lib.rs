@@ -16,6 +16,10 @@
 //! need, with a [`Receiver`] (in place of the userland receiver thread).
 //!
 //! Calls from several threads take turns: one call is in flight at a time.
+//!
+//! Or, where the kernel serves calls instead (an empty control ring), each
+//! request goes in a `BrokerCall`, which returns its response; there are no
+//! notifications: [`Notifications`] receives none, and only waits.
 
 #![cfg(target_arch = "x86_64")]
 #![no_std]
@@ -44,7 +48,7 @@ use litebox_broker_transport::control_ring::{
 };
 use litebox_broker_transport::shared_memory::{ControlRingMemory, SharedMemory, SharedMemoryError};
 use litebox_common_vm_abi::{
-    BrokerHandshakeFrame, FutexRequest, StartupInfo, Status, UserRange, WireFrame,
+    BrokerCallFrame, BrokerHandshakeFrame, FutexRequest, StartupInfo, Status, UserRange, WireFrame,
 };
 use litebox_platform::buffer::RawBytes;
 use litebox_platform::peer_memory;
@@ -153,26 +157,45 @@ impl Rings {
     }
 }
 
+/// The control ring's rings: `None` once a call has failed the association.
+/// A thread may be preempted, or wait in the kernel, holding them.
+#[cfg(not(debug_assertions))]
+type SharedRings = litebox_platform::sync::Mutex<VmUserland, Option<Rings>>;
+#[cfg(debug_assertions)]
+type SharedRings = Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>;
+
+/// The control ring's, or, without one, the kernel's `BrokerCall`s (see the
+/// crate's docs).
 pub struct KernelBrokerChannel {
-    /// `None` once a call has failed the association. A thread may be
-    /// preempted, or wait in the kernel, holding it.
-    #[cfg(not(debug_assertions))]
-    rings: litebox_platform::sync::Mutex<VmUserland, Option<Rings>>,
-    #[cfg(debug_assertions)]
-    rings: Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>,
+    rings: Option<SharedRings>,
 }
 
 impl LocalCallChannel for KernelBrokerChannel {
     type Error = ChannelError;
 
     fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, ChannelError> {
-        let mut rings = self.rings.lock();
+        let Some(rings) = &self.rings else {
+            return broker_call(&request);
+        };
+        let mut rings = rings.lock();
         let result = rings.as_mut().ok_or(ChannelError::Failed)?.call(request);
         if result.is_err() {
             *rings = None;
         }
         result
     }
+}
+
+/// `request` in a `BrokerCall`: its response.
+fn broker_call(request: &BrokerRequest) -> Result<BrokerResponse, ChannelError> {
+    let frame = WireFrame::new(&wire::encode_request(request)).ok_or(ChannelError::Oversized)?;
+    let response = kcall::call(&BrokerCallFrame(frame)).map_err(ChannelError::Kernel)?;
+    let response = wire::decode_response(response.as_slice().ok_or(ChannelError::Oversized)?)
+        .map_err(ChannelError::Wire)?;
+    if response.request_id != request.request_id {
+        return Err(ChannelError::UnexpectedResponse);
+    }
+    Ok(response)
 }
 
 /// Bounds-checks `offset..offset + len` against `size`; returns the address.
@@ -364,13 +387,18 @@ impl WaitableSharedMemory for KernelControlRing {
     }
 }
 
-/// The notification ring's local end.
+/// The notification ring's local end; without a control ring (see the
+/// crate's docs), none.
 pub struct Notifications {
+    ring: Option<NotificationRing>,
+}
+
+struct NotificationRing {
     consumer: ControlRingConsumer<KernelControlRing>,
     /// For [`self_check`].
     words: KernelControlRing,
     #[cfg(debug_assertions)]
-    rings: Arc<litebox_platform::sync::Mutex<VmUserland, Option<Rings>>>,
+    rings: SharedRings,
 }
 
 /// Returns the broker's local endpoint, the startup data of a launched
@@ -392,6 +420,13 @@ pub fn connect(
 > {
     let (local, startup, notifications) =
         BrokerLocal::negotiate(KernelBrokerSetup::default(), |_setup| {
+            let shared_memory: Arc<dyn SharedMemory> = Arc::new(KernelSharedMemory {
+                region: info.broker_shared_memory,
+            });
+            if info.broker_control_ring.len == 0 {
+                let channel = KernelBrokerChannel { rings: None };
+                return Ok((channel, shared_memory, Notifications { ring: None }));
+            }
             let ring = || {
                 KernelControlRing::new(info.broker_control_ring)
                     .ok_or(ChannelError::Memory(SharedMemoryError::InvalidRange))
@@ -414,21 +449,20 @@ pub fn connect(
             #[cfg(debug_assertions)]
             let rings = Arc::new(rings);
             let notifications = Notifications {
-                consumer: notification_consumer,
-                words: ring()?,
-                #[cfg(debug_assertions)]
-                rings: rings.clone(),
+                ring: Some(NotificationRing {
+                    consumer: notification_consumer,
+                    words: ring()?,
+                    #[cfg(debug_assertions)]
+                    rings: rings.clone(),
+                }),
             };
-            let channel = KernelBrokerChannel { rings };
-            let shared_memory: Arc<dyn SharedMemory> = Arc::new(KernelSharedMemory {
-                region: info.broker_shared_memory,
-            });
+            let channel = KernelBrokerChannel { rings: Some(rings) };
             Ok((channel, shared_memory, notifications))
         })?;
     Ok((local, startup, notifications))
 }
 
-impl Notifications {
+impl NotificationRing {
     /// Passes every published notification to `dispatch` (e.g.,
     /// `LiteBox::broker_notification_dispatcher`); if there is none, first
     /// waits for one until `deadline`, if any. Returns how many it passed:
@@ -438,7 +472,7 @@ impl Notifications {
     ///
     /// A malformed ring, or a wait the kernel rejects ([`Status::Stalled`]
     /// if nothing could publish).
-    pub fn receive(
+    fn receive(
         &mut self,
         deadline: Option<Instant>,
         mut dispatch: impl FnMut(BrokerNotification),
@@ -466,7 +500,7 @@ impl Notifications {
     /// # Errors
     ///
     /// A malformed ring, or a kernel call the kernel rejects.
-    pub fn try_receive(
+    fn try_receive(
         &mut self,
         mut dispatch: impl FnMut(BrokerNotification),
     ) -> Result<usize, ChannelError> {
@@ -519,6 +553,43 @@ impl Notifications {
 }
 
 impl Notifications {
+    /// Passes every published notification to `dispatch` (e.g.,
+    /// `LiteBox::broker_notification_dispatcher`); if there is none, first
+    /// waits for one until `deadline`, if any. Returns how many it passed:
+    /// zero at the deadline. Without a ring, waits until `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// A malformed ring, or a wait the kernel rejects ([`Status::Stalled`]
+    /// if nothing could publish, as without a ring and a deadline).
+    pub fn receive(
+        &mut self,
+        deadline: Option<Instant>,
+        dispatch: impl FnMut(BrokerNotification),
+    ) -> Result<usize, ChannelError> {
+        match &mut self.ring {
+            Some(ring) => ring.receive(deadline, dispatch),
+            None => wait_until(deadline).map(|()| 0),
+        }
+    }
+
+    /// Passes the notifications already published to `dispatch`, without
+    /// waiting (none without a ring). Enters the kernel only after reading a
+    /// full ring, for it to publish what did not fit. Returns how many it
+    /// passed.
+    ///
+    /// # Errors
+    ///
+    /// A malformed ring, or a kernel call the kernel rejects.
+    pub fn try_receive(
+        &mut self,
+        dispatch: impl FnMut(BrokerNotification),
+    ) -> Result<usize, ChannelError> {
+        self.ring
+            .as_mut()
+            .map_or(Ok(0), |ring| ring.try_receive(dispatch))
+    }
+
     /// For the platform's waits and interrupts
     /// (`VmUserland::set_notification_receiver`).
     pub fn into_receiver<Dispatch, Failure>(
@@ -670,6 +741,21 @@ fn publish_rest(start: usize) -> Result<(), Status> {
     broker_wake(start, offset, 1).map(|_| ())
 }
 
+/// Waits until `deadline`, for nothing.
+fn wait_until(deadline: Option<Instant>) -> Result<(), ChannelError> {
+    let Some(deadline) = deadline else {
+        return Err(ChannelError::Kernel(Status::Stalled));
+    };
+    let word = core::sync::atomic::AtomicU32::new(0);
+    loop {
+        match broker_wait(word.as_ptr() as usize, 0, 0, Some(deadline)) {
+            Ok(()) => {}
+            Err(Status::TimedOut) => return Ok(()),
+            Err(status) => return Err(ChannelError::Kernel(status)),
+        }
+    }
+}
+
 fn broker_wait(
     start: usize,
     offset: usize,
@@ -686,13 +772,18 @@ fn broker_wait(
     .map(|_| ())
 }
 
-/// Self-check (debug builds) of the ring `Futex`'s contract.
+/// Self-check (debug builds) of the ring `Futex`'s contract; nothing without
+/// a ring.
 ///
 /// # Panics
 ///
 /// On a failed check.
 #[cfg(debug_assertions)]
 pub fn self_check(notifications: &Notifications, platform: &VmUserland) {
+    // The `BrokerCall`s have none.
+    let Some(notifications) = &notifications.ring else {
+        return;
+    };
     let start = notifications.words.start;
     let current = |offset| {
         notifications
@@ -838,13 +929,13 @@ mod tests {
 
     /// A control ring in `memory`: the runner's notifications, and the
     /// kernel's notification producer.
-    fn ring(memory: &mut [u64]) -> (Notifications, ControlRingProducer<KernelControlRing>) {
+    fn ring(memory: &mut [u64]) -> (NotificationRing, ControlRingProducer<KernelControlRing>) {
         let region = UserRange {
             start: memory.as_mut_ptr() as u64,
             len: LAYOUT.memory_size() as u64,
         };
         let ring = || KernelControlRing::new(region).expect("room for the ring");
-        let notifications = Notifications {
+        let notifications = NotificationRing {
             consumer: ControlRing::new(ring(), LAYOUT)
                 .expect("ring")
                 .into_local()
@@ -924,7 +1015,10 @@ mod tests {
         let producer = spin::Mutex::new(producer);
         producer.lock().try_write(&readiness(7)).expect("written");
         let dispatched = AtomicUsize::new(0);
-        let receiver = notifications.into_receiver(
+        let receiver = Notifications {
+            ring: Some(notifications),
+        }
+        .into_receiver(
             |_| {
                 let mut producer = producer.lock();
                 // Other threads' waits do not end for what this dispatches.
@@ -946,7 +1040,10 @@ mod tests {
         let mut memory = ring_memory();
         let (notifications, mut producer) = ring(&mut memory);
         let dispatched = spin::Mutex::new(Vec::new());
-        let receiver = notifications.into_receiver(
+        let receiver = Notifications {
+            ring: Some(notifications),
+        }
+        .into_receiver(
             |notification| {
                 let BrokerNotification::Readiness(readiness) = notification;
                 dispatched.lock().push(readiness.handle.0);
@@ -977,7 +1074,10 @@ mod tests {
         let (notifications, mut producer) = ring(&mut memory);
         let dispatched = AtomicUsize::new(0);
         let failures = AtomicUsize::new(0);
-        let receiver = notifications.into_receiver(
+        let receiver = Notifications {
+            ring: Some(notifications),
+        }
+        .into_receiver(
             |_| {
                 dispatched.fetch_add(1, Ordering::Relaxed);
             },

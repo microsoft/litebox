@@ -51,7 +51,8 @@ impl Inner {
         if thread != NewThread::default() {
             return Err(Status::InvalidArgument);
         }
-        if self.started_runner_config.is_none() {
+        // A clone's association is a ring's (see `broker`).
+        if self.started_runner_config.is_none() || self.broker.ring().is_none() {
             return Err(Status::Unsupported);
         }
         Ok(())
@@ -106,21 +107,23 @@ impl Inner {
         let mappings = self.mappings.duplicate();
         // `Replace`: the duplicated record lists the broker's memory, which
         // the clone does not map.
-        let broker = pin_broker_memory(platform, address_space, &mappings, Placement::Replace)
-            .map_err(|error| match error {
-                SpawnError::Map(status) => status,
-                _ => Status::NoMemory,
-            })
-            .and_then(|(shared_memory, control_ring)| {
-                self.broker
-                    .broker()
-                    .associate_clone(shared_memory, control_ring)
-            })
-            .inspect_err(|_| {
-                // Safety: nothing references the clone's memory, and it never
-                // ran.
-                unsafe { release_address_space(platform, address_space) };
-            })?;
+        let broker =
+            pin_broker_memory(platform, address_space, &mappings, Placement::Replace, true)
+                .map_err(|error| match error {
+                    SpawnError::Map(status) => status,
+                    _ => Status::NoMemory,
+                })
+                .and_then(|(shared_memory, control_ring)| {
+                    self.broker
+                        .broker()
+                        .expect("a forking process's association is a ring's (see `check_fork`)")
+                        .associate_clone(shared_memory, control_ring.expect("pinned with the ring"))
+                })
+                .inspect_err(|_| {
+                    // Safety: nothing references the clone's memory, and it never
+                    // ran.
+                    unsafe { release_address_space(platform, address_space) };
+                })?;
         // Safety: the kernel holds no references into user memory.
         unsafe { platform.switch_address_space(AddressSpaceId::KERNEL) }
             .expect("the kernel address space always exists");
@@ -132,7 +135,7 @@ impl Inner {
             gate: self.gate.clone(),
             executable: self.executable.clone(),
             mappings,
-            broker,
+            broker: crate::broker::Broker::Ring(broker),
             timer: self.timer,
             started_runner_config: self.started_runner_config.clone(),
             state: RefCell::new(State::Cloned {
