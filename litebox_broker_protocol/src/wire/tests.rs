@@ -7,7 +7,7 @@ use core::time::Duration;
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation, FdRequest,
-    FdResponse, GuestFd, PidfdWaitTarget, VsockOperation,
+    FdResponse, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -229,7 +229,8 @@ fn request_codec_round_trips_all_variants() {
         }),
         fd(FdOperation::CancelIo(u64::MAX)),
         fd(FdOperation::Poll(GuestFd(3))),
-        fd(FdOperation::Stat(GuestFd(3))),
+        fd(FdOperation::Stat(FileTarget::Fd(GuestFd(3)))),
+        fd(FdOperation::Stat(FileTarget::Cwd)),
         fd(FdOperation::GetStatus(GuestFd(3))),
         fd(FdOperation::SetStatus {
             fd: GuestFd(3),
@@ -386,9 +387,9 @@ fn request_codec_round_trips_all_variants() {
                 whence: FileSeekWhence::RelativeToCurrentOffset,
             }
         }),
-        fd(FdOperation::File {
-            fd: GuestFd(7),
-            operation: FdFileOperation::Chown {
+        fd(FdOperation::FileAttribute {
+            target: FileTarget::Fd(GuestFd(7)),
+            operation: FileAttributeOperation::Chown {
                 user: FileUser::ROOT,
                 owner: Some(5),
                 group: None,
@@ -458,9 +459,9 @@ fn request_codec_round_trips_all_variants() {
             user: FileUser { user: 2, group: 3 },
             mode: FileMode::from_bits(0o755).unwrap(),
         })),
-        fd(FdOperation::File {
-            fd: GuestFd(7),
-            operation: FdFileOperation::Chmod {
+        fd(FdOperation::FileAttribute {
+            target: FileTarget::Fd(GuestFd(7)),
+            operation: FileAttributeOperation::Chmod {
                 user: FileUser { user: 2, group: 3 },
                 mode: FileMode::from_bits(0o640).unwrap(),
             }
@@ -546,13 +547,18 @@ fn request_codec_round_trips_all_variants() {
             pending_child: None,
             buffer: sequence(14, 256)
         }),
-        BrokerOperation::File(FileRequest::CwdStatus(Some(ProcessId(77)))),
-        BrokerOperation::File(FileRequest::SetCwdTimes {
-            pending_child: None,
-            user: FileUser::ROOT,
-            times: SetFileTimes {
-                access: FileTimeUpdate::Omit,
-                modify: FileTimeUpdate::Now
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(ProcessId(77)),
+            operation: FdOperation::Stat(FileTarget::Cwd),
+        }),
+        fd(FdOperation::FileAttribute {
+            target: FileTarget::Cwd,
+            operation: FileAttributeOperation::SetTimes {
+                user: FileUser::ROOT,
+                times: SetFileTimes {
+                    access: FileTimeUpdate::Omit,
+                    modify: FileTimeUpdate::Now
+                },
             },
         }),
         BrokerOperation::File(FileRequest::SetPathTimes {
@@ -1601,19 +1607,6 @@ fn response_codec_round_trips_all_variants() {
                 rdev: Some(NonZeroU64::MAX)
             },
             blksize: u64::MAX,
-            times: None,
-        })),
-        BrokerResult::File(FileResponse::CwdStatus(FileStatus {
-            file_type: FileType::Directory,
-            mode: FileMode::from_bits(0o755).unwrap(),
-            size: 4096,
-            owner: FileUser { user: 7, group: 9 },
-            node_info: FileNodeInfo {
-                dev: 3,
-                ino: 5,
-                rdev: None
-            },
-            blksize: 512,
             times: None,
         })),
         BrokerResult::File(FileResponse::SetTimes),

@@ -705,42 +705,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Reads status of the working directory itself.
-    ///
-    /// # Panics
-    /// Panics if the broker returns an unrelated response.
-    pub fn cwd_status(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<FileOperationResult<FileStatus>, Channel::Error> {
-        match self.request_file(FileRequest::CwdStatus(pending_child))? {
-            FileResponse::CwdStatus(status) => Ok(Ok(status)),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected cwd status response: {response:?}"),
-        }
-    }
-
-    /// Changes timestamps of the working directory itself.
-    ///
-    /// # Panics
-    /// Panics if the broker returns an unrelated response.
-    pub fn set_cwd_times(
-        &self,
-        pending_child: Option<ProcessId>,
-        user: FileUser,
-        times: &SetFileTimes,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        match self.request_file(FileRequest::SetCwdTimes {
-            pending_child,
-            user,
-            times: *times,
-        })? {
-            FileResponse::SetTimes => Ok(Ok(())),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected cwd set-times response: {response:?}"),
-        }
-    }
-
     /// Records the regular file `handle` opens as the caller's executable.
     ///
     /// # Panics

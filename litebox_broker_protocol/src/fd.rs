@@ -180,6 +180,18 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// An object the selected process holds.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FileTarget {
+        /// A descriptor in the selected table.
+        Fd(GuestFd),
+        /// The selected process's working directory, or `/` if it has not set one, acting as a
+        /// path-only directory descriptor.
+        Cwd,
+    }
+}
+
+wire_enum! {
     /// Starts a wait by descriptor number or resumes it on the retained pidfd.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PidfdWaitTarget {
@@ -197,11 +209,19 @@ wire_enum! {
         Directory { buffer: SharedBufferSequence, budget: DirectoryRecordBudget },
         MapShared { end: u64, write: bool },
         Lock { handle: ObjectHandle, operation: FileLockOperation },
-        SetTimes { user: FileUser, times: SetFileTimes },
-        Chmod { user: FileUser, mode: FileMode },
-        Chown { user: FileUser, owner: Option<u16>, group: Option<u16>, allow_path: bool },
         Chdir(FileUser),
         Sync { data_only: bool },
+    }
+}
+
+wire_enum! {
+    /// Changes to a filesystem object's attributes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FileAttributeOperation {
+        SetTimes { user: FileUser, times: SetFileTimes },
+        Chmod { user: FileUser, mode: FileMode },
+        /// `allow_path` permits a path-only (`O_PATH`) target.
+        Chown { user: FileUser, owner: Option<u16>, group: Option<u16>, allow_path: bool },
     }
 }
 
@@ -226,13 +246,14 @@ wire_enum! {
         /// On a file read, `more` means a previous window already succeeded; do not wait.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
         CancelIo(u64),
-        Stat(GuestFd),
+        Stat(FileTarget),
         GetStatus(GuestFd),
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
         Poll(GuestFd),
         File { fd: GuestFd, operation: FdFileOperation },
+        FileAttribute { target: FileTarget, operation: FileAttributeOperation },
         Terminal { file: FdIoTarget, operation: TerminalOperation },
         SetIoctlCloexec { fd: GuestFd, cloexec: bool },
         PidfdSignal { fd: GuestFd, signal: u32 },

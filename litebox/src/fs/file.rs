@@ -153,26 +153,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         Ok(broker.getcwd(pending_child)??)
     }
 
-    /// Returns status of the broker-owned working directory itself.
-    pub fn cwd_status(
-        &self,
-        pending_child: Option<ProcessId>,
-    ) -> Result<FileStatus, FileStatusError> {
-        let broker = self.broker_control().ok_or(FileStatusError::Io)?;
-        Ok(broker.cwd_status(pending_child)??)
-    }
-
-    /// Updates timestamps of the broker-owned working directory itself.
-    pub fn set_cwd_times(
-        &self,
-        pending_child: Option<ProcessId>,
-        user: UserInfo,
-        times: &SetFileTimes,
-    ) -> Result<(), SetTimesError> {
-        let broker = self.broker_control().ok_or(SetTimesError::Io)?;
-        Ok(broker.set_cwd_times(pending_child, user, times)??)
-    }
-
     /// Updates a path's timestamps without opening a reference on this connection.
     pub fn set_path_times(
         &self,

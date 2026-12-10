@@ -19,7 +19,12 @@ use alloc::{
     vec::Vec,
 };
 use core::ops::Range;
-use litebox_broker_protocol::{ObjectHandle, fd::FdInfo, fs::FileStatus, segment::SegmentId};
+use litebox_broker_protocol::{
+    ObjectHandle,
+    fd::{FdInfo, FileTarget},
+    fs::FileStatus,
+    segment::SegmentId,
+};
 use litebox_common_linux::{
     MapFlags, PAGE_SIZE, ProtFlags,
     errno::Errno,
@@ -183,7 +188,7 @@ impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
     fn status(&self) -> Result<FileStatus, Errno> {
         match self {
             Self::Private(file) => Ok(file.status()?),
-            Self::Guest(task, info) => task.broker_stat(info.number),
+            Self::Guest(task, info) => task.broker_stat(FileTarget::Fd(info.number)),
         }
     }
 }
