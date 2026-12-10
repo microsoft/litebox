@@ -9,7 +9,8 @@
 //! resolver follows their targets inside the guest namespace; an absolute target below the root is
 //! reported as an equivalent relative target so it stays correct wherever the backend is mounted.
 //! An indirect absolute target, such as a tool alternative, is reported as the first target below
-//! the root that its host link chain reaches; any other absolute target is rejected.
+//! the root that its host link chain reaches. Any other absolute target is reported as a guest
+//! path, as with a Linux bind mount.
 //!
 //! External host namespace changes may occur between broker operations, but must not race
 //! an operation's checks and subsequent filesystem access. Windows pins directory path
@@ -265,6 +266,26 @@ fn components_under(root: &Path, name: &Path) -> Result<Vec<String>, WalkError> 
         .iter()
         .map(|part| part.to_str().map(String::from).ok_or(WalkError::Io))
         .collect()
+}
+
+/// The guest path an absolute host link target outside the root names, as with a Linux bind
+/// mount; `None` when it has no guest equivalent.
+#[cfg(unix)]
+fn guest_path(target: &Path) -> Option<String> {
+    target.to_str().map(String::from)
+}
+
+/// The guest path an absolute host link target outside the root names: a root-relative target
+/// such as `\etc\x` names `/etc/x`, while one naming a drive or volume has no guest equivalent.
+#[cfg(windows)]
+fn guest_path(target: &Path) -> Option<String> {
+    matches!(
+        target.components().next(),
+        Some(std::path::Component::RootDir)
+    )
+    .then(|| target.to_str())
+    .flatten()
+    .map(|target| target.replace('\\', "/"))
 }
 
 /// The name below `root` that the absolute host link target `target` first reaches. Host links
@@ -819,9 +840,10 @@ impl Backend for LocalFs {
         self.check_walked_dir(dir, WalkError::Io)?;
         let target = dir.location.read_link_at(name).map_err(walk_error)?;
         // The guest root is wherever this backend is mounted, so an absolute target below the host
-        // root becomes the equivalent path relative to the link's directory. Any other rooted
-        // target (including Windows drive- or root-relative forms) is rejected unless its host
-        // link chain reaches a name below the root.
+        // root becomes the equivalent path relative to the link's directory, as does one whose
+        // host link chain reaches a name below the root. Any other absolute target is a guest path,
+        // which the resolver follows in the guest namespace; Windows targets naming a drive or
+        // volume have no guest equivalent and are rejected.
         if matches!(
             target.components().next(),
             Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
@@ -830,10 +852,13 @@ impl Backend for LocalFs {
                 .location
                 .checked_names_under(&self.root)
                 .map_err(walk_error)?;
-            let (Some(inside), Ok(depth)) = (
-                first_target_under_root(&root, &target),
-                dir_name.strip_prefix(&root),
-            ) else {
+            let inside = first_target_under_root(&root, &target);
+            if inside.is_none()
+                && let Some(guest) = guest_path(&target)
+            {
+                return Ok(guest);
+            }
+            let (Some(inside), Ok(depth)) = (inside, dir_name.strip_prefix(&root)) else {
                 litebox_util_log::debug!(
                     target:? = target;
                     "rejecting host symlink with an absolute target outside the root"

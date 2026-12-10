@@ -7,6 +7,7 @@
 // absolute host paths.
 
 #include "helpers.h"
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/mount.h>
 
@@ -45,13 +46,18 @@ int main(int argc, char **argv) {
     TEST_ASSERT(access("/rw/sub/created", F_OK) == 0, "writes reach the source");
     TEST_ASSERT(same_file("rw/..", "."), ".. leaves the bind at its mount point");
     // Absolute host links resolve within the backend they are read through, as LocalFs's do.
-    char target[64] = {0};
+    char target[PATH_MAX] = {0};
     TEST_ASSERT(readlink("rw/inside", target, sizeof target - 1) > 0 && strcmp(target, "file") == 0,
                 "a link into the bind stays in it");
     expect_file("rw/inside");
     expect_file("/rw/sub/inside");
-    expect_errno(readlink("rw/outside", target, sizeof target), EINVAL,
-                 "a link out of the bind is refused");
+    // A link out of the bind names a guest path, which the guest lacks, not the host's /rw/locked.
+    ssize_t length = readlink("rw/outside", target, sizeof target - 1);
+    TEST_ASSERT(length > 0 && target[0] == '/', "a link out of the bind keeps its absolute target");
+    target[length] = '\0';
+    TEST_ASSERT(length >= 10 && strcmp(target + length - 10, "/rw/locked") == 0,
+                "the link's literal target");
+    expect_errno(access("rw/outside", F_OK), ENOENT, "a link out of the bind stays in the guest");
     TEST_ASSERT(chdir("rw") == 0 && chdir("..") == 0 && same_file(".", tmp),
                 "so does a walk up from inside");
     expect_errno(mount("/ro/sub", rw, NULL, MS_BIND, NULL), EBUSY, "the target is a mount");

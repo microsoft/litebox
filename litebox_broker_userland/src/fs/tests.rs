@@ -189,19 +189,21 @@ fn root_and_resolved_children_are_not_reopened_by_name() {
         .open_file(file, OFlags::TRUNC | OFlags::WRONLY)
         .unwrap();
     assert_eq!(fs::read(moved.join("saved")).unwrap(), b"");
-    assert_eq!(fs::read(outside).unwrap(), b"outside");
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
     assert!(matches!(
         local.read(&file, &mut [0; 1], 0),
         Err(ReadError::NotForReading)
     ));
-    assert!(
+    // The pinned root's link, whose target names a guest path rather than the host file.
+    assert_eq!(
         local
             .read_link_at(
                 Caller::default(),
                 &local.root(Caller::default()).unwrap(),
                 "file"
             )
-            .is_err()
+            .unwrap(),
+        outside.to_str().unwrap()
     );
     assert!(
         local
