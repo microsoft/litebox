@@ -12,7 +12,7 @@
 //!   runner may start (`Kernel::start_cpus`), and to power off (see
 //!   `firmware`).
 //! - `vtl1`: Hyper-V's VTL1, which VTL0 boots, and whose CPUs VTL0 brings
-//!   up (see [`vtl1`]).
+//!   up (see `vtl1`).
 //!
 //! The runner provides the panic handler and, through `entry!`, the logger.
 //!
