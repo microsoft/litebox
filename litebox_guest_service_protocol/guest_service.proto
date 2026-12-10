@@ -72,6 +72,9 @@ message Process {
 message CreateContainerRequest {
     string container_id = 1;
     Process process = 2;
+    // Where, in a container made from its image, the directories at `container_volume`'s paths
+    // are bound: absolute directories of the image.
+    repeated string volumes = 3;
 }
 
 message StartContainerRequest {

@@ -13,7 +13,7 @@ use std::ffi::{CString, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, Read as _};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
@@ -31,9 +31,9 @@ use super::{
     Backend, Broker, Ended, RootMount, STOP_TIMEOUT, StateDir, broker_arguments, broker_program,
     log_lines, program, stable_name,
 };
-use crate::rootfs::{Dns, DnsSource};
+use crate::rootfs::{Dns, DnsSource, check_below};
 use crate::spec::{Bind, Network, Plan};
-use crate::{Result, internal, invalid};
+use crate::{Result, internal, invalid, unsupported};
 
 /// The installed name of LiteBox's Linux runner, which the broker runs once per guest process.
 const RUNNER: &str = "litebox_runner_linux_userland";
@@ -279,6 +279,207 @@ pub fn open_images(state: &StateDir, images: &Path) -> io::Result<Images> {
         rustix::fs::fchmod(&directory, Mode::from_raw_mode(0o750))?;
     }
     Ok(Images { directory, group })
+}
+
+/// A pod's volumes (see [`StateDir::volumes`]): each application container's directory binds,
+/// staged as mounts there through the directory as opened when made, never by its path, which a
+/// broker that owns the state directory could redirect.
+pub struct Volumes {
+    path: PathBuf,
+    directory: OwnedFd,
+}
+
+impl Volumes {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stages `binds`' sources, read-only, at `<id>/<index>` (see
+    /// `litebox_guest_service_protocol::container_volume`), parents first. Mounts made before a
+    /// failure stay until [`Self::remove`].
+    pub fn stage(&self, id: &str, binds: &[&Bind]) -> Result<()> {
+        use rustix::fs::Mode;
+        use rustix::mount::MoveMountFlags;
+        let mode = Mode::from_raw_mode(0o755);
+        let failed = |what: &str, error: rustix::io::Errno| {
+            internal(format!(
+                "cannot {what} the directory binds, which need mount privilege: {error}"
+            ))
+        };
+        rustix::fs::mkdirat(&self.directory, id, mode).map_err(|error| failed("stage", error))?;
+        let container =
+            open_directory(&self.directory, id).map_err(|error| failed("stage", error))?;
+        rustix::fs::fchmod(&container, mode).map_err(|error| failed("stage", error))?;
+        for (index, bind) in binds.iter().enumerate() {
+            let name = index.to_string();
+            let staged = rustix::fs::mkdirat(&container, &name, mode)
+                .and_then(|()| clone_mounts(&bind.source, true))
+                .and_then(|tree| {
+                    rustix::mount::move_mount(
+                        tree,
+                        c"",
+                        &container,
+                        name.as_str(),
+                        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+                    )
+                });
+            staged.map_err(|error| failed("stage", error))?;
+        }
+        // As the guest finds them, without the sources' unbindable mounts: a mount point in an
+        // enclosing bind, read-only, is not made (nor is it by runc).
+        let at = |index: usize| format!("/proc/self/fd/{}/{index}", container.as_raw_fd());
+        for bind in binds {
+            let enclosing = (binds.iter().enumerate())
+                .filter(|(_, other)| {
+                    bind.destination
+                        .strip_prefix(other.destination.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|(_, other)| other.destination.len());
+            if let Some((index, other)) = enclosing {
+                let below = &bind.destination[other.destination.len() + 1..];
+                check_below(Path::new(&at(index)), below, &bind.destination)?;
+                if !Path::new(&at(index)).join(below).is_dir() {
+                    return Err(unsupported(format!(
+                        "the directory bind at {} needs its mount point in the directory bind at \
+                         {}, which has none",
+                        bind.destination, other.destination
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unmounts and removes what [`Self::stage`] staged for `id`, if anything.
+    pub fn remove(&self, id: &str) {
+        let removed = (|| {
+            let container = match open_directory(&self.directory, id) {
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                opened => opened?,
+            };
+            let mut names = Vec::new();
+            for entry in rustix::fs::Dir::read_from(&container)? {
+                let name = entry?.file_name().to_owned();
+                if !matches!(name.as_bytes(), b"." | b"..") {
+                    names.push(name);
+                }
+            }
+            for name in names {
+                // Never descended into: the volume is the host's.
+                let path = format!(
+                    "/proc/self/fd/{}/{}",
+                    container.as_raw_fd(),
+                    name.to_string_lossy()
+                );
+                unmount_rootfs(Path::new(&path)).map_err(io::Error::other)?;
+                rustix::fs::unlinkat(&container, &name, rustix::fs::AtFlags::REMOVEDIR)?;
+            }
+            rustix::fs::unlinkat(&self.directory, id, rustix::fs::AtFlags::REMOVEDIR)?;
+            Ok::<_, io::Error>(())
+        })();
+        if let Err(error) = removed {
+            log::warn!("cannot remove the volumes of {id}: {error}");
+        }
+    }
+}
+
+/// `state`'s share, the tmpfs that this daemon mounted there on the first call (see
+/// `vm/share.rs`), as opened then: the state directory may be the broker's user's, so that its
+/// path may lead elsewhere.
+fn share(state: &StateDir) -> rustix::io::Result<BorrowedFd<'_>> {
+    use rustix::fs::{CWD, Mode};
+    use rustix::mount::{MountFlags, MountPropagationFlags};
+    if let Some(share) = state.share.get() {
+        return Ok(share.as_fd());
+    }
+    let path = state.share();
+    rustix::fs::mkdirat(CWD, &path, Mode::from_raw_mode(0o755))?;
+    let mounted = (|| {
+        let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
+        rustix::mount::mount("litebox-share", &path, "tmpfs", flags, c"mode=0755,size=1m")?;
+        // Left out of clones of sources that hold it (`/var/lib` holds the default state root).
+        rustix::mount::mount_change(&path, MountPropagationFlags::UNBINDABLE)?;
+        open_directory(CWD, &path)
+    })();
+    let directory = mounted.inspect_err(|_| {
+        let _ = unmount_rootfs(&path);
+        let _ = rustix::fs::rmdir(&path);
+    })?;
+    Ok(state.share.get_or_init(|| directory).as_fd())
+}
+
+/// Creates `state`'s [`Volumes`] before the broker runs, in its [`share`]; `None` on the userland
+/// backend without mount privilege.
+pub fn create_volumes(state: &StateDir, backend: Backend) -> Result<Option<Volumes>> {
+    let path = state.volumes();
+    let failed = |error: io::Error| {
+        internal(format!(
+            "cannot create {}, which needs mount privilege: {error}",
+            path.display()
+        ))
+    };
+    let share = match share(state) {
+        Err(rustix::io::Errno::PERM) if backend == Backend::Userland => return Ok(None),
+        share => share.map_err(|error| failed(error.into()))?,
+    };
+    let mode = rustix::fs::Mode::from_raw_mode(0o755);
+    let created = rustix::fs::mkdirat(share, "volumes", mode)
+        .and_then(|()| open_directory(share, "volumes"))
+        .and_then(|directory| {
+            rustix::fs::fchmod(&directory, mode)?;
+            Ok(directory)
+        });
+    let directory = created.map_err(|error| failed(error.into()))?;
+    Ok(Some(Volumes { path, directory }))
+}
+
+fn open_directory(
+    directory: impl rustix::fd::AsFd,
+    path: impl rustix::path::Arg,
+) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    rustix::fs::openat(directory, path, flags, Mode::empty())
+}
+
+/// A detached clone of the mounts at and below `source`, private, so that no later host mount
+/// reaches it, and read-only if `read_only`.
+fn clone_mounts(source: &Path, read_only: bool) -> rustix::io::Result<OwnedFd> {
+    use rustix::fs::CWD;
+    use rustix::mount::OpenTreeFlags;
+    let flags = OpenTreeFlags::OPEN_TREE_CLONE
+        | OpenTreeFlags::OPEN_TREE_CLOEXEC
+        | OpenTreeFlags::AT_RECURSIVE;
+    let tree = rustix::mount::open_tree(CWD, source, flags)?;
+    let attr = libc::mount_attr {
+        attr_set: if read_only {
+            libc::MOUNT_ATTR_RDONLY
+        } else {
+            0
+        },
+        attr_clr: 0,
+        propagation: libc::MS_PRIVATE,
+        userns_fd: 0,
+    };
+    // SAFETY: `mount_setattr` reads `attr`, of the size given, and the empty path.
+    let set = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_RECURSIVE,
+            &raw const attr,
+            size_of::<libc::mount_attr>(),
+        )
+    };
+    if set < 0 {
+        return Err(
+            rustix::io::Errno::from_io_error(&io::Error::last_os_error())
+                .unwrap_or(rustix::io::Errno::IO),
+        );
+    }
+    Ok(tree)
 }
 
 /// Lets the broker's user, if another, read `file` of `state`, whatever the daemon's umask.

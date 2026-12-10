@@ -223,6 +223,7 @@ on_both_backends! {
     privileged: with_mount_privilege_bind_and_overlay_mounts_are_read_then_unmounted,
         with_mount_privilege_a_pod_outlives_its_sandbox,
         with_mount_privilege_a_pod_s_application_container_runs_from_its_image,
+        with_mount_privilege_a_pod_s_application_container_has_its_directory_binds,
         with_mount_privilege_binds_copy_files_and_serve_directories,
         with_mount_privilege_nested_binds_are_checked_as_served;
     as root: as_root_the_broker_joins_or_creates_the_container_s_network_namespace;
@@ -1205,6 +1206,97 @@ fn with_mount_privilege_a_pod_s_application_container_runs_from_its_image(backen
     };
     shim.client.delete(deadline(), &delete).unwrap();
     assert!(!is_gone(pid));
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
+}
+
+/// A CRI pod's application container has its directory binds, as volumes, in its sandbox's broker:
+/// the host's directories, live, which a bind nested in another reaches.
+fn with_mount_privilege_a_pod_s_application_container_has_its_directory_binds(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let volume = PathBuf::from(shim.path("volume"));
+    let nested = PathBuf::from(shim.path("nested"));
+    std::fs::create_dir_all(volume.join("nested")).unwrap();
+    std::fs::write(volume.join("key"), "created\n").unwrap();
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("n"), "nested\n").unwrap();
+    let args = [
+        "guest",
+        "read",
+        "/bin",
+        "/etc/volume/key",
+        "/etc/volume/nested/n",
+    ];
+    let with_binds = |id: &str, at: &str| {
+        let bundle = application(&shim, id, &args);
+        let config = bundle.join("config.json");
+        let mut spec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        spec["mounts"].as_array_mut().unwrap().extend([
+            serde_json::json!({"destination": "/etc/volume", "type": "bind", "source": volume, "options": ["rbind", "ro"]}),
+            serde_json::json!({"destination": at, "type": "bind", "source": nested, "options": ["rbind", "ro"]}),
+        ]);
+        std::fs::write(&config, spec.to_string()).unwrap();
+        bundle
+    };
+    // The read-only volume has no mount point for the nested one, nor can it get one.
+    let bundle = with_binds("e", "/etc/volume/missing");
+    let create = CreateTaskRequest {
+        id: "e".to_owned(),
+        bundle: bundle.to_str().unwrap().to_owned(),
+        ..Default::default()
+    };
+    let ttrpc::Error::RpcStatus(status) = shim.client.create(deadline(), &create).unwrap_err()
+    else {
+        unreachable!()
+    };
+    assert!(
+        status.message.contains("needs its mount point"),
+        "{status:?}"
+    );
+    assert!(!shim.state_dir().join("share/volumes/e").exists());
+    let bundle = with_binds("d", "/etc/volume/nested");
+    let create = CreateTaskRequest {
+        id: "d".to_owned(),
+        bundle: bundle.to_str().unwrap().to_owned(),
+        stdout: format!("file://{}", shim.path("d.out")),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.create(deadline(), &create).unwrap().pid, pid);
+    let staged = shim.state_dir().join("share/volumes/d");
+    assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 2);
+    // Not a copy.
+    std::fs::write(volume.join("key"), "changed\n").unwrap();
+    let start = StartRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.start(deadline(), &start).unwrap();
+    let wait = WaitRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    assert_eq!(shim.client.wait(deadline(), &wait).unwrap().exit_status, 0);
+    assert!(
+        shim.output("d.out")
+            .ends_with("link=usr/bin\nchanged\nnested\n"),
+        "{}",
+        shim.output("d.out")
+    );
+    let delete = DeleteRequest {
+        id: "d".to_owned(),
+        ..Default::default()
+    };
+    shim.client.delete(deadline(), &delete).unwrap();
+    assert!(!staged.exists());
+    assert_eq!(
+        std::fs::read_to_string(volume.join("key")).unwrap(),
+        "changed\n"
+    );
     shim.kill("", 9, false).unwrap();
     assert_eq!(shim.wait(""), 137);
     shim.finish(pid);

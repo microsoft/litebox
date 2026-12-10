@@ -33,6 +33,8 @@ pub struct Spec {
     /// The mount to make the root, or the mount point for `image`.
     pub root: String,
     pub image: Option<String>,
+    /// The directories to bind into `image`'s root, then their paths in it, parents first.
+    pub volumes: Vec<(String, String)>,
 }
 
 /// More than a ttrpc request holds.
@@ -42,8 +44,13 @@ impl Spec {
     pub fn encode(&self) -> protobuf::Result<Vec<u8>> {
         let process = self.process.write_to_bytes()?;
         let image = self.image.as_deref().unwrap_or_default().as_bytes();
+        // Paths hold no NUL.
+        let volumes: Vec<u8> = (self.volumes.iter())
+            .flat_map(|(source, destination)| [source, destination])
+            .flat_map(|path| path.bytes().chain([0]))
+            .collect();
         let mut encoded = Vec::new();
-        for field in [&process[..], self.root.as_bytes(), image] {
+        for field in [&process[..], self.root.as_bytes(), image, &volumes] {
             let length = u32::try_from(field.len()).unwrap_or(u32::MAX);
             encoded.extend_from_slice(&length.to_le_bytes());
             encoded.extend_from_slice(field);
@@ -67,10 +74,20 @@ impl Spec {
         let process = Process::parse_from_bytes(&field()?).map_err(io::Error::other)?;
         let root = text(field()?)?;
         let image = Some(text(field()?)?).filter(|image| !image.is_empty());
+        let paths = text(field()?)?;
+        let mut paths = paths.split_terminator('\0').map(str::to_owned);
+        let mut volumes = Vec::new();
+        while let Some(source) = paths.next() {
+            let destination = paths
+                .next()
+                .ok_or_else(|| invalid("a volume without a path"))?;
+            volumes.push((source, destination));
+        }
         Ok(Self {
             process,
             root,
             image,
+            volumes,
         })
     }
 }
@@ -132,6 +149,10 @@ fn setup(arguments: &Spec) -> Result<Option<(File, CString)>, Failure> {
         // userland broker does.
         mount(None, &arguments.root, Some("tmpfs"), 0).map_err(at(process::MOUNT))?;
         unpack(Path::new(image), root).map_err(at(process::UNPACK))?;
+        for (source, destination) in &arguments.volumes {
+            let target = format!("{}{destination}", arguments.root);
+            mount(Some(source), &target, None, libc::MS_BIND).map_err(at(process::VOLUME))?;
+        }
     }
     mount(Some(&arguments.root), "/", None, libc::MS_MOVE).map_err(at(process::ROOT))?;
     if !arguments.process.terminal {

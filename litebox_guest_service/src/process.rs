@@ -173,7 +173,7 @@ pub async fn when_ready<T>(
 }
 
 /// The steps of a process's start that can fail, as it reports them.
-const STAGES: [&str; 17] = [
+const STAGES: [&str; 18] = [
     "setsid",
     "setting the controlling terminal",
     "redirecting stdio",
@@ -191,6 +191,7 @@ const STAGES: [&str; 17] = [
     "unpacking the image",
     "opening a terminal",
     "waiting to start",
+    "binding a volume",
 ];
 
 /// The stage that fails when no executable file is found for the program.
@@ -204,6 +205,7 @@ pub const MOUNT: u8 = 13;
 pub const UNPACK: u8 = 14;
 pub const TERMINAL: u8 = 15;
 pub const WAIT: u8 = 16;
+pub const VOLUME: u8 = 17;
 /// What a container's setup sends once ready, with its terminal's manager, if any. A failure
 /// sends a stage, an errno, and maybe the error's text.
 pub const READY: u8 = u8::MAX;
@@ -466,6 +468,8 @@ pub struct Root<'a> {
     /// The container's root's mount, or its mount point for `image`.
     pub path: &'a str,
     pub image: Option<&'a str>,
+    /// The directories bound into an image's root, by their paths in it, parents first.
+    pub volumes: Vec<(String, String)>,
 }
 
 pub struct Cloned {
@@ -488,6 +492,7 @@ pub fn create_entry(
         process: process.clone(),
         root: root.path.to_owned(),
         image: root.image.map(str::to_owned),
+        volumes: root.volumes.clone(),
     }
     .encode()
     .map_err(|error| status(Code::INTERNAL, format!("cannot encode the setup: {error}")))?;

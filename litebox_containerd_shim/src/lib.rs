@@ -9,8 +9,10 @@
 //! broker of the pod's sandbox, the pause container that holds the pod, whose spec alone sets the
 //! network, the publish, egress and ingress annotations, and the resources. The sandbox's root is
 //! in the pod archive; an application container's is an image of it that the broker serves
-//! read-only, as it does directory binds (in a VM, with mount privilege). An application container
-//! with directory binds, which it cannot have in the pod yet, runs alone instead, as before.
+//! read-only, as it does directory binds (in a VM, with mount privilege). With mount privilege, the
+//! broker also serves the application containers' directory binds, which the guest service binds
+//! into their roots, from mounts in the pod's share, made at each one's Create; without it, on the
+//! userland backend, such a container fails to be created. On Windows, it runs alone instead.
 //!
 //! # Linux
 //!

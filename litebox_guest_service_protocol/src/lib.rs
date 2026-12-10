@@ -45,6 +45,16 @@ pub fn container_image(id: &str) -> String {
 /// Where the guest's file system holds the containers' images (see [`container_image`]).
 pub const IMAGES: &str = "/run/images";
 
+/// Where the guest's file system holds the directory of the container `id` that its
+/// `CreateContainerRequest`'s `index`th volume binds, for a container made from its image.
+#[must_use]
+pub fn container_volume(id: &str, index: usize) -> String {
+    format!("{VOLUMES}/{id}/{index}")
+}
+
+/// Where the guest's file system holds the containers' volumes (see [`container_volume`]).
+pub const VOLUMES: &str = "/run/volumes";
+
 /// A container ID that names a directory, on the host and in the guest, as a single path
 /// component: containerd's identifier grammar (ASCII letters and digits, joined by single `.`, `_`
 /// or `-`, at most 76 bytes), which containerd enforces before the containerd shim sees an ID.

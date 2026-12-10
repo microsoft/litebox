@@ -9,19 +9,22 @@
 //! while the VM runs.
 
 use std::collections::HashMap;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, CWD, StatxFlags};
-use rustix::mount::{MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeFlags};
+use rustix::fs::{AtFlags, Mode, StatxFlags};
+use rustix::mount::MoveMountFlags;
 
 use super::super::super::StateDir;
+use super::super::clone_mounts;
 use super::{SHARE_TAG, add_bind};
 use crate::rootfs::check_below;
 use crate::spec::Bind;
 use crate::{Result, internal};
 
-/// Returns the kernel's `binds`. Mounts made before a failure stay until the share is detached.
+/// Returns the kernel's `binds`. Mounts made before a failure stay until the share is detached. A
+/// bind of a directory in the share, such as a pod's volumes, is served as it is, so that mounts
+/// made there later reach the guest.
 pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
     let share = state.share();
     let failed = |what: &str, path: &Path, error: rustix::io::Errno| {
@@ -30,36 +33,27 @@ pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
             path.display()
         ))
     };
-    let create = |dir: &Path| {
-        std::fs::create_dir(dir)
-            .map_err(|error| internal(format!("cannot create {}: {error}", dir.display())))
-    };
-    create(&share)?;
-    let flags = MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC;
-    rustix::mount::mount(
-        "litebox-share",
-        &share,
-        "tmpfs",
-        flags,
-        c"mode=0755,size=1m",
-    )
-    .map_err(|error| failed("mount a tmpfs at", &share, error))?;
-    // Left out of clones of sources that hold it (`/var/lib` holds the default state root).
-    rustix::mount::mount_change(&share, MountPropagationFlags::UNBINDABLE)
-        .map_err(|error| failed("make unbindable", &share, error))?;
+    let handle = super::super::share(state).map_err(|error| failed("mount", &share, error))?;
+    // Through the share as mounted, which its path may not lead to.
+    let at = |name: &str| PathBuf::from(format!("/proc/self/fd/{}/{name}", handle.as_raw_fd()));
+    let (shared, binds): (Vec<&Bind>, Vec<&Bind>) = binds
+        .iter()
+        .partition(|bind| bind.source.starts_with(&share));
+    let binds: Vec<Bind> = binds.into_iter().cloned().collect();
     let mut staged = Vec::with_capacity(binds.len());
     for (index, bind) in binds.iter().enumerate() {
-        let target = share.join(index.to_string());
-        create(&target)?;
-        stage(&bind.source, &target, bind.read_only)
+        let name = index.to_string();
+        rustix::fs::mkdirat(handle, &name, Mode::from_raw_mode(0o755))
+            .map_err(|error| failed("create", &share.join(&name), error))?;
+        stage(&bind.source, handle, &name, bind.read_only)
             .map_err(|error| failed("stage", &bind.source, error))?;
-        let id = rustix::fs::statx(CWD, &target, AtFlags::empty(), StatxFlags::MNT_ID)
-            .map_err(|error| failed("find the mount at", &target, error))?
+        let id = rustix::fs::statx(handle, &name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
+            .map_err(|error| failed("find the mount at", &share.join(&name), error))?
             .stx_mnt_id;
         staged.push(id);
     }
     // Against what `virtiofsd` exports, which lacks the sources' unbindable mounts.
-    for bind in binds {
+    for bind in &binds {
         let enclosing = (binds.iter().enumerate())
             .filter(|(_, other)| {
                 at_or_below(&bind.destination, &other.destination)
@@ -68,13 +62,32 @@ pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
             .max_by_key(|(_, other)| other.destination.len());
         if let Some((index, other)) = enclosing {
             let below = &bind.destination[other.destination.len() + 1..];
-            check_below(&share.join(index.to_string()), below, &bind.destination)?;
+            check_below(&at(&index.to_string()), below, &bind.destination)?;
         }
     }
     let mounts = std::fs::read("/proc/self/mountinfo")
         .map_err(|error| internal(format!("cannot read the host's mounts: {error}")))?;
     let is_dir = |point: &Path| std::fs::metadata(point).is_ok_and(|metadata| metadata.is_dir());
-    kernel_binds(&mount_table(&mounts), &staged, binds, is_dir)
+    let mut kernel_binds = kernel_binds(&mount_table(&mounts), &staged, &binds, is_dir)?;
+    // TODO: give each host file system below a pod's volumes a device ID of its own, as the staged
+    // binds' mounts get (see `kernel_binds`): through one backend, their files may report the same
+    // (device, inode) pair, though their `flock`s, keyed by the server's node IDs, never contend.
+    for bind in shared {
+        let directory = bind.source.strip_prefix(&share).ok().and_then(Path::to_str);
+        let directory = directory.ok_or_else(|| {
+            internal(format!(
+                "the bind at {} has no UTF-8 path in the share",
+                bind.destination
+            ))
+        })?;
+        add_bind(
+            &mut kernel_binds,
+            SHARE_TAG,
+            &format!("/{directory}"),
+            &bind.destination,
+        );
+    }
+    Ok(kernel_binds)
 }
 
 /// Paths come from `mounts`, whose spelling of the share may differ from the state root's
@@ -130,43 +143,17 @@ fn at_or_below(path: &str, base: &str) -> bool {
 }
 
 /// Private, so that no later host mount reaches the clone.
-fn stage(source: &Path, target: &Path, read_only: bool) -> rustix::io::Result<()> {
-    let flags = OpenTreeFlags::OPEN_TREE_CLONE
-        | OpenTreeFlags::OPEN_TREE_CLOEXEC
-        | OpenTreeFlags::AT_RECURSIVE;
-    let tree = rustix::mount::open_tree(CWD, source, flags)?;
-    let attr = libc::mount_attr {
-        attr_set: if read_only {
-            libc::MOUNT_ATTR_RDONLY
-        } else {
-            0
-        },
-        attr_clr: 0,
-        propagation: libc::MS_PRIVATE,
-        userns_fd: 0,
-    };
-    // SAFETY: `mount_setattr` reads `attr`, of the size given, and the empty path.
-    let set = unsafe {
-        libc::syscall(
-            libc::SYS_mount_setattr,
-            tree.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_RECURSIVE,
-            &raw const attr,
-            size_of::<libc::mount_attr>(),
-        )
-    };
-    if set < 0 {
-        return Err(
-            rustix::io::Errno::from_io_error(&std::io::Error::last_os_error())
-                .unwrap_or(rustix::io::Errno::IO),
-        );
-    }
+fn stage(
+    source: &Path,
+    share: BorrowedFd<'_>,
+    name: &str,
+    read_only: bool,
+) -> rustix::io::Result<()> {
     rustix::mount::move_mount(
-        tree,
+        clone_mounts(source, read_only)?,
         c"",
-        CWD,
-        target,
+        share,
+        name,
         MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
     )
 }
