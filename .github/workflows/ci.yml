@@ -296,8 +296,31 @@ jobs:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64 -L /usr/riscv64-linux-gnu
       # Tests that re-execute themselves run through binfmt_misc, which needs the RV64 loader too.
       QEMU_LD_PREFIX: /usr/riscv64-linux-gnu
-      # Grow this list as each crate gains RV64 support.
-      RISCV64_CRATES: -p litebox -p litebox_platform -p litebox_trampoline -p litebox_common_linux -p litebox_platform_linux_userland -p litebox_syscall_rewriter -p litebox_shim_linux
+      # Crates that build and run on RV64: Linux-on-Linux userland, as on AArch64. This list grows
+      # as each crate gains RV64 support. The packager is not here yet: its OCI client needs
+      # OpenSSL, which Ubuntu's RV64 cross toolchain lacks.
+      RISCV64_CRATES: >-
+        -p litebox
+        -p litebox_broker_core
+        -p litebox_broker_host
+        -p litebox_broker_local
+        -p litebox_broker_local_userland
+        -p litebox_broker_platform_linux_userland
+        -p litebox_broker_protocol
+        -p litebox_broker_transport
+        -p litebox_broker_transport_linux_userland
+        -p litebox_broker_userland
+        -p litebox_common_linux
+        -p litebox_egress_proxy
+        -p litebox_syscall_rewriter
+        -p litebox_trampoline
+        -p litebox_platform
+        -p litebox_platform_linux_userland
+        -p litebox_shim_linux
+        -p litebox_runner_linux_userland
+        -p litebox_guest_service_protocol
+        -p litebox_guest_service
+        -p litebox_containerd_shim
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,13 +335,41 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user qemu-user-binfmt
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - run: ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features $RISCV64_CRATES
-      # QEMU user mode does not emulate seccomp (`prctl(PR_SET_SECCOMP)` fails with `EINVAL`,
-      # `seccomp` with `ENOSYS`), so the platform tests that install a filter run only on RV64 Linux,
-      # in an RV64 VM (`riscv64-vm.yml`).
-      - run: ./.github/tools/github_actions_run_cargo nextest --features litebox_platform/lock_tracing $RISCV64_CRATES -E 'not (package(litebox_platform_linux_userland) and test(/seccomp|filtered_process/))'
+      - name: Allow unprivileged user namespaces
+        # The broker's network-namespace tests need them, and Ubuntu's AppArmor
+        # restricts them by default.
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      # QEMU user mode can't run some tests, which run in an RV64 VM instead (`riscv64-vm.yml`):
+      # - It doesn't emulate seccomp (`prctl(PR_SET_SECCOMP)` fails with `EINVAL`, `seccomp` with
+      #   `ENOSYS`): so not the runner's tests, the platform's tests that install a filter, or the
+      #   containerd shim's tests, which run containers through the runner. The VM doesn't run the
+      #   containerd shim's tests yet either: they build with cargo, which it lacks.
+      # - It doesn't emulate `IP_MULTICAST_IF`, through which the broker learns which addresses
+      #   are the host's, nor `IP_PKTINFO` on `sendmsg`, through which it picks a reply's source.
+      # - It ignores `MADV_DONTFORK`, refuses `CLONE_PARENT`, and drops `waitid`'s resource usage.
+      - run: >-
+          ./.github/tools/github_actions_run_cargo nextest --features litebox_platform/lock_tracing $RISCV64_CRATES -E 'not (
+          (package(litebox_platform_linux_userland) and test(/seccomp|filtered_process/))
+          or package(litebox_runner_linux_userland)
+          or (package(litebox_containerd_shim) and binary(shim))
+          or (package(litebox_broker_userland) and test(/^socket::tests::host_addressing::|^socket::tests::publish::a_reply_leaves_from_the_address_its_sender_sent_to$|^runner::linux::tests::adopted_runners_are_waited_for_and_killed_through_their_pidfd$/))
+          or (package(litebox_broker_transport_linux_userland) and test(=memfd::tests::fork_children_do_not_inherit_association_mappings))
+          or (package(litebox_guest_service) and test(=process::tests::a_process_that_its_helper_loses_never_runs)))'
       - name: Rewrite RV64 guests ahead of time
         run: ./.github/tools/github_actions_run_cargo nextest --target x86_64-unknown-linux-gnu -p litebox_syscall_rewriter --test riscv64_tests --run-ignored only
+      # Nextest does not run doctests.
+      - run: ./.github/tools/github_actions_run_cargo test --doc $RISCV64_CRATES
+      - name: Build documentation (fail on warnings)
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: ./.github/tools/github_actions_run_cargo doc --no-deps --document-private-items --all-features $RISCV64_CRATES
 
   build_and_test_arm64:
     name: Build and Test (AArch64)
