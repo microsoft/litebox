@@ -11,10 +11,16 @@ arrayvec = { version = "0.7.6", default-features = false }
 hmac = { version = "0.12", default-features = false }
 litebox = { version = "0.1.0", path = "../litebox" }
 litebox_bootloader = { version = "0.1.0", path = "../litebox_bootloader", default-features = false, features = ["vtl1"] }
+litebox_broker_core = { version = "0.1.0", path = "../litebox_broker_core" }
+litebox_broker_protocol = { version = "0.1.0", path = "../litebox_broker_protocol" }
+litebox_broker_vm_kernel = { version = "0.1.0", path = "../litebox_broker_vm_kernel" }
 litebox_common_linux = { version = "0.1.0", path = "../litebox_common_linux" }
 litebox_common_lvbs = { version = "0.1.0", path = "../litebox_common_lvbs" }
+litebox_common_optee = { version = "0.1.0", path = "../litebox_common_optee" }
+litebox_common_vm_abi = { version = "0.1.0", path = "../litebox_common_vm_abi" }
 litebox_hal = { version = "0.1.0", path = "../litebox_hal" }
 litebox_platform_vm_kernel = { version = "0.1.0", path = "../litebox_platform_vm_kernel" }
+litebox_shim_vm_kernel = { version = "0.1.0", path = "../litebox_shim_vm_kernel" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
 log = { version = "0.4", default-features = false }
 p384 = { version = "0.13.1", default-features = false, features = ["arithmetic", "pkcs8"] }
@@ -29,8 +35,9 @@ zeroize = { version = "1.8", default-features = false }
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 [features]
-# Reserved for the OP-TEE service, which the `lvbs-*` cargo aliases (see
-# `.cargo/config.toml`) select as the legacy runner's do.
+# Of the embedded ring-3 OP-TEE runner (see `build.rs`), which the `lvbs-*`
+# cargo aliases (see `.cargo/config.toml`) select as the legacy runner's do:
+# also accept raw ELF TAs, unsigned (for tests); production IDKS endorsements.
 allow-unsigned-dynamic-ta = []
 idks-production = []
 

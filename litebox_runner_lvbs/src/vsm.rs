@@ -10,13 +10,15 @@
 //! - HEKI's (VTL0 kernel protections): each succeeds without protecting
 //!   anything, but text patches, which VTL1 applies unvalidated (see
 //!   [`patch_text`]), as VTL0 may count on them.
-//! - The OP-TEE messages: unsupported.
+//!
+//! OP-TEE's SMCs are served by [`crate::optee`].
 //!
 //! Their parameters are VTL0's, untrusted, and VTL0's memory foreign to the
 //! kernel (see `litebox_platform_vm_kernel::foreign`): copied in once, and
 //! validated as copied.
 
 use crate::idk;
+use crate::optee::Optee;
 use crate::vtl;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use litebox_common_linux::errno::Errno;
@@ -39,6 +41,10 @@ struct State {
     vtl1_vps: [AtomicU64; MAX_CORES.div_ceil(64)],
     /// The identity signing key's public key, once derived.
     identity_public_key: spin::Once<[u8; idk::IDENTITY_SIGNING_PUBLIC_KEY_LEN]>,
+    /// The kernel clock's rate, set as VTL1 boots, for TA processes.
+    clock_khz: AtomicU64,
+    /// OP-TEE, from its first SMC on.
+    optee: spin::Once<Optee>,
 }
 
 static STATE: State = State {
@@ -46,7 +52,14 @@ static STATE: State = State {
     root_key_set: AtomicBool::new(false),
     vtl1_vps: [const { AtomicU64::new(0) }; MAX_CORES.div_ceil(64)],
     identity_public_key: spin::Once::new(),
+    clock_khz: AtomicU64::new(0),
+    optee: spin::Once::new(),
 };
+
+/// The kernel clock's rate (see [`State::clock_khz`]).
+pub(crate) fn set_clock_khz(khz: u64) {
+    STATE.clock_khz.store(khz, Ordering::Relaxed);
+}
 
 /// Serves the VTL call `params` (its function ID, then its parameters): 0,
 /// or a negative errno.
@@ -91,7 +104,7 @@ pub(crate) fn dispatch(platform: &'static VmKernel, params: [u64; NUM_VTLCALL_PA
         VsmFunction::GenerateIdentitySigningKey => {
             generate_identity_signing_key(platform, params[1], params[2])
         }
-        VsmFunction::OpteeMessage => Err(Errno::ENOTSUP),
+        VsmFunction::OpteeMessage => optee_message(platform, params[1]),
     };
     match result {
         Ok(()) => 0,
@@ -100,6 +113,17 @@ pub(crate) fn dispatch(platform: &'static VmKernel, params: [u64; NUM_VTLCALL_PA
             i64::from(errno.as_neg())
         }
     }
+}
+
+/// Serves the OP-TEE SMC whose arguments are at VTL0's page `smc_args_pfn`,
+/// where its results then are.
+fn optee_message(platform: &'static VmKernel, smc_args_pfn: u64) -> Result<(), Errno> {
+    let smc_args = smc_args_pfn.checked_mul(PAGE_SIZE).ok_or(Errno::EINVAL)?;
+    STATE
+        .optee
+        .call_once(|| Optee::new(platform, STATE.clock_khz.load(Ordering::Relaxed)))
+        .handle(smc_args)
+        .map_err(|_| Errno::EFAULT)
 }
 
 /// `EPERM` once VTL0's boot ended.

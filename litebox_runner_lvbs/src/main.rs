@@ -10,6 +10,9 @@
 //! - [`vtl`]: each CPU's Hyper-V setup (`litebox_hal::hyperv`), VTL switches,
 //!   and loop over VTL calls.
 //! - [`vsm`]: the VTL calls (VSM functions).
+//! - [`optee`]: OP-TEE, with a ring-3 runner process per TA instance, each
+//!   running only in the VTL calls that need it, on their CPUs
+//!   (cooperatively).
 //! - [`hyperv`]: VTL1's interrupt controller, which only flushes TLBs.
 //! - [`crashlog`]: VTL1's log, which VTL0 can recover.
 //!
@@ -22,12 +25,16 @@
 #![no_std]
 #![no_main]
 #![warn(clippy::undocumented_unsafe_blocks)]
+// Proving the OP-TEE service `Sync` (see `vsm::State`) goes deeper than the
+// default.
+#![recursion_limit = "256"]
 
 extern crate alloc;
 
 mod crashlog;
 mod hyperv;
 mod idk;
+mod optee;
 mod vsm;
 mod vtl;
 
@@ -42,6 +49,7 @@ litebox_bootloader::entry!(kernel_main, &crashlog::Logger);
 /// `litebox_bootloader::vtl1`).
 fn kernel_main(kernel: litebox_bootloader::Kernel) -> ! {
     let platform = kernel.platform;
+    vsm::set_clock_khz(kernel.clock.khz());
     // Before VTL0 brings up the other CPUs.
     platform.set_interrupt_controller(&hyperv::Vtl1Controller);
     vtl::init_cpu(platform);

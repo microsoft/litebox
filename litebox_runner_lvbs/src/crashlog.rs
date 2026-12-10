@@ -69,6 +69,23 @@ impl Ring {
     }
 }
 
+/// Writes raw `text` (e.g., a TA's output) as records are.
+pub(crate) fn write_text(text: &[u8]) {
+    serial::print_str(&alloc::string::String::from_utf8_lossy(text));
+    write_ring(text);
+}
+
+/// Kernel threads cannot copy to foreign memory; and text written as the
+/// ring is (e.g., a record logged from its copy) is dropped from it.
+fn write_ring(text: &[u8]) {
+    if !kthread::in_kthread()
+        && let Some(ring) = RING.get()
+        && let Some(mut ring) = ring.try_lock()
+    {
+        ring.write(text);
+    }
+}
+
 impl log::Log for Logger {
     fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
         true
@@ -78,14 +95,7 @@ impl log::Log for Logger {
         let mut buf = arrayvec::ArrayString::<MAX_RECORD_SIZE>::new();
         let _ = litebox_util_log::format_record(&mut buf, record);
         serial::print_str(&buf);
-        // Kernel threads cannot copy to foreign memory; and a record logged
-        // as the ring is written (e.g., from its copy) is dropped from it.
-        if !kthread::in_kthread()
-            && let Some(ring) = RING.get()
-            && let Some(mut ring) = ring.try_lock()
-        {
-            ring.write(buf.as_bytes());
-        }
+        write_ring(buf.as_bytes());
     }
 
     fn flush(&self) {}
