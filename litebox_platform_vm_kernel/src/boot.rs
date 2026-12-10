@@ -22,15 +22,17 @@ use crate::cpu::{self, CpuEntry, CpuId, InterruptController, Ipi};
 use crate::mm::MemoryProvider;
 #[cfg(debug_assertions)]
 use crate::tlb;
-use crate::{BootConfig, VmKernel, arch, clock::ClockSource, mm, per_cpu, syscall_entry};
+use crate::{BootConfig, VmKernel, Xcr0, arch, clock::ClockSource, mm, per_cpu, syscall_entry};
 
 struct BootState {
     ram: Vec<Range<PhysAddr>>,
     image: Range<PhysAddr>,
+    image_offset: u64,
     text: Range<PhysAddr>,
     read_only: Range<PhysAddr>,
     ignored_vectors: Vec<u8>,
     clock: &'static dyn ClockSource,
+    xcr0: Xcr0,
     seed: fn(),
     entry: fn(&'static VmKernel) -> !,
 }
@@ -45,8 +47,8 @@ impl VmKernel {
     /// # Safety
     ///
     /// The caller must be the only running CPU, in long mode with the kernel
-    /// image at `KERNEL_IMAGE_OFFSET`, relocations applied and interrupts
-    /// disabled. The global allocator must be ready. `config.ram` must cover
+    /// image at `PA + config.image_offset`, relocations applied and
+    /// interrupts disabled. The global allocator must be ready. `config.ram` must cover
     /// all live allocations at `VA = PA + KERNEL_OFFSET`, outside
     /// `config.image`, and `config.image` the image; the boot mappings must
     /// already make them accessible. `config.text` must cover all executable
@@ -66,7 +68,10 @@ impl VmKernel {
         // NX and WP: the boot mappings set no NX bits, and nothing writes to
         // read-only pages once the image is relocated. Needs the heap: lays
         // out user XSAVE areas for this XCR0, which every CPU then uses.
-        arch::init_cpu_registers(arch::guest_xcr0());
+        match config.xcr0 {
+            Xcr0::Guest => arch::init_cpu_registers(arch::guest_xcr0(), false),
+            Xcr0::Inherited => arch::init_cpu_registers(arch::inherited_xcr0(), true),
+        }
         let pcv = per_cpu::allocate_per_cpu_variables(CpuId::BOOT);
         // Safety: FSGSBASE is enabled, and the boot CPU is the only one.
         unsafe { per_cpu::install(pcv) };
@@ -75,10 +80,12 @@ impl VmKernel {
         let state = Box::into_raw(Box::new(BootState {
             ram: config.ram.to_vec(),
             image: config.image,
+            image_offset: config.image_offset,
             text: config.text,
             read_only: config.read_only,
             ignored_vectors: config.ignored_vectors.to_vec(),
             clock: config.clock,
+            xcr0: config.xcr0,
             seed,
             entry,
         }));
@@ -106,9 +113,11 @@ unsafe extern "C" fn finish_boot(state: *mut BootState) -> ! {
     let platform = VmKernel::initialize(
         &state.ram,
         &state.image,
+        state.image_offset,
         &state.text,
         &state.read_only,
         state.clock,
+        state.xcr0,
     );
     init_cpu(Some(&state.ignored_vectors));
     (state.seed)();
@@ -116,6 +125,17 @@ unsafe extern "C" fn finish_boot(state: *mut BootState) -> ! {
     let entry = state.entry;
     drop(state);
     entry(platform)
+}
+
+/// The calling CPU's control registers and MSRs before it has its per-CPU
+/// variables (see [`arch::init_cpu_registers`]), with XCR0 as the boot CPU's
+/// was (see [`BootConfig::xcr0`]), for a CPU but the boot CPU.
+fn init_other_cpu_registers(platform: &VmKernel) {
+    match platform.xcr0 {
+        // The boot CPU's, which user XSAVE areas are laid out for.
+        Xcr0::Guest => arch::init_cpu_registers(XsaveLayout::get().mask, false),
+        Xcr0::Inherited => arch::init_cpu_registers(arch::inherited_xcr0(), true),
+    }
 }
 
 /// The calling CPU's descriptor tables, system-call MSRs, and SMEP/SMAP.
@@ -429,12 +449,11 @@ impl VmKernel {
 /// `PerCpuVariables` at `pcv`: on its kernel stack, in the trampoline's page
 /// table, with interrupts disabled.
 unsafe extern "C" fn cpu_entry(pcv: u64) -> ! {
-    // The boot CPU's XCR0, which user XSAVE areas are laid out for.
-    arch::init_cpu_registers(XsaveLayout::get().mask);
+    let start = START.get().expect("CPUs start after `start_cpus`");
+    init_other_cpu_registers(start.platform);
     // Safety: allocated for this CPU only, and no longer used by the boot CPU
     // (`start_cpu`), which leaked it.
     let pcv = unsafe { &*(pcv as *const per_cpu::PerCpuVariables) };
-    let start = START.get().expect("CPUs start after `start_cpus`");
     let handshake = &start.handshakes[pcv.cpu.index()];
     // First: an abandoned CPU sets up nothing.
     if handshake
