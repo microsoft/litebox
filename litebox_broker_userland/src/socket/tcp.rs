@@ -1985,7 +1985,14 @@ pub(super) fn handle_socket_event(
             let failed = events.contains(SocketEvents::ERROR)
                 || (!listener_event && events.contains(SocketEvents::HANGUP));
             let readable = events.contains(SocketEvents::READABLE);
-            if failed || (readable && listener.stream_readable() != Ok(false)) {
+            let waits = readable && listener.stream_readable() != Ok(false);
+            // A host that reports readiness once until rearmed may report a client an accept took
+            // after that accept rearmed the listener. Reporting it disarms the listener again, so
+            // rearm it.
+            if failed
+                || waits
+                || (readable && !Poller::REPORTS_EVERY_ARRIVAL && socket.refresh_host_read()?)
+            {
                 add_readiness(socket, ReadinessFlags::READ);
             }
             return Ok(false);
@@ -3606,6 +3613,7 @@ impl SocketEntry<'_> {
                                 drop(topology);
                                 skip(Some(&host), resets);
                                 core.release_socket_charge(process_key);
+                                self.refresh_host_read()?;
                                 return Err(if queued {
                                     BrokerError::WouldBlock
                                 } else {
@@ -3637,6 +3645,8 @@ impl SocketEntry<'_> {
                 clear_readiness(self, ReadinessFlags::READ);
                 return Err(BrokerError::WouldBlock);
             }
+            // The error may have come after the accept took the last client.
+            self.refresh_host_read()?;
             // Take the queued connection instead. The guest never saw this host client, and a
             // lasting error recurs when a later accept tries the host.
             if queued {
@@ -3651,25 +3661,12 @@ impl SocketEntry<'_> {
         };
         let Some((host, peer, local_address, reuse_address, host_connection)) = admitted else {
             core.release_socket_charge(process_key);
-            super::republish_own_readiness(self, self.own() | ReadinessFlags::READ);
+            if self.refresh_host_read()? {
+                super::republish_own_readiness(self, self.own() | ReadinessFlags::READ);
+            }
             return Err(BrokerError::WouldBlock);
         };
-        // With the last waiting connection taken, READ goes. Windows reports the next one only once
-        // the listener is watched again, as an accept that would block does.
-        let token = if core.host_addressed() {
-            listener_token(self.id())
-        } else {
-            self.id()
-        };
-        if let TcpDescriptor::Listener(listener) = &mut self.tcp_state_mut()?.descriptor
-            && listener.stream_readable() == Ok(false)
-            && core
-                .poller
-                .modify(listener, token, Interest::Stream)
-                .is_ok()
-        {
-            clear_readiness(self, ReadinessFlags::READ);
-        }
+        self.refresh_host_read()?;
         state.closed = false;
         state.connection_status = SocketConnectionStatus::Connected;
         state.guest_local_address = Some(local_address);
@@ -3689,6 +3686,30 @@ impl SocketEntry<'_> {
             local_address,
             guest_source_lease: GuestSourceLease::external(core.guest_client(peer)),
         }))
+    }
+
+    /// Clears the listener's READ once no host client waits, and returns whether READ stays.
+    ///
+    /// Windows reports the next client only once the listener is watched again, as an accept that
+    /// would block does.
+    fn refresh_host_read(&mut self) -> BrokerResult<bool> {
+        let core = self.core();
+        let token = if core.host_addressed() {
+            listener_token(self.id())
+        } else {
+            self.id()
+        };
+        if let TcpDescriptor::Listener(listener) = &mut self.tcp_state_mut()?.descriptor
+            && listener.stream_readable() == Ok(false)
+            && core
+                .poller
+                .modify(listener, token, Interest::Stream)
+                .is_ok()
+        {
+            clear_readiness(self, ReadinessFlags::READ);
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Unbinds and unlinks a retiring TCP socket, then closes its descriptor.

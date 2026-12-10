@@ -490,8 +490,13 @@ fn a_listener_alternates_between_guest_connections_and_host_clients() {
     let accepted: Vec<_> = (0..4)
         .map(|_| guest.accept(listener).remote_address)
         .collect();
-    let hosts = clients.map(|client| socket_address_v4(client.local_addr().unwrap()));
-    assert_eq!(accepted, [connectors[0], hosts[0], connectors[1], hosts[1]]);
+    let mut hosts = clients.map(|client| socket_address_v4(client.local_addr().unwrap()));
+    assert_eq!([accepted[0], accepted[2]], connectors[..]);
+    // The host may hand over its clients in any order.
+    let mut accepted_hosts = [accepted[1], accepted[3]];
+    accepted_hosts.sort_unstable();
+    hosts.sort_unstable();
+    assert_eq!(accepted_hosts, hosts);
 }
 
 /// At the socket quota, a host client cannot be accepted, but a queued guest connection, which
