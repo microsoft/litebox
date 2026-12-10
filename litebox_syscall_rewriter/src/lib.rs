@@ -26,15 +26,22 @@
 //! (`patch_code_segment`, `trap_all_syscalls_in_code` and their
 //! `_with_options` variants) rewrites code for the host and exists only on
 //! x86-64 and AArch64 hosts. On any host the rewriter can rewrite RV64GC Linux
-//! guests ahead of time, in static ET_EXEC files with ELF mapping symbols. It
-//! redirects ECALL and virtualizes gp using
-//! [`litebox_trampoline::riscv64::GateTls`]. The RV64 Linux userland platform
-//! and runner run such guests.
+//! guests ahead of time: static and dynamic executables, PIEs, shared objects
+//! and the dynamic linker, with or without ELF mapping symbols. It redirects
+//! ECALL and virtualizes gp using [`litebox_trampoline::riscv64::GateTls`].
+//! Without mapping symbols, it finds code from unwind information and control
+//! flow, and leaves code it doesn't find unchanged, such as a function without
+//! unwind information that only a stored pointer reaches. Each site must lie
+//! within ±1 MiB of its gate: an `ET_DYN` file's gates go right below its
+//! image, past its end, or, for sites that neither placement serves alone, in
+//! a trampoline on each side; a non-PIE `ET_EXEC` file's go past its end. A
+//! file with a site out of reach is refused.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
 
 pub mod aarch64;
+mod eh_frame;
 pub mod macho;
 mod riscv64;
 pub use macho::{hook_syscalls_in_macho, hook_syscalls_in_macho_with_options};
@@ -44,7 +51,7 @@ pub use macho::{hook_syscalls_in_macho, hook_syscalls_in_macho_with_options};
 const X86_64_LEA_RCX_RESUME_PC: [u8; 7] = [0x48, 0x8D, 0x0D, X86_64_SYSCALL_ENTRY_JMP_LEN, 0, 0, 0];
 
 use litebox_trampoline::{
-    TRAMPOLINE_FILE_ALIGNMENT, TRAMPOLINE_MAGIC, TargetHost, TrampolineHeader64,
+    TRAMPOLINE_FILE_ALIGNMENT, TRAMPOLINE_MAGIC, TargetHost, TrampolineFooter, TrampolineHeader64,
     X86_64_SYSCALL_ENTRY_JMP_LEN,
 };
 
@@ -372,6 +379,12 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 ///
 /// This layout allows loaders to read just the last 32 bytes to get the metadata.
 ///
+/// An RV64 `ET_DYN` file whose sites no single trampoline reaches instead gets
+/// two, one below its image and one past its end, described by two headers
+/// with [`litebox_trampoline::TRAMPOLINE_PAIR_MAGIC`]:
+/// `[original ELF][padding][lower code][padding][upper code][lower header][upper header]`.
+/// [`litebox_trampoline::decode_trampoline_footer`] decodes either form.
+///
 /// When there is nothing to patch in the identified code ranges, the rewriter appends only a 32-byte
 /// header carrying a `trampoline_size = 0` *sentinel* (no trampoline body), so a
 /// loader can distinguish "processed, nothing to patch" from "never processed";
@@ -385,13 +398,14 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 /// Returns the rewritten binary. Binaries that cannot or do not need to be
 /// patched (relocatable objects, non-ELF files, already-hooked binaries) are returned unchanged.
 /// ELFs without executable sections pass through on x86-64 and AArch64. An RV64
-/// executable must have at least one code range identified by ELF mapping symbols;
-/// otherwise rewriting returns an error.
+/// file must have at least one code range, found from ELF mapping symbols or,
+/// in a stripped file, from unwind information and control flow; otherwise
+/// rewriting returns an error.
 ///
 /// Returns `Err` for genuinely broken inputs (corrupt ELF, unsupported
 /// executables like Bun, arithmetic overflow) and for binaries that contain
-/// patch sites that could not be redirected. On RV64, an unreachable gate or
-/// unsupported instruction returns an error. On x86-64 and AArch64, an unpatchable site is replaced
+/// patch sites that could not be redirected. On RV64, a site out of reach of
+/// its gate or an unsupported instruction returns an error. On x86-64 and AArch64, an unpatchable site is replaced
 /// with a trapping instruction so it faults instead of escaping to the host
 /// kernel: `icebp; hlt` on x86-64, and `BRK` on AArch64 (where a patch site is
 /// an `SVC`, `MSR TPIDR_EL0`, `MRS TPIDR_EL0`, or enabled x18 instruction).
@@ -486,12 +500,10 @@ fn hook_syscalls_in_elf_inner(
                     "RV64 gates require Linux defaults and a per-thread callback".into(),
                 ));
             }
-            if is_already_hooked(buf) {
+            if footer_marks_hooked(buf, true) {
                 return Ok(input_binary.to_vec());
             }
-            let code = riscv64::code(&file)?;
-            let base = find_addr_for_trampoline_code(&file, options.target_host())?.addr();
-            return riscv64::rewrite_elf(input_binary, buf, &code, base);
+            return riscv64::rewrite_elf(input_binary, &file);
         }
 
         let arch = match file {
@@ -1285,47 +1297,68 @@ fn text_sections(
 
 /// Check if the binary is already hooked by looking for TRAMPOLINE_MAGIC at the end of the file.
 fn is_already_hooked(input_binary: &[u8]) -> bool {
-    let header_size = size_of::<TrampolineHeader64>();
+    footer_marks_hooked(input_binary, false)
+}
 
-    if input_binary.len() < header_size {
-        return false;
-    }
-
-    let header_start = input_binary.len() - header_size;
-    let header = &input_binary[header_start..];
-
-    let Ok(Some(header)) = litebox_trampoline::decode_trampoline_header(header) else {
+/// Whether `input_binary` ends with a valid trampoline footer. With `rv64`,
+/// as for an RV64 file, trampoline addresses are signed, as the loader reads
+/// them: a trampoline below an `ET_DYN` image may start below address 0 and
+/// end above it. The footer may then also describe a pair of trampolines
+/// ([`litebox_trampoline::TRAMPOLINE_PAIR_MAGIC`]).
+fn footer_marks_hooked(input_binary: &[u8], rv64: bool) -> bool {
+    let tail = &input_binary[input_binary
+        .len()
+        .saturating_sub(litebox_trampoline::TRAMPOLINE_FOOTER_MAX_SIZE)..];
+    let Ok(Some(footer)) = litebox_trampoline::decode_trampoline_footer(tail) else {
         return false;
     };
-    let (file_offset, vaddr, trampoline_size) = (
-        header.file_offset.get(),
-        header.vaddr.get(),
-        header.trampoline_size.get(),
-    );
-
-    if trampoline_size == 0 {
-        // Size=0 sentinel: the rewriter found no patch sites for the selected
-        // options. It is already hooked (nothing to do).
-        return true;
+    let footer_start = (input_binary.len() - footer.size()) as u64;
+    // The pages of a trampoline whose code starts at a page-aligned address,
+    // if they fit in the address space. RV64 addresses are signed, as the
+    // loader reads them: an `ET_DYN` trampoline's address is relative to the
+    // load bias, and one below the image may start below 0 and end above it.
+    let pages = |header: &TrampolineHeader64| -> Option<(i128, i128)> {
+        let (vaddr, size) = (header.vaddr.get(), header.trampoline_size.get());
+        if !vaddr.is_multiple_of(0x1000) {
+            return None;
+        }
+        if rv64 {
+            let start = vaddr.cast_signed();
+            let end = start.checked_add_unsigned(size.checked_next_multiple_of(0x1000)?)?;
+            Some((start.into(), end.into()))
+        } else {
+            Some((vaddr.into(), vaddr.checked_add(size)?.into()))
+        }
+    };
+    // Where the nonempty trampoline `header`'s code ends in the file, if it
+    // starts at a page-aligned file offset and its pages are valid.
+    let code_end = |header: &TrampolineHeader64| {
+        let (file_offset, size) = (header.file_offset.get(), header.trampoline_size.get());
+        (size != 0
+            && file_offset.is_multiple_of(TRAMPOLINE_FILE_ALIGNMENT as u64)
+            && pages(header).is_some())
+        .then(|| file_offset.checked_add(size))
+        .flatten()
+    };
+    match footer {
+        TrampolineFooter::Single(header) => {
+            // Size=0 sentinel: the rewriter found no patch sites for the
+            // selected options. It is already hooked (nothing to do).
+            header.trampoline_size.get() == 0 || code_end(&header) == Some(footer_start)
+        }
+        TrampolineFooter::Pair([lower, upper]) => {
+            // The upper trampoline's code starts on the first page after the
+            // lower one's, and the lower one's pages, below the image, end at
+            // or below the upper one's, past its end.
+            rv64 && code_end(&upper) == Some(footer_start)
+                && code_end(&lower)
+                    .and_then(|end| end.checked_next_multiple_of(TRAMPOLINE_FILE_ALIGNMENT as u64))
+                    == Some(upper.file_offset.get())
+                && pages(&lower)
+                    .zip(pages(&upper))
+                    .is_some_and(|(lower, upper)| lower.1 <= upper.0)
+        }
     }
-
-    if usize::try_from(file_offset)
-        .ok()
-        .is_none_or(|offset| !offset.is_multiple_of(TRAMPOLINE_FILE_ALIGNMENT))
-    {
-        return false;
-    }
-    if vaddr % 0x1000 != 0 {
-        return false;
-    }
-    if file_offset.checked_add(trampoline_size) != Some(header_start as u64) {
-        return false;
-    }
-    if vaddr.checked_add(trampoline_size).is_none() {
-        return false;
-    }
-
-    true
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Hash)]
@@ -3931,5 +3964,73 @@ mod tests {
         let instructions = decode_section_instructions(Arch::X86_64, section, 0x1000).unwrap();
 
         assert_eq!(instructions[0].len(), MAX_X86_INSTRUCTION_LEN);
+    }
+
+    #[test]
+    fn only_rv64_accepts_a_valid_trampoline_pair_as_hooked() {
+        // A page of image, a one-page lower trampoline below the image at 0,
+        // and a 0x40-byte upper one past its end.
+        let file = |lower_size: u64, upper_offset: u64, upper_vaddr: u64| {
+            let mut file = vec![0; usize::try_from(upper_offset).unwrap() + 0x40];
+            for (file_offset, vaddr, trampoline_size) in [
+                (0x1000, 0u64.wrapping_sub(0x1000), lower_size),
+                (upper_offset, upper_vaddr, 0x40),
+            ] {
+                let header = TrampolineHeader64 {
+                    magic: *litebox_trampoline::TRAMPOLINE_PAIR_MAGIC,
+                    file_offset: file_offset.into(),
+                    vaddr: vaddr.into(),
+                    trampoline_size: trampoline_size.into(),
+                };
+                file.extend_from_slice(header.as_bytes());
+            }
+            file
+        };
+        let valid = file(0x1000, 0x2000, 0x1000);
+        assert!(footer_marks_hooked(&valid, true));
+        assert!(!is_already_hooked(&valid));
+        // The upper code must start on the first page after the lower code.
+        assert!(!footer_marks_hooked(&file(0x1000, 0x3000, 0x1000), true));
+        // The lower pages must end at or below the upper ones.
+        assert!(!footer_marks_hooked(&file(0x2000, 0x3000, 0x0), true));
+        assert!(footer_marks_hooked(&file(0x800, 0x2000, 0), true));
+        assert!(!footer_marks_hooked(&file(0, 0x2000, 0x1000), true));
+    }
+
+    #[test]
+    fn rv64_trampoline_addresses_are_signed() {
+        // Footers for a file whose code ends at `code_end`, with trampolines
+        // at (file offset, bias-relative address, size), the lower one first.
+        let file = |code_end: usize, trampolines: &[(u64, i64, u64)]| {
+            let magic = if trampolines.len() == 1 {
+                litebox_trampoline::TRAMPOLINE_MAGIC
+            } else {
+                litebox_trampoline::TRAMPOLINE_PAIR_MAGIC
+            };
+            let mut file = vec![0; code_end];
+            for &(file_offset, vaddr, trampoline_size) in trampolines {
+                let header = TrampolineHeader64 {
+                    magic: *magic,
+                    file_offset: file_offset.into(),
+                    vaddr: vaddr.cast_unsigned().into(),
+                    trampoline_size: trampoline_size.into(),
+                };
+                file.extend_from_slice(header.as_bytes());
+            }
+            file
+        };
+        // Below an image whose lowest PT_LOAD starts at 0x2000, a trampoline
+        // spans -0x1000..0x2000.
+        let lower = (0x1000, -0x1000, 0x3000);
+        assert!(footer_marks_hooked(&file(0x4000, &[lower]), true));
+        assert!(footer_marks_hooked(
+            &file(0x4040, &[lower, (0x4000, 0x3000, 0x40)]),
+            true
+        ));
+        // An upper trampoline below the lower one is not a valid pair.
+        assert!(!footer_marks_hooked(
+            &file(0x2040, &[(0x1000, 0, 0x1000), (0x2000, -0x2000, 0x40)]),
+            true
+        ));
     }
 }

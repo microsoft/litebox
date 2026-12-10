@@ -30,9 +30,9 @@ DEBIAN_SUITE=trixie
 KEYRING_DEB=$DEBIAN_SNAPSHOT/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
 KEYRING_SHA256=9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
 # What the tests run: gcc and ldd (libc6-dev) to build guests, python3 for
-# host-side helpers, iperf3 for the throughput test, and iproute2 to bring up
-# loopback.
-PACKAGES=linux-image-riscv64/$DEBIAN_SUITE-backports,initramfs-tools,kmod,iproute2,gcc,libc6-dev,python3,iperf3
+# host-side helpers, curl and iperf3 for the broker's network tests, and
+# iproute2 to bring up loopback.
+PACKAGES=linux-image-riscv64/$DEBIAN_SUITE-backports,initramfs-tools,kmod,iproute2,gcc,libc6-dev,python3,curl,iperf3
 
 # sudo resets PATH.
 mmdebstrap=$(command -v mmdebstrap)

@@ -47,8 +47,9 @@
 //! syscall; [`canonicalize_syscall_entry`] handles a context interrupted when
 //! entering the runtime, before the syscall.
 //!
-//! Gates are recognized by their exact form. Guest code never contains one,
-//! as the rewriter replaces every instruction with a gp operand.
+//! Gates are recognized by their exact form. Rewritten guest code never
+//! contains one, as the rewriter replaces every instruction with a gp operand
+//! that it finds.
 
 use super::gate::{self, Form, MAX_GATE_WORDS, Template};
 
@@ -821,6 +822,35 @@ mod tests {
         assert!(refused([C_ADDI_A1, site], GateKind::Ecall, FAR));
         // The gate would not be 4-byte aligned.
         assert!(refused([C_ADDI_A1, site], c_mv.kind, FAR + 2));
+    }
+
+    #[test]
+    fn a_widened_window_may_end_at_the_top_of_the_address_space() {
+        let cases = cases();
+        let c_mv = cases
+            .iter()
+            .find(|case| case.name == "c.mv a0, gp")
+            .unwrap();
+        for neighbor in [Neighbor::Before, Neighbor::After] {
+            let mut window: [u8; 4] = [C_ADDI_A1, [c_mv.bytes[0], c_mv.bytes[1]]]
+                .concat()
+                .try_into()
+                .unwrap();
+            if neighbor == Neighbor::After {
+                window.rotate_left(2);
+            }
+            let mut gates = Vec::new();
+            emit_widened(
+                &mut window,
+                0u64.wrapping_sub(4),
+                c_mv.kind,
+                neighbor,
+                FAR as u64,
+                &mut gates,
+            )
+            .unwrap();
+            assert_ne!(gates.len(), 0);
+        }
     }
 
     #[test]

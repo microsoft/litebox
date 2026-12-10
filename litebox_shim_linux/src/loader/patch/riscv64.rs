@@ -112,7 +112,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         CodeRewriter
     }
 
-    /// Applies `prot` to the whole request; RISC-V trampolines lie past the
+    /// Applies `prot` to the whole request; RISC-V trampolines lie outside the
     /// load span, so none are excluded.
     pub(crate) fn mprotect_around_trampolines(
         &self,

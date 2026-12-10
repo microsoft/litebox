@@ -5,7 +5,8 @@
 //!
 //! Executable file mappings are rewritten in place so that syscall
 //! instructions jump to a per-file trampoline that enters LiteBox. Pre-patched
-//! binaries carry their trampoline in the file; for unpatched binaries the
+//! binaries carry their trampoline in the file (RISC-V shared objects may carry
+//! two, one below the image and one past its end); for unpatched binaries the
 //! trampoline is generated at runtime, falling back to traps when it cannot
 //! be placed within branch reach. RISC-V does not support runtime rewriting
 //! yet, so only its pre-patched binaries can run. Architecture specifics live in the `x86_64`,
@@ -28,12 +29,12 @@ use litebox_broker_protocol::{
 use litebox_common_linux::{
     MapFlags, PAGE_SIZE, ProtFlags,
     errno::Errno,
-    loader::{TrampolineLayout, parse_trampoline_header},
+    loader::{TrampolineLayouts, parse_trampoline_footer},
     mm::MmapPlacement,
 };
 use litebox_platform::buffer::ReadBuffer;
 use litebox_trampoline::{
-    TRAMPOLINE_HEADER_SIZE, TrampolineHeaderError, trampoline_allocation_range,
+    TRAMPOLINE_FOOTER_MAX_SIZE, TrampolineHeaderError, trampoline_allocation_range,
 };
 
 use crate::ShimPlatform;
@@ -90,36 +91,114 @@ struct ElfPatchMetadata {
     e_type: u16,
     mapping_vaddr: Option<usize>,
     load_span: Range<usize>,
-    trampoline_layout: Option<TrampolineLayout>,
+    trampolines: Option<TrampolineLayouts>,
     arch: arch::ArchPatchState,
     trampoline_capacity: usize,
 }
 
 impl ElfPatchMetadata {
-    /// Extra extent relative to the first mapping, only for a pre-patched
-    /// `ET_DYN` whose fixed trampoline extends past the requested pages.
-    fn pre_patched_trampoline_extent(&self, len: usize) -> Result<Option<Range<usize>>, Errno> {
+    /// Placement of a `len`-byte first mapping and its trampolines in a shared
+    /// reservation, only for a pre-patched `ET_DYN` with a fixed trampoline
+    /// that extends past the requested pages or lies below the image.
+    fn pre_patched_trampoline_extent(&self, len: usize) -> Result<Option<TrampolineExtent>, Errno> {
         if self.e_type != ET_DYN {
             return Ok(None);
         }
-        let Some(layout) = self
-            .trampoline_layout
-            .as_ref()
-            .filter(|layout| layout.size > 0)
+        let (Some(layouts), Some(mapping_start)) = (
+            self.trampolines.as_ref(),
+            self.mapping_vaddr
+                .and_then(|vaddr| isize::try_from(vaddr).ok()),
+        ) else {
+            return Ok(None);
+        };
+        // The pages of the trampolines to reserve, relative to the mapping.
+        let mut outside = Vec::new();
+        for layout in layouts.as_slice().iter().filter(|layout| layout.size > 0) {
+            let pages = layout.page_range().ok_or(Errno::ENOMEM)?;
+            let start = pages.start.checked_sub(mapping_start);
+            let end = pages.end.checked_sub(mapping_start);
+            let (Some(start), Some(end)) = (start, end) else {
+                return Err(Errno::ENOMEM);
+            };
+            // A trampoline below the mapping but inside the image lies in a gap
+            // between segments, which the image's own mappings reserve.
+            if (start >= 0 && end.unsigned_abs() > len)
+                || layout.is_below_image(self.load_span.start)
+            {
+                outside.push(start..end);
+            }
+        }
+        // A trampoline below the image ends at or below it, so at or below this mapping.
+        let Some(mapping_offset) = outside
+            .iter()
+            .map(|pages| pages.start.min(0).unsigned_abs())
+            .max()
         else {
             return Ok(None);
         };
-        let Some(start) = self
-            .mapping_vaddr
-            .and_then(|vaddr| layout.vaddr.checked_sub(vaddr))
-        else {
-            return Ok(None);
-        };
-        let end = start
-            .checked_add(layout.size)
-            .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
+        mapping_offset.checked_add(len).ok_or(Errno::ENOMEM)?;
+        let trampolines = outside
+            .into_iter()
+            .map(|pages| {
+                Some(
+                    mapping_offset.checked_add_signed(pages.start)?
+                        ..mapping_offset.checked_add_signed(pages.end)?,
+                )
+            })
+            .collect::<Option<_>>()
             .ok_or(Errno::ENOMEM)?;
-        Ok((end > len).then_some(start..end))
+        Ok(Some(TrampolineExtent {
+            mapping_offset,
+            trampolines,
+        }))
+    }
+}
+
+/// Where a first mapping and the pre-patched trampolines outside it lie in the
+/// inaccessible pages reserved for them, relative to the reservation start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrampolineExtent {
+    /// Offset of the mapping; nonzero only for a trampoline below the image.
+    mapping_offset: usize,
+    /// The pages of each trampoline below the image or extending past the
+    /// mapping, the lowest first.
+    trampolines: Vec<Range<usize>>,
+}
+
+impl TrampolineExtent {
+    /// Length of the reservation for a `len`-byte mapping.
+    fn reservation_len(&self, len: usize) -> usize {
+        self.trampolines
+            .iter()
+            .map(|trampoline| trampoline.end)
+            .fold(self.mapping_offset + len, usize::max)
+    }
+
+    /// Splits the reservation outside a `len`-byte mapping into the trampoline
+    /// pages to retain and the gaps around the mapping to release.
+    fn unused(&self, len: usize) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        let mapping = self.mapping_offset..self.mapping_offset + len;
+        // A trampoline lies either below the mapping or from somewhere in it onwards.
+        let retained: Vec<Range<usize>> = self
+            .trampolines
+            .iter()
+            .map(|trampoline| {
+                if trampoline.end <= mapping.start {
+                    trampoline.clone()
+                } else {
+                    trampoline.start.max(mapping.end)..trampoline.end
+                }
+            })
+            .collect();
+        let mut used = retained.clone();
+        used.push(mapping);
+        used.sort_unstable_by_key(|range| range.start);
+        let gaps = used
+            .windows(2)
+            .map(|pair| pair[0].end..pair[1].start)
+            .filter(|gap| !gap.is_empty())
+            .collect();
+        (retained, gaps)
     }
 }
 
@@ -130,21 +209,19 @@ impl ElfPatchMetadata {
 pub(crate) struct ElfPatchState {
     /// Whether this file is already pre-patched (trampoline magic found at file tail).
     pre_patched: bool,
-    /// For pre-patched binaries: file offset and size of the trampoline data.
-    trampoline_file_offset: u64,
-    trampoline_file_size: usize,
-    /// Inaccessible pages owned until a pre-patched trampoline is populated.
-    pre_patched_trampoline_reservation: Option<Range<usize>>,
-    /// Actual trampoline address, or the required address for pre-patched code.
+    /// For pre-patched binaries: the nonempty trampolines, the lowest first.
+    pre_patched_trampolines: Vec<PrePatchedTrampoline>,
+    /// Address of the runtime trampoline; unused for pre-patched binaries.
     trampoline_addr: usize,
     /// Page-aligned guest address span enclosing all PT_LOAD segments, including gaps.
     /// `None` means the load base is unknown.
     load_span: Option<Range<usize>>,
     /// Current write position within the trampoline (byte offset from `trampoline_addr`).
     trampoline_cursor: usize,
-    /// Whether the trampoline region has been allocated.
+    /// Whether the runtime trampoline region, or all pre-patched trampolines,
+    /// have been allocated.
     trampoline_mapped: bool,
-    /// Total number of trampoline bytes currently mapped.
+    /// Total number of runtime trampoline bytes currently mapped.
     trampoline_mapped_len: usize,
     /// Whether any runtime-generated stubs were successfully linked from code
     /// in this fd to the trampoline.
@@ -162,6 +239,45 @@ pub(crate) struct ElfPatchState {
     /// already-patched code is safe because the second run will not see
     /// syscall instructions. Cleared on munmap alongside file_mappings.
     patched_ranges: BTreeSet<(usize, usize)>,
+}
+
+/// A trampoline carried by a pre-patched ELF file.
+struct PrePatchedTrampoline {
+    /// File offset and size of the trampoline code.
+    file_offset: u64,
+    size: usize,
+    /// The pages the trampoline must occupy.
+    pages: Range<usize>,
+    /// Inaccessible pages owned until the trampoline is populated.
+    reservation: Option<Range<usize>>,
+}
+
+impl ElfPatchState {
+    /// The address ranges of the mapped trampolines.
+    #[cfg_attr(
+        not(any(test, target_arch = "aarch64")),
+        expect(
+            dead_code,
+            reason = "only AArch64 tracks trampolines after mapping them"
+        )
+    )]
+    fn mapped_trampolines(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let runtime = (!self.pre_patched
+            && self.trampoline_mapped
+            && self.trampoline_mapped_len > 0)
+            .then(|| {
+                self.trampoline_addr
+                    ..self
+                        .trampoline_addr
+                        .saturating_add(self.trampoline_mapped_len)
+            });
+        let pre_patched = self
+            .pre_patched_trampolines
+            .iter()
+            .filter(|_| self.trampoline_mapped)
+            .map(|trampoline| trampoline.pages.clone());
+        runtime.into_iter().chain(pre_patched)
+    }
 }
 
 /// The ELF loader owns private opens; guest mappings address their descriptor table.
@@ -219,27 +335,28 @@ fn read_file_exact_at<Platform: ShimPlatform>(
     Ok(())
 }
 
-/// Reads the LiteBox trampoline header at the file tail.
-/// Returns `Ok(None)` if the file is unreadable or carries no LiteBox header.
-fn read_trampoline_layout<Platform: ShimPlatform>(
+/// Reads the LiteBox trampoline footer at the file tail.
+/// Returns `Ok(None)` if the file is unreadable or carries no LiteBox footer.
+fn read_trampoline_layouts<Platform: ShimPlatform>(
     file: &MappedFile<'_, Platform>,
-) -> Result<Option<TrampolineLayout>, TrampolineHeaderError> {
+) -> Result<Option<TrampolineLayouts>, TrampolineHeaderError> {
     let Ok(stat) = file.status() else {
         return Ok(None);
     };
-    let Some(header_offset) = stat.size.checked_sub(TRAMPOLINE_HEADER_SIZE as u64) else {
+    let Ok(tail_len) = usize::try_from(stat.size.min(TRAMPOLINE_FOOTER_MAX_SIZE as u64)) else {
         return Ok(None);
     };
-    let Ok(read_offset) = usize::try_from(header_offset) else {
+    let Ok(read_offset) = usize::try_from(stat.size - tail_len as u64) else {
         return Ok(None);
     };
 
-    let mut tail = [0u8; TRAMPOLINE_HEADER_SIZE];
-    match file.read(&mut tail, read_offset) {
-        Ok(n) if n == TRAMPOLINE_HEADER_SIZE => {}
+    let mut tail = [0u8; TRAMPOLINE_FOOTER_MAX_SIZE];
+    let tail = &mut tail[..tail_len];
+    match file.read(&mut *tail, read_offset) {
+        Ok(n) if n == tail_len => {}
         _ => return Ok(None),
     }
-    parse_trampoline_header(&tail, header_offset)
+    parse_trampoline_footer(tail, stat.size)
 }
 
 /// Patching work for one file mapping, started by
@@ -255,10 +372,10 @@ pub(crate) struct PendingFilePatch {
     offset: usize,
     /// Metadata read by the first mapping of an untracked file.
     metadata: Option<Result<ElfPatchMetadata, ElfPatchInit>>,
-    /// Extent, relative to the mapping start, of a pre-patched trampoline that
-    /// extends past the mapping.
-    trampoline_extent: Option<Range<usize>>,
-    /// Inaccessible pages reserved for the mapping plus `trampoline_extent`.
+    /// Placement of the mapping and of the pre-patched trampolines that extend
+    /// past the mapping or lie below the image.
+    trampoline_extent: Option<TrampolineExtent>,
+    /// Start of the inaccessible pages reserved for `trampoline_extent`.
     reservation: Option<UserPtrMut<u8>>,
     /// Whether completing this mapping cached the patch state, rather than a
     /// concurrent mapping of the same file.
@@ -272,9 +389,12 @@ impl PendingFilePatch {
         suggested_addr: Option<usize>,
         flags: MapFlags,
     ) -> (Option<usize>, MapFlags) {
-        match self.reservation {
-            Some(reservation) => (Some(reservation.as_usize()), flags | MapFlags::MAP_FIXED),
-            None => (suggested_addr, flags),
+        match (self.reservation, &self.trampoline_extent) {
+            (Some(reservation), Some(extent)) => (
+                Some(reservation.as_usize() + extent.mapping_offset),
+                flags | MapFlags::MAP_FIXED,
+            ),
+            _ => (suggested_addr, flags),
         }
     }
 
@@ -282,7 +402,7 @@ impl PendingFilePatch {
     fn allocation_len(&self) -> usize {
         self.trampoline_extent
             .as_ref()
-            .map_or(self.len, |extent| extent.end)
+            .map_or(self.len, |extent| extent.reservation_len(self.len))
     }
 }
 
@@ -345,13 +465,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         for state in cache.values_mut() {
             arch::forget_unmapped_trampoline(state, &(unmap_start..unmap_end));
             state.file_mappings.remove(unmap_start..unmap_end);
-            if state
-                .pre_patched_trampoline_reservation
-                .as_ref()
-                .is_some_and(|reserved| reserved.start < unmap_end && unmap_start < reserved.end)
-            {
-                // The pages were released or replaced; never unmap them on close.
-                state.pre_patched_trampoline_reservation = None;
+            for trampoline in &mut state.pre_patched_trampolines {
+                if trampoline.reservation.as_ref().is_some_and(|reserved| {
+                    reserved.start < unmap_end && unmap_start < reserved.end
+                }) {
+                    // The pages were released or replaced; never unmap them on close.
+                    trampoline.reservation = None;
+                }
             }
             state.patched_ranges.retain(|&(vaddr, seg_len)| {
                 let seg_end = vaddr.saturating_add(seg_len);
@@ -375,9 +495,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Prepares to patch a `len`-byte mapping of `file` at `offset`.
     ///
-    /// Reads patch metadata on the first mapping of a file. If a pre-patched
-    /// trampoline must lie past the mapping, reserves room for both so the
-    /// mapping lands where its trampoline can be placed; map the file at
+    /// Reads patch metadata on the first mapping of a file. If syscall
+    /// rewriting is enabled, the mapping's address isn't fixed (`MAP_FIXED` or
+    /// `MAP_FIXED_NOREPLACE`), and the file is a pre-patched `ET_DYN` whose
+    /// `PT_LOAD` at the mapping's file page gives its load bias and that has a
+    /// trampoline extending past the mapping or lying below the image,
+    /// reserves room for the mapping and such trampolines so the mapping lands
+    /// where they can be placed; map the file at
     /// [`PendingFilePatch::placement`].
     pub(crate) fn begin_file_patch(
         &self,
@@ -426,7 +550,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             reservation: None,
             inserted: false,
         };
-        if pending.trampoline_extent.is_some() {
+        if let Some(extent) = &pending.trampoline_extent {
+            // Keep a hint for the mapping itself, as without a reservation.
+            let suggested_addr = suggested_addr
+                .and_then(|addr| addr.checked_sub(extent.mapping_offset))
+                .filter(|&addr| addr != 0);
             pending.reservation = Some(
                 self.do_mmap(
                     suggested_addr,
@@ -469,7 +597,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             if pending.inserted && pending.reservation.is_some() {
                 self.global.elf_patch_cache.lock().remove(&pending.key);
             }
-            if let Err(error) = self.sys_munmap(mapped, pending.allocation_len()) {
+            let start = pending.reservation.unwrap_or(mapped);
+            if let Err(error) = self.sys_munmap(start, pending.allocation_len()) {
                 litebox_util_log::warn!(
                     error:? = error;
                     "failed to release a failed file mapping"
@@ -523,32 +652,35 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .file_mappings
                 .insert(mapped.as_usize()..mapped.as_usize() + len);
         }
-        // | <------------- Reservation -----------------> |
-        // | mapped file | unused reservation | trampoline |
-        // Clean up any excessive reservation beyond the mapped length.
-        if let Some(extent) = &pending.trampoline_extent {
-            let tail_start = len.max(extent.start);
-            if tail_start > len {
-                self.sys_munmap_raw(
-                    UserPtrMut::from_usize(mapped.as_usize() + len),
-                    tail_start - len,
-                )?;
+        // | <---------------------------- Reservation ----------------------------> |
+        // | lower trampoline | gap | mapped file | gap | upper trampoline |
+        // A trampoline may also start inside the mapped file and extend past it.
+        // Release the gaps, keeping the trampolines' pages.
+        if let (Some(extent), Some(reservation)) = (&pending.trampoline_extent, pending.reservation)
+        {
+            let start = reservation.as_usize();
+            let (trampolines, gaps) = extent.unused(len);
+            for gap in gaps {
+                self.sys_munmap_raw(UserPtrMut::from_usize(start + gap.start), gap.len())?;
             }
-            let unused = mapped.as_usize() + tail_start..mapped.as_usize() + extent.end;
+            let unused = trampolines
+                .into_iter()
+                .map(|trampoline| start + trampoline.start..start + trampoline.end)
+                .collect();
             self.retain_pre_patched_reservation(key, unused, pending.inserted)?;
         }
         Ok(())
     }
 
-    /// Keeps `unused`, the reserved pages of a not-yet-populated pre-patched
-    /// trampoline, until the trampoline is mapped or the file is closed.
+    /// Keeps `unused`, the reserved pages of not-yet-populated pre-patched
+    /// trampolines, until the trampolines are mapped or the file is closed.
     ///
     /// If a concurrent mapping cached the patch state (`inserted` is false),
-    /// its trampoline lies elsewhere and `unused` is released immediately.
+    /// its trampolines lie elsewhere and `unused` is released immediately.
     fn retain_pre_patched_reservation(
         &self,
         fd: ObjectHandle,
-        unused: Range<usize>,
+        unused: Vec<Range<usize>>,
         inserted: bool,
     ) -> Result<(), Errno> {
         let mut cache = self.global.elf_patch_cache.lock();
@@ -558,9 +690,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         if !inserted {
             drop(cache);
-            self.sys_munmap_raw(UserPtrMut::from_usize(unused.start), unused.len())?;
+            for unused in unused {
+                self.sys_munmap_raw(UserPtrMut::from_usize(unused.start), unused.len())?;
+            }
         } else if !state.trampoline_mapped {
-            state.pre_patched_trampoline_reservation = Some(unused);
+            for unused in unused {
+                let Some(trampoline) =
+                    state.pre_patched_trampolines.iter_mut().find(|trampoline| {
+                        trampoline.pages.start <= unused.start && unused.end <= trampoline.pages.end
+                    })
+                else {
+                    litebox_util_log::warn!("pre-patched ELF changed during mapping");
+                    return Err(Errno::ENOMEM);
+                };
+                trampoline.reservation = Some(unused);
+            }
         }
         Ok(())
     }
@@ -762,7 +906,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(ElfPatchInit::Untracked); // No PT_LOAD segments
         }
 
-        let trampoline_layout = match read_trampoline_layout(file) {
+        let trampolines = match read_trampoline_layouts(file) {
             Err(error) => {
                 litebox_util_log::debug!(
                     file_offset:? = file_offset, error:? = error;
@@ -770,11 +914,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 );
                 return Err(ElfPatchInit::Malformed);
             }
-            Ok(layout) => layout,
+            Ok(layouts) => layouts,
         };
 
-        let (arch, trampoline_capacity) = if trampoline_layout.is_some() {
-            // Pre-patched files carry their own trampoline.
+        let (arch, trampoline_capacity) = if trampolines.is_some() {
+            // Pre-patched files carry their own trampolines.
             (arch::ArchPatchState::default(), 0)
         } else {
             Self::plan_runtime_trampoline(file)
@@ -784,11 +928,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Some(load_end) = max_load_end.checked_next_multiple_of(PAGE_SIZE) else {
             return Err(ElfPatchInit::Malformed);
         };
+        let load_span = min_load_start..load_end;
+        if let Some(layouts) = &trampolines
+            && !layouts.placement_is_valid(e_type, &load_span)
+        {
+            litebox_util_log::debug!(
+                layouts:? = layouts, load_span:? = load_span;
+                "pre-patched trampoline overlaps the image or has a negative ET_EXEC address"
+            );
+            return Err(ElfPatchInit::Malformed);
+        }
         Ok(ElfPatchMetadata {
             e_type,
             mapping_vaddr,
-            load_span: min_load_start..load_end,
-            trampoline_layout,
+            load_span,
+            trampolines,
             arch,
             trampoline_capacity,
         })
@@ -809,52 +963,61 @@ impl<Platform: ShimPlatform> Task<Platform> {
             e_type,
             mapping_vaddr,
             load_span,
-            trampoline_layout,
+            trampolines,
             arch,
             trampoline_capacity,
         } = metadata;
         let relocation_offset = mapping_vaddr.map(|vaddr| mapped_addr.wrapping_sub(vaddr));
-        // Compute the trampoline virtual address.
-        // - Pre-patched: use the exact address from the trampoline header (the
-        //   code already contains JMPs there, so we MUST map at this address).
+        // Compute the trampoline virtual addresses.
+        // - Pre-patched: use the exact addresses from the trampoline footer (the
+        //   code already contains JMPs there, so we MUST map at these addresses).
         // - Unpatched: allocate lazily inside the whole image's branch-reach range.
         //   Fallback to traps if the trampoline cannot be allocated.
-        // For ET_DYN, virtual addresses are relative to the load base.
-        let (pre_patched, trampoline_file_offset, trampoline_file_size, trampoline_addr) =
-            match trampoline_layout {
-                // Zero-sized trampoline
-                Some(layout) if layout.size == 0 => (true, layout.file_offset, 0, 0),
-                Some(layout) => {
-                    let base = if e_type == ET_DYN {
-                        let Some(base) = relocation_offset else {
-                            litebox_util_log::debug!(
-                                mapped_addr:? = mapped_addr;
-                                "pre-patched ET_DYN load base is unknown for this mapping"
-                            );
-                            return ElfPatchInit::MissingLoadBase;
-                        };
-                        base
-                    } else {
-                        0
-                    };
-                    let addr = base.wrapping_add(layout.vaddr);
-                    if layout.vaddr >= Platform::TASK_ADDR_MAX
-                        || layout
-                            .size
-                            .checked_next_multiple_of(PAGE_SIZE)
-                            .and_then(|len| addr.checked_add(len))
-                            .is_none_or(|end| end > Platform::TASK_ADDR_MAX)
-                    {
-                        litebox_util_log::debug!(
-                            base:? = base, layout:? = layout;
-                            "pre-patched trampoline range is invalid"
-                        );
-                        return ElfPatchInit::Malformed;
-                    }
-                    (true, layout.file_offset, layout.size, addr)
-                }
-                None => (false, 0, 0, 0),
+        // For ET_DYN, virtual addresses are relative to the load base; a
+        // trampoline below the load base has a negative one.
+        let pre_patched = trampolines.is_some();
+        let mut pre_patched_trampolines = Vec::new();
+        for layout in trampolines
+            .iter()
+            .flat_map(TrampolineLayouts::as_slice)
+            // Zero-sized trampoline
+            .filter(|layout| layout.size > 0)
+        {
+            let base = if e_type == ET_DYN {
+                let Some(base) = relocation_offset else {
+                    litebox_util_log::debug!(
+                        mapped_addr:? = mapped_addr;
+                        "pre-patched ET_DYN load base is unknown for this mapping"
+                    );
+                    return ElfPatchInit::MissingLoadBase;
+                };
+                base
+            } else {
+                0
             };
+            let addr = base.wrapping_add_signed(layout.vaddr);
+            let Some(end) = layout
+                .size
+                .checked_next_multiple_of(PAGE_SIZE)
+                .and_then(|len| addr.checked_add(len))
+                .filter(|&end| {
+                    layout.vaddr.unsigned_abs() < Platform::TASK_ADDR_MAX
+                        && end <= Platform::TASK_ADDR_MAX
+                })
+            else {
+                litebox_util_log::debug!(
+                    base:? = base, layout:? = layout;
+                    "pre-patched trampoline range is invalid"
+                );
+                return ElfPatchInit::Malformed;
+            };
+            pre_patched_trampolines.push(PrePatchedTrampoline {
+                file_offset: layout.file_offset,
+                size: layout.size,
+                pages: addr..end,
+                reservation: None,
+            });
+        }
 
         // Never synthesize an ET_DYN span from an unknown base: it could cover
         // unrelated mappings.
@@ -872,10 +1035,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             fd,
             ElfPatchState {
                 pre_patched,
-                trampoline_file_offset,
-                trampoline_file_size,
-                pre_patched_trampoline_reservation: None,
-                trampoline_addr,
+                pre_patched_trampolines,
+                trampoline_addr: 0,
                 load_span,
                 trampoline_cursor: 0,
                 trampoline_mapped: false,
@@ -974,30 +1135,63 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.restore_page_permissions(restore_protections)
     }
 
-    /// Maps a pre-patched binary's trampoline from the file at its required
-    /// address, writes the syscall entry point into its callback slot if it has
-    /// one, finalizes it, and protects it RX.
+    /// Maps all of a pre-patched binary's trampolines, each from its staged
+    /// file contents in `staged`, or none of them.
     ///
-    /// Does nothing if the trampoline is already mapped or empty. On failure,
-    /// the partially set-up trampoline is unmapped and `ENOMEM` is returned.
-    fn map_pre_patched_trampoline(
+    /// Does nothing if the trampolines are already mapped or there are none. On
+    /// failure, the trampolines mapped so far are unmapped and `ENOMEM` is returned.
+    fn map_pre_patched_trampolines(
         &self,
         state: &mut ElfPatchState,
+        syscall_entry: usize,
+        staged: Vec<Vec<u8>>,
+        ended: &mut Vec<SegmentId>,
+    ) -> Result<(), Errno> {
+        if state.trampoline_mapped || state.pre_patched_trampolines.is_empty() {
+            return Ok(());
+        }
+        // MAP_FIXED_NOREPLACE would reject the legitimate PROT_NONE or
+        // object-span reservation, so validate ownership before MAP_FIXED.
+        if !state.pre_patched_trampolines.iter().all(|trampoline| {
+            self.trampoline_range_is_safe_to_map(
+                state,
+                trampoline.pages.start,
+                trampoline.pages.len(),
+            )
+        }) {
+            return Err(Errno::ENOMEM);
+        }
+        let mut mapped: Vec<Range<usize>> = Vec::new();
+        for (trampoline, data) in state.pre_patched_trampolines.iter_mut().zip(staged) {
+            if let Err(error) =
+                self.map_pre_patched_trampoline(trampoline, syscall_entry, data, ended)
+            {
+                for pages in mapped {
+                    self.unmap_trampoline(UserPtrMut::from_usize(pages.start), pages.len(), ended);
+                }
+                return Err(error);
+            }
+            mapped.push(trampoline.pages.clone());
+        }
+        state.trampoline_mapped = true;
+        Ok(())
+    }
+
+    /// Maps one of a pre-patched binary's trampolines at its required address
+    /// with the staged file contents `tramp_data`, writes the syscall entry
+    /// point into its callback slot if it has one, finalizes it, and protects it RX.
+    ///
+    /// The caller must have checked that the trampoline's range is safe to map.
+    /// On failure, the partially set-up trampoline is unmapped and `ENOMEM` is returned.
+    fn map_pre_patched_trampoline(
+        &self,
+        trampoline: &mut PrePatchedTrampoline,
         syscall_entry: usize,
         mut tramp_data: Vec<u8>,
         ended: &mut Vec<SegmentId>,
     ) -> Result<(), Errno> {
-        if state.trampoline_mapped || state.trampoline_file_size == 0 {
-            return Ok(());
-        }
-        let tramp_addr = state.trampoline_addr;
-        let tramp_len = state.trampoline_file_size.next_multiple_of(PAGE_SIZE);
-
-        // MAP_FIXED_NOREPLACE would reject the legitimate PROT_NONE or
-        // object-span reservation, so validate ownership before MAP_FIXED.
-        if !self.trampoline_range_is_safe_to_map(state, tramp_addr, tramp_len) {
-            return Err(Errno::ENOMEM);
-        }
+        let tramp_addr = trampoline.pages.start;
+        let tramp_len = trampoline.pages.len();
         let alloc_result = self.do_mmap_trampoline(
             Some(tramp_addr),
             tramp_len,
@@ -1015,7 +1209,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::ENOMEM);
         }
         // The trampoline replaced any reservation, and failures below unmap it.
-        state.pre_patched_trampoline_reservation = None;
+        trampoline.reservation = None;
 
         let tramp_ptr = UserPtrMut::<u8>::from_usize(tramp_addr);
 
@@ -1052,16 +1246,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.unmap_trampoline(tramp_ptr, tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
-
-        state.trampoline_mapped = true;
-        state.trampoline_mapped_len = tramp_len;
         Ok(())
     }
 
     /// Patch an executable segment in-place after it has been mapped.
     ///
-    /// For pre-patched binaries: maps the trampoline from the file and writes
-    /// the syscall entry point into its callback slot, if it has one.
+    /// For pre-patched binaries: maps the trampolines from the file and writes
+    /// the syscall entry point into their callback slots, if they have them.
     /// For unpatched binaries: calls `patch_code_segment()` to rewrite syscall
     /// instructions and places the generated stubs in the trampoline region.
     ///
@@ -1081,16 +1272,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
         file_offset: Option<usize>,
         restore_protections: &[ProtectionRange],
     ) -> Result<(), Errno> {
-        let trampoline = self
+        let sources = self
             .global
             .elf_patch_cache
             .lock()
             .get(&fd)
-            .and_then(|state| {
-                (state.pre_patched && !state.trampoline_mapped && state.trampoline_file_size != 0)
-                    .then_some((state.trampoline_file_offset, state.trampoline_file_size))
-            });
-        let staged = if let Some((offset, size)) = trampoline {
+            .filter(|state| state.pre_patched && !state.trampoline_mapped)
+            .map(Self::pre_patched_trampoline_sources)
+            .unwrap_or_default();
+        let mut staged = Vec::with_capacity(sources.len());
+        if !sources.is_empty() {
             let guest;
             let file = if let Some(file) = file {
                 file
@@ -1099,12 +1290,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 guest = MappedFile::Guest(self, info);
                 &guest
             };
-            let mut data = alloc::vec![0; size];
-            read_file_exact_at(file, &mut data, offset.trunc()).map_err(|_| Errno::ENOMEM)?;
-            Some(data)
-        } else {
-            None
-        };
+            for &(offset, size) in &sources {
+                let mut data = alloc::vec![0; size];
+                read_file_exact_at(file, &mut data, offset.trunc()).map_err(|_| Errno::ENOMEM)?;
+                staged.push(data);
+            }
+        }
         let mut cache = self.global.elf_patch_cache.lock();
         let Some(state) = cache.get_mut(&fd) else {
             return Ok(()); // No patch state — not an ELF we're tracking
@@ -1117,18 +1308,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // attachments after releasing the patch lock, not while calling the broker under it.
         let mut ended = Vec::new();
         let result = if state.pre_patched {
-            if state.trampoline_mapped || state.trampoline_file_size == 0 {
+            if state.trampoline_mapped || state.pre_patched_trampolines.is_empty() {
                 return Ok(());
             }
-            if trampoline != Some((state.trampoline_file_offset, state.trampoline_file_size)) {
+            if sources != Self::pre_patched_trampoline_sources(state) {
                 return Err(Errno::ENOMEM);
             }
-            self.map_pre_patched_trampoline(
-                state,
-                syscall_entry,
-                staged.ok_or(Errno::ENOMEM)?,
-                &mut ended,
-            )
+            self.map_pre_patched_trampolines(state, syscall_entry, staged, &mut ended)
         } else {
             self.patch_with_runtime_trampoline(
                 state,
@@ -1143,6 +1329,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         drop(cache);
         self.release_ended_segments(ended);
         result
+    }
+
+    /// The file offset and size of each of a pre-patched binary's trampolines.
+    fn pre_patched_trampoline_sources(state: &ElfPatchState) -> Vec<(u64, usize)> {
+        state
+            .pre_patched_trampolines
+            .iter()
+            .map(|trampoline| (trampoline.file_offset, trampoline.size))
+            .collect()
     }
 
     /// Rewrites an unpatched executable segment, placing the generated stubs
@@ -1435,16 +1630,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Removes the cache entry and unmaps any trampoline that was allocated but never used.
     pub(crate) fn finalize_elf_patch(&self, fd: ObjectHandle) {
         let state = self.global.elf_patch_cache.lock().remove(&fd);
-        if let Some(reservation) = state
-            .as_ref()
-            .and_then(|state| state.pre_patched_trampoline_reservation.clone())
-            && let Err(error) =
-                self.sys_munmap_raw(UserPtrMut::from_usize(reservation.start), reservation.len())
+        for reservation in state
+            .iter()
+            .flat_map(|state| &state.pre_patched_trampolines)
+            .filter_map(|trampoline| trampoline.reservation.clone())
         {
-            litebox_util_log::warn!(
-                error:? = error, range:? = reservation;
-                "failed to release unused pre-patched trampoline reservation"
-            );
+            if let Err(error) =
+                self.sys_munmap_raw(UserPtrMut::from_usize(reservation.start), reservation.len())
+            {
+                litebox_util_log::warn!(
+                    error:? = error, range:? = reservation;
+                    "failed to release unused pre-patched trampoline reservation"
+                );
+            }
         }
         if let Some(state) = state
             && state.trampoline_mapped
@@ -1491,9 +1689,7 @@ mod tests {
     ) -> ElfPatchState {
         ElfPatchState {
             pre_patched: false,
-            trampoline_file_offset: 0,
-            trampoline_file_size: 0,
-            pre_patched_trampoline_reservation: None,
+            pre_patched_trampolines: Vec::new(),
             trampoline_addr,
             load_span: None,
             trampoline_cursor: 0,
@@ -1691,13 +1887,31 @@ mod tests {
             .expect("file mapping should succeed")
     }
 
-    fn trampoline_mapping(task: &Task<Platform>, fd: i32) -> Option<core::ops::Range<usize>> {
+    fn trampoline_mappings(task: &Task<Platform>, fd: i32) -> Vec<core::ops::Range<usize>> {
         task.global
             .elf_patch_cache
             .lock()
             .get(&elf_patch_key(task, fd))
-            .filter(|state| state.trampoline_mapped)
-            .map(|state| state.trampoline_addr..state.trampoline_addr + state.trampoline_mapped_len)
+            .map(|state| state.mapped_trampolines().collect())
+            .unwrap_or_default()
+    }
+
+    fn trampoline_mapping(task: &Task<Platform>, fd: i32) -> Option<core::ops::Range<usize>> {
+        let mut mappings = trampoline_mappings(task, fd);
+        assert!(mappings.len() <= 1, "expected at most one trampoline");
+        mappings.pop()
+    }
+
+    /// The pages reserved for each pre-patched trampoline of the file `key`, the lowest first.
+    fn trampoline_reservations(
+        task: &Task<Platform>,
+        key: ObjectHandle,
+    ) -> Vec<Option<core::ops::Range<usize>>> {
+        task.global.elf_patch_cache.lock()[&key]
+            .pre_patched_trampolines
+            .iter()
+            .map(|trampoline| trampoline.reservation.clone())
+            .collect()
     }
 
     fn pre_patched_dyn_elf(file_offset: usize, gap: usize) -> Vec<u8> {
@@ -1715,6 +1929,531 @@ mod tests {
             elf.extend_from_slice(&(value as u64).to_le_bytes());
         }
         elf
+    }
+
+    /// Builds a pre-patched one-page `ET_DYN` loaded at 0 whose two-page
+    /// trampoline starts at the negative `vaddr`, like the RISC-V rewriter's
+    /// trampolines below a shared library.
+    fn below_image_pre_patched_dyn_elf(vaddr: isize) -> Vec<u8> {
+        let mut elf = minimal_dyn_elf();
+        let trampoline_offset = elf.len();
+        let trampoline_size = 2 * PAGE_SIZE;
+        elf.resize(trampoline_offset + trampoline_size, 0x90);
+        elf.extend_from_slice(b"LITEBOX0");
+        for value in [
+            trampoline_offset as u64,
+            vaddr.cast_unsigned() as u64,
+            trampoline_size as u64,
+        ] {
+            elf.extend_from_slice(&value.to_le_bytes());
+        }
+        elf
+    }
+
+    /// An ld.so-style first mapping (`mmap(NULL, span, ..., fd, 0)`) of a
+    /// library whose trampoline lies below the image keeps the trampoline's
+    /// pages reserved below the returned address, never over a neighbor.
+    #[test]
+    fn below_image_pre_patched_mapping_reserves_trampoline_pages_below_it() {
+        let task = init_platform();
+        let before = task.global.mm.mappings();
+        let below = 2 * PAGE_SIZE;
+        let fd = open_test_file(
+            &task,
+            "/below-image-pre-patched",
+            &below_image_pre_patched_dyn_elf(-below.cast_signed()),
+        );
+        let key = elf_patch_key(&task, fd);
+        // A free page right above a neighbor: it fits the image but not the
+        // trampoline below it.
+        let neighbor = task
+            .do_mmap(
+                None,
+                below + PAGE_SIZE,
+                ProtFlags::PROT_READ_WRITE,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS,
+                |_| Ok(0),
+            )
+            .unwrap();
+        let hint = neighbor.as_usize() + below;
+        task.sys_munmap(UserPtrMut::from_usize(hint), PAGE_SIZE)
+            .unwrap();
+        let contents = alloc::vec![0xa5; below];
+        neighbor.copy_from_slice::<Platform>(0, &contents).unwrap();
+
+        let address = task
+            .do_mmap_file(
+                Some(hint),
+                PAGE_SIZE,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                fd,
+                0,
+            )
+            .unwrap();
+        assert_ne!(address.as_usize(), hint);
+        let trampoline = address.as_usize() - below..address.as_usize();
+        {
+            let cache = task.global.elf_patch_cache.lock();
+            let state = &cache[&key];
+            assert_eq!(state.pre_patched_trampolines[0].pages, trampoline);
+            assert!(!state.trampoline_mapped);
+        }
+        assert_eq!(
+            trampoline_reservations(&task, key),
+            [Some(trampoline.clone())]
+        );
+        assert_eq!(
+            mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
+            MemoryRegionPermissions::empty(),
+        );
+
+        // Making the code executable populates the reserved trampoline pages.
+        // AArch64 never places a trampoline below the image, and this fake
+        // trampoline would not finalize there.
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            task.do_mmap_file(
+                Some(address.as_usize()),
+                PAGE_SIZE,
+                ProtFlags::PROT_READ_EXEC,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+                fd,
+                0,
+            )
+            .unwrap();
+            assert_eq!(trampoline_mapping(&task, fd), Some(trampoline.clone()));
+            assert_eq!(trampoline_reservations(&task, key), [None]);
+            assert_eq!(
+                mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
+                MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
+            );
+            let code = UserPtrMut::<u8>::from_usize(trampoline.start)
+                .to_owned_slice::<Platform>(0x100)
+                .unwrap();
+            let callback_slot = if super::arch::PRE_PATCHED_CALLBACK_SLOT {
+                8
+            } else {
+                0
+            };
+            assert!(code[callback_slot..].iter().all(|&byte| byte == 0x90));
+        }
+
+        task.sys_close(fd).unwrap();
+        #[cfg(not(target_arch = "aarch64"))]
+        task.sys_munmap(UserPtrMut::from_usize(trampoline.start), trampoline.len())
+            .unwrap();
+        #[cfg(target_arch = "aarch64")]
+        assert!(
+            task.global
+                .mm
+                .get_memory_permissions(
+                    NonZeroAddress::new(trampoline.start).unwrap(),
+                    NonZeroPageSize::new(trampoline.len()).unwrap(),
+                )
+                .is_none()
+        );
+        assert_eq!(
+            neighbor
+                .to_owned_slice::<Platform>(contents.len())
+                .unwrap()
+                .as_ref(),
+            contents.as_slice(),
+        );
+        task.sys_munmap(address, PAGE_SIZE).unwrap();
+        task.sys_munmap(neighbor, below).unwrap();
+        assert_eq!(task.global.mm.mappings(), before);
+    }
+
+    /// A library whose first mapping is executable, as GNU ld lays out RISC-V
+    /// ones, has the trampoline below it populated right away.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn executable_first_mapping_populates_trampoline_below_image() {
+        let task = init_platform();
+        let before = task.global.mm.mappings();
+        let fd = open_test_file(
+            &task,
+            "/below-image-executable",
+            &below_image_pre_patched_dyn_elf(-2 * PAGE_SIZE.cast_signed()),
+        );
+        let address = map_file_at_offset_zero(&task, fd, ProtFlags::PROT_READ_EXEC);
+        let trampoline = address.as_usize() - 2 * PAGE_SIZE..address.as_usize();
+        assert_eq!(trampoline_mapping(&task, fd), Some(trampoline.clone()));
+        assert_eq!(
+            trampoline_reservations(&task, elf_patch_key(&task, fd)),
+            [None]
+        );
+        assert_eq!(
+            mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
+            MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
+        );
+        assert_eq!(
+            mapping_permissions(&task, address),
+            MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
+        );
+        task.sys_close(fd).unwrap();
+        task.sys_munmap(address, PAGE_SIZE).unwrap();
+        task.sys_munmap(UserPtrMut::from_usize(trampoline.start), trampoline.len())
+            .unwrap();
+        assert_eq!(task.global.mm.mappings(), before);
+    }
+
+    #[test]
+    fn unused_or_malformed_below_image_mapping_releases_trampoline_reservation() {
+        // Starting one page below the image, the trampoline would overlap it.
+        let page = PAGE_SIZE.cast_signed();
+        for vaddr in [-2 * page, -page] {
+            let malformed = vaddr == -page;
+            let task = init_platform();
+            let before = task.global.mm.mappings();
+            let path = if malformed {
+                "/below-image-malformed"
+            } else {
+                "/below-image-unused"
+            };
+            let fd = open_test_file(&task, path, &below_image_pre_patched_dyn_elf(vaddr));
+            let key = elf_patch_key(&task, fd);
+            let address = task.do_mmap_file(
+                None,
+                PAGE_SIZE,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                fd,
+                0,
+            );
+            if malformed {
+                assert_eq!(address.err(), Some(Errno::ENOMEM));
+                assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
+                task.sys_close(fd).unwrap();
+            } else {
+                let address = address.unwrap();
+                let [Some(trampoline)]: [_; 1] =
+                    trampoline_reservations(&task, key).try_into().unwrap()
+                else {
+                    panic!("the trampoline should be reserved");
+                };
+                assert_eq!(trampoline.end, address.as_usize());
+                task.sys_close(fd).unwrap();
+                assert!(
+                    task.global
+                        .mm
+                        .get_memory_permissions(
+                            NonZeroAddress::new(trampoline.start).unwrap(),
+                            NonZeroPageSize::new(trampoline.len()).unwrap(),
+                        )
+                        .is_none()
+                );
+                assert_eq!(
+                    mapping_permissions(&task, address),
+                    MemoryRegionPermissions::READ
+                );
+                task.sys_munmap(address, PAGE_SIZE).unwrap();
+            }
+            assert_eq!(task.global.mm.mappings(), before);
+        }
+    }
+
+    /// Builds a pre-patched one-page `ET_DYN` loaded at 0 that carries a
+    /// trampoline pair, like the RISC-V rewriter's for a shared library: a
+    /// lower one spanning two pages at the negative `lower_vaddr` and a
+    /// one-page upper one at `upper_vaddr`.
+    fn pair_pre_patched_dyn_elf(lower_vaddr: isize, upper_vaddr: usize) -> Vec<u8> {
+        let mut elf = minimal_dyn_elf();
+        let lower_offset = elf.len();
+        // The lower code ends mid-page; the upper code starts at the next page.
+        let lower_size = PAGE_SIZE + 0x100;
+        elf.resize(lower_offset + lower_size, 0x90);
+        let upper_offset = lower_offset + 2 * PAGE_SIZE;
+        elf.resize(upper_offset, 0);
+        let upper_size = PAGE_SIZE;
+        elf.resize(upper_offset + upper_size, 0x90);
+        for (offset, vaddr, size) in [
+            (lower_offset, lower_vaddr.cast_unsigned(), lower_size),
+            (upper_offset, upper_vaddr, upper_size),
+        ] {
+            elf.extend_from_slice(b"LITEBOX1");
+            for value in [offset, vaddr, size] {
+                elf.extend_from_slice(&(value as u64).to_le_bytes());
+            }
+        }
+        elf
+    }
+
+    /// The pages of [`pair_pre_patched_dyn_elf`]'s trampolines, with one-page
+    /// gaps around an image loaded at `base`.
+    fn pair_trampolines(base: usize) -> [core::ops::Range<usize>; 2] {
+        [
+            base - 3 * PAGE_SIZE..base - PAGE_SIZE,
+            base + 2 * PAGE_SIZE..base + 3 * PAGE_SIZE,
+        ]
+    }
+
+    /// An ld.so-style first mapping of a library carrying a trampoline pair
+    /// keeps both trampolines' pages reserved around the returned address and
+    /// releases the gaps; closing the file releases the reservations.
+    #[test]
+    fn pair_pre_patched_mapping_reserves_both_trampolines() {
+        let task = init_platform();
+        let before = task.global.mm.mappings();
+        let fd = open_test_file(
+            &task,
+            "/pair-pre-patched",
+            &pair_pre_patched_dyn_elf(-3 * PAGE_SIZE.cast_signed(), 2 * PAGE_SIZE),
+        );
+        let key = elf_patch_key(&task, fd);
+        let address = map_file_at_offset_zero(&task, fd, ProtFlags::PROT_READ);
+        let [lower, upper] = pair_trampolines(address.as_usize());
+        assert_eq!(
+            trampoline_reservations(&task, key),
+            [Some(lower.clone()), Some(upper.clone())]
+        );
+        assert_eq!(trampoline_mapping(&task, fd), None);
+        for trampoline in [&lower, &upper] {
+            assert_eq!(
+                mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
+                MemoryRegionPermissions::empty(),
+            );
+        }
+        for gap in [lower.end, address.as_usize() + PAGE_SIZE] {
+            assert!(
+                task.global
+                    .mm
+                    .get_memory_permissions(
+                        NonZeroAddress::new(gap).unwrap(),
+                        NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                    )
+                    .is_none()
+            );
+        }
+        task.sys_close(fd).unwrap();
+        assert_eq!(
+            mapping_permissions(&task, address),
+            MemoryRegionPermissions::READ
+        );
+        task.sys_munmap(address, PAGE_SIZE).unwrap();
+        assert_eq!(task.global.mm.mappings(), before);
+    }
+
+    /// A library whose first mapping is executable, as GNU ld lays out RISC-V
+    /// ones, has both trampolines of a pair populated right away.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn executable_first_mapping_populates_trampoline_pair() {
+        let task = init_platform();
+        let before = task.global.mm.mappings();
+        let fd = open_test_file(
+            &task,
+            "/pair-executable",
+            &pair_pre_patched_dyn_elf(-3 * PAGE_SIZE.cast_signed(), 2 * PAGE_SIZE),
+        );
+        let address = map_file_at_offset_zero(&task, fd, ProtFlags::PROT_READ_EXEC);
+        let trampolines = pair_trampolines(address.as_usize());
+        assert_eq!(trampoline_mappings(&task, fd), trampolines);
+        assert_eq!(
+            trampoline_reservations(&task, elf_patch_key(&task, fd)),
+            [None, None]
+        );
+        let callback_slot = if super::arch::PRE_PATCHED_CALLBACK_SLOT {
+            8
+        } else {
+            0
+        };
+        for trampoline in &trampolines {
+            assert_eq!(
+                mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
+                MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
+            );
+            let code = UserPtrMut::<u8>::from_usize(trampoline.start)
+                .to_owned_slice::<Platform>(0x100)
+                .unwrap();
+            assert!(code[callback_slot..].iter().all(|&byte| byte == 0x90));
+        }
+        task.sys_close(fd).unwrap();
+        task.sys_munmap(address, PAGE_SIZE).unwrap();
+        for trampoline in trampolines {
+            task.sys_munmap(UserPtrMut::from_usize(trampoline.start), trampoline.len())
+                .unwrap();
+        }
+        assert_eq!(task.global.mm.mappings(), before);
+    }
+
+    /// A pair is valid only if both trampolines lie outside the image.
+    #[test]
+    fn pair_pre_patched_mapping_requires_trampolines_outside_image() {
+        let page = PAGE_SIZE.cast_signed();
+        for (lower, upper, valid, path) in [
+            (-2 * page, PAGE_SIZE, true, "/pair-adjacent"),
+            (-page, PAGE_SIZE, false, "/pair-lower-overlapping"),
+            (-2 * page, 0, false, "/pair-upper-overlapping"),
+        ] {
+            let task = init_platform();
+            let before = task.global.mm.mappings();
+            let fd = open_test_file(&task, path, &pair_pre_patched_dyn_elf(lower, upper));
+            let key = elf_patch_key(&task, fd);
+            let address = task.do_mmap_file(
+                None,
+                PAGE_SIZE,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                fd,
+                0,
+            );
+            if valid {
+                let address = address.unwrap().as_usize();
+                assert_eq!(
+                    trampoline_reservations(&task, key),
+                    [
+                        Some(address - 2 * PAGE_SIZE..address),
+                        Some(address + PAGE_SIZE..address + 2 * PAGE_SIZE)
+                    ]
+                );
+                task.sys_munmap(UserPtrMut::from_usize(address), PAGE_SIZE)
+                    .unwrap();
+            } else {
+                assert_eq!(address.err(), Some(Errno::ENOMEM));
+                assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
+            }
+            task.sys_close(fd).unwrap();
+            assert_eq!(task.global.mm.mappings(), before);
+        }
+    }
+
+    /// A pair mapping that is aborted, or that fails after its reservation,
+    /// releases the whole reservation around it.
+    #[test]
+    fn aborted_or_failed_pair_mapping_releases_whole_reservation() {
+        for fail in [false, true] {
+            let task = init_platform();
+            let before = task.global.mm.mappings();
+            let path = if fail {
+                "/pair-failed"
+            } else {
+                "/pair-aborted"
+            };
+            let fd = open_test_file(
+                &task,
+                path,
+                &pair_pre_patched_dyn_elf(-3 * PAGE_SIZE.cast_signed(), 2 * PAGE_SIZE),
+            );
+            let key = elf_patch_key(&task, fd);
+            let Fd::Broker(info) = task.fd(fd).unwrap() else {
+                panic!("descriptor should refer to a file");
+            };
+            let file = super::MappedFile::Guest(&task, info);
+            let pending = task
+                .begin_file_patch(
+                    &file,
+                    None,
+                    PAGE_SIZE,
+                    ProtFlags::PROT_READ,
+                    MapFlags::MAP_PRIVATE,
+                    0,
+                )
+                .unwrap();
+            let (Some(address), flags) = pending.placement(None, MapFlags::MAP_PRIVATE) else {
+                panic!("the mapping should be placed in a reservation");
+            };
+            let [lower, upper] = pair_trampolines(address);
+            assert_eq!(pending.allocation_len(), upper.end - lower.start);
+            assert_eq!(
+                mapping_permissions(&task, UserPtrMut::from_usize(lower.start)),
+                MemoryRegionPermissions::empty(),
+            );
+            if fail {
+                let mapped = task
+                    .do_mmap(
+                        Some(address),
+                        PAGE_SIZE,
+                        ProtFlags::PROT_READ,
+                        flags | MapFlags::MAP_ANONYMOUS,
+                        |_| Ok(0),
+                    )
+                    .unwrap();
+                // A concurrent mapping found the file unpatched.
+                task.global
+                    .elf_patch_cache
+                    .lock()
+                    .insert(key, runtime_patch_state(RangeSet::new(), 0, false));
+                assert_eq!(
+                    task.complete_file_patch(pending, &file, mapped),
+                    Err(Errno::ENOMEM)
+                );
+                task.global.elf_patch_cache.lock().remove(&key).unwrap();
+            } else {
+                task.abort_file_patch(pending);
+            }
+            task.sys_close(fd).unwrap();
+            assert_eq!(task.global.mm.mappings(), before);
+        }
+    }
+
+    /// Without a reservation, a `MAP_FIXED` first mapping maps both
+    /// trampolines of a pair, or neither if either range is in use.
+    #[cfg(not(target_arch = "aarch64"))]
+    #[test]
+    fn fixed_first_mapping_maps_trampoline_pair_only_if_both_ranges_are_free() {
+        let task = init_platform();
+        let before = task.global.mm.mappings();
+        let fd = open_test_file(
+            &task,
+            "/pair-fixed",
+            &pair_pre_patched_dyn_elf(-3 * PAGE_SIZE.cast_signed(), 2 * PAGE_SIZE),
+        );
+        let arena = task
+            .do_mmap(
+                None,
+                6 * PAGE_SIZE,
+                ProtFlags::PROT_READ_WRITE,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS,
+                |_| Ok(0),
+            )
+            .unwrap();
+        let address = arena.as_usize() + 3 * PAGE_SIZE;
+        let [lower, upper] = pair_trampolines(address);
+        // Keep only a neighbor where the upper trampoline belongs.
+        task.sys_munmap(arena, upper.start - arena.as_usize())
+            .unwrap();
+        let neighbor = UserPtrMut::<u8>::from_usize(upper.start);
+        neighbor
+            .copy_from_slice::<Platform>(0, b"neighbor")
+            .unwrap();
+        let map_fixed = || {
+            task.do_mmap_file(
+                Some(address),
+                PAGE_SIZE,
+                ProtFlags::PROT_READ_EXEC,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(map_fixed().err(), Some(Errno::ENOMEM));
+        assert_eq!(trampoline_mapping(&task, fd), None);
+        assert!(
+            task.global
+                .mm
+                .mappings()
+                .iter()
+                .all(|(range, _)| range.end <= lower.start || range.start >= upper.start)
+        );
+        assert_eq!(
+            &*neighbor.to_owned_slice::<Platform>(8).unwrap(),
+            b"neighbor"
+        );
+
+        task.sys_munmap(neighbor, PAGE_SIZE).unwrap();
+        assert_eq!(map_fixed().unwrap().as_usize(), address);
+        assert_eq!(
+            trampoline_mappings(&task, fd),
+            [lower.clone(), upper.clone()]
+        );
+        task.sys_close(fd).unwrap();
+        for range in [lower, address..address + PAGE_SIZE, upper] {
+            task.sys_munmap(UserPtrMut::from_usize(range.start), range.len())
+                .unwrap();
+        }
+        assert_eq!(task.global.mm.mappings(), before);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1753,15 +2492,11 @@ mod tests {
             assert_ne!(address.as_usize(), arena.as_usize());
             let trampoline =
                 address.as_usize() + PAGE_SIZE + gap..address.as_usize() + 3 * PAGE_SIZE + gap;
-            {
-                let cache = task.global.elf_patch_cache.lock();
-                let state = &cache[&elf_patch_key(&task, fd)];
-                assert_eq!(
-                    state.pre_patched_trampoline_reservation,
-                    Some(trampoline.clone())
-                );
-                assert!(!state.trampoline_mapped);
-            }
+            assert_eq!(
+                trampoline_reservations(&task, elf_patch_key(&task, fd)),
+                [Some(trampoline.clone())]
+            );
+            assert_eq!(trampoline_mapping(&task, fd), None);
             assert_eq!(
                 mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
                 MemoryRegionPermissions::empty(),
@@ -1787,10 +2522,9 @@ mod tests {
             )
             .unwrap();
             assert_eq!(trampoline_mapping(&task, fd), Some(trampoline.clone()));
-            assert!(
-                task.global.elf_patch_cache.lock()[&elf_patch_key(&task, fd)]
-                    .pre_patched_trampoline_reservation
-                    .is_none()
+            assert_eq!(
+                trampoline_reservations(&task, elf_patch_key(&task, fd)),
+                [None]
             );
             assert_eq!(
                 neighbor
@@ -1841,10 +2575,11 @@ mod tests {
                 assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
             } else {
                 let address = address.unwrap();
-                let trampoline = task.global.elf_patch_cache.lock()[&key]
-                    .pre_patched_trampoline_reservation
-                    .clone()
-                    .unwrap();
+                let [Some(trampoline)]: [_; 1] =
+                    trampoline_reservations(&task, key).try_into().unwrap()
+                else {
+                    panic!("the trampoline should be reserved");
+                };
                 assert_eq!(
                     trampoline,
                     address.as_usize() + 3 * PAGE_SIZE..address.as_usize() + 5 * PAGE_SIZE
@@ -2318,13 +3053,40 @@ mod tests {
 
     #[test]
     fn released_pre_patched_reservation_is_never_unmapped_or_replaced() {
+        let pair = pair_pre_patched_dyn_elf(-3 * PAGE_SIZE.cast_signed(), 2 * PAGE_SIZE);
+        // Past the mapping, below the image, then either trampoline of a pair.
+        for (elf, offset, released, path) in [
+            (
+                pre_patched_dyn_elf(PAGE_SIZE, 2 * PAGE_SIZE),
+                PAGE_SIZE,
+                0,
+                "/released-pre-patched",
+            ),
+            (
+                below_image_pre_patched_dyn_elf(-2 * PAGE_SIZE.cast_signed()),
+                0,
+                0,
+                "/released-below-image-pre-patched",
+            ),
+            (pair.clone(), 0, 0, "/released-lower-pre-patched"),
+            (pair, 0, 1, "/released-upper-pre-patched"),
+        ] {
+            released_pre_patched_reservation_is_never_unmapped_or_replaced_for(
+                &elf, offset, released, path,
+            );
+        }
+    }
+
+    /// Releases the reservation of the trampoline at index `released`.
+    fn released_pre_patched_reservation_is_never_unmapped_or_replaced_for(
+        elf: &[u8],
+        offset: usize,
+        released: usize,
+        path: &str,
+    ) {
         let task = init_platform();
         let before = task.global.mm.mappings();
-        let fd = open_test_file(
-            &task,
-            "/released-pre-patched",
-            &pre_patched_dyn_elf(PAGE_SIZE, 2 * PAGE_SIZE),
-        );
+        let fd = open_test_file(&task, path, elf);
         let key = elf_patch_key(&task, fd);
         let address = task
             .do_mmap_file(
@@ -2333,20 +3095,15 @@ mod tests {
                 ProtFlags::PROT_READ,
                 MapFlags::MAP_PRIVATE,
                 fd,
-                PAGE_SIZE,
+                offset,
             )
             .unwrap();
-        let reservation = task.global.elf_patch_cache.lock()[&key]
-            .pre_patched_trampoline_reservation
-            .clone()
-            .unwrap();
+        let mut reservations = trampoline_reservations(&task, key);
+        let reservation = reservations[released].take().unwrap();
         task.sys_munmap(UserPtrMut::from_usize(reservation.start), reservation.len())
             .unwrap();
-        assert!(
-            task.global.elf_patch_cache.lock()[&key]
-                .pre_patched_trampoline_reservation
-                .is_none()
-        );
+        // Only the released trampoline's reservation is forgotten.
+        assert_eq!(trampoline_reservations(&task, key), reservations);
         let neighbor = task
             .do_mmap(
                 Some(reservation.start),
@@ -2362,7 +3119,7 @@ mod tests {
         {
             let cache = task.global.elf_patch_cache.lock();
             let state = &cache[&key];
-            assert_eq!(state.trampoline_addr, reservation.start);
+            assert_eq!(state.pre_patched_trampolines[released].pages, reservation);
             assert!(!task.trampoline_range_is_safe_to_map(
                 state,
                 reservation.start,
@@ -2377,11 +3134,13 @@ mod tests {
                 ProtFlags::PROT_READ_EXEC,
                 MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
                 fd,
-                PAGE_SIZE,
+                offset,
             )
             .err(),
             Some(Errno::ENOMEM)
         );
+        // The other trampolines' pages stay reserved: none was mapped.
+        assert_eq!(trampoline_reservations(&task, key), reservations);
         task.sys_close(fd).unwrap();
         assert_eq!(
             &*neighbor.to_owned_slice::<Platform>(8).unwrap(),

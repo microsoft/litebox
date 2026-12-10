@@ -66,7 +66,8 @@ pub struct CliArgs {
     #[arg(long = "no-rewrite", value_name = "PATH")]
     pub no_rewrite: Vec<PathBuf>,
 
-    /// Host ABI expected by packaged AArch64 binaries; ignored for x86-64 binaries.
+    /// Host ABI expected by packaged AArch64 binaries; ignored for x86-64 and
+    /// RISC-V binaries.
     #[arg(long, value_enum, default_value_t)]
     pub target_host: CliTargetHost,
 
@@ -76,7 +77,7 @@ pub struct CliArgs {
     pub target_arch: CliTargetArch,
 
     /// Virtualize x18 in packaged AArch64 binaries targeting Linux; ignored for
-    /// x86-64 binaries and always enabled for macOS and Windows host ABIs.
+    /// x86-64 and RISC-V binaries and always enabled for macOS and Windows host ABIs.
     /// Requires the runner's `aarch64_virtualize_x18` feature.
     #[arg(long = "virtualize-x18")]
     pub virtualize_x18: bool,
@@ -116,6 +117,7 @@ pub enum CliTargetArch {
     #[value(name = "x86-64")]
     X86_64,
     Aarch64,
+    Riscv64,
 }
 
 impl CliTargetArch {
@@ -123,6 +125,7 @@ impl CliTargetArch {
         match self {
             Self::X86_64 => EM_X86_64,
             Self::Aarch64 => EM_AARCH64,
+            Self::Riscv64 => EM_RISCV,
         }
     }
 
@@ -130,13 +133,25 @@ impl CliTargetArch {
         match self {
             Self::X86_64 => "x86-64",
             Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
         }
+    }
+
+    /// Whether shared objects must be rewritten ahead of time even if they are not executable
+    /// files.
+    ///
+    /// RISC-V has no runtime patcher, so LiteBox refuses to map unrewritten RISC-V code,
+    /// including that of shared libraries, which distributions such as Debian install without
+    /// execute permission.
+    fn rewrites_non_executable_shared_objects(self) -> bool {
+        self == Self::Riscv64
     }
 
     fn oci_arch(self) -> oci_spec::image::Arch {
         match self {
             Self::X86_64 => oci_spec::image::Arch::Amd64,
             Self::Aarch64 => oci_spec::image::Arch::ARM64,
+            Self::Riscv64 => oci_spec::image::Arch::RISCV64,
         }
     }
 }
@@ -145,6 +160,8 @@ impl Default for CliTargetArch {
     fn default() -> Self {
         if cfg!(target_arch = "aarch64") {
             Self::Aarch64
+        } else if cfg!(target_arch = "riscv64") {
+            Self::Riscv64
         } else {
             Self::X86_64
         }
@@ -164,6 +181,10 @@ impl CliArgs {
                 "--native-tpidr-el0 requires --target-arch aarch64 and --target-host linux \
                  without --virtualize-x18"
             );
+        }
+        // RISC-V binaries run only on Linux hosts, and x18 is an AArch64 register.
+        if self.target_arch == CliTargetArch::Riscv64 {
+            return Ok(litebox_syscall_rewriter::RewriteOptions::default());
         }
         let target_host = match self.target_host {
             CliTargetHost::Linux => litebox_trampoline::TargetHost::Linux,
@@ -451,7 +472,8 @@ fn run_oci(
 }
 
 /// Rewrite every executable regular file in `rootfs` once, however many names
-/// it has, unless a `no_rewrite` path resolves to it within the rootfs.
+/// it has, unless a `no_rewrite` path resolves to it within the rootfs. For targets
+/// without a runtime patcher, every ELF shared object counts as executable.
 fn rewrite_executables(
     rootfs: &mut oci::Rootfs,
     no_rewrite: &[PathBuf],
@@ -480,7 +502,9 @@ fn rewrite_executables(
     let mut executable_indices: HashMap<*const FileObject, usize> = HashMap::new();
     for (path, node) in &rootfs.nodes {
         if let RootfsNode::File(file) = node
-            && file.mode & 0o111 != 0
+            && (file.mode & 0o111 != 0
+                || (target_arch.rewrites_non_executable_shared_objects()
+                    && elf_type(&file.data) == Some(object::elf::ET_DYN)))
         {
             executable_indices
                 .entry(Arc::as_ptr(file))
@@ -732,6 +756,8 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const EM_X86_64: u16 = 62;
 /// ELF e_machine value for AArch64.
 const EM_AARCH64: u16 = 183;
+/// ELF e_machine value for RISC-V.
+const EM_RISCV: u16 = 243;
 
 /// Read the ELF e_machine field using the `object` crate for proper header parsing.
 fn elf_machine(data: &[u8]) -> Option<u16> {
@@ -742,6 +768,20 @@ fn elf_machine(data: &[u8]) -> Option<u16> {
     } else if let Ok(header) = object::elf::FileHeader32::<object::Endianness>::parse(data) {
         let endian = header.endian().ok()?;
         Some(header.e_machine(endian))
+    } else {
+        None
+    }
+}
+
+/// The `e_type` of an ELF file, or `None` if `data` is not one.
+fn elf_type(data: &[u8]) -> Option<u16> {
+    use object::read::elf::FileHeader;
+    if let Ok(header) = object::elf::FileHeader64::<object::Endianness>::parse(data) {
+        let endian = header.endian().ok()?;
+        Some(header.e_type(endian))
+    } else if let Ok(header) = object::elf::FileHeader32::<object::Endianness>::parse(data) {
+        let endian = header.endian().ok()?;
+        Some(header.e_type(endian))
     } else {
         None
     }
@@ -807,7 +847,9 @@ fn rewrite_elf(
             // Include the file as-is when rewriting fails. This can happen for
             // ELFs with unsupported architectures (e.g., aarch64 binaries in an
             // x86_64 image) or unusual ELF layouts. The runtime patcher or
-            // platform syscall interception will handle these at execution time.
+            // platform syscall interception will handle these at execution time;
+            // RISC-V has no runtime patcher, so LiteBox refuses to execute such
+            // a file.
             eprintln!(
                 "  warning: failed to rewrite {}: {e}; including as-is",
                 path.display()
@@ -1092,6 +1134,50 @@ mod tests {
     }
 
     #[test]
+    fn riscv64_rewrites_non_executable_shared_objects() {
+        const RISCV64_ELF: &[u8] =
+            include_bytes!("../../litebox_syscall_rewriter/tests/exit-riscv64.elf");
+        let library = file_object(RISCV64_ELF, 0o644);
+        let mut relocatable = RISCV64_ELF.to_vec();
+        relocatable[16..18].copy_from_slice(&object::elf::ET_REL.to_le_bytes());
+        let unchanged = [
+            ("lib/data", file_object(b"not an ELF file", 0o644)),
+            ("lib/exit.o", file_object(&relocatable, 0o644)),
+        ];
+        let mut rootfs = oci::Rootfs {
+            nodes: [
+                ("lib", RootfsNode::Dir { mode: 0o755 }),
+                ("lib/libexit.so", RootfsNode::File(library)),
+            ]
+            .into_iter()
+            .chain(
+                unchanged
+                    .iter()
+                    .map(|(path, file)| (*path, RootfsNode::File(file.clone()))),
+            )
+            .map(|(path, node)| (path.to_owned(), node))
+            .collect(),
+        };
+        rewrite_executables(
+            &mut rootfs,
+            &[],
+            false,
+            litebox_syscall_rewriter::RewriteOptions::default(),
+            CliTargetArch::Riscv64,
+        );
+        let file = |path: &str| match &rootfs.nodes[path] {
+            RootfsNode::File(file) => file.clone(),
+            _ => unreachable!(),
+        };
+        let library = file("lib/libexit.so");
+        assert!(library.data.len() > RISCV64_ELF.len(), "no trampoline");
+        assert_eq!(library.mode, 0o644);
+        for (path, original) in &unchanged {
+            assert!(Arc::ptr_eq(&file(path), original), "{path}");
+        }
+    }
+
+    #[test]
     fn build_tar_output_round_trips_through_tar_core() {
         use std::fmt::Write as _;
         use tar_core::parse::{Limits, ParseEvent, Parser};
@@ -1260,6 +1346,7 @@ mod tests {
                 (CliTargetHost::Macos, CliTargetArch::Aarch64, false),
                 (CliTargetHost::Windows, CliTargetArch::Aarch64, false),
                 (CliTargetHost::Linux, CliTargetArch::X86_64, false),
+                (CliTargetHost::Linux, CliTargetArch::Riscv64, false),
                 // Also validate programmatic callers that bypass clap.
                 (CliTargetHost::Linux, CliTargetArch::Aarch64, true),
             ] {
@@ -1272,6 +1359,24 @@ mod tests {
                 assert!(error.contains("without --virtualize-x18"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn riscv64_ignores_aarch64_host_options() {
+        let args = CliArgs::try_parse_from([
+            "litebox-packager",
+            "fixture",
+            "--target-arch",
+            "riscv64",
+            "--target-host",
+            "macos",
+            "--virtualize-x18",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.rewrite_options().unwrap(),
+            litebox_syscall_rewriter::RewriteOptions::default()
+        );
     }
 
     #[test]

@@ -5,9 +5,9 @@
 //!
 //! During guest execution physical `gp` points to a runtime-owned per-thread
 //! block that starts with [`GateTls`]; physical `tp` belongs to the guest.
-//! Every guest instruction that would observe or change `gp`, and every
-//! `ecall`, is replaced by a `jal x0` (or `c.j`) to a gate that [`gate::emit`]
-//! appends to the trampoline. A gate borrows one temporary register `r`, which
+//! Every guest instruction that the rewriter finds would observe or change
+//! `gp`, and every `ecall` it finds, is replaced by a `jal x0` (or `c.j`) to a
+//! gate that [`gate::emit`] appends to the trampoline. A gate borrows one temporary register `r`, which
 //! it saves in [`GateTls::spill`] first and reloads last. `r` is `t0` for
 //! `ecall` and `auipc gp` gates; otherwise it is the first of `t0`–`t2` that is
 //! not an operand of the instruction. `SPILL`, `ENTRY` and `GUEST_GP` are the
@@ -40,6 +40,15 @@
 //! gate, with next = pair + 4      neighbor; c.nop
 //!                                 jal  x0, pair + 4
 //! ```
+//!
+//! A site jumps to its gate with a `jal`, which reaches ±1 MiB, or, if it is a
+//! compressed site that isn't widened, with a `c.j`, which reaches ±2 KiB; the
+//! gate jumps back with a `jal`. So every site must lie within 1 MiB of the
+//! trampoline, and an unwidened compressed one within 2 KiB. Emission takes
+//! addresses modulo 2^64. In an `ET_DYN` file they are relative to the load
+//! bias, and a trampoline placed below an image that starts at 0 has a
+//! "negative" address. Jumps depend only on the differences between
+//! addresses, which loading at any bias preserves.
 //!
 //! `ecall` gates enter the runtime with `t0` holding the continuation, the
 //! address of the reload. A runtime either returns there, with `t0` equal to

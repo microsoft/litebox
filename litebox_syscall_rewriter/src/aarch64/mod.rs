@@ -273,38 +273,18 @@ fn code_sections(file: &object::File<'_>, executable: &[TextSectionInfo]) -> Vec
     ranges_to_sections(ranges, executable)
 }
 
+/// The code ranges of the FDEs that parse, ignoring malformed entries.
 fn eh_frame_ranges(
     data: &[u8],
     eh_frame_address: u64,
     text_address: Option<u64>,
     got_address: Option<u64>,
 ) -> Vec<(u64, u64)> {
-    let mut section = gimli::EhFrame::new(data, gimli::LittleEndian);
-    section.set_address_size(8);
-    let mut bases = gimli::BaseAddresses::default().set_eh_frame(eh_frame_address);
-    if let Some(text_address) = text_address {
-        bases = bases.set_text(text_address);
-    }
-    if let Some(got_address) = got_address {
-        bases = bases.set_got(got_address);
-    }
-    let mut entries = gimli::UnwindSection::entries(&section, &bases);
-    let mut ranges = Vec::new();
-    loop {
-        let Ok(Some(entry)) = entries.next() else {
-            return ranges;
-        };
-        if let gimli::CieOrFde::Fde(partial) = entry {
-            let Ok(fde) = partial.parse(gimli::UnwindSection::cie_from_offset) else {
-                continue;
-            };
-            if fde.len() != 0
-                && let Some(end) = fde.initial_address().checked_add(fde.len())
-            {
-                ranges.push((fde.initial_address(), end));
-            }
-        }
-    }
+    crate::eh_frame::fdes(data, eh_frame_address, text_address, got_address)
+        .0
+        .into_iter()
+        .map(|fde| (fde.start, fde.end))
+        .collect()
 }
 
 fn ranges_to_sections(

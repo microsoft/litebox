@@ -39,6 +39,15 @@ pub const TRAMPOLINE_FILE_ALIGNMENT: usize = 0x1000;
 
 /// On-disk 64-bit footer, with explicitly little-endian fields.
 /// `vaddr` is a virtual address for ELF/Mach-O and an RVA for PE.
+///
+/// For an RV64 `ET_DYN` file, `vaddr` is relative to the load bias and taken
+/// modulo 2^64. The rewriter places such a trampoline below the image when
+/// every site reaches it there, at `page_align_down(lowest PT_LOAD p_vaddr) -
+/// page_round_up(trampoline_size)`. That is "negative", with the top bit set,
+/// when the lowest `PT_LOAD` starts at 0. Its pages then end at the image's
+/// first page. Otherwise it goes past the image's end, as for `ET_EXEC`, whose
+/// `vaddr` is absolute. If neither placement reaches every site, the file gets
+/// both trampolines (see [`TRAMPOLINE_PAIR_MAGIC`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct TrampolineHeader64 {
@@ -50,6 +59,51 @@ pub struct TrampolineHeader64 {
 
 /// Footer size for the supported x86-64 and AArch64 images.
 pub const TRAMPOLINE_HEADER_SIZE: usize = size_of::<TrampolineHeader64>();
+
+/// The magic bytes of both headers of a two-trampoline footer.
+///
+/// Only RV64 `ET_DYN` files use it, when no single trampoline, below the image
+/// or past its end, is in reach of every patch site (`jal` reaches ±1 MiB, and
+/// a compressed site that can't be widened only `c.j`'s ±2 KiB): a trampoline
+/// below the image serves the sites that reach it and one past its end the
+/// others. The file then ends
+/// with `[lower code][zero padding][upper code][lower header][upper header]`.
+/// Both code blocks start at page-aligned file offsets, the upper one at the
+/// first page boundary after the lower one, and it immediately precedes the
+/// headers. Both trampolines are nonempty, and the lower one's pages lie below
+/// the upper one's.
+///
+/// [`decode_trampoline_header`] rejects it as an unsupported version, so only
+/// loaders using [`decode_trampoline_footer`] accept such files.
+pub const TRAMPOLINE_PAIR_MAGIC: &[u8; 8] = b"LITEBOX1";
+
+/// Most bytes a footer can take: how many to read from the end of a file for
+/// [`decode_trampoline_footer`].
+pub const TRAMPOLINE_FOOTER_MAX_SIZE: usize = 2 * TRAMPOLINE_HEADER_SIZE;
+
+/// A decoded footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrampolineFooter {
+    /// A [`TRAMPOLINE_MAGIC`] header, for one trampoline, possibly empty.
+    Single(TrampolineHeader64),
+    /// Two [`TRAMPOLINE_PAIR_MAGIC`] headers, the lower trampoline's first.
+    Pair([TrampolineHeader64; 2]),
+}
+
+impl TrampolineFooter {
+    /// The footer's size at the end of the file.
+    pub fn size(&self) -> usize {
+        self.headers().len() * TRAMPOLINE_HEADER_SIZE
+    }
+
+    /// The headers, in file order.
+    pub fn headers(&self) -> &[TrampolineHeader64] {
+        match self {
+            Self::Single(header) => core::slice::from_ref(header),
+            Self::Pair(headers) => headers,
+        }
+    }
+}
 
 /// Errors decoding the shared footer, independent of image admission policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +132,35 @@ pub fn decode_trampoline_header(
     } else {
         Ok(None)
     }
+}
+
+/// Decode the footer that ends `tail`, which holds the last
+/// `min(file size, TRAMPOLINE_FOOTER_MAX_SIZE)` bytes of a file.
+/// Returns `None` for non-LiteBox data. As for [`decode_trampoline_header`],
+/// the layout is checked by the image loader.
+///
+/// # Errors
+/// Rejects unsupported LiteBox versions and a pair header without its partner.
+pub fn decode_trampoline_footer(
+    tail: &[u8],
+) -> core::result::Result<Option<TrampolineFooter>, TrampolineHeaderError> {
+    let Some(last_start) = tail.len().checked_sub(TRAMPOLINE_HEADER_SIZE) else {
+        return Ok(None);
+    };
+    let last = &tail[last_start..];
+    if !last.starts_with(TRAMPOLINE_PAIR_MAGIC) {
+        return Ok(decode_trampoline_header(last)?.map(TrampolineFooter::Single));
+    }
+    let first = last_start
+        .checked_sub(TRAMPOLINE_HEADER_SIZE)
+        .and_then(|first_start| {
+            TrampolineHeader64::read_from_bytes(&tail[first_start..last_start]).ok()
+        })
+        .filter(|first| first.magic == *TRAMPOLINE_PAIR_MAGIC)
+        .ok_or(TrampolineHeaderError::Malformed)?;
+    let last =
+        TrampolineHeader64::read_from_bytes(last).map_err(|_| TrampolineHeaderError::Malformed)?;
+    Ok(Some(TrampolineFooter::Pair([first, last])))
 }
 
 // Host conventions and runtime entry ABI.
@@ -208,5 +291,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn footer_pairs_need_both_headers() {
+        let header = |magic: &[u8; 8], size: u64| TrampolineHeader64 {
+            magic: *magic,
+            file_offset: 0x1000u64.into(),
+            vaddr: 0x2000u64.into(),
+            trampoline_size: size.into(),
+        };
+        let (lower, upper) = (
+            header(TRAMPOLINE_PAIR_MAGIC, 1),
+            header(TRAMPOLINE_PAIR_MAGIC, 2),
+        );
+        let mut tail = Vec::from([0xff]);
+        tail.extend_from_slice(lower.as_bytes());
+        tail.extend_from_slice(upper.as_bytes());
+        let pair = TrampolineFooter::Pair([lower, upper]);
+        assert_eq!(decode_trampoline_footer(&tail), Ok(Some(pair)));
+        assert_eq!(decode_trampoline_footer(&tail[1..]), Ok(Some(pair)));
+        assert_eq!(pair.size(), TRAMPOLINE_FOOTER_MAX_SIZE);
+        assert_eq!(
+            decode_trampoline_header(upper.as_bytes()),
+            Err(TrampolineHeaderError::UnsupportedVersion)
+        );
+        // An upper header alone, or after a single-trampoline header.
+        assert_eq!(
+            decode_trampoline_footer(&tail[33..]),
+            Err(TrampolineHeaderError::Malformed)
+        );
+        let single = header(TRAMPOLINE_MAGIC, 1);
+        tail[1..33].copy_from_slice(single.as_bytes());
+        assert_eq!(
+            decode_trampoline_footer(&tail),
+            Err(TrampolineHeaderError::Malformed)
+        );
+        // A single-trampoline footer, after any bytes.
+        tail[33..].copy_from_slice(single.as_bytes());
+        assert_eq!(
+            decode_trampoline_footer(&tail),
+            Ok(Some(TrampolineFooter::Single(single)))
+        );
+        assert_eq!(decode_trampoline_footer(&tail[..31]), Ok(None));
     }
 }

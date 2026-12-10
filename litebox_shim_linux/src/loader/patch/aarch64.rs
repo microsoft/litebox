@@ -45,16 +45,19 @@ impl ElfPatchState {
 }
 
 /// Updates trampoline tracking after `unmapped` is unmapped, so that later
-/// `mprotect` requests stop excluding the removed trampoline.
+/// `mprotect` requests stop excluding the removed trampolines.
 pub(super) fn forget_unmapped_trampoline(state: &mut ElfPatchState, unmapped: &Range<usize>) {
-    if !state.trampoline_mapped || state.trampoline_mapped_len == 0 {
+    let mut mapped = false;
+    let mut overlaps = false;
+    let mut removes_all = true;
+    for trampoline in state.mapped_trampolines() {
+        mapped = true;
+        overlaps |= trampoline.start < unmapped.end && unmapped.start < trampoline.end;
+        removes_all &= unmapped.start <= trampoline.start && unmapped.end >= trampoline.end;
+    }
+    if !mapped {
         return;
     }
-    let trampoline_end = state
-        .trampoline_addr
-        .saturating_add(state.trampoline_mapped_len);
-    let overlaps = state.trampoline_addr < unmapped.end && unmapped.start < trampoline_end;
-    let removes_all = unmapped.start <= state.trampoline_addr && unmapped.end >= trampoline_end;
     if overlaps && !removes_all {
         state.arch.trampoline_invalidated = true;
     }
@@ -277,16 +280,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             let cache = self.global.elf_patch_cache.lock();
             cache
                 .values()
-                .filter(|state| {
-                    !state.arch.trampoline_invalidated
-                        && state.trampoline_mapped
-                        && state.trampoline_mapped_len > 0
-                })
-                .filter_map(|state| {
-                    let addr = state.trampoline_addr;
-                    let range = addr..addr.saturating_add(state.trampoline_mapped_len);
-                    let span = state.load_span.as_ref()?;
-                    (range.start >= span.start && range.end <= span.end).then_some(range)
+                .filter(|state| !state.arch.trampoline_invalidated)
+                .flat_map(|state| {
+                    state.mapped_trampolines().filter(|range| {
+                        state
+                            .load_span
+                            .as_ref()
+                            .is_some_and(|span| range.start >= span.start && range.end <= span.end)
+                    })
                 })
                 .collect()
         };

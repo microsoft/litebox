@@ -71,14 +71,10 @@ fn unsupported(pc: u64, reason: &str) -> Error {
     Error::UnsupportedExecutable(format!("RV64 at {pc:#x}: {reason}"))
 }
 
-fn checked_add(base: u64, addend: u64, context: &str) -> Result<u64> {
-    base.checked_add(addend)
-        .ok_or_else(|| Error::AddressOverflow(format!("{context} address overflow")))
-}
-
-/// Signed even byte displacement for a JAL or C.J.
+/// Signed even byte displacement for a JAL or C.J. Addresses wrap around, as
+/// the module docs describe.
 fn displacement(pc: u64, target: u64, bits: u32) -> Result<u32> {
-    let delta = i128::from(target) - i128::from(pc);
+    let delta = target.wrapping_sub(pc).cast_signed();
     let limit = 1 << (bits - 1);
     if delta & 1 != 0 || !(-limit..limit).contains(&delta) {
         return Err(unsupported(pc, "trampoline branch out of range"));
@@ -175,7 +171,8 @@ pub enum GateKind {
 /// Fails, before appending anything, if the gate would not be 4-byte aligned
 /// or a [`GateKind::Ecall`] site is not four bytes; recovery requires both.
 /// Otherwise fails if the site's jump to the gate, the gate's return jump or a
-/// relocated `auipc` is out of range, or an address overflows.
+/// relocated `auipc` is out of range. Addresses wrap around, as the
+/// [module docs](super) describe.
 ///
 /// # Panics
 /// Panics if `site` is not two or four bytes long or, for [`GateKind::Gp`], if
@@ -194,7 +191,7 @@ pub fn emit(
             "RV64 ecall site at {pc:#x} is not 4 bytes long"
         )));
     }
-    let next = checked_add(pc, site.len() as u64, "RV64 resume PC")?;
+    let next = pc.wrapping_add(site.len() as u64);
     append(kind, pc, base, Some(next), gates)?;
     if site.len() == 2 {
         site.copy_from_slice(&compressed_jump(pc, start)?.to_le_bytes());
@@ -243,7 +240,7 @@ const C_NOP: u16 = 0x0001;
 /// `kind` is not [`GateKind::Gp`], either half of `window` is not a compressed
 /// instruction, or, for [`Neighbor::Before`], a `c.j` at the site can reach
 /// its gate; recovery requires all of these. Otherwise fails if a jump is out
-/// of range or an address overflows.
+/// of range. Addresses wrap around, as for [`emit`].
 ///
 /// # Panics
 /// Panics if `kind`'s `fields` name all of t0, t1 and t2, as [`emit`] does.
@@ -268,11 +265,11 @@ pub fn emit_widened(
     if halves.iter().any(|half| half & 3 == 3) {
         return refuse("not two compressed instructions");
     }
-    let next = checked_add(pc, 4, "RV64 resume PC")?;
+    let next = pc.wrapping_add(4);
     let (site, absorbed) = match neighbor {
         Neighbor::Before => {
-            let site = next - 2;
-            if compressed_jump_reaches(site, checked_add(start, 4, "RV64 gate")?) {
+            let site = next.wrapping_sub(2);
+            if compressed_jump_reaches(site, start.wrapping_add(4)) {
                 return refuse("a c.j reaches its gate");
             }
             (site, halves[0])
@@ -289,7 +286,7 @@ pub fn emit_widened(
         Neighbor::After => {
             append(kind, site, base, None, gates)?;
             gates.extend_from_slice(&padded.to_le_bytes());
-            let at = checked_add(base, gates.len() as u64, "RV64 return jump")?;
+            let at = base.wrapping_add(gates.len() as u64);
             gates.extend_from_slice(&jal(at, next)?.to_le_bytes());
         }
     }
@@ -297,10 +294,40 @@ pub fn emit_widened(
     Ok(())
 }
 
+/// Whether the gate for the instruction `kind` at `pc` that [`emit`] would
+/// append at `gate` can relocate it: a [`GateKind::AuipcGp`] gate recomputes
+/// the `auipc`'s result with an `auipc` and an `addi`, which reach ±2 GiB.
+/// The other gates relocate any instruction. Whether the jumps between the
+/// site and the gate reach is a separate question.
+pub fn relocates(kind: GateKind, pc: u64, gate: u64) -> bool {
+    match kind {
+        GateKind::AuipcGp(upper) => relocated_auipc(pc, upper, gate).is_some(),
+        GateKind::Ecall | GateKind::Gp { .. } => true,
+    }
+}
+
+/// The upper and lower immediates of the `auipc` and `addi`, in the gate at
+/// `start` for an `auipc` at `pc` that adds `upper`, that compute the same
+/// address, or `None` if it is out of their reach.
+fn relocated_auipc(pc: u64, upper: u32, start: u64) -> Option<(u32, u32)> {
+    let delta = i128::from(
+        pc.wrapping_add_signed(upper.cast_signed().into())
+            .wrapping_sub(start.wrapping_add(4))
+            .cast_signed(),
+    );
+    let hi = i32::try_from((delta + 0x800) >> 12)
+        .ok()
+        .filter(|n| (-0x80000..0x80000).contains(n))?;
+    Some((
+        hi.cast_unsigned() & 0xfffff,
+        u32::try_from(delta & 0xfff).unwrap(),
+    ))
+}
+
 /// The address where the next gate appended to `gates` will start. Fails if
 /// it is not 4-byte aligned, as recovery requires.
 fn gate_start(base: u64, gates: &[u8]) -> Result<u64> {
-    let start = checked_add(base, gates.len() as u64, "RV64 gate")?;
+    let start = base.wrapping_add(gates.len() as u64);
     if !start.is_multiple_of(4) {
         return Err(Error::TrampolinePatchFailure(format!(
             "RV64 gate at {start:#x} is not 4-byte aligned"
@@ -319,7 +346,7 @@ fn append(
     next: Option<u64>,
     gates: &mut Vec<u8>,
 ) -> Result<()> {
-    let start = checked_add(base, gates.len() as u64, "RV64 gate")?;
+    let start = base.wrapping_add(gates.len() as u64);
     let mut emit = |word: u32| gates.extend_from_slice(&word.to_le_bytes());
     match kind {
         GateKind::Ecall => {
@@ -329,14 +356,10 @@ fn append(
             emit(ld(T0, SPILL));
         }
         GateKind::AuipcGp(upper) => {
-            emit(sd(T0, SPILL));
-            let delta = i128::from(pc) + i128::from(upper.cast_signed()) - (i128::from(start) + 4);
-            let hi = i32::try_from((delta + 0x800) >> 12)
-                .ok()
-                .filter(|n| (-0x80000..0x80000).contains(n))
+            let (hi, lo) = relocated_auipc(pc, upper, start)
                 .ok_or_else(|| unsupported(pc, "relocated auipc out of range"))?;
-            let lo = u32::try_from(delta & 0xfff).unwrap();
-            emit(hi.cast_unsigned() << 12 | T0 << RD | 0x17);
+            emit(sd(T0, SPILL));
+            emit(hi << 12 | T0 << RD | 0x17);
             emit(lo << 20 | T0 << RS1 | T0 << RD | 0x13);
             emit(sd(T0, GUEST_GP));
             emit(ld(T0, SPILL));
@@ -366,11 +389,8 @@ fn append(
             emit(ld(tmp, SPILL));
         }
     }
-    let at = checked_add(base, gates.len() as u64, "RV64 return jump")?;
-    let next = match next {
-        Some(next) => next,
-        None => checked_add(at, 4, "RV64 return jump")?,
-    };
+    let at = base.wrapping_add(gates.len() as u64);
+    let next = next.unwrap_or(at.wrapping_add(4));
     gates.extend_from_slice(&jal(at, next)?.to_le_bytes());
     Ok(())
 }
