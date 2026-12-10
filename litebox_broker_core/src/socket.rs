@@ -1789,15 +1789,22 @@ fn transport_send(
 
 /// Sends `data` as one complete datagram without waiting for readiness.
 ///
-/// A pending error fails the send and is consumed, but only once the send's
-/// own checks pass: an invalid `destination`, a missing one on an unconnected
-/// socket (`DestinationAddressRequired`), or one the socket's binding cannot
-/// reach fails the send first and leaves the error pending. A socket shut
-/// down for writing without a pending error fails with `Shutdown`. The first
-/// valid send with an explicit destination on an unbound datagram socket
-/// reserves and binds a guest-visible local endpoint before invoking the
-/// platform. A temporarily full socket fails with a pending error if there is
-/// one, and otherwise with [`BrokerError::WouldBlock`], or with
+/// As on Linux, a send that cannot proceed fails with the first that applies:
+/// 1. a failed check that core makes of the send itself, such as an invalid
+///    `destination`, a missing one on an unconnected socket
+///    (`DestinationAddressRequired`), one an isolated socket's binding cannot
+///    reach, or a failed implicit bind. Any pending error stays pending.
+/// 2. the socket's pending error, which the send consumes.
+/// 3. `Shutdown`, if the socket is shut down for writing.
+///
+/// Checks the platform makes as it sends, such as the host's route to
+/// `destination`, come after these, but may precede a pending error that
+/// core has not yet taken from the transport.
+///
+/// The first valid send with an explicit destination on an unbound datagram
+/// socket binds a guest-visible local endpoint before sending. A temporarily
+/// full socket fails with an error core has already queued, if there is one,
+/// and otherwise with [`BrokerError::WouldBlock`], or with
 /// [`BrokerError::NonBlockingWouldBlock`] if the socket is non-blocking.
 pub fn send_to(
     process: &BrokerProcess,
@@ -1841,8 +1848,9 @@ fn send_datagram(
     };
     let resource = read_socket(object, SocketObject::resource)?;
     let datagram_connects = resource.datagram_connects.lock();
-    // Until the transfer finishes, no query takes the transport's error, so
-    // the transfer reports an error that the queue lacks.
+    // Hold the error-query lock from here through the transfer, so no query
+    // moves a transport error into the queue after the claim below, where
+    // this send could miss it.
     let _error_queries = resource.error_queries.lock();
     if destination.is_none()
         && read_socket(object, SocketObject::view)? != SocketConnectionStatus::Connected
@@ -1882,9 +1890,11 @@ fn send_datagram(
     finish_datagram_transfer(object, sent)
 }
 
-/// Reports a datagram transfer's pending error in place of a would-block or
-/// shutdown failure, and records any error that follows another failed
-/// transfer. The caller must hold the socket's error-query lock.
+/// Finishes a datagram transfer. A would-block error reports a queued error
+/// instead, if there is one, and a `Shutdown` outcome reports any pending
+/// error instead. After any other `Failed` outcome, an empty queue takes the
+/// transport's next error, if any, for later queries. The caller must hold
+/// the socket's error-query lock.
 fn finish_datagram_transfer<T>(
     object: &RwLock<ObjectEntry>,
     result: Result<SocketOutcome<T>>,
@@ -2187,8 +2197,9 @@ fn receive_datagram(
         return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
     }
     let resource = read_socket(object, SocketObject::resource)?;
-    // Until the transfer finishes, no query takes the transport's error, so
-    // the transfer reports an error that the queue lacks.
+    // Hold the error-query lock through the transfer, so no query moves a
+    // transport error into the queue after the claim below, where this
+    // receive could miss it.
     let _error_queries = resource.error_queries.lock();
     if let Some(error) = take_pending_error(object, true, false) {
         return Ok(SocketOutcome::Failed(error));
@@ -2951,10 +2962,10 @@ fn refresh_after_failure(object: &RwLock<ObjectEntry>) {
 /// that the broker queue was empty. In either mode, taking the last queued
 /// error triggers a check for the next transport error.
 ///
-/// The caller must hold the socket's error-query lock. Taking it waits for a
-/// concurrent query that has taken an error from the transport but not yet
-/// queued it. The guest may already have seen that error as ERROR readiness,
-/// so the caller must not miss it.
+/// The caller must hold the socket's error-query lock, so no concurrent
+/// query is between taking an error from the transport and queueing it. The
+/// guest may already have seen that error as ERROR readiness, so the caller
+/// must not miss it.
 fn take_pending_error(
     object: &RwLock<ObjectEntry>,
     udp: bool,

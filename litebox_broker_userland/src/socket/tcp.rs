@@ -3510,9 +3510,9 @@ impl SocketEntry<'_> {
     /// Accepts a host connection from a published, mirrored or host-addressed listener into
     /// `accepted`. The new socket is charged to the listener's process.
     ///
-    /// If `queued`, the caller can take a queued connection instead, so any failure to take a host
-    /// client returns `WouldBlock`. That includes a failed charge: a queued connection already
-    /// counts against the quotas and may still fit.
+    /// If `queued`, the caller can take a queued connection instead, so an attempt that ends without
+    /// admitting a host client returns `WouldBlock`. That includes a failed charge: a queued
+    /// connection already counts against the quotas and may still fit.
     ///
     /// `resets` counts the host clients the accept has reset or found reset, across its attempts.
     fn accept_host_connection(
@@ -3553,8 +3553,8 @@ impl SocketEntry<'_> {
                 error
             });
         }
-        // Passes over a client without showing it to the guest, resetting it unless it already
-        // reset.
+        // Passes over a client without showing it to the guest: resets it unless it already reset,
+        // and counts it in `resets`.
         let skip = |host: Option<&Socket>, resets: &mut usize| {
             if let Some(host) = host {
                 let _ = host.set_linger_zero();
@@ -3637,7 +3637,8 @@ impl SocketEntry<'_> {
                 clear_readiness(self, ReadinessFlags::READ);
                 return Err(BrokerError::WouldBlock);
             }
-            // The guest never sees the host client, and a later accept meets a lasting error again.
+            // Take the queued connection instead. The guest never saw this host client, and a
+            // lasting error recurs when a later accept tries the host.
             if queued {
                 return Err(BrokerError::WouldBlock);
             }
