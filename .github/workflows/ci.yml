@@ -54,7 +54,7 @@ jobs:
           save-if: false
       - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
-          ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland
+          ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs_legacy --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland
           ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features -p litebox_runner_optee_on_linux_userland
           (cd litebox_runner_optee_on_qemu && ../.github/tools/github_actions_run_cargo clippy --all-features)
           (cd litebox_runner_vm_kernel && ../.github/tools/github_actions_run_cargo clippy --all-features)
@@ -63,7 +63,7 @@ jobs:
           # `dev_tools/run_optee_on_vm_userland.sh` builds it.
           (cd litebox_runner_optee_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --all-features -- -D warnings)
           (cd litebox_runner_linux_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --all-features -- -D warnings)
-          # We exclude `litebox_runner_lvbs` because it requires a custom target and nightly
+          # We exclude `litebox_runner_lvbs_legacy` because it requires a custom target and nightly
           # features. `build_and_test_lvbs` covers it.
           # `litebox_runner_optee_on_qemu` and `litebox_runner_vm_kernel` are kernels, and
           # `litebox_runner_optee_on_vm_userland` and `litebox_runner_linux_on_vm_userland` are
@@ -129,7 +129,7 @@ jobs:
       - name: Build documentation (fail on warnings)
         env:
           RUSTDOCFLAGS: -Dwarnings
-        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland
+        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs_legacy --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland
       # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
       # Save before cleanup: rust-cache's post step does not preserve these fixtures.
       - name: Save Linux test fixtures
@@ -514,7 +514,7 @@ jobs:
       # 1.100.x -> nightly 1.100.x). Use `rustc +nightly-YYYY-MM-DD --version` to find a date.
       - name: Set up Rust
         run: |
-          RUST_CHANNEL=$(awk -F'"' '/channel/{print $2}' litebox_runner_lvbs/rust-toolchain.toml)
+          RUST_CHANNEL=$(awk -F'"' '/channel/{print $2}' litebox_runner_lvbs_legacy/rust-toolchain.toml)
           rustup toolchain install ${RUST_CHANNEL} --profile minimal --no-self-update --component rustfmt,clippy --target x86_64-unknown-none
           rustup component add rust-src --toolchain ${RUST_CHANNEL}-x86_64-unknown-linux-gnu
           rustup default ${RUST_CHANNEL}
@@ -538,11 +538,11 @@ jobs:
       - run: |
           ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features
           # Run clippy for lvbs with custom target (requires build-std)
-          ./.github/tools/github_actions_run_cargo clippy -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs/Cargo.toml --target litebox_runner_lvbs/x86_64_vtl1.json --all-features
+          ./.github/tools/github_actions_run_cargo clippy -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs_legacy/Cargo.toml --target litebox_runner_lvbs_legacy/x86_64_vtl1.json --all-features
       - run: |
           ./.github/tools/github_actions_run_cargo build
-          # Keep `-Cjump-tables=no` in sync with litebox_runner_lvbs/.cargo/config.toml.
-          RUSTFLAGS="$RUSTFLAGS -Cjump-tables=no" ./.github/tools/github_actions_run_cargo build -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs/Cargo.toml --target litebox_runner_lvbs/x86_64_vtl1.json
+          # Keep `-Cjump-tables=no` in sync with litebox_runner_lvbs_legacy/.cargo/config.toml.
+          RUSTFLAGS="$RUSTFLAGS -Cjump-tables=no" ./.github/tools/github_actions_run_cargo build -Z json-target-spec -Z build-std-features=compiler-builtins-mem -Z build-std=core,alloc --manifest-path=litebox_runner_lvbs_legacy/Cargo.toml --target litebox_runner_lvbs_legacy/x86_64_vtl1.json
       - run: ./.github/tools/github_actions_run_cargo nextest -p litebox_platform_lvbs
       - run: |
           ./.github/tools/github_actions_run_cargo test --doc
@@ -802,7 +802,7 @@ jobs:
           #   since it needs to actually access the file-system, pull in
           #   relevant files, and then actually trigger LiteBox itself.
           #
-          # - `litebox_runner_lvbs` has a custom target (`no_std`), so it does
+          # - `litebox_runner_lvbs_legacy` has a custom target (`no_std`), so it does
           #   not work with the current no_std checker.
           #
           # - `litebox_runner_optee_on_linux_userland` is allowed to have `std`
@@ -812,7 +812,7 @@ jobs:
           # - `litebox_shim_optee` is `no_std`, but the builtin
           #   `x86_64-unknown-none` target is soft-float, which its crypto
           #   dependencies cannot lower. The shipped target,
-          #   `litebox_runner_lvbs/x86_64_vtl1.json`, satisfies that
+          #   `litebox_runner_lvbs_legacy/x86_64_vtl1.json`, satisfies that
           #   requirement.
           #
           # - `litebox_shim_windows` itself is `no_std` but depends on
@@ -876,7 +876,7 @@ jobs:
             -not -path './litebox_platform_lvbs/Cargo.toml' \
             -not -path './litebox_runner_linux_userland/Cargo.toml' \
             -not -path './litebox_runner_windows_userland/Cargo.toml' \
-            -not -path './litebox_runner_lvbs/Cargo.toml' \
+            -not -path './litebox_runner_lvbs_legacy/Cargo.toml' \
             -not -path './litebox_runner_optee_on_linux_userland/Cargo.toml' \
             -not -path './litebox_shim_optee/Cargo.toml' \
             -not -path './litebox_shim_windows/Cargo.toml' \
