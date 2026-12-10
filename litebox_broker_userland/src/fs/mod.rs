@@ -9,9 +9,10 @@
 //! resolver follows their targets inside the guest namespace; an absolute target below the root is
 //! reported as an equivalent relative target so it stays correct wherever the backend is mounted.
 //! An indirect absolute target, such as a tool alternative, is reported as the first target below
-//! the root that its host link chain reaches. On Unix hosts, any other absolute target is reported
-//! unchanged, so it names a guest path, as with a Linux bind mount: the resolver confines it to
-//! the guest namespace rather than reaching the host file. Other rooted targets are rejected.
+//! the root that its host link chain reaches. Any other absolute target is reported as a guest
+//! path, as with a Linux bind mount: the resolver confines it to the guest namespace rather than
+//! reaching the host file. Windows root-relative targets map to the guest root, while targets
+//! naming a drive or volume are rejected.
 //!
 //! External host namespace changes may occur between broker operations, but must not race
 //! an operation's checks and subsequent filesystem access. Windows pins directory path
@@ -269,8 +270,31 @@ fn components_under(root: &Path, name: &Path) -> Result<Vec<String>, WalkError> 
         .collect()
 }
 
+/// The guest path an absolute host link target outside the root names, as with a Linux bind
+/// mount; `None` when it has no guest equivalent.
+#[cfg(unix)]
+fn guest_path(target: &Path) -> Option<String> {
+    target.to_str().map(String::from)
+}
+
+/// The guest path an absolute host link target outside the root names: a root-relative target
+/// such as `\etc\x` names `/etc/x`, while one naming a drive or volume has no guest equivalent.
+#[cfg(windows)]
+fn guest_path(target: &Path) -> Option<String> {
+    matches!(
+        target.components().next(),
+        Some(std::path::Component::RootDir)
+    )
+    .then(|| target.to_str())
+    .flatten()
+    .map(|target| target.replace('\\', "/"))
+}
+
 /// The name below `root` that the absolute host link target `target` first reaches. Host links
 /// outside the root are followed one hop at a time, so links inside it are left to the resolver.
+/// This keeps host indirections such as tool alternatives working when the guest does not mount
+/// their intermediate directories, at the cost of reporting a target that depends on that host
+/// state rather than the link's literal target.
 fn first_target_under_root(root: &Path, target: &Path) -> Option<PathBuf> {
     // Like Linux's MAXSYMLINKS.
     const MAX_HOPS: usize = 40;
@@ -822,9 +846,9 @@ impl Backend for LocalFs {
         let target = dir.location.read_link_at(name).map_err(walk_error)?;
         // The guest root is wherever this backend is mounted, so an absolute target below the host
         // root becomes the equivalent path relative to the link's directory, as does one whose
-        // host link chain reaches a name below the root. Any other absolute Unix target is a guest
-        // path, which the resolver follows in the guest namespace; other rooted targets (Windows
-        // drive- or root-relative forms) have no guest equivalent and are rejected.
+        // host link chain reaches a name below the root. Any other absolute target is a guest path,
+        // which the resolver follows in the guest namespace; Windows targets naming a drive or
+        // volume have no guest equivalent and are rejected.
         if matches!(
             target.components().next(),
             Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
@@ -834,11 +858,10 @@ impl Backend for LocalFs {
                 .checked_names_under(&self.root)
                 .map_err(walk_error)?;
             let inside = first_target_under_root(&root, &target);
-            #[cfg(unix)]
             if inside.is_none()
-                && let Some(target) = target.to_str()
+                && let Some(guest) = guest_path(&target)
             {
-                return Ok(target.into());
+                return Ok(guest);
             }
             let (Some(inside), Ok(depth)) = (inside, dir_name.strip_prefix(&root)) else {
                 litebox_util_log::debug!(

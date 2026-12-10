@@ -1310,6 +1310,11 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
             "{name}"
         );
     }
+    // Before the guest has a file at an outside target's path, following it finds nothing.
+    assert!(matches!(
+        local.open(USER, None, "/escape", OFlags::RDONLY, Mode::empty()),
+        Err(OpenError::PathError(PathError::MissingComponent))
+    ));
     for (name, flags) in [
         ("/absolute", OFlags::RDONLY | OFlags::NOFOLLOW),
         (
@@ -1324,8 +1329,46 @@ fn host_symlinks_stay_bounded_and_special_files_are_not_opened() {
     }
     assert!(local.unlink(USER, None, "/socket").is_err());
     assert!(root.join("socket").exists());
+    // Absolute targets outside the root resolve in the guest namespace, never at the host file.
+    for target in [&outside, &outside_alternative] {
+        let guest = root.join(target.strip_prefix("/").unwrap());
+        fs::create_dir_all(guest.parent().unwrap()).unwrap();
+        fs::write(guest, b"guest!").unwrap();
+    }
+    for name in ["/escape", "/tool_escape"] {
+        let mut file = local
+            .open(USER, None, name, OFlags::RDONLY, Mode::empty())
+            .unwrap();
+        let mut buf = [0; 7];
+        assert_eq!(
+            local.read(&mut file, &mut buf, Some(0)).unwrap(),
+            6,
+            "{name}"
+        );
+        assert_eq!(&buf[..6], b"guest!", "{name}");
+    }
     assert_eq!(fs::read(&outside).unwrap(), b"outside");
     drop(socket);
+}
+
+#[cfg(windows)]
+#[test]
+fn root_relative_symlink_targets_name_guest_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    // Creating symlinks requires a privilege or developer mode.
+    if symlink_file(r"\litebox_missing\target", root.join("rooted")).is_err()
+        || symlink_file(r"Z:\litebox_missing\target", root.join("drive")).is_err()
+    {
+        return;
+    }
+    let local: Resolver<TestPlatform, _> = Resolver::new(backend(&root));
+    assert_eq!(
+        local.read_link(USER, None, "/rooted").unwrap(),
+        "/litebox_missing/target"
+    );
+    assert!(local.read_link(USER, None, "/drive").is_err());
 }
 
 #[cfg(unix)]
