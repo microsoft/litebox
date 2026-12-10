@@ -72,10 +72,20 @@ fn optee_runner(dir: &Path, out: &Path) {
             features.push(feature);
         }
     }
-    let mut cargo = Command::new("cargo");
+    // This build's toolchain (the one rustup picked, which Cargo names in
+    // `CARGO`, `RUSTC` and `RUSTUP_TOOLCHAIN`), not the runner's own: it
+    // need not be installed, nor its `x86_64-unknown-none` target, which
+    // `-Z build-std` replaces, from `rust-src`, as for this build.
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cargo
         .current_dir(&crate_dir)
         .args(["build", "--locked", "--features", &features.join(",")])
+        .args([
+            "-Z",
+            "build-std=core,alloc",
+            "-Z",
+            "build-std-features=compiler-builtins-mem",
+        ])
         .arg("--target-dir")
         .arg(&target_dir);
     if release {
@@ -92,14 +102,11 @@ fn optee_runner(dir: &Path, out: &Path) {
             .env("CARGO_PROFILE_DEV_STRIP", "debuginfo")
             .env("CARGO_PROFILE_DEV_OPT_LEVEL", "1");
     }
-    // Its own toolchain, flags (its `.cargo/config.toml`), and compiler: not
-    // this build's, whose rustup toolchain, flags, and wrappers (e.g.,
-    // clippy's) Cargo passes on to build scripts.
+    // Its own flags (its `.cargo/config.toml`), not this build's, whose flags
+    // and wrappers (e.g., clippy's) Cargo passes on to build scripts.
     for var in [
-        "RUSTUP_TOOLCHAIN",
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
-        "RUSTC",
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
         "CARGO_TARGET_DIR",
