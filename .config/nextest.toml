@@ -8,16 +8,6 @@ status-level = "all"
 failure-output = "immediate-final"
 # Any tests that take longer than 10 minutes should be killed as a failure
 slow-timeout = { period = "60s", terminate-after = 10 }
-# For flaky tests on the CI, we attempt to re-run a couple of times before
-# failing. We explicitly don't do this on the default non-CI profile, so that
-# flakiness shows up on dev machines accurately, but it is annoying on the CI
-# side, so we instead allow a few retry attempts.
-[[profile.ci.overrides]]
-filter = 'package(litebox_runner_linux_userland) and test(test_dynamic_lib_with_rewriter)'
-retries = 2
-[[profile.ci.overrides]]
-filter = 'package(litebox_runner_linux_userland) and test(test_static_exec_with_rewriter)'
-retries = 2
 # RV64 runs the runner's tests in an emulated VM (`dev_tools/run_riscv64_vm_tests.sh`), many times
 # slower than natively, where under load a runner can miss its broker's setup timeout, or a test
 # its timing bounds.
