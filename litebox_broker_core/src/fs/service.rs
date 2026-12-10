@@ -1470,43 +1470,50 @@ pub fn file_attribute_operation(
     target: FileTarget,
     operation: FileAttributeOperation,
 ) -> Result<FdResponse> {
-    let file = match target {
-        FileTarget::Fd(fd) => process.fd_file(fd)?,
-        FileTarget::Cwd => match cwd_or_root(process)? {
-            Ok(held) => Some(held.file),
-            Err(error) => return Ok(FdResponse::FileFailed(error)),
-        },
-    };
-    let Some(file) = file else {
-        return Ok(match operation {
-            FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
-            _ => FdResponse::FileFailed(FileError::NotSupported),
-        });
-    };
-    let response = match operation {
-        FileAttributeOperation::SetTimes { user, times } => {
-            process.require_object_rights(ObjectRights::WRITE)?;
-            file.state
-                .set_times(Context::new(user, Caller::new(process)), &times)?
-        }
-        FileAttributeOperation::Chmod { user, mode } => {
-            process.require_object_rights(ObjectRights::WRITE)?;
-            file.state
-                .chmod_handle(Context::new(user, Caller::new(process)), mode)?
-        }
+    let rejects_path_only = matches!(
+        operation,
         FileAttributeOperation::Chown {
-            user,
-            owner,
-            group,
-            allow_path,
-        } => {
-            if !allow_path && file.get_status_flags().flags.contains(FileOpenFlags::PATH) {
+            allow_path: false,
+            ..
+        }
+    );
+    let file = match target {
+        FileTarget::Fd(fd) => {
+            let Some(file) = process.fd_file(fd)? else {
+                return Ok(match operation {
+                    FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
+                    _ => FdResponse::FileFailed(FileError::NotSupported),
+                });
+            };
+            if rejects_path_only && file.get_status_flags().flags.contains(FileOpenFlags::PATH) {
                 return Ok(FdResponse::FileFailed(FileError::PathOnly));
             }
             process.require_object_rights(ObjectRights::WRITE)?;
-            file.state
-                .chown_handle(Context::new(user, Caller::new(process)), owner, group)?
+            file
         }
+        FileTarget::Cwd => {
+            process.require_object_rights(ObjectRights::WRITE)?;
+            if rejects_path_only || matches!(operation, FileAttributeOperation::Chmod { .. }) {
+                return Ok(FdResponse::FileFailed(FileError::PathOnly));
+            }
+            match cwd_or_root(process)? {
+                Ok(held) => held.file,
+                Err(error) => return Ok(FdResponse::FileFailed(error)),
+            }
+        }
+    };
+    let response = match operation {
+        FileAttributeOperation::SetTimes { user, times } => file
+            .state
+            .set_times(Context::new(user, Caller::new(process)), &times)?,
+        FileAttributeOperation::Chmod { user, mode } => file
+            .state
+            .chmod_handle(Context::new(user, Caller::new(process)), mode)?,
+        FileAttributeOperation::Chown {
+            user, owner, group, ..
+        } => file
+            .state
+            .chown_handle(Context::new(user, Caller::new(process)), owner, group)?,
     };
     Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
 }
