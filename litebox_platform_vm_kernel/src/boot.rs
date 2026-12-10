@@ -1,13 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Boot: the boot CPU's ([`VmKernel::boot`]), then the other CPUs'
-//! ([`VmKernel::start_cpus`]). Every CPU sets itself up alike
-//! ([`arch::init_cpu_registers`], then [`init_cpu`]).
+//! Boot: the boot CPU's ([`VmKernel::boot`]), then the other CPUs', which it
+//! either starts itself ([`VmKernel::start_cpus`]) or prepares for the host to
+//! launch ([`VmKernel::prepare_launched_cpu`]), not both. Every CPU sets
+//! itself up alike ([`arch::init_cpu_registers`], then [`init_cpu`]).
 
 use alloc::{boxed::Box, vec::Vec};
 use core::ops::Range;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use core::time::Duration;
 use litebox::arch::x86_64::xstate::XsaveLayout;
 use litebox::mm::page::PageRange;
@@ -18,7 +19,7 @@ use x86_64::structures::paging::PhysFrame;
 
 use crate::arch::mm::paging::{UnmapOptions, X64PageTable};
 use crate::arch::trampoline::{Args, Trampoline};
-use crate::cpu::{self, CpuEntry, CpuId, InterruptController, Ipi};
+use crate::cpu::{self, CpuEntry, CpuId, CpuLaunch, InterruptController, Ipi};
 use crate::mm::MemoryProvider;
 #[cfg(debug_assertions)]
 use crate::tlb;
@@ -175,11 +176,13 @@ const ONLINE: u32 = 4;
 /// The boot CPU gave up on the CPU, which halts for good if it gets further.
 const ABANDONED: u32 = 5;
 
-/// What CPUs started run (see [`VmKernel::start_cpus`]), and how their starts
-/// go.
+/// What the other CPUs run, once started ([`VmKernel::start_cpus`]) or
+/// launched ([`VmKernel::prepare_launched_cpu`]), and how their starts go.
 struct Start {
     platform: &'static VmKernel,
     entry: CpuEntry,
+    /// The host launches them.
+    launched: bool,
     /// By CPU index, the handshake of its start (one at a time) with the CPU
     /// started, which moves it from [`STARTING`] to [`READY`], and from
     /// [`PINGED`] to [`JOINING`]; the boot CPU moves it from [`READY`] to
@@ -187,11 +190,26 @@ struct Start {
     /// So the boot CPU never waits for the CPU past its time-out, nor the CPU
     /// for one start's state to come back in another's.
     handshakes: [AtomicU32; cpu::MAX_CPUS],
+    /// The next index to give a launched CPU.
+    next_launched: AtomicUsize,
+}
+
+impl Start {
+    fn new(platform: &'static VmKernel, entry: CpuEntry, launched: bool) -> Self {
+        Self {
+            platform,
+            entry,
+            launched,
+            handshakes: [const { AtomicU32::new(STARTING) }; cpu::MAX_CPUS],
+            next_launched: AtomicUsize::new(CpuId::BOOT.index() + 1),
+        }
+    }
 }
 
 static START: spin::Once<Start> = spin::Once::new();
 
-/// The platform, once [`VmKernel::start_cpus`] was called.
+/// The platform, once [`VmKernel::start_cpus`] or
+/// [`VmKernel::prepare_launched_cpu`] was called.
 pub(crate) fn started() -> Option<&'static VmKernel> {
     START.get().map(|start| start.platform)
 }
@@ -239,15 +257,15 @@ impl VmKernel {
             cpu::current() == CpuId::BOOT,
             "CPUs are started by the boot CPU"
         );
+        assert!(
+            START.get().is_none_or(|start| !start.launched),
+            "CPUs are either started or launched by the host"
+        );
         let boot = cpu::apic_id(CpuId::BOOT);
         let others: Vec<u32> = apic_ids.iter().copied().filter(|&id| id != boot).collect();
         let count = limit.min(cpu::MAX_CPUS).saturating_sub(1);
         cpu::set_controller(controller);
-        START.call_once(|| Start {
-            platform: self,
-            entry,
-            handshakes: [const { AtomicU32::new(STARTING) }; cpu::MAX_CPUS],
-        });
+        START.call_once(|| Start::new(self, entry, false));
         match trampoline {
             _ if others.is_empty() || count == 0 => {}
             // Safety: forwarded to the caller.
@@ -443,6 +461,91 @@ impl VmKernel {
         }
         true
     }
+}
+
+impl VmKernel {
+    /// Prepares the next CPU for the host to launch itself (e.g., with
+    /// Hyper-V's `HvCallEnableVpVtl`), instead of [`Self::start_cpus`]: its
+    /// variables, stacks, and index. `apic_id` is the address an interrupt
+    /// controller would send it IPIs at (see [`InterruptController`]), if the
+    /// runner sets one. Once launched as the result says, the CPU sets itself
+    /// up as the boot CPU did, calls the controller's `init_cpu`, if any,
+    /// comes online, and runs `entry` (the first call's, for every CPU) with
+    /// its index.
+    ///
+    /// The host must launch it in 64-bit mode, at the result's `rip` and
+    /// `rsp`, with CR3 the base page table (the calling CPU's when it is in no
+    /// address space), interrupts disabled, and its descriptor tables any
+    /// that map; it loads its own before anything uses them. Launch it once,
+    /// or never: unlaunched, it stays offline, its memory in use.
+    ///
+    /// `None` once [`cpu::MAX_CPUS`] CPUs have indexes.
+    ///
+    /// # Panics
+    ///
+    /// If [`Self::start_cpus`] was called.
+    pub fn prepare_launched_cpu(&'static self, apic_id: u32, entry: CpuEntry) -> Option<CpuLaunch> {
+        let start = START.call_once(|| Start::new(self, entry, true));
+        assert!(
+            start.launched,
+            "CPUs are either started or launched by the host"
+        );
+        let index = start.next_launched.fetch_add(1, Ordering::Relaxed);
+        let Some(cpu) = CpuId::new(index) else {
+            start.next_launched.store(cpu::MAX_CPUS, Ordering::Relaxed);
+            return None;
+        };
+        // Its variables and stacks, which only it uses once launched.
+        let pcv = per_cpu::allocate_per_cpu_variables(cpu);
+        pcv.unmap_stack_guards(&self.page_table_manager.base_page_table);
+        cpu::set_apic_id(cpu, apic_id);
+        // `launched_cpu_start` pops it, then calls with the stack aligned.
+        let rsp = pcv.kernel_stack_top() - 16;
+        // Safety: the top of its kernel stack, which nothing uses before it
+        // is launched.
+        unsafe { (rsp as *mut u64).write(core::ptr::from_ref(pcv) as u64) };
+        Some(CpuLaunch {
+            cpu,
+            rip: launched_cpu_start as *const () as u64,
+            rsp: rsp as u64,
+        })
+    }
+}
+
+/// Where a launched CPU begins (see [`VmKernel::prepare_launched_cpu`]),
+/// with its `PerCpuVariables` at the top of its stack.
+#[unsafe(naked)]
+unsafe extern "C" fn launched_cpu_start() -> ! {
+    core::arch::naked_asm!(
+        "mov rdi, [rsp]",
+        "xor ebp, ebp",
+        "call {entry}",
+        "ud2",
+        entry = sym launched_cpu_entry,
+    );
+}
+
+/// [`cpu_entry`], for a launched CPU: on its kernel stack, in the base page
+/// table, with interrupts disabled.
+unsafe extern "C" fn launched_cpu_entry(pcv: u64) -> ! {
+    let start = START.get().expect("prepared before launched");
+    init_other_cpu_registers(start.platform);
+    // Safety: allocated for this CPU only, and no longer used by the CPU that
+    // prepared it, which leaked it.
+    let pcv = unsafe { &*(pcv as *const per_cpu::PerCpuVariables) };
+    // Safety: FSGSBASE is enabled; see above.
+    unsafe { per_cpu::install(pcv) };
+    // Safety: the base table maps the whole kernel, and the host launched
+    // the CPU in it.
+    unsafe { start.platform.page_table_manager.base_page_table.load() };
+    init_cpu(None);
+    if let Some(controller) = cpu::controller() {
+        controller.init_cpu();
+    }
+    crate::cpu_time::init_cpu();
+    cpu::set_online(pcv.cpu);
+    litebox_util_log::debug!(cpu:% = pcv.cpu; "launched CPU online");
+    (start.entry)(start.platform, pcv.cpu)
 }
 
 /// Where a started CPU enters the kernel from the trampoline, with
