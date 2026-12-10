@@ -5,10 +5,10 @@
 //!
 //! - The kernel runs one program per process, and ends the process once the
 //!   program's exit status is in.
-//! - The program's syscalls are calls into the shim: it may be
-//!   syscall-rewritten, or else the shim patches it as it loads it. Only a
-//!   `syscall` the shim cannot patch, e.g., in code generated at run time,
-//!   costs a kernel round trip (the kernel reflects it).
+//! - Code syscall-rewritten ahead of time calls into the shim; the kernel
+//!   reflects every other `syscall` to it, a kernel round trip. For the fast
+//!   path, rewrite libc ahead of time, and static programs that make many
+//!   syscalls.
 //! - Process entry, heap, and panics: `litebox_platform_vm_userland::start`.
 
 #![cfg(target_arch = "x86_64")]

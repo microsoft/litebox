@@ -18,5 +18,10 @@
     "argv": ["/reflect", "restart"],
     "expect_stdout": "read=1 byte=r alarms=1\nppoll=0\n",
     "min_reflected_syscalls": 4
+  },
+  {
+    "argv": ["/reflect-dyn", "restart"],
+    "expect_stdout": "read=1 byte=r alarms=1\nppoll=0\n",
+    "min_reflected_syscalls": 4
   }
 ]

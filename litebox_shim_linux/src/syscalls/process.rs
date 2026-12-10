@@ -1968,7 +1968,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let has_shared_mappings = self.global.mm.has_shared_mappings();
         let inherit_segments = self.global.mm.has_sysv_attachments();
         let native_only = has_shared_mappings || inherit_segments;
-        if !self.global.elf_patch_cache.lock().is_empty()
+        if self.elf_patch_state_holds_off_fork()
             || (native_only && self.global.fork_launcher.is_none())
         {
             return Err(Errno::EAGAIN);

@@ -11,6 +11,10 @@
 //! yet, so only its pre-patched binaries can run. Architecture specifics live in the `x86_64`,
 //! `aarch64`, and `riscv64` submodules.
 //!
+//! A platform that reflects stray syscalls may decline to patch at load
+//! (`SystemInfoProvider::patches_syscalls_at_load`): then a file not rewritten
+//! is tracked as one rewritten without syscalls, with nothing to map or patch.
+//!
 //! Host-shared executable mappings are not rewritten; their code must not issue
 //! syscalls directly.
 
@@ -502,7 +506,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
         }
         if is_exec {
-            // Runtime syscall rewriting: patch PROT_EXEC segments in-place.
+            // Map a pre-patched file's trampoline, or patch the PROT_EXEC
+            // segment in place where the platform patches at load.
             if pending.syscall_entry != 0 {
                 let restore_protections = [(mapped.as_usize(), len, pending.prot)];
                 self.maybe_patch_exec_segment(
@@ -776,8 +781,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let (arch, trampoline_capacity) = if trampoline_layout.is_some() {
             // Pre-patched files carry their own trampoline.
             (arch::ArchPatchState::default(), 0)
-        } else {
+        } else if Platform::patches_syscalls_at_load() {
             Self::plan_runtime_trampoline(file)
+        } else {
+            (arch::ArchPatchState::default(), 0)
         };
         let min_load_start: usize = min_load_start.trunc();
         let max_load_end: usize = max_load_end.trunc();
@@ -824,6 +831,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             match trampoline_layout {
                 // Zero-sized trampoline
                 Some(layout) if layout.size == 0 => (true, layout.file_offset, 0, 0),
+                // Nor a file not rewritten, where the platform does not patch at load.
+                None if !Platform::patches_syscalls_at_load() => (true, 0, 0, 0),
                 Some(layout) => {
                     let base = if e_type == ET_DYN {
                         let Some(base) = relocation_offset else {
@@ -1428,6 +1437,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let _ = self.restore_page_permissions(restore_protections);
         let _ = self.protect_trampoline(state, ProtFlags::PROT_READ | ProtFlags::PROT_EXEC);
         panic!("fatal: {reason}");
+    }
+
+    /// Whether patch state keeps `fork` from copying the process: any does
+    /// where the platform patches at load, else only a file's with a trampoline.
+    pub(crate) fn elf_patch_state_holds_off_fork(&self) -> bool {
+        let patches = Platform::patches_syscalls_at_load();
+        let holds = |state: &ElfPatchState| patches || state.trampoline_file_size != 0;
+        self.global.elf_patch_cache.lock().values().any(holds)
     }
 
     /// Finalize the ELF patching state for `fd`.
