@@ -405,10 +405,11 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 /// Returns `Err` for genuinely broken inputs (corrupt ELF, unsupported
 /// executables like Bun, arithmetic overflow) and for binaries that contain
 /// patch sites that could not be redirected. On RV64, a site out of reach of
-/// its gate or an unsupported instruction returns an error. On x86-64 and AArch64, an unpatchable site is replaced
-/// with a trapping instruction so it faults instead of escaping to the host
-/// kernel: `icebp; hlt` on x86-64, and `BRK` on AArch64 (where a patch site is
-/// an `SVC`, `MSR TPIDR_EL0`, `MRS TPIDR_EL0`, or enabled x18 instruction).
+/// its gate or an unsupported instruction returns an error. On x86-64 and
+/// AArch64, an unpatchable site is replaced with a trapping instruction so it
+/// faults instead of escaping to the host kernel: `icebp; hlt` on x86-64, and
+/// `BRK` on AArch64 (where a patch site is an `SVC`, `MSR TPIDR_EL0`,
+/// `MRS TPIDR_EL0`, or enabled x18 instruction).
 pub fn hook_syscalls_in_elf(input_binary: &[u8], trampoline: Option<u64>) -> Result<Vec<u8>> {
     hook_syscalls_in_elf_with_options(input_binary, trampoline, RewriteOptions::default())
 }

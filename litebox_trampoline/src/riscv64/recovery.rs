@@ -47,9 +47,9 @@
 //! syscall; [`canonicalize_syscall_entry`] handles a context interrupted when
 //! entering the runtime, before the syscall.
 //!
-//! Gates are recognized by their exact form. Rewritten guest code never
-//! contains one, as the rewriter replaces every instruction with a gp operand
-//! that it finds.
+//! Gates are recognized by their exact form. Guest code that the rewriter
+//! found never contains one, as the rewriter replaces every instruction with
+//! a gp operand there.
 
 use super::gate::{self, Form, MAX_GATE_WORDS, Template};
 

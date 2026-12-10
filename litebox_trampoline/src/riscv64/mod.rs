@@ -5,13 +5,13 @@
 //!
 //! During guest execution physical `gp` points to a runtime-owned per-thread
 //! block that starts with [`GateTls`]; physical `tp` belongs to the guest.
-//! Every guest instruction that the rewriter finds would observe or change
-//! `gp`, and every `ecall` it finds, is replaced by a `jal x0` (or `c.j`) to a
-//! gate that [`gate::emit`] appends to the trampoline. A gate borrows one temporary register `r`, which
-//! it saves in [`GateTls::spill`] first and reloads last. `r` is `t0` for
-//! `ecall` and `auipc gp` gates; otherwise it is the first of `t0`–`t2` that is
-//! not an operand of the instruction. `SPILL`, `ENTRY` and `GUEST_GP` are the
-//! offsets of the [`GateTls`] fields.
+//! The rewriter replaces every guest instruction it finds that would observe
+//! or change `gp`, and every `ecall` it finds, with a `jal x0` (or `c.j`) to a
+//! gate that [`gate::emit`] appends to the trampoline. A gate borrows one
+//! temporary register `r`, which it saves in [`GateTls::spill`] first and
+//! reloads last. `r` is `t0` for `ecall` and `auipc gp` gates; otherwise it is
+//! the first of `t0`–`t2` that is not an operand of the instruction. `SPILL`,
+//! `ENTRY` and `GUEST_GP` are the offsets of the [`GateTls`] fields.
 //!
 //! ```text
 //! sd   r, SPILL(gp)

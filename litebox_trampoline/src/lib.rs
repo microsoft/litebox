@@ -43,11 +43,11 @@ pub const TRAMPOLINE_FILE_ALIGNMENT: usize = 0x1000;
 /// For an RV64 `ET_DYN` file, `vaddr` is relative to the load bias and taken
 /// modulo 2^64. The rewriter places such a trampoline below the image when
 /// every site reaches it there, at `page_align_down(lowest PT_LOAD p_vaddr) -
-/// page_round_up(trampoline_size)`. That is "negative", with the top bit set,
-/// when the lowest `PT_LOAD` starts at 0. Its pages then end at the image's
-/// first page. Otherwise it goes past the image's end, as for `ET_EXEC`, whose
-/// `vaddr` is absolute. If neither placement reaches every site, the file gets
-/// both trampolines (see [`TRAMPOLINE_PAIR_MAGIC`]).
+/// page_round_up(trampoline_size)`, so that its pages end where the image's
+/// first page starts. That is "negative", with the top bit set, when the
+/// lowest `PT_LOAD` starts at 0. Otherwise it goes past the image's end, as
+/// for `ET_EXEC`, whose `vaddr` is absolute. If neither placement reaches
+/// every site, the file gets both trampolines (see [`TRAMPOLINE_PAIR_MAGIC`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct TrampolineHeader64 {

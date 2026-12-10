@@ -493,16 +493,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
         first_error.map_or(Ok(()), Err)
     }
 
-    /// Prepares to patch a `len`-byte mapping of `file` at `offset`.
+    /// Prepares to patch a `len`-byte mapping of `file` at `offset`; map the
+    /// file at [`PendingFilePatch::placement`].
     ///
-    /// Reads patch metadata on the first mapping of a file. If syscall
-    /// rewriting is enabled, the mapping's address isn't fixed (`MAP_FIXED` or
-    /// `MAP_FIXED_NOREPLACE`), and the file is a pre-patched `ET_DYN` whose
-    /// `PT_LOAD` at the mapping's file page gives its load bias and that has a
-    /// trampoline extending past the mapping or lying below the image,
-    /// reserves room for the mapping and such trampolines so the mapping lands
-    /// where they can be placed; map the file at
-    /// [`PendingFilePatch::placement`].
+    /// Reads patch metadata on the first mapping of a file. It also reserves
+    /// room for the mapping and the file's trampolines, so the mapping lands
+    /// where the trampolines can be placed, if all of these hold:
+    /// - syscall rewriting is enabled;
+    /// - the mapping's address isn't fixed (`MAP_FIXED` or
+    ///   `MAP_FIXED_NOREPLACE`);
+    /// - the file is a pre-patched `ET_DYN`, and its `PT_LOAD` at the
+    ///   mapping's file page gives its load bias;
+    /// - a trampoline extends past the mapping or lies below the image.
     pub(crate) fn begin_file_patch(
         &self,
         file: &MappedFile<'_, Platform>,

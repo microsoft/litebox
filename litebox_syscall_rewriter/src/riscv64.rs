@@ -27,13 +27,15 @@
 //! 2. Otherwise, as in a stripped distro file, the functions that `.eh_frame`
 //!    describes, from the start of each FDE to its end.
 //! 3. Then, still without mapping symbols, the code that control flow reaches
-//!    from addresses certain to hold code: the entry point, `.dynsym`
-//!    functions, the IFUNC resolvers that `R_RISCV_IRELATIVE` relocations name,
-//!    the entries of the init and fini arrays, which section types or dynamic
-//!    tags locate, as relative or symbolic relocations fill them or, in an
-//!    `ET_EXEC` file, as the file holds them without one, `DT_INIT` and
-//!    `DT_FINI`, and the targets of direct jumps and branches and of `auipc`
-//!    and `jalr` pairs in any code found.
+//!    from addresses certain to hold code:
+//!    - the entry point and `.dynsym` functions;
+//!    - the IFUNC resolvers that `R_RISCV_IRELATIVE` relocations name;
+//!    - `DT_INIT`, `DT_FINI`, and the entries of the init, fini and preinit
+//!      arrays, which section types or dynamic tags locate, as relocations
+//!      fill them or, in an `ET_EXEC` file, as the file holds them;
+//!    - the targets of direct jumps and branches, and of `auipc` and `jalr`
+//!      pairs, in any code found.
+//!
 //!    Each run of instructions follows the fall-through path, into the next
 //!    executable section as the same instruction stream if one starts where its
 //!    own ends, and ends at a jump that does not link, such as a return, at a
@@ -48,10 +50,11 @@
 //! data, and its earlier instructions may then be data that patching would
 //! corrupt.
 //!
-//! Bytes that no tier reaches stay untouched. A stripped file's code that is
-//! reached only through function pointers, and has no unwind information, is
-//! not yet supported: its sites stay native, as they do in hand-written
-//! libcrypto code. The second tier takes every byte of an FDE's range as
+//! Bytes that no tier reaches stay untouched. A stripped file's code that has
+//! no unwind information and is reached only through jumps via a register,
+//! other than `auipc` and `jalr` pairs, such as calls through function
+//! pointers, is not yet supported: its sites stay native, as they do in
+//! hand-written libcrypto code. The second tier takes every byte of an FDE's range as
 //! code, decoded in one sweep from its start, so data embedded in such a
 //! function, such as an inline-assembly `.word`, is misread as instructions,
 //! and may be patched or desynchronize the decoding of the code after it.
@@ -73,11 +76,12 @@
 //! holds without a relocation are not yet tracked, nor is a computed address
 //! along control flow: register values are followed down the instruction
 //! stream, not merged where branches join, so an address computed only on a
-//! path that jumps past later code is missed. Of these addresses, those that
-//! code certainly jumps to, all but other relocations' addresses, computed
-//! addresses, landing pads, and absolute values in an `ET_DYN` file, which
-//! glibc and musl relocate differently, are refused inside a 32-bit
-//! instruction.
+//! path that jumps past later code is missed.
+//!
+//! A target inside a 32-bit instruction is refused if code certainly jumps
+//! there. Other relocations' addresses, computed addresses, landing pads and,
+//! in an `ET_DYN` file, absolute symbols and symbol-index-0 addends, which
+//! glibc and musl relocate differently, only stop widening.
 //!
 //! # Trampoline placement
 //!
@@ -849,9 +853,10 @@ impl Trampoline {
 
 /// Rewrites the code `bytes` at `start`, continuing the code stream whose
 /// latest instructions `lr_sc` holds, with each site's gate in the first of
-/// `trampolines` that it can jump to, given its encoding. This refuses a certain jump target in the
-/// middle of an instruction, where it would start an instruction stream this
-/// pass never decodes, and never widens a site over a possible one.
+/// `trampolines` that it can jump to, given its encoding. This refuses a
+/// certain jump target in the middle of an instruction, where it would start
+/// an instruction stream this pass never decodes, and never widens a site
+/// over a possible one.
 fn rewrite_range(
     bytes: &mut [u8],
     start: u64,
@@ -1221,10 +1226,10 @@ fn image_bytes<'data>(
 /// The dynamic relocations of `elf`, sorted by offset, but for
 /// `R_RISCV_NONE`, which writes nothing. Those that name an address are
 /// relative ones, those of `R_RISCV_IRELATIVE` resolvers, and `R_RISCV_64`
-/// and `R_RISCV_JUMP_SLOT` against symbol index 0 or defined symbols other
-/// than IFUNCs, whose resolvers' results they hold. In an `ET_DYN` file, the
-/// address is [uncertain](Relocation::uncertain) for symbol index 0 or an
-/// absolute symbol.
+/// and `R_RISCV_JUMP_SLOT` against symbol index 0 or a defined symbol other
+/// than an IFUNC, whose slot holds its resolver's result instead. In an
+/// `ET_DYN` file, the address is [uncertain](Relocation::uncertain) for
+/// symbol index 0 or an absolute symbol.
 fn relocations(elf: &object::read::elf::ElfFile64<'_>) -> Result<Vec<Relocation>> {
     use object::elf::{
         R_RISCV_64, R_RISCV_IRELATIVE, R_RISCV_JUMP_SLOT, R_RISCV_NONE, R_RISCV_RELATIVE,
@@ -2921,12 +2926,10 @@ mod tests {
     /// A section of a test file: its type, flags, address and bytes.
     type Section<'a> = (u32, u32, u64, &'a [u8]);
 
-    /// The code of a minimal RV64 file of type `e_type`, with a segment
-    /// loading each allocated section, and `PT_DYNAMIC` for a dynamic one,
-    /// entered at `entry`, with `sections`.
-    /// Each links to the
-    /// section-name string table, so a symbol named 0 is unnamed and one named
-    /// 17 is `$x`.
+    /// The code of a minimal RV64 file of type `e_type`, entered at `entry`,
+    /// with `sections`, a segment loading each allocated one, and `PT_DYNAMIC`
+    /// for a dynamic one. Each section links to the section-name string table,
+    /// so a symbol named 0 is unnamed and one named 17 is `$x`.
     fn code_in(e_type: u16, entry: u64, sections: &[Section<'_>]) -> Result<Code> {
         let file = file_in(e_type, entry, sections);
         code(&object::File::parse(file.as_bytes()).unwrap())
