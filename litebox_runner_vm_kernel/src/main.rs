@@ -214,7 +214,6 @@ fn run_optee(
     // No broker threads: TA processes' broker requests are their calls (see
     // `litebox_broker_vm_kernel::calls`), as in VTL1.
     let mut service = service::optee::Optee::new(
-        scheduler.clone(),
         kernel.platform,
         kernel.clock,
         wall_clock,

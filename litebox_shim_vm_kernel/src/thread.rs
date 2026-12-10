@@ -11,7 +11,7 @@
 //! (see `sched`).
 
 use crate::memory::{checked_range, copy_from_user, copy_to_user};
-use crate::sched::Parked;
+use crate::run::Parked;
 use crate::usage::ThreadUsage;
 use crate::{BrokerCall, Flow, Inner, State, Suspended, layout, new_thread, respond, sched};
 use alloc::sync::Arc;

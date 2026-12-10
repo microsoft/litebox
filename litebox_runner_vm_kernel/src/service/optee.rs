@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! OP-TEE TAs in runner processes, one per TA instance, under [`TaManager`].
+//! OP-TEE TAs in runner processes, one per TA instance, under [`TaManager`],
+//! each running cooperatively, only in its calls, on the calling CPU, as in
+//! VTL1 (see `Process::spawn_cooperative`).
 //! From the payload: `runner.elf`, `ldelf.elf`, and TAs as `tas/<name>.elf`
 //! (rewritten or not). Only TA headers are checked, not signatures, so a TA
 //! can claim any UUID and its derived keys.
@@ -18,7 +20,6 @@ use litebox_platform_vm_kernel::VmKernel;
 use litebox_shim_vm_kernel::optee::Completion;
 use litebox_shim_vm_kernel::optee::Invocation;
 use litebox_shim_vm_kernel::optee::ta_manager::{InstancePolicy, TaManager};
-use litebox_shim_vm_kernel::sched::Scheduler;
 use litebox_shim_vm_kernel::{Process, ProcessConfig, ProcessTimer};
 use zerocopy::IntoBytes as _;
 
@@ -39,7 +40,6 @@ impl Optee {
     ///
     /// On a missing or malformed payload file.
     pub fn new(
-        scheduler: Scheduler,
         platform: &'static VmKernel,
         clock: Clock,
         wall_clock: WallClock,
@@ -86,8 +86,7 @@ impl Optee {
             images[TA_IMAGE] = ta;
             let mut identity = [0u8; IDENTITY_LEN];
             identity[..size_of::<TeeUuid>()].copy_from_slice(uuid.as_bytes());
-            let mut process = Process::spawn(
-                &scheduler,
+            let mut process = Process::spawn_cooperative(
                 platform,
                 &broker,
                 &ProcessConfig {

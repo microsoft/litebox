@@ -9,7 +9,9 @@
 //!   CPU, a service's (e.g., from [`Process::start`] or [`Process::call`]);
 //!   on the others, [`sched::Scheduler::run`]. A process's threads run in
 //!   parallel, on different CPUs, in ring 3 without its claim, which each of
-//!   their kernel entries takes (see `claim`).
+//!   their kernel entries takes (see `claim`). Or a process runs
+//!   cooperatively ([`Process::spawn_cooperative`], `coop`), only in its
+//!   service's calls, on the calling CPU. Both run threads alike (`run`).
 //! - A process's address space is current on a CPU only while the CPU runs
 //!   one of its threads, or briefly as the kernel creates the process or a
 //!   clone of it (see `fork`). Any other CPU that kept it current would take
@@ -45,6 +47,7 @@ pub const MAX_MESSAGE_LEN: u64 = layout::MESSAGE_WINDOW.len;
 
 mod broker;
 mod claim;
+mod coop;
 mod fork;
 mod layout;
 pub mod loader;
@@ -52,6 +55,7 @@ mod lockdown;
 mod memory;
 #[cfg(feature = "optee")]
 pub mod optee;
+mod run;
 pub mod sched;
 mod thread;
 mod usage;
@@ -342,14 +346,16 @@ impl GiveUp {
     }
 }
 
-/// A service's runner process, which runs in its scheduler until it dies.
+/// A service's runner process, which runs in its scheduler until it dies, or
+/// cooperatively, only in its service's calls ([`Self::spawn_cooperative`]).
 /// Dropping it [finishes](Self::finish) it.
 ///
 /// Its methods, but [`Self::is_stopped`] and [`Self::identity`], take the
 /// process's claim: call them between the scheduler's steps, holding no claim.
 pub struct Process {
     owned: Arc<Owned>,
-    scheduler: Scheduler,
+    /// `None`: cooperative (see `coop`).
+    scheduler: Option<Scheduler>,
     identity: [u8; IDENTITY_LEN],
     /// [`Self::start`] was called (another CPU may have started it before).
     started: bool,
@@ -378,13 +384,54 @@ impl Process {
         let identity = inner.identity;
         Ok(Self {
             owned: scheduler.add(inner),
-            scheduler: scheduler.clone(),
+            scheduler: Some(scheduler.clone()),
             identity,
             started: false,
         })
     }
 
-    /// Runs the scheduler until the runner waits for its first request.
+    /// A process that runs only in [`Self::start`] and [`Self::call`], on the
+    /// calling CPU, cooperatively (see `coop`): with no scheduler, for a
+    /// kernel whose CPUs run only what their callers have them run (e.g., in
+    /// VTL1). Its broker serves calls: its threads never started.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::spawn`].
+    ///
+    /// # Panics
+    ///
+    /// If the broker's threads started, or as for [`Self::spawn`].
+    pub fn spawn_cooperative(
+        platform: &'static VmKernel,
+        broker: &BrokerHandle,
+        config: &ProcessConfig<'_>,
+    ) -> Result<Self, SpawnError> {
+        assert!(
+            !broker.has_threads(),
+            "a cooperative process's broker serves its calls"
+        );
+        let inner = Inner::spawn(platform, broker, config, None)?;
+        let identity = inner.identity;
+        Ok(Self {
+            owned: coop::owned(inner),
+            scheduler: None,
+            identity,
+            started: false,
+        })
+    }
+
+    /// Runs the process until it stops: the scheduler, or, cooperative, the
+    /// process alone.
+    fn run(&self) {
+        match &self.scheduler {
+            Some(scheduler) => scheduler.run_until(|| self.owned.is_stopped()),
+            None => coop::run(&self.owned),
+        }
+    }
+
+    /// Runs the scheduler (or, cooperative, the process alone) until the
+    /// runner waits for its first request.
     ///
     /// # Errors
     ///
@@ -396,14 +443,15 @@ impl Process {
     pub fn start(&mut self) -> Result<(), Dead> {
         assert!(!self.started, "process already started");
         self.started = true;
-        self.scheduler.run_until(|| self.owned.is_stopped());
+        self.run();
         self.claim().settle()?;
         Ok(())
     }
 
     /// Delivers `request` and returns the reply, both envelopes; the reply's
     /// framing is checked. Runs the scheduler until the process replies, so
-    /// the other processes run meanwhile too.
+    /// the other processes run meanwhile too (cooperative, the process
+    /// alone).
     ///
     /// # Errors
     ///
@@ -414,7 +462,7 @@ impl Process {
     /// As for [`Self::submit`].
     pub fn call(&mut self, request: &[u8]) -> Result<Vec<u8>, Dead> {
         self.submit(request)?;
-        self.scheduler.run_until(|| self.owned.is_stopped());
+        self.run();
         self.reply()
     }
 

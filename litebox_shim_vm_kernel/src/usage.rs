@@ -122,7 +122,7 @@ impl ThreadUsage {
 
 impl Thread {
     fn usage(&self, platform: &VmKernel) -> CpuUsage {
-        let parked = self.parked.lock().as_ref().map(crate::sched::Parked::run);
+        let parked = self.parked.lock().as_ref().map(crate::run::Parked::run);
         let local = |cpu| (cpu == cpu::current()).then(|| Sample::now(platform));
         self.usage.at(local, parked)
     }
