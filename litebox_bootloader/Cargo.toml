@@ -16,5 +16,11 @@ spin = { version = "0.10.0", default-features = false, features = ["once", "spin
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
 
+[features]
+default = ["pvh"]
+# The boot front end, one of (see the crate's docs).
+pvh = []
+vtl1 = []
+
 [lints]
 workspace = true

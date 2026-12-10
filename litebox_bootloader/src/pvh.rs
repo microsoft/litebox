@@ -307,7 +307,7 @@ fn phys_range(start: u64, size: u64, what: &str) -> Range<PhysAddr> {
 }
 
 extern "C" fn pvh_entry() -> ! {
-    crate::kernel_start(boot_info)
+    crate::firmware::kernel_start(boot_info)
 }
 
 /// # Panics

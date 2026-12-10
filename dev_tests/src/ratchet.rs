@@ -70,7 +70,9 @@ fn ratchet_globals() -> Result<()> {
         &[
             ("dev_bench/", 1),
             ("litebox/", 8),
-            ("litebox_bootloader/", 8),
+            // 7 linker symbols, the allocator, and the front ends': `pvh`'s boot state
+            // and ELF note; `vtl1`'s boot state and stack, and its hypercall page's anchor.
+            ("litebox_bootloader/", 13),
             ("litebox_broker_core/", 1),
             ("litebox_broker_transport_linux_userland/", 1),
             ("litebox_broker_transport_windows_userland/", 1),
