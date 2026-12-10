@@ -2353,6 +2353,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "litebox_runner_lvbs"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "bitflags 2.13.1",
+ "litebox",
+ "litebox_common_linux",
+ "litebox_common_lvbs",
+ "litebox_hal",
+ "litebox_platform_vm_kernel",
+ "litebox_util_log",
+ "log",
+ "modular-bitfield",
+ "spin 0.10.0",
+ "x86_64",
+ "zerocopy",
+]
+
+[[package]]
 name = "litebox_runner_lvbs_legacy"
 version = "0.1.0"
 dependencies = [
