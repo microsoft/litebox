@@ -174,6 +174,20 @@ impl Guest {
         litebox_broker_core::socket::connect(&self.process, socket, destination).unwrap()
     }
 
+    /// Connects `count` new sockets to `destination`, and returns their local addresses.
+    fn connect_sockets(&self, destination: SocketAddrV4, count: usize) -> Vec<SocketAddrV4> {
+        (0..count)
+            .map(|_| {
+                let connector = self.socket();
+                assert_eq!(
+                    self.connect(connector, destination),
+                    SocketOutcome::Completed(SocketConnectionStatus::Connected)
+                );
+                self.name(connector, false).unwrap()
+            })
+            .collect()
+    }
+
     /// Accepts a connection on `listener`, waiting for one.
     fn accept(&self, listener: ObjectHandle) -> AcceptedBrokerSocket {
         self.wait(listener);
@@ -460,6 +474,111 @@ fn a_host_addressed_listener_resets_host_clients_it_does_not_admit() {
     client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     let reset = { &client }.read(&mut [0]).unwrap_err();
     assert_eq!(reset.kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+/// While guest connections and host clients both wait, accepts alternate between them. So guests
+/// that keep connecting cannot starve host clients.
+#[test]
+fn a_listener_alternates_between_guest_connections_and_host_clients() {
+    let guest = guest(&["127.0.0.0/8"], &SocketPolicy::guest_network());
+    let (listener, address) = guest.unbound_listener();
+    let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port());
+    let clients = [(); 2].map(|()| TcpStream::connect(destination).unwrap());
+    // No guest has connected yet, so READ means the host clients wait.
+    guest.wait(listener);
+    let connectors = guest.connect_sockets(destination, 2);
+    let accepted: Vec<_> = (0..4)
+        .map(|_| guest.accept(listener).remote_address)
+        .collect();
+    let mut hosts = clients.map(|client| socket_address_v4(client.local_addr().unwrap()));
+    assert_eq!([accepted[0], accepted[2]], connectors[..]);
+    // The host may hand over its clients in any order.
+    let mut accepted_hosts = [accepted[1], accepted[3]];
+    accepted_hosts.sort_unstable();
+    hosts.sort_unstable();
+    assert_eq!(accepted_hosts, hosts);
+}
+
+/// At the socket quota, a host client cannot be accepted, but a queued guest connection, which
+/// already counts against the quota, can. So an accept whose turn goes to the host client takes
+/// the queued connection instead.
+#[test]
+fn a_listener_at_the_socket_quota_accepts_its_queued_guest_connections() {
+    let guest = guest(&["127.0.0.0/8"], &SocketPolicy::guest_network());
+    let (listener, address) = guest.unbound_listener();
+    let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port());
+    let _client = TcpStream::connect(destination).unwrap();
+    guest.wait(listener);
+    // The listener, an idle socket, and three connectors with their queued connections fill the
+    // provider's quota of eight.
+    let _idle = guest.socket();
+    let connectors = guest.connect_sockets(destination, 3);
+    let accepted: Vec<_> = (0..3)
+        .map(|_| guest.accept(listener).remote_address)
+        .collect();
+    assert_eq!(accepted, connectors);
+}
+
+/// Out of descriptors, the broker cannot accept a host client, but it can accept a queued guest
+/// connection, which needs none. So an accept whose turn goes to the host client takes the queued
+/// connection instead. Once none is queued, the accept reports the shortage, and the host client
+/// waits for a later accept.
+#[test]
+fn a_listener_out_of_descriptors_accepts_its_queued_guest_connections() {
+    use std::os::fd::AsRawFd as _;
+
+    struct RestoreLimit(libc::rlimit);
+    impl Drop for RestoreLimit {
+        fn drop(&mut self) {
+            // SAFETY: This is the test process's original, valid limit.
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const self.0) },
+                0
+            );
+        }
+    }
+
+    let guest = guest(&["127.0.0.0/8"], &SocketPolicy::guest_network());
+    let (listener, address) = guest.unbound_listener();
+    let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port());
+    let client = TcpStream::connect(destination).unwrap();
+    guest.wait(listener);
+    let connectors = guest.connect_sockets(destination, 2);
+    // A descriptor limit at the lowest free descriptor leaves no room for another.
+    let lowest_free =
+        libc::rlim_t::try_from(std::fs::File::open("/dev/null").unwrap().as_raw_fd()).unwrap();
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is valid for the call to fill.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) },
+        0
+    );
+    let restore = RestoreLimit(limit);
+    let exhausted = libc::rlimit {
+        rlim_cur: lowest_free,
+        ..limit
+    };
+    // SAFETY: The limit is valid, and nextest runs this test in its own process, which opens
+    // nothing else meanwhile.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const exhausted) },
+        0
+    );
+    let accepted: Vec<_> = (0..2)
+        .map(|_| guest.accept(listener).remote_address)
+        .collect();
+    let (flags, readiness) = (FileOpenFlags::NONE, guest.readiness.clone());
+    let short = litebox_broker_core::socket::accept(&guest.process, listener, flags, readiness);
+    drop(restore);
+    assert_eq!(accepted, connectors);
+    assert_eq!(short.err(), Some(BrokerError::ResourceExhausted));
+    assert_eq!(
+        guest.accept(listener).remote_address,
+        socket_address_v4(client.local_addr().unwrap())
+    );
 }
 
 #[test]

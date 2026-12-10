@@ -1425,7 +1425,13 @@ impl<'a> SocketEntry<'a> {
             },
         };
         match peer {
-            UdpPeer::Internal(destination) => self.send_internal_udp(destination, data),
+            UdpPeer::Internal(destination) => {
+                // As a send through the host socket would, report its pending error first.
+                if let Some(error) = self.take_udp_endpoint_error()? {
+                    return Ok(SocketOutcome::Failed(error));
+                }
+                self.send_internal_udp(destination, data)
+            }
             UdpPeer::External(destination) => {
                 self.send_to_external_udp(data, destination, authorize_external_reply)
             }
@@ -1478,7 +1484,7 @@ impl<'a> SocketEntry<'a> {
         // A host socket reports a pending error before any queued datagram, so report it before
         // any in-memory datagram too. A datagram that an earlier peek returned stays queued.
         if self.core().host_addressed()
-            && let Some(error) = self.take_host_udp_endpoint_error()?
+            && let Some(error) = self.take_udp_endpoint_error()?
         {
             return Ok(ReceiveFromOutcome::Failed(error));
         }

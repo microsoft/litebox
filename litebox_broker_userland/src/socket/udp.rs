@@ -2551,7 +2551,7 @@ impl SocketEntry<'_> {
         if !owned {
             return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
         }
-        if let Some(error) = self.take_host_udp_endpoint_error()? {
+        if let Some(error) = self.take_udp_endpoint_error()? {
             return Ok(SocketOutcome::Failed(error));
         }
         self.refuse_udp_peer(destination)?;
@@ -2622,7 +2622,7 @@ impl SocketEntry<'_> {
                         .map(|error| Some(SocketOutcome::Failed(error)));
                 }
             };
-            if let Some(error) = self.take_host_udp_endpoint_error()? {
+            if let Some(error) = self.take_udp_endpoint_error()? {
                 return Ok(Some(SocketOutcome::Failed(error)));
             }
             let (inbox, counters, sender) = receiver;
@@ -2635,9 +2635,9 @@ impl SocketEntry<'_> {
         Ok(Some(SocketOutcome::Completed(data.len())))
     }
 
-    /// Takes the error that a host-addressed socket's host socket holds for it, so that a datagram
-    /// that does not go through the host socket reports it first, as one through it would.
-    pub(super) fn take_host_udp_endpoint_error(&mut self) -> BrokerResult<Option<SocketError>> {
+    /// Takes the error that the socket's host socket holds for it, so that a datagram that does
+    /// not go through the host socket reports it first, as one through it would.
+    pub(super) fn take_udp_endpoint_error(&mut self) -> BrokerResult<Option<SocketError>> {
         let endpoint = self.udp_state()?.native_endpoint.as_ref();
         if endpoint.is_none_or(|endpoint| !endpoint.error.is_pending()) {
             return Ok(None);

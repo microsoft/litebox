@@ -618,6 +618,7 @@ struct TestSocketState {
     closed_processes: StdMutex<std::vec::Vec<ProcessKey>>,
     sent: StdMutex<std::vec::Vec<u8>>,
     next_send_count: StdMutex<Option<usize>>,
+    next_send_failure: StdMutex<Option<SocketError>>,
     connect_calls: AtomicUsize,
     connect_destinations: StdMutex<std::vec::Vec<SocketAddrV4>>,
     connect_source_addresses: StdMutex<std::vec::Vec<Option<SocketAddrV4>>>,
@@ -658,6 +659,8 @@ struct TestSocketState {
     live_readiness: StdMutex<Option<ReadinessRegistration>>,
     /// Runs whenever a socket's readiness is read.
     readiness_hook: StdMutex<Option<std::boxed::Box<dyn Fn() + Send>>>,
+    /// Holds the next datagram send or receive until released.
+    transfer_block: StdMutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     queue_next_guest_connect: core::sync::atomic::AtomicBool,
     pending_accept: StdMutex<Option<PendingAcceptedConnection>>,
     /// Whether the provider reports [`SocketAddressing::Host`].
@@ -675,6 +678,17 @@ struct TestSocketState {
 struct PendingAcceptedConnection {
     destination: SocketAddrV4,
     guest_source_lease: GuestSourceLease,
+}
+
+impl TestSocketState {
+    /// Waits for release if a test holds this datagram transfer.
+    fn block_transfer(&self) {
+        let transfer_block = self.transfer_block.lock().unwrap().take();
+        if let Some((started, release)) = transfer_block {
+            started.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -813,6 +827,10 @@ impl TestSocketProvider {
 
     fn return_next_send_count(&self, count: usize) {
         *self.state.next_send_count.lock().unwrap() = Some(count);
+    }
+
+    fn fail_next_send(&self, error: SocketError) {
+        *self.state.next_send_failure.lock().unwrap() = Some(error);
     }
 
     fn return_next_stream_receive(
@@ -1193,9 +1211,13 @@ impl PlatformSocket for TestPlatformSocket {
         egress: SocketEgressVerdict,
     ) -> Result<SocketOutcome<usize>> {
         self.state.send_egresses.lock().unwrap().push(egress);
+        self.state.block_transfer();
         // The test platform serves no destination that policy denies.
         if egress == SocketEgressVerdict::ServedOnly {
             return Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+        }
+        if let Some(error) = self.state.next_send_failure.lock().unwrap().take() {
+            return Ok(SocketOutcome::Failed(error));
         }
         self.state.send_calls.fetch_add(1, Ordering::Relaxed);
         self.state
@@ -1242,6 +1264,7 @@ impl PlatformSocket for TestPlatformSocket {
         self.state
             .receive_from_calls
             .fetch_add(1, Ordering::Relaxed);
+        self.state.block_transfer();
         if let Some((copied, received)) = self.state.next_datagram_receive.lock().unwrap().take() {
             output.copy_from_slice_at(0, &copied)?;
             return received;
@@ -5701,6 +5724,17 @@ fn check_pending_errors_and_readiness(broker: &TestBroker, provider: &TestSocket
         Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
     );
     set_error(&process, datagram, SocketError::ConnectionRefused).unwrap();
+    // An invalid destination fails a send before a pending error, which stays
+    // pending.
+    for destination in [
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        SocketAddrV4::new(Ipv4Addr::BROADCAST, 53),
+    ] {
+        assert_eq!(
+            send_to(&process, datagram, &[1], SendFlags::NONE, Some(destination)),
+            Ok(SocketOutcome::Failed(SocketError::InvalidArgument))
+        );
+    }
     assert_eq!(
         send_to(&process, datagram, &[1], SendFlags::NONE, None),
         Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
@@ -5714,11 +5748,92 @@ fn check_pending_errors_and_readiness(broker: &TestBroker, provider: &TestSocket
         Ok(SocketOutcome::Completed(1))
     );
     process.close_object_reference(datagram).unwrap();
+
+    // So does a missing destination on an unconnected socket, or one that a
+    // socket bound to loopback cannot reach.
+    let unconnected_datagram = new_socket(create_udp_request());
+    set_error(
+        &process,
+        unconnected_datagram,
+        SocketError::ConnectionRefused,
+    )
+    .unwrap();
+    let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40001);
+    assert_eq!(
+        bind(&process, unconnected_datagram, loopback),
+        Ok(SocketOutcome::Completed(loopback))
+    );
+    assert_eq!(
+        send_to(&process, unconnected_datagram, &[1], SendFlags::NONE, None),
+        Ok(SocketOutcome::Failed(
+            SocketError::DestinationAddressRequired
+        ))
+    );
+    assert_eq!(
+        send_to(
+            &process,
+            unconnected_datagram,
+            &[1],
+            SendFlags::NONE,
+            Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 53)),
+        ),
+        Ok(SocketOutcome::Failed(SocketError::InvalidArgument))
+    );
+    assert_eq!(
+        take_error(&process, unconnected_datagram),
+        Ok(Some(SocketError::ConnectionRefused))
+    );
+    process
+        .close_object_reference(unconnected_datagram)
+        .unwrap();
+
+    // A send on a socket shut down for writing reports the transport's error
+    // before the shutdown.
+    let shut_down_datagram = new_socket(create_udp_request());
+    assert_eq!(
+        connect(&process, shut_down_datagram, loopback_address()),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+    );
+    assert_eq!(
+        shutdown(&process, shut_down_datagram, ShutdownMode::Write),
+        Ok(SocketOutcome::Completed(()))
+    );
+    provider.return_next_status(
+        SocketConnectionStatus::Connected,
+        Some(SocketError::ConnectionRefused),
+    );
+    for expected in [SocketError::ConnectionRefused, SocketError::Shutdown] {
+        assert_eq!(
+            send_to(&process, shut_down_datagram, &[1], SendFlags::NONE, None),
+            Ok(SocketOutcome::Failed(expected))
+        );
+    }
+    process.close_object_reference(shut_down_datagram).unwrap();
+
+    // So does a send that the transport finds shut down, as after a
+    // concurrent shutdown.
+    let racing_datagram = new_socket(create_udp_request());
+    assert_eq!(
+        connect(&process, racing_datagram, loopback_address()),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+    );
+    provider.return_next_status(
+        SocketConnectionStatus::Connected,
+        Some(SocketError::ConnectionRefused),
+    );
+    provider.fail_next_send(SocketError::Shutdown);
+    assert_eq!(
+        send_to(&process, racing_datagram, &[1], SendFlags::NONE, None),
+        Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
+    );
+    process.close_object_reference(racing_datagram).unwrap();
     assert!(provider.state.status_responses.lock().unwrap().is_empty());
 }
 
 /// An error taken from the transport by one query is queued before another
-/// query looks for one.
+/// query looks for one, including a datagram transfer's check of the queue.
+/// And no query takes the transport's error while a datagram transfer is
+/// between its check of the queue and its completion.
 fn check_error_queries_wait_for_one_in_flight(broker: &TestBroker, provider: &TestSocketProvider) {
     let process = Arc::new(
         broker
@@ -5754,6 +5869,68 @@ fn check_error_queries_wait_for_one_in_flight(broker: &TestBroker, provider: &Te
     assert!(query.join().unwrap().is_ok());
     assert_eq!(take.join().unwrap(), Ok(Some(SocketError::ConnectionReset)));
     process.close_object_reference(stream).unwrap();
+    assert!(provider.state.status_responses.lock().unwrap().is_empty());
+
+    let datagram = create(
+        &process,
+        create_udp_request(),
+        Arc::new(TestReadinessSink::default()),
+    )
+    .unwrap();
+    assert_eq!(
+        connect(&process, datagram, loopback_address()),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected))
+    );
+    provider.return_next_status(
+        SocketConnectionStatus::Connected,
+        Some(SocketError::ConnectionRefused),
+    );
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *provider.state.status_block.lock().unwrap() = Some((started_tx, release_rx));
+    let query_session = Arc::clone(&process);
+    let query = std::thread::spawn(move || get_name(&query_session, datagram, false));
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let send_session = Arc::clone(&process);
+    let send =
+        std::thread::spawn(move || send_to(&send_session, datagram, &[1], SendFlags::NONE, None));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!send.is_finished());
+    release_tx.send(()).unwrap();
+    assert!(query.join().unwrap().is_ok());
+    assert_eq!(
+        send.join().unwrap(),
+        Ok(SocketOutcome::Failed(SocketError::ConnectionRefused))
+    );
+
+    // A query that would take the transport's error waits for a datagram
+    // transfer that found the queue empty, which the transport may fail with
+    // that error.
+    for receive in [false, true] {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *provider.state.transfer_block.lock().unwrap() = Some((started_tx, release_rx));
+        let transfer_session = Arc::clone(&process);
+        let transfer = std::thread::spawn(move || {
+            if receive {
+                receive_data_from(&transfer_session, datagram, 2, ReceiveFromFlags::NONE)
+                    .map(|outcome| matches!(outcome, SocketOutcome::Completed(_)))
+            } else {
+                send_to(&transfer_session, datagram, &[1], SendFlags::NONE, None)
+                    .map(|outcome| outcome == SocketOutcome::Completed(1))
+            }
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let query_session = Arc::clone(&process);
+        let query = std::thread::spawn(move || get_name(&query_session, datagram, false));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!query.is_finished());
+        release_tx.send(()).unwrap();
+        assert_eq!(transfer.join().unwrap(), Ok(true));
+        assert!(query.join().unwrap().is_ok());
+    }
+    process.close_object_reference(datagram).unwrap();
     assert!(provider.state.status_responses.lock().unwrap().is_empty());
 }
 
