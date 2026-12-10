@@ -1357,7 +1357,6 @@ fn root_relative_symlink_targets_name_guest_paths() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir(&root).unwrap();
-    // Creating symlinks requires a privilege or developer mode.
     if symlink_file(r"\litebox_missing\target", root.join("rooted")).is_err()
         || symlink_file(r"Z:\litebox_missing\target", root.join("drive")).is_err()
     {

@@ -10,9 +10,7 @@
 //! reported as an equivalent relative target so it stays correct wherever the backend is mounted.
 //! An indirect absolute target, such as a tool alternative, is reported as the first target below
 //! the root that its host link chain reaches. Any other absolute target is reported as a guest
-//! path, as with a Linux bind mount: the resolver confines it to the guest namespace rather than
-//! reaching the host file. Windows root-relative targets map to the guest root, while targets
-//! naming a drive or volume are rejected.
+//! path, as with a Linux bind mount.
 //!
 //! External host namespace changes may occur between broker operations, but must not race
 //! an operation's checks and subsequent filesystem access. Windows pins directory path
@@ -292,9 +290,6 @@ fn guest_path(target: &Path) -> Option<String> {
 
 /// The name below `root` that the absolute host link target `target` first reaches. Host links
 /// outside the root are followed one hop at a time, so links inside it are left to the resolver.
-/// This keeps host indirections such as tool alternatives working when the guest does not mount
-/// their intermediate directories, at the cost of reporting a target that depends on that host
-/// state rather than the link's literal target.
 fn first_target_under_root(root: &Path, target: &Path) -> Option<PathBuf> {
     // Like Linux's MAXSYMLINKS.
     const MAX_HOPS: usize = 40;
