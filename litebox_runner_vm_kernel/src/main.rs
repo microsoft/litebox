@@ -4,8 +4,9 @@
 //! Guest kernel of a QEMU or Cloud Hypervisor VM, hosting ring-3 runner
 //! processes, chosen by the payload:
 //! - With [`init::RUNNER`]: [`init`], e.g., the guest service.
-//! - Otherwise, with the `optee` feature: OP-TEE TAs, one per TA instance
-//!   (`service::optee`), driven by a test client (`client::script`).
+//! - Otherwise, with the `optee` feature: OP-TEE TAs, one per TA instance,
+//!   as VTL1 serves them, OP-TEE's SMCs (`service::optee`), which a test
+//!   client (`client::script`) makes as the normal world's driver would.
 //!
 //! The VM exits ([`power::exit`]) with success if init exits with 0 or the
 //! OP-TEE tests pass. Runner processes' standard streams are the VM's console
@@ -16,7 +17,7 @@
 //! read-only, where the payload's `binds` puts them ([`init::BINDS`]).
 //!
 //! Every CPU runs the processes ([`litebox_shim_vm_kernel::sched`],
-//! [`cpu_main`]).
+//! [`cpu_main`]), but TAs, which run only in their calls (cooperatively).
 
 #![cfg(target_arch = "x86_64")]
 #![no_std]
