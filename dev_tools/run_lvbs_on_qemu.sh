@@ -27,8 +27,8 @@
 # Environment:
 #   QEMU          QEMU binary/command (default: qemu-system-x86_64)
 #   TIMEOUT       per-run timeout in seconds (default: 120)
-#   BIG_PAGES     1: VTL0 maps VTL1's first 16 MiB with 2 MiB pages
 #   FULL_XCR0     1: VTL0's XCR0 has every component the CPU supports
+#   QEMU_FLAGS    extra QEMU arguments, e.g. "-d cpu_reset -D /tmp/qemu.log"
 #   LOG_LINES     log lines to print for a failing run (default: 40)
 
 set -euo pipefail
@@ -65,7 +65,6 @@ echo "[*] building litebox_runner_lvbs ($profile, qemu-test)"
 [[ -x $RUNNER ]] || { echo "error: the build did not produce $RUNNER" >&2; exit 2; }
 
 defsyms=()
-[[ ${BIG_PAGES:-0} != 1 ]] || defsyms+=(--defsym BIG_PAGES=1)
 [[ ${FULL_XCR0:-0} != 1 ]] || defsyms+=(--defsym FULL_XCR0=1)
 as --32 "${defsyms[@]}" "$SCRIPT_DIR/lvbs_fake_vtl0/fake_vtl0.S" -o "$WORK/fake_vtl0.o"
 ld -m elf_i386 -Ttext 0x100000 -o "$WORK/fake_vtl0.elf" "$WORK/fake_vtl0.o"
@@ -95,11 +94,12 @@ for ta in "${tas[@]}"; do
     fi
     tar --format=ustar -cf "$WORK/$ta.tar" -C "$WORK/$ta" "${files[@]}"
     log="$WORK/$ta.log"
+    # shellcheck disable=SC2086 # QEMU_FLAGS: words, as arguments.
     timeout "$TIMEOUT" "$QEMU" -machine q35 -accel kvm \
         -cpu host,+invtsc,hv-relaxed,hv-vpindex,hv-time,hv-frequencies,hv-vapic,hv-tlbflush,hv-tlbflush-ext \
         -m 2G -smp 1 -kernel "$WORK/fake_vtl0.elf" -initrd "$RUNNER,$WORK/$ta.tar" \
         -serial "file:$log" -display none -no-reboot \
-        -device isa-debug-exit,iobase=0xf4,iosize=0x04 >"$WORK/$ta.qemu" 2>&1 || true
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 ${QEMU_FLAGS:-} >"$WORK/$ta.qemu" 2>&1 || true
     if grep -qF '[litebox] ALL TESTS PASSED' "$log" && grep -qF "$EXIT_SUCCESS" "$log"; then
         echo "PASS  $ta"
         npassed=$((npassed + 1))
