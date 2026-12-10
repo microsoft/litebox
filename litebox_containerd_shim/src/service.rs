@@ -35,6 +35,7 @@ use containerd_shim::protos::ttrpc::{Code, context};
 use containerd_shim::protos::types::task::ProcessInfo;
 use containerd_shim::publisher::RemotePublisher;
 use containerd_shim::{Config, ExitSignal, Flags, StartOpts, Task, TtrpcContext, TtrpcResult};
+use litebox_broker_core::socket::SocketAddressing;
 use litebox_guest_service_protocol::guest_service::{
     CreateContainerRequest, ExecProcessRequest as GuestExecRequest, Process as GuestProcess,
     ReleaseProcessRequest, RemoveContainerRequest, SignalProcessRequest, StartContainerRequest,
@@ -49,7 +50,7 @@ use crate::hooks::Hooks;
 use crate::rootfs::RootFs;
 #[cfg(unix)]
 use crate::sandbox::RootMount;
-use crate::sandbox::{Broker, Images, StateDir, remove_leftovers};
+use crate::sandbox::{Broker, BrokerNetwork, Images, StateDir, remove_leftovers};
 use crate::spec::Bind;
 use crate::stdio::{GuestId, Host, Logger, Pumps};
 use crate::{Result, error, internal, invalid, spec, unsupported};
@@ -436,6 +437,8 @@ struct Sandbox {
     images: Option<Arc<Images>>,
     /// Its spec's, which its application containers share.
     network: spec::Network,
+    /// Its broker's, which its application containers share.
+    addressing: SocketAddressing,
 }
 
 struct Container {
@@ -494,12 +497,13 @@ fn container<'a>(state: &'a mut State, id: &str) -> Result<&'a mut Container> {
 
 /// The root file system of `request`'s container, from its root mounts or `plan`'s root, with
 /// `plan`'s process updated to it; and what `write` makes of it while the mounts last. Its DNS is
-/// `network`'s, else `plan`'s network's.
+/// `network`'s, else `plan`'s network's; `addressing` is its broker's.
 fn build_root<T>(
     request: &CreateTaskRequest,
     plan: &mut spec::Plan,
     guest_service: &Path,
     network: Option<&spec::Network>,
+    addressing: SocketAddressing,
     write: impl FnOnce(&RootFs) -> Result<T>,
 ) -> Result<(RootFs, T)> {
     let bundle = Path::new(&request.bundle);
@@ -520,6 +524,7 @@ fn build_root<T>(
         &plan.binds,
         &plan.process.cwd,
         network.unwrap_or(&plan.network),
+        addressing,
     )?;
     // The working directory as runc resolves it in the image.
     plan.process.cwd.clone_from(&fs.cwd);
@@ -536,6 +541,7 @@ struct Pod {
     broker: Arc<Broker>,
     client: Arc<GuestServiceClient>,
     network: spec::Network,
+    addressing: SocketAddressing,
 }
 
 /// A created container's, for its [`Container`].
@@ -666,6 +672,7 @@ impl Inner {
                 broker: Arc::clone(&sandbox.broker),
                 client: Arc::clone(&sandbox.client),
                 network: sandbox.network.clone(),
+                addressing: sandbox.addressing,
             })
         });
         let Created {
@@ -745,7 +752,9 @@ impl Inner {
         host: Host,
     ) -> Result<Created> {
         // Before the root archive, which can take long.
-        Broker::check(self.backend, &plan)?;
+        let broker_network = BrokerNetwork::open(self.backend, &plan.network)?;
+        Broker::check(self.backend, &plan, &broker_network)?;
+        let addressing = broker_network.addressing();
         let guest_service = crate::sandbox::guest_service();
         if !guest_service.is_file() {
             return Err(precondition(&format!(
@@ -761,9 +770,10 @@ impl Inner {
         let built = (|| {
             // The guest service makes it the container's root.
             let root = container_root(&request.id);
-            let (fs, archive) = build_root(request, &mut plan, &guest_service, None, |fs| {
-                fs.write_archive(&state_dir.archive(), &root)
-            })?;
+            let (fs, archive) =
+                build_root(request, &mut plan, &guest_service, None, addressing, |fs| {
+                    fs.write_archive(&state_dir.archive(), &root)
+                })?;
             let mut binds: Vec<Bind> = (fs.binds.iter())
                 .map(|bind| Bind {
                     destination: format!("{root}{}", bind.destination),
@@ -780,7 +790,15 @@ impl Inner {
             }
             let inner = Arc::clone(self);
             let exited = move || inner.broker_exited();
-            let broker = Broker::spawn(self.backend, &state_dir, archive, &binds, &plan, exited)?;
+            let broker = Broker::spawn(
+                self.backend,
+                &state_dir,
+                archive,
+                &binds,
+                &plan,
+                broker_network,
+                exited,
+            )?;
             Ok::<_, crate::ttrpc::Error>((fs, images, broker))
         })();
         let (fs, images, broker) = built.inspect_err(|_| state_dir.remove())?;
@@ -821,6 +839,7 @@ impl Inner {
             client: Arc::clone(&client),
             images: images.map(Arc::new),
             network,
+            addressing,
         });
         Ok(Created {
             host,
@@ -846,6 +865,7 @@ impl Inner {
             broker,
             client,
             network,
+            addressing,
         }: Pod,
     ) -> Result<Created> {
         // Before any mount or hook, which the `delete` action cleans up after a dead daemon.
@@ -853,8 +873,7 @@ impl Inner {
         state_dir.create(self.backend)?;
         let name = format!("{}.tar", request.id);
         let guest_service = crate::sandbox::guest_service();
-        // On the sandbox's network.
-        let built = build_root(request, &mut plan, &guest_service, Some(&network), |fs| {
+        let write = |fs: &RootFs| {
             // TODO: move them in once the broker can move a mount below a root.
             if let Some(bind) = fs.binds.first() {
                 return Err(unsupported(format!(
@@ -866,7 +885,16 @@ impl Inner {
             let file = (images.create(&name))
                 .map_err(|error| internal(format!("cannot create the image {name}: {error}")))?;
             fs.write_image(file, &name)
-        });
+        };
+        // On the sandbox's network.
+        let built = build_root(
+            request,
+            &mut plan,
+            &guest_service,
+            Some(&network),
+            addressing,
+            write,
+        );
         let created = built.and_then(|(fs, _)| {
             let hooks = Hooks::new(spec, &request.id, &request.bundle, broker.pid());
             let created = hooks.create().and_then(|()| {

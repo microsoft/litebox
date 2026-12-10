@@ -22,6 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use litebox_broker_core::socket::SocketAddressing;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 use self::guardian::{GUARDIAN_MODE, LIFELINE_FD, VM_GUARDIAN_MODE};
@@ -32,7 +33,7 @@ use super::{
 };
 use crate::rootfs::{Dns, DnsSource};
 use crate::spec::{Bind, Network, Plan};
-use crate::{Result, internal};
+use crate::{Result, internal, invalid};
 
 /// The installed name of LiteBox's Linux runner, which the broker runs once per guest process.
 const RUNNER: &str = "litebox_runner_linux_userland";
@@ -110,12 +111,60 @@ fn choose(
 }
 
 /// Whether `namespace` is the daemon's own network namespace.
-fn is_daemons(namespace: &File) -> bool {
+fn is_daemons(namespace: &File) -> io::Result<bool> {
     let id = |stat: rustix::fs::Stat| (stat.st_dev, stat.st_ino);
-    let daemons = rustix::fs::stat("/proc/self/ns/net").map(id);
-    rustix::fs::fstat(namespace)
-        .map(id)
-        .is_ok_and(|id| daemons == Ok(id))
+    let daemons = rustix::fs::stat("/proc/self/ns/net")?;
+    Ok(id(rustix::fs::fstat(namespace)?) == id(daemons))
+}
+
+/// The broker's network namespace, opened once for a Create, so that what Create decides from it
+/// holds for the broker.
+pub struct BrokerNetwork {
+    /// The namespace that the broker joins, if the spec names one.
+    joined: Option<File>,
+    /// Whether it is the container's own: a new one, or a joined one other than the daemon's.
+    /// Joined by path, the daemon's is still the daemon's, whose sysctls runc refuses.
+    own: bool,
+    addressing: SocketAddressing,
+}
+
+impl BrokerNetwork {
+    /// Opens the namespace of `network` for the broker of `backend`.
+    pub fn open(backend: Backend, network: &Network) -> Result<Self> {
+        let joined = match network {
+            Network::Join(path) => Some(open_network_namespace(path).map_err(|error| {
+                crate::error(
+                    crate::ttrpc::Code::FAILED_PRECONDITION,
+                    format!(
+                        "cannot open the network namespace {}: {error}",
+                        path.display()
+                    ),
+                )
+            })?),
+            Network::Daemon | Network::New => None,
+        };
+        let own = match &joined {
+            Some(joined) => !is_daemons(joined).map_err(|error| {
+                internal(format!("cannot identify the network namespace: {error}"))
+            })?,
+            None => *network == Network::New,
+        };
+        let addressing = match backend {
+            Backend::Userland if own => SocketAddressing::Host,
+            Backend::Userland | Backend::Vm(_) => SocketAddressing::Isolated,
+        };
+        Ok(Self {
+            joined,
+            own,
+            addressing,
+        })
+    }
+
+    /// How the broker addresses guest sockets: as the namespace's own for the userland backend in
+    /// a namespace of the container's own, else in a private network.
+    pub fn addressing(&self) -> SocketAddressing {
+        self.addressing
+    }
 }
 
 /// Runs a guardian or the mount mode, and exits, if this executable's `args` ask for it.
@@ -241,12 +290,27 @@ fn grant_read(state: &StateDir, file: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens `path` for reading without blocking, close-on-exec as std opens every file.
-fn open_nonblocking(path: &Path) -> io::Result<File> {
-    File::options()
+/// Opens the network namespace at `path`, close-on-exec as std opens every file. It refuses any
+/// other file, even one that `setns` takes: a process's pidfd would join that process's current
+/// namespace, which may be the daemon's.
+fn open_network_namespace(path: &Path) -> io::Result<File> {
+    // Never blocking (on a FIFO, say).
+    let file = File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+        .open(path)?;
+    // SAFETY: `NS_GET_NSTYPE` takes no argument; on a file other than a namespace, it fails.
+    let kind = unsafe { libc::ioctl(file.as_raw_fd(), libc::NS_GET_NSTYPE) };
+    let error = io::Error::last_os_error();
+    match kind {
+        libc::CLONE_NEWNET => Ok(file),
+        // Another error, `EPERM` from a seccomp policy say, is not the file's.
+        -1 if error.raw_os_error() != Some(libc::ENOTTY) => Err(error),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a network namespace",
+        )),
+    }
 }
 
 /// Moves the calling process into a new network namespace and brings its loopback up, as runc does.
@@ -316,43 +380,40 @@ impl DnsSource for Network {
 }
 
 impl Broker {
-    /// Fails if the broker of `backend` cannot run `plan`.
-    pub fn check(backend: Backend, plan: &Plan) -> Result<()> {
+    /// Fails if the broker of `backend` cannot run `plan` in `network`.
+    pub fn check(backend: Backend, plan: &Plan, network: &BrokerNetwork) -> Result<()> {
         match backend {
+            Backend::Userland
+                if !plan.publish.is_empty() && network.addressing() == SocketAddressing::Host =>
+            {
+                Err(invalid(
+                    "the publish annotations (io.litebox.publish.*) are refused in a network \
+                     namespace of the container's own, where guest sockets bind its ports directly",
+                ))
+            }
             Backend::Userland => Ok(()),
             Backend::Vm(vmm) => vm::check(vmm, plan),
         }
     }
 
-    /// Spawns the broker of `backend` serving `state`'s `archive` and the directory `binds`, as
-    /// `plan` says; calls `exited` once it exited, after [`Broker::wait`] reports it.
+    /// Spawns the broker of `backend` serving `state`'s `archive` and the directory `binds` in
+    /// `opened`, as `plan` says; calls `exited` once it exited, after [`Broker::wait`] reports it.
     pub fn spawn(
         backend: Backend,
         state: &StateDir,
         archive: File,
         binds: &[Bind],
         plan: &Plan,
+        opened: BrokerNetwork,
         exited: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
         let failed = |error: io::Error| internal(format!("cannot start the broker: {error}"));
         let network = &plan.network;
-        let joined = match network {
-            // Never blocking (on a FIFO, say): `setns` checks that it is a network namespace.
-            Network::Join(path) => Some(open_nonblocking(path).map_err(|error| {
-                crate::error(
-                    crate::ttrpc::Code::FAILED_PRECONDITION,
-                    format!(
-                        "cannot open the network namespace {}: {error}",
-                        path.display()
-                    ),
-                )
-            })?),
-            Network::Daemon | Network::New => None,
-        };
-        // Joined by path, the daemon's own is still the daemon's, whose sysctls runc refuses.
-        let own = joined
-            .as_ref()
-            .map_or(*network == Network::New, |joined| !is_daemons(joined));
+        let BrokerNetwork {
+            joined,
+            own,
+            addressing,
+        } = opened;
         // The child's own link to the daemon's executable, which it can follow after `setresuid`.
         let mut command = Command::new("/proc/self/exe");
         match backend {
@@ -380,10 +441,10 @@ impl Broker {
                 if let Deprivileged::Runners(uid, gid) = state.deprivileged {
                     command.arg("--runner-user").arg(format!("{uid}:{gid}"));
                 }
-                if own {
-                    // The namespace's port mappings (Docker's, CNI's) then reach the guest's
-                    // servers. Only those the broker can bind: see the crate's documentation.
-                    command.arg("--publish-listener-ip").arg("0.0.0.0");
+                if addressing == SocketAddressing::Host {
+                    // Guest sockets are the namespace's, at the addresses and ports the guests
+                    // bind, so its port mappings (Docker's, CNI's) reach guest servers.
+                    command.args(["--network", "host"]);
                 }
                 // The broker opens the archive by path.
                 grant_read(state, &archive).map_err(failed)?;

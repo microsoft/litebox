@@ -24,26 +24,26 @@ use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
 use litebox_guest_service_protocol::{ContainerId, GUEST_SERVICE_PORT};
 
 #[cfg(target_os = "linux")]
+pub(crate) use self::linux::{BrokerNetwork, Images, remove_leftovers, run_private_mode};
+#[cfg(target_os = "linux")]
 use self::linux::{
     Deprivileged, Tree, deprivileged, grant_access, mount_rootfs, open_images, socket_dir,
     socket_root, temp_dir, unmount_rootfs,
 };
-#[cfg(target_os = "linux")]
-pub(crate) use self::linux::{Images, remove_leftovers, run_private_mode};
 #[cfg(unix)]
 use self::unix::{
     Lock, client, connect_bridge, create_dir, create_traversable, default_state_root, lock,
     private_root, wait_lock,
 };
 #[cfg(windows)]
+pub(crate) use self::windows::{
+    BrokerNetwork, Images, init_log, layer_folders, remove_leftovers, run_private_mode,
+};
+#[cfg(windows)]
 use self::windows::{
     Deprivileged, Lock, Tree, client, connect_bridge, create_dir, create_traversable,
     default_state_root, deprivileged, grant_access, lock, open_images, private_root, socket_dir,
     socket_root, temp_dir,
-};
-#[cfg(windows)]
-pub(crate) use self::windows::{
-    Images, init_log, layer_folders, remove_leftovers, run_private_mode,
 };
 use crate::rootfs::{GUEST_ID, GUEST_SERVICE_PATH};
 use crate::spec::{Bind, Plan};

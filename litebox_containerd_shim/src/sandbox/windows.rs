@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 
+use litebox_broker_core::socket::SocketAddressing;
 use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::{ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -439,8 +440,27 @@ impl DnsSource for Network {
     }
 }
 
+/// The broker's network. Windows has no host-addressed guest sockets yet: guests have a private
+/// network.
+pub struct BrokerNetwork;
+
+impl BrokerNetwork {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the platforms' contract: Linux's opens a namespace, which can fail"
+    )]
+    pub fn open(_: Backend, _: &Network) -> Result<Self> {
+        Ok(Self)
+    }
+
+    #[expect(clippy::unused_self, reason = "the platforms' contract")]
+    pub fn addressing(&self) -> SocketAddressing {
+        SocketAddressing::Isolated
+    }
+}
+
 impl Broker {
-    pub fn check(_: Backend, plan: &Plan) -> Result<()> {
+    pub fn check(_: Backend, plan: &Plan, _: &BrokerNetwork) -> Result<()> {
         let networked = !(plan.publish.is_empty()
             && plan.egress.tcp.is_empty()
             && plan.egress.udp.is_empty()
@@ -472,6 +492,7 @@ impl Broker {
         archive: File,
         binds: &[Bind],
         plan: &Plan,
+        _: BrokerNetwork,
         exited: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
         let failed = |error: io::Error| internal(format!("cannot start the broker: {error}"));

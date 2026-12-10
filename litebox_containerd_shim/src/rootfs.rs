@@ -16,7 +16,7 @@ use std::net::{IpAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use litebox_broker_core::socket::{
-    GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS, normalize_socket_destination,
+    GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS, SocketAddressing,
 };
 use tar_core::EntryType;
 use tar_core::builder::{EntryBuilder, ExtensionMode, HeaderBuilder};
@@ -342,13 +342,15 @@ impl Read for Slice<'_> {
 
 impl RootFs {
     /// `cwd` is created as runc creates it. `dns` gives the guest's `/etc/resolv.conf` unless a
-    /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]).
+    /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]); `addressing`, the
+    /// broker's, says which nameservers of a bound one guests reach (see [`rewrite_resolv_conf`]).
     pub fn build(
         image: &Path,
         guest_service: &Path,
         binds: &[Bind],
         cwd: &str,
         dns: &impl DnsSource,
+        addressing: SocketAddressing,
     ) -> Result<Self> {
         let mut nodes = BTreeMap::new();
         let (image, root) = open_image(image, &mut nodes)?;
@@ -363,7 +365,7 @@ impl RootFs {
         };
         let mut bound = Vec::with_capacity(binds.len());
         for bind in binds {
-            bound.push(fs.bind(bind)?);
+            bound.push(fs.bind(bind, addressing)?);
         }
         fs.set_resolv_conf(&bound, dns)?;
         fs.cwd = fs.resolve(cwd, true)?;
@@ -495,7 +497,7 @@ impl RootFs {
     /// replaces it instead,
     /// deliberately: the image does not choose where a host file lands, and reading the old path
     /// still gives the bound content. Returns where it lands, relative to `/`.
-    fn bind(&mut self, bind: &Bind) -> Result<String> {
+    fn bind(&mut self, bind: &Bind, addressing: SocketAddressing) -> Result<String> {
         let at = &bind.destination;
         let metadata = host::metadata(&bind.source).map_err(|error| {
             invalid(format!(
@@ -568,7 +570,7 @@ impl RootFs {
                     })?;
                 let fallback =
                     || std::fs::read("/run/systemd/resolve/resolv.conf").unwrap_or_default();
-                Source::Data(rewrite_resolv_conf(&content, fallback))
+                Source::Data(rewrite_resolv_conf(&content, addressing, fallback))
             } else {
                 Source::Host(bind.source.clone())
             };
@@ -802,18 +804,8 @@ pub trait DnsSource {
 impl Dns {
     /// The guest's `/etc/resolv.conf`, with the servers it can reach; `None` if there are none.
     fn resolv_conf(&self) -> Option<Vec<u8>> {
-        // The broker answers at these itself, so a network's nameserver there is unreachable.
-        let shadowed = [HOST_GATEWAY_IPV4_ADDRESS, GUEST_IPV4_ADDRESS].map(IpAddr::V4);
-        // The broker refuses reserved, multicast and broadcast destinations, whatever the egress
-        // policy.
-        let routable = |server: IpAddr| match server {
-            IpAddr::V4(ip) => normalize_socket_destination(SocketAddrV4::new(ip, 53)).is_ok(),
-            IpAddr::V6(_) => false,
-        };
         let servers: Vec<&IpAddr> = (self.servers.iter())
-            .filter(|server| {
-                reachable(**server) && !shadowed.contains(server) && routable(**server)
-            })
+            .filter(|server| reachable(**server, SocketAddressing::Isolated, true))
             .collect();
         if servers.is_empty() {
             return None;
@@ -831,28 +823,51 @@ impl Dns {
     }
 }
 
-/// Neither loopback nor unspecified, which would be the broker's own, nor IPv6, which guests cannot
-/// reach yet.
-fn reachable(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_unspecified(),
-        IpAddr::V6(_) => false,
+/// Whether guests reach the nameserver `ip`, from a list written for the broker's own network
+/// namespace if `local`, or for another one (such as the daemon's fallback) if not. It must be
+/// IPv4 (guests have no IPv6 yet) and a destination the broker of `addressing` accepts whatever the
+/// egress policy. Loopback and unspecified addresses qualify only for host-addressed guests reading
+/// a `local` list: a private network's loopback is the broker's own, and another namespace's
+/// loopback is not the broker's. Nor does a private network's gateway or guest address (10.0.2.1,
+/// 10.0.2.15) qualify: guests reach the namespace's loopback and themselves there, not the
+/// namespace's hosts at those addresses.
+fn reachable(ip: IpAddr, addressing: SocketAddressing, local: bool) -> bool {
+    let IpAddr::V4(ip) = ip else {
+        return false;
+    };
+    if addressing == SocketAddressing::Isolated
+        && [HOST_GATEWAY_IPV4_ADDRESS, GUEST_IPV4_ADDRESS].contains(&ip)
+    {
+        return false;
     }
+    let loopback_reaches = local && addressing == SocketAddressing::Host;
+    (addressing.normalize_destination(SocketAddrV4::new(ip, 53)))
+        .is_ok_and(|destination| loopback_reaches || !destination.ip().is_loopback())
 }
 
-/// The guest's copy of a bound `resolv.conf`: with only the [`reachable`] nameservers, those of
-/// `fallback` (systemd-resolved's list) if none is left, and [`IPV4_ONLY`].
-fn rewrite_resolv_conf(content: &[u8], fallback: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+/// The guest's copy of a bound `resolv.conf`: with only the nameservers that guests reach with the
+/// broker's `addressing` (see [`reachable`]), those of `fallback` (systemd-resolved's list, for
+/// the daemon's namespace) if none is left, and [`IPV4_ONLY`].
+fn rewrite_resolv_conf(
+    content: &[u8],
+    addressing: SocketAddressing,
+    fallback: impl FnOnce() -> Vec<u8>,
+) -> Vec<u8> {
     let nameserver = |line: &str| -> Option<IpAddr> {
         let mut words = line.split_whitespace();
         (words.next()? == "nameserver").then_some(())?;
-        words.next()?.split('%').next()?.parse().ok()
+        let address = words.next()?;
+        // Resolvers take a scope on an IPv6 address only, and ignore an IPv4 one with a scope.
+        match address.split_once('%') {
+            Some((address, _scope)) => address.parse().ok().map(IpAddr::V6),
+            None => address.parse().ok(),
+        }
     };
     let mut rewritten = String::new();
     let mut kept = 0;
     for line in String::from_utf8_lossy(content).lines() {
         match nameserver(line) {
-            Some(ip) if !reachable(ip) => continue,
+            Some(ip) if !reachable(ip, addressing, true) => continue,
             // glibc and musl read only the lines that start with the keyword, and musl only those
             // that its 256-byte buffer holds whole.
             Some(_) if line.starts_with("nameserver") && line.len() < 255 => kept += 1,
@@ -863,7 +878,7 @@ fn rewrite_resolv_conf(content: &[u8], fallback: impl FnOnce() -> Vec<u8>) -> Ve
     }
     if kept == 0 {
         for line in String::from_utf8_lossy(&fallback()).lines() {
-            if nameserver(line).is_some_and(reachable) {
+            if nameserver(line).is_some_and(|ip| reachable(ip, addressing, false)) {
                 rewritten.push_str(line.trim());
                 rewritten.push('\n');
             }
@@ -959,7 +974,15 @@ mod tests {
         std::fs::write(&image, archive(&image_entries)).unwrap();
         let guest = dir.path().join("guest");
         std::fs::write(&guest, "guest").unwrap();
-        let fs = RootFs::build(&image, &guest, &[], "/bin/work", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[],
+            "/bin/work",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         assert_eq!(fs.cwd, "/usr/bin/work");
         assert_eq!(home(&fs.passwd, 0), "/root");
         let output = dir.path().join("rootfs.tar");
@@ -1010,7 +1033,15 @@ mod tests {
         std::fs::write(&image, archive(&image_entries)).unwrap();
         let guest = dir.path().join("guest");
         std::fs::write(&guest, "guest").unwrap();
-        let fs = RootFs::build(&image, &guest, &[], "/", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         let output = dir.path().join("rootfs.tar");
         let root = format!("/run/containers/{}/rootfs", "i".repeat(64));
         fs.write_archive(&output, &root).unwrap();
@@ -1056,7 +1087,15 @@ mod tests {
         std::fs::write(&image, data).unwrap();
         let guest = dir.path().join("guest");
         std::fs::write(&guest, "guest").unwrap();
-        let fs = RootFs::build(&image, &guest, &[], "/", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         let output = dir.path().join("rootfs.tar");
         fs.write_archive(&output, "/run/c/rootfs").unwrap();
         let written = entries(&std::fs::read(&output).unwrap());
@@ -1074,11 +1113,26 @@ mod tests {
         let data = archive(&[entry("file", EntryType::Regular, 0o644, &[1; 1000])]);
         // Without its end-of-archive marker, it is whole.
         std::fs::write(&image, &data[..512 + 1024]).unwrap();
-        RootFs::build(&image, &guest, &[], "/", &Network::Daemon).unwrap();
+        RootFs::build(
+            &image,
+            &guest,
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         // Without some of its content, or of its header, it is not.
         for length in [512 + 100, 300] {
             std::fs::write(&image, &data[..length]).unwrap();
-            let built = RootFs::build(&image, &guest, &[], "/", &Network::Daemon);
+            let built = RootFs::build(
+                &image,
+                &guest,
+                &[],
+                "/",
+                &Network::Daemon,
+                SocketAddressing::Isolated,
+            );
             assert_eq!(code(built), crate::ttrpc::Code::INTERNAL, "{length}");
         }
     }
@@ -1098,7 +1152,15 @@ mod tests {
         };
         let guest = dir.path().join("guest");
         File::create(&guest).unwrap();
-        let fs = RootFs::build(&image, &guest, &[bind], "/", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[bind],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         std::fs::remove_file(&source).unwrap();
         let Err(crate::ttrpc::Error::RpcStatus(status)) =
             fs.write_archive(&dir.path().join("rootfs.tar"), "/run/c/rootfs")
@@ -1122,7 +1184,14 @@ mod tests {
                 destination: at.to_owned(),
                 read_only: true,
             };
-            let built = RootFs::build(&image, &file, &[bind], "/", &Network::Daemon);
+            let built = RootFs::build(
+                &image,
+                &file,
+                &[bind],
+                "/",
+                &Network::Daemon,
+                SocketAddressing::Isolated,
+            );
             assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED, "{at}");
         }
     }
@@ -1146,7 +1215,15 @@ mod tests {
             read_only: true,
         };
         // The symlink is left out (see `add`): the bind makes `/d` a directory.
-        let fs = RootFs::build(&image, &guest, &[bind], "/", &Network::Daemon).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[bind],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
         assert_eq!(fs.binds[0].destination, "/d");
     }
 
@@ -1179,7 +1256,14 @@ mod tests {
             ("/data/missing/config", None),
         ] {
             let binds = [bind(&data, "/data"), bind(dir.path(), nested)];
-            let built = RootFs::build(&image, &guest, &binds, "/", &Network::Daemon);
+            let built = RootFs::build(
+                &image,
+                &guest,
+                &binds,
+                "/",
+                &Network::Daemon,
+                SocketAddressing::Isolated,
+            );
             match expected {
                 Some(expected) => assert_eq!(code(built), expected, "{nested}"),
                 None => assert!(built.is_ok(), "{nested}"),
@@ -1217,7 +1301,15 @@ mod tests {
         ];
         std::fs::write(&image, archive(&image_entries)).unwrap();
         let resolv_conf = |binds: &[Bind], lookup: Lookup, output: &str| {
-            let fs = RootFs::build(&image, &guest, binds, "/", &lookup).unwrap();
+            let fs = RootFs::build(
+                &image,
+                &guest,
+                binds,
+                "/",
+                &lookup,
+                SocketAddressing::Isolated,
+            )
+            .unwrap();
             let output = dir.path().join(output);
             fs.write_archive(&output, "/r").unwrap();
             let entries = entries(&std::fs::read(&output).unwrap());
@@ -1256,10 +1348,13 @@ mod tests {
     }
 
     #[test]
-    fn a_resolv_conf_loses_its_loopback_nameservers() {
+    fn a_resolv_conf_keeps_the_nameservers_guests_reach() {
         let options = "# Added by the LiteBox shim: IPv4 only, for glibc.\noptions no-aaaa\n";
+        let isolated = SocketAddressing::Isolated;
+        // A private network's loopback, gateway and guest address are the broker's.
         let kept = rewrite_resolv_conf(
-            b"search x\nnameserver 127.0.0.53\nnameserver 192.0.2.1\n",
+            b"search x\nnameserver 127.0.0.53\nnameserver 10.0.2.1\nnameserver 192.0.2.1\nnameserver 10.0.2.15\n",
+            isolated,
             || unreachable!(),
         );
         assert_eq!(
@@ -1270,19 +1365,44 @@ mod tests {
         let fallback = || {
             b"nameserver ::1\nnameserver 2001:db8::2\nnameserver 192.0.2.2 # upstream\n".to_vec()
         };
-        let replaced = rewrite_resolv_conf(b"nameserver 0.0.0.0\nnameserver 2001:db8::1", fallback);
+        let replaced = rewrite_resolv_conf(
+            b"nameserver 0.0.0.0\nnameserver 2001:db8::1",
+            isolated,
+            fallback,
+        );
         assert_eq!(
             String::from_utf8(replaced).unwrap(),
             format!("nameserver 192.0.2.2 # upstream\n{options}")
         );
         // Lines that guests' resolvers ignore leave none either.
         let long = format!("nameserver 192.0.2.1 #{}", "x".repeat(240));
-        for ignored in [" nameserver 192.0.2.1", long.as_str()] {
-            let replaced = rewrite_resolv_conf(format!("{ignored}\n").as_bytes(), fallback);
+        for ignored in [" nameserver 192.0.2.1", "nameserver 192.0.2.1%eth0", &long] {
+            let replaced =
+                rewrite_resolv_conf(format!("{ignored}\n").as_bytes(), isolated, fallback);
             assert_eq!(
                 String::from_utf8(replaced).unwrap(),
                 format!("{ignored}\nnameserver 192.0.2.2 # upstream\n{options}")
             );
         }
+        // Host-addressed guests reach their namespace's loopback, Docker's DNS at 127.0.0.11, say,
+        // and 10.0.2.1 there is a host's, but no multicast address, nor the daemon's loopback,
+        // which systemd-resolved's list names.
+        let host = SocketAddressing::Host;
+        let kept = rewrite_resolv_conf(
+            b"nameserver 127.0.0.11\nnameserver 0.0.0.0\nnameserver 10.0.2.1\nnameserver 224.0.0.1\nnameserver ::1\nnameserver fe80::1%lo\n",
+            host,
+            || unreachable!(),
+        );
+        assert_eq!(
+            String::from_utf8(kept).unwrap(),
+            format!("nameserver 127.0.0.11\nnameserver 0.0.0.0\nnameserver 10.0.2.1\n{options}")
+        );
+        let replaced = rewrite_resolv_conf(b"nameserver 224.0.0.1\n", host, || {
+            b"nameserver 127.0.0.53\nnameserver 192.0.2.2\n".to_vec()
+        });
+        assert_eq!(
+            String::from_utf8(replaced).unwrap(),
+            format!("nameserver 192.0.2.2\n{options}")
+        );
     }
 }
