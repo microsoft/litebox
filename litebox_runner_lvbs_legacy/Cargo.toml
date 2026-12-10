@@ -1,10 +1,10 @@
 [package]
-name = "litebox_runner_lvbs"
+name = "litebox_runner_lvbs_legacy"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
-description = "A LiteBox runner for running LiteBox in Hyper-V VTL1 kernel space"
+description = "The legacy (pre-broker) LiteBox runner for Hyper-V VTL1 kernel space"
 
 [dependencies]
 litebox = { version = "0.1.0", path = "../litebox" }

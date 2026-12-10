@@ -383,7 +383,7 @@ unsafe extern "C" fn common_start(is_bsp: bool) -> ! {
     enable_extended_states();
 
     if is_bsp {
-        litebox_runner_lvbs::seed_initial_heap();
+        litebox_runner_lvbs_legacy::seed_initial_heap();
     }
 
     // Each core heap-allocates its own PerCpuVariables and sets GSBASE
@@ -440,11 +440,11 @@ unsafe extern "C" fn kernel_main(is_bsp: bool) -> ! {
         serial_println!("==============================");
     }
 
-    let platform = litebox_runner_lvbs::init(is_bsp);
+    let platform = litebox_runner_lvbs_legacy::init(is_bsp);
 
     enable_smep_smap();
     enable_umip(is_bsp);
     litebox_platform_lvbs::arch::spec_ctrl::init(is_bsp);
 
-    litebox_runner_lvbs::run(platform)
+    litebox_runner_lvbs_legacy::run(platform)
 }
