@@ -335,6 +335,42 @@ fn unshare_copies_the_mount_view() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn host_directories_bind_mount() {
+    let target = common::compile("./tests/bind_mount.c", "bind_mount", true, false);
+    let host = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for share in ["rw", "ro"] {
+        std::fs::create_dir_all(host.path().join(share).join("sub")).unwrap();
+        std::fs::write(host.path().join(share).join("sub/file"), "host\n").unwrap();
+    }
+    std::fs::create_dir_all(host.path().join("rw/locked")).unwrap();
+    for (target, link) in [
+        ("rw/sub/file", "rw/sub/inside"),
+        ("rw/locked", "rw/sub/outside"),
+    ] {
+        std::os::unix::fs::symlink(host.path().join(target), host.path().join(link)).unwrap();
+    }
+    for (name, uid) in [("bind_mount", 0), ("bind_mount_unprivileged", 1000)] {
+        let mut runner = Runner::new(&target, name);
+        runner
+            .allow_process_duplication()
+            .guest_uid(uid)
+            .arg(name)
+            .mount(&host.path().join("rw"), "/rw")
+            .broker_arg("--mount-ro")
+            .broker_arg(format!("{}::/ro", host.path().join("ro").display()))
+            .broker_arg("--mount-ro")
+            .broker_arg(format!("{}::/rw/locked", host.path().join("ro").display()));
+        let output = String::from_utf8(runner.output()).unwrap();
+        assert!(
+            output.lines().any(|line| line == "bind mount ok"),
+            "{output}"
+        );
+    }
+    assert!(host.path().join("rw/sub/created").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_mount_moved_onto_the_root_hides_the_old_root() {
     let target = common::compile("./tests/mount_move_root.c", "mount_move_root", true, false);
     for (name, uid) in [

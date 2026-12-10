@@ -822,26 +822,30 @@ wire_struct! {
     }
 }
 
-wire_struct! {
-    /// Mounts a fresh tmpfs at a directory path.
+wire_enum! {
+    /// What a [`MountFileRequest`] mounts.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct MountFileRequest {
-        /// Shared-buffer region containing one absolute UTF-8 path.
-        pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+    pub enum MountOperation {
+        /// A fresh tmpfs, as Linux's `mount(NULL, target, "tmpfs", 0, NULL)`.
+        InMem,
+        /// The source directory, as Linux's `mount(source, target, NULL, MS_BIND, NULL)`.
+        Bind,
+        /// The mount whose root is the source, as Linux's
+        /// `mount(source, target, NULL, MS_MOVE, NULL)`.
+        Move,
     }
 }
 
 wire_struct! {
-    /// Moves a mount, as Linux's `mount(source, target, NULL, MS_MOVE, NULL)`.
+    /// Mounts at an absolute directory path.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct MoveMountFileRequest {
-        /// Shared-buffer region containing the absolute source UTF-8 path followed by the
-        /// absolute target path.
+    pub struct MountFileRequest {
+        /// Shared-buffer region containing the absolute source UTF-8 path, for a bind or a move,
+        /// followed by the absolute target path.
         pub paths: SharedBufferSequence,
-        /// Length of the source path at the start of `paths`.
+        /// Length of the source path at the start of `paths`; zero for a tmpfs.
         pub source_path_length: u32,
+        pub operation: MountOperation,
         /// Caller identity for permission checks.
         pub user: FileUser,
     }

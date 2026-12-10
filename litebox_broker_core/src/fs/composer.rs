@@ -111,7 +111,7 @@ struct MountedBackend {
     points: spin::Mutex<Vec<(Vec<String>, Weak<Mount>)>>,
     /// Returns a unit of the runtime mount budget when the last view drops this backend's
     /// mounts; `None` for startup mounts.
-    _slot: Option<RuntimeMountSlot>,
+    slot: Option<RuntimeMountSlot>,
 }
 
 impl Mount {
@@ -121,7 +121,7 @@ impl Mount {
             shared: Arc::new(MountedBackend {
                 backend,
                 points: spin::Mutex::default(),
-                _slot: slot,
+                slot,
             }),
         }
     }
@@ -391,10 +391,59 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         self.resources.shared_memory.clone()
     }
 
+    /// A new backend whose root is `dir`, for a bind mount of it (see [`Backend::subtree`]), to
+    /// mount with [`Self::mount_subtree`]. Fails with `NotSupported` for a directory that no
+    /// backend has, and, as Linux does for a nonrecursive bind over locked mounts, for one with
+    /// startup mounts below it, which the bind would uncover.
+    // XXX: A mount below a bind pins only the bind's backend, so the directory it covers can still
+    // be renamed or removed through the source, as path-keyed mounts allow (see `insert_mount`).
+    pub(super) fn bind_source(&self, dir: &DirHandle) -> Result<Box<dyn Backend>, OpenError> {
+        let ComposerDirHandleInner::Mounted {
+            path,
+            mount_index,
+            handle,
+        } = &dir.get_typed::<Self>().inner
+        else {
+            return Err(OpenError::NotSupported);
+        };
+        if self.initialized_mounts().any(|(_, mount)| {
+            mount.shared.slot.is_none()
+                && mount.path.len() > path.len()
+                && mount.path.starts_with(path)
+        }) {
+            return Err(OpenError::NotSupported);
+        }
+        self.backend(*mount_index).subtree(handle, false)
+    }
+
+    /// Mounts a backend from [`Self::bind_source`] at `path`. Fails with `Busy` if mounts are below
+    /// `path`, which would still cover the bind's directories.
+    pub(super) fn mount_subtree(
+        &self,
+        path: &str,
+        backend: Box<dyn Backend>,
+    ) -> Result<(), MountError> {
+        let parsed = parse_mount_path(path)?;
+        if MountRelation::of(self.state.read().mounts.iter().map(Arc::as_ref), &parsed)
+            == MountRelation::AncestorOfMount
+        {
+            return Err(MountError::Busy);
+        }
+        self.insert_mount(path, || backend)
+    }
+
     fn mount_boxed(
         &self,
         path: &str,
         make: impl FnOnce(InodeAllocator) -> Box<dyn Backend>,
+    ) -> Result<(), MountError> {
+        self.insert_mount(path, || make(self.resources.allocators.next()))
+    }
+
+    fn insert_mount(
+        &self,
+        path: &str,
+        make: impl FnOnce() -> Box<dyn Backend>,
     ) -> Result<(), MountError> {
         let path = parse_mount_path(path)?;
         let mut state = self.state.write();
@@ -403,7 +452,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             return Err(MountError::Busy);
         }
         let slot = RuntimeMountSlot::reserve(&self.resources)?;
-        let mount = Mount::new(path, make(self.resources.allocators.next()), Some(slot));
+        let mount = Mount::new(path, make(), Some(slot));
         if state.mounts.iter().any(|other| {
             other.has_caller_relative_ancestor(&mount.path)
                 || mount.has_caller_relative_ancestor(&other.path)

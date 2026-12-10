@@ -303,4 +303,12 @@ impl<B: Backend> Backend for ReadOnly<B> {
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
+
+    fn subtree(
+        &self,
+        dir: &DirHandle,
+        _read_only: bool,
+    ) -> Result<alloc::boxed::Box<dyn Backend>, OpenError> {
+        self.inner.subtree(dir, true)
+    }
 }

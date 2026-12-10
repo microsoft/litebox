@@ -13,7 +13,8 @@
 // time and that the FIFO is hidden, as special files are.
 // Writing, creating, and removing fail with EROFS, but, as on a Linux
 // read-only mount, creating an existing name fails with EEXIST first, and
-// opening an existing file read-only with O_CREAT succeeds.
+// opening an existing file read-only with O_CREAT succeeds. Last, binds dir at
+// /bound.
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -238,5 +240,27 @@ int main(void) {
     if (fd < 0) return fail("open an existing file read-only with O_CREAT");
     close(fd);
     printf("read-only\n");
+
+    // Bound at runtime, as the guest service binds a pod's volumes: a share of its own, whose `..`
+    // is the guest's /, and read-only as its source. Only root binds.
+    if (geteuid() != 0) {
+        if (!fails_with(mount("/mnt/host/dir", "/mnt/sub", NULL, MS_BIND, NULL), EPERM, "bind"))
+            return 1;
+        printf("bound\n");
+        return 0;
+    }
+    struct stat root, up, deep, source;
+    if (mkdir("/bound", 0755) != 0) return fail("mkdir /bound");
+    if (mount("/mnt/host/dir", "/bound", NULL, MS_BIND, NULL) != 0) return fail("bind dir");
+    if (stat("/bound/sub/deep.txt", &deep) != 0 || stat("/mnt/host/dir/sub/deep.txt", &source) != 0)
+        return fail("stat deep.txt");
+    if (stat("/bound/..", &up) != 0 || stat("/", &root) != 0) return fail("stat /bound/..");
+    if (deep.st_ino != source.st_ino || up.st_dev != root.st_dev || up.st_ino != root.st_ino) {
+        fprintf(stderr, "/bound is not dir, or its .. is not /\n");
+        return 1;
+    }
+    if (!read_only(open("/bound/new.txt", O_WRONLY | O_CREAT, 0644), "create in the bind"))
+        return 1;
+    printf("bound\n");
     return 0;
 }

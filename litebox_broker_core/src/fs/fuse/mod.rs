@@ -66,6 +66,9 @@ pub struct Fuse<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transpo
     device_id: u64,
     no_fsync: AtomicBool,
     no_fsyncdir: AtomicBool,
+    /// For a bind mount's backend, the node of the directory it is rooted at, whose counted
+    /// lookup keeps its id live.
+    source: Option<Arc<Node<Platform, T>>>,
 }
 
 /// The live directories' nodes, one per node id, as Linux keeps one dentry per directory.
@@ -145,7 +148,39 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
             device_id: inode_allocator.device_id(),
             no_fsync: AtomicBool::new(false),
             no_fsyncdir: AtomicBool::new(false),
+            source: None,
         })
+    }
+
+    /// A new backend whose root is this one's directory `source`, as a bind mount of it is: its
+    /// `..` is itself. Its directories are its own nodes, so a move through another backend shows
+    /// here as a host's move does (see the module's docs).
+    fn rooted_at(&self, source: Arc<Node<Platform, T>>) -> Self {
+        // The root this backend synthesized owns no lookup; what it was bound from does.
+        let source = match &self.source {
+            Some(owner) if Arc::ptr_eq(&source, &self.root) => Arc::clone(owner),
+            _ => source,
+        };
+        let dirs = Arc::new(Mutex::new(BTreeMap::new()));
+        let root = Arc::new(Node {
+            id: source.id,
+            lookups: AtomicU64::new(0),
+            file_type: abi::S_IFDIR,
+            parent: Mutex::new(None),
+            dirs: Some(Arc::clone(&dirs)),
+            client: Arc::clone(&self.client),
+        });
+        dirs.lock().insert(root.id, Arc::downgrade(&root));
+        Self {
+            root,
+            namespace: Mutex::new(()),
+            dirs,
+            client: Arc::clone(&self.client),
+            device_id: self.device_id,
+            no_fsync: AtomicBool::new(false),
+            no_fsyncdir: AtomicBool::new(false),
+            source: Some(source),
+        }
     }
 
     /// The node of the non-directory `entry`, whose lookup the server just counted.
@@ -353,14 +388,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
 /// Forgotten with its last reference.
 struct Node<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> {
     id: u64,
-    /// The server's count; zero for the export's root, which is never forgotten.
+    /// The server's count; zero for the export's root, which is never forgotten, and for a bind's
+    /// root, whose backend's `source` holds the count.
     lookups: AtomicU64,
     /// `S_IFMT` bits.
     file_type: u32,
     /// A directory's `..` (see the module's docs); none for the root and non-directories. Changes
     /// under the namespace lock.
     parent: Mutex<Platform, Option<Arc<Node<Platform, T>>>>,
-    /// A directory's table, which it leaves with its last reference; none for the export's root.
+    /// A directory's table, which it leaves with its last reference; none for the export's root
+    /// (a bind's root has one).
     dirs: Option<Arc<Dirs<Platform, T>>>,
     client: Arc<client::Client<Platform, T>>,
 }
@@ -1151,6 +1188,19 @@ where
         }
         self.setattr(&node, attr)?;
         Ok(())
+    }
+
+    fn subtree(
+        &self,
+        dir: &DirHandle,
+        read_only: bool,
+    ) -> Result<alloc::boxed::Box<dyn super::backend::Backend>, OpenError> {
+        let fuse = self.rooted_at(Arc::clone(&dir.get_typed::<Self>().node));
+        Ok(if read_only {
+            alloc::boxed::Box::new(super::read_only::ReadOnly::new(fuse))
+        } else {
+            alloc::boxed::Box::new(fuse)
+        })
     }
 }
 

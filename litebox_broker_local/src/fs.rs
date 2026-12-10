@@ -11,7 +11,7 @@ use litebox_broker_protocol::fs::{
     DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
     FilePathResponse, FileSeekWhence, FileStatus, FileUser, HandleFilePathRequest,
     HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
-    MoveMountFileRequest, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
+    MountOperation, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
     RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
     UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
@@ -481,38 +481,17 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Mounts a fresh tmpfs at an absolute directory path.
+    /// Mounts at the absolute directory path `target`; see [`MountFileRequest`]. `source` is
+    /// empty for a tmpfs.
     ///
     /// # Panics
     ///
     /// Panics if the buffer sequence is inconsistent or the broker returns
     /// a response for another file operation.
-    pub fn mount_in_mem(
-        &self,
-        path_buffer: SharedBufferSequence,
-        path: &str,
-        user: FileUser,
-    ) -> Result<FileOperationResult<()>, Channel::Error> {
-        self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
-        match self.request_file(FileRequest::Mount(MountFileRequest {
-            path: path_buffer,
-            user,
-        }))? {
-            FileResponse::Mount => Ok(Ok(())),
-            FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file mount response: {response:?}"),
-        }
-    }
-
-    /// Moves a mount; see [`MoveMountFileRequest`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the buffer sequence is inconsistent or the broker returns
-    /// a response for another file operation.
-    pub fn move_mount(
+    pub fn mount(
         &self,
         paths_buffer: SharedBufferSequence,
+        operation: MountOperation,
         source: &str,
         target: &str,
         user: FileUser,
@@ -526,14 +505,15 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             .map_err(|_| BrokerLocalError::Broker(ErrorCode::ResourceExhausted))?;
         self.write_shared_buffer_at(paths_buffer, 0, source.as_bytes());
         self.write_shared_buffer_at(paths_buffer, source.len(), target.as_bytes());
-        match self.request_file(FileRequest::MoveMount(MoveMountFileRequest {
+        match self.request_file(FileRequest::Mount(MountFileRequest {
             paths: paths_buffer,
             source_path_length,
+            operation,
             user,
         }))? {
-            FileResponse::MoveMount => Ok(Ok(())),
+            FileResponse::Mount => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected mount move response: {response:?}"),
+            response => panic!("broker returned unexpected file mount response: {response:?}"),
         }
     }
 
@@ -938,18 +918,20 @@ mod tests {
         let memory = Arc::new(TestSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
         let local = test_broker_local(channel, memory.clone());
         let buffer = sequence([1], 6);
-        assert_eq!(local.mount_in_mem(buffer, "/mount", user).unwrap(), Ok(()));
+        let mount = |buffer| local.mount(buffer, MountOperation::InMem, "", "/mount", user);
+        assert_eq!(mount(buffer).unwrap(), Ok(()));
         let mut staged = [0; 6];
         memory
             .read(SHARED_BUFFER_SLOT_SIZE as usize, &mut staged)
             .unwrap();
         assert_eq!(staged, *b"/mount");
-        assert_eq!(
-            local.mount_in_mem(buffer, "/mount", user).unwrap(),
-            Err(FileError::AccessNotAllowed)
-        );
-        let request =
-            BrokerOperation::File(FileRequest::Mount(MountFileRequest { path: buffer, user }));
+        assert_eq!(mount(buffer).unwrap(), Err(FileError::AccessNotAllowed));
+        let request = BrokerOperation::File(FileRequest::Mount(MountFileRequest {
+            paths: buffer,
+            source_path_length: 0,
+            operation: MountOperation::InMem,
+            user,
+        }));
         assert_eq!(request.shared_buffer(), Some(buffer));
         assert_eq!(
             local.channel.sent_operations.borrow().as_slice(),
@@ -957,7 +939,7 @@ mod tests {
         );
         let oversized = sequence([0, 1], SHARED_BUFFER_SLOT_SIZE + 1);
         assert!(matches!(
-            local.mount_in_mem(oversized, "/mount", user),
+            mount(oversized),
             Err(BrokerLocalError::Broker(ErrorCode::ResourceExhausted))
         ));
         assert_eq!(local.channel.sent_operations.borrow().len(), 2);

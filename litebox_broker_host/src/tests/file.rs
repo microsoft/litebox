@@ -8,10 +8,9 @@ use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
     HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
-    MoveMountFileRequest, OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadFileRequest, ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileTimes,
-    SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest, WriteFileResponse,
-    decode_directory_entries,
+    MountOperation, OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest,
+    ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileTimes, SetStatusFlagsRequest,
+    SetTimesFileRequest, WriteFileRequest, WriteFileResponse, decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex};
@@ -249,7 +248,12 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
         assert_eq!(
             handle_test_request_with_buffers(
                 &process,
-                BrokerOperation::File(FileRequest::Mount(MountFileRequest { path, user: ROOT })),
+                BrokerOperation::File(FileRequest::Mount(MountFileRequest {
+                    paths: path,
+                    source_path_length: 0,
+                    operation: MountOperation::InMem,
+                    user: ROOT,
+                })),
                 &shared_buffers,
             ),
             BrokerResult::File(expected)
@@ -260,15 +264,16 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
         .write(SharedBufferSlotIndex(1), b"/mount/")
         .unwrap();
     for expected in [
-        FileResponse::MoveMount,
+        FileResponse::Mount,
         FileResponse::Failed(FileError::NoSuchFileOrDirectory),
     ] {
         assert_eq!(
             handle_test_request_with_buffers(
                 &process,
-                BrokerOperation::File(FileRequest::MoveMount(MoveMountFileRequest {
+                BrokerOperation::File(FileRequest::Mount(MountFileRequest {
                     paths: single_slot_sequence(1, 7),
                     source_path_length: 6,
+                    operation: MountOperation::Move,
                     user: ROOT,
                 })),
                 &shared_buffers,
@@ -276,18 +281,26 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
             BrokerResult::File(expected)
         );
     }
-    assert_eq!(
-        handle_request(
-            &process,
-            BrokerOperation::File(FileRequest::Mount(MountFileRequest {
-                path: single_slot_sequence(0, SHARED_BUFFER_SLOT_SIZE + 1),
-                user: ROOT,
-            })),
-            &shared_buffers,
-            &test_readiness_sink(),
-        ),
-        Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
-    );
+    // Too long, or a tmpfs with a source.
+    for (paths, source_path_length) in [
+        (single_slot_sequence(0, SHARED_BUFFER_SLOT_SIZE + 1), 0),
+        (single_slot_sequence(1, 7), 1),
+    ] {
+        assert_eq!(
+            handle_request(
+                &process,
+                BrokerOperation::File(FileRequest::Mount(MountFileRequest {
+                    paths,
+                    source_path_length,
+                    operation: MountOperation::InMem,
+                    user: ROOT,
+                })),
+                &shared_buffers,
+                &test_readiness_sink(),
+            ),
+            Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
+        );
+    }
 }
 
 #[test]

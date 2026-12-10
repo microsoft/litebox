@@ -10,6 +10,7 @@ use std::{env, fs};
 const DEDICATED_C_TESTS: &[&str] = &[
     "aarch64_hwcaps.c",
     "async_x16.c",
+    "bind_mount.c",
     "fork_chain_parent.c",
     "fork_aarch64_state.c",
     "fork_shared_futex_parent.c",

@@ -26,7 +26,7 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
     FileNodeInfo, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags,
-    FileTimeUpdate, FileTimestamp, FileType, FileUser, SetFileTimes,
+    FileTimeUpdate, FileTimestamp, FileType, FileUser, MountOperation, SetFileTimes,
 };
 use litebox_broker_protocol::terminal::{
     ChangeTiming, TerminalOperation, TerminalResponse, TerminalSettings,
@@ -1356,8 +1356,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.do_mkdir(lookup, Mode::from_u32_bits_truncate(mode))
     }
 
-    /// Handle syscall `mount` for a fresh tmpfs mount, a change of a mount's propagation type, or
-    /// a move of a mount onto `/`.
+    /// Handle syscall `mount` for a fresh tmpfs mount, a bind of a directory on a host-directory
+    /// backend, a change of a mount's propagation type, or a move of a mount onto `/`.
+    ///
+    /// Unlike Linux, a bind takes absolute paths, is never recursive, fails in a `vfork` child, and
+    /// fails with `EBUSY` over mounts.
     ///
     /// Unlike Linux, a move takes absolute paths and only `/` as its target, fails as `sys_unshare`
     /// does in a `vfork` child or with other threads, and fails with `EBUSY` in a mount namespace
@@ -1396,9 +1399,45 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EINVAL);
         }
         // Linux gives remounts and binds precedence over the other operations.
-        if flags & (MS_REMOUNT | MS_BIND) != 0 {
+        if flags & MS_REMOUNT != 0 {
             log_unsupported!("mount flags {flags:#x}");
             return Err(Errno::EINVAL);
+        }
+        // Like Linux, a bind ignores the file system type.
+        if flags & MS_BIND != 0 {
+            let source = source
+                .filter(|source| !source.is_empty())
+                .ok_or(Errno::EINVAL)?;
+            self.sys_stat(target)?;
+            self.check_admin()?;
+            // The broker would resolve `source` as the parent.
+            if self.vfork.borrow().is_some() {
+                log_unsupported!("binding a mount in a vfork child");
+                return Err(Errno::EINVAL);
+            }
+            // Like Linux, a bind ignores the other flags, keeping its source's options.
+            if flags & MS_REC != 0 {
+                log_unsupported!("recursive binds");
+                return Err(Errno::EINVAL);
+            }
+            if !source.starts_with('/') || !target.starts_with('/') {
+                log_unsupported!("binding a mount by a relative path");
+                return Err(Errno::EINVAL);
+            }
+            return self
+                .global
+                .litebox
+                .mount(&self.fs_context(), MountOperation::Bind, source, target)
+                .map_err(|error| {
+                    if error == litebox_broker_protocol::fs::FileError::NotSupported {
+                        log_unsupported!(
+                            "binding a directory other than a host directory's, one with startup \
+                             mounts below it, or onto a held directory"
+                        );
+                        return Errno::EINVAL;
+                    }
+                    mount_errno(error)
+                });
         }
         // Like Linux, a propagation flag makes this a change of the target's propagation type,
         // which ignores the file system type.
@@ -1439,7 +1478,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return self
                 .global
                 .litebox
-                .move_mount(&self.fs_context(), source, target)
+                .mount(&self.fs_context(), MountOperation::Move, source, target)
                 .map_err(|error| {
                     if error == litebox_broker_protocol::fs::FileError::NotSupported {
                         log_unsupported!("moving a mount onto a directory other than the root");
@@ -1468,7 +1507,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let context = self.fs_context();
         self.global
             .litebox
-            .mount_in_mem(&context, &target)
+            .mount(&context, MountOperation::InMem, "", &target)
             .map_err(mount_errno)
     }
 

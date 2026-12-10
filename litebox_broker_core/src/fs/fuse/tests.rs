@@ -2562,3 +2562,89 @@ fn test_fuse_directories_share_a_connection() {
     drop(connection);
     server.lock().unwrap().assert_clean();
 }
+
+/// A bind mount of a directory, or of a share's root, or of a bind, is a `Fuse` of its own, rooted
+/// there, as read-only as its source, whose files keep their device and inode numbers. It may not
+/// uncover startup mounts, nor go over other mounts.
+#[test]
+fn test_fuse_directories_bind_mount() {
+    use litebox_broker_protocol::fs::FileError;
+
+    let server = Server::shared(Config::default());
+    let host = |path: &str| server.lock().unwrap().export_dir.path().join(path);
+    for dir in ["a", "a2", "a3", "b/c"] {
+        std::fs::create_dir_all(host(dir)).unwrap();
+    }
+    std::fs::write(host("b/c/f"), "f").unwrap();
+    for i in 0..super::client::FORGET_BATCH {
+        std::fs::write(host(&std::format!("b/c/g{i}")), "").unwrap();
+    }
+    let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
+    let fs = Composer::<TestPlatform>::builder()
+        .try_mount("/rw", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .try_mount("/ro", |allocator| {
+            Fuse::new(&connection, "b", allocator).map(crate::fs::read_only::ReadOnly::new)
+        })
+        .unwrap()
+        .try_mount("/rw/b/c", |allocator| {
+            Fuse::new(&connection, "b/c", allocator)
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let root = crate::fs::UserInfo::ROOT;
+    assert_eq!(
+        fs.bind_mount(USER, "/ro/c", "/rw/a"),
+        Err(FileError::NotOwner)
+    );
+    assert_eq!(
+        fs.bind_mount(root, "/rw/b", "/rw/a"),
+        Err(FileError::NotSupported)
+    );
+    assert_eq!(fs.bind_mount(root, "/ro/c", "/rw/b"), Err(FileError::Busy));
+    fs.bind_mount(root, "/ro/c", "/rw/a").unwrap();
+    assert_eq!(fs.bind_mount(root, "/ro", "/rw/a"), Err(FileError::Busy));
+    let status = |path| fs.file_status(USER, None, path, true).unwrap().node_info;
+    assert_eq!(status("/rw/a/f"), status("/ro/c/f"));
+    assert_eq!(status("/rw/a/.."), status("/rw"));
+    assert_err!(
+        fs.open(
+            USER,
+            None,
+            "/rw/a/g",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU
+        ),
+        OpenError::ReadOnlyFileSystem
+    );
+    // A share's root, at an export's directory.
+    fs.bind_mount(root, "/ro", "/rw/a2").unwrap();
+    assert_eq!(status("/rw/a2/c/f").ino, ino(&host("b/c/f")));
+    assert_eq!(status("/rw/a2/.."), status("/rw"));
+    // A bind's root, which keeps the directory's lookup once the first bind is gone.
+    fs.bind_mount(root, "/rw/a", "/rw/a3").unwrap();
+    let view = fs
+        .with_rerooted_view(root, "/rw/a3", "/", core::convert::identity)
+        .unwrap();
+    drop(fs);
+    // Flushes the forgets of the first bind's nodes.
+    for i in 0..super::client::FORGET_BATCH {
+        let path = std::format!("/g{i}");
+        drop(
+            view.open(USER, None, &path, OFlags::RDONLY, Mode::empty())
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        view.file_status(USER, None, "/f", true)
+            .unwrap()
+            .node_info
+            .ino,
+        ino(&host("b/c/f"))
+    );
+    drop(view);
+    drop(connection);
+    server.lock().unwrap().assert_clean();
+}

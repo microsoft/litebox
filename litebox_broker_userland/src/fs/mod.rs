@@ -143,8 +143,9 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 pub struct LocalFs {
     root: Location,
     instance_tag: BackendInstanceTag,
-    allocator: InodeAllocator,
-    identities: Mutex<HashMap<HostIdentity, NodeInfo>>,
+    /// Shared with bind mounts' backends, whose files keep their inode numbers.
+    allocator: Arc<InodeAllocator>,
+    identities: Arc<Mutex<HashMap<HostIdentity, NodeInfo>>>,
 }
 
 /// Directory handle owned by [`LocalFs`].
@@ -583,8 +584,8 @@ impl LocalFs {
         Ok(Self {
             root,
             instance_tag: BackendInstanceTag::new(),
-            allocator,
-            identities: Mutex::new(HashMap::new()),
+            allocator: Arc::new(allocator),
+            identities: Arc::default(),
         })
     }
 
@@ -1667,5 +1668,21 @@ impl Backend for LocalFs {
                 Ok(())
             }
         }
+    }
+
+    fn subtree(&self, dir: &DirHandle, read_only: bool) -> Result<Box<dyn Backend>, OpenError> {
+        let dir = dir.get_typed::<Self>();
+        self.check_usable_dir(dir, OpenError::Io)?;
+        let local = Self {
+            root: dir.location.clone(),
+            instance_tag: BackendInstanceTag::new(),
+            allocator: Arc::clone(&self.allocator),
+            identities: Arc::clone(&self.identities),
+        };
+        Ok(if read_only {
+            Box::new(litebox_broker_core::fs::read_only::ReadOnly::new(local))
+        } else {
+            Box::new(local)
+        })
     }
 }
