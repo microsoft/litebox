@@ -24,9 +24,9 @@ use core::cell::{Cell, RefCell, UnsafeCell};
 use core::mem::offset_of;
 use litebox_common_linux::errno::Errno;
 use litebox_common_lvbs::NUM_VTLCALL_PARAMS;
-use litebox_hal::hyperv::{self, Access, Hypercalls};
+use litebox_hal::hyperv::{self, Hypercalls};
 use litebox_platform_vm_kernel::VmKernel;
-use litebox_platform_vm_kernel::cpu::{self, CpuId, MAX_CPUS};
+use litebox_platform_vm_kernel::cpu::{self, MAX_CPUS};
 use x86_64::VirtAddr;
 
 #[repr(C, align(4096))]
@@ -172,8 +172,15 @@ pub(crate) fn init_cpu(_platform: &'static VmKernel) {
         panicking: Cell::new(false),
     }));
     CPUS[this.index()].call_once(|| vtl_cpu);
+    // A QEMU test build has no VSM (see `crate::qemu_test`).
+    #[cfg(feature = "qemu-test")]
+    let vtl_return = {
+        let _ = (code, &vtl1);
+        0
+    };
+    #[cfg(not(feature = "qemu-test"))]
     let vtl_return = with_hypercalls(|hypercalls| {
-        if this == CpuId::BOOT {
+        if this == cpu::CpuId::BOOT {
             hypercalls
                 .configure_partition()
                 .expect("VSM partition configuration");
@@ -184,9 +191,9 @@ pub(crate) fn init_cpu(_platform: &'static VmKernel) {
         let offsets = hypercalls
             .code_page_offsets()
             .expect("VSM code page offsets");
-        if this == CpuId::BOOT {
+        if this == cpu::CpuId::BOOT {
             hypercalls
-                .protect(vtl1.memory.clone(), Access::NONE)
+                .protect(vtl1.memory.clone(), hyperv::Access::NONE)
                 .expect("VTL1's memory protection");
         }
         code + u64::from(offsets.vtl_return)

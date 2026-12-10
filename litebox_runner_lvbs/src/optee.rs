@@ -90,6 +90,12 @@ impl Optee {
         }
     }
 
+    /// Live TA instances, for tests.
+    #[cfg(feature = "qemu-test")]
+    pub(crate) fn instance_count(&self) -> usize {
+        self.service.instance_count()
+    }
+
     /// Serves the SMC whose arguments are at VTL0's `smc_args`.
     pub(crate) fn handle(&self, smc_args: u64) -> Result<(), BadAddress> {
         self.service.handle(smc_args)
@@ -97,7 +103,7 @@ impl Optee {
 }
 
 /// VTL0's memory, foreign to the kernel.
-struct Vtl0(&'static VmKernel);
+pub(crate) struct Vtl0(pub(crate) &'static VmKernel);
 
 impl NormalWorld for Vtl0 {
     fn read(&self, address: u64, buffer: &mut [u8]) -> Result<(), BadAddress> {

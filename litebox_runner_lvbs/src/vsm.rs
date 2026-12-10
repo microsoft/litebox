@@ -126,6 +126,12 @@ fn optee_message(platform: &'static VmKernel, smc_args_pfn: u64) -> Result<(), E
         .map_err(|_| Errno::EFAULT)
 }
 
+/// Live OP-TEE TA instances, for tests.
+#[cfg(feature = "qemu-test")]
+pub(crate) fn optee_instance_count() -> usize {
+    STATE.optee.get().map_or(0, Optee::instance_count)
+}
+
 /// `EPERM` once VTL0's boot ended.
 fn before_end_of_boot() -> Result<(), Errno> {
     if STATE.end_of_boot.load(Ordering::SeqCst) {

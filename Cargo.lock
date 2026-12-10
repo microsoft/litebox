@@ -2384,6 +2384,7 @@ dependencies = [
  "litebox_common_optee",
  "litebox_common_vm_abi",
  "litebox_hal",
+ "litebox_optee_test_client",
  "litebox_platform_vm_kernel",
  "litebox_shim_vm_kernel",
  "litebox_util_log",

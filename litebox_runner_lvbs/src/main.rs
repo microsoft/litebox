@@ -35,6 +35,8 @@ mod crashlog;
 mod hyperv;
 mod idk;
 mod optee;
+#[cfg(feature = "qemu-test")]
+mod qemu_test;
 mod vsm;
 mod vtl;
 
@@ -54,7 +56,11 @@ fn kernel_main(kernel: litebox_bootloader::Kernel) -> ! {
     platform.set_interrupt_controller(&hyperv::Vtl1Controller);
     vtl::init_cpu(platform);
     litebox_util_log::info!("VTL1 is up");
-    vtl::serve(platform)
+    #[cfg(feature = "qemu-test")]
+    let serve = qemu_test::run;
+    #[cfg(not(feature = "qemu-test"))]
+    let serve = vtl::serve;
+    serve(platform)
 }
 
 /// Each other CPU's kernel, once online: VTL0 enabled VTL1 on it (see

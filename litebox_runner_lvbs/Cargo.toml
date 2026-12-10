@@ -19,6 +19,7 @@ litebox_common_lvbs = { version = "0.1.0", path = "../litebox_common_lvbs" }
 litebox_common_optee = { version = "0.1.0", path = "../litebox_common_optee" }
 litebox_common_vm_abi = { version = "0.1.0", path = "../litebox_common_vm_abi" }
 litebox_hal = { version = "0.1.0", path = "../litebox_hal" }
+litebox_optee_test_client = { version = "0.1.0", path = "../litebox_optee_test_client", optional = true }
 litebox_platform_vm_kernel = { version = "0.1.0", path = "../litebox_platform_vm_kernel" }
 litebox_shim_vm_kernel = { version = "0.1.0", path = "../litebox_shim_vm_kernel" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
@@ -40,6 +41,9 @@ sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 # also accept raw ELF TAs, unsigned (for tests); production IDKS endorsements.
 allow-unsigned-dynamic-ta = []
 idks-production = []
+# A QEMU test build, never for production: no VSM, and a stand-in for VTL0
+# in VTL1 (see `src/qemu_test.rs`), with unsigned TAs.
+qemu-test = ["allow-unsigned-dynamic-ta", "dep:litebox_optee_test_client"]
 
 [lints]
 workspace = true
