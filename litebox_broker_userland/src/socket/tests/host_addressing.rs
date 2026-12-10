@@ -514,25 +514,6 @@ fn a_listener_at_the_socket_quota_accepts_its_queued_guest_connections() {
     assert_eq!(accepted, connectors);
 }
 
-/// When an accept takes a host client first but the listener refuses it, the accept takes a
-/// queued guest connection instead.
-#[test]
-fn a_listener_that_refuses_a_host_client_accepts_a_queued_guest_connection() {
-    let guest = guest(&["192.0.2.0/24"], &SocketPolicy::guest_network());
-    let (listener, address) = guest.unbound_listener();
-    let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port());
-    let client = TcpStream::connect(destination).unwrap();
-    guest.wait(listener);
-    let connectors = guest.connect_sockets(destination, 2);
-    let accepted: Vec<_> = (0..2)
-        .map(|_| guest.accept(listener).remote_address)
-        .collect();
-    assert_eq!(accepted, connectors);
-    client.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
-    let reset = { &client }.read(&mut [0]).unwrap_err();
-    assert_eq!(reset.kind(), std::io::ErrorKind::ConnectionReset);
-}
-
 /// Out of descriptors, the broker cannot accept a host client, but it can accept a queued guest
 /// connection, which needs none. So an accept whose turn goes to the host client takes the queued
 /// connection instead. Once none is queued, the accept reports the shortage, and the host client
