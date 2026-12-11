@@ -21,7 +21,8 @@
 //! target, taking interrupts ([`cpu::relax`]), so that initiators answer each
 //! other. It holds no spin lock meanwhile: a target spinning for one with
 //! interrupts disabled would never answer (a process's claim is fine: its
-//! waiters take interrupts). Never in an interrupt handler.
+//! waiters take interrupts). Never in an interrupt handler. A kernel thread
+//! initiates pinned to its CPU (`kthread::pin`), whose request it is.
 //!
 //! Every external interrupt first handles its CPU's requests ([`handle`]; one
 //! atomic load if none): the CPU flushes if CR3 still points to the table
@@ -36,6 +37,7 @@
 //! deferred frame reclamation and a fence before the runner reuses the range.
 
 use crate::cpu::{self, CpuId, MAX_CPUS};
+use crate::preempt::NoPreempt;
 use crate::{Instant, boot};
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 use core::time::Duration;
@@ -137,6 +139,8 @@ impl Cpu for ThisCpu {
     }
 
     fn request_flush(&self, cpus: u64) {
+        // As in `shootdown`.
+        let _section = NoPreempt::new();
         cpu::request_tlb_flush(cpus);
     }
 
@@ -219,13 +223,16 @@ static SHOOTDOWNS: Shootdowns = Shootdowns::new();
 /// waits for those. The caller changed the leaves, and holds no spin lock
 /// (see the module docs).
 pub(crate) fn shootdown(cpus: &Cpus, root: PhysFrame, pages: PageRange<Size4KiB>) {
-    debug_assert!(
-        !crate::kthread::in_kthread(),
-        "a kernel thread shoots down translations"
-    );
+    // A kernel thread keeps its CPU, and so its request, until it is done.
+    let _pinned = crate::kthread::pin();
     // The leaves' changes, then the mask (see the module docs).
     fence(Ordering::SeqCst);
-    let me = cpu::current();
+    let me = {
+        // Per-CPU data, read with interrupts disabled (a no-op in kernel
+        // context, where they are).
+        let _section = NoPreempt::new();
+        cpu::current()
+    };
     let targets = cpus.0.load(Ordering::SeqCst) & cpu::online_mask() & !me.bit();
     initiate(&SHOOTDOWNS, &ThisCpu(me), targets, root, pages);
 }
@@ -349,10 +356,25 @@ fn answer(shootdowns: &Shootdowns, this: &impl Cpu) {
 
 /// Self-check (debug builds, once [`crate::VmKernel::start_cpus`] started
 /// the CPUs): each other online CPU answers a request, through
-/// [`cpu::Ipi::FlushTlb`], here of a page of the table at `root`.
+/// [`cpu::Ipi::FlushTlb`], here of a page of the table at `root`, from kernel
+/// context and from a kernel thread (pinned, as a shrink on a broker thread).
 #[cfg(debug_assertions)]
 pub(crate) fn self_check(root: PhysFrame) {
-    let cpus = Cpus(AtomicU64::new(cpu::online_mask()));
-    let page = Page::containing_address(VirtAddr::new(crate::USER_ADDR_MIN as u64));
-    shootdown(&cpus, root, Page::range(page, page + 1));
+    let check = move || {
+        let cpus = Cpus(AtomicU64::new(cpu::online_mask()));
+        let page = Page::containing_address(VirtAddr::new(crate::USER_ADDR_MIN as u64));
+        shootdown(&cpus, root, Page::range(page, page + 1));
+    };
+    check();
+    let stack = crate::kthread::Stack::allocate().expect("a stack");
+    let mut thread = crate::kthread::Kthread::new(stack, alloc::boxed::Box::new(check));
+    loop {
+        match thread.run(None).0 {
+            crate::kthread::Ran::Finished(_) => break,
+            crate::kthread::Ran::Preempted(next) => thread = next,
+            crate::kthread::Ran::Slept(_) | crate::kthread::Ran::Parked(_) => {
+                panic!("a kernel thread's shootdown waits for nothing but its targets")
+            }
+        }
+    }
 }
