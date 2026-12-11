@@ -15,8 +15,8 @@ use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileHandle,
-    FileTerminal, HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, FileTerminal,
+    HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
     ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -773,7 +773,7 @@ impl Backend for Devices {
         &self,
         _h: ResolvedTarget<'_>,
         _mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -782,7 +782,7 @@ impl Backend for Devices {
         &self,
         _h: HandleRef<'_>,
         _mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -791,7 +791,7 @@ impl Backend for Devices {
         &self,
         _h: ResolvedTarget<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
@@ -800,7 +800,7 @@ impl Backend for Devices {
         &self,
         _h: HandleRef<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

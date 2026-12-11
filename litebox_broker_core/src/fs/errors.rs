@@ -185,7 +185,7 @@ pub enum ChmodError {
     #[error("the named file is a symbolic link")]
     IsSymlink,
     /// The object's owner or mode changed after the change was authorized (see
-    /// [`super::backend::ExpectedPermissions`]). Only backends report it; the resolver retries.
+    /// [`super::backend::OwnerAndMode`]). Only backends report it; the resolver retries.
     #[error("the file's permissions changed concurrently")]
     Stale,
     #[error("I/O error")]

@@ -125,9 +125,9 @@ use io_errors::{
 };
 
 use litebox_broker_core::fs::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileHandle,
-    HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
+    LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use litebox_broker_core::fs::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1571,7 +1571,7 @@ impl Backend for LocalFs {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         let HandleRef::File(file) = h else {
             return Ok(false);
@@ -1599,7 +1599,7 @@ impl Backend for LocalFs {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         guard_path_operations!(self, Err(ChmodError::Io));
         #[cfg(windows)]
@@ -1643,7 +1643,7 @@ impl Backend for LocalFs {
         &self,
         h: ResolvedTarget<'_>,
         change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let OwnerChange { user, group, .. } = change;
         guard_path_operations!(self, Err(ChownError::Io));
@@ -1669,7 +1669,7 @@ impl Backend for LocalFs {
         &self,
         h: HandleRef<'_>,
         change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         let OwnerChange { user, group, .. } = change;
         match h {

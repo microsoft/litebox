@@ -29,8 +29,8 @@ use super::{FileService, SeekWhence, UserInfo};
 use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
-        Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileTerminal, Handle, HandleRef,
-        LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+        Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
+        OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
         ResolvedTarget, SeekBehavior,
     },
 };
@@ -1503,10 +1503,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             {
                 return Err(ChmodError::NotTheOwner);
             }
-            let expected = permissions.as_ref().map(ExpectedPermissions::from);
+            let checked = permissions.as_ref().map(OwnerAndMode::from);
             if self
                 .backend
-                .try_chmod_handle(entry.handle.as_ref(), mode, expected)?
+                .try_chmod_handle(entry.handle.as_ref(), mode, checked)?
             {
                 Ok(())
             } else {
@@ -1537,11 +1537,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
-        let expected = match target.permissions() {
+        let checked = match target.permissions() {
             PermissionCheck::ByResolver(permissions) => Some(permissions.into()),
             PermissionCheck::ByBackend => None,
         };
-        self.backend.chmod(target, mode, expected)
+        self.backend.chmod(target, mode, checked)
     }
 
     /// The permissions the resolver checks for a metadata change of the object an open entry
@@ -1809,10 +1809,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             )?;
             let change =
                 Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
-            let expected = permissions.as_ref().map(ExpectedPermissions::from);
+            let checked = permissions.as_ref().map(OwnerAndMode::from);
             if self
                 .backend
-                .try_chown_handle(entry.handle.as_ref(), change, expected)?
+                .try_chown_handle(entry.handle.as_ref(), change, checked)?
             {
                 return Ok(());
             }
@@ -1838,8 +1838,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         };
         let is_dir = matches!(target, ResolvedTarget::Dir(_));
         let change = Self::authorize_chown(context, permissions, is_dir, user, group)?;
-        let expected = permissions.map(ExpectedPermissions::from);
-        self.backend.chown(target, change, expected)
+        let checked = permissions.map(OwnerAndMode::from);
+        self.backend.chown(target, change, checked)
     }
 
     /// Unlink a file.

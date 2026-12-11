@@ -17,9 +17,9 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider, RwLock};
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult,
-    ExpectedPermissions, FileHandle, HandleRef, LinkTarget, OwnerChange, PermissionCheck,
-    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
+    HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::open_to_walk_error;
 use super::errors::{
@@ -1819,10 +1819,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         self.with_metadata_handle(h, ChmodError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chmod_handle(handle, mode, expected)
+            backend.try_chmod_handle(handle, mode, checked)
         })
     }
 
@@ -1830,10 +1830,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         self.with_metadata_target(h, ChmodError::ReadOnlyFileSystem, |backend, target| {
-            backend.chmod(target, mode, expected)
+            backend.chmod(target, mode, checked)
         })
     }
 
@@ -1841,10 +1841,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: HandleRef<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         self.with_metadata_handle(h, ChownError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chown_handle(handle, change, expected)
+            backend.try_chown_handle(handle, change, checked)
         })
     }
 
@@ -1852,10 +1852,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         self.with_metadata_target(h, ChownError::ReadOnlyFileSystem, |backend, target| {
-            backend.chown(target, change, expected)
+            backend.chown(target, change, checked)
         })
     }
 }

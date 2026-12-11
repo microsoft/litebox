@@ -20,7 +20,7 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, ExpectedPermissions, FileHandle, HandleRef, LinkTarget, OwnerChange,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerAndMode, OwnerChange,
     PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
     SeekBehavior,
 };
@@ -888,7 +888,7 @@ where
         &self,
         _h: HandleRef<'_>,
         _mode: super::Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChmodError::NotSupported)
@@ -898,7 +898,7 @@ where
         &self,
         h: ResolvedTarget<'_>,
         mode: super::Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
@@ -917,7 +917,7 @@ where
         &self,
         _h: HandleRef<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         // Fails closed rather than walking by name, which could reach a different object; this
         // drops descriptor chown that worked by name before. TODO: enable this only for servers
@@ -929,7 +929,7 @@ where
         &self,
         h: ResolvedTarget<'_>,
         change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let OwnerChange { user, group, .. } = change;
         let fid = match h {
