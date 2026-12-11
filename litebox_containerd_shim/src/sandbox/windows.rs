@@ -419,7 +419,7 @@ impl Images {
 pub enum Volumes {}
 
 impl Volumes {
-    pub fn path(&self) -> &Path {
+    pub fn binds(&self) -> Vec<crate::spec::Bind> {
         match *self {}
     }
 

@@ -341,7 +341,7 @@ impl StateDir {
             .map_err(|error| internal(format!("cannot create {}: {error}", images.display())))
     }
 
-    /// Creates a pod's [`Volumes`] before the broker runs, which serves them read-only at
+    /// Creates a pod's [`Volumes`] before the broker runs, which serves them at and beside
     /// `/run/volumes` (see `litebox_guest_service_protocol::container_volume`); `None` where a
     /// pod's application containers cannot have directory binds: on Windows, or on the userland
     /// backend without mount privilege.
