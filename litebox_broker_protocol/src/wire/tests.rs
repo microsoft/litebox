@@ -232,6 +232,15 @@ fn request_codec_round_trips_all_variants() {
             mask: FileOpenFlags::STATUS,
             flags: FileOpenFlags::APPEND
         }),
+        fd(FdOperation::SignalMask {
+            file: FdIoTarget::Positioned {
+                fd: GuestFd(3),
+                handle,
+                offset: u64::MAX
+            },
+            mask: Some(u64::MAX),
+            retain: true,
+        }),
         BrokerOperation::ReadClocks,
         fd(FdOperation::Create {
             object: FdCreate::Epoll,
@@ -260,6 +269,19 @@ fn request_codec_round_trips_all_variants() {
             queue: GuestFd(3),
             expected: Some(handle),
             buffer: sequence(4, 48),
+        }),
+        fd(FdOperation::EpollListGuest {
+            queue: GuestFd(3),
+            expected: None,
+            after: Some(u64::MAX),
+            buffer: sequence(5, 96),
+        }),
+        fd(FdOperation::EpollClaimGuest {
+            queue: GuestFd(3),
+            expected: Some(handle),
+            id: u64::MAX,
+            revision: 3,
+            edge: u64::MAX - 1,
         }),
         BrokerOperation::SharedFutex(SharedFutexRequest::IssueMemoryId),
         BrokerOperation::SharedFutex(SharedFutexRequest::CreateWaiter),
@@ -1304,6 +1326,11 @@ fn response_codec_round_trips_all_variants() {
             value_ns: 5,
             interval_ns: u64::MAX
         })),
+        BrokerResult::Fd(FdResponse::SignalMask {
+            mask: u64::MAX,
+            flags: FileOpenFlags::NONBLOCKING,
+            retry: Some(u64::MAX),
+        }),
         BrokerResult::Fd(FdResponse::Io(8)),
         BrokerResult::Fd(FdResponse::WouldBlock {
             object: handle,
@@ -1378,8 +1405,12 @@ fn response_codec_round_trips_all_variants() {
         )),
         BrokerResult::Fd(FdResponse::EpollReady {
             object: handle,
-            count: u32::MAX
+            count: u32::MAX,
+            guest_entries: 7,
+            guest_turn: true,
         }),
+        BrokerResult::Fd(FdResponse::EpollGuestEntries(2)),
+        BrokerResult::Fd(FdResponse::EpollClaimed(true)),
         BrokerResult::Signal(SignalResponse::Open(OpenSignalsResponse { handle })),
         BrokerResult::Signal(SignalResponse::Sent),
         BrokerResult::Signal(SignalResponse::Take(SignalEvent::Signal(PendingSignal {

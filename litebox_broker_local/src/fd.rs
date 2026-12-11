@@ -11,13 +11,29 @@ use litebox_broker_protocol::fd::{
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
-use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
+use litebox_broker_protocol::readiness_queue::{
+    GUEST_ENTRY_SIZE, GuestEntry, READY_EVENT_SIZE, ReadyEvent,
+};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_protocol::unix_socket::UNIX_SOCKET_NAME_SLOT;
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 
 use crate::{BrokerLocal, BrokerLocalError, Result};
+
+/// What an epoll take returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpollTaken {
+    /// The queue's identity, to wait on if no events were taken.
+    pub object: ObjectHandle,
+    /// How many ready events were stored.
+    pub count: usize,
+    /// How many enabled entries whose readiness the guest decides this process added.
+    pub guest_entries: usize,
+    /// Whether the take left the queue's ready entries for a later take, so that the caller
+    /// reports the entries whose readiness the guest decides first.
+    pub guest_turn: bool,
+}
 
 impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     /// Sends a descriptor-table operation.
@@ -78,8 +94,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         expected: Option<ObjectHandle>,
         buffer: SharedBufferSequence,
         events: &mut [ReadyEvent],
-    ) -> Result<(ObjectHandle, usize), Channel::Error> {
-        let FdResponse::EpollReady { object, count } = self.fd_request(FdRequest {
+    ) -> Result<EpollTaken, Channel::Error> {
+        let FdResponse::EpollReady {
+            object,
+            count,
+            guest_entries,
+            guest_turn,
+        } = self.fd_request(FdRequest {
             pending_child,
             operation: FdOperation::EpollTake {
                 queue,
@@ -104,7 +125,77 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             self.read_shared_buffer_at(buffer, index * record.len(), &mut record);
             *event = ReadyEvent::decode(&record);
         }
-        Ok((object, count))
+        Ok(EpollTaken {
+            object,
+            count,
+            guest_entries: guest_entries as usize,
+            guest_turn,
+        })
+    }
+
+    /// Lists up to `entries.len()` of the queue's enabled entries whose readiness the guest
+    /// decides that this process added, from the first after `after`, or if `None`, after the
+    /// one last claimed, returning how many it stored.
+    pub fn fd_epoll_list_guest(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        after: Option<u64>,
+        buffer: SharedBufferSequence,
+        entries: &mut [GuestEntry],
+    ) -> Result<usize, Channel::Error> {
+        let FdResponse::EpollGuestEntries(count) = self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::EpollListGuest {
+                queue,
+                expected,
+                after,
+                buffer,
+            },
+        })?
+        else {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        };
+        let count = count as usize;
+        if count > buffer.length() as usize / GUEST_ENTRY_SIZE as usize {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        }
+        let entries = entries
+            .get_mut(..count)
+            .ok_or(BrokerLocalError::Broker(ErrorCode::Internal))?;
+        let mut record = [0; GUEST_ENTRY_SIZE as usize];
+        for (index, entry) in entries.iter_mut().enumerate() {
+            self.read_shared_buffer_at(buffer, index * record.len(), &mut record);
+            *entry = GuestEntry::decode(&record);
+        }
+        Ok(count)
+    }
+
+    /// Claims the report of the queue's entry `id`, whose readiness the guest decides, as listed
+    /// at `revision`, with the guest's `edge`, returning whether it did.
+    pub fn fd_epoll_claim_guest(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        id: u64,
+        revision: u32,
+        edge: u64,
+    ) -> Result<bool, Channel::Error> {
+        match self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::EpollClaimGuest {
+                queue,
+                expected,
+                id,
+                revision,
+                edge,
+            },
+        })? {
+            FdResponse::EpollClaimed(claimed) => Ok(claimed),
+            _ => Err(BrokerLocalError::Broker(ErrorCode::Internal)),
+        }
     }
 
     /// Attempts fd I/O, staging write data or copying back any bytes read.

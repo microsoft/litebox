@@ -9,7 +9,7 @@ use alloc::{
 use core::net::SocketAddrV4;
 
 use hashbrown::HashMap;
-use litebox_broker_local::BrokerLocal;
+use litebox_broker_local::{BrokerLocal, EpollTaken};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
@@ -29,7 +29,9 @@ use litebox_broker_protocol::process::{
 use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::readiness::ReadinessFlags;
-use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
+use litebox_broker_protocol::readiness_queue::{
+    GUEST_ENTRY_SIZE, GuestEntry, READY_EVENT_SIZE, ReadyEvent,
+};
 use litebox_broker_protocol::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
@@ -597,7 +599,31 @@ pub(crate) trait BrokerControl: SegmentControl {
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         events: &mut [ReadyEvent],
-    ) -> Result<(ObjectHandle, usize), BrokerControlError>;
+    ) -> Result<EpollTaken, BrokerControlError>;
+
+    /// Lists up to `entries.len()` enabled entries whose readiness the guest decides, from the
+    /// first after `after`, or if `None`, after the one last claimed, returning how many it
+    /// stored.
+    fn fd_epoll_list_guest(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        after: Option<u64>,
+        entries: &mut [GuestEntry],
+    ) -> Result<usize, BrokerControlError>;
+
+    /// Claims the report of entry `id`, whose readiness the guest decides, as listed at
+    /// `revision`, with the guest's `edge`, returning whether it did.
+    fn fd_epoll_claim_guest(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        id: u64,
+        revision: u32,
+        edge: u64,
+    ) -> Result<bool, BrokerControlError>;
 
     fn fd_directory(
         &self,
@@ -1793,10 +1819,45 @@ where
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         events: &mut [ReadyEvent],
-    ) -> Result<(ObjectHandle, usize), BrokerControlError> {
+    ) -> Result<EpollTaken, BrokerControlError> {
         let lease = self.acquire_shared_buffer(events.len() * READY_EVENT_SIZE as usize)?;
         self.request(|local| {
             local.fd_epoll_take(pending_child, queue, expected, lease.sequence(), events)
+        })
+    }
+
+    fn fd_epoll_list_guest(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        after: Option<u64>,
+        entries: &mut [GuestEntry],
+    ) -> Result<usize, BrokerControlError> {
+        let lease = self.acquire_shared_buffer(entries.len() * GUEST_ENTRY_SIZE as usize)?;
+        self.request(|local| {
+            local.fd_epoll_list_guest(
+                pending_child,
+                queue,
+                expected,
+                after,
+                lease.sequence(),
+                entries,
+            )
+        })
+    }
+
+    fn fd_epoll_claim_guest(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        id: u64,
+        revision: u32,
+        edge: u64,
+    ) -> Result<bool, BrokerControlError> {
+        self.request(|local| {
+            local.fd_epoll_claim_guest(pending_child, queue, expected, id, revision, edge)
         })
     }
 

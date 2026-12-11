@@ -7,14 +7,14 @@ use litebox_broker_protocol::fd::{EpollControl, FdCreate, FdOperation, FdRequest
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::{
-    MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE, ReadinessQueueError, ReadinessQueueInterest,
-    ReadyEvent,
+    GUEST_ENTRY_SIZE, MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE, ReadinessQueueError,
+    ReadinessQueueInterest, ReadyEvent,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 
 use crate::tests::fd::create_eventfd_operation;
 use crate::tests::{
-    handle_test_request, single_slot_sequence, test_broker, test_readiness_sink,
+    handle_test_request, sequence, single_slot_sequence, test_broker, test_readiness_sink,
     test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
@@ -93,7 +93,9 @@ fn association_shared_buffer_sequences_stage_ready_events() {
         take(buffer, Some(queue.handle)),
         Ok(BrokerResult::Fd(FdResponse::EpollReady {
             object: queue.handle,
-            count: 1
+            count: 1,
+            guest_entries: 0,
+            guest_turn: false,
         }))
     );
     let mut output = [0u8; 2 * READY_EVENT_SIZE as usize];
@@ -124,4 +126,59 @@ fn association_shared_buffer_sequences_stage_ready_events() {
 
     process.close_fd(queue.number).unwrap();
     process.close_fd(event.number).unwrap();
+}
+
+#[test]
+fn guest_entry_lists_must_hold_whole_entries_within_the_limit() {
+    let (broker, _) = test_broker();
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    let BrokerResult::Fd(FdResponse::Installed { first: queue, .. }) = handle_test_request(
+        &process,
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::Epoll,
+                cloexec: false,
+            },
+        }),
+    ) else {
+        panic!("expected epoll fd");
+    };
+    let list = |buffer| {
+        handle_request(
+            &process,
+            BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation: FdOperation::EpollListGuest {
+                    queue: queue.number,
+                    expected: Some(queue.handle),
+                    after: None,
+                    buffer,
+                },
+            }),
+            &shared_buffers,
+            &test_readiness_sink(),
+        )
+    };
+
+    let max = MAX_READINESS_QUEUE_EVENTS * GUEST_ENTRY_SIZE;
+    assert_eq!(
+        list(sequence([3, 4, 5], max)),
+        Ok(BrokerResult::Fd(FdResponse::EpollGuestEntries(0)))
+    );
+    for buffer in [
+        single_slot_sequence(3, 0),
+        single_slot_sequence(3, GUEST_ENTRY_SIZE - 1),
+        single_slot_sequence(3, GUEST_ENTRY_SIZE + 1),
+        sequence([3, 4, 5, 6], max + GUEST_ENTRY_SIZE),
+    ] {
+        assert_eq!(
+            list(buffer),
+            Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
+        );
+    }
+    process.close_fd(queue.number).unwrap();
 }

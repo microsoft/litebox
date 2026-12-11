@@ -939,8 +939,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if info.kind != FdKind::File {
                     espipe_for_non_seekable_offset(offset)?;
                 }
-                if info.kind == FdKind::Pidfd {
-                    return Err(Errno::EINVAL);
+                match info.kind {
+                    FdKind::Pidfd => return Err(Errno::EINVAL),
+                    FdKind::SignalMask => return self.read_signalfd(*info, buf),
+                    _ => {}
                 }
                 if info.kind == FdKind::Vsock {
                     return if buf.is_empty() {
@@ -1058,7 +1060,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 let len = match info.kind {
                     FdKind::PipeRead => return Err(Errno::EBADF),
-                    FdKind::Pidfd => return Err(Errno::EINVAL),
+                    FdKind::Pidfd | FdKind::SignalMask => return Err(Errno::EINVAL),
                     FdKind::File | FdKind::PipeWrite => buf.len(),
                     FdKind::Event if buf.len() >= size_of::<u64>() => size_of::<u64>(),
                     FdKind::Event | FdKind::Timer => 0,
@@ -1265,10 +1267,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Fd::Broker(info) = self.fd(fd)? else {
             return Err(Errno::ESPIPE);
         };
-        if info.kind != FdKind::File {
-            return Err(Errno::ESPIPE);
+        match info.kind {
+            FdKind::File => self.seek_broker_fd(info, offset, whence),
+            // Like Linux, seeking a signal file does nothing.
+            FdKind::SignalMask => Ok(0),
+            // TODO: Like Linux, seeking an eventfd or timerfd should do nothing too.
+            _ => Err(Errno::ESPIPE),
         }
-        self.seek_broker_fd(info, offset, whence)
     }
 
     fn seek_broker_fd(
@@ -1570,6 +1575,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
         let fd = self.fd(fd)?;
+        espipe_for_positioned_signalfd(&fd, offset)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoReadVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
@@ -1591,14 +1597,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
         let fd = self.fd(fd)?;
+        espipe_for_positioned_signalfd(&fd, offset)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoWriteVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
             .ok_or(Errno::EFAULT)?;
         let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
-        // Like Linux, an empty vector writes nothing without reaching the file.
+        // Like Linux, an empty vector writes nothing without reaching a writable file.
         if buf.is_empty() {
-            return Ok(0);
+            return match &fd {
+                Fd::Broker(info) if info.kind == FdKind::SignalMask => Err(Errno::EINVAL),
+                _ => Ok(0),
+            };
         }
         let Fd::Broker(info) = &fd else {
             return self.write_fd(&fd, buf, offset);
@@ -1642,6 +1652,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
 /// Linux's `IOV_MAX` / `UIO_MAXIOV`: the kernel rejects iovec counts above this
 /// with `EINVAL` for `readv`/`writev`/`preadv`/`pwritev`.
 const IOV_MAX: usize = 1024;
+
+/// Like Linux, positioned vectored I/O on a signal file fails with `ESPIPE` before checking its
+/// iovecs.
+fn espipe_for_positioned_signalfd<P: ShimPlatform>(
+    fd: &Fd<P>,
+    offset: Option<usize>,
+) -> Result<(), Errno> {
+    match fd {
+        Fd::Broker(info) if info.kind == FdKind::SignalMask && offset.is_some() => {
+            Err(Errno::ESPIPE)
+        }
+        _ => Ok(()),
+    }
+}
 
 fn check_iovcnt(iovcnt: usize) -> Result<(), Errno> {
     if iovcnt > IOV_MAX {
@@ -2604,11 +2628,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 epfd,
                 &self.wait_cx().with_timeout(timeout),
                 maxevents,
+                &mut super::signal::SignalFileReadiness::new(self),
             )
             .map_err(|error| match error {
                 FdIoError::Wait(WaitError::Interrupted) => Errno::EINTR,
                 error => fd_io_errno(error),
             })?;
+        // TODO: like Linux, keep the events that fail to copy ready instead of losing one-shot
+        // entries and edges, which needs the broker to release their takes and claims.
         for (index, event) in epoll_events.iter().enumerate() {
             let index = isize::try_from(index).expect("bounded epoll event count");
             events

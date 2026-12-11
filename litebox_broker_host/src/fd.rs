@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
     FdOperation, FdPeer, FdPollEvent, FdRequest, FdResponse, GuestFd, UnixOperation,
@@ -11,7 +12,9 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
 };
-use litebox_broker_protocol::readiness_queue::{MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE};
+use litebox_broker_protocol::readiness_queue::{
+    GUEST_ENTRY_SIZE, MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE,
+};
 use litebox_broker_protocol::socket::{MAX_SOCKET_TRANSFER_SIZE, SocketType};
 use litebox_broker_protocol::unix_socket::{MAX_UNIX_SOCKET_TRANSFER_SIZE, UNIX_SOCKET_NAME_SLOT};
 use litebox_platform::buffer::ReadBuffer;
@@ -202,16 +205,62 @@ pub(super) fn handle<Memory: SharedMemory>(
                 encoded
                     .try_reserve_exact(length as usize)
                     .map_err(|_| BrokerError::OutOfMemory)?;
-                let (object, events) =
+                let (object, taken) =
                     target.fd_epoll_take(queue, expected, (length / READY_EVENT_SIZE) as usize)?;
-                for event in &events {
+                for event in &taken.events {
                     encoded.extend_from_slice(&event.encode());
                 }
                 write_shared_buffer(buffers, buffer, &encoded, MAX_LENGTH)?;
                 FdResponse::EpollReady {
                     object,
-                    count: u32::try_from(events.len()).expect("bounded epoll events"),
+                    count: u32::try_from(taken.events.len()).expect("bounded epoll events"),
+                    guest_entries: u32::try_from(taken.guest_entries).unwrap_or(u32::MAX),
+                    guest_turn: taken.guest_turn,
                 }
+            }
+            FdOperation::EpollListGuest {
+                queue,
+                expected,
+                after,
+                buffer,
+            } => {
+                const MAX_LENGTH: u32 = MAX_READINESS_QUEUE_EVENTS * GUEST_ENTRY_SIZE;
+                let length = buffer.length();
+                if length == 0 || length % GUEST_ENTRY_SIZE != 0 {
+                    return Err(super::RequestFailure::Abort(
+                        super::ErrorCode::MalformedRequest,
+                    ));
+                }
+                super::validate_shared_buffer(buffer, MAX_LENGTH)?;
+                let entries = target.fd_epoll_list_guest(
+                    queue,
+                    expected,
+                    after,
+                    (length / GUEST_ENTRY_SIZE) as usize,
+                )?;
+                let mut encoded = Vec::new();
+                encoded
+                    .try_reserve_exact(entries.len() * GUEST_ENTRY_SIZE as usize)
+                    .map_err(|_| BrokerError::OutOfMemory)?;
+                for entry in &entries {
+                    encoded.extend_from_slice(&entry.encode());
+                }
+                write_shared_buffer(buffers, buffer, &encoded, MAX_LENGTH)?;
+                FdResponse::EpollGuestEntries(
+                    u32::try_from(entries.len()).expect("bounded guest entries"),
+                )
+            }
+            FdOperation::EpollClaimGuest {
+                queue,
+                expected,
+                id,
+                revision,
+                edge,
+            } => FdResponse::EpollClaimed(
+                target.fd_epoll_claim_guest(queue, expected, id, revision, edge)?,
+            ),
+            FdOperation::SignalMask { file, mask, retain } => {
+                target.fd_signal_mask(file, mask, retain)?
             }
             FdOperation::File {
                 fd,
@@ -272,6 +321,26 @@ fn list<Memory: SharedMemory>(
     Ok(FdResponse::Listed {
         revision,
         entries: u32::try_from(bytes.len() / FD_LIST_STRIDE).expect("bounded snapshot size"),
+    })
+}
+
+/// Reserves one descriptor, then creates its object with `create` and installs it.
+fn install_one(
+    process: &BrokerProcess,
+    target: &BrokerProcess,
+    cloexec: bool,
+    kind: FdKind,
+    readiness: &Arc<dyn ReadinessSink>,
+    create: impl FnOnce() -> litebox_broker_core::Result<ObjectHandle>,
+) -> RequestResult<FdResponse> {
+    let pending = target.reserve_fds::<1>(cloexec)?;
+    let handle = create()?;
+    let ([first], revision) = pending.install(process, target, [(handle, kind)], readiness)?;
+    Ok(FdResponse::Installed {
+        revision,
+        first,
+        second: None,
+        peer: None,
     })
 }
 
@@ -396,38 +465,29 @@ fn create<Memory: SharedMemory>(
             flags,
             semaphore,
         } => {
-            let pending = target.reserve_fds::<1>(cloexec)?;
-            let handle = litebox_broker_core::event::create_with_mode(
-                process,
-                initial_count,
-                flags,
-                semaphore,
-            )?;
-            let ([first], revision) =
-                pending.install(process, target, [(handle, FdKind::Event)], readiness)?;
-            return Ok(FdResponse::Installed {
-                revision,
-                first,
-                second: None,
-                peer: None,
+            return install_one(process, target, cloexec, FdKind::Event, readiness, || {
+                litebox_broker_core::event::create_with_mode(
+                    process,
+                    initial_count,
+                    flags,
+                    semaphore,
+                )
             });
         }
         FdCreate::Timer(request) => {
-            let pending = target.reserve_fds::<1>(cloexec)?;
-            let handle = litebox_broker_core::timer::create(
-                process,
-                readiness,
-                request.flags,
-                request.clock,
-            )?;
-            let ([first], revision) =
-                pending.install(process, target, [(handle, FdKind::Timer)], readiness)?;
-            return Ok(FdResponse::Installed {
-                revision,
-                first,
-                second: None,
-                peer: None,
+            return install_one(process, target, cloexec, FdKind::Timer, readiness, || {
+                litebox_broker_core::timer::create(process, readiness, request.flags, request.clock)
             });
+        }
+        FdCreate::SignalMask { mask, flags } => {
+            return install_one(
+                process,
+                target,
+                cloexec,
+                FdKind::SignalMask,
+                readiness,
+                || litebox_broker_core::signal_mask::create(process, mask, flags),
+            );
         }
         FdCreate::Epoll => {
             let pending = target.reserve_fds::<1>(cloexec)?;

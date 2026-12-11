@@ -13,7 +13,10 @@ use litebox_broker_protocol::{
         MAX_FD_IO_SIZE, ReceivedFd, UnixIoTarget, UnixOperation,
     },
     fs::{FileError, FileUser, MAX_FILE_TRANSFER_SIZE},
-    readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
+    readiness::ReadinessFlags,
+    readiness_queue::{
+        GuestEntry, MAX_READINESS_QUEUE_EVENTS, ReadinessQueueEntryFlags, ReadyEvent,
+    },
     shared_buffer::SharedBufferSequence,
     socket::{MAX_SOCKET_TRANSFER_SIZE, SocketError, SocketType},
     terminal::{TerminalOperation, TerminalResponse},
@@ -29,7 +32,7 @@ use litebox_platform::{
 
 use crate::{
     LiteBox,
-    broker::{BrokerPollableRegistry, FdPollable, error::BrokerControlError},
+    broker::{BrokerControl, BrokerPollableRegistry, FdPollable, error::BrokerControlError},
     event::{
         Events,
         polling::PolleeObserver,
@@ -88,6 +91,18 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
         sequence: usize,
         interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
     ) -> Result<(), FdIoError> {
+        self.wait_or(cx, sequence, interests, || false)
+    }
+
+    /// Like [`Self::wait`], but also ends the wait once `retry` returns true, which it checks
+    /// each time the thread wakes, even for a wakeup, such as an interruption, that ends no wait.
+    pub fn wait_or(
+        &mut self,
+        cx: &WaitContext<'_, P>,
+        sequence: usize,
+        interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(), FdIoError> {
         if cx.deadline().is_some() && cx.remaining_timeout().is_none() {
             return Err(WaitError::TimedOut.into());
         }
@@ -133,7 +148,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
             && self.registry.notified_since(sequence, |object| {
                 self.watches.get(&object).is_some_and(|watch| watch.changed)
             });
-        cx.wait_until(|| missed || self.observer.is_ready())?;
+        cx.wait_until(|| missed || self.observer.is_ready() || retry())?;
         Ok(())
     }
 }
@@ -146,6 +161,112 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> Drop for FdReadinessWait<P> {
                 .pollable
                 .pollee()
                 .unregister_observer(observer.clone());
+        }
+    }
+}
+
+/// Asked by epoll waits and polls about the entries whose readiness the guest decides that the
+/// calling process added, such as those watching a signal mask.
+pub trait GuestReadiness {
+    /// Starts a scan of the entries, before which the guest state they depend on may have
+    /// changed.
+    fn begin_scan(&mut self) {}
+
+    /// Returns which events an entry whose target's guest state is `state` has now, with an
+    /// edge: a value that changes once the entry may be ready again, which an edge-triggered
+    /// entry is reported once for.
+    ///
+    /// Waits and polls call this whenever they check an entry, so it must not consume the
+    /// readiness.
+    fn check(&mut self, state: u64) -> (Events, u64);
+}
+
+/// How many guest entries a poll lists at a time, not knowing how many there are.
+const GUEST_POLL_PAGE: usize = 64;
+
+/// Returns `entry`'s ready readiness and edge if `guest` finds it ready to report.
+fn guest_ready(
+    guest: &mut dyn GuestReadiness,
+    entry: &GuestEntry,
+) -> Option<(ReadinessFlags, u64)> {
+    let (events, edge) = guest.check(entry.state);
+    let readiness = events_readiness(events) & entry.interest.readiness;
+    let edge_triggered = entry
+        .interest
+        .flags
+        .contains(ReadinessQueueEntryFlags::EDGE_TRIGGERED);
+    if readiness == ReadinessFlags::default()
+        || (edge_triggered && entry.claimed_edge == Some(edge))
+    {
+        return None;
+    }
+    Some((readiness, edge))
+}
+
+fn events_readiness(events: Events) -> ReadinessFlags {
+    let mut readiness = ReadinessFlags::default();
+    for (event, flag) in [
+        (Events::IN, ReadinessFlags::READ),
+        (Events::OUT, ReadinessFlags::WRITE),
+        (Events::RDHUP, ReadinessFlags::HANGUP),
+        (Events::HUP, ReadinessFlags::CLOSED),
+        (Events::ERR, ReadinessFlags::ERROR),
+    ] {
+        if events.contains(event) {
+            readiness = readiness | flag;
+        }
+    }
+    readiness
+}
+
+/// Lists the queue's enabled guest entries this process added, starting after the one last
+/// claimed, in pages of up to `page` entries staged in `listed`, calling `visit` on each until it
+/// returns false.
+fn for_each_guest_entry(
+    broker: &dyn BrokerControl,
+    pending_child: Option<ProcessId>,
+    queue: GuestFd,
+    expected: Option<ObjectHandle>,
+    page: usize,
+    listed: &mut Vec<GuestEntry>,
+    mut visit: impl FnMut(&GuestEntry) -> Result<bool, FdIoError>,
+) -> Result<(), FdIoError> {
+    let page = page.clamp(1, MAX_READINESS_QUEUE_EVENTS as usize);
+    if listed.len() != page {
+        listed.clear();
+        listed
+            .try_reserve_exact(page)
+            .map_err(|_| ErrorCode::OutOfMemory)?;
+        listed.resize(page, GuestEntry::default());
+    }
+    // Each page continues after the last entry listed, wrapping around, so positions relative to
+    // the first entry listed rise until the listing returns to entries already visited.
+    let mut first = None;
+    let mut last: Option<(u64, u64)> = None;
+    loop {
+        let count = broker
+            .fd_epoll_list_guest(
+                pending_child,
+                queue,
+                expected,
+                last.map(|(id, _)| id),
+                listed,
+            )
+            .map_err(ErrorCode::from)?
+            .min(page);
+        for entry in &listed[..count] {
+            let origin = *first.get_or_insert(entry.id);
+            let position = entry.id.wrapping_sub(origin);
+            if last.is_some_and(|(_, last)| position <= last) {
+                return Ok(());
+            }
+            last = Some((entry.id, position));
+            if !visit(entry)? {
+                return Ok(());
+            }
+        }
+        if count < page {
+            return Ok(());
         }
     }
 }
@@ -187,41 +308,168 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         )?)
     }
 
-    /// Takes ready epoll events, waiting locally between attempts on the original identity.
+    /// Takes ready epoll events, waiting locally between attempts on the original identity,
+    /// including the entries whose readiness the guest decides that `guest` finds ready.
+    ///
+    /// Since nothing publishes guest entries' readiness, the wait lists and checks them again
+    /// each time the thread wakes, such as when a signal interrupts it, so the caller must wake
+    /// it when their readiness may have changed. Each reported entry is claimed from the broker
+    /// first, so concurrent waits report a one-shot entry, or an edge-triggered entry's edge,
+    /// only once.
     pub fn fd_epoll_wait(
         &self,
         pending_child: Option<ProcessId>,
         queue: GuestFd,
         cx: &WaitContext<'_, P>,
         max_events: usize,
+        guest: &mut dyn GuestReadiness,
     ) -> Result<Vec<ReadyEvent>, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        let broker = &*broker;
         let capacity = max_events.min(MAX_READINESS_QUEUE_EVENTS as usize);
         let mut events = Vec::new();
         events
             .try_reserve_exact(capacity)
             .map_err(|_| ErrorCode::OutOfMemory)?;
         events.resize(capacity, ReadyEvent::default());
+        let mut listed = Vec::new();
         let mut wait = self.fd_readiness_wait(cx);
         let mut expected = None;
         loop {
             let sequence = wait.begin_scan();
-            let (object, count) = broker
+            let taken = broker
                 .fd_epoll_take(pending_child, queue, expected, &mut events)
                 .map_err(ErrorCode::from)?;
+            // XXX: Linux pins the epoll file across close/dup2 during a wait; we instead fail
+            // the retry if the fd now names a different queue.
+            expected = Some(taken.object);
+            let mut count = taken.count;
+            // How many enabled guest entries the queue had at the last take; the broker wakes
+            // waiters when it gains or modifies one.
+            let mut guest_entries = taken.guest_entries;
+            // Whether the last take left the broker's ready entries for the guest's turn, which
+            // no wakeup would report.
+            let mut deferred = taken.guest_turn;
+            if guest_entries > 0 && count < capacity {
+                guest.begin_scan();
+                let reported = for_each_guest_entry(
+                    broker,
+                    pending_child,
+                    queue,
+                    expected,
+                    guest_entries,
+                    &mut listed,
+                    |entry| {
+                        if let Some((ready, edge)) = guest_ready(guest, entry) {
+                            let claimed = broker
+                                .fd_epoll_claim_guest(
+                                    pending_child,
+                                    queue,
+                                    expected,
+                                    entry.id,
+                                    entry.revision,
+                                    edge,
+                                )
+                                .map_err(ErrorCode::from)?;
+                            if claimed {
+                                events[count] = ReadyEvent {
+                                    token: entry.interest.token,
+                                    readiness: ready,
+                                };
+                                count += 1;
+                            }
+                        }
+                        Ok(count < capacity)
+                    },
+                );
+                // Like taken events, report claimed entries despite a failure.
+                if let Err(error) = reported {
+                    if count == 0 {
+                        return Err(error);
+                    }
+                    events.truncate(count);
+                    return Ok(events);
+                }
+            }
+            // The broker's ready entries waited for the guest's turn, even if the guest's
+            // entries were removed meanwhile.
+            if deferred && count < capacity {
+                match broker.fd_epoll_take(pending_child, queue, expected, &mut events[count..]) {
+                    Ok(more) => {
+                        count += more.count;
+                        guest_entries = more.guest_entries;
+                        deferred = more.guest_turn;
+                    }
+                    Err(error) if count == 0 => return Err(ErrorCode::from(error).into()),
+                    Err(_) => {}
+                }
+            }
             if count != 0 {
                 events.truncate(count);
                 return Ok(events);
             }
-            // XXX: Linux pins the epoll file across close/dup2 during a wait; we instead fail
-            // the retry if the fd now names a different queue.
-            expected = Some(object);
-            match wait.wait(cx, sequence, [(object, Events::IN)]) {
+            // Each check lists the guest entries again rather than reusing those the take
+            // listed, whose states, such as a signal mask, may have changed before the wait
+            // began, while a wakeup could not end it.
+            let retry = || {
+                // A concurrent take may have given the guest another turn.
+                if deferred {
+                    return true;
+                }
+                if guest_entries == 0 {
+                    return false;
+                }
+                guest.begin_scan();
+                let mut found = false;
+                // A failure takes again, which reports it.
+                let result = for_each_guest_entry(
+                    broker,
+                    pending_child,
+                    queue,
+                    expected,
+                    guest_entries,
+                    &mut listed,
+                    |entry| {
+                        found = guest_ready(guest, entry).is_some();
+                        Ok(!found)
+                    },
+                );
+                found || result.is_err()
+            };
+            match wait.wait_or(cx, sequence, [(taken.object, Events::IN)], retry) {
                 Ok(()) => {}
                 Err(FdIoError::Wait(WaitError::TimedOut)) => return Ok(Vec::new()),
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Returns whether `guest` finds any of the epoll queue's entries whose readiness the guest
+    /// decides ready to report, without claiming any.
+    pub fn fd_epoll_guest_ready(
+        &self,
+        pending_child: Option<ProcessId>,
+        queue: GuestFd,
+        expected: Option<ObjectHandle>,
+        guest: &mut dyn GuestReadiness,
+    ) -> Result<bool, FdIoError> {
+        let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        guest.begin_scan();
+        let mut found = false;
+        let mut listed = Vec::new();
+        for_each_guest_entry(
+            &*broker,
+            pending_child,
+            queue,
+            expected,
+            GUEST_POLL_PAGE,
+            &mut listed,
+            |entry| {
+                found = guest_ready(guest, entry).is_some();
+                Ok(!found)
+            },
+        )?;
+        Ok(found)
     }
 
     fn observe_fd(&self, object: ObjectHandle) -> FdPollable<P> {
