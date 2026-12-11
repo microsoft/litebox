@@ -12,6 +12,8 @@ mod x86_64;
 
 mod signalfd;
 
+pub(crate) use signalfd::SignalFileReadiness;
+
 #[cfg(target_arch = "aarch64")]
 use aarch64 as arch;
 pub(crate) use arch::max_signal_frame_size;
@@ -28,7 +30,7 @@ use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 use alloc::collections::vec_deque::VecDeque;
 use alloc::sync::Arc;
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 use litebox::event::wait::WaitError;
 use litebox::process::ProcessError;
 use litebox::{shim::Exception, sync::Mutex, utils::ReinterpretUnsignedExt as _};
@@ -66,9 +68,13 @@ pub(crate) struct SignalState<Platform: ShimPlatform> {
 
 impl<Platform: ShimPlatform> SignalState<Platform> {
     pub fn new_process() -> Self {
+        let signalfd_edge = Arc::new(AtomicU64::new(0));
         Self {
-            pending: RefCell::new(PendingSignals::new_queue(SigSet::empty())),
-            shared_pending: PendingSignals::new_queue(SigSet::empty()),
+            pending: RefCell::new(PendingSignals::new_queue(
+                SigSet::empty(),
+                signalfd_edge.clone(),
+            )),
+            shared_pending: PendingSignals::new_queue(SigSet::empty(), signalfd_edge),
             vfork_child_shared_pending: RefCell::new(None),
             handlers: RefCell::new(Arc::new(SignalHandlers::new())),
             altstack: Cell::new(SigAltStack {
@@ -98,8 +104,11 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
 
     pub fn clone_for_new_task(&self) -> Self {
         Self {
-            // Preserve blocked
-            pending: RefCell::new(PendingSignals::new_queue(self.blocked())),
+            // Preserve blocked, and share the signal file edge with the process's other queues
+            pending: RefCell::new(PendingSignals::new_queue(
+                self.blocked(),
+                self.shared_pending.lock().signalfd_edge.clone(),
+            )),
             // Share process-wide pending signals
             shared_pending: self.shared_pending.clone(),
             vfork_child_shared_pending: RefCell::new(None),
@@ -236,9 +245,11 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
             child_handlers.inner.get_mut().reset_handlers();
         }
         let child_handlers = Arc::new(child_handlers);
-        let child_pending = PendingSignals::new_queue(self.blocked());
+        // The child is another process, which has its own signal file edge.
+        let signalfd_edge = Arc::new(AtomicU64::new(0));
+        let child_pending = PendingSignals::new_queue(self.blocked(), signalfd_edge.clone());
         self.vfork_child_shared_pending
-            .replace(Some(PendingSignals::new(SigSet::empty())));
+            .replace(Some(PendingSignals::new(SigSet::empty(), signalfd_edge)));
         VforkParentSignals {
             pending: self.pending.replace(child_pending),
             handlers: self.handlers.replace(child_handlers),
@@ -376,24 +387,32 @@ pub(super) struct PendingSignals {
     /// The mask `rt_sigtimedwait` replaced while it waits, which, like Linux's
     /// `real_blocked`, still counts as blocked when deciding whether a signal is ignored.
     real_blocked: SigSet,
+    /// The edge of this queue's process's edge-triggered signal file entries, which every queue
+    /// of the process shares: it changes once a signal is queued for the process or one of its
+    /// signal files' masks is replaced.
+    signalfd_edge: Arc<AtomicU64>,
     #[cfg(test)]
     before_discard: Option<alloc::boxed::Box<dyn FnOnce() + Send>>,
 }
 
 impl PendingSignals {
-    fn new(blocked: SigSet) -> Self {
+    fn new(blocked: SigSet, signalfd_edge: Arc<AtomicU64>) -> Self {
         Self {
             pending: SigSet::empty(),
             queue: VecDeque::new(),
             blocked,
             real_blocked: SigSet::empty(),
+            signalfd_edge,
             #[cfg(test)]
             before_discard: None,
         }
     }
 
-    fn new_queue<Platform: ShimPlatform>(blocked: SigSet) -> Arc<Mutex<Platform, Self>> {
-        Arc::new(Mutex::new(Self::new(blocked)))
+    fn new_queue<Platform: ShimPlatform>(
+        blocked: SigSet,
+        signalfd_edge: Arc<AtomicU64>,
+    ) -> Arc<Mutex<Platform, Self>> {
+        Arc::new(Mutex::new(Self::new(blocked, signalfd_edge)))
     }
 
     /// Returns the signals its thread blocks, or unblocked only to wait for them in
@@ -493,6 +512,7 @@ impl PendingSignals {
         }
         self.queue.push_back(siginfo);
         self.pending.add(signal);
+        self.signalfd_edge.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2076,7 +2096,7 @@ mod tests {
     fn discard_removes_all_realtime_instances_and_preserves_other_signals() {
         let signal = Signal::try_from(litebox_common_linux::signal::SIGRTMIN).unwrap();
         let other = Signal::try_from(signal.as_i32() + 1).unwrap();
-        let mut pending = PendingSignals::new(SigSet::empty());
+        let mut pending = PendingSignals::new(SigSet::empty(), Arc::default());
         for queued in [signal, other, signal, Signal::SIGUSR1, other] {
             pending.queue.push_back(siginfo_kill(queued));
             pending.pending.add(queued);

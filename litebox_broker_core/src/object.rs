@@ -186,9 +186,21 @@ impl ObjectEntry {
         }
     }
 
+    /// Returns the guest state of an object whose readiness the guest
+    /// decides, which readiness queues report with their entries for it, or
+    /// `None` if the broker publishes the object's readiness.
+    pub(crate) fn guest_readiness_state(&self) -> Option<u64> {
+        match self {
+            Self::SignalMask(mask) => Some(mask.mask()),
+            _ => None,
+        }
+    }
+
     /// Publishes this object's later readiness changes through
     /// `registration` until every clone of `registration` drops, such as for
     /// a readiness queue entry watching it.
+    ///
+    /// An object whose readiness the guest decides never publishes.
     ///
     /// Fails with `UnsupportedOperation` if other registrations cannot watch the
     /// object, as for signals, futex waiters, and readiness queues.
@@ -202,10 +214,10 @@ impl ObjectEntry {
             Self::VsockSocket(socket) => socket.watch(registration),
             Self::Timer(timer) => timer.watch(registration),
             Self::Process(process) => process.watch(registration),
-            Self::Signals(_)
-            | Self::ReadinessQueue(_)
-            | Self::FutexWaiter(_)
-            | Self::SignalMask(_) => Err(BrokerError::UnsupportedOperation),
+            Self::SignalMask(_) => Ok(()),
+            Self::Signals(_) | Self::ReadinessQueue(_) | Self::FutexWaiter(_) => {
+                Err(BrokerError::UnsupportedOperation)
+            }
         }
     }
 }

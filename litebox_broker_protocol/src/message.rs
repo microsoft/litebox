@@ -110,6 +110,7 @@ impl BrokerOperation {
                     | FdOperation::Io { buffer, .. }
                     | FdOperation::Poll { buffer, .. }
                     | FdOperation::EpollTake { buffer, .. }
+                    | FdOperation::EpollListGuest { buffer, .. }
                     | FdOperation::Vsock {
                         operation: VsockOperation::Io { buffer, .. },
                         ..

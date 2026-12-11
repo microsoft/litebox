@@ -6,7 +6,8 @@
 //! A signal mask holds bits the guest assigns, such as the signals a descriptor reports. The
 //! broker shares the bits and the status flags among every reference to the object, through
 //! duplication, `fork`, and `exec`, but neither interprets the bits nor reports readiness for
-//! them: which signals are pending is the guest's state.
+//! them: which signals are pending is the guest's state. A readiness queue keeps entries for a
+//! mask as entries whose readiness the guest decides, reporting the bits with them.
 
 use crate::object::{ObjectEntry, StatusFlags};
 use crate::{BrokerProcess, Result};
@@ -27,11 +28,12 @@ pub(crate) struct SignalMaskObject {
 }
 
 impl SignalMaskObject {
-    /// Returns the bits, after replacing them with `mask` if given.
-    pub(crate) fn update(&mut self, mask: Option<u64>) -> u64 {
-        if let Some(mask) = mask {
-            self.mask = mask;
-        }
+    /// Replaces the bits with `mask`.
+    pub(crate) fn set(&mut self, mask: u64) {
+        self.mask = mask;
+    }
+
+    pub(crate) fn mask(&self) -> u64 {
         self.mask
     }
 

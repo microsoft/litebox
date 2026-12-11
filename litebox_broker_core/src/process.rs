@@ -7378,7 +7378,7 @@ mod tests {
         run_to_exit(&child, EXITED);
         assert_eq!(other.check_readiness(duplicate), Ok(HANDLE_EXITED));
         assert_eq!(
-            crate::readiness_queue::take_ready(&root, queue, 1),
+            crate::readiness_queue::take_ready(&root, queue, 1).map(|taken| taken.events),
             Ok(alloc::vec![ReadyEvent {
                 token: 7,
                 readiness: HANDLE_EXITED,

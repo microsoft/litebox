@@ -20,6 +20,7 @@ use litebox_broker_protocol::{
 use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
 use super::fd_cache::{Fd, fd_errno};
+use super::signal::SignalFileReadiness;
 use crate::{ShimPlatform, Task};
 
 bitflags::bitflags! {
@@ -87,8 +88,42 @@ struct PollEntry {
     mask: Events,
     revents: Events,
     object: Option<ObjectHandle>,
-    /// The signal file `fd` referred to at the last scan.
-    signalfd: Option<FdInfo>,
+    /// The descriptor `fd` referred to at the last scan, if part of its readiness is the guest's.
+    guest: Option<GuestPolled>,
+}
+
+/// A polled descriptor whose readiness depends on the polling thread's pending signals, which
+/// the broker cannot see.
+#[derive(Clone, Copy)]
+enum GuestPolled {
+    /// A signal file, whose readiness is entirely the thread's.
+    Signal(FdInfo),
+    /// An epoll instance, which may watch signal files.
+    Epoll(FdInfo),
+}
+
+impl GuestPolled {
+    /// Returns the guest's part of the descriptor's readiness, among `mask`.
+    fn poll<P: ShimPlatform>(self, task: &Task<P>, mask: Events) -> Events {
+        match self {
+            Self::Signal(info) => task.signalfd_poll(info) & mask,
+            // The broker queues none of the guest's entries, so they are checked here for this
+            // thread, like a wait checks them.
+            Self::Epoll(info) if mask.contains(Events::IN) => {
+                match task.global.litebox.fd_epoll_guest_ready(
+                    task.pending_fd_child(),
+                    info.number,
+                    Some(info.handle),
+                    &mut SignalFileReadiness::new(task),
+                ) {
+                    Ok(true) => Events::IN,
+                    Ok(false) => Events::empty(),
+                    Err(_) => Events::ERR & mask,
+                }
+            }
+            Self::Epoll(_) => Events::empty(),
+        }
+    }
 }
 
 impl PollSet {
@@ -126,7 +161,7 @@ impl PollSet {
             mask: mask | Events::ALWAYS_POLLED,
             revents: Events::empty(),
             object: None,
-            signalfd: None,
+            guest: None,
         });
         Ok(())
     }
@@ -153,28 +188,45 @@ impl PollSet {
                 )
                 .map_err(|error| fd_errno(error, Errno::ENOMEM))?;
             let mut ready = false;
-            let mut signalfds = false;
+            let mut guest = false;
             for entry in &mut self.entries {
                 entry.object = None;
-                entry.signalfd = None;
+                entry.guest = None;
                 entry.revents = match entry.fd {
                     None => Events::empty(),
                     Some(fd) => match samples.binary_search_by_key(&fd, |sample| sample.fd) {
                         Ok(index) => {
                             let sample = samples[index];
                             entry.object = Some(sample.object);
-                            match task.files.borrow().fd(fd) {
+                            let broker = match task.files.borrow().fd(fd) {
                                 // A signal file's readiness is the polling thread's pending
                                 // signals, which the broker cannot see.
                                 Ok(Fd::Broker(info))
                                     if info.kind == FdKind::SignalMask
                                         && info.handle == sample.object =>
                                 {
-                                    entry.signalfd = Some(info);
-                                    signalfds = true;
-                                    task.signalfd_poll(info) & entry.mask
+                                    entry.guest = Some(GuestPolled::Signal(info));
+                                    Events::empty()
+                                }
+                                Ok(Fd::Broker(info))
+                                    if info.kind == FdKind::Epoll
+                                        && info.handle == sample.object =>
+                                {
+                                    entry.guest = Some(GuestPolled::Epoll(info));
+                                    readiness_events(sample.readiness) & entry.mask
                                 }
                                 _ => readiness_events(sample.readiness) & entry.mask,
+                            };
+                            match entry.guest {
+                                Some(polled) if !broker.contains(Events::IN) => {
+                                    guest = true;
+                                    broker | polled.poll(task, entry.mask)
+                                }
+                                Some(_) => {
+                                    guest = true;
+                                    broker
+                                }
+                                None => broker,
                             }
                         }
                         Err(_) => Events::NVAL,
@@ -188,17 +240,17 @@ impl PollSet {
             let interests = self
                 .entries
                 .iter()
-                .filter(|entry| entry.signalfd.is_none())
+                .filter(|entry| !matches!(entry.guest, Some(GuestPolled::Signal(_))))
                 .filter_map(|entry| Some((entry.object?, entry.mask)));
             // A signal, even a blocked one, or a replaced mask wakes this thread without ending
-            // the wait, so check the signal files again on each wakeup.
+            // the wait, so check the guest's readiness again on each wakeup.
             let entries = &self.entries;
             let retry = || {
-                signalfds
+                guest
                     && entries.iter().any(|entry| {
                         entry
-                            .signalfd
-                            .is_some_and(|info| !(task.signalfd_poll(info) & entry.mask).is_empty())
+                            .guest
+                            .is_some_and(|polled| !polled.poll(task, entry.mask).is_empty())
                     })
             };
             match wait.wait_or(cx, sequence, interests, retry) {

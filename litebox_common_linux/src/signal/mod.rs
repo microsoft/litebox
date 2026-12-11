@@ -448,11 +448,13 @@ impl From<&Siginfo> for SignalfdSiginfo {
         let own_layout = info.code > 0 && info.code < SI_KERNEL;
         match signal {
             Some(Signal::SIGCHLD) if own_layout => {
-                record.ssi_pid = u32_at(0);
-                record.ssi_uid = u32_at(4);
-                record.ssi_status = u32_at(8).cast_signed();
-                record.ssi_utime = u64_at(16);
-                record.ssi_stime = u64_at(24);
+                if let Ok((child, _)) = SiginfoChild::read_from_prefix(data) {
+                    record.ssi_pid = child.pid.cast_unsigned();
+                    record.ssi_uid = child.uid;
+                    record.ssi_status = child.status;
+                    record.ssi_utime = child.utime.cast_unsigned();
+                    record.ssi_stime = child.stime.cast_unsigned();
+                }
             }
             Some(
                 Signal::SIGSEGV
@@ -532,5 +534,33 @@ impl SiginfoData {
         // A copy, since a field of a packed struct can't be borrowed.
         let pad = self.pad;
         pad[0].cast_signed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signalfd_records_report_a_childs_status_and_cpu_times() {
+        let info = Siginfo {
+            signo: Signal::SIGCHLD.as_i32(),
+            errno: 0,
+            code: CLD_EXITED,
+            #[cfg(target_pointer_width = "64")]
+            __pad: 0,
+            data: SiginfoData::new_child(7, 8, 9, 10, 11),
+        };
+        let record = SignalfdSiginfo::from(&info);
+        assert_eq!(
+            (
+                record.ssi_pid,
+                record.ssi_uid,
+                record.ssi_status,
+                record.ssi_utime,
+                record.ssi_stime
+            ),
+            (7, 8, 9, 10, 11)
+        );
     }
 }
