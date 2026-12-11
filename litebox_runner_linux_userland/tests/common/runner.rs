@@ -170,8 +170,14 @@ impl Runner {
     }
 
     /// Runs the program as guest user `uid`.
-    pub(crate) fn guest_uid(&mut self, uid: u16) -> &mut Self {
+    pub(crate) fn guest_uid(&mut self, uid: u32) -> &mut Self {
         self.command.arg("--guest-uid").arg(uid.to_string());
+        self
+    }
+
+    /// Runs the program as guest group `gid`.
+    pub(crate) fn guest_gid(&mut self, gid: u32) -> &mut Self {
+        self.command.arg("--guest-gid").arg(gid.to_string());
         self
     }
 

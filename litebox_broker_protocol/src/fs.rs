@@ -36,9 +36,9 @@ wire_struct! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct FileUser {
         /// Effective user ID.
-        pub user: u16,
+        pub user: u32,
         /// Effective group ID.
-        pub group: u16,
+        pub group: u32,
     }
 }
 
@@ -771,9 +771,9 @@ wire_struct! {
         /// Caller identity for permission checks.
         pub acting_user: FileUser,
         /// New user ID, if changed.
-        pub user: Option<u16>,
+        pub user: Option<u32>,
         /// New group ID, if changed.
-        pub group: Option<u16>,
+        pub group: Option<u32>,
     }
 }
 

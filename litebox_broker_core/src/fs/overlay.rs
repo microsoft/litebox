@@ -2213,8 +2213,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         if let ResolvedTarget::File(file) = &h
             && file.file_type() == FileType::SymbolicLink

@@ -190,7 +190,7 @@ impl<P: ShimPlatform> Task<P> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        let context = Self::fs_context(self.params.uid, self.params.gid)?;
+        let context = Self::fs_context(self.params.uid, self.params.gid);
         let status = self
             .global
             .litebox

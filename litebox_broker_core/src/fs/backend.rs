@@ -379,8 +379,8 @@ pub trait Backend: Send + Sync + Any {
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a

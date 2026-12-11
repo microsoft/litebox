@@ -872,7 +872,7 @@ fn request_codec_round_trips_all_variants() {
             address: largest_sequence,
             user: FileUser {
                 user: 1000,
-                group: u16::MAX
+                group: u32::MAX
             },
             mode: FileMode::from_bits(0o755).unwrap(),
         })),
@@ -1572,8 +1572,8 @@ fn response_codec_round_trips_all_variants() {
             mode: FileMode::from_bits(0o620).unwrap(),
             size: u64::MAX,
             owner: FileUser {
-                user: u16::MAX,
-                group: u16::MAX
+                user: u32::MAX,
+                group: u32::MAX
             },
             node_info: FileNodeInfo {
                 dev: u64::MAX,
@@ -1601,8 +1601,8 @@ fn response_codec_round_trips_all_variants() {
             mode: FileMode::from_bits(0o620).unwrap(),
             size: u64::MAX,
             owner: FileUser {
-                user: u16::MAX,
-                group: u16::MAX
+                user: u32::MAX,
+                group: u32::MAX
             },
             node_info: FileNodeInfo {
                 dev: u64::MAX,
@@ -1793,7 +1793,7 @@ fn response_codec_round_trips_all_variants() {
             Err(WireError::WrongMessagePhase)
         );
     }
-    assert_eq!(maximum_encoded_size, 96);
+    assert_eq!(maximum_encoded_size, 100);
 }
 
 #[test]
@@ -2396,16 +2396,16 @@ fn decode_rejects_malformed_fs_request_frames() {
     invalid_dir[11] = 0xff;
     assert_eq!(decode_request(&invalid_dir), Err(WireError::InvalidTag));
     let mut unknown_access = open.clone();
-    unknown_access[25] = 0xff;
+    unknown_access[29] = 0xff;
     assert_eq!(decode_request(&unknown_access), Err(WireError::InvalidTag));
     let mut unsupported_flags = open.clone();
-    unsupported_flags[26..28].copy_from_slice(&(1u16 << 15).to_le_bytes());
+    unsupported_flags[30..32].copy_from_slice(&(1u16 << 15).to_le_bytes());
     assert_eq!(
         decode_request(&unsupported_flags),
         Err(WireError::InvalidTag)
     );
     let mut unsupported_mode = open.clone();
-    unsupported_mode[28..30].copy_from_slice(&0o10000u16.to_le_bytes());
+    unsupported_mode[32..34].copy_from_slice(&0o10000u16.to_le_bytes());
     assert_eq!(
         decode_request(&unsupported_mode),
         Err(WireError::InvalidTag)
@@ -2447,7 +2447,7 @@ fn decode_rejects_malformed_fs_request_frames() {
         })),
     };
     let mut invalid_user = encode_request(&chown);
-    let user_tag = invalid_user.len() - 4;
+    let user_tag = invalid_user.len() - 6;
     invalid_user[user_tag] = 2;
     assert_eq!(decode_request(&invalid_user), Err(WireError::InvalidTag));
 }

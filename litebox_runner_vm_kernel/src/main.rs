@@ -164,13 +164,15 @@ fn kernel_main(kernel: Kernel) -> ! {
 ///
 /// # Panics
 ///
-/// If the command line gives only one of the IDs, or one that is not a 16-bit number.
+/// If the command line gives only one of the IDs, or one that is not a number below `u32::MAX`.
 fn guest_user_args(kernel: &Kernel) -> Vec<CString> {
     let id = |key: &str| {
         let value = kernel.boot_info.cmdline_value(key)?;
-        let id: u16 = value
-            .parse()
-            .unwrap_or_else(|_| panic!("{key}={value}: not a 16-bit ID"));
+        let id = value
+            .parse::<u32>()
+            .ok()
+            .filter(|&id| id != u32::MAX)
+            .unwrap_or_else(|| panic!("{key}={value}: not a valid ID"));
         Some(id)
     };
     match (id(init::GUEST_UID_KEY), id(init::GUEST_GID_KEY)) {

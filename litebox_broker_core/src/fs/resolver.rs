@@ -1651,8 +1651,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         context: impl Into<Context<'a>>,
         anchor: Option<DirAnchor>,
         path: &str,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         let context = context.into();
         let (path, walked) = self
@@ -1669,8 +1669,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         &self,
         context: Context<'_>,
         entry: &ResolverEntry<Backend>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         let target = self
             .walk_to_open_object(&context, entry)
@@ -1682,8 +1682,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         &self,
         context: &Context<'_>,
         target: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         if !Self::may_change_metadata(context, &target) {
             return Err(ChownError::NotTheOwner);

@@ -1810,8 +1810,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         match h {
             ResolvedTarget::File(h) => {

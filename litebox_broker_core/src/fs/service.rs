@@ -285,8 +285,8 @@ trait OpenFile: Send + Sync {
     fn chown_handle(
         &self,
         context: Context<'_>,
-        owner: Option<u16>,
-        group: Option<u16>,
+        owner: Option<u32>,
+        group: Option<u32>,
     ) -> ServiceResult<()>;
     fn as_any(&self) -> &dyn Any;
 }
@@ -398,8 +398,8 @@ impl OpenFile for PathOnlyObject {
     fn chown_handle(
         &self,
         _context: Context<'_>,
-        _owner: Option<u16>,
-        _group: Option<u16>,
+        _owner: Option<u32>,
+        _group: Option<u32>,
     ) -> ServiceResult<()> {
         Ok(Err(FileError::PathOnly))
     }
@@ -485,8 +485,8 @@ mod private {
             _directory: Option<&File>,
             _path: &str,
             _context: Context<'_>,
-            _user: Option<u16>,
-            _group: Option<u16>,
+            _user: Option<u32>,
+            _group: Option<u32>,
         ) -> ServiceResult<()> {
             Err(BrokerError::UnsupportedOperation)
         }
@@ -738,8 +738,8 @@ where
         directory: Option<&File>,
         path: &str,
         context: Context<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> ServiceResult<()> {
         Ok(Resolver::chown(
             self,
@@ -1252,8 +1252,8 @@ where
     fn chown_handle(
         &self,
         context: Context<'_>,
-        owner: Option<u16>,
-        group: Option<u16>,
+        owner: Option<u32>,
+        group: Option<u32>,
     ) -> ServiceResult<()> {
         self.change_metadata(context.caller(), |resolver, entry| {
             resolver
@@ -1991,8 +1991,8 @@ pub fn chown(
     directory: impl Into<PathAnchor>,
     path: &str,
     acting_user: FileUser,
-    user: Option<u16>,
-    group: Option<u16>,
+    user: Option<u32>,
+    group: Option<u32>,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
     with_path_anchor(process, directory, path, |dir| {

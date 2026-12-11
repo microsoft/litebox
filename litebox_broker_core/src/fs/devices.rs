@@ -780,8 +780,8 @@ impl Backend for Devices {
     fn chown(
         &self,
         _h: ResolvedTarget<'_>,
-        _user: Option<u16>,
-        _group: Option<u16>,
+        _user: Option<u32>,
+        _group: Option<u32>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

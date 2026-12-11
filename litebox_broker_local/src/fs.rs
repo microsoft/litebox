@@ -375,8 +375,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         dir: PathAnchor,
         path: &str,
         acting_user: FileUser,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         match self.request_file(FileRequest::Chown(ChownFileRequest {

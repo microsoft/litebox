@@ -1185,10 +1185,7 @@ fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
     let server = Server::shared(Config::default());
     let export = server.lock().unwrap().export_dir.path().to_path_buf();
     let owner = std::fs::metadata(&export).unwrap();
-    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
-        std::eprintln!("skipping failed rmdir: host uid or gid does not fit a guest id");
-        return;
-    };
+    let (uid, gid) = (owner.uid(), owner.gid());
     let user = UserInfo {
         user: uid,
         group: gid,
@@ -1260,10 +1257,7 @@ fn overlay_dir_sync_reaches_copied_up_upper() {
     let server = Server::shared(Config::default());
     let export = server.lock().unwrap().export_dir.path().to_path_buf();
     let owner = std::fs::metadata(&export).unwrap();
-    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
-        std::eprintln!("skipping overlay sync: host uid or gid does not fit a guest id");
-        return;
-    };
+    let (uid, gid) = (owner.uid(), owner.gid());
     let user = UserInfo {
         user: uid,
         group: gid,

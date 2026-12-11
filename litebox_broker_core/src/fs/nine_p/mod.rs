@@ -756,7 +756,7 @@ where
             name,
             fcall::LOpenFlags::O_RDWR,
             metadata.mode.bits().into(),
-            u32::from(metadata.owner.group),
+            metadata.owner.group,
         )?;
         Ok(FileHandle::from_typed::<Self>(NinePFileHandle {
             fid: self.own(fid),
@@ -789,7 +789,7 @@ where
             &dir.fid.fid,
             name,
             metadata.mode.bits().into(),
-            u32::from(metadata.owner.group),
+            metadata.owner.group,
         )?;
         // `Tmkdir` only reports the new directory's qid, so a walk is needed to address it.
         //
@@ -905,8 +905,8 @@ where
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
@@ -917,14 +917,14 @@ where
         let uid = match user {
             Some(u) => {
                 valid |= fcall::SetattrMask::UID;
-                u32::from(u)
+                u
             }
             None => 0,
         };
         let gid = match group {
             Some(g) => {
                 valid |= fcall::SetattrMask::GID;
-                u32::from(g)
+                g
             }
             None => 0,
         };
@@ -1017,13 +1017,6 @@ fn qid_type_to_file_type(qid_type: fcall::QidType) -> super::FileType {
     }
 }
 
-/// A server's user or group id as the guest's: one beyond `u16` (e.g., the host's, which QEMU's
-/// `security_model=none` passes through) is the overflow id, as for the userland broker's host
-/// files.
-fn guest_id(id: u32) -> u16 {
-    u16::try_from(id).unwrap_or(super::tar_ro::OVERFLOW_ID)
-}
-
 /// Convert getattr response to FileStatus
 ///
 /// Inode numbers come from the server's qids; `device_id` is the device the caller reports this
@@ -1061,8 +1054,8 @@ fn rgetattr_to_file_status(
             mode: super::Mode::from_u32_bits_truncate(attr.stat.mode),
             size: attr.stat.size,
             owner: super::UserInfo {
-                user: guest_id(attr.stat.uid),
-                group: guest_id(attr.stat.gid),
+                user: attr.stat.uid,
+                group: attr.stat.gid,
             },
             node_info: super::NodeInfo {
                 dev: device_id,
@@ -1087,12 +1080,12 @@ fn rgetattr_to_file_status(
             },
             owner: super::UserInfo {
                 user: if attr.valid.contains(fcall::GetattrMask::UID) {
-                    guest_id(attr.stat.uid)
+                    attr.stat.uid
                 } else {
                     0
                 },
                 group: if attr.valid.contains(fcall::GetattrMask::GID) {
-                    guest_id(attr.stat.gid)
+                    attr.stat.gid
                 } else {
                     0
                 },
