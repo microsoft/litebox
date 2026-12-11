@@ -38,8 +38,9 @@ use super::{DirEntry, FileType};
 use super::{
     Mode, NodeInfo, OFlags, UserInfo,
     backend::{
-        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, OwnerChange,
-        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, ModeChange,
+        OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+        ResolvedTarget,
     },
     errors::{
         ChmodError, ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
@@ -484,11 +485,11 @@ impl super::backend::Backend for TarRo {
         Err(super::errors::SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(&self, _h: ResolvedTarget<'_>, _mode: Mode) -> Result<(), ChmodError> {
+    fn chmod(&self, _h: ResolvedTarget<'_>, _change: ModeChange) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, _h: HandleRef<'_>, _change: ModeChange) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 

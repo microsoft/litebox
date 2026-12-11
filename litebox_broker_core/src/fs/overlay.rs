@@ -27,7 +27,7 @@ use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    HandleRef, LinkTarget, ModeChange, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
     ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -2194,7 +2194,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
 
     /// Changes an upper file in place. A file still in a lower layer must be copied up first,
     /// which needs its name, as does a directory.
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, h: HandleRef<'_>, change: ModeChange) -> Result<bool, ChmodError> {
         let HandleRef::File(handle) = h else {
             return Ok(false);
         };
@@ -2202,17 +2202,17 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chmod_handle(HandleRef::File(handle), mode)
+            backend.try_chmod_handle(HandleRef::File(handle), change)
         })
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
+    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError> {
         if let ResolvedTarget::File(file) = &h
             && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChmodError::IsSymlink);
         }
-        self.with_upper(h, |target| self.upper.chmod(target, mode))
+        self.with_upper(h, |target| self.upper.chmod(target, change))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChmodError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChmodError::ReadOnlyFileSystem,

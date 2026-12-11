@@ -184,6 +184,10 @@ pub enum ChmodError {
     ReadOnlyFileSystem,
     #[error("the named file is a symbolic link")]
     IsSymlink,
+    /// The object's owner or mode changed after the change was authorized (see
+    /// [`super::backend::ExpectedPermissions`]). Only backends report it; the resolver retries.
+    #[error("the file's permissions changed concurrently")]
+    Stale,
     #[error("I/O error")]
     Io,
     #[error(transparent)]
@@ -220,6 +224,9 @@ pub enum ChownError {
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
+    /// As [`ChmodError::Stale`].
+    #[error("the file's permissions changed concurrently")]
+    Stale,
     #[error("I/O error")]
     Io,
     #[error(transparent)]

@@ -201,6 +201,15 @@ fn owner_change(
         user,
         group,
         clear_mode: Mode::empty(),
+        expected: None,
+    }
+}
+
+#[cfg(unix)]
+fn mode_change(mode: Mode) -> litebox_broker_core::fs::backend::ModeChange {
+    litebox_broker_core::fs::backend::ModeChange {
+        mode,
+        expected: None,
     }
 }
 
@@ -582,7 +591,7 @@ fn canonical_root_live_io_and_open_file_handles() {
     local
         .chmod(
             ResolvedTarget::File(resolved_file(&local, "moved_file")),
-            Mode::RUSR,
+            mode_change(Mode::RUSR),
         )
         .unwrap();
     assert_eq!(
@@ -837,7 +846,9 @@ fn resolution_is_unopened_and_reports_component_failures() {
                 .mode,
             Mode::empty()
         );
-        local.chmod(target, Mode::RUSR | Mode::WUSR).unwrap();
+        local
+            .chmod(target, mode_change(Mode::RUSR | Mode::WUSR))
+            .unwrap();
     }
     assert_eq!(fs::read(temp.path().join("file")).unwrap(), b"intact");
     for (components, component, non_directory) in [
@@ -1561,7 +1572,7 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         second
             .chmod(
                 ResolvedTarget::File(resolved_file(&first, "f")),
-                Mode::empty()
+                mode_change(Mode::empty())
             )
             .is_err()
     );
@@ -1599,7 +1610,7 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     first
         .chmod(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            Mode::RUSR | Mode::SUID | Mode::SGID,
+            mode_change(Mode::RUSR | Mode::SUID | Mode::SGID),
         )
         .unwrap();
     assert_eq!(

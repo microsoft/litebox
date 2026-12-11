@@ -902,21 +902,15 @@ where
 
     /// Runs `change` on the open entry through the caller's resolver when it shares both the
     /// object and the anchor the entry was opened from, since changing metadata may walk to it.
-    /// With `lock_metadata`, `change` runs holding the resolver's metadata lock, taken before the
-    /// entry's like a pathname change, whose walk may read the entry (through `/proc/self/fd`).
     fn change_metadata<T>(
         &self,
         caller: Caller<'_>,
-        lock_metadata: bool,
         change: impl FnOnce(&Resolver<Platform, Backend>, &ResolverEntry<Backend>) -> T,
     ) -> Result<T> {
         let view = caller_view(caller)?;
-        let _metadata = lock_metadata.then(|| self.resolver.lock_metadata());
         let entry = self.entry.read();
         let resolver = self.resolver_for(view.as_deref(), |view| {
-            view.shares_metadata_lock(&self.resolver)
-                && view.shares_object(&self.resolver, &entry)
-                && view.shares_anchor(&self.resolver, &entry)
+            view.shares_object(&self.resolver, &entry) && view.shares_anchor(&self.resolver, &entry)
         });
         Ok(change(resolver, &entry))
     }
@@ -1243,7 +1237,7 @@ where
     }
 
     fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), false, |resolver, entry| {
+        self.change_metadata(context.caller(), |resolver, entry| {
             resolver
                 .set_times(context, entry, times)
                 .map_err(file_set_times_error)
@@ -1251,9 +1245,9 @@ where
     }
 
     fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), true, |resolver, entry| {
+        self.change_metadata(context.caller(), |resolver, entry| {
             resolver
-                .chmod_handle_locked(context, entry, mode & FileMode::SUPPORTED)
+                .chmod_handle(context, entry, mode & FileMode::SUPPORTED)
                 .map_err(file_chmod_error)
         })
     }
@@ -1264,9 +1258,9 @@ where
         user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), true, |resolver, entry| {
+        self.change_metadata(context.caller(), |resolver, entry| {
             resolver
-                .chown_handle_locked(context, entry, user, group)
+                .chown_handle(context, entry, user, group)
                 .map_err(file_chown_error)
         })
     }
@@ -2455,7 +2449,8 @@ fn file_chmod_error(error: ChmodError) -> FileError {
         ChmodError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChmodError::PathError(error) => file_path_error(error),
         // Unreachable by path: chmod follows symbolic links.
-        ChmodError::IsSymlink | ChmodError::Io => FileError::Io,
+        // The resolver retries stale changes before failing with `Io`.
+        ChmodError::IsSymlink | ChmodError::Stale | ChmodError::Io => FileError::Io,
     }
 }
 
@@ -2465,7 +2460,7 @@ fn file_chown_error(error: ChownError) -> FileError {
         ChownError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChownError::PathError(error) => file_path_error(error),
         ChownError::NotSupported => FileError::NotSupported,
-        ChownError::Io => FileError::Io,
+        ChownError::Stale | ChownError::Io => FileError::Io,
     }
 }
 

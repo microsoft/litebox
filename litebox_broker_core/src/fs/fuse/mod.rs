@@ -25,8 +25,8 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, FileHandle, HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo,
-    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, ModeChange, OwnerChange, PermissionCheck,
+    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1142,7 +1142,8 @@ where
         Ok(())
     }
 
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, h: HandleRef<'_>, change: ModeChange) -> Result<bool, ChmodError> {
+        let mode = change.mode;
         self.setattr_handle(
             h,
             client::SetAttr {
@@ -1154,7 +1155,8 @@ where
         Ok(true)
     }
 
-    fn chmod(&self, target: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
+    fn chmod(&self, target: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError> {
+        let mode = change.mode;
         let node = Self::target_node(target);
         self.setattr(
             &node,

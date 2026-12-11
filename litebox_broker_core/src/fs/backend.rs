@@ -366,16 +366,18 @@ pub trait Backend: Send + Sync + Any {
         times: &SetFileTimes,
     ) -> Result<(), SetTimesError>;
 
-    /// Update a resolved target's permissions.
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError>;
+    /// Apply an authorized permission change to a resolved target, failing with
+    /// [`ChmodError::Stale`] if its `expected` permissions no longer hold.
+    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
     /// did. A backend whose handle lacks what the change needs returns `false`, so the resolver
     /// walks to the object, verifying its identity, and changes it through [`Self::chmod`].
     #[must_use = "`false` means the mode was not changed and the object must be walked to"]
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError>;
+    fn try_chmod_handle(&self, h: HandleRef<'_>, change: ModeChange) -> Result<bool, ChmodError>;
 
-    /// Apply an authorized ownership change to a resolved target.
+    /// Apply an authorized ownership change to a resolved target, failing with
+    /// [`ChownError::Stale`] if its `expected` permissions no longer hold.
     fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
@@ -394,6 +396,36 @@ pub trait Backend: Send + Sync + Any {
     fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError>;
 }
 
+/// The owner and mode the resolver authorized a metadata change against. A backend applies the
+/// change only if the object still has them, checked under the same lock as the change, and
+/// otherwise fails with a `Stale` error so the resolver authorizes it again. The resolver sets
+/// this only for objects it checks ([`PermissionCheck::ByResolver`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedPermissions {
+    /// The owner the change was authorized against.
+    pub owner: UserInfo,
+    /// The mode the change was authorized against.
+    pub mode: Mode,
+}
+
+impl From<&PermissionInfo> for ExpectedPermissions {
+    fn from(permissions: &PermissionInfo) -> Self {
+        Self {
+            owner: permissions.owner,
+            mode: permissions.mode,
+        }
+    }
+}
+
+/// A permission change the resolver has authorized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModeChange {
+    /// The new mode.
+    pub mode: Mode,
+    /// What the object must still have for the change to apply.
+    pub expected: Option<ExpectedPermissions>,
+}
+
 /// An ownership change the resolver has authorized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerChange {
@@ -405,6 +437,8 @@ pub struct OwnerChange {
     /// it checks ([`PermissionCheck::ByResolver`]); self-enforcing backends get none and apply
     /// their own rules.
     pub clear_mode: Mode,
+    /// What the object must still have for the change to apply.
+    pub expected: Option<ExpectedPermissions>,
 }
 
 /// Concrete handle types used by a backend.
