@@ -13,7 +13,6 @@ use litebox::{
         ComputeParams, DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _,
         RootKey,
     },
-    utils::TruncateExt,
 };
 use litebox_common_linux::errno::Errno;
 use litebox_common_optee::PAGE_SIZE;
