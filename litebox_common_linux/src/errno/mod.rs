@@ -579,179 +579,28 @@ impl From<litebox::fs::errors::StatusFlagsError> for Errno {
     }
 }
 
-impl From<litebox::inet_socket::errors::SocketError> for Errno {
-    fn from(value: litebox::inet_socket::errors::SocketError) -> Self {
-        match value {
-            litebox::inet_socket::errors::SocketError::UnsupportedType => Errno::ESOCKTNOSUPPORT,
-            litebox::inet_socket::errors::SocketError::BrokerUnavailable => Errno::EAFNOSUPPORT,
-            litebox::inet_socket::errors::SocketError::ResourceExhausted => Errno::ENOBUFS,
-            litebox::inet_socket::errors::SocketError::PermissionDenied => Errno::EACCES,
-            litebox::inet_socket::errors::SocketError::BackendFailure => Errno::EIO,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::AcceptError> for Errno {
-    fn from(value: litebox::inet_socket::errors::AcceptError) -> Self {
-        match value {
-            litebox::inet_socket::errors::AcceptError::NotListening => Errno::EINVAL,
-            litebox::inet_socket::errors::AcceptError::NoConnectionsReady
-            | litebox::inet_socket::errors::AcceptError::NonBlocking => Errno::EAGAIN,
-            litebox::inet_socket::errors::AcceptError::UnsupportedOperation => Errno::EOPNOTSUPP,
-            litebox::inet_socket::errors::AcceptError::OperationFailed(error) => error.into(),
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::BindError> for Errno {
-    fn from(value: litebox::inet_socket::errors::BindError) -> Self {
-        match value {
-            litebox::inet_socket::errors::BindError::UnsupportedAddress(_) => Errno::EAFNOSUPPORT,
-            litebox::inet_socket::errors::BindError::PortAlreadyInUse(_) => Errno::EADDRINUSE,
-            litebox::inet_socket::errors::BindError::UnsupportedOperation => Errno::EOPNOTSUPP,
-            litebox::inet_socket::errors::BindError::OperationFailed(error) => error.into(),
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::ConnectError> for Errno {
-    fn from(value: litebox::inet_socket::errors::ConnectError) -> Self {
-        match value {
-            litebox::inet_socket::errors::ConnectError::UnsupportedAddress(_) => {
-                Errno::EAFNOSUPPORT
-            }
-            litebox::inet_socket::errors::ConnectError::InProgress => Errno::EINPROGRESS,
-            litebox::inet_socket::errors::ConnectError::AlreadyInProgress => Errno::EALREADY,
-            litebox::inet_socket::errors::ConnectError::AlreadyConnected => Errno::EISCONN,
-            litebox::inet_socket::errors::ConnectError::InvalidState => Errno::ECONNREFUSED,
-            litebox::inet_socket::errors::ConnectError::TimedOut => Errno::ETIMEDOUT,
-            litebox::inet_socket::errors::ConnectError::OperationFailed(error) => error.into(),
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::SocketAsyncError> for Errno {
-    fn from(value: litebox::inet_socket::errors::SocketAsyncError) -> Self {
-        match value {
-            litebox::inet_socket::errors::SocketAsyncError::ConnectionRefused => {
-                Errno::ECONNREFUSED
-            }
-            litebox::inet_socket::errors::SocketAsyncError::ConnectionReset => Errno::ECONNRESET,
-            litebox::inet_socket::errors::SocketAsyncError::TimedOut => Errno::ETIMEDOUT,
-            litebox::inet_socket::errors::SocketAsyncError::ConnectionAborted => {
-                Errno::ECONNABORTED
-            }
-            litebox::inet_socket::errors::SocketAsyncError::NetworkUnreachable => {
-                Errno::ENETUNREACH
-            }
-            litebox::inet_socket::errors::SocketAsyncError::HostUnreachable => Errno::EHOSTUNREACH,
-            litebox::inet_socket::errors::SocketAsyncError::AddressInUse => Errno::EADDRINUSE,
-            litebox::inet_socket::errors::SocketAsyncError::AddressNotAvailable => {
-                Errno::EADDRNOTAVAIL
-            }
-            litebox::inet_socket::errors::SocketAsyncError::NotConnected => Errno::ENOTCONN,
-            litebox::inet_socket::errors::SocketAsyncError::InvalidArgument => Errno::EINVAL,
-            litebox::inet_socket::errors::SocketAsyncError::PolicyDenied => Errno::EACCES,
-            litebox::inet_socket::errors::SocketAsyncError::ResourceExhausted => Errno::ENOBUFS,
-            litebox::inet_socket::errors::SocketAsyncError::UnsupportedOperation => {
-                Errno::EOPNOTSUPP
-            }
-            litebox::inet_socket::errors::SocketAsyncError::BackendFailure => Errno::EIO,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::ShutdownError> for Errno {
-    fn from(value: litebox::inet_socket::errors::ShutdownError) -> Self {
-        match value {
-            litebox::inet_socket::errors::ShutdownError::Listening => Errno::ENOTCONN,
-            litebox::inet_socket::errors::ShutdownError::UnsupportedOperation => Errno::EOPNOTSUPP,
-            litebox::inet_socket::errors::ShutdownError::OperationFailed(error) => error.into(),
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl TryFrom<Errno> for litebox::inet_socket::errors::SocketAsyncError {
-    type Error = Errno;
-
-    fn try_from(value: Errno) -> Result<Self, Self::Error> {
-        match value {
-            Errno::ECONNREFUSED => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::ConnectionRefused)
-            }
-            Errno::ECONNRESET => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::ConnectionReset)
-            }
-            Errno::ETIMEDOUT => Ok(litebox::inet_socket::errors::SocketAsyncError::TimedOut),
-            Errno::ECONNABORTED => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::ConnectionAborted)
-            }
-            Errno::ENETUNREACH => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::NetworkUnreachable)
-            }
-            Errno::EHOSTUNREACH => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::HostUnreachable)
-            }
-            Errno::EADDRINUSE => Ok(litebox::inet_socket::errors::SocketAsyncError::AddressInUse),
-            Errno::EADDRNOTAVAIL => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::AddressNotAvailable)
-            }
-            Errno::ENOTCONN => Ok(litebox::inet_socket::errors::SocketAsyncError::NotConnected),
-            Errno::EINVAL => Ok(litebox::inet_socket::errors::SocketAsyncError::InvalidArgument),
-            Errno::EACCES => Ok(litebox::inet_socket::errors::SocketAsyncError::PolicyDenied),
-            Errno::ENOBUFS => Ok(litebox::inet_socket::errors::SocketAsyncError::ResourceExhausted),
-            Errno::EOPNOTSUPP => {
-                Ok(litebox::inet_socket::errors::SocketAsyncError::UnsupportedOperation)
-            }
-            Errno::EIO => Ok(litebox::inet_socket::errors::SocketAsyncError::BackendFailure),
-            _ => Err(value),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::RemoteAddrError> for Errno {
-    fn from(value: litebox::inet_socket::errors::RemoteAddrError) -> Self {
-        match value {
-            litebox::inet_socket::errors::RemoteAddrError::NotConnected => Errno::ENOTCONN,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::ListenError> for Errno {
-    fn from(value: litebox::inet_socket::errors::ListenError) -> Self {
-        match value {
-            litebox::inet_socket::errors::ListenError::InvalidAddress => Errno::EINVAL,
-            litebox::inet_socket::errors::ListenError::InvalidState => Errno::EINVAL,
-            litebox::inet_socket::errors::ListenError::UnsupportedOperation => Errno::EOPNOTSUPP,
-            litebox::inet_socket::errors::ListenError::OperationFailed(error) => error.into(),
-
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::inet_socket::errors::SocketWriteError> for Errno {
-    fn from(value: litebox::inet_socket::errors::SocketWriteError) -> Self {
-        match value {
-            litebox::inet_socket::errors::SocketWriteError::WriteShutdown
-            | litebox::inet_socket::errors::SocketWriteError::NotConnected
-            | litebox::inet_socket::errors::SocketWriteError::ConnectionClosed => Errno::EPIPE,
-            litebox::inet_socket::errors::SocketWriteError::Unaddressable => Errno::EINVAL,
-            litebox::inet_socket::errors::SocketWriteError::BufferFull
-            | litebox::inet_socket::errors::SocketWriteError::NonBlocking => Errno::EAGAIN,
-            litebox::inet_socket::errors::SocketWriteError::MessageTooLong => Errno::EMSGSIZE,
-            litebox::inet_socket::errors::SocketWriteError::DestinationAddressRequired => {
-                Errno::EDESTADDRREQ
-            }
-            litebox::inet_socket::errors::SocketWriteError::Fault => Errno::EFAULT,
-            litebox::inet_socket::errors::SocketWriteError::Socket(error) => error.into(),
+impl From<litebox_broker_protocol::socket::SocketError> for Errno {
+    fn from(error: litebox_broker_protocol::socket::SocketError) -> Self {
+        use litebox_broker_protocol::socket::SocketError as E;
+        match error {
+            E::ConnectionRefused => Self::ECONNREFUSED,
+            E::ConnectionReset => Self::ECONNRESET,
+            E::ConnectionAborted => Self::ECONNABORTED,
+            E::NetworkUnreachable => Self::ENETUNREACH,
+            E::HostUnreachable => Self::EHOSTUNREACH,
+            E::TimedOut => Self::ETIMEDOUT,
+            E::AddressInUse => Self::EADDRINUSE,
+            E::AddressNotAvailable => Self::EADDRNOTAVAIL,
+            E::NotConnected => Self::ENOTCONN,
+            E::Listening | E::InvalidArgument => Self::EINVAL,
+            E::PolicyDenied => Self::EACCES,
+            E::AlreadyConnected => Self::EISCONN,
+            E::AlreadyInProgress => Self::EALREADY,
+            E::Shutdown => Self::EPIPE,
+            E::DestinationAddressRequired => Self::EDESTADDRREQ,
+            E::ResourceExhausted => Self::ENOBUFS,
+            E::UnsupportedOperation => Self::EOPNOTSUPP,
+            _ => Self::EIO,
         }
     }
 }

@@ -188,6 +188,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
+    /// Binds the socket to `address`, applying the task's umask to any filesystem node created.
     pub(super) fn unix_bind(&self, fd: FdInfo, address: UnixSocketAddr) -> Result<(), Errno> {
         let mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO) & !self.fs.borrow().umask();
         let user = acting_user(self);
@@ -330,6 +331,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .map_err(io_errno)
     }
 
+    /// Receives into `buf`, returning the full message length for datagrams and sequenced
+    /// packets, even if it exceeds the buffer size. The caller handles `MSG_TRUNC`.
+    ///
+    /// LiteBox bounds the receive by the socket's receive timeout. This path does not support
+    /// `MSG_WAITALL`.
+    ///
+    /// For datagrams and sequenced packets, `source` can receive the sender's name. Carried
+    /// descriptors are stored in `fds` up to its limit; unreported descriptors are discarded
+    /// unless peeking.
     pub(super) fn unix_receive(
         &self,
         fd: FdInfo,
@@ -371,17 +381,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if let Some(fds) = fds {
             fds.truncated = received.truncated;
             for fd in &received.fds {
-                let cached = mutation
-                    .as_ref()
-                    .ok_or(Errno::EIO)
-                    .and_then(|mutation| mutation.install(&self.global, fd.revision, fd.info));
-                match cached {
-                    Ok(closed) => self.finalize_closed(closed),
-                    Err(error) => {
-                        self.rollback_received_fds(&received.fds);
-                        return Err(error);
-                    }
-                }
+                let Some(mutation) = &mutation else {
+                    self.rollback_received_fds(&received.fds);
+                    return Err(Errno::EIO);
+                };
+                self.finalize_closed(mutation.install(fd.revision, fd.info));
             }
             fds.installed = received.fds;
         }
@@ -645,10 +649,7 @@ mod tests {
             .expect("close socket failed");
     }
 
-    fn typed_socket(
-        task: &TestTask,
-        fd: GuestFd,
-    ) -> crate::syscalls::net::SocketFd<crate::syscalls::tests::TestPlatform> {
+    fn typed_socket(task: &TestTask, fd: GuestFd) -> crate::syscalls::net::SocketFd {
         task.files
             .borrow()
             .socket_from_raw(i32::try_from(fd.0).unwrap())

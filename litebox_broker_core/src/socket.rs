@@ -30,6 +30,8 @@ use crate::quota::QuotaReservation;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, SharedReadinessWatchers};
 use crate::{BrokerCore, BrokerError, BrokerProcess, ProcessKey, Result};
 
+mod fd;
+
 pub mod stream;
 
 const DEFAULT_TCP_LISTEN_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
@@ -1054,13 +1056,21 @@ pub fn connect(
     address: SocketAddrV4,
 ) -> Result<SocketOutcome<SocketConnectionStatus>> {
     let object = process.authorized_object(handle, ObjectRights::WRITE)?;
-    let result = if read_socket(&object, |socket| is_udp(socket.create_request))? {
-        connect_datagram(process, &object, address)
-    } else {
-        connect_stream(process, &object, address)
-    };
+    let result = connect_socket(process, &object, address);
     sync_readiness(&object);
     result
+}
+
+fn connect_socket(
+    process: &BrokerProcess,
+    object: &RwLock<ObjectEntry>,
+    address: SocketAddrV4,
+) -> Result<SocketOutcome<SocketConnectionStatus>> {
+    if read_socket(object, |socket| is_udp(socket.create_request))? {
+        connect_datagram(process, object, address)
+    } else {
+        connect_stream(process, object, address)
+    }
 }
 
 fn connect_stream(
@@ -1188,8 +1198,14 @@ pub fn get_name(
 ) -> Result<Option<SocketAddrV4>> {
     let object = process
         .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    refresh(&object, !peer);
-    let address = read_socket_after_connect(&object, |socket| {
+    let address = socket_name(&object, peer);
+    sync_readiness(&object);
+    address
+}
+
+fn socket_name(object: &RwLock<ObjectEntry>, peer: bool) -> Result<Option<SocketAddrV4>> {
+    refresh(object, !peer);
+    read_socket_after_connect(object, |socket| {
         if peer {
             socket
                 .peer_address
@@ -1197,23 +1213,24 @@ pub fn get_name(
         } else {
             socket.local_address
         }
-    });
-    sync_readiness(&object);
-    address
+    })
 }
 
 /// Takes a socket's oldest pending error.
 pub fn take_error(process: &BrokerProcess, handle: ObjectHandle) -> Result<Option<SocketError>> {
     let object = process
         .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    let (resource, udp) = read_socket(&object, |socket| {
-        (socket.resource(), is_udp(socket.create_request))
-    })?;
-    let error_queries = resource.error_queries.lock();
-    let error = take_pending_error(&object, udp, true);
-    drop(error_queries);
+    let error = take_socket_error(&object)?;
     sync_readiness(&object);
     Ok(error)
+}
+
+fn take_socket_error(object: &RwLock<ObjectEntry>) -> Result<Option<SocketError>> {
+    let (resource, udp) = read_socket(object, |socket| {
+        (socket.resource(), is_udp(socket.create_request))
+    })?;
+    let _error_queries = resource.error_queries.lock();
+    Ok(take_pending_error(object, udp, true))
 }
 
 /// Makes `error` a socket's oldest pending error.
@@ -1593,8 +1610,17 @@ pub fn accept(
     flags: FileOpenFlags,
     readiness_sink: Arc<dyn ReadinessSink>,
 ) -> Result<SocketOutcome<AcceptedBrokerSocket>> {
-    let status = StatusFlags::new(flags)?;
     let listener = process.authorized_object(handle, ObjectRights::WAIT)?;
+    accept_socket(process, &listener, flags, readiness_sink)
+}
+
+fn accept_socket(
+    process: &BrokerProcess,
+    listener: &RwLock<ObjectEntry>,
+    flags: FileOpenFlags,
+    readiness_sink: Arc<dyn ReadinessSink>,
+) -> Result<SocketOutcome<AcceptedBrokerSocket>> {
+    let status = StatusFlags::new(flags)?;
     let (listener_resource, create_request, nonblocking, listener_address) = {
         let listener = listener.read();
         let ObjectEntry::Socket(socket) = &*listener else {
@@ -2249,6 +2275,10 @@ pub fn set_option(
     value: SocketOptionValue,
 ) -> Result<()> {
     let object = process.authorized_object(handle, ObjectRights::WRITE)?;
+    set_socket_option(&object, value)
+}
+
+fn set_socket_option(object: &RwLock<ObjectEntry>, value: SocketOptionValue) -> Result<()> {
     let mut object = object.write();
     let ObjectEntry::Socket(socket) = &mut *object else {
         return Err(BrokerError::InvalidRights);
@@ -2272,6 +2302,13 @@ pub fn get_option(
 ) -> Result<SocketOptionValue> {
     let object = process
         .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
+    socket_option(&object, name)
+}
+
+fn socket_option(
+    object: &RwLock<ObjectEntry>,
+    name: SocketOptionName,
+) -> Result<SocketOptionValue> {
     let object = object.read();
     let ObjectEntry::Socket(socket) = &*object else {
         return Err(BrokerError::InvalidRights);
@@ -3480,6 +3517,8 @@ pub(crate) struct SocketObject {
     status: StatusFlags,
     /// The options that the transport does not implement (see [`transport_implements_option`]).
     options: SocketOptions,
+    // XXX: IP_RECVERR is stored but does not enable an error queue.
+    receive_errors: bool,
     /// The transport's connection state, which [`Self::view`] refines.
     connection_status: SocketConnectionStatus,
     local_address: Option<SocketAddrV4>,
@@ -3517,6 +3556,7 @@ impl SocketObject {
             create_request,
             status,
             options: SocketOptions::default(),
+            receive_errors: false,
             connection_status: SocketConnectionStatus::Unconnected,
             local_address: None,
             peer_address: None,

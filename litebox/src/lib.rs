@@ -21,7 +21,6 @@ pub mod event;
 pub mod fd;
 pub mod fs;
 pub mod guest_fd;
-pub mod inet_socket;
 pub mod mm;
 pub mod platform;
 pub mod process;

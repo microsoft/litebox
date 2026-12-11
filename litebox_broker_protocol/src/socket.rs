@@ -12,12 +12,11 @@
 use core::net::SocketAddrV4;
 use core::time::Duration;
 
-use crate::ObjectHandle;
 use crate::fs::FileOpenFlags;
-use crate::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
+use crate::shared_buffer::SHARED_BUFFER_SLOT_SIZE;
 use thiserror::Error;
 
-/// Maximum socket bytes transferred by one broker request.
+/// Maximum TCP bytes transferred by one request, except for a peek.
 ///
 /// This remains independent of slot capacity so increasing the shared-buffer
 /// layout does not change existing TCP behavior.
@@ -33,7 +32,7 @@ pub const MAX_UDP_DATAGRAM_SIZE: u32 = 65_507;
 
 const _: () = assert!(MAX_UDP_DATAGRAM_SIZE <= SHARED_BUFFER_SLOT_SIZE);
 
-/// Maximum stream prefix addressable by offset-based peek requests.
+/// Maximum TCP stream prefix addressable by a peek, including offset-based peeks.
 pub const MAX_SOCKET_PEEK_SIZE: u32 = 0x80_000;
 /// Maximum TCP listen backlog accepted by the broker protocol.
 pub const MAX_TCP_LISTEN_BACKLOG: u32 = 4096;
@@ -211,7 +210,7 @@ impl ReceiveFlags {
     pub const NONE: Self = Self(0);
     /// Return data without consuming it.
     pub const PEEK: Self = Self(1 << 0);
-    /// Wait for the requested amount of peeked data when the operation may block.
+    /// Wait for the requested amount of stream data when the operation may block.
     pub const WAITALL: Self = Self(1 << 1);
 
     /// Every receive flag this protocol version defines.
@@ -358,215 +357,23 @@ wire_struct! {
     }
 }
 
-wire_struct! {
-    /// Response to a socket create request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct CreateSocketResponse {
-        /// Handle naming the new socket.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Request to connect a socket to a remote address.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ConnectSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Remote address to connect to.
-        pub address: SocketAddrV4,
-    }
-}
-
-wire_struct! {
-    /// Response to a socket connect request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ConnectSocketResponse {
-        /// Connection state after the nonblocking attempt.
-        pub status: SocketConnectionStatus,
-    }
-}
-
-wire_struct! {
-    /// Request to bind a socket to a local IPv4 address.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct BindSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Requested local address. Port zero requests an ephemeral port.
-        pub address: SocketAddrV4,
-    }
-}
-
-wire_struct! {
-    /// Response to a socket bind request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct BindSocketResponse {
-        /// Local address assigned by the host network stack.
-        pub local_address: SocketAddrV4,
-    }
-}
-
-wire_struct! {
-    /// Request to make a bound socket listen for connections.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ListenSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Maximum pending connection backlog.
-        pub backlog: u32,
-    }
-}
-
-wire_struct! {
-    /// Response to a socket listen request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ListenSocketResponse {
-        /// Local address assigned by the host network stack.
-        pub local_address: SocketAddrV4,
-    }
-}
-
-wire_struct! {
-    /// Request to accept one pending connection.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct AcceptSocketRequest {
-        /// Listening socket handle.
-        pub handle: ObjectHandle,
-        /// Status flags of the accepted socket, within [`FileOpenFlags::STATUS`].
-        pub flags: FileOpenFlags,
-    }
-}
-
-wire_struct! {
-    /// Response containing one accepted broker socket.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct AcceptSocketResponse {
-        /// Handle naming the accepted socket.
-        pub handle: ObjectHandle,
-        /// Local endpoint of the accepted connection.
-        pub local_address: SocketAddrV4,
-        /// Remote endpoint of the accepted connection.
-        pub remote_address: SocketAddrV4,
-    }
-}
-
-wire_enum! {
-    /// Broker-authoritative socket connection state.
-    ///
-    /// The broker only performs non-blocking operations, so a connect that cannot
-    /// complete immediately reports [`Self::Connecting`] rather than waiting. The
-    /// caller waits for write readiness and then finishes the attempt with a
-    /// check-connect request.
-    ///
-    /// Connect and check-connect responses report a failed attempt as an
-    /// operation failure, so they never carry [`Self::Failed`]. Datagram connects
-    /// complete immediately and may replace an existing peer.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[non_exhaustive]
-    pub enum SocketConnectionStatus {
-        /// No connection attempt has started.
-        Unconnected,
-        /// The connection is still being established.
-        Connecting,
-        /// The connection is established.
-        Connected,
-        /// The connection attempt failed.
-        Failed(SocketError),
-    }
-}
-
-wire_struct! {
-    /// Request to send bytes staged in shared memory.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SendSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Leased shared-buffer region containing the staged bytes.
-        pub buffer: SharedBufferSequence,
-        /// Send flags.
-        pub flags: SendFlags,
-    }
-}
-
-wire_struct! {
-    /// Response describing a completed send.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SendSocketResponse {
-        /// Number of bytes accepted by the socket.
-        pub sent: u32,
-    }
-}
-
-wire_struct! {
-    /// Request to send one datagram staged in shared memory.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SendToSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Leased shared-buffer region containing the complete datagram.
-        pub buffer: SharedBufferSequence,
-        /// Send flags.
-        pub flags: SendFlags,
-        /// Explicit destination, or `None` to use the connected peer.
-        pub destination: Option<SocketAddrV4>,
-    }
-}
-
-wire_struct! {
-    /// Response describing a completed atomic datagram send.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SendToSocketResponse {
-        /// Number of bytes accepted by the socket.
-        pub sent: u32,
-    }
-}
-
-wire_struct! {
-    /// Request to receive bytes into shared memory.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ReceiveSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Leased shared-buffer region to receive the bytes.
-        pub buffer: SharedBufferSequence,
-        /// Receive flags.
-        pub flags: ReceiveFlags,
-        /// Byte offset from the start of the stream for a peek request.
-        pub peek_offset: u32,
-        /// Total stream prefix covered by this logical peek.
-        pub peek_length: u32,
-    }
-}
-
-wire_enum! {
-    /// Response to a socket receive request.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[non_exhaustive]
-    pub enum ReceiveSocketResponse {
-        /// Number of bytes placed in the receive region.
-        ///
-        /// Zero is the successful result of a zero-length request. A socket with
-        /// nothing to read yet reports [`ErrorCode::WouldBlock`] instead.
-        ///
-        /// [`ErrorCode::WouldBlock`]: crate::error::ErrorCode::WouldBlock
-        Received(u32),
-        /// The socket's receive direction reached end of stream.
-        EndOfStream,
-    }
-}
-
-wire_struct! {
-    /// Request to receive one datagram into shared memory.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ReceiveFromSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Leased shared-buffer receive region.
-        pub buffer: SharedBufferSequence,
-        /// Datagram receive flags.
-        pub flags: ReceiveFromFlags,
-    }
+/// Broker-authoritative socket connection state.
+///
+/// The broker does not wait for a connection attempt: a TCP connect that cannot
+/// complete immediately enters [`Self::Connecting`]. The caller can wait for
+/// write readiness and then check the attempt's progress. Datagram connects
+/// complete immediately and may replace an existing peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SocketConnectionStatus {
+    /// No connection attempt has started.
+    Unconnected,
+    /// The connection is still being established.
+    Connecting,
+    /// The connection is established.
+    Connected,
+    /// The connection attempt failed.
+    Failed(SocketError),
 }
 
 wire_struct! {
@@ -579,105 +386,5 @@ wire_struct! {
         pub datagram_length: u32,
         /// Source address of the datagram.
         pub source_address: SocketAddrV4,
-    }
-}
-
-wire_struct! {
-    /// Request to shut down one or both directions of a socket.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ShutdownSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Directions to shut down.
-        pub mode: ShutdownMode,
-    }
-}
-
-wire_struct! {
-    /// Request to set a socket option.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetSocketOptionRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Option value to apply.
-        pub value: SocketOptionValue,
-    }
-}
-
-wire_struct! {
-    /// Request to read a socket option.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct GetSocketOptionRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Option name to read.
-        pub name: SocketOptionName,
-    }
-}
-
-wire_struct! {
-    /// Response containing a socket option value.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct GetSocketOptionResponse {
-        /// Stored option value.
-        pub value: SocketOptionValue,
-    }
-}
-
-wire_struct! {
-    /// Request to check the progress of a socket's connection attempt.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct CheckConnectSocketRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Request for the local or peer address of a socket.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct GetSocketNameRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Whether to read the peer's address instead of the socket's own.
-        pub peer: bool,
-    }
-}
-
-wire_struct! {
-    /// Response containing a socket address.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct GetSocketNameResponse {
-        /// Requested address, or `None` if the socket has none.
-        pub address: Option<SocketAddrV4>,
-    }
-}
-
-wire_struct! {
-    /// Request to take a socket's oldest pending error.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TakeSocketErrorRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-    }
-}
-
-wire_struct! {
-    /// Response containing a socket's oldest pending error.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TakeSocketErrorResponse {
-        /// Taken error, or `None` if no error was pending.
-        pub error: Option<SocketError>,
-    }
-}
-
-wire_struct! {
-    /// Request to report an error before any already pending one.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetSocketErrorRequest {
-        /// Socket handle.
-        pub handle: ObjectHandle,
-        /// Error to report.
-        pub error: SocketError,
     }
 }

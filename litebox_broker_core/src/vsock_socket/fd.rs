@@ -108,7 +108,7 @@ impl BrokerProcess {
                 SocketOutcome::Failed(SocketError::AlreadyConnected) => FdResponse::Done,
                 SocketOutcome::Failed(error) => FdResponse::SocketFailed(error),
             },
-            Op::TakeError => FdResponse::VsockError(socket.socket.take_error()),
+            Op::TakeError => FdResponse::SocketError(socket.socket.take_error()),
             Op::Name { peer } => FdResponse::VsockName(socket_name(&socket, peer)),
             Op::Shutdown(mode) => outcome(shutdown_socket(&socket, mode)?, done),
             Op::Probe {

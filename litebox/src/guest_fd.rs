@@ -4,18 +4,22 @@
 //! I/O on descriptors without a typed shim view.
 
 use alloc::{sync::Arc, vec::Vec};
+use core::{net::SocketAddrV4, time::Duration};
 use hashbrown::HashMap;
 use litebox_broker_protocol::{
     ObjectHandle, ProcessId,
     error::ErrorCode,
     fd::{
         FdInfo, FdIoTarget, FdKind, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd,
-        MAX_FD_IO_SIZE, ReceivedFd, UnixIoTarget, UnixOperation,
+        InetTarget, InetTransfer, MAX_FD_IO_SIZE, ReceivedFd, UnixIoTarget, UnixOperation,
     },
     fs::{FileError, FileUser, MAX_FILE_TRANSFER_SIZE},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
     shared_buffer::SharedBufferSequence,
-    socket::{MAX_SOCKET_TRANSFER_SIZE, SocketError, SocketType},
+    socket::{
+        MAX_SOCKET_PEEK_SIZE, MAX_SOCKET_TRANSFER_SIZE, MAX_UDP_DATAGRAM_SIZE, ReceiveFlags,
+        SocketError, SocketType,
+    },
     terminal::{TerminalOperation, TerminalResponse},
     unix_socket::{
         MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE, ReceiveOptions,
@@ -29,7 +33,7 @@ use litebox_platform::{
 
 use crate::{
     LiteBox,
-    broker::{BrokerPollableRegistry, FdPollable, error::BrokerControlError},
+    broker::{BrokerControl, BrokerPollableRegistry, FdPollable, error::BrokerControlError},
     event::{
         Events,
         polling::PolleeObserver,
@@ -383,6 +387,182 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                 )
             },
         )
+    }
+
+    /// Waits and retries an inet accept or connect by open file identity.
+    /// The request builder also learns whether connect is waiting on a previous attempt.
+    pub fn wait_inet_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        connect: bool,
+        operation: impl Fn(InetTarget, bool) -> FdOperation,
+    ) -> Result<FdResponse, (FdIoError, Option<Duration>)> {
+        let events = if connect {
+            Events::IN | Events::OUT
+        } else {
+            Events::IN
+        };
+        let mut wait = InetWait::new(self, pending_child, fd, cx, events).map_err(|e| (e, None))?;
+        match wait.run(|broker, target, already_connecting| {
+            broker.fd_request(FdRequest {
+                pending_child,
+                operation: operation(target, already_connecting),
+            })
+        }) {
+            // Like Linux, a connect whose wait times out reports that it is still in progress.
+            Err(FdIoError::Wait(WaitError::TimedOut)) if connect => {
+                Ok(if wait.already_connecting {
+                    FdResponse::SocketFailed(SocketError::AlreadyInProgress)
+                } else {
+                    FdResponse::Connecting
+                })
+            }
+            result => result.map_err(|error| (error, wait.timeout)),
+        }
+    }
+
+    /// Sends up to [`MAX_SOCKET_TRANSFER_SIZE`] bytes on TCP, or one complete UDP datagram.
+    ///
+    /// TCP ignores `destination`; UDP uses its connected peer if `destination` is `None`.
+    /// A guest copy fault occurs before any data is sent.
+    pub fn fd_inet_send(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        buffer: impl WriteBuffer,
+        destination: Option<SocketAddrV4>,
+        nonblocking: bool,
+    ) -> Result<usize, (FdIoError, Option<Duration>)> {
+        let mut wait =
+            InetWait::new(self, pending_child, fd, cx, Events::OUT).map_err(|e| (e, None))?;
+        let len = if fd.kind == FdKind::Inet(SocketType::Stream) {
+            buffer.len().min(MAX_SOCKET_TRANSFER_SIZE as usize)
+        } else {
+            buffer.len()
+        };
+        let transfer = InetTransfer::Send {
+            destination,
+            nonblocking,
+        };
+        with_staging(len, |staging| {
+            buffer
+                .copy_to_slice_at(0, staging)
+                .map_err(|_| FdIoError::Fault)?;
+            match wait.run(|broker, target, _| {
+                broker.fd_inet_io(pending_child, target, transfer, staging)
+            })? {
+                FdResponse::Io(sent) => Ok(sent as usize),
+                FdResponse::SocketFailed(error) => Err(FdIoError::Socket(error)),
+                _ => Err(ErrorCode::Internal.into()),
+            }
+        })
+        .map_err(|error| (error, wait.timeout))
+    }
+
+    /// Receives a datagram or a TCP stream prefix.
+    ///
+    /// For UDP, returns the full datagram length (which may exceed `buffer.len()`) and its
+    /// sender's address. A TCP peek reads up to [`MAX_SOCKET_PEEK_SIZE`] bytes in one transfer.
+    /// A consuming `WAITALL` read retains the same open socket and deadline across windows
+    /// and returns any progress made before a fault or other failure.
+    ///
+    /// `discard` skips copying into the guest buffer without changing whether the socket
+    /// consumes the data. A copy fault cannot put consumed bytes back, but peeking does not
+    /// consume them in the first place.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "socket receive and guest copy fields"
+    )]
+    pub fn fd_inet_receive(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        mut buffer: impl ReadBuffer,
+        flags: ReceiveFlags,
+        nonblocking: bool,
+        discard: bool,
+        preserve_error: bool,
+    ) -> Result<(usize, Option<SocketAddrV4>), (FdIoError, Option<Duration>)> {
+        let mut wait =
+            InetWait::new(self, pending_child, fd, cx, Events::IN).map_err(|e| (e, None))?;
+        let stream = fd.kind == FdKind::Inet(SocketType::Stream);
+        let peek = flags.contains(ReceiveFlags::PEEK);
+        let wait_all = stream && flags.contains(ReceiveFlags::WAITALL) && !nonblocking;
+        let limit = if !stream {
+            MAX_UDP_DATAGRAM_SIZE
+        } else if peek {
+            MAX_SOCKET_PEEK_SIZE
+        } else {
+            MAX_SOCKET_TRANSFER_SIZE
+        };
+        with_staging(buffer.len().min(limit as usize), |staging| {
+            let mut received = 0;
+            loop {
+                let left = buffer.len() - received;
+                let len = left.min(staging.len());
+                let window = &mut staging[..len];
+                let mut receive = |flags, nonblocking| {
+                    let transfer = InetTransfer::Receive {
+                        flags,
+                        more: wait_all && !peek && left > window.len(),
+                        nonblocking,
+                        preserve_error: preserve_error || received != 0,
+                    };
+                    wait.run(|broker, target, _| {
+                        broker.fd_inet_io(pending_child, target, transfer, window)
+                    })
+                };
+                let mut response = receive(flags, nonblocking);
+                if peek && wait_all && matches!(response, Err(FdIoError::Wait(_))) {
+                    // On timeout or interruption, return whatever is queued on the retained socket.
+                    let fallback = receive(ReceiveFlags::PEEK, true);
+                    if !matches!(
+                        fallback,
+                        Err(FdIoError::Broker(ErrorCode::NonBlockingWouldBlock))
+                    ) {
+                        response = fallback;
+                    }
+                }
+                let (copied, length, source, more) = match response {
+                    Ok(FdResponse::Io(count)) => (count as usize, count as usize, None, false),
+                    Ok(FdResponse::Continue { transferred, .. }) => {
+                        (transferred as usize, transferred as usize, None, true)
+                    }
+                    Ok(FdResponse::InetDatagram(data)) => (
+                        data.received as usize,
+                        data.datagram_length as usize,
+                        Some(data.source_address),
+                        false,
+                    ),
+                    _ if received != 0 => return Ok((received, None)),
+                    Ok(FdResponse::SocketFailed(error)) => return Err(FdIoError::Socket(error)),
+                    Ok(_) => return Err(ErrorCode::Internal.into()),
+                    Err(error) => return Err(error),
+                };
+                // XXX: A guest copy fault loses the data the broker already consumed.
+                if !discard
+                    && copied != 0
+                    && buffer
+                        .copy_from_slice_at(received, &window[..copied])
+                        .is_err()
+                {
+                    return if received != 0 {
+                        Ok((received, None))
+                    } else {
+                        Err(FdIoError::Fault)
+                    };
+                }
+                received += length;
+                if !more {
+                    return Ok((received, source));
+                }
+            }
+        })
+        .map_err(|error| (error, wait.timeout))
     }
 
     /// Sends a Unix message. Streams may continue across windows; only the first
@@ -829,6 +1009,108 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             Err(error)
         } else {
             Ok(transferred)
+        }
+    }
+}
+
+struct InetWait<'a, P: RawSyncPrimitivesProvider + TimeProvider> {
+    broker: Arc<dyn BrokerControl>,
+    pending_child: Option<ProcessId>,
+    cx: WaitContext<'a, P>,
+    observer: Arc<PolleeObserver<P>>,
+    fd: FdInfo,
+    retry: Option<u64>,
+    // Keeping the pollable alive also keeps the registered observer attached to the object.
+    _pollable: FdPollable<P>,
+    timeout: Option<Duration>,
+    waited: bool,
+    already_connecting: bool,
+}
+
+impl<'a, P: RawSyncPrimitivesProvider + TimeProvider> InetWait<'a, P> {
+    fn new(
+        litebox: &LiteBox<P>,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'a, P>,
+        events: Events,
+    ) -> Result<Self, FdIoError> {
+        let broker = litebox.broker_control().ok_or(ErrorCode::Internal)?;
+        let pollable = litebox.observe_fd(fd.handle);
+        let observer = Arc::new(PolleeObserver::new(cx.waker().clone()));
+        pollable
+            .pollee()
+            .register_observer(Arc::downgrade(&observer) as _, events);
+        Ok(Self {
+            broker,
+            pending_child,
+            cx: cx.with_timeout(None),
+            observer,
+            fd,
+            retry: None,
+            _pollable: pollable,
+            timeout: None,
+            waited: false,
+            already_connecting: false,
+        })
+    }
+
+    /// Retries on readiness without resolving the descriptor number again.
+    /// The first blocked reply supplies the socket timeout for the whole call.
+    fn run(
+        &mut self,
+        mut attempt: impl FnMut(
+            &dyn BrokerControl,
+            InetTarget,
+            bool,
+        ) -> Result<FdResponse, BrokerControlError>,
+    ) -> Result<FdResponse, FdIoError> {
+        loop {
+            self.observer.reset();
+            let target = self.retry.map_or_else(|| self.fd.into(), InetTarget::Retry);
+            match attempt(&*self.broker, target, self.already_connecting) {
+                Ok(FdResponse::InetWouldBlock {
+                    object,
+                    retry,
+                    timeout,
+                    already_connecting,
+                }) => {
+                    debug_assert_eq!(object, self.fd.handle);
+                    self.already_connecting = already_connecting;
+                    if !self.waited {
+                        self.timeout = timeout;
+                        self.cx = self.cx.with_timeout(timeout);
+                        self.waited = true;
+                    }
+                    self.retry = Some(retry);
+                    self.cx.wait_until(|| self.observer.is_ready())?;
+                }
+                Ok(response @ FdResponse::Continue { retry, .. }) => {
+                    self.retry = Some(retry);
+                    return Ok(response);
+                }
+                Ok(response) => {
+                    self.retry = None;
+                    return Ok(response);
+                }
+                Err(BrokerControlError::Broker(error)) => {
+                    // A broker-side operation error already consumed the retry.
+                    self.retry = None;
+                    return Err(error.into());
+                }
+                Err(_) => return Err(ErrorCode::Internal.into()),
+            }
+        }
+    }
+}
+
+impl<P: RawSyncPrimitivesProvider + TimeProvider> Drop for InetWait<'_, P> {
+    fn drop(&mut self) {
+        if let Some(retry) = self.retry.take() {
+            let _ = self.broker.fd_request(FdRequest {
+                pending_child: self.pending_child,
+                operation: FdOperation::CancelIo(retry),
+            });
         }
     }
 }

@@ -1611,9 +1611,10 @@ fn validate_peek_window(
     let canonical_length = peek_length
         .checked_sub(peek_offset)
         .map(|remaining| remaining.min(MAX_SOCKET_TRANSFER_SIZE as usize));
-    if !peek_offset.is_multiple_of(MAX_SOCKET_TRANSFER_SIZE as usize)
-        || canonical_length != Some(length)
-        || peek_length > MAX_SOCKET_PEEK_SIZE as usize
+    if peek_length > MAX_SOCKET_PEEK_SIZE as usize
+        || (!single_window_peek(length, peek_offset, peek_length)
+            && (!peek_offset.is_multiple_of(MAX_SOCKET_TRANSFER_SIZE as usize)
+                || canonical_length != Some(length)))
     {
         return Err(BrokerError::UnsupportedOperation);
     }

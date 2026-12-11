@@ -1181,7 +1181,7 @@ fn exec_commit_sweeps_cloexec_and_keeps_sparse_descriptors() {
     }
     assert!(matches!(
         task.fd(eventfd.cast_signed()),
-        Ok(super::fd_cache::Fd::Broker(_))
+        Ok(info) if info.kind == litebox_broker_protocol::fd::FdKind::Event
     ));
 }
 

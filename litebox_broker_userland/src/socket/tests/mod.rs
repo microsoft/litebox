@@ -19,9 +19,7 @@ use litebox_broker_core::{
 };
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fs::FileOpenFlags;
-use litebox_broker_protocol::socket::{
-    Ipv4Address, MAX_SOCKET_TRANSFER_SIZE, Port, ReceiveSocketResponse,
-};
+use litebox_broker_protocol::socket::{Ipv4Address, MAX_SOCKET_TRANSFER_SIZE, Port};
 use litebox_platform::buffer::{Fault, RawBytes};
 
 use super::direct::MAX_RAW_PARTS;
@@ -336,25 +334,15 @@ fn receive_into(
     flags: ReceiveFlags,
     peek_offset: u32,
     peek_length: u32,
-) -> BrokerResult<SocketOutcome<ReceiveSocketResponse>> {
-    match litebox_broker_core::socket::receive(
+) -> BrokerResult<SocketOutcome<PlatformStreamReceive>> {
+    litebox_broker_core::socket::receive(
         process,
         handle,
         &mut data,
         flags,
         peek_offset,
         peek_length,
-    )? {
-        SocketOutcome::Completed(PlatformStreamReceive::Received(received)) => {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(
-                received.try_into().map_err(|_| BrokerError::Internal)?,
-            )))
-        }
-        SocketOutcome::Completed(PlatformStreamReceive::EndOfStream) => {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
-        }
-        SocketOutcome::Failed(error) => Ok(SocketOutcome::Failed(error)),
-    }
+    )
 }
 
 fn receive_datagram_into(
@@ -694,7 +682,7 @@ fn wait_for_end_of_stream(
     loop {
         let mut byte = [0_u8; 1];
         match receive_into(process, handle, &mut byte, ReceiveFlags::NONE, 0, 0) {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream)) => return,
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream)) => return,
             Err(BrokerError::WouldBlock) => {
                 wait_for_readiness_until(
                     publications,

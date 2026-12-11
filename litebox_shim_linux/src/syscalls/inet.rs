@@ -3,78 +3,52 @@
 
 //! Internet (IPv4 TCP and UDP) sockets for the Linux shim layer.
 //!
-//! Each socket is a LiteBox [`inet_socket::InetSocket`]. This module translates between Linux
-//! socket calls and LiteBox's guest-neutral internet socket operations.
+//! Translates Linux socket calls to broker operations on guest descriptors.
 
-use alloc::sync::{Arc, Weak};
 use core::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 use litebox::{
-    event::{
-        Events, IOPollable,
-        observer::Observer,
-        polling::TryOpError,
-        wait::{WaitContext, WaitError},
-    },
-    inet_socket::{
-        self,
-        errors::{ConnectError, ShutdownError, SocketReadError, SocketWriteError},
-    },
-    utils::TruncateExt as _,
+    event::wait::{WaitContext, WaitError},
+    guest_fd::FdIoError,
 };
 use litebox_broker_protocol::{
+    fd::{FdCreate, FdInfo, FdKind, FdOperation, FdResponse, InetOperation},
     fs::FileOpenFlags,
-    socket::{self, SocketType},
+    socket::{self, SocketError, SocketType},
 };
 use litebox_common_linux::{
-    AddressFamily, IPProtocol, IpOption, OFlags, ReceiveFlags, SendFlags, ShutdownHow, SockFlags,
-    SockType, SocketControlMessageName, SocketOption, SocketOptionName, TcpOption, errno::Errno,
+    AddressFamily, IPProtocol, IpOption, ReceiveFlags, SendFlags, SockFlags, SockType,
+    SocketControlMessageName, SocketOption, SocketOptionName, TcpOption, errno::Errno,
 };
-use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::{
-    GlobalState, ShimPlatform, UserPtr, UserPtrMut,
-    syscalls::{
-        file::{linux_status_flags, status_flags_change},
-        net::{ReceivePlan, control_messages, open_flags, shutdown_mode},
-    },
-    wait::wait_errno,
-};
+use super::net::{control_messages, open_flags};
+use crate::{ShimPlatform, Task, UserPtr, UserPtrMut, wait::wait_errno};
 
-macro_rules! convert_flags {
-    ($src:expr, $src_type:ty, $dst_type:ty, $($flag:ident),+ $(,)?) => {
-        {
-            let mut result = <$dst_type>::empty();
-            $(
-                if $src.contains(<$src_type>::$flag) {
-                    result |= <$dst_type>::$flag;
-                }
-            )+
-            result
-        }
-    };
+pub(super) fn is_stream(fd: FdInfo) -> bool {
+    fd.kind == FdKind::Inet(SocketType::Stream)
 }
 
-pub(crate) type InetSocketFd<Platform> = InetSocket<Platform>;
-
-/// An internet socket descriptor's open file description.
-pub(crate) struct InetSocket<Platform: ShimPlatform> {
-    socket: Arc<inet_socket::InetSocket<Platform>>,
-    // XXX: Temporary storage until we actually support IP_RECVERR.
-    recv_err: AtomicBool,
+pub(super) fn ipv4(address: SocketAddr) -> Result<SocketAddrV4, Errno> {
+    match address {
+        SocketAddr::V4(address) => Ok(address),
+        SocketAddr::V6(_) => Err(Errno::EAFNOSUPPORT),
+    }
 }
 
-impl<Platform: ShimPlatform> From<inet_socket::InetSocket<Platform>> for InetSocket<Platform> {
-    fn from(socket: inet_socket::InetSocket<Platform>) -> Self {
-        Self {
-            socket: Arc::new(socket),
-            recv_err: AtomicBool::new(false),
-        }
+fn io_errno((error, timeout): (FdIoError, Option<Duration>)) -> Errno {
+    match error {
+        FdIoError::Socket(error) => error.into(),
+        FdIoError::Broker(error) => super::fd_cache::fd_errno(error, Errno::ENOBUFS),
+        FdIoError::Wait(WaitError::Interrupted) => wait_errno(timeout, Errno::ERESTARTSYS),
+        FdIoError::Wait(WaitError::TimedOut) => Errno::EAGAIN,
+        FdIoError::Fault => Errno::EFAULT,
+        FdIoError::TimedSocketInterrupted => Errno::EINTR,
+        FdIoError::File(_) | FdIoError::Unix(_) => Errno::EIO,
     }
 }
 
@@ -195,417 +169,190 @@ pub(super) fn create_request(
     })
 }
 
-impl<Platform: ShimPlatform> InetSocket<Platform> {
-    /// The LiteBox socket.
-    pub(crate) fn inet_socket(&self) -> &Arc<inet_socket::InetSocket<Platform>> {
-        &self.socket
-    }
-
-    pub(super) fn is_stream(&self) -> bool {
-        self.socket.socket_type() == SocketType::Stream
-    }
-
-    /// Leaves `error` pending on the socket for the next call to report, unless it isn't a
-    /// socket error.
-    pub(super) fn set_async_error(&self, error: Errno) {
-        if let Ok(error) = error.try_into() {
-            self.socket.set_async_error(error);
+impl<Platform: ShimPlatform> Task<Platform> {
+    fn inet_request(&self, fd: FdInfo, operation: InetOperation) -> Result<FdResponse, Errno> {
+        match self.fd_request(FdOperation::Inet {
+            socket: fd.into(),
+            operation,
+        })? {
+            FdResponse::SocketFailed(error) => Err(error.into()),
+            response => Ok(response),
         }
     }
 
-    /// Plans a receive call with `flags`.
-    pub(super) fn receive_plan(&self, flags: ReceiveFlags) -> Result<ReceivePlan, Errno> {
-        let is_stream = self.is_stream();
-        let wait_all = flags.contains(ReceiveFlags::WAITALL)
-            && !flags.contains(ReceiveFlags::PEEK)
-            && is_stream
-            && !flags.contains(ReceiveFlags::DONTWAIT)
-            && !self.is_nonblocking()?;
-        Ok(ReceivePlan {
-            is_stream,
-            wait_all,
-            // The receives of a `MSG_WAITALL` call share one receive timeout.
-            timeout: if wait_all {
-                self.receive_timeout()?
-            } else {
-                None
-            },
-            // `MSG_TRUNC` discards stream data.
-            copies_data: !(is_stream && flags.contains(ReceiveFlags::TRUNC)),
-        })
-    }
-
-    /// Whether the socket is nonblocking, which every descriptor sharing it sees.
-    fn is_nonblocking(&self) -> Result<bool, Errno> {
-        Ok(self
-            .socket
-            .get_status_flags()?
-            .flags
-            .contains(FileOpenFlags::NONBLOCKING))
-    }
-
-    /// The longest time a blocking receive or accept waits, or `None` to wait indefinitely.
-    pub(super) fn receive_timeout(&self) -> Result<Option<Duration>, Errno> {
-        self.timeout(socket::SocketOptionName::ReceiveTimeout)
-    }
-
-    fn timeout(&self, name: socket::SocketOptionName) -> Result<Option<Duration>, Errno> {
-        match self.socket.get_option(name)? {
-            socket::SocketOptionValue::ReceiveTimeout(timeout)
-            | socket::SocketOptionValue::SendTimeout(timeout) => Ok(timeout),
-            value => unreachable!("{value:?} is not a wait timeout"),
+    pub(super) fn inet_control(&self, fd: FdInfo, operation: InetOperation) -> Result<(), Errno> {
+        match self.inet_request(fd, operation)? {
+            FdResponse::Done => Ok(()),
+            _ => Err(Errno::EIO),
         }
     }
 
-    /// Runs `try_op` until it succeeds or fails, waiting for `events` while it asks to be
-    /// retried, unless `nonblock` is set or the socket is nonblocking.
-    ///
-    /// Returns the result along with the timeout that bounded the wait, which `timeout` looks up
-    /// only once the call blocks.
-    fn wait<R>(
+    pub(super) fn inet_accept(
         &self,
-        cx: &WaitContext<'_, Platform>,
-        nonblock: bool,
-        events: Events,
-        timeout: impl FnOnce() -> Result<Option<Duration>, Errno>,
-        mut try_op: impl FnMut() -> Result<R, TryOpError<Errno>>,
-    ) -> (Result<R, TryOpError<Errno>>, Option<Duration>) {
-        match try_op() {
-            Err(TryOpError::TryAgain) => {}
-            result => return (result, None),
+        fd: FdInfo,
+        flags: FileOpenFlags,
+        cloexec: bool,
+    ) -> Result<FdResponse, Errno> {
+        if !is_stream(fd) {
+            return Err(Errno::EOPNOTSUPP);
         }
-        let blocking_timeout = || -> Result<Option<Option<Duration>>, Errno> {
-            if nonblock || self.is_nonblocking()? {
-                Ok(None)
-            } else {
-                timeout().map(Some)
-            }
-        };
-        let timeout = match blocking_timeout() {
-            Ok(Some(timeout)) => timeout,
-            Ok(None) => return (Err(TryOpError::TryAgain), None),
-            Err(error) => return (Err(TryOpError::Other(error)), None),
-        };
-        // `try_op` just asked to be retried, so skip the attempt before the observer registers.
-        let mut attempted = false;
-        let result = cx.with_timeout(timeout).wait_on_events(
-            false,
-            events,
-            |observer, filter| {
-                self.socket.register_observer(observer, filter);
-                Ok(())
-            },
-            || {
-                if core::mem::replace(&mut attempted, true) {
-                    try_op()
-                } else {
-                    Err(TryOpError::TryAgain)
-                }
-            },
-        );
-        (result, timeout)
+        match self
+            .global
+            .litebox
+            .wait_inet_fd(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                false,
+                |listener, _| FdOperation::Create {
+                    object: FdCreate::AcceptInet { listener, flags },
+                    cloexec,
+                },
+            )
+            .map_err(io_errno)?
+        {
+            FdResponse::SocketFailed(SocketError::NotConnected) => Err(Errno::EINVAL),
+            FdResponse::SocketFailed(error) => Err(error.into()),
+            response => Ok(response),
+        }
     }
 
-    pub(super) fn bind(&self, address: SocketAddr) -> Result<(), Errno> {
-        Ok(self.socket.bind(&address)?)
+    pub(super) fn inet_connect(&self, fd: FdInfo, address: SocketAddrV4) -> Result<(), Errno> {
+        match self
+            .global
+            .litebox
+            .wait_inet_fd(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                true,
+                |socket, restart| FdOperation::Inet {
+                    socket,
+                    operation: InetOperation::Connect { address, restart },
+                },
+            )
+            .map_err(io_errno)?
+        {
+            FdResponse::Done => Ok(()),
+            FdResponse::Connecting => Err(Errno::EINPROGRESS),
+            FdResponse::SocketFailed(error) => Err(error.into()),
+            _ => Err(Errno::EIO),
+        }
     }
 
-    pub(super) fn listen(&self, backlog: u16) -> Result<(), Errno> {
-        Ok(self.socket.listen(backlog)?)
+    /// Returns the bound address (unspecified on an unbound socket), or the connected
+    /// peer's address if `peer` is set.
+    pub(super) fn inet_name(&self, fd: FdInfo, peer: bool) -> Result<SocketAddr, Errno> {
+        match self.inet_request(fd, InetOperation::Name { peer })? {
+            FdResponse::InetName(Some(address)) => Ok(address.into()),
+            FdResponse::InetName(None) if peer => Err(Errno::ENOTCONN),
+            FdResponse::InetName(None) => Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()),
+            _ => Err(Errno::EIO),
+        }
     }
 
-    pub(super) fn connect(
+    /// Sends stream bytes or a datagram. The caller handles `MSG_NOSIGNAL`.
+    pub(super) fn inet_send(
         &self,
-        cx: &WaitContext<'_, Platform>,
-        address: SocketAddr,
-    ) -> Result<(), Errno> {
-        let mut check_progress = false;
-        let mut already_in_progress = false;
-        let (result, timeout) = self.wait(
-            cx,
-            false,
-            Events::IN | Events::OUT,
-            || self.timeout(socket::SocketOptionName::SendTimeout),
-            || loop {
-                match self.socket.connect(&address, check_progress) {
-                    Ok(()) => break Ok(()),
-                    Err(ConnectError::InProgress) => {
-                        check_progress = true;
-                        break Err(TryOpError::TryAgain);
-                    }
-                    // A blocking call waits for an earlier attempt just as for its own.
-                    Err(ConnectError::AlreadyInProgress) => {
-                        check_progress = true;
-                        already_in_progress = true;
-                        break Err(TryOpError::TryAgain);
-                    }
-                    // The earlier attempt was abandoned without effect, so this call makes its
-                    // own, as if it had found the socket unconnected.
-                    Err(ConnectError::InvalidState) if already_in_progress => {
-                        check_progress = false;
-                        already_in_progress = false;
-                    }
-                    Err(error) => break Err(TryOpError::Other(error.into())),
-                }
-            },
-        );
-        // Like Linux, a connect whose wait times out reports that it is still in progress.
-        result.map_err(|error| match error {
-            TryOpError::TryAgain | TryOpError::WaitError(WaitError::TimedOut)
-                if already_in_progress =>
-            {
-                Errno::EALREADY
-            }
-            TryOpError::TryAgain | TryOpError::WaitError(WaitError::TimedOut) => Errno::EINPROGRESS,
-            error => wait_errno(timeout, error),
-        })
-    }
-
-    /// Sends `buf`, as a datagram to `destination` if provided.
-    ///
-    /// `MSG_NOSIGNAL` is left to the caller.
-    pub(crate) fn sendto(
-        &self,
-        cx: &WaitContext<'_, Platform>,
-        buf: impl WriteBuffer,
+        fd: FdInfo,
+        buffer: impl WriteBuffer,
         flags: SendFlags,
         destination: Option<SocketAddr>,
     ) -> Result<usize, Errno> {
-        // Like Linux, an oversized datagram is rejected before its bytes are read.
-        if !self.is_stream() && buf.len() > inet_socket::MAX_UDP_DATAGRAM_SIZE {
+        // Like Linux, reject an oversized datagram before reading its bytes.
+        if !is_stream(fd) && buffer.len() > socket::MAX_UDP_DATAGRAM_SIZE as usize {
             return Err(Errno::EMSGSIZE);
         }
-        let send_flags = convert_flags!(
-            flags,
-            SendFlags,
-            inet_socket::SendFlags,
-            CONFIRM,
-            DONTROUTE,
-            EOR,
-            MORE,
-            OOB,
-        );
-        let is_empty_stream = buf.is_empty() && self.is_stream();
-        let (result, timeout) = self.wait(
-            cx,
-            flags.contains(SendFlags::DONTWAIT),
-            Events::OUT,
-            || self.timeout(socket::SocketOptionName::SendTimeout),
-            || match self.socket.try_write(&buf, send_flags, destination) {
-                Ok(0) if buf.is_empty() => Ok(0),
-                Ok(0) => Err(TryOpError::TryAgain),
-                Ok(n) => Ok(n),
-                Err(SocketWriteError::BufferFull | SocketWriteError::NonBlocking)
-                    if is_empty_stream =>
-                {
-                    Ok(0)
-                }
-                Err(SocketWriteError::BufferFull) => Err(TryOpError::TryAgain),
-                // Like Linux, a pending socket error (such as a reset) is reported, and
-                // consumed, in place of `EPIPE`.
-                Err(error) => Err(TryOpError::Other(match Errno::from(error) {
-                    Errno::EPIPE => self
-                        .socket
-                        .take_async_error()
-                        .map_or(Errno::EPIPE, Errno::from),
-                    errno => errno,
-                })),
-            },
-        );
-        result.map_err(|error| wait_errno(timeout, socket_io_errno(error)))
+        if flags.intersects(
+            SendFlags::CONFIRM
+                | SendFlags::DONTROUTE
+                | SendFlags::EOR
+                | SendFlags::MORE
+                | SendFlags::OOB,
+        ) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let destination = destination.map(ipv4).transpose()?;
+        if destination.is_some_and(|addr| addr.port() == 0 || addr.ip().is_unspecified()) {
+            return Err(Errno::EINVAL);
+        }
+        self.global
+            .litebox
+            .fd_inet_send(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                buffer,
+                destination,
+                flags.contains(SendFlags::DONTWAIT),
+            )
+            .map_err(io_errno)
     }
 
-    /// Receives into `buf`, returning the length of the received data, which for a datagram
-    /// socket may exceed `buf`.
-    ///
-    /// `has_prior_progress` tells whether the call already received data, which a failure
-    /// then ends instead of being reported.
-    ///
-    /// A datagram socket stores its sender's address in `source_addr` if requested.
-    ///
-    /// Receives at most [`inet_socket::SOCKET_RECEIVE_OPERATION_SIZE`] bytes.
-    pub(crate) fn receive(
+    pub(super) fn inet_receive(
         &self,
+        fd: FdInfo,
         cx: &WaitContext<'_, Platform>,
-        mut buf: impl ReadBuffer,
+        buffer: impl ReadBuffer,
         flags: ReceiveFlags,
-        has_prior_progress: bool,
-        mut source_addr: Option<&mut Option<SocketAddr>>,
-    ) -> Result<usize, Errno> {
-        let is_stream = self.is_stream();
-        let target_len = buf.len().min(inet_socket::SOCKET_RECEIVE_OPERATION_SIZE);
-        if target_len == 0 && is_stream {
-            return Ok(0);
+        preserve_error: bool,
+    ) -> Result<(usize, Option<SocketAddr>), Errno> {
+        if is_stream(fd) && buffer.is_empty() {
+            return Ok((0, None));
         }
-        let dontwait = flags.contains(ReceiveFlags::DONTWAIT);
-        let peek = flags.contains(ReceiveFlags::PEEK);
-        let wait_all = flags.contains(ReceiveFlags::WAITALL)
-            && is_stream
-            && !dontwait
-            && !self.is_nonblocking()?;
-
-        let mut receive_flags = convert_flags!(
-            flags,
-            ReceiveFlags,
-            inet_socket::ReceiveFlags,
-            CMSG_CLOEXEC,
-            ERRQUEUE,
-            OOB,
-            PEEK,
-        );
-        receive_flags.set(inet_socket::ReceiveFlags::WAITALL, wait_all);
-        // `MSG_TRUNC` reports a datagram's full length, but discards stream data.
-        if flags.contains(ReceiveFlags::TRUNC) {
-            receive_flags.insert(if is_stream {
-                inet_socket::ReceiveFlags::DISCARD
-            } else {
-                inet_socket::ReceiveFlags::TRUNC
-            });
+        let mut receive = socket::ReceiveFlags::NONE;
+        if flags.contains(ReceiveFlags::PEEK) {
+            receive.0 |= socket::ReceiveFlags::PEEK.0;
         }
-
-        let mut received = 0;
-        let (result, timeout) = self.wait(
-            cx,
-            dontwait,
-            Events::IN,
-            || self.receive_timeout(),
-            || loop {
-                let mut destination = (&mut buf).sub_buffer(received, target_len - received);
-                match self.socket.try_read(
-                    &mut destination,
-                    receive_flags,
-                    source_addr.as_deref_mut(),
-                ) {
-                    // A `WAITALL` peek already waited for all its bytes.
-                    Ok(n) if !wait_all || peek => return Ok(n),
-                    Ok(n) => {
-                        received += n;
-                        if received == target_len {
-                            return Ok(received);
-                        }
-                    }
-                    // A shut-down datagram socket waits for no datagram.
-                    Err(SocketReadError::ReadShutdown) if !is_stream => {
-                        let nonblock =
-                            dontwait || self.is_nonblocking().map_err(TryOpError::Other)?;
-                        return if nonblock {
-                            Err(TryOpError::Other(Errno::EAGAIN))
-                        } else {
-                            Ok(received)
-                        };
-                    }
-                    Err(SocketReadError::ReadShutdown) => return Ok(received),
-                    Err(SocketReadError::WouldBlock) => return Err(TryOpError::TryAgain),
-                    Err(SocketReadError::NonBlocking) => {
-                        if received != 0 || has_prior_progress {
-                            return Ok(received);
-                        }
-                        return Err(TryOpError::Other(Errno::EAGAIN));
-                    }
-                    Err(SocketReadError::ConnectionClosed) => {
-                        if received != 0 || has_prior_progress {
-                            return Ok(received);
-                        }
-                        return match self.socket.take_async_error() {
-                            Some(err) => Err(TryOpError::Other(err.into())),
-                            None => Ok(0),
-                        };
-                    }
-                    Err(SocketReadError::NotConnected | SocketReadError::Fault)
-                        if received != 0 || has_prior_progress =>
-                    {
-                        return Ok(received);
-                    }
-                    Err(SocketReadError::Socket(error)) if received != 0 || has_prior_progress => {
-                        self.socket.set_async_error(error);
-                        return Ok(received);
-                    }
-                    Err(SocketReadError::Fault) => return Err(TryOpError::Other(Errno::EFAULT)),
-                    // A pending error, such as the reset of an aborted connection attempt, is
-                    // reported first.
-                    Err(SocketReadError::NotConnected) => {
-                        return Err(TryOpError::Other(
-                            self.socket
-                                .take_async_error()
-                                .map_or(Errno::ENOTCONN, Errno::from),
-                        ));
-                    }
-                    Err(SocketReadError::Socket(error)) => {
-                        return Err(TryOpError::Other(error.into()));
-                    }
-                }
-            },
-        );
-        match result {
-            Ok(received) => Ok(received),
-            // `TryAgain` here means the socket became nonblocking after data was received.
-            Err(TryOpError::WaitError(_) | TryOpError::TryAgain)
-                if received != 0 || has_prior_progress =>
-            {
-                Ok(received)
-            }
-            // A `WAITALL` peek that stops waiting peeks what is queued instead, as Linux does when
-            // a signal or timeout ends its wait. The wait also stops once the socket becomes
-            // nonblocking, which Linux checks only when a call starts.
-            Err(
-                error @ (TryOpError::WaitError(_)
-                | TryOpError::TryAgain
-                | TryOpError::Other(Errno::EAGAIN)),
-            ) if wait_all && peek => {
-                receive_flags.remove(inet_socket::ReceiveFlags::WAITALL);
-                match self.socket.try_read(
-                    buf.sub_buffer(0, target_len),
-                    receive_flags,
-                    source_addr,
-                ) {
-                    Ok(received) => Ok(received),
-                    Err(SocketReadError::Fault) => Err(Errno::EFAULT),
-                    Err(SocketReadError::ReadShutdown) => Ok(0),
-                    Err(SocketReadError::ConnectionClosed) => {
-                        match self.socket.take_async_error() {
-                            Some(error) => Err(error.into()),
-                            None => Ok(0),
-                        }
-                    }
-                    Err(SocketReadError::NotConnected) => Err(self
-                        .socket
-                        .take_async_error()
-                        .map_or(Errno::ENOTCONN, Errno::from)),
-                    Err(SocketReadError::Socket(error)) => Err(error.into()),
-                    Err(SocketReadError::WouldBlock | SocketReadError::NonBlocking) => {
-                        Err(wait_errno(timeout, socket_io_errno(error)))
-                    }
-                }
-            }
-            Err(error) => Err(wait_errno(timeout, socket_io_errno(error))),
+        if flags.contains(ReceiveFlags::WAITALL) {
+            receive.0 |= socket::ReceiveFlags::WAITALL.0;
         }
+        // `MSG_TRUNC` reports a datagram's full length, but skips copyout for stream data.
+        self.global
+            .litebox
+            .fd_inet_receive(
+                self.pending_fd_child(),
+                fd,
+                cx,
+                buffer,
+                receive,
+                flags.contains(ReceiveFlags::DONTWAIT),
+                is_stream(fd) && flags.contains(ReceiveFlags::TRUNC),
+                preserve_error,
+            )
+            .map(|(count, address)| (count, address.map(SocketAddr::V4)))
+            .map_err(io_errno)
     }
 
-    pub(super) fn get_local_addr(&self) -> SocketAddr {
-        self.socket.local_addr()
-    }
-
-    pub(super) fn get_peer_addr(&self) -> Result<SocketAddr, Errno> {
-        Ok(self.socket.remote_addr()?)
-    }
-
-    pub(super) fn setsockopt(
+    fn inet_option(
         &self,
-        global: &GlobalState<Platform>,
+        fd: FdInfo,
+        name: socket::SocketOptionName,
+    ) -> Result<socket::SocketOptionValue, Errno> {
+        match self.inet_request(fd, InetOperation::GetOption(name))? {
+            FdResponse::InetOption(value) if value.name() == name => Ok(value),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    pub(super) fn inet_setsockopt(
+        &self,
+        fd: FdInfo,
         optname: SocketOptionName,
         optval: UserPtr<u8>,
         optlen: usize,
     ) -> Result<(), Errno> {
-        match global.setsockopt_common(optname, optval, optlen, |value| match value {
-            socket::SocketOptionValue::Linger(Some(_)) if self.is_stream() => {
-                Err(Errno::EOPNOTSUPP)
-            }
-            socket::SocketOptionValue::Broadcast(false) => {
-                log_unsupported!("disabling SO_BROADCAST");
-                Err(Errno::EOPNOTSUPP)
-            }
-            value => Ok(self.socket.set_option(value)?),
-        }) {
+        let stream = is_stream(fd);
+        match self
+            .global
+            .setsockopt_common(optname, optval, optlen, |value| match value {
+                socket::SocketOptionValue::Linger(Some(_)) if stream => Err(Errno::EOPNOTSUPP),
+                socket::SocketOptionValue::Broadcast(false) => {
+                    log_unsupported!("disabling SO_BROADCAST");
+                    Err(Errno::EOPNOTSUPP)
+                }
+                value => self.inet_control(fd, InetOperation::SetOption(value)),
+            }) {
             Err(Errno::ENOPROTOOPT) => {} // fall through to handle other options
             other => return other,
         }
@@ -622,15 +369,11 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
                     Ok(())
                 }
                 IpOption::RECVERR => {
-                    if self.is_stream() {
+                    if stream {
                         return Err(Errno::EOPNOTSUPP);
                     }
                     let enabled = super::read_from_user::<u32, Platform>(optval, optlen)? != 0;
-                    self.recv_err.store(enabled, Ordering::Relaxed);
-                    litebox_util_log::debug!(
-                        "recording IP_RECVERR={enabled}; flag has no effect (error queue not implemented)"
-                    );
-                    Ok(())
+                    self.inet_control(fd, InetOperation::ReceiveErrors(Some(enabled)))
                 }
                 _ => Err(Errno::EOPNOTSUPP),
             },
@@ -668,7 +411,11 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
                     if !matches!(name, "reno" | "cubic" | "none") {
                         return Err(Errno::EINVAL);
                     }
-                    Err(self.unsupported_tcp_option())
+                    Err(if stream {
+                        Errno::EOPNOTSUPP
+                    } else {
+                        Errno::ENOPROTOOPT
+                    })
                 }
                 TcpOption::KEEPCNT | TcpOption::KEEPIDLE => {
                     litebox_util_log::debug!(
@@ -678,16 +425,17 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
                 }
                 TcpOption::INFO => Err(Errno::EOPNOTSUPP),
                 TcpOption::NODELAY | TcpOption::CORK => {
-                    if !self.is_stream() {
+                    if !stream {
                         return Err(Errno::ENOPROTOOPT);
                     }
                     let val: u32 = super::read_from_user::<_, Platform>(optval, optlen)?;
                     if matches!(to, TcpOption::CORK) {
                         return Err(Errno::EOPNOTSUPP);
                     }
-                    Ok(self
-                        .socket
-                        .set_option(socket::SocketOptionValue::NoDelay(val != 0))?)
+                    self.inet_control(
+                        fd,
+                        InetOperation::SetOption(socket::SocketOptionValue::NoDelay(val != 0)),
+                    )
                 }
                 TcpOption::KEEPINTVL => {
                     const MAX_TCP_KEEPINTVL: u32 = 32767;
@@ -695,7 +443,7 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
                     if !(1..=MAX_TCP_KEEPINTVL).contains(&val) {
                         return Err(Errno::EINVAL);
                     }
-                    if !self.is_stream() {
+                    if !stream {
                         return Err(Errno::ENOPROTOOPT);
                     }
                     litebox_util_log::debug!(
@@ -707,36 +455,29 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
         }
     }
 
-    /// The error for a valid TCP option that the socket cannot apply.
-    fn unsupported_tcp_option(&self) -> Errno {
-        if self.is_stream() {
-            Errno::EOPNOTSUPP
-        } else {
-            Errno::ENOPROTOOPT
-        }
-    }
-
-    pub(super) fn getsockopt(
+    pub(super) fn inet_getsockopt(
         &self,
-        global: &GlobalState<Platform>,
+        fd: FdInfo,
         optname: SocketOptionName,
         optval: UserPtrMut<u8>,
         len: u32,
     ) -> Result<usize, Errno> {
-        match global.getsockopt_common(optname, optval, len, |name| {
-            Ok(self.socket.get_option(name)?)
-        }) {
+        let stream = is_stream(fd);
+        match self
+            .global
+            .getsockopt_common(optname, optval, len, |name| self.inet_option(fd, name))
+        {
             Err(Errno::ENOPROTOOPT) => {} // fall through to handle other options
             other => return other,
         }
 
         let val: u32 = match optname {
             SocketOptionName::IP(ip) => match ip {
-                IpOption::RECVERR => {
-                    if self.is_stream() {
-                        return Err(Errno::EOPNOTSUPP);
+                IpOption::RECVERR if !stream => {
+                    match self.inet_request(fd, InetOperation::ReceiveErrors(None))? {
+                        FdResponse::InetReceiveErrors(enabled) => u32::from(enabled),
+                        _ => return Err(Errno::EIO),
                     }
-                    u32::from(self.recv_err.load(Ordering::Relaxed))
                 }
                 _ => return Err(Errno::EOPNOTSUPP),
             },
@@ -749,32 +490,33 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
                 | SocketOption::KEEPALIVE
                 | SocketOption::BROADCAST => unreachable!(),
                 // SO_ERROR is self-clearing: atomically read and reset to 0.
-                SocketOption::ERROR => self
-                    .socket
-                    .take_async_error()
-                    .map_or(0, |error| i32::from(Errno::from(error)).cast_unsigned()),
+                SocketOption::ERROR => match self.inet_request(fd, InetOperation::TakeError)? {
+                    FdResponse::SocketError(error) => {
+                        error.map_or(0, |error| i32::from(Errno::from(error)).cast_unsigned())
+                    }
+                    _ => return Err(Errno::EIO),
+                },
                 SocketOption::TYPE => {
-                    if self.is_stream() {
+                    if stream {
                         SockType::Stream as u32
                     } else {
                         SockType::Datagram as u32
                     }
                 }
-                SocketOption::RCVBUF | SocketOption::SNDBUF => {
-                    inet_socket::SOCKET_BUFFER_SIZE.trunc()
-                }
+                // Fixed sizes reported through socket options, not transfer limits.
+                SocketOption::RCVBUF | SocketOption::SNDBUF => 256 * 1024,
                 SocketOption::PEERCRED => return Err(Errno::ENOPROTOOPT),
             },
             SocketOptionName::TCP(to) => match to {
                 TcpOption::KEEPCNT | TcpOption::KEEPIDLE | TcpOption::INFO => {
                     return Err(Errno::EOPNOTSUPP);
                 }
-                _ if !self.is_stream() => return Err(Errno::ENOPROTOOPT),
+                _ if !stream => return Err(Errno::ENOPROTOOPT),
                 TcpOption::CONGESTION | TcpOption::KEEPINTVL | TcpOption::CORK => {
                     return Err(Errno::EOPNOTSUPP);
                 }
                 TcpOption::NODELAY => {
-                    match self.socket.get_option(socket::SocketOptionName::NoDelay)? {
+                    match self.inet_option(fd, socket::SocketOptionName::NoDelay)? {
                         socket::SocketOptionValue::NoDelay(enabled) => u32::from(enabled),
                         value => unreachable!("{value:?} is not TCP_NODELAY"),
                     }
@@ -782,58 +524,6 @@ impl<Platform: ShimPlatform> InetSocket<Platform> {
             },
         };
         super::write_to_user::<_, Platform>(val, optval, len)
-    }
-
-    pub(super) fn shutdown(&self, how: ShutdownHow) -> Result<(), Errno> {
-        match self.socket.shutdown(shutdown_mode(how)) {
-            // Shutting down a listener's receive side stops it listening.
-            Err(ShutdownError::Listening) => match how {
-                ShutdownHow::Read | ShutdownHow::Both => Ok(self.socket.stop_listening()?),
-                ShutdownHow::Write => Ok(()),
-            },
-            result => Ok(result?),
-        }
-    }
-
-    /// Returns the `F_GETFL` flags of the socket, which every descriptor sharing it sees.
-    pub(super) fn get_status_flags(&self) -> Result<OFlags, Errno> {
-        linux_status_flags(self.socket.get_status_flags()?)
-    }
-
-    /// Changes the status flags in `mask` of the socket to their values in `flags`, ignoring
-    /// flags other than `O_NONBLOCK` and `O_APPEND`.
-    pub(super) fn set_status_flags(&self, mask: OFlags, flags: OFlags) -> Result<(), Errno> {
-        let (mask, flags) = status_flags_change(mask, flags);
-        self.socket.set_status_flags(mask, flags)?;
-        Ok(())
-    }
-}
-
-impl<Platform: ShimPlatform> GlobalState<Platform> {
-    /// Runs `f` on the internet socket at `fd`, without holding the descriptor table.
-    pub(crate) fn with_inet_socket<R>(
-        &self,
-        fd: &InetSocketFd<Platform>,
-        f: impl FnOnce(&InetSocket<Platform>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        f(fd)
-    }
-}
-
-impl<Platform: ShimPlatform> IOPollable for InetSocket<Platform> {
-    fn register_observer(&self, observer: Weak<dyn Observer<Events>>, mask: Events) {
-        self.socket.register_observer(observer, mask);
-    }
-
-    fn check_io_events(&self) -> Events {
-        self.socket.check_io_events()
-    }
-}
-
-fn socket_io_errno(error: TryOpError<Errno>) -> Errno {
-    match error {
-        TryOpError::WaitError(WaitError::TimedOut) => Errno::EAGAIN,
-        error => error.into(),
     }
 }
 
@@ -930,10 +620,7 @@ mod tests {
         close_socket(&task, raw_server);
     }
 
-    fn typed_socket(
-        task: &TestTask,
-        fd: GuestFd,
-    ) -> crate::syscalls::net::SocketFd<crate::syscalls::tests::TestPlatform> {
+    fn typed_socket(task: &TestTask, fd: GuestFd) -> crate::syscalls::net::SocketFd {
         task.files
             .borrow()
             .socket_from_raw(i32::try_from(fd.0).unwrap())
@@ -942,10 +629,7 @@ mod tests {
 
     /// Helper to read SO_ERROR from a socket via getsockopt.
     /// Returns the errno integer value (0 means no error).
-    fn get_so_error(
-        task: &TestTask,
-        sockfd: &crate::syscalls::net::SocketFd<crate::syscalls::tests::TestPlatform>,
-    ) -> u32 {
+    fn get_so_error(task: &TestTask, sockfd: &crate::syscalls::net::SocketFd) -> u32 {
         let mut optval: u32 = 0xDEAD;
         let len = task
             .do_getsockopt(

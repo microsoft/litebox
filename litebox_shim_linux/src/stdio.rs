@@ -45,7 +45,7 @@ impl<Platform: ShimPlatform> FilesState<Platform> {
                 return Err(Errno::EIO);
             };
             assert_eq!(first.number.0 as usize, number);
-            mutation.install(global, revision, first)?;
+            mutation.install(revision, first);
         }
         Ok(())
     }

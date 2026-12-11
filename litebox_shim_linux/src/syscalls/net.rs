@@ -10,28 +10,18 @@
 use core::{
     mem::{offset_of, size_of},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    time::Duration,
 };
 
-use alloc::sync::Arc;
 use litebox::{
-    event::{
-        Events, IOPollable,
-        polling::TryOpError,
-        wait::{WaitContext, WaitError},
-    },
-    inet_socket::SOCKET_RECEIVE_OPERATION_SIZE,
-    platform::page_mgmt::MemoryRegionPermissions,
-    utils::TruncateExt as _,
+    event::wait::WaitContext, platform::page_mgmt::MemoryRegionPermissions, utils::TruncateExt as _,
 };
 use litebox_broker_protocol::{
-    error::ErrorCode,
     fd::{
-        FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd,
-        UnixOperation, VsockOperation,
+        FdCreate, FdInfo, FdKind, FdPeer, FdResponse, GuestFd, InetOperation, UnixOperation,
+        VsockOperation,
     },
     fs::FileOpenFlags,
-    socket::{self, ShutdownMode, SocketType},
+    socket::{self, MAX_SOCKET_PEEK_SIZE, MAX_SOCKET_TRANSFER_SIZE, ShutdownMode, SocketType},
     vsock_socket::VsockAddress,
 };
 use litebox_common_linux::{
@@ -46,9 +36,7 @@ use zerocopy::FromBytes as _;
 
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::syscalls::{
-    fd_cache::Fd,
-    file::AnyTypedFd,
-    inet::{self, InetSocket},
+    inet,
     unix::{self, UnixSocketAddr},
     vsock,
 };
@@ -59,91 +47,72 @@ use crate::{UserPtr, UserPtrMut};
 /// number of entries per `sendmmsg`. See `UIO_MAXIOV` in `<uapi/linux/uio.h>`.
 const UIO_MAXIOV: usize = 1024;
 
-pub(super) enum SocketFd<Platform: ShimPlatform> {
-    Inet(Arc<InetSocket<Platform>>),
+pub(super) enum SocketFd {
+    Inet(FdInfo),
     Unix(FdInfo),
     Vsock(FdInfo),
 }
 
-/// How a receive call receives from its socket, which the socket's family decides.
-pub(super) struct ReceivePlan {
-    /// Whether the socket is a stream socket.
-    pub(super) is_stream: bool,
-    /// Whether the call receives until it fills its buffer (`MSG_WAITALL`).
-    pub(super) wait_all: bool,
-    /// The receive timeout that every receive of the call shares, or `None` for each receive to
-    /// wait as long as the socket allows.
-    pub(super) timeout: Option<Duration>,
-    /// Whether the call copies the received data to the caller.
-    pub(super) copies_data: bool,
-}
-
-impl<Platform: ShimPlatform> SocketFd<Platform> {
+impl SocketFd {
     fn dispatch<R>(
         &self,
-        inet_op: impl FnOnce(&InetSocket<Platform>) -> R,
+        inet_op: impl FnOnce(FdInfo) -> R,
         unix_op: impl FnOnce(FdInfo) -> R,
         vsock_op: impl FnOnce(FdInfo) -> R,
     ) -> R {
         match self {
-            Self::Inet(fd) => inet_op(fd),
+            Self::Inet(fd) => inet_op(*fd),
             Self::Unix(fd) => unix_op(*fd),
             Self::Vsock(fd) => vsock_op(*fd),
         }
     }
 
-    /// Plans a receive call with `flags`.
-    fn plan(&self, flags: ReceiveFlags) -> Result<ReceivePlan, Errno> {
+    fn receive_limit(&self, flags: ReceiveFlags) -> usize {
         match self {
-            Self::Inet(socket) => socket.receive_plan(flags),
-            Self::Unix(fd) => Ok(ReceivePlan {
-                is_stream: fd.kind == FdKind::Unix(SocketType::Stream),
-                wait_all: false,
-                timeout: None,
-                copies_data: true,
-            }),
-            // Vsock sockets don't support `MSG_WAITALL`.
-            Self::Vsock(_) => Ok(ReceivePlan {
-                is_stream: true,
-                wait_all: false,
-                timeout: None,
-                copies_data: true,
-            }),
+            Self::Inet(fd) if inet::is_stream(*fd) && !flags.contains(ReceiveFlags::PEEK) => {
+                if flags.contains(ReceiveFlags::WAITALL) && !flags.contains(ReceiveFlags::DONTWAIT)
+                {
+                    usize::MAX
+                } else {
+                    MAX_SOCKET_TRANSFER_SIZE as usize
+                }
+            }
+            _ => MAX_SOCKET_PEEK_SIZE as usize,
+        }
+    }
+
+    fn check_write_prefix(&self, flags: ReceiveFlags) -> bool {
+        match self {
+            Self::Inet(fd) => inet::is_stream(*fd) && !flags.contains(ReceiveFlags::TRUNC),
+            Self::Vsock(_) => true,
+            Self::Unix(fd) => fd.kind == FdKind::Unix(SocketType::Stream),
         }
     }
 
     /// Receives into `buf`, returning the length of the received data, which for a
     /// message-oriented socket may exceed `buf`.
     ///
-    /// `has_prior_progress` tells whether the call already received data, which a failure
-    /// then ends instead of being reported.
+    /// `preserve_error` leaves a network error pending when an earlier message succeeded.
     ///
     /// A message-oriented socket stores its sender's address in `source_addr` if requested.
     ///
-    /// A Unix socket stores the objects the received data carried in `objects`, and discards them
+    /// A Unix socket stores the objects the received data carried in `fds`, and discards them
     /// without it unless peeking.
     #[expect(clippy::too_many_arguments, reason = "shared socket receive arguments")]
-    fn receive(
+    fn receive<Platform: ShimPlatform>(
         &self,
         task: &Task<Platform>,
         cx: &WaitContext<'_, Platform>,
         buf: impl ReadBuffer,
         flags: ReceiveFlags,
-        has_prior_progress: bool,
+        preserve_error: bool,
         source_addr: Option<&mut Option<SocketAddress>>,
         fds: Option<&mut unix::ReceivedFds>,
     ) -> Result<usize, Errno> {
         let want_source = source_addr.is_some();
         let (size, addr) = match self {
-            Self::Inet(socket) => {
-                let mut addr = None;
-                let size = socket.receive(
-                    cx,
-                    buf,
-                    flags,
-                    has_prior_progress,
-                    want_source.then_some(&mut addr),
-                )?;
+            Self::Inet(fd) => {
+                let (size, addr) = task.inet_receive(*fd, cx, buf, flags, preserve_error)?;
                 (size, addr.map(SocketAddress::Inet))
             }
             Self::Unix(fd) => {
@@ -160,23 +129,35 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
         Ok(size)
     }
 
-    fn needs_probe(&self, prefix: Option<&Result<usize, Errno>>, requested: usize) -> bool {
-        // Broker-addressed streams can receive into a nonempty valid prefix in one call.
-        let minimum = if matches!(self, Self::Vsock(_) | Self::Unix(_)) {
-            1
-        } else {
-            requested
-        };
-        prefix.is_some_and(|prefix| !matches!(prefix, Ok(len) if *len >= minimum))
-    }
-
-    /// Peeks at the socket's data, returning whether it has any.
-    fn probe(
+    fn receive_prefix<Platform: ShimPlatform>(
         &self,
         task: &Task<Platform>,
         cx: &WaitContext<'_, Platform>,
         flags: ReceiveFlags,
-        has_prior_progress: bool,
+        requested: usize,
+        prefix: Option<Result<usize, Errno>>,
+        preserve_error: bool,
+    ) -> Result<Option<usize>, Errno> {
+        let Some(prefix) = prefix else {
+            return Ok(Some(requested));
+        };
+        // Fd-addressed receives can check both state and data using the valid prefix.
+        if !matches!(prefix, Ok(len) if len != 0) && !self.probe(task, cx, flags, preserve_error)? {
+            return Ok(None);
+        }
+        match prefix? {
+            0 => Err(Errno::EFAULT),
+            prefix => Ok(Some(prefix)),
+        }
+    }
+
+    /// Peeks at the socket's data, returning whether it has any.
+    fn probe<Platform: ShimPlatform>(
+        &self,
+        task: &Task<Platform>,
+        cx: &WaitContext<'_, Platform>,
+        flags: ReceiveFlags,
+        preserve_error: bool,
     ) -> Result<bool, Errno> {
         // Vsock sockets cannot peek, but probe without taking data.
         if let Self::Vsock(fd) = self {
@@ -188,7 +169,7 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
             cx,
             &mut probe,
             flags | ReceiveFlags::PEEK,
-            has_prior_progress,
+            preserve_error,
             None,
             None,
         )
@@ -197,11 +178,11 @@ impl<Platform: ShimPlatform> SocketFd<Platform> {
 }
 
 impl<Platform: ShimPlatform> super::file::FilesState<Platform> {
-    pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<SocketFd<Platform>, Errno> {
+    pub(super) fn socket_from_raw(&self, sockfd: i32) -> Result<SocketFd, Errno> {
         match self.fd(GuestFd::try_from(sockfd).map_err(|_| Errno::EBADF)?)? {
-            Fd::Typed(AnyTypedFd::Inet(fd)) => Ok(SocketFd::Inet(fd)),
-            Fd::Broker(info) if matches!(info.kind, FdKind::Unix(_)) => Ok(SocketFd::Unix(info)),
-            Fd::Broker(info) if info.kind == FdKind::Vsock => Ok(SocketFd::Vsock(info)),
+            info if matches!(info.kind, FdKind::Inet(_)) => Ok(SocketFd::Inet(info)),
+            info if matches!(info.kind, FdKind::Unix(_)) => Ok(SocketFd::Unix(info)),
+            info if info.kind == FdKind::Vsock => Ok(SocketFd::Vsock(info)),
             _ => Err(Errno::ENOTSOCK),
         }
     }
@@ -642,7 +623,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     #[cfg(test)]
     pub(super) fn do_accept(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         peer: Option<&mut SocketAddress>,
         flags: SockFlags,
     ) -> Result<GuestFd, Errno> {
@@ -656,12 +637,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn accept_and_publish(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         flags: SockFlags,
         want_peer: bool,
         publish: impl FnOnce(Option<SocketAddress>) -> Result<(), Errno>,
     ) -> Result<GuestFd, Errno> {
-        use litebox_broker_protocol::socket::AcceptSocketRequest;
         let status = open_flags(flags);
         let cloexec = flags.contains(SockFlags::CLOEXEC);
         let files = self.files.borrow().clone();
@@ -669,19 +649,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let (response, unix_peer) = match socket {
             SocketFd::Vsock(fd) => (self.vsock_accept(*fd, status, cloexec)?, None),
             SocketFd::Unix(fd) => self.unix_accept(*fd, status, cloexec, want_peer)?,
-            SocketFd::Inet(fd) if fd.is_stream() => (
-                self.accept_typed(
-                    FdCreate::AcceptInet(AcceptSocketRequest {
-                        handle: fd.inet_socket().handle(),
-                        flags: status,
-                    }),
-                    &**fd,
-                    || fd.receive_timeout(),
-                    cloexec,
-                )?,
-                None,
-            ),
-            SocketFd::Inet(_) => return Err(Errno::EOPNOTSUPP),
+            SocketFd::Inet(fd) => (self.inet_accept(*fd, status, cloexec)?, None),
         };
         let FdResponse::Installed {
             first,
@@ -715,65 +683,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(first.number)
     }
 
-    /// Accepts on an Inet listener, waiting with its receive timeout.
-    fn accept_typed(
-        &self,
-        object: FdCreate,
-        listener: &dyn IOPollable,
-        timeout: impl FnOnce() -> Result<Option<core::time::Duration>, Errno>,
-        cloexec: bool,
-    ) -> Result<FdResponse, Errno> {
-        let mut attempt = || {
-            let request = FdRequest {
-                pending_child: self.pending_fd_child(),
-                operation: FdOperation::Create {
-                    object: object.clone(),
-                    cloexec,
-                },
-            };
-            match self.global.litebox.fd_request(request) {
-                Err(ErrorCode::WouldBlock) => Err(TryOpError::TryAgain),
-                Err(error) => Err(TryOpError::Other(super::fd_cache::fd_errno(
-                    error,
-                    Errno::ENOBUFS,
-                ))),
-                Ok(FdResponse::SocketFailed(socket::SocketError::NotConnected)) => {
-                    Err(TryOpError::Other(Errno::EINVAL))
-                }
-                Ok(result) => Ok(result),
-            }
-        };
-        match attempt() {
-            Err(TryOpError::TryAgain) => {
-                let timeout = timeout()?;
-                self.wait_cx()
-                    .with_timeout(timeout)
-                    .wait_on_events(
-                        false,
-                        Events::IN,
-                        |observer, filter| {
-                            listener.register_observer(observer, filter);
-                            Ok(())
-                        },
-                        &mut attempt,
-                    )
-                    .map_err(|error| match error {
-                        TryOpError::TryAgain | TryOpError::WaitError(WaitError::TimedOut) => {
-                            Errno::EAGAIN
-                        }
-                        TryOpError::WaitError(WaitError::Interrupted) if timeout.is_none() => {
-                            Errno::ERESTARTSYS
-                        }
-                        TryOpError::WaitError(WaitError::Interrupted) => Errno::EINTR,
-                        TryOpError::Other(error) => error,
-                    })
-            }
-            Err(TryOpError::Other(error)) => Err(error),
-            Err(TryOpError::WaitError(_)) => unreachable!(),
-            Ok(response) => Ok(response),
-        }
-    }
-
     /// Handle syscall `connect`
     pub(crate) fn sys_connect(
         &self,
@@ -792,13 +701,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_connect(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         sockaddr: SocketAddress,
     ) -> Result<(), Errno> {
         socket.dispatch(
-            |socket| {
+            |fd| {
                 let addr = sockaddr.clone().inet().ok_or(Errno::EAFNOSUPPORT)?;
-                socket.connect(&self.wait_cx(), addr)
+                self.inet_connect(fd, inet::ipv4(addr)?)
             },
             |file| {
                 let addr = sockaddr.clone().unix().ok_or(Errno::EAFNOSUPPORT)?;
@@ -823,15 +732,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         self.do_bind(&socket, sockaddr)
     }
-    pub(super) fn do_bind(
-        &self,
-        socket: &SocketFd<Platform>,
-        sockaddr: SocketAddress,
-    ) -> Result<(), Errno> {
+    pub(super) fn do_bind(&self, socket: &SocketFd, sockaddr: SocketAddress) -> Result<(), Errno> {
         socket.dispatch(
-            |socket| {
+            |fd| {
                 let addr = sockaddr.clone().inet().ok_or(Errno::EAFNOSUPPORT)?;
-                socket.bind(addr)
+                self.inet_control(fd, InetOperation::Bind(inet::ipv4(addr)?))
             },
             |file| {
                 let addr = sockaddr.clone().unix().ok_or(Errno::EAFNOSUPPORT)?;
@@ -851,9 +756,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let socket = self.files.borrow().socket_from_raw(sockfd)?;
         self.do_listen(&socket, backlog)
     }
-    pub(super) fn do_listen(&self, socket: &SocketFd<Platform>, backlog: u16) -> Result<(), Errno> {
+    pub(super) fn do_listen(&self, socket: &SocketFd, backlog: u16) -> Result<(), Errno> {
         socket.dispatch(
-            |socket| socket.listen(backlog),
+            |fd| {
+                if !inet::is_stream(fd) {
+                    return Err(Errno::EOPNOTSUPP);
+                }
+                self.inet_control(
+                    fd,
+                    InetOperation::Listen(u32::from(backlog).min(socket::MAX_TCP_LISTEN_BACKLOG)),
+                )
+            },
             |fd| self.unix_control(fd, UnixOperation::Listen(u32::from(backlog))),
             |fd| {
                 self.vsock_control(
@@ -905,20 +818,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_sendto(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         buf: impl WriteBuffer,
         flags: SendFlags,
         sockaddr: Option<SocketAddress>,
     ) -> Result<usize, Errno> {
         let is_message_oriented = core::cell::Cell::new(false);
         let res = socket.dispatch(
-            |socket| {
-                is_message_oriented.set(!socket.is_stream());
+            |fd| {
+                is_message_oriented.set(!inet::is_stream(fd));
                 let sockaddr = sockaddr
                     .clone()
                     .map(|addr| addr.inet().ok_or(Errno::EAFNOSUPPORT))
                     .transpose()?;
-                socket.sendto(&self.wait_cx(), &buf, flags, sockaddr)
+                self.inet_send(fd, &buf, flags, sockaddr)
             },
             |file| {
                 let addr = sockaddr
@@ -948,7 +861,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     pub(super) fn do_sendmsg(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         msg: &litebox_common_linux::UserMsgHdr,
         flags: SendFlags,
     ) -> Result<usize, Errno> {
@@ -985,8 +898,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let control = copy_send_control::<Platform>(msg.msg_control, msg.msg_controllen)?;
         let is_message_oriented = core::cell::Cell::new(false);
         let res = socket.dispatch(
-            |socket| {
-                is_message_oriented.set(!socket.is_stream());
+            |fd| {
+                let stream = inet::is_stream(fd);
+                is_message_oriented.set(!stream);
                 let sock_addr = if copied_destination {
                     Some(read_destination()?.inet().ok_or(Errno::EAFNOSUPPORT)?)
                 } else {
@@ -995,8 +909,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 // Linux parses the messages only after checking a UDP datagram's size and
                 // destination and a TCP socket's connection, which come later here; that only
                 // changes which error a send failing both ways reports.
-                inet::check_send_control(&control, socket.inet_socket().socket_type())?;
-                socket.sendto(&self.wait_cx(), &data, flags, sock_addr)
+                inet::check_send_control(
+                    &control,
+                    if stream {
+                        SocketType::Stream
+                    } else {
+                        SocketType::Datagram
+                    },
+                )?;
+                self.inet_send(fd, &data, flags, sock_addr)
             },
             |file| {
                 let fds = unix::passed_fds(&control)?;
@@ -1070,67 +991,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
         addrlen: UserPtrMut<u32>,
     ) -> Result<usize, Errno> {
         let socket = self.files.borrow().socket_from_raw(fd)?;
-        let plan = socket.plan(flags)?;
-        let cx = self.wait_cx().with_timeout(plan.timeout);
+        let cx = self.wait_cx();
+        let requested = len.min(socket.receive_limit(flags));
+        let prefix = (socket.check_write_prefix(flags) && requested != 0)
+            .then(|| user_write_prefix(&self.global.mm, buf, 0, requested));
+        let Some(len) = socket.receive_prefix(self, &cx, flags, requested, prefix, false)? else {
+            return Ok(0);
+        };
         let mut source_addr = None;
         let iov = IoReadVec {
             iov_base: buf,
             iov_len: len,
         };
-        let mut guest = GuestReadBuffer::<Platform>::single(&iov);
-        let mut received = 0;
-        let reported = loop {
-            let requested_chunk_len = (len - received).min(SOCKET_RECEIVE_OPERATION_SIZE);
-            let write_prefix = (plan.is_stream && plan.copies_data && requested_chunk_len != 0)
-                .then(|| user_write_prefix(&self.global.mm, buf, received, requested_chunk_len));
-            let needs_probe = socket.needs_probe(write_prefix.as_ref(), requested_chunk_len);
-            let data_available = if needs_probe {
-                socket.probe(self, &cx, flags, received != 0)?
-            } else {
-                true
-            };
-            if !data_available {
-                break received;
-            }
-            let chunk_len = match write_prefix {
-                None => requested_chunk_len,
-                Some(prefix) => {
-                    let prefix = prefix?;
-                    if prefix == 0 && requested_chunk_len != 0 {
-                        return if received == 0 {
-                            Err(Errno::EFAULT)
-                        } else {
-                            Ok(received)
-                        };
-                    }
-                    prefix
-                }
-            };
-            let size = match socket.receive(
-                self,
-                &cx,
-                (&mut guest).sub_buffer(received, chunk_len),
-                flags,
-                received != 0,
-                if addr.is_some() {
-                    Some(&mut source_addr)
-                } else {
-                    None
-                },
-                None,
-            ) {
-                Ok(size) => size,
-                // A fault after progress ends the call with that progress.
-                Err(Errno::EFAULT) if received != 0 => return Ok(received),
-                Err(error) => return Err(error),
-            };
-            let copied = size.min(chunk_len);
-            received += copied;
-            let reported = if plan.wait_all { received } else { size };
-            if !plan.wait_all || copied < chunk_len || received == len {
-                break reported;
-            }
-        };
+        let reported = socket.receive(
+            self,
+            &cx,
+            GuestReadBuffer::<Platform>::single(&iov),
+            flags,
+            false,
+            addr.is_some().then_some(&mut source_addr),
+            None,
+        )?;
         if let Some(src_addr) = source_addr
             && let Some(sock_ptr) = addr
         {
@@ -1142,7 +1023,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             Ok(reported)
         } else {
             // the number of bytes copied
-            Ok(received)
+            Ok(reported.min(len))
         }
     }
 
@@ -1155,7 +1036,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     #[cfg(test)]
     pub(super) fn do_recvfrom(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         buf: impl ReadBuffer,
         flags: ReceiveFlags,
         source_addr: Option<&mut Option<SocketAddress>>,
@@ -1181,14 +1062,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         let socket = self.files.borrow().socket_from_raw(fd)?;
-        self.do_recvmsg(&socket, msg_ptr, flags)
+        self.do_recvmsg(&socket, msg_ptr, flags, false)
     }
 
     fn do_recvmsg(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         msg_ptr: UserPtrMut<litebox_common_linux::UserMsgHdr>,
         flags: ReceiveFlags,
+        preserve_error: bool,
     ) -> Result<usize, Errno> {
         let msg = msg_ptr.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
 
@@ -1235,76 +1117,37 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .ok_or(Errno::EFAULT)?;
 
         let mut guest = GuestReadBuffer::<Platform>::new(&iovs)?;
-        let total_iov_capacity = guest.len();
-
         let want_source = msg_name.as_usize() != 0;
         let mut source_addr = None;
         // Like Linux, which reports `MSG_CMSG_CLOEXEC` back.
         let mut ret_flags = flags & ReceiveFlags::CMSG_CLOEXEC;
-        let plan = socket.plan(flags)?;
-        let cx = self.wait_cx().with_timeout(plan.timeout);
-
-        let mut total_received = 0;
-        let reported = 'receive: loop {
-            let requested_chunk_len =
-                (total_iov_capacity - total_received).min(SOCKET_RECEIVE_OPERATION_SIZE);
-            let write_prefix = (plan.is_stream && plan.copies_data && requested_chunk_len != 0)
-                .then(|| {
-                    iov_write_prefix(&self.global.mm, &iovs, total_received, requested_chunk_len)
-                });
-            let needs_probe = socket.needs_probe(write_prefix.as_ref(), requested_chunk_len);
-            let data_available = if needs_probe {
-                socket.probe(self, &cx, flags, total_received != 0)?
-            } else {
-                true
-            };
-            if !data_available {
-                break 'receive total_received;
-            }
-            let chunk_len = match write_prefix {
-                None => requested_chunk_len,
-                Some(prefix) => {
-                    let prefix = prefix?;
-                    if prefix == 0 && requested_chunk_len != 0 {
-                        if total_received == 0 {
-                            return Err(Errno::EFAULT);
-                        }
-                        break 'receive total_received;
-                    }
-                    prefix
-                }
-            };
-            let size = match socket.receive(
+        let cx = self.wait_cx();
+        let requested = guest.len().min(socket.receive_limit(flags));
+        let prefix = (socket.check_write_prefix(flags) && requested != 0)
+            .then(|| iov_write_prefix(&self.global.mm, &iovs, 0, requested));
+        let total_received = if let Some(len) =
+            socket.receive_prefix(self, &cx, flags, requested, prefix, preserve_error)?
+        {
+            let reported = socket.receive(
                 self,
                 &cx,
-                (&mut guest).sub_buffer(total_received, chunk_len),
+                (&mut guest).sub_buffer(0, len),
                 flags,
-                total_received != 0,
-                if want_source {
-                    Some(&mut source_addr)
-                } else {
-                    None
-                },
+                preserve_error,
+                want_source.then_some(&mut source_addr),
                 fds.as_mut(),
-            ) {
-                Ok(size) => size,
-                // A fault after progress ends the call with that progress.
-                Err(Errno::EFAULT) if total_received != 0 => break 'receive total_received,
-                Err(error) => return Err(error),
-            };
-            if size > chunk_len {
+            )?;
+            if reported > len {
                 ret_flags.insert(ReceiveFlags::TRUNC);
             }
-            let copied = size.min(chunk_len);
-            total_received += copied;
-            let reported = if plan.wait_all { total_received } else { size };
-            if !plan.wait_all || copied < chunk_len || total_received == total_iov_capacity {
-                break reported;
+            if flags.contains(ReceiveFlags::TRUNC) {
+                reported
+            } else {
+                reported.min(len)
             }
+        } else {
+            0
         };
-        if flags.contains(ReceiveFlags::TRUNC) {
-            total_received = reported;
-        }
 
         // Write back source address if requested.
         if want_source {
@@ -1401,16 +1244,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let mut iter_flags = flags.difference(ReceiveFlags::WAITFORONE);
         let mut received: usize = 0;
         let mut last_err: Option<Errno> = None;
-        let mut async_error_to_restore = None;
         for i in 0..vlen {
             let base = msgvec_base + i * stride;
             let inner_ptr = UserPtrMut::<UserMsgHdr>::from_usize(base);
-            let n = match self.do_recvmsg(&socket, inner_ptr, iter_flags) {
+            let n = match self.do_recvmsg(&socket, inner_ptr, iter_flags, received != 0) {
                 Ok(n) => n,
                 Err(e) => {
-                    if received > 0 {
-                        async_error_to_restore = Some(e);
-                    }
                     last_err = Some(e);
                     break;
                 }
@@ -1441,12 +1280,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // recvmsg error; EAGAIN is the conservative fallback for the
             // structurally unreachable case.
             return Err(last_err.unwrap_or(Errno::EAGAIN));
-        }
-
-        // Stash the suppressed socket error back onto the socket; Unix sockets don't track
-        // asynchronous errors.
-        if let (Some(async_error), SocketFd::Inet(handle)) = (async_error_to_restore, &socket) {
-            handle.set_async_error(async_error);
         }
 
         // Match Linux's `__sys_recvmmsg`: the remaining timespec is only
@@ -1483,13 +1316,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
     pub(super) fn do_setsockopt(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         optname: SocketOptionName,
         optval: UserPtr<u8>,
         optlen: usize,
     ) -> Result<(), Errno> {
         socket.dispatch(
-            |socket| socket.setsockopt(&self.global, optname, optval, optlen),
+            |fd| self.inet_setsockopt(fd, optname, optval, optlen),
             |fd| self.unix_setsockopt(fd, optname, optval, optlen),
             // `sys_setsockopt` handles vsock sockets.
             |_| Err(Errno::ENOPROTOOPT),
@@ -1535,13 +1368,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Returns the length of the option value written to `optval` on success.
     pub(super) fn do_getsockopt(
         &self,
-        socket: &SocketFd<Platform>,
+        socket: &SocketFd,
         optname: SocketOptionName,
         optval: UserPtrMut<u8>,
         len: u32,
     ) -> Result<usize, Errno> {
         socket.dispatch(
-            |socket| socket.getsockopt(&self.global, optname, optval, len),
+            |fd| self.inet_getsockopt(fd, optname, optval, len),
             |fd| self.unix_getsockopt(fd, optname, optval, len),
             // `sys_getsockopt` handles vsock sockets.
             |_| Err(Errno::ENOPROTOOPT),
@@ -1559,12 +1392,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let sockaddr = self.do_getsockname(&socket)?;
         write_sockaddr_to_user::<Platform>(sockaddr, addr, addrlen)
     }
-    pub(super) fn do_getsockname(
-        &self,
-        socket: &SocketFd<Platform>,
-    ) -> Result<SocketAddress, Errno> {
+    pub(super) fn do_getsockname(&self, socket: &SocketFd) -> Result<SocketAddress, Errno> {
         socket.dispatch(
-            |socket| Ok(SocketAddress::Inet(socket.get_local_addr())),
+            |fd| self.inet_name(fd, false).map(SocketAddress::Inet),
             |fd| self.unix_name(fd, false).map(SocketAddress::Unix),
             |fd| self.vsock_name(fd, false).map(SocketAddress::Vsock),
         )
@@ -1581,12 +1411,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let sockaddr = self.do_getpeername(&socket)?;
         write_sockaddr_to_user::<Platform>(sockaddr, addr, addrlen)
     }
-    pub(super) fn do_getpeername(
-        &self,
-        socket: &SocketFd<Platform>,
-    ) -> Result<SocketAddress, Errno> {
+    pub(super) fn do_getpeername(&self, socket: &SocketFd) -> Result<SocketAddress, Errno> {
         socket.dispatch(
-            |socket| socket.get_peer_addr().map(SocketAddress::Inet),
+            |fd| self.inet_name(fd, true).map(SocketAddress::Inet),
             |fd| self.unix_name(fd, true).map(SocketAddress::Unix),
             |fd| self.vsock_name(fd, true).map(SocketAddress::Vsock),
         )
@@ -1597,7 +1424,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let socket = self.files.borrow().socket_from_raw(sockfd)?;
         let how = ShutdownHow::try_from(how).map_err(|_| Errno::EINVAL)?;
         socket.dispatch(
-            |socket| socket.shutdown(how),
+            |fd| self.inet_control(fd, InetOperation::Shutdown(shutdown_mode(how))),
             |fd| self.unix_control(fd, UnixOperation::Shutdown(shutdown_mode(how))),
             |fd| self.vsock_control(fd, VsockOperation::Shutdown(shutdown_mode(how))),
         )
@@ -1627,10 +1454,7 @@ mod tests {
             .expect("close socket failed");
     }
 
-    fn typed_socket(
-        task: &TestTask,
-        fd: GuestFd,
-    ) -> super::SocketFd<crate::syscalls::tests::TestPlatform> {
+    fn typed_socket(task: &TestTask, fd: GuestFd) -> super::SocketFd {
         task.files
             .borrow()
             .socket_from_raw(i32::try_from(fd.0).unwrap())
@@ -1700,7 +1524,6 @@ mod tests {
         assert_eq!(received, new.len());
         assert_eq!(&new, b"new");
 
-        drop(socket);
         close_socket(&task, old_sender);
         close_socket(&task, old_receiver);
         close_socket(&task, new_sender);

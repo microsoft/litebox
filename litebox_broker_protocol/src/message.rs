@@ -38,16 +38,6 @@ use crate::shared_futex::{
     FutexWakeRequest, FutexWakeResponse, IssueMemoryIdResponse,
 };
 use crate::signal::{OpenSignalsResponse, SendSignalRequest, SignalEvent, TakeSignalRequest};
-use crate::socket::{
-    AcceptSocketRequest, AcceptSocketResponse, BindSocketRequest, BindSocketResponse,
-    CheckConnectSocketRequest, ConnectSocketRequest, ConnectSocketResponse, CreateSocketRequest,
-    CreateSocketResponse, GetSocketNameRequest, GetSocketNameResponse, GetSocketOptionRequest,
-    GetSocketOptionResponse, ListenSocketRequest, ListenSocketResponse, ReceiveFromSocketRequest,
-    ReceiveFromSocketResponse, ReceiveSocketRequest, ReceiveSocketResponse, SendSocketRequest,
-    SendSocketResponse, SendToSocketRequest, SendToSocketResponse, SetSocketErrorRequest,
-    SetSocketOptionRequest, ShutdownSocketRequest, SocketError, TakeSocketErrorRequest,
-    TakeSocketErrorResponse,
-};
 use crate::timer::ReadClocksResponse;
 use crate::{ObjectHandle, ProcessId, ProtocolVersion, RequestId, SharedObjectToken, ThreadId};
 
@@ -75,8 +65,6 @@ wire_enum! {
         GetStatusFlags(ObjectHandle),
         /// Change status flags of a broker-owned object.
         SetStatusFlags(SetStatusFlagsRequest),
-        /// Socket object request family.
-        Socket(SocketRequest),
         /// Fill a shared buffer with cryptographically secure random bytes.
         FillRandom(SharedBufferSequence),
         /// File request family.
@@ -123,6 +111,10 @@ impl BrokerOperation {
                             | UnixOperation::Name { buffer, .. },
                         ..
                     }
+                    | FdOperation::Inet {
+                        operation: crate::fd::InetOperation::Io { buffer, .. },
+                        ..
+                    }
                     | FdOperation::File {
                         operation: FdFileOperation::Directory { buffer, .. },
                         ..
@@ -137,12 +129,6 @@ impl BrokerOperation {
                     },
                 ..
             })
-            | Self::Socket(
-                SocketRequest::Send(SendSocketRequest { buffer, .. })
-                | SocketRequest::SendTo(SendToSocketRequest { buffer, .. })
-                | SocketRequest::Receive(ReceiveSocketRequest { buffer, .. })
-                | SocketRequest::ReceiveFrom(ReceiveFromSocketRequest { buffer, .. }),
-            )
             | Self::FillRandom(buffer)
             | Self::File(
                 FileRequest::Open(OpenFileRequest { path: buffer, .. })
@@ -209,20 +195,6 @@ impl BrokerOperation {
                 | ProcessRequest::SetResourceLimit(_)
                 | ProcessRequest::GetParentExitSignal(_)
                 | ProcessRequest::SetParentExitSignal(_),
-            )
-            | Self::Socket(
-                SocketRequest::Create(_)
-                | SocketRequest::Connect(_)
-                | SocketRequest::Bind(_)
-                | SocketRequest::Listen(_)
-                | SocketRequest::Accept(_)
-                | SocketRequest::Shutdown(_)
-                | SocketRequest::SetOption(_)
-                | SocketRequest::GetOption(_)
-                | SocketRequest::CheckConnect(_)
-                | SocketRequest::GetName(_)
-                | SocketRequest::TakeError(_)
-                | SocketRequest::SetError(_),
             )
             | Self::File(
                 FileRequest::Seek(_)
@@ -494,45 +466,6 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Broker-owned socket object request.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum SocketRequest {
-        /// Create a broker-owned socket.
-        Create(CreateSocketRequest),
-        /// Connect a socket to a remote address.
-        Connect(ConnectSocketRequest),
-        /// Bind a socket to a local address.
-        Bind(BindSocketRequest),
-        /// Make a bound socket listen for connections.
-        Listen(ListenSocketRequest),
-        /// Accept one pending connection.
-        Accept(AcceptSocketRequest),
-        /// Send bytes staged in shared memory.
-        Send(SendSocketRequest),
-        /// Send one complete datagram staged in shared memory.
-        SendTo(SendToSocketRequest),
-        /// Receive bytes into shared memory.
-        Receive(ReceiveSocketRequest),
-        /// Receive one datagram into shared memory.
-        ReceiveFrom(ReceiveFromSocketRequest),
-        /// Shut down one or both directions.
-        Shutdown(ShutdownSocketRequest),
-        /// Set a socket option.
-        SetOption(SetSocketOptionRequest),
-        /// Read a socket option.
-        GetOption(GetSocketOptionRequest),
-        /// Check the progress of a connection attempt.
-        CheckConnect(CheckConnectSocketRequest),
-        /// Read the local or peer address.
-        GetName(GetSocketNameRequest),
-        /// Take the oldest pending error.
-        TakeError(TakeSocketErrorRequest),
-        /// Report an error before any already pending one.
-        SetError(SetSocketErrorRequest),
-    }
-}
-
-wire_enum! {
     /// Result returned for an active broker operation.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum BrokerResult {
@@ -546,8 +479,6 @@ wire_enum! {
         StatusFlags(FileStatusFlags),
         /// Status flags of a broker-owned object were changed.
         StatusFlagsSet,
-        /// Socket object response family.
-        Socket(SocketResponse),
         /// The requested shared buffer was filled with random bytes.
         RandomFilled,
         /// File response family.
@@ -719,50 +650,6 @@ wire_enum! {
         Sent,
         /// Take operation response.
         Take(SignalEvent),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned socket object response.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum SocketResponse {
-        /// Create operation response.
-        Create(CreateSocketResponse),
-        /// Connect operation response.
-        Connect(ConnectSocketResponse),
-        /// Bind operation response.
-        Bind(BindSocketResponse),
-        /// Listen operation response.
-        Listen(ListenSocketResponse),
-        /// Accept operation response.
-        Accept(AcceptSocketResponse),
-        /// Send operation response.
-        Send(SendSocketResponse),
-        /// Datagram send operation response.
-        SendTo(SendToSocketResponse),
-        /// Receive operation response.
-        Receive(ReceiveSocketResponse),
-        /// Datagram receive operation response.
-        ReceiveFrom(ReceiveFromSocketResponse),
-        /// Shutdown operation completed.
-        Shutdown,
-        /// Socket option was updated.
-        SetOption,
-        /// Socket option response.
-        GetOption(GetSocketOptionResponse),
-        /// Check-connect operation response.
-        CheckConnect(ConnectSocketResponse),
-        /// Address operation response.
-        GetName(GetSocketNameResponse),
-        /// Take-error operation response.
-        TakeError(TakeSocketErrorResponse),
-        /// Socket error was reported.
-        SetError,
-        /// A socket operation failed with an ordinary socket error.
-        ///
-        /// Broker and request-validation failures use [`BrokerResult::Error`]
-        /// instead.
-        Failed(SocketError),
     }
 }
 

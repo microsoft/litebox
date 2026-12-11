@@ -11,27 +11,23 @@ use litebox_broker_core::socket::{
 use litebox_broker_core::{CallerCredential, ProcessKey};
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fs::FileOpenFlags;
-use litebox_broker_protocol::message::{
-    BrokerOperation, BrokerResult, SocketRequest, SocketResponse,
+use litebox_broker_protocol::fd::{
+    DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, InetOperation, InetTarget,
+    InetTransfer,
 };
+use litebox_broker_protocol::fs::FileOpenFlags;
+use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 use litebox_broker_protocol::socket::{
-    AddressFamily, CheckConnectSocketRequest, ConnectSocketRequest, ConnectSocketResponse,
-    CreateSocketRequest, GetSocketNameRequest, GetSocketNameResponse, IpProtocol, ReceiveFlags,
-    ReceiveFromFlags, ReceiveFromSocketRequest, ReceiveFromSocketResponse, ReceiveSocketRequest,
-    ReceiveSocketResponse, SendFlags, SendSocketRequest, SendSocketResponse, SendToSocketRequest,
-    SendToSocketResponse, ShutdownMode, ShutdownSocketRequest, SocketConnectionStatus, SocketError,
+    AddressFamily, CreateSocketRequest, IpProtocol, ReceiveFlags, ReceiveFromFlags,
+    ReceiveFromSocketResponse, SendFlags, ShutdownMode, SocketConnectionStatus, SocketError,
     SocketOptionName, SocketOptionValue, SocketOutcome, SocketType,
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use std::sync::{Arc, Mutex};
 
-use crate::tests::{
-    handle_test_request_with_buffers, single_slot_sequence, test_broker, test_readiness_sink,
-    test_shared_buffers,
-};
-use crate::{RequestFailure, complete_request, handle_request};
+use crate::tests::{single_slot_sequence, test_broker, test_readiness_sink, test_shared_buffers};
+use crate::{RequestFailure, handle_request};
 
 #[derive(Default)]
 pub(super) struct TestSocketProvider;
@@ -211,237 +207,186 @@ impl PlatformSocket for TestPlatformSocket {
 }
 
 #[test]
-fn association_shared_buffer_sequences_stage_socket_data() {
+fn fd_socket_io_uses_association_shared_buffers() {
     let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
-    let shared_buffers = test_shared_buffers();
-    let created = handle_test_request_with_buffers(
-        &process,
-        BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
-            address_family: AddressFamily::Ipv4,
-            socket_type: SocketType::Stream,
-            protocol: IpProtocol::Tcp,
-            flags: FileOpenFlags::NONE,
-        })),
-        &shared_buffers,
-    );
-    let BrokerResult::Socket(SocketResponse::Create(response)) = created else {
-        panic!("expected successful socket creation");
+    let buffers = test_shared_buffers();
+    let readiness = test_readiness_sink();
+    let request = |operation| {
+        handle_request(
+            &process,
+            BrokerOperation::Fd(FdRequest {
+                pending_child: None,
+                operation,
+            }),
+            &buffers,
+            &readiness,
+        )
     };
-
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Connect(ConnectSocketRequest {
-                handle: response.handle,
-                address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080),
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::Failed(SocketError::PolicyDenied))
-    );
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Connect(ConnectSocketRequest {
-                handle: response.handle,
-                address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080),
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::Connect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connecting,
-        }))
-    );
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::CheckConnect(CheckConnectSocketRequest {
-                handle: response.handle,
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::CheckConnect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connected,
-        }))
-    );
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::GetName(GetSocketNameRequest {
-                handle: response.handle,
-                peer: false,
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::GetName(GetSocketNameResponse {
-            address: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152)),
-        }))
-    );
-
-    shared_buffers
-        .write(SharedBufferSlotIndex(2), &[1, 2, 3])
-        .unwrap();
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Send(SendSocketRequest {
-                handle: response.handle,
-                buffer: single_slot_sequence(2, 3),
-                flags: SendFlags::NONE,
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::Send(SendSocketResponse { sent: 3 }))
-    );
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Receive(ReceiveSocketRequest {
-                handle: response.handle,
-                buffer: single_slot_sequence(4, 4),
-                flags: ReceiveFlags::PEEK,
-                peek_offset: 0,
-                peek_length: 4,
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::Receive(ReceiveSocketResponse::Received(3)))
-    );
-    let mut received = [0; 3];
-    shared_buffers
-        .read(SharedBufferSlotIndex(4), &mut received)
-        .unwrap();
-    assert_eq!(received, [4, 5, 6]);
-    assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-                handle: response.handle,
-                mode: ShutdownMode::Both,
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::Shutdown)
-    );
-
-    assert_eq!(
-        complete_request(handle_request(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Send(SendSocketRequest {
-                handle: response.handle,
-                buffer: single_slot_sequence(2, 0),
-                flags: SendFlags(1),
-            })),
-            &shared_buffers,
-            &test_readiness_sink(),
-        )),
-        Err(ErrorCode::MalformedRequest)
-    );
-    assert_eq!(
-        complete_request(handle_request(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Receive(ReceiveSocketRequest {
-                handle: response.handle,
-                buffer: single_slot_sequence(2, 0),
-                flags: ReceiveFlags(ReceiveFlags::SUPPORTED.0 | (1 << 31)),
-                peek_offset: 0,
-                peek_length: 0,
-            })),
-            &shared_buffers,
-            &test_readiness_sink(),
-        )),
-        Err(ErrorCode::MalformedRequest)
-    );
-    assert_eq!(
-        complete_request(handle_request(
-            &process,
-            BrokerOperation::Socket(SocketRequest::Receive(ReceiveSocketRequest {
-                handle: response.handle,
-                buffer: single_slot_sequence(2, 1),
-                flags: ReceiveFlags::PEEK,
-                peek_offset: 1,
-                peek_length: 2,
-            })),
-            &shared_buffers,
-            &test_readiness_sink(),
-        )),
-        Err(ErrorCode::MalformedRequest)
-    );
-    assert_eq!(
-        RequestFailure::from(litebox_broker_core::BrokerError::UnsupportedOperation),
-        RequestFailure::Respond(ErrorCode::UnsupportedOperation)
-    );
-    assert_eq!(
-        RequestFailure::from(litebox_broker_core::BrokerError::Internal),
-        RequestFailure::Abort(ErrorCode::Internal)
-    );
-    process.close_object_reference(response.handle).unwrap();
-
-    let created = handle_test_request_with_buffers(
-        &process,
-        BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
-            address_family: AddressFamily::Ipv4,
-            socket_type: SocketType::Datagram,
-            protocol: IpProtocol::Udp,
-            flags: FileOpenFlags::NONE,
-        })),
-        &shared_buffers,
-    );
-    let BrokerResult::Socket(SocketResponse::Create(udp)) = created else {
-        panic!("expected successful UDP socket creation");
+    let response = |operation| request(operation).unwrap();
+    let create = |socket_type, protocol| {
+        let BrokerResult::Fd(FdResponse::Installed { first, .. }) = response(FdOperation::Create {
+            object: FdCreate::Inet(CreateSocketRequest {
+                address_family: AddressFamily::Ipv4,
+                socket_type,
+                protocol,
+                flags: FileOpenFlags::NONE,
+            }),
+            cloexec: false,
+        }) else {
+            panic!("expected installed socket")
+        };
+        first
     };
-    shared_buffers
-        .write(SharedBufferSlotIndex(3), &[8, 9])
-        .unwrap();
+    let inet = |socket, operation| FdOperation::Inet { socket, operation };
+    let tcp = create(SocketType::Stream, IpProtocol::Tcp);
+    let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
+    let connect = InetOperation::Connect {
+        address: peer,
+        restart: false,
+    };
+    let other = InetOperation::Connect {
+        address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080),
+        restart: false,
+    };
+    let fd = |response| BrokerResult::Fd(response);
     assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::SendTo(SendToSocketRequest {
-                handle: udp.handle,
-                buffer: single_slot_sequence(3, 2),
-                flags: SendFlags::NONE,
-                destination: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53)),
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::SendTo(SendToSocketResponse { sent: 2 }))
+        response(inet(tcp.into(), other)),
+        fd(FdResponse::SocketFailed(SocketError::PolicyDenied))
+    );
+    let BrokerResult::Fd(FdResponse::InetWouldBlock { object, retry, .. }) =
+        response(inet(tcp.into(), connect))
+    else {
+        panic!("expected an in-progress connect")
+    };
+    assert_eq!(object, tcp.handle);
+    assert_eq!(
+        response(inet(InetTarget::Retry(retry), connect)),
+        fd(FdResponse::Done)
     );
     assert_eq!(
-        handle_test_request_with_buffers(
-            &process,
-            BrokerOperation::Socket(SocketRequest::ReceiveFrom(ReceiveFromSocketRequest {
-                handle: udp.handle,
-                buffer: single_slot_sequence(5, 2),
-                flags: ReceiveFromFlags::PEEK,
-            })),
-            &shared_buffers,
-        ),
-        BrokerResult::Socket(SocketResponse::ReceiveFrom(ReceiveFromSocketResponse {
+        response(inet(tcp.into(), InetOperation::Name { peer: false })),
+        fd(FdResponse::InetName(Some(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            49152
+        ))))
+    );
+
+    let send = |slot, length, destination| InetOperation::Io {
+        buffer: single_slot_sequence(slot, length),
+        transfer: InetTransfer::Send {
+            destination,
+            nonblocking: false,
+        },
+    };
+    let receive = |slot, length, flags| InetOperation::Io {
+        buffer: single_slot_sequence(slot, length),
+        transfer: InetTransfer::Receive {
+            flags,
+            more: false,
+            nonblocking: false,
+            preserve_error: false,
+        },
+    };
+    buffers.write(SharedBufferSlotIndex(2), &[1, 2, 3]).unwrap();
+    assert_eq!(
+        response(inet(tcp.into(), send(2, 3, None))),
+        fd(FdResponse::Io(3))
+    );
+    assert_eq!(
+        response(inet(tcp.into(), receive(4, 4, ReceiveFlags::PEEK))),
+        fd(FdResponse::Io(3))
+    );
+    let mut read = [0; 3];
+    buffers.read(SharedBufferSlotIndex(4), &mut read).unwrap();
+    assert_eq!(read, [4, 5, 6]);
+    assert_eq!(
+        request(inet(tcp.into(), receive(4, 4, ReceiveFlags(1 << 31)))),
+        Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
+    );
+    assert_eq!(
+        response(inet(
+            tcp.into(),
+            InetOperation::Shutdown(ShutdownMode::Both)
+        )),
+        fd(FdResponse::Done)
+    );
+
+    let udp = create(SocketType::Datagram, IpProtocol::Udp);
+    buffers.write(SharedBufferSlotIndex(3), &[8, 9]).unwrap();
+    assert_eq!(
+        response(inet(udp.into(), send(3, 2, Some(peer)))),
+        fd(FdResponse::Io(2))
+    );
+    assert_eq!(
+        response(inet(udp.into(), receive(5, 2, ReceiveFlags::PEEK))),
+        fd(FdResponse::InetDatagram(ReceiveFromSocketResponse {
             received: 2,
             datagram_length: 4,
             source_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49153),
         }))
     );
-    let mut received = [0; 2];
-    shared_buffers
-        .read(SharedBufferSlotIndex(5), &mut received)
-        .unwrap();
-    assert_eq!(received, [4, 5]);
+    let mut read = [0; 2];
+    buffers.read(SharedBufferSlotIndex(5), &mut read).unwrap();
+    assert_eq!(read, [4, 5]);
+
+    // A blocked accept retains its listener and receive timeout after dup2 replaces the fd.
+    let listener = create(SocketType::Stream, IpProtocol::Tcp);
+    let timeout = Some(core::time::Duration::from_millis(50));
     assert_eq!(
-        complete_request(handle_request(
-            &process,
-            BrokerOperation::Socket(SocketRequest::ReceiveFrom(ReceiveFromSocketRequest {
-                handle: udp.handle,
-                buffer: single_slot_sequence(5, 0),
-                flags: ReceiveFromFlags(1 << 31),
-            })),
-            &shared_buffers,
-            &test_readiness_sink(),
-        )),
-        Err(ErrorCode::MalformedRequest)
+        response(inet(listener.into(), InetOperation::Listen(1))),
+        fd(FdResponse::Done)
     );
-    process.close_object_reference(udp.handle).unwrap();
+    assert_eq!(
+        response(inet(
+            listener.into(),
+            InetOperation::SetOption(SocketOptionValue::ReceiveTimeout(timeout))
+        )),
+        fd(FdResponse::Done)
+    );
+    let accept = |listener| FdOperation::Create {
+        object: FdCreate::AcceptInet {
+            listener,
+            flags: FileOpenFlags::NONE,
+        },
+        cloexec: false,
+    };
+    let BrokerResult::Fd(FdResponse::InetWouldBlock {
+        object,
+        retry,
+        timeout: observed,
+        ..
+    }) = response(accept(listener.into()))
+    else {
+        panic!("expected blocked accept")
+    };
+    assert_eq!((object, observed), (listener.handle, timeout));
+    assert!(matches!(
+        response(FdOperation::Duplicate {
+            fd: udp.number,
+            target: DupTarget::Exact {
+                number: listener.number,
+                distinct: false
+            },
+            cloexec: false,
+        }),
+        BrokerResult::Fd(FdResponse::Installed { .. })
+    ));
+    let BrokerResult::Fd(FdResponse::InetWouldBlock {
+        object,
+        retry,
+        timeout: observed,
+        ..
+    }) = response(accept(InetTarget::Retry(retry)))
+    else {
+        panic!("accept retargeted instead of waiting on the original listener")
+    };
+    assert_eq!((object, observed), (listener.handle, timeout));
+    assert_eq!(response(FdOperation::CancelIo(retry)), fd(FdResponse::Done));
+    assert_eq!(
+        request(accept(listener.into())),
+        Err(RequestFailure::Respond(ErrorCode::UnknownObject))
+    );
 }

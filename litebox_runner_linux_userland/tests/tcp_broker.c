@@ -20,7 +20,7 @@
 enum {
     REQUEST_SIZE = 65536,
     RESPONSE_SIZE = 600000,
-    PEEK_SIZE = 35000,
+    PEEK_SIZE = 100000, // Spans more than one association shared-buffer slot.
     BACKPRESSURE_SIZE = 8 * 1024 * 1024,
     FAULT_PREFIX_SIZE = 512 * 1024,
     FAULT_SUFFIX_SIZE = 4096,

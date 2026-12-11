@@ -16,7 +16,6 @@ use litebox_common_linux::{
 };
 use litebox_platform::buffer::Buffer as _;
 
-use super::fd_cache::Fd;
 use crate::ShimPlatform;
 use crate::Task;
 use crate::UserPtrMut;
@@ -76,9 +75,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        let Fd::Broker(info) = self.fd(fd)? else {
-            return Err(Errno::ENODEV);
-        };
+        let info = self.fd(fd)?;
         if info.kind != FdKind::File {
             return Err(Errno::ENODEV);
         }
@@ -254,9 +251,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ) {
             Ok(object) => object,
             Err(SharedObjectError::Unsupported) if !wants_write => {
-                if let Fd::Broker(info) = descriptor
-                    && info.kind == FdKind::File
-                {
+                let info = descriptor;
+                if info.kind == FdKind::File {
                     return self.do_mmap_resolved_file(
                         suggested_addr,
                         len,
