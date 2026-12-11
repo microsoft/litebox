@@ -1185,7 +1185,9 @@ where
         _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.setattr(&Self::target_node(target), owner_attr(user, group)?)?;
+        if let Some(attr) = owner_attr(user, group) {
+            self.setattr(&Self::target_node(target), attr)?;
+        }
         Ok(())
     }
 
@@ -1210,16 +1212,23 @@ where
         _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        self.setattr_handle(h, owner_attr(user, group)?)?;
+        if let Some(attr) = owner_attr(user, group) {
+            self.setattr_handle(h, attr)?;
+        }
         Ok(true)
     }
 }
 
-/// The `SETATTR` for an ownership change. The server applies its own set-ID rules to an ID change,
-/// but no attribute expresses the change time and set-ID updates of one changing neither ID.
-fn owner_attr(user: Option<u32>, group: Option<u32>) -> Result<client::SetAttr, ChownError> {
+/// The `SETATTR` for an ownership change, to whose ID changes the server applies its own set-ID
+/// rules, or `None` for one changing neither ID.
+fn owner_attr(user: Option<u32>, group: Option<u32>) -> Option<client::SetAttr> {
     if user.is_none() && group.is_none() {
-        return Err(ChownError::NotSupported);
+        // No attribute expresses the change time and set-ID updates of such a change, so it
+        // succeeds without them.
+        litebox_util_log::warn!(
+            "FUSE chown changing neither ID skips its ctime and set-ID updates"
+        );
+        return None;
     }
     let mut attr = client::SetAttr::default();
     if let Some(user) = user {
@@ -1230,7 +1239,7 @@ fn owner_attr(user: Option<u32>, group: Option<u32>) -> Result<client::SetAttr, 
         attr.valid |= abi::fattr::GID;
         attr.gid = group;
     }
-    Ok(attr)
+    Some(attr)
 }
 
 /// Transfers `len` bytes in `step(done, count)`s of at most `max` bytes, until one transfers less.
