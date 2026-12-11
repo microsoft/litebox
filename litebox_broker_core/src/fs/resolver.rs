@@ -15,7 +15,7 @@ use litebox_broker_protocol::fs::{FileLockOperation, MAX_FILE_POSITION};
 
 use super::flock::LockKey;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
-use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider};
+use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::composer::Composer;
 use super::errors::{
@@ -30,7 +30,8 @@ use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
         Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
-        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
+        OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget,
+        SeekBehavior,
     },
 };
 use crate::readiness::ReadinessSource;
@@ -47,7 +48,11 @@ pub struct Resolver<Platform: RawSyncPrimitivesProvider, Backend: super::backend
     backend: Backend,
     flocks: Arc<super::flock::FlockTable<Platform>>,
     /// Shared by all related views. Held by each owner or mode change from its ownership check
-    /// through the change, so the owner cannot change in between.
+    /// through the change, so the owner cannot change in between. Taken before any open entry's
+    /// lock, which a pathname walk may need (through `/proc/self/fd`).
+    ///
+    /// XXX: This serializes every such change across the views, through resolution and the backend
+    /// change. Authorizing and changing under the backend's lock on the object would avoid that.
     metadata_lock: Arc<Mutex<Platform, ()>>,
     /// Processes whose mount namespace this view is.
     pub(super) members: AtomicUsize,
@@ -106,6 +111,19 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             .anchor
             .as_ref()
             .is_none_or(|anchor| self.shares_handle(opener, HandleRef::Dir(&anchor.dir)))
+    }
+
+    /// Serializes owner and mode changes across related views (see `metadata_lock`).
+    pub(super) fn lock_metadata(&self) -> MutexGuard<'_, Platform, ()> {
+        self.metadata_lock.lock()
+    }
+
+    /// Whether `other` shares this view's metadata lock.
+    pub(super) fn shares_metadata_lock<B: super::backend::Backend>(
+        &self,
+        other: &Resolver<Platform, B>,
+    ) -> bool {
+        Arc::ptr_eq(&self.metadata_lock, &other.metadata_lock)
     }
 
     fn shares_handle(&self, opener: &Self, handle: HandleRef<'_>) -> bool {
@@ -1463,19 +1481,30 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         entry: &ResolverEntry<Backend>,
         mode: Mode,
     ) -> Result<(), ChmodError> {
+        let _metadata = self.lock_metadata();
+        self.chmod_handle_locked(context, entry, mode)
+    }
+
+    /// [`Self::chmod_handle`] for a caller holding [`Self::lock_metadata`].
+    pub(super) fn chmod_handle_locked<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        entry: &ResolverEntry<Backend>,
+        mode: Mode,
+    ) -> Result<(), ChmodError> {
         let context = context.into();
         if entry.path_only {
             return Err(ChmodError::PathOnly);
         }
-        let _metadata = self.metadata_lock.lock();
-        self.authorize_handle_metadata(
+        if let Some(permissions) = self.handle_permissions(
             &context,
             entry,
-            |owner| Self::owns_or_root(&context, owner),
             ChmodError::ReadOnlyFileSystem,
-            ChmodError::NotTheOwner,
             ChmodError::Io,
-        )?;
+        )? && !Self::owns_or_root(&context, permissions.owner)
+        {
+            return Err(ChmodError::NotTheOwner);
+        }
         if self.backend.try_chmod_handle(entry.handle.as_ref(), mode)? {
             Ok(())
         } else {
@@ -1508,30 +1537,81 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.backend.chmod(target, mode)
     }
 
-    fn authorize_handle_metadata<E>(
+    /// The permissions the resolver checks for a metadata change of the object an open entry
+    /// holds, or `None` if the backend checks them.
+    fn handle_permissions<E: From<PathError>>(
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
-        permits: impl FnOnce(UserInfo) -> bool,
         read_only: E,
-        not_owner: E,
         io: E,
-    ) -> Result<(), E> {
+    ) -> Result<Option<PermissionInfo>, E> {
         match entry.permission_check {
             OpenPermissionCheck::ReadOnlyFs => Err(read_only),
-            OpenPermissionCheck::ByBackend => Ok(()),
+            OpenPermissionCheck::ByBackend => Ok(None),
             OpenPermissionCheck::ByResolver => {
-                let owner = self
+                let status = self
                     .backend
                     .status(context.caller, entry.handle.as_ref())
-                    .map_err(|_| io)?
-                    .owner;
-                if !permits(owner) {
-                    return Err(not_owner);
-                }
-                Ok(())
+                    .map_err(|error| match error {
+                        FileStatusError::PathError(error) => error.into(),
+                        FileStatusError::ClosedFd | FileStatusError::Io => io,
+                    })?;
+                Ok(Some(PermissionInfo {
+                    mode: status.mode,
+                    owner: status.owner,
+                    on_read_only_fs: false,
+                }))
             }
         }
+    }
+
+    /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
+    /// the object's if the resolver checks them, deciding the set-ID bits the change clears.
+    // TODO: The acting identity comes from the request; derive it from broker-owned process
+    // credentials instead.
+    fn authorize_chown(
+        context: &Context,
+        permissions: Option<&PermissionInfo>,
+        is_dir: bool,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<OwnerChange, ChownError> {
+        let mut change = OwnerChange {
+            user,
+            group,
+            clear_mode: Mode::empty(),
+        };
+        let Some(permissions) = permissions else {
+            return Ok(change);
+        };
+        if permissions.on_read_only_fs {
+            return Err(ChownError::ReadOnlyFileSystem);
+        }
+        let owner = permissions.owner;
+        if (user.is_some() || group.is_some())
+            && !Self::may_change_owner(context, owner, user, group)
+        {
+            return Err(ChownError::NotTheOwner);
+        }
+        if !is_dir {
+            // As on Linux: the set-user-ID bit always goes, and the set-group-ID bit if group
+            // execution makes it privileged or the caller is neither in its group nor root.
+            // Clearing them changes the mode, which needs ownership even when no ID changes.
+            let acting = context.acting_user();
+            let mode = permissions.mode;
+            change.clear_mode = mode & Mode::SUID;
+            if mode.contains(Mode::SGID)
+                && (mode.contains(Mode::XGRP)
+                    || (acting.user != UserInfo::ROOT.user && acting.group != owner.group))
+            {
+                change.clear_mode |= Mode::SGID;
+            }
+            if !change.clear_mode.is_empty() && !Self::owns_or_root(context, owner) {
+                return Err(ChownError::NotTheOwner);
+            }
+        }
+        Ok(change)
     }
 
     /// Whether the caller may change an object owned by `owner` to `user` and `group`.
@@ -1554,11 +1634,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     fn may_change_metadata(context: &Context, target: &ResolvedTarget<'_>) -> bool {
-        let permissions = match target {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
-        };
-        let PermissionCheck::ByResolver(permissions) = permissions else {
+        let PermissionCheck::ByResolver(permissions) = target.permissions() else {
             return true;
         };
         Self::owns_or_root(context, permissions.owner)
@@ -1575,11 +1651,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         ) {
             return Ok(());
         }
-        let permissions = match target {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
-        };
-        let PermissionCheck::ByResolver(permissions) = permissions else {
+        let PermissionCheck::ByResolver(permissions) = target.permissions() else {
             return Ok(());
         };
         if permissions.on_read_only_fs {
@@ -1678,7 +1750,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     ) -> Result<(), ChmodError> {
         let context = context.into();
         // The resolved target carries the owner checked before the change.
-        let _metadata = self.metadata_lock.lock();
+        let _metadata = self.lock_metadata();
         let (path, walked) = self
             .resolve_path(&context, anchor, path, true, false)
             .map_err(walk_error_or(ChmodError::Io))?;
@@ -1701,7 +1773,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     ) -> Result<(), ChownError> {
         let context = context.into();
         // The resolved target carries the owner checked before the change.
-        let _metadata = self.metadata_lock.lock();
+        let _metadata = self.lock_metadata();
         let (path, walked) = self
             .resolve_path(&context, anchor, path, follow_symlinks, false)
             .map_err(walk_error_or(ChownError::Io))?;
@@ -1711,6 +1783,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.chown_target(&context, target, user, group)
     }
 
+    /// Change the owner of the object held by an open descriptor.
     pub fn chown_handle<'a>(
         &self,
         context: impl Into<Context<'a>>,
@@ -1718,19 +1791,30 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
+        let _metadata = self.lock_metadata();
+        self.chown_handle_locked(context, entry, user, group)
+    }
+
+    /// [`Self::chown_handle`] for a caller holding [`Self::lock_metadata`].
+    pub(super) fn chown_handle_locked<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        entry: &ResolverEntry<Backend>,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<(), ChownError> {
         let context = context.into();
-        let _metadata = self.metadata_lock.lock();
-        self.authorize_handle_metadata(
+        let permissions = self.handle_permissions(
             &context,
             entry,
-            |owner| Self::may_change_owner(&context, owner, user, group),
             ChownError::ReadOnlyFileSystem,
-            ChownError::NotTheOwner,
             ChownError::Io,
         )?;
+        let is_dir = matches!(entry.handle, Handle::Dir(_));
+        let change = Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
         if self
             .backend
-            .try_chown_handle(entry.handle.as_ref(), user, group)?
+            .try_chown_handle(entry.handle.as_ref(), change)?
         {
             return Ok(());
         }
@@ -1749,16 +1833,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let permissions = match &target {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
+        let permissions = match target.permissions() {
+            PermissionCheck::ByResolver(permissions) => Some(permissions),
+            PermissionCheck::ByBackend => None,
         };
-        if let PermissionCheck::ByResolver(permissions) = permissions
-            && !Self::may_change_owner(context, permissions.owner, user, group)
-        {
-            return Err(ChownError::NotTheOwner);
-        }
-        self.backend.chown(target, user, group)
+        let is_dir = matches!(target, ResolvedTarget::Dir(_));
+        let change = Self::authorize_chown(context, permissions, is_dir, user, group)?;
+        self.backend.chown(target, change)
     }
 
     /// Unlink a file.

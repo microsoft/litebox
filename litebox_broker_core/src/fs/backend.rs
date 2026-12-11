@@ -375,13 +375,8 @@ pub trait Backend: Send + Sync + Any {
     #[must_use = "`false` means the mode was not changed and the object must be walked to"]
     fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError>;
 
-    /// Update a resolved target's owner/group.
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError>;
+    /// Apply an authorized ownership change to a resolved target.
+    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
     /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
@@ -396,12 +391,20 @@ pub trait Backend: Send + Sync + Any {
     /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
     /// walks to the object, verifying its identity, and changes it through [`Self::chown`].
     #[must_use = "`false` means the owner was not changed and the object must be walked to"]
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<bool, ChownError>;
+    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError>;
+}
+
+/// An ownership change the resolver has authorized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerChange {
+    /// The new owner, if it changes.
+    pub user: Option<u32>,
+    /// The new group, if it changes.
+    pub group: Option<u32>,
+    /// Mode bits to clear together with the change. The resolver decides these only for objects
+    /// it checks ([`PermissionCheck::ByResolver`]); self-enforcing backends get none and apply
+    /// their own rules.
+    pub clear_mode: Mode,
 }
 
 /// Concrete handle types used by a backend.
@@ -449,6 +452,17 @@ pub enum ResolvedTarget<'a> {
     Dir(ResolvedDir<'a>),
     /// A non-directory target.
     File(ResolvedFile<'a>),
+}
+
+impl ResolvedTarget<'_> {
+    /// How permissions on the target are checked.
+    #[must_use]
+    pub fn permissions(&self) -> &PermissionCheck {
+        match self {
+            ResolvedTarget::Dir(dir) => &dir.permissions,
+            ResolvedTarget::File(file) => &file.permissions,
+        }
+    }
 }
 
 /// An owned handle to an open file

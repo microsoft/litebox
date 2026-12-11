@@ -184,6 +184,84 @@ fn overlay_descriptor_chown() {
     ));
 }
 
+/// Changing the owner of a non-directory clears its set-user-ID bit, and its set-group-ID bit
+/// when group-executable or when the caller is neither in its group nor root; clearing bits takes
+/// ownership even when neither ID changes.
+#[test]
+fn chown_clears_set_id_bits() {
+    use super::errors::ChownError;
+
+    const OTHER: UserInfo = UserInfo {
+        user: 1001,
+        group: 1000,
+    };
+    let fs = in_mem_fs();
+    let mode = |path| fs.file_status(ROOT, None, path, true).unwrap().mode.bits();
+    let set_mode = |path, bits| {
+        fs.chmod(ROOT, None, path, Mode::from_bits(bits).unwrap())
+            .unwrap();
+    };
+    fs.chmod(ROOT, None, "/", Mode::SUPPORTED).unwrap();
+    drop(
+        fs.open(USER, None, "/f", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
+            .unwrap(),
+    );
+    fs.mkdir(USER, None, "/d", Mode::RWXU).unwrap();
+
+    // Neither ID, and no bit to clear: anyone may.
+    set_mode("/f", 0o644);
+    fs.chown(OTHER, None, "/f", true, None, None).unwrap();
+    set_mode("/d", 0o2755);
+    fs.chown(OTHER, None, "/d", true, None, None).unwrap();
+    assert_eq!(mode("/d"), 0o2755);
+
+    // A bit to clear takes ownership, and is left alone when refused.
+    set_mode("/f", 0o4755);
+    assert!(matches!(
+        fs.chown(OTHER, None, "/f", true, None, None),
+        Err(ChownError::NotTheOwner)
+    ));
+    assert_eq!(mode("/f"), 0o4755);
+    fs.chown(USER, None, "/f", true, None, None).unwrap();
+    assert_eq!(mode("/f"), 0o755);
+    set_mode("/f", 0o4755);
+    fs.chown(ROOT, None, "/f", true, Some(USER.user), None)
+        .unwrap();
+    assert_eq!(mode("/f"), 0o755);
+
+    // Set-group-ID survives a member of the file's group when it is not group-executable.
+    set_mode("/f", 0o2644);
+    fs.chown(USER, None, "/f", true, None, None).unwrap();
+    assert_eq!(mode("/f"), 0o2644);
+    set_mode("/f", 0o2754);
+    fs.chown(ROOT, None, "/f", true, None, None).unwrap();
+    assert_eq!(mode("/f"), 0o754);
+    fs.chown(ROOT, None, "/f", true, None, Some(5)).unwrap();
+    set_mode("/f", 0o2644);
+    fs.chown(ROOT, None, "/f", true, None, None).unwrap();
+    assert_eq!(mode("/f"), 0o2644);
+    let held = fs
+        .open(USER, None, "/f", OFlags::PATH, Mode::empty())
+        .unwrap();
+    fs.chown_handle(USER, &held, None, None).unwrap();
+    assert_eq!(mode("/f"), 0o644);
+}
+
+#[test]
+fn read_only_chown_precedes_ownership() {
+    use super::errors::ChownError;
+
+    let fs = tar_ro_fs(TEST_TAR_FILE.into());
+    let stranger = UserInfo {
+        user: 4242,
+        group: 4242,
+    };
+    assert!(matches!(
+        fs.chown(stranger, None, "/foo", true, None, None),
+        Err(ChownError::ReadOnlyFileSystem)
+    ));
+}
+
 #[test]
 fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     use super::composer::Composer;

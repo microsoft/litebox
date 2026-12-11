@@ -15,8 +15,8 @@ use spin::Mutex;
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -712,20 +712,14 @@ impl Backend for ProcFs {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn chown(
-        &self,
-        _h: ResolvedTarget<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-    ) -> Result<(), ChownError> {
+    fn chown(&self, _h: ResolvedTarget<'_>, _change: OwnerChange) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
 
     fn try_chown_handle(
         &self,
         _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
+        _change: OwnerChange,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

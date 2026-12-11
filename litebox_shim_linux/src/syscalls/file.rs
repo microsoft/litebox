@@ -717,37 +717,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
         group: Option<u32>,
         allow_path: bool,
     ) -> Result<(), Errno> {
-        let target = fd.map_or(Ok(FileTarget::Cwd), file_target)?;
-        let file_descriptor = fd.is_none_or(
-            |fd| matches!(self.fd(fd), Ok(Fd::Broker(info)) if info.kind == FdKind::File),
-        );
-        let operation = FileAttributeOperation::Chown {
-            user: self.fs_context().acting_user(),
-            owner,
-            group,
-            allow_path,
-        };
-        let error = match self.fd_request(FdOperation::FileAttribute { target, operation })? {
-            FdResponse::Done => return Ok(()),
-            FdResponse::FileFailed(error) => error,
-            response => {
-                litebox_util_log::debug!(response:?; "unexpected fd chown response");
-                return Err(Errno::EIO);
-            }
-        };
-        Err(match error {
-            // Linux needs no ownership to change neither ID, which only updates the change time
-            // and clears set-ID bits; the broker refuses a non-owner, so those are skipped.
-            FileError::NotOwner if owner.is_none() && group.is_none() => return Ok(()),
-            FileError::PathOnly => Errno::EBADF,
-            // TODO: Linux lets the owner change pipes, sockets, and other non-file objects, but
-            // LiteBox does not track their ownership yet, so the change is dropped.
-            FileError::NotSupported if !file_descriptor => {
-                log_unsupported!("ownership change of a non-file descriptor");
-                return Ok(());
-            }
-            error => ChownError::from(error).into(),
-        })
+        self.file_attribute_done(
+            fd.map_or(Ok(FileTarget::Cwd), file_target)?,
+            FileAttributeOperation::Chown {
+                user: self.fs_context().acting_user(),
+                owner,
+                group,
+                allow_path,
+            },
+            |error| match error {
+                FileError::PathOnly => Errno::EBADF,
+                error => ChownError::from(error).into(),
+            },
+        )
     }
 
     /// Handle syscalls `chown`, `lchown`, and `fchownat`.
@@ -777,18 +759,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         let context = self.fs_context();
         let follow_symlinks = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
-        match self.global.litebox.chown_file(
-            &context,
-            path.anchor(self),
-            &path.path,
-            follow_symlinks,
-            owner,
-            group,
-        ) {
-            // As for a descriptor, a non-owner changing neither ID succeeds.
-            Err(ChownError::NotTheOwner) if owner.is_none() && group.is_none() => Ok(()),
-            result => result.map_err(Errno::from),
-        }
+        self.global
+            .litebox
+            .chown_file(
+                &context,
+                path.anchor(self),
+                &path.path,
+                follow_symlinks,
+                owner,
+                group,
+            )
+            .map_err(Errno::from)
     }
 
     /// Handle syscall `ftruncate`

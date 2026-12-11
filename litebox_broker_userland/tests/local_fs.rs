@@ -192,6 +192,18 @@ fn resolved_file<'a>(local: &'a LocalFs, name: &str) -> ResolvedFile<'a> {
     }
 }
 
+#[cfg(unix)]
+fn owner_change(
+    user: Option<u32>,
+    group: Option<u32>,
+) -> litebox_broker_core::fs::backend::OwnerChange {
+    litebox_broker_core::fs::backend::OwnerChange {
+        user,
+        group,
+        clear_mode: Mode::empty(),
+    }
+}
+
 /// Opens the directory at `components` with `O_PATH`.
 fn open_path_dir(local: &LocalFs, components: &[&str]) -> DirHandle {
     let Resolution::Found(ResolvedTarget::Dir(dir)) = local
@@ -1555,7 +1567,10 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     );
     assert!(
         second
-            .chown(ResolvedTarget::File(resolved_file(&first, "f")), None, None)
+            .chown(
+                ResolvedTarget::File(resolved_file(&first, "f")),
+                owner_change(None, None)
+            )
             .is_err()
     );
     let times = SetFileTimes {
@@ -1608,15 +1623,13 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     first
         .chown(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            Some(uid),
-            Some(gid),
+            owner_change(Some(uid), Some(gid)),
         )
         .unwrap();
     assert!(matches!(
         first.chown(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            Some(uid.wrapping_add(1)),
-            None
+            owner_change(Some(uid.wrapping_add(1)), None)
         ),
         Err(ChownError::NotTheOwner)
     ));
