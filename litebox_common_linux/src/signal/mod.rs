@@ -5,17 +5,21 @@
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64::Sigcontext;
+#[cfg(target_arch = "riscv64")]
+use riscv64::Sigcontext;
 #[cfg(target_arch = "x86_64")]
 use x86_64::Sigcontext;
 
 use int_enum::IntEnum;
 use litebox::utils::ReinterpretSignedExt as _;
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::errno::Errno;
 
@@ -119,7 +123,7 @@ pub enum SignalDisposition {
     Continue,
 }
 
-#[derive(Clone, Copy, FromBytes, IntoBytes)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
 #[repr(transparent)]
 pub struct SigSet(u64);
 
@@ -228,7 +232,7 @@ impl core::ops::Not for SigSet {
 }
 
 /// Signal action flags for `rt_sigaction` syscall.
-#[derive(Copy, Clone, FromBytes, IntoBytes)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, Immutable)]
 #[repr(transparent)]
 pub struct SaFlags(u32);
 
@@ -237,6 +241,7 @@ bitflags::bitflags! {
         const NOCLDSTOP = 1;
         const NOCLDWAIT = 2;
         const SIGINFO = 4;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         const RESTORER  = 0x04000000;
         const ONSTACK   = 0x08000000;
         const RESTART   = 0x10000000;
@@ -249,13 +254,14 @@ bitflags::bitflags! {
 
 /// Linux's `sigaction` struct used by the `rt_sigaction` syscall.
 #[repr(C)]
-#[derive(Copy, Clone, FromBytes, IntoBytes)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, Immutable)]
 pub struct SigAction {
     pub sigaction: usize,
     pub flags: SaFlags,
     #[cfg(target_pointer_width = "64")]
     #[doc(hidden)]
     pub __pad: u32, // NOTE: Maybe `SaFlags` and `SigSet` need to be `usize`-backed too?
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub restorer: usize,
     pub mask: SigSet,
 }
@@ -272,7 +278,7 @@ pub enum SigmaskHow {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone, FromBytes, IntoBytes)]
+#[derive(Copy, Clone, FromBytes, IntoBytes, Immutable)]
 pub struct SigAltStack {
     pub sp: usize,
     pub flags: SsFlags,
@@ -283,7 +289,7 @@ pub struct SigAltStack {
 }
 
 /// Signal stack flags.
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes)]
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable)]
 #[repr(transparent)]
 pub struct SsFlags(u32);
 
@@ -300,7 +306,7 @@ bitflags::bitflags! {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 pub const MINSIGSTKSZ: usize = 2048;
 #[cfg(target_arch = "aarch64")]
 pub const MINSIGSTKSZ: usize = 5120;
@@ -323,6 +329,11 @@ pub const ILL_ILLOPN: i32 = 2;
 
 pub const FPE_INTDIV: i32 = 1;
 
+pub const BUS_ADRERR: i32 = 2;
+
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, FromBytes, IntoBytes)]
@@ -334,8 +345,8 @@ pub struct Ucontext {
     pub sigmask: SigSet,
 }
 
-/// On aarch64, the `uc_sigmask` field comes before `uc_mcontext`.
-#[cfg(target_arch = "aarch64")]
+/// On aarch64 and riscv64, the `uc_sigmask` field comes before `uc_mcontext`.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 #[repr(C)]
 #[derive(Clone, FromBytes, IntoBytes)]
 #[allow(clippy::pub_underscore_fields)]
@@ -352,7 +363,7 @@ pub struct Ucontext {
 }
 
 #[repr(C)]
-#[derive(Clone, FromBytes, IntoBytes)]
+#[derive(Clone, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
 pub struct Siginfo {
     pub signo: i32,
     pub errno: i32,
@@ -364,9 +375,24 @@ pub struct Siginfo {
 }
 
 #[repr(C, packed)]
-#[derive(Clone, Copy, FromBytes, IntoBytes)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
 pub struct SiginfoData {
     pub pad: [u32; 28],
+}
+
+/// The `SIGCHLD` payload of Linux's `siginfo_t`.
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
+pub struct SiginfoChild {
+    pub pid: i32,
+    pub uid: u32,
+    pub status: i32,
+    #[doc(hidden)]
+    pub __pad: u32,
+    /// User CPU time in clock ticks.
+    pub utime: i64,
+    /// System CPU time in clock ticks.
+    pub stime: i64,
 }
 
 impl SiginfoData {
@@ -374,5 +400,38 @@ impl SiginfoData {
         let mut pad = [0u32; 28];
         pad.as_mut_bytes()[..core::mem::size_of::<usize>()].copy_from_slice(&addr.to_ne_bytes());
         Self { pad }
+    }
+
+    /// Returns the fields of a signal sent by process `pid` of user `uid`.
+    pub fn new_kill(pid: i32, uid: u32) -> Self {
+        let mut pad = [0u32; 28];
+        pad[0] = pid.cast_unsigned();
+        pad[1] = uid;
+        Self { pad }
+    }
+
+    /// Returns the `SIGCHLD` fields for child `pid` of user `uid` that terminated with `status`
+    /// after using `utime` and `stime` clock ticks of user and system CPU time.
+    pub fn new_child(pid: i32, uid: u32, status: i32, utime: i64, stime: i64) -> Self {
+        let mut pad = [0u32; 28];
+        let child = SiginfoChild {
+            pid,
+            uid,
+            status,
+            __pad: 0,
+            utime,
+            stime,
+        };
+        pad.as_mut_bytes()[..core::mem::size_of::<SiginfoChild>()]
+            .copy_from_slice(child.as_bytes());
+        Self { pad }
+    }
+
+    /// Returns `si_pid`: the sender of a signal from [`Self::new_kill`], or the child of a
+    /// `SIGCHLD` from [`Self::new_child`].
+    pub fn pid(&self) -> i32 {
+        // A copy, since a field of a packed struct can't be borrowed.
+        let pad = self.pad;
+        pad[0].cast_signed()
     }
 }

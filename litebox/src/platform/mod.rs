@@ -11,6 +11,7 @@ mod arch;
 pub mod common_providers;
 pub mod page_mgmt;
 pub mod trivial_providers;
+mod vector;
 
 #[cfg(test)]
 pub(crate) mod mock;
@@ -18,8 +19,12 @@ pub(crate) mod mock;
 use thiserror::Error;
 use zerocopy::{FromBytes, IntoBytes};
 
+use litebox_platform::sync::{RawMutexProvider, WaitWakerProvider};
+use litebox_platform::time::TimeProvider;
+
 pub use arch::{ArchSpecificError, ArchSpecificProvider, ArchSpecificRegister};
-pub use page_mgmt::PageManagementProvider;
+pub use page_mgmt::{PageManagementProvider, SharedObjectProvider};
+pub use vector::GuestVectorStateProvider;
 
 /// A provider of a platform upon which LiteBox can execute.
 ///
@@ -27,7 +32,7 @@ pub use page_mgmt::PageManagementProvider;
 /// provided by it. _However_, most of the provided APIs within the provider act upon an `&self` to
 /// allow storage of any useful "globals" within it necessary.
 pub trait Provider:
-    RawMutexProvider + IPInterfaceProvider + TimeProvider + ArchSpecificProvider + RawPointerProvider
+    RawMutexProvider + WaitWakerProvider + TimeProvider + ArchSpecificProvider + RawPointerProvider
 {
 }
 
@@ -56,6 +61,9 @@ pub trait ThreadProvider: RawPointerProvider {
         >,
     ) -> Result<(), Self::ThreadSpawnError>;
 
+    /// Waits for exited guests' host teardown that must finish before cloning the process.
+    fn wait_for_thread_teardown(&self) {}
+
     /// Returns a handle to the current thread, which can be used to interrupt
     /// it later.
     ///
@@ -77,6 +85,23 @@ pub trait ThreadProvider: RawPointerProvider {
     /// [`EnterShim::interrupt`]: crate::shim::EnterShim::interrupt
     fn interrupt_thread(&self, thread: &Self::ThreadHandle);
 
+    /// Moves `ctx`, the current thread's return from the syscall the platform
+    /// passed to [`EnterShim::syscall`], back to the guest instruction that
+    /// made the syscall, so that resuming `ctx` makes it again.
+    ///
+    /// Only the program counter changes: restoring the registers the syscall
+    /// was made with is up to the caller. How the guest makes a syscall (e.g.,
+    /// with the architecture's syscall instruction, or a jump the syscall
+    /// rewriter put in its place) is the platform's own, and may differ from
+    /// one syscall to the next.
+    ///
+    /// # Panics
+    /// May panic if called outside the platform's call to
+    /// [`EnterShim::syscall`].
+    ///
+    /// [`EnterShim::syscall`]: crate::shim::EnterShim::syscall
+    fn rewind_syscall(&self, ctx: &mut Self::ExecutionContext);
+
     /// Runs `f` on the current thread after performing any platform-specific
     /// thread registration needed for [`current_thread`](Self::current_thread)
     /// and related functionality to work.
@@ -91,6 +116,76 @@ pub trait ThreadProvider: RawPointerProvider {
     fn run_test_thread<R>(f: impl FnOnce() -> R) -> R {
         f()
     }
+}
+
+/// Result returned by [`ProcessProvider::fork_process`].
+pub enum ForkResult<Handle> {
+    /// The parent owns a handle to the new process.
+    Parent(Handle),
+    /// The child resumes on the calling thread.
+    Child,
+}
+
+/// Error returned by [`ProcessProvider::fork_process`].
+#[derive(Debug, Error)]
+pub enum ForkError<E> {
+    #[error("native process cloning is unsupported")]
+    Unsupported,
+    /// Native cloning or startup failed.
+    #[error(transparent)]
+    Failed(E),
+}
+
+/// Process management provider.
+pub trait ProcessProvider {
+    /// The process handle type.
+    type ProcessHandle: ProcessHandle<Error = Self::ProcessError>;
+    /// Error type for process operations.
+    type ProcessError: core::error::Error;
+
+    /// Duplicates the caller's address space with only the calling thread.
+    ///
+    /// Depending on the host, the child starts either suspended or already running. A suspended
+    /// child runs nothing until the parent calls [`ProcessHandle::resume`], so the parent must
+    /// resume it before anything that waits on the child.
+    ///
+    /// # Safety
+    ///
+    /// All other relevant threads must be quiescent. The child must immediately enter a
+    /// clone-safe bootstrap path, prepare its platform state, and never return through or
+    /// destroy the copied runtime. Inherited locks may belong to threads that no longer exist.
+    ///
+    /// Implementations hold the guard from [`crate::sync::hold_for_fork`] across the clone
+    /// itself, taking it after any tracked locks of their own and dropping it before taking or
+    /// releasing a tracked lock again.
+    unsafe fn fork_process()
+    -> Result<ForkResult<Self::ProcessHandle>, ForkError<Self::ProcessError>> {
+        Err(ForkError::Unsupported)
+    }
+
+    /// Prepares platform state in the child created by [`Self::fork_process`].
+    ///
+    /// # Safety
+    ///
+    /// The caller must be the sole thread in a newly cloned process and must never return
+    /// through the copied guest-thread stack, including on failure.
+    unsafe fn prepare_fork_child() -> Result<(), Self::ProcessError>;
+}
+
+/// A handle to a process created by [`ProcessProvider::fork_process`].
+pub trait ProcessHandle {
+    /// Error type for process operations.
+    type Error: core::error::Error;
+
+    /// Returns the host process ID of the clone.
+    fn process_id(&self) -> Result<u32, Self::Error>;
+
+    /// Releases the clone's initial suspension, or succeeds if it was created running.
+    /// See [`ProcessProvider::fork_process`].
+    fn resume(&self) -> Result<(), Self::Error>;
+
+    /// Terminates the clone after startup fails.
+    fn terminate(&self) -> Result<(), Self::Error>;
 }
 
 #[non_exhaustive]
@@ -145,167 +240,6 @@ pub trait SignalProvider {
     fn take_pending_signals(&self, f: impl FnMut(Self::Signal)) {}
 }
 
-/// A provider of raw mutexes
-pub trait RawMutexProvider {
-    type RawMutex: RawMutex;
-
-    /// Updates the waker for the current thread's interruptible wait.
-    ///
-    /// Called by `WaitContext::start_wait` with `Some(waker)` when the current thread
-    /// enters an interruptible wait, and by `WaitContext::end_wait` with
-    /// `None` when it leaves. The thread in an interruptible wait can be unblocked
-    /// by [`Waker::wake`].
-    ///
-    /// This is a no-op by default.
-    ///
-    /// [`Waker::wake`]: crate::event::wait::Waker::wake
-    #[expect(unused_variables)]
-    fn update_waker(&self, waker: Option<crate::event::wait::Waker<Self>>)
-    where
-        Self: crate::sync::RawSyncPrimitivesProvider + Sized,
-    {
-    }
-}
-
-/// A raw mutex/lock API; expected to roughly match (or even be implemented using) a Linux futex.
-pub trait RawMutex: Send + Sync + 'static {
-    /// The initial value for a raw mutex, with an underlying atomic with a
-    /// value of zero.
-    const INIT: Self;
-
-    /// Returns a reference to the underlying atomic value
-    fn underlying_atomic(&self) -> &core::sync::atomic::AtomicU32;
-
-    /// Wake up `n` threads blocked on on this raw mutex.
-    ///
-    /// Returns the number of waiters that were woken up.
-    /// Some platforms cannot observe this number and may return zero
-    /// even when one or more waiters were woken up, so callers must
-    /// not rely on zero meaning that no waiters were woken up.
-    fn wake_many(&self, n: usize) -> usize;
-
-    /// Wake up one thread blocked on this raw mutex.
-    ///
-    /// Returns true if this actually woke up such a thread. Returns false
-    /// if no thread was waiting on this raw mutex, or if the platform
-    /// cannot observe whether a thread was woken up.
-    fn wake_one(&self) -> bool {
-        self.wake_many(1) > 0
-    }
-
-    /// Wake up all threads that are blocked on this raw mutex.
-    ///
-    /// Returns the number of waiters that were woken up. This may be
-    /// zero on platforms that cannot observe this number.
-    fn wake_all(&self) -> usize {
-        self.wake_many(i32::MAX as usize)
-    }
-
-    /// If the underlying value is `val`, block until a wake operation wakes us up.
-    ///
-    /// Importantly, a wake operation does NOT guarantee that the underlying value has changed; it
-    /// only means that a wake operation has occurred. However, an [`ImmediatelyWokenUp`] means that
-    /// the value had changed _before_ it went to sleep.
-    fn block(&self, val: u32) -> Result<(), ImmediatelyWokenUp>;
-
-    /// If the underlying value is `val`, block until a wake operation wakes us up, or some `time`
-    /// has passed without a wake operation having occurred.
-    ///
-    /// See comment on [`Self::block`] for more details on underlying value.
-    fn block_or_timeout(
-        &self,
-        val: u32,
-        time: core::time::Duration,
-    ) -> Result<UnblockedOrTimedOut, ImmediatelyWokenUp>;
-}
-
-/// A zero-sized struct indicating that the block was immediately unblocked (due to non-matching
-/// value).
-pub struct ImmediatelyWokenUp;
-
-/// Named-boolean to indicate whether [`RawMutex::block_or_timeout`] was woken up or timed out.
-#[must_use]
-pub enum UnblockedOrTimedOut {
-    /// Unblocked by a wake call
-    Unblocked,
-    /// Sufficient time elapsed without a wake call
-    TimedOut,
-}
-
-/// An IP packet interface to the outside world.
-///
-/// This could be implemented via a `read`/`write` to a TUN device.
-pub trait IPInterfaceProvider {
-    /// Send the IP packet.
-    ///
-    /// Returns `Ok(())` when entire packet is sent, or a [`SendError`] if it is unable to send the
-    /// entire packet.
-    fn send_ip_packet(&self, packet: &[u8]) -> Result<(), SendError>;
-
-    /// Receive an IP packet into `packet`.
-    ///
-    /// Returns size of packet received, or a [`ReceiveError`] if unable to receive an entire
-    /// packet.
-    fn receive_ip_packet(&self, packet: &mut [u8]) -> Result<usize, ReceiveError>;
-}
-
-/// A non-exhaustive list of errors that can be thrown by [`IPInterfaceProvider::send_ip_packet`].
-#[derive(Error, Debug)]
-#[non_exhaustive]
-pub enum SendError {}
-
-/// A non-exhaustive list of errors that can be thrown by [`IPInterfaceProvider::receive_ip_packet`].
-#[derive(Error, Debug)]
-#[non_exhaustive]
-pub enum ReceiveError {
-    #[error("Receive operation would block")]
-    WouldBlock,
-}
-
-/// An interface to understanding time.
-pub trait TimeProvider {
-    type Instant: Instant;
-    type SystemTime: SystemTime;
-    /// Returns an instant corresponding to "now".
-    fn now(&self) -> Self::Instant;
-    /// Returns the current system time.
-    fn current_time(&self) -> Self::SystemTime;
-}
-
-/// An opaque measurement of a monotonically nondecreasing clock.
-///
-/// Notable, the `Instant` is distinct from [`SystemTime`], in that the `Instant` is monotonic, and
-/// need not have any relation with "real" time. It does not matter if the world takes a step
-/// backwards in time, the `Instant` continues marching forward.
-pub trait Instant: Copy + Clone + PartialEq + Eq + PartialOrd + Ord + Send + Sync {
-    /// Returns the amount of time elapsed from another instant to this one, or `None` if that
-    /// instant is later than this one.
-    fn checked_duration_since(&self, earlier: &Self) -> Option<core::time::Duration>;
-    /// Returns the amount of time elapsed from another instant to this one, or zero duration if
-    /// that instant is later than this one.
-    fn duration_since(&self, earlier: &Self) -> core::time::Duration {
-        self.checked_duration_since(earlier)
-            .unwrap_or(core::time::Duration::from_secs(0))
-    }
-    /// Returns a new `Instant` that is the sum of this instant and the provided
-    /// duration, or `None` if the resulting instant would overflow.
-    fn checked_add(&self, duration: core::time::Duration) -> Option<Self>;
-}
-
-/// A measurement of the system clock.
-///
-/// Notably, the `SystemTime` is distinct from [`Instant`], in that the `SystemTime` need not be
-/// monotonic, but instead is the best guess of "real" or "wall clock" time.
-pub trait SystemTime: Send + Sync {
-    /// An anchor in time corresponding to "1970-01-01 00:00:00 UTC".
-    const UNIX_EPOCH: Self;
-    /// Returns the amount of time elapsed from an `earlier` point in time to this one. This is
-    /// fallible since the clock might have been adjusted backwards in time to before the earlier
-    /// point in time was measured; in such a case, it returns an `Err(_)` with the absolute
-    /// duration.
-    fn duration_since(&self, earlier: &Self) -> Result<core::time::Duration, core::time::Duration>;
-}
-
 /// A common interface for raw pointers, aimed at usage in shims _above_ LiteBox.
 ///
 /// Essentially, these types indicate "user" pointers (which are allowed to be null). Platforms with
@@ -350,6 +284,20 @@ where
     /// Returns `None` if the provided pointer is invalid, or such a slice is known (in advance) to
     /// be invalid.
     fn to_owned_slice(self, len: usize) -> Option<alloc::boxed::Box<[T]>>;
+
+    /// Copy the `len` values `offset` values past the pointer to `dst`.
+    ///
+    /// Returns `None` if the provided pointer is invalid, or such a range is known (in advance) to
+    /// be invalid; in that case there are no guarantees about how many values — if any — have
+    /// been copied.
+    ///
+    /// # Safety
+    ///
+    /// `dst` must be valid for writes of `len` values, and must not be referenced during the
+    /// copy. It may be memory that another party accesses concurrently, such as memory shared
+    /// with another process, so implementations must copy without forming references to it.
+    #[must_use]
+    unsafe fn copy_to_raw(self, offset: usize, dst: *mut T, len: usize) -> Option<()>;
 
     /// Read the pointer as an owned C string.
     ///
@@ -459,54 +407,20 @@ where
             x.copy_from_slice(buf);
         })
     }
-}
 
-/// A non-exhaustive list of errors that can be thrown by [`StdioProvider::read_from_stdin`].
-#[derive(Error, Debug)]
-#[non_exhaustive]
-pub enum StdioReadError {
-    #[error("input stream has been closed")]
-    Closed,
-}
-
-/// A non-exhaustive list of errors that can be thrown by [`StdioProvider::write_to`].
-#[derive(Error, Debug)]
-#[non_exhaustive]
-pub enum StdioWriteError {
-    #[error("output stream has been closed")]
-    Closed,
-}
-
-/// Possible standard output/error streams
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StdioOutStream {
-    /// Standard output
-    Stdout,
-    /// Standard error
-    Stderr,
-}
-
-/// Possible standard input/output streams
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StdioStream {
-    /// Standard input
-    Stdin = 0,
-    /// Standard output
-    Stdout = 1,
-    /// Standard error
-    Stderr = 2,
-}
-
-/// A provider of standard input/output functionality.
-pub trait StdioProvider {
-    /// Read from standard input. Returns number of bytes read.
-    fn read_from_stdin(&self, buf: &mut [u8]) -> Result<usize, StdioReadError>;
-
-    /// Write to stdout/stderr. Returns number of bytes written.
-    fn write_to(&self, stream: StdioOutStream, buf: &[u8]) -> Result<usize, StdioWriteError>;
-
-    /// Check if a stream is connected to a TTY.
-    fn is_a_tty(&self, stream: StdioStream) -> bool;
+    /// Copy `len` values from `src` to `offset` values past the pointer.
+    ///
+    /// Returns `None` if the provided pointer is invalid, or such a range is known (in advance) to
+    /// be invalid; in that case there are no guarantees about how many values — if any — have
+    /// been copied.
+    ///
+    /// # Safety
+    ///
+    /// `src` must be valid for reads of `len` values, and must not be referenced during the
+    /// copy. It may be memory that another party accesses concurrently, such as memory shared
+    /// with another process, so implementations must copy without forming references to it.
+    #[must_use]
+    unsafe fn copy_from_raw(self, offset: usize, src: *const T, len: usize) -> Option<()>;
 }
 
 /// A provider for system information.
@@ -522,6 +436,17 @@ pub trait SystemInfoProvider {
     /// Return `Some(address)` if the VDSO is available on the platform, or `None`
     /// if the platform does not support or provide a VDSO.
     fn get_vdso_address(&self) -> Option<usize>;
+
+    /// The byte offset from the host thread-pointer anchor at which this
+    /// platform keeps each thread's *guest* thread pointer.
+    ///
+    /// Which register anchors the thread pointer is a property of the host, not
+    /// of this trait; only the offset from it is reported here. Returns `None`
+    /// when the platform does not virtualize the guest thread pointer, which is
+    /// the default.
+    fn guest_thread_pointer_offset(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// A provider for thread-local storage.
@@ -559,47 +484,6 @@ pub unsafe trait ThreadLocalStorageProvider {
     /// This can be achieved by using
     /// [`shim_thread_local!`](crate::shim_thread_local).
     unsafe fn replace_thread_local_storage(value: *mut ()) -> *mut ();
-}
-
-/// A provider of cryptographically-secure random data.
-///
-/// The purpose of this provider is to allow LiteBox code to efficiently
-/// generate cryptographically-secure random bytes. This must be an infallible
-/// operation, with no possibility of failure, blocking, or returning
-/// low-quality randomness. The implementation must ensure that the CRNG is
-/// appropriately initialized and seeded by the time this method can be called.
-///
-/// Beyond that, the precise behavior and implementation is platform specific,
-/// and in general these methods should pass through to the platform's native
-/// cryptographic RNG API when one exists.
-///
-/// **Caution**: it may be tempting to write an non-passthrough implementation
-/// of this method, perhaps for efficiency reasons, seeding a CRNG algorithm's
-/// state from the platform's kernel CRNG or other trusted sources. Don't do
-/// this! Implementing this correctly as anything other than a direct
-/// passthrough is highly non-trivial, especially in the presence of `fork()`
-/// and VM snapshots. Only the native platform has enough visibility to get this
-/// right.
-///
-/// If you _are_ implementing a native platform, without an available CRNG to
-/// leverage, then be sure to take such details into account.
-///
-/// See [this Linux kernel patch series][1] for more details of the kinds of
-/// issues involved.
-///
-/// [1]: https://lore.kernel.org/all/20240703183115.1075219-1-Jason@zx2c4.com/
-pub trait CrngProvider {
-    /// Fill `buf` with cryptographically secure random bytes.
-    ///
-    /// This may take a long time for large buffers. Consider calling this
-    /// multiple times, checking for interrupts between calls, if you need to
-    /// fill a very large buffer.
-    ///
-    /// # Panics
-    /// Panics if unable to fill the buffer with random bytes. This is
-    /// considered a fatal error--LiteBox code is not expected to handle such
-    /// failures.
-    fn fill_bytes_crng(&self, buf: &mut [u8]);
 }
 
 /// Provider of derived device-specific keys.

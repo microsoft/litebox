@@ -41,7 +41,6 @@ macro_rules! tls {
         concat!("fs:", $var, "@tpoff")
     };
 }
-pub(super) use tls;
 
 /// Full TLS memory operand for a `.tbss` variable accessed via the *saved*
 /// segment register (before the fs/gs swap, e.g. from a signal handler).
@@ -52,45 +51,65 @@ macro_rules! saved_tls {
         concat!("gs:", $var, "@tpoff")
     };
 }
-pub(super) use saved_tls;
 
 thread_local! {
     pub(super) static GUEST_XSTATE: RefCell<Option<XsaveArea>> = const { RefCell::new(None) };
 }
 
-pub(super) enum GuestXstateInit {
-    Initial,
-    Reenter,
-    Inherited(XsaveArea),
+fn install_xstate(guest: &mut XsaveArea, layout: &XsaveLayout) {
+    // SAFETY: The buffer remains owned by this thread's TLS until thread exit.
+    // No guest is running while these assembly TLS slots are initialized.
+    unsafe {
+        core::arch::asm!(
+            "mov fs:guest_xsave@tpoff, {guest}",
+            "mov fs:xsave_mask@tpoff, {mask}",
+            "mov BYTE PTR fs:use_xsaveopt@tpoff, {xsaveopt}",
+            guest = in(reg) guest.as_mut_ptr(),
+            mask = in(reg) layout.mask,
+            xsaveopt = in(reg_byte) u8::from(layout.xsaveopt),
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
-pub(super) fn activate_xstate(init: GuestXstateInit) {
+impl litebox::platform::GuestVectorStateProvider for LinuxUserland {
+    type GuestVectorState = XsaveArea;
+
+    fn get_guest_vector_state(&self) -> XsaveArea {
+        GUEST_XSTATE.with_borrow(|guest| {
+            guest
+                .clone()
+                .unwrap_or_else(|| XsaveArea::initial(XsaveLayout::get()))
+        })
+    }
+
+    fn set_guest_vector_state(&self, state: &XsaveArea) {
+        set_guest_vector_state(state);
+    }
+}
+
+fn set_guest_vector_state(state: &XsaveArea) {
     let layout = XsaveLayout::get();
     GUEST_XSTATE.with_borrow_mut(|guest| {
-        match init {
-            GuestXstateInit::Initial => {
-                if let Some(guest) = guest.as_mut() {
-                    guest.reset_to_initial();
-                }
-            }
-            GuestXstateInit::Reenter => {}
-            GuestXstateInit::Inherited(inherited) => *guest = Some(inherited),
-        }
-        let guest = guest.get_or_insert_with(|| XsaveArea::initial(layout));
-        // SAFETY: The buffer remains owned by this thread's TLS until thread exit.
-        // No guest is running while these assembly TLS slots are initialized.
-        unsafe {
-            core::arch::asm!(
-                "mov fs:guest_xsave@tpoff, {guest}",
-                "mov fs:xsave_mask@tpoff, {mask}",
-                "mov BYTE PTR fs:use_xsaveopt@tpoff, {xsaveopt}",
-                guest = in(reg) guest.as_mut_ptr(),
-                mask = in(reg) layout.mask,
-                xsaveopt = in(reg_byte) u8::from(layout.xsaveopt),
-                options(nostack, preserves_flags),
-            );
-        }
+        let guest = guest.insert(state.clone());
+        install_xstate(guest, layout);
     });
+}
+
+/// Prepares guest vector state for entry, optionally using inherited state.
+pub(super) fn prepare_guest_vector_state(inherited: Option<&XsaveArea>) {
+    if let Some(state) = inherited {
+        set_guest_vector_state(state);
+    } else {
+        let layout = XsaveLayout::get();
+        GUEST_XSTATE.with_borrow_mut(|guest| {
+            if guest.is_some() {
+                return;
+            }
+            let guest = guest.insert(XsaveArea::initial(layout));
+            install_xstate(guest, layout);
+        });
+    }
 }
 
 core::arch::global_asm!(
@@ -124,6 +143,9 @@ guest_context_top:
 .globl guest_fsbase
 guest_fsbase:
     .quad 0
+.globl guest_thread
+guest_thread:
+    .byte 0
 .globl in_guest
 in_guest:
     .byte 0
@@ -140,6 +162,68 @@ wait_waker_addr:
     .quad 0
     "
 );
+
+pub(super) fn take_pending_host_signals_bits() -> u32 {
+    let signals: u32;
+    // SAFETY: atomically exchanges this thread's naturally aligned TLS slot.
+    unsafe {
+        core::arch::asm!(
+            "xor {tmp:e}, {tmp:e}",
+            concat!("xchg DWORD PTR ", tls!("pending_host_signals"), ", {tmp:e}"),
+            tmp = out(reg) signals,
+            options(nostack)
+        );
+    }
+    signals
+}
+
+pub(super) fn swap_wait_waker_addr(mut new_addr: usize) -> usize {
+    // SAFETY: atomically exchanges this thread's naturally aligned TLS slot.
+    unsafe {
+        core::arch::asm!(
+            concat!("xchg ", tls!("wait_waker_addr"), ", {addr}"),
+            addr = inout(reg) new_addr,
+            options(nostack),
+        );
+    }
+    new_addr
+}
+
+pub(super) fn clear_interrupt() {
+    // SAFETY: accesses this thread's marker with host TLS active in FS.
+    unsafe {
+        core::arch::asm!(
+            concat!("mov BYTE PTR ", tls!("interrupt"), ", 0"),
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+pub(super) unsafe fn record_pending_signal(mask: u32) -> usize {
+    macro_rules! record {
+        ($access:ident) => {{
+            let waker: usize;
+            core::arch::asm!(
+                concat!("lock or DWORD PTR ", $access!("pending_host_signals"), ", {mask:e}"),
+                concat!("mov {waker}, ", $access!("wait_waker_addr")),
+                mask = in(reg) mask,
+                waker = out(reg) waker,
+                options(nostack)
+            );
+            waker
+        }};
+    }
+
+    // SAFETY: the bitmask and waker slot are reached through this thread's own
+    // saved host TLS segment, which the caller guarantees is valid, and both
+    // accesses are naturally aligned.
+    unsafe {
+        match super::GUEST_TLS_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+            mode if mode == super::GuestTlsMode::Windows as u8 => record!(tls),
+            _ => record!(saved_tls),
+        }
+    }
+}
 
 pub(super) fn set_guest_fsbase(value: usize) {
     unsafe {
@@ -163,16 +247,63 @@ pub(super) fn get_guest_fsbase() -> usize {
     value
 }
 
-/// Copies the current host TLS base from FS to the saved GS base.
-pub(super) unsafe fn set_saved_host_tls_base() {
+/// Updates the marker while host TLS is active in FS.
+pub(super) fn set_guest_thread_marker(value: bool) {
+    // SAFETY: accesses this thread's marker with host TLS active in FS.
     unsafe {
         core::arch::asm!(
-            "rdfsbase {host_tls}",
-            "wrgsbase {host_tls}",
-            host_tls = out(reg) _,
+            concat!("mov BYTE PTR ", tls!("guest_thread"), ", {value}"),
+            value = in(reg_byte) u8::from(value),
             options(nostack, preserves_flags),
         );
     }
+}
+
+/// Replaces the marker while host TLS is active in FS.
+pub(super) fn replace_guest_thread_marker(value: bool) -> bool {
+    let previous: u8;
+    // SAFETY: accesses this thread's marker with host TLS active in FS.
+    unsafe {
+        core::arch::asm!(
+            concat!("mov {previous}, BYTE PTR ", tls!("guest_thread")),
+            concat!("mov BYTE PTR ", tls!("guest_thread"), ", {value}"),
+            previous = out(reg_byte) previous,
+            value = in(reg_byte) u8::from(value),
+            options(nostack, preserves_flags),
+        );
+    }
+    previous != 0
+}
+
+/// Reads the marker from a signal context, where Linux guest TLS may be active in FS.
+pub(super) fn is_guest_thread_from_signal_context() -> bool {
+    macro_rules! read_guest_thread {
+        ($access:ident) => {{
+            let marker: u8;
+            core::arch::asm!(
+                concat!("mov {marker}, BYTE PTR ", $access!("guest_thread")),
+                marker = out(reg_byte) marker,
+                options(nostack, preserves_flags),
+            );
+            marker
+        }};
+    }
+
+    let marker = match super::GUEST_TLS_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+        mode if mode == super::GuestTlsMode::Windows as u8 => {
+            // SAFETY: Windows guests leave host TLS active in FS.
+            unsafe { read_guest_thread!(tls) }
+        }
+        _ => {
+            // SAFETY: this platform requires FSGSBASE support.
+            if unsafe { litebox::arch::x86_64::rdgsbase() } == 0 {
+                return false;
+            }
+            // SAFETY: nonzero GS holds this thread's host TLS in Linux guest mode.
+            unsafe { read_guest_thread!(saved_tls) }
+        }
+    };
+    marker != 0
 }
 
 /// Saves the guest's extended state to its TLS save area. Clobbers rax, rdx, r10, and flags.
@@ -224,14 +355,26 @@ pub(super) unsafe extern "C-unwind" fn run_thread_arch(
     "
     .cfi_startproc
     // Push all non-volatiles.
+    //
+    // Unwinding out of a handler must restore the host's callee-saved
+    // registers from these slots. The guest's values are still live in them
+    // when `syscall_callback` and the other entry points call a handler, and
+    // the frames above would run their cleanup with them otherwise.
     push rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset rbp, -16
     mov rbp, rsp
     .cfi_def_cfa rbp, 16
     push rbx
+    .cfi_offset rbx, -24
     push r12
+    .cfi_offset r12, -32
     push r13
+    .cfi_offset r13, -40
     push r14
+    .cfi_offset r14, -48
     push r15
+    .cfi_offset r15, -56
     push rdi // save thread context
 
     // Save host rsp and rbp and guest context top in TLS.
@@ -240,10 +383,13 @@ pub(super) unsafe extern "C-unwind" fn run_thread_arch(
     lea r8, [rsi + {GUEST_CONTEXT_SIZE}]
     mov fs:guest_context_top@tpoff, r8
 
-    // Save host fs base in gs base. This will stay set for the lifetime
-    // of this call stack.
+    // Linux guests use FS, so preserve host FS in GS. Windows guests retain
+    // their GS base and leave host FS active.
+    cmp BYTE PTR [rip + GUEST_TLS_MODE], {WINDOWS_TLS_MODE}
+    je 2f
     rdfsbase r8
     wrgsbase r8
+2:
 
     // Preserve the host FP controls required by the SysV AMD64 ABI. FP data
     // registers are caller-saved, so they do not require a host XSAVE area.
@@ -276,6 +422,14 @@ syscall_callback:
     mov      gs:guest_fsbase@tpoff, r11
     rdgsbase r11
     wrfsbase r11
+    jmp .Lhost_tls_restored
+
+    .globl syscall_callback_guest_gs
+syscall_callback_guest_gs:
+    // Windows guests use GS, while host TLS remains active in FS.
+    mov      BYTE PTR fs:in_guest@tpoff, 0
+
+.Lhost_tls_restored:
 
     // Switch to the top of the guest context.
     mov     r11, rsp
@@ -325,17 +479,18 @@ syscall_callback:
 .globl exception_callback
 exception_callback:
     // rt_sigreturn restored the guest FP state. Save it before entering host code.
-    mov     r8, rdx
+    mov     r9, rdx
 ",
     save_guest_xstate!(),
     restore_host_fp_controls!(),
 "
-    mov     rdx, r8
+    mov     rdx, r9
 
     // Restore the stack and frame pointer.
     mov     rsp, fs:host_sp@tpoff
     mov     rbp, fs:host_bp@tpoff
 
+    mov r8, rdi    // pass the host signal number
     mov rdi, [rsp] // pass thread_ctx
     call {exception_handler}
     jmp .Ldone
@@ -381,6 +536,28 @@ interrupt_callback_no_xsave:
     exception_handler = sym exception_handler,
     interrupt_handler = sym interrupt_handler,
     HOST_SAFE_RFLAGS_MASK = const HOST_SAFE_RFLAGS_MASK,
+    WINDOWS_TLS_MODE = const super::GuestTlsMode::Windows as u8,
+    );
+}
+
+/// Moves the stack pointer to `top`, then calls `entry` with `arg`.
+///
+/// # Safety
+///
+/// `top` must be 16-byte aligned, with stack below it that nothing uses, and `entry` must accept
+/// `arg`. Nothing may use the calling frames afterwards.
+#[unsafe(naked)]
+pub(super) unsafe extern "C" fn switch_stack(
+    top: usize,
+    arg: *mut (),
+    entry: unsafe extern "C" fn(*mut ()) -> !,
+) -> ! {
+    core::arch::naked_asm!(
+        "mov rsp, rdi",
+        "xor ebp, ebp",
+        "mov rdi, rsi",
+        "call rdx",
+        "ud2",
     );
 }
 
@@ -396,6 +573,29 @@ interrupt_callback_no_xsave:
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
     core::arch::naked_asm!(
+        ".macro restore_guest_context scratch",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rax",
+        "pop rcx",
+        "pop rdx",
+        "pop rsi",
+        "pop rdi",
+        "add rsp, 8",
+        "pop \\scratch",
+        "add rsp, 8",
+        "popfq",
+        "pop rsp",
+        "jmp \\scratch",
+        ".endm",
         ".globl switch_to_guest_start",
         "switch_to_guest_start:",
         // Set `in_guest` now, then check if there is a pending interrupt. If an
@@ -421,43 +621,61 @@ pub(super) unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRe
         "xrstor64 [r10]",
         // Restore guest context from ctx.
         "mov rsp, rdi",
-        // Switch to the guest fsbase
+        "cmp BYTE PTR [rip + GUEST_TLS_MODE], {WINDOWS_TLS_MODE}",
+        "je 2f",
+        // Linux guest: switch FS and use saved host FS through GS.
         "mov rdx, fs:guest_fsbase@tpoff",
         "wrfsbase rdx",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbp",
-        "pop rbx",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rax",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "add rsp, 8",           // skip orig_rax
-        "pop gs:scratch@tpoff", // read rip into scratch
-        "add rsp, 8",           // skip cs
-        "popfq",
-        "pop rsp",
-        "jmp gs:scratch@tpoff", // jump to the guest
+        "restore_guest_context gs:scratch@tpoff",
+        "2:",
+        // Windows guest: host FS and guest GS are already active.
+        "restore_guest_context fs:scratch@tpoff",
         ".globl switch_to_guest_end",
         "switch_to_guest_end:",
+        ".purgem restore_guest_context",
+        WINDOWS_TLS_MODE = const super::GuestTlsMode::Windows as u8,
     );
 }
 
 // Defined in the assembly blocks above.
 unsafe extern "C" {
     pub(super) fn syscall_callback() -> isize;
+    pub(super) fn syscall_callback_guest_gs() -> isize;
     pub(super) fn exception_callback();
     pub(super) fn interrupt_callback();
     pub(super) fn interrupt_callback_no_xsave();
     pub(super) fn switch_to_guest_start();
     pub(super) fn switch_to_guest_end();
+}
+
+pub(super) fn syscall_entry_point() -> usize {
+    match LinuxUserland::guest_tls_mode() {
+        super::GuestTlsMode::Windows => syscall_callback_guest_gs as *const () as usize,
+        super::GuestTlsMode::Linux => syscall_callback as *const () as usize,
+    }
+}
+
+/// Moves `ctx` back over the rewriter trampoline's `JMP [RIP + disp32]` into
+/// [`syscall_entry_point`], through which every guest syscall reaches the shim.
+pub(super) fn rewind_syscall(ctx: &mut litebox_common_linux::PtRegs) {
+    ctx.rip = ctx
+        .rip
+        .wrapping_sub(litebox_trampoline::SYSCALL_ENTRY_INSTRUCTION_LEN);
+}
+
+pub(super) fn in_switch_to_guest(pc: usize) -> bool {
+    (switch_to_guest_start as *const () as usize..switch_to_guest_end as *const () as usize)
+        .contains(&pc)
+}
+
+pub(super) fn in_syscall_callback_prologue(ip: usize) -> bool {
+    let start = match super::GUEST_TLS_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+        mode if mode == super::GuestTlsMode::Windows as u8 => {
+            syscall_callback_guest_gs as *const () as usize
+        }
+        _ => syscall_callback as *const () as usize,
+    };
+    ip == start
 }
 
 /// Called from signal handlers to fix up thread state after potentially running
@@ -472,40 +690,45 @@ pub(super) fn signal_handler_exit_guest(
     set_interrupt: bool,
 ) -> Option<*mut litebox_common_linux::PtRegs> {
     unsafe {
-        let gsbase: u64;
-        core::arch::asm! {
-            "rdgsbase {}", out(reg) gsbase
-        };
-        let is_in_guest = if gsbase == 0 {
-            false
-        } else {
-            let in_guest: u8;
-            core::arch::asm! {
-                "mov {in_guest}, BYTE PTR gs:in_guest@tpoff",
-                "mov BYTE PTR gs:in_guest@tpoff, 0",
-                in_guest = out(reg_byte) in_guest,
-                options(nostack, preserves_flags)
-            }
-            if set_interrupt {
-                core::arch::asm! {
-                    "mov BYTE PTR gs:interrupt@tpoff, 1",
+        macro_rules! take_guest {
+            ($access:ident) => {{
+                let in_guest: u8;
+                core::arch::asm!(
+                    concat!("mov {in_guest}, BYTE PTR ", $access!("in_guest")),
+                    concat!("mov BYTE PTR ", $access!("in_guest"), ", 0"),
+                    in_guest = out(reg_byte) in_guest,
                     options(nostack, preserves_flags)
-                };
+                );
+                if set_interrupt {
+                    core::arch::asm!(
+                        concat!("mov BYTE PTR ", $access!("interrupt"), ", 1"),
+                        options(nostack, preserves_flags)
+                    );
+                }
+                in_guest != 0
+            }};
+        }
+        match super::GUEST_TLS_MODE.load(core::sync::atomic::Ordering::Relaxed) {
+            mode if mode == super::GuestTlsMode::Windows as u8 => {
+                if !take_guest!(tls) {
+                    return None;
+                }
             }
-            in_guest != 0
-        };
-        if !is_in_guest {
-            return None;
+            _ => {
+                let gsbase = litebox::arch::x86_64::rdgsbase();
+                if gsbase == 0 || !take_guest!(saved_tls) {
+                    return None;
+                }
+                litebox::arch::x86_64::wrfsbase(gsbase);
+            }
         }
 
         let guest_context_top: *mut litebox_common_linux::PtRegs;
-        core::arch::asm! {
-            "wrfsbase {gsbase}",
-            "mov {guest_context_top}, fs:guest_context_top@tpoff",
-            gsbase = in(reg) gsbase,
+        core::arch::asm!(
+            concat!("mov {guest_context_top}, ", tls!("guest_context_top")),
             guest_context_top = out(reg) guest_context_top,
             options(nostack, preserves_flags)
-        };
+        );
         Some(guest_context_top.sub(1))
     }
 }
@@ -587,17 +810,15 @@ pub(super) fn set_signal_return(
 }
 
 impl litebox::platform::ArchSpecificProvider for LinuxUserland {
-    // We swap gs and fs before and after a syscall, so while handling a guest
-    // syscall the guest's fs base is stored in the gs base register; the
-    // per-thread `guest_fsbase` slot holds the value that will be programmed
-    // into fs base on guest re-entry.
     fn set_arch_specific_register(
         &self,
         reg: &litebox::platform::ArchSpecificRegister,
         val: usize,
     ) -> Result<(), litebox::platform::ArchSpecificError> {
         match reg {
-            litebox::platform::ArchSpecificRegister::FsBase => {
+            litebox::platform::ArchSpecificRegister::FsBase
+                if super::LinuxUserland::guest_tls_mode() == super::GuestTlsMode::Linux =>
+            {
                 if litebox::arch::x86_64::is_valid_user_fs_base(val) {
                     set_guest_fsbase(val);
                     Ok(())
@@ -605,11 +826,24 @@ impl litebox::platform::ArchSpecificProvider for LinuxUserland {
                     Err(litebox::platform::ArchSpecificError::RegisterUnpermittedValue)
                 }
             }
-            litebox::platform::ArchSpecificRegister::GsBase => {
-                // GS base is used internally by this platform to hold the host
-                // TLS base across the guest/host fs-gs swap, so it is not
-                // directly programmable by the guest.
+            litebox::platform::ArchSpecificRegister::FsBase => {
                 Err(litebox::platform::ArchSpecificError::RegisterReserved)
+            }
+            litebox::platform::ArchSpecificRegister::GsBase => {
+                match super::LinuxUserland::guest_tls_mode() {
+                    super::GuestTlsMode::Windows => {
+                        if litebox::arch::x86_64::is_valid_user_fs_base(val) {
+                            // SAFETY: this platform requires FSGSBASE support.
+                            unsafe { litebox::arch::x86_64::wrgsbase(val) };
+                            Ok(())
+                        } else {
+                            Err(litebox::platform::ArchSpecificError::RegisterUnpermittedValue)
+                        }
+                    }
+                    super::GuestTlsMode::Linux => {
+                        Err(litebox::platform::ArchSpecificError::RegisterReserved)
+                    }
+                }
             }
             _ => Err(litebox::platform::ArchSpecificError::RegisterUnsupported),
         }
@@ -620,15 +854,63 @@ impl litebox::platform::ArchSpecificProvider for LinuxUserland {
         reg: &litebox::platform::ArchSpecificRegister,
     ) -> Result<usize, litebox::platform::ArchSpecificError> {
         match reg {
-            litebox::platform::ArchSpecificRegister::FsBase => Ok(get_guest_fsbase()),
-            litebox::platform::ArchSpecificRegister::GsBase => {
-                // See note above: gs base is reserved for host TLS on this
-                // platform and is not exposed to the guest.
+            litebox::platform::ArchSpecificRegister::FsBase
+                if super::LinuxUserland::guest_tls_mode() == super::GuestTlsMode::Linux =>
+            {
+                Ok(get_guest_fsbase())
+            }
+            litebox::platform::ArchSpecificRegister::FsBase => {
                 Err(litebox::platform::ArchSpecificError::RegisterReserved)
+            }
+            litebox::platform::ArchSpecificRegister::GsBase => {
+                match super::LinuxUserland::guest_tls_mode() {
+                    super::GuestTlsMode::Windows => {
+                        // SAFETY: this platform requires FSGSBASE support.
+                        Ok(unsafe { litebox::arch::x86_64::rdgsbase() })
+                    }
+                    super::GuestTlsMode::Linux => {
+                        Err(litebox::platform::ArchSpecificError::RegisterReserved)
+                    }
+                }
             }
             _ => Err(litebox::platform::ArchSpecificError::RegisterUnsupported),
         }
     }
+}
+
+// The transition assembly swaps the guest and host thread pointers; no
+// per-thread registration, fork reset or extra seccomp rule is needed.
+pub(crate) struct Registration;
+
+impl Registration {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        Self
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn reset_after_fork() {}
+
+#[inline]
+pub(crate) fn add_seccomp_rules(_rules: &mut Vec<(i64, Vec<seccompiler::SeccompRule>)>) {}
+
+pub(crate) unsafe extern "C" fn exception_entry(
+    signum: libc::c_int,
+    info: &mut libc::siginfo_t,
+    context: &mut libc::ucontext_t,
+) {
+    // SAFETY: caller supplies kernel signal arguments.
+    unsafe { super::exception_signal_handler(signum, info, context) };
+}
+
+pub(crate) unsafe extern "C" fn interrupt_entry(
+    signum: libc::c_int,
+    info: &mut libc::siginfo_t,
+    context: &mut libc::ucontext_t,
+) {
+    // SAFETY: caller supplies kernel signal arguments.
+    unsafe { super::interrupt_signal_handler(signum, info, context) };
 }
 
 #[cfg(test)]
@@ -679,7 +961,7 @@ mod tests {
                 "ud2",
                 control_word = const TEST_CW,
                 mxcsr = const TEST_MXCSR,
-                syscall_callback = sym crate::syscall_callback,
+                syscall_callback = sym super::syscall_callback,
             );
         }
 
@@ -754,7 +1036,7 @@ mod tests {
             }
         }
 
-        let platform = LinuxUserland::new(None);
+        let platform = LinuxUserland::new();
         let (sender, receiver) = channel();
         let shim = Shim {
             platform,
@@ -952,7 +1234,7 @@ mod tests {
                 control_word = const TEST_CW,
                 mxcsr = const TEST_MXCSR,
                 tgkill = const libc::SYS_tgkill,
-                syscall_callback = sym crate::syscall_callback,
+                syscall_callback = sym super::syscall_callback,
             );
         }
 
@@ -1072,7 +1354,7 @@ mod tests {
             );
         });
 
-        let _platform = LinuxUserland::new(None);
+        let _platform = LinuxUserland::new();
         let shim = StateShim {
             calls: Cell::new(0),
             exceptions: Cell::new(0),
@@ -1183,7 +1465,7 @@ mod tests {
             }
         }
 
-        let _platform = LinuxUserland::new(None);
+        let _platform = LinuxUserland::new();
         let shim = Shim::default();
         // SAFETY: the shim terminates the thread before it enters the guest.
         unsafe { crate::run_thread_ref(&shim, &mut PtRegs::default()) };

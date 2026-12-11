@@ -1,54 +1,159 @@
 [workspace]
 resolver = "2"
 members = [
-    "litebox", 
+    "litebox",
+    "litebox_broker_local",
+    "litebox_broker_local_userland",
+    "litebox_broker_core",
+    "litebox_broker_platform_linux_userland",
+    "litebox_broker_platform_windows_userland",
+    "litebox_broker_protocol",
+    "litebox_broker_smoltcp",
+    "litebox_broker_host",
+    "litebox_broker_transport",
+    "litebox_broker_transport_linux_userland",
+    "litebox_broker_transport_windows_userland",
+    "litebox_broker_userland",
+    "litebox_broker_local_vm_userland",
+    "litebox_broker_vm_kernel",
     "litebox_common_linux",
+    "litebox_common_macos",
+    "litebox_common_windows",
     "litebox_common_optee",
+    "litebox_common_vm_abi",
     "litebox_common_lvbs",
+    "litebox_platform",
+    "litebox_egress_proxy",
     "litebox_platform_linux_kernel",
     "litebox_platform_linux_userland",
+    "litebox_platform_macos_userland",
     "litebox_platform_windows_userland",
     "litebox_platform_lvbs",
+    "litebox_platform_vm_kernel",
+    "litebox_platform_vm_userland",
+    "litebox_bootloader",
+    "litebox_hal",
     "litebox_runner_linux_userland",
+    "litebox_runner_linux_on_macos_userland",
     "litebox_runner_linux_on_windows_userland",
+    "litebox_runner_macos_userland",
+    "litebox_runner_windows_on_linux_userland",
+    "litebox_runner_windows_userland",
     "litebox_runner_lvbs",
+    "litebox_runner_lvbs_legacy",
+    "litebox_runner_optee_on_qemu",
+    "litebox_runner_optee_on_vm_userland",
+    "litebox_runner_linux_on_vm_userland",
+    "litebox_runner_vm_kernel",
+    "litebox_runner_snp",
     "litebox_runner_optee_on_linux_userland",
     "litebox_shim_linux",
+    "litebox_shim_macos",
+    "litebox_shim_windows",
+    "litebox_shim_vm_kernel",
     "litebox_shim_optee",
+    "litebox_optee_test_client",
+    "litebox_service_optee",
     "litebox_service_heki",
     "litebox_syscall_rewriter",
+    "litebox_trampoline",
     "litebox_packager",
-    "litebox_runner_snp",
+    "litebox_guest_service",
+    "litebox_guest_service_protocol",
+    "litebox_containerd_shim",
     "litebox_util_log",
     "litebox_util_log_macros",
     # The CI tests are not meant to be released (thus are not prefixed with
     # `litebox_`), but exist purely to better manage development on LiteBox.
     "dev_tests",
+    "dev_test_support",
     "dev_bench",
+    "dev_tools/compat_scanner",
+    "dev_tools/guest_service_test_client",
 ]
 default-members = [
     "litebox",
+    "litebox_broker_local",
+    "litebox_broker_local_userland",
+    "litebox_broker_core",
+    "litebox_broker_platform_linux_userland",
+    "litebox_broker_platform_windows_userland",
+    "litebox_broker_protocol",
+    "litebox_broker_smoltcp",
+    "litebox_broker_host",
+    "litebox_broker_transport",
+    "litebox_broker_transport_linux_userland",
+    "litebox_broker_transport_windows_userland",
+    "litebox_broker_userland",
+    "litebox_broker_local_vm_userland",
+    "litebox_broker_vm_kernel",
     "litebox_common_linux",
+    "litebox_common_macos",
+    "litebox_common_windows",
     "litebox_common_optee",
+    "litebox_common_vm_abi",
     "litebox_common_lvbs",
+    "litebox_platform",
+    "litebox_egress_proxy",
     "litebox_platform_linux_kernel",
     "litebox_platform_linux_userland",
+    "litebox_platform_macos_userland",
     "litebox_platform_windows_userland",
     "litebox_platform_lvbs",
+    "litebox_platform_vm_kernel",
+    "litebox_hal",
+    "litebox_platform_vm_userland",
     "litebox_runner_linux_userland",
     "litebox_runner_linux_on_windows_userland",
+    "litebox_runner_macos_userland",
+    "litebox_runner_windows_on_linux_userland",
+    "litebox_runner_windows_userland",
     "litebox_shim_linux",
+    "litebox_shim_macos",
+    "litebox_shim_windows",
     "litebox_shim_optee",
+    "litebox_shim_vm_kernel",
+    "litebox_service_optee",
     "litebox_service_heki",
     "litebox_syscall_rewriter",
+    "litebox_trampoline",
     "litebox_packager",
+    "litebox_guest_service",
+    "litebox_guest_service_protocol",
+    "litebox_containerd_shim",
     "litebox_util_log",
     "litebox_util_log_macros",
     "dev_tests",
+    "dev_test_support",
     "dev_bench",
+    "dev_tools/guest_service_test_client",
 ]
-# We exclude `litebox_runner_lvbs` from `default-members` because it requires
-# a custom target and `-Z build-std`, which requires a nightly toolchain.
+# We exclude `litebox_runner_lvbs` and `litebox_runner_lvbs_legacy` from
+# `default-members` because they require custom targets and `-Z build-std`, which
+# requires a nightly toolchain.
+# `litebox_runner_optee_on_qemu`, `litebox_runner_vm_kernel`,
+# `litebox_runner_optee_on_vm_userland`, and `litebox_runner_linux_on_vm_userland`
+# are excluded because they only build for `x86_64-unknown-none`.
+# `litebox_bootloader` is excluded because it is empty except on that target
+# (it still builds, as an empty crate, on others).
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+
+[workspace.dependencies]
+# Keep these publications compatible with the release in dev_tools/install_verus.
+vstd = { version = "=0.0.0-2026-11-29-0413", features = ["alloc", "allow_panic"], default-features = false }
+
+# Retain workspace file/line backtraces, but omit locals/types and dependency
+# debug info to reduce development build artifact sizes.
+# Set CARGO_PROFILE_DEV_DEBUG=2 for full debug info in workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
 
 # Introduce all the pedantic clippy lints and remove ones I (jayb) think are
 # pushing it too far; this way we get something even further than default clippy

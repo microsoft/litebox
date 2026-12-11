@@ -8,17 +8,16 @@
 //!   new process, including both static and dynamic ELF binaries.
 //! * Loading LiteBox trampoline code for syscall handling.
 
-use crate::PAGE_SIZE;
 use alloc::vec::Vec;
 use elf::file::FileHeader;
 use litebox::{
     platform::{RawConstPointer as _, RawMutPointer as _, RawPointerProvider},
     utils::{ReinterpretSignedExt as _, TruncateExt as _},
 };
+use litebox_trampoline::{TRAMPOLINE_HEADER_SIZE, TrampolineHeaderError, decode_trampoline_header};
 use thiserror::Error;
-use zerocopy::FromBytes;
 
-use crate::errno::Errno;
+use crate::{HOST_PAGE_SIZE, PAGE_SIZE, errno::Errno};
 
 type Endian = elf::endian::LittleEndian;
 
@@ -69,40 +68,18 @@ struct TrampolineInfo {
     syscall_entry_point: usize,
 }
 
-/// The magic number used to identify the LiteBox trampoline.
-/// This must match `TRAMPOLINE_MAGIC` in `litebox_syscall_rewriter`.
-const TRAMPOLINE_MAGIC: u64 = u64::from_le_bytes(*b"LITEBOX0");
+/// Address space left free past an unpatched ELF image for its runtime trampoline.
+pub const RUNTIME_TRAMPOLINE_RESERVATION_SIZE: usize = 0x100_0000; // 16 MiB
 
-/// Trampoline header for 64-bit: 8 (magic) + 8 (file_offset) + 8 (vaddr) + 8 (size) = 32 bytes
-#[repr(C, packed)]
-#[derive(FromBytes)]
-pub struct TrampolineHeader64 {
-    /// The format magic and version.
-    pub magic: u64,
-    /// The file offset of the trampoline code.
-    pub file_offset: u64,
-    /// The virtual address of the trampoline code.
-    pub vaddr: u64,
-    /// The size of the trampoline code.
-    pub trampoline_size: u64,
+/// Address range kept free past an unpatched ELF image for its runtime trampoline.
+///
+/// `load_end` is the relocated end of the image's highest `PT_LOAD`. The loader starts `brk`
+/// past this range and the runtime rewriter prefers its start for the trampoline, so the
+/// trampoline does not cap upward heap growth. Returns `None` on overflow.
+pub fn runtime_trampoline_reservation(load_end: usize) -> Option<core::ops::Range<usize>> {
+    let start = load_end.checked_next_multiple_of(HOST_PAGE_SIZE)?;
+    Some(start..start.checked_add(RUNTIME_TRAMPOLINE_RESERVATION_SIZE)?)
 }
-
-/// Trampoline header for 32-bit: 8 (magic) + 4 (file_offset) + 4 (vaddr) + 4 (size) = 20 bytes
-#[repr(C, packed)]
-#[derive(FromBytes)]
-struct TrampolineHeader32 {
-    magic: u64,
-    file_offset: u32,
-    vaddr: u32,
-    trampoline_size: u32,
-}
-
-/// Size in bytes of the trampoline header for the target pointer width.
-pub const TRAMPOLINE_HEADER_SIZE: usize = if cfg!(target_pointer_width = "64") {
-    size_of::<TrampolineHeader64>()
-} else {
-    size_of::<TrampolineHeader32>()
-};
 
 /// Location of the LiteBox trampoline code described by a validated trampoline header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,15 +92,6 @@ pub struct TrampolineLayout {
     pub size: usize,
 }
 
-/// Errors from decoding a LiteBox trampoline header.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrampolineHeaderError {
-    /// The header has the LiteBox prefix but an unsupported version.
-    UnsupportedVersion,
-    /// The header fields do not describe a valid trampoline layout.
-    Malformed,
-}
-
 /// Decodes and validates a LiteBox trampoline header read from `header_offset`,
 /// which must be the last [`TRAMPOLINE_HEADER_SIZE`] bytes of the file.
 ///
@@ -133,33 +101,14 @@ pub fn parse_trampoline_header(
     header: &[u8; TRAMPOLINE_HEADER_SIZE],
     header_offset: u64,
 ) -> Result<Option<TrampolineLayout>, TrampolineHeaderError> {
-    fn malformed<E>(_: E) -> TrampolineHeaderError {
-        TrampolineHeaderError::Malformed
-    }
-
-    // Format: "LITEBOX" + version byte.
-    if !header.starts_with(&TRAMPOLINE_MAGIC.to_le_bytes()) {
-        return if header.starts_with(b"LITEBOX") {
-            Err(TrampolineHeaderError::UnsupportedVersion)
-        } else {
-            Ok(None)
-        };
-    }
-
-    let layout = if cfg!(target_pointer_width = "64") {
-        let header = TrampolineHeader64::read_from_bytes(header).map_err(malformed)?;
-        TrampolineLayout {
-            file_offset: header.file_offset,
-            vaddr: usize::try_from(header.vaddr).map_err(malformed)?,
-            size: usize::try_from(header.trampoline_size).map_err(malformed)?,
-        }
-    } else {
-        let header = TrampolineHeader32::read_from_bytes(header).map_err(malformed)?;
-        TrampolineLayout {
-            file_offset: u64::from(header.file_offset),
-            vaddr: header.vaddr as usize,
-            size: header.trampoline_size as usize,
-        }
+    let Some(header) = decode_trampoline_header(header)? else {
+        return Ok(None);
+    };
+    let layout = TrampolineLayout {
+        file_offset: header.file_offset.get(),
+        vaddr: usize::try_from(header.vaddr.get()).map_err(|_| TrampolineHeaderError::Malformed)?,
+        size: usize::try_from(header.trampoline_size.get())
+            .map_err(|_| TrampolineHeaderError::Malformed)?,
     };
 
     if layout.size == 0 {
@@ -192,6 +141,8 @@ const MACHINE: u16 = if cfg!(target_arch = "x86_64") {
     elf::abi::EM_X86_64
 } else if cfg!(target_arch = "aarch64") {
     elf::abi::EM_AARCH64
+} else if cfg!(target_arch = "riscv64") {
+    elf::abi::EM_RISCV
 } else {
     panic!("unsupported arch")
 };
@@ -284,13 +235,19 @@ impl ElfParsedFile {
             return Err(ElfParseError::UnsupportedType);
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if header.e_type != elf::abi::ET_DYN {
+            // Darwin's reserved low address range cannot be replaced, so only relocatable ELFs are supported.
+            return Err(ElfParseError::UnsupportedType);
+        }
+
         // Read the program headers.
         let phent_size = if cfg!(target_pointer_width = "64") {
             size_of::<elf::segment::Elf64_Phdr>()
         } else {
             size_of::<elf::segment::Elf32_Phdr>()
         };
-        if usize::from(header.e_phentsize) != phent_size {
+        if header.e_phnum == 0 || usize::from(header.e_phentsize) != phent_size {
             return Err(ElfParseError::BadFormat);
         }
         // Limit to 64KB of program headers.
@@ -302,6 +259,46 @@ impl ElfParsedFile {
         let mut phdrs = alloc::vec![0u8; usize::from(phdr_size)];
         file.read_at(header.e_phoff, &mut phdrs)
             .map_err(ElfParseError::Io)?;
+
+        // Callers use parsing as the recoverable exec preflight before replacing the old image.
+        let table = elf::segment::SegmentTable::new(header.endianness, CLASS, &phdrs);
+        for ph in table.iter().filter(|ph| ph.p_type == elf::abi::PT_LOAD) {
+            if ph.p_filesz > ph.p_memsz
+                || ph.p_vaddr.checked_add(ph.p_memsz).is_none()
+                || ph.p_offset.checked_add(ph.p_filesz).is_none()
+            {
+                return Err(ElfParseError::BadFormat);
+            }
+        }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // Reject LOADs that overlap after guest-page alignment.
+            let mut ranges = alloc::vec::Vec::new();
+            let table = elf::segment::SegmentTable::new(header.endianness, CLASS, &phdrs);
+            for ph in table
+                .iter()
+                .filter(|ph| ph.p_type == elf::abi::PT_LOAD && ph.p_memsz != 0)
+            {
+                let page = PAGE_SIZE as u64;
+                let end = ph
+                    .p_vaddr
+                    .checked_add(ph.p_memsz)
+                    .and_then(|end| end.checked_next_multiple_of(page))
+                    .ok_or(ElfParseError::BadFormat)?;
+                let start = ph.p_vaddr & !(page - 1);
+                if ph.p_offset % page != ph.p_vaddr % page
+                    || ph.p_flags & (elf::abi::PF_W | elf::abi::PF_X)
+                        == (elf::abi::PF_W | elf::abi::PF_X)
+                    || ranges
+                        .iter()
+                        .any(|r: &core::ops::Range<u64>| r.start < end && start < r.end)
+                {
+                    return Err(ElfParseError::BadFormat);
+                }
+                ranges.push(start..end);
+            }
+        }
 
         Ok(ElfParsedFile {
             header,
@@ -431,7 +428,7 @@ impl ElfParsedFile {
         &self,
         mapper: &mut M,
         mem: &mut impl AccessMemory,
-        reserve_trampoline: Option<usize>,
+        reserve_runtime_trampoline: bool,
     ) -> Result<MappingInfo, ElfLoadError<M::Error>> {
         let base_addr = if self.header.e_type == elf::abi::ET_DYN {
             // Find an aligned load address that will fit all PT_LOAD segments.
@@ -554,15 +551,20 @@ impl ElfParsedFile {
 
         if self.trampoline.is_some() {
             self.load_trampoline(mapper, mem, &mut info)?;
-        } else if let Some(size) = reserve_trampoline {
+        } else if reserve_runtime_trampoline {
             // Reserve space for a runtime trampoline so brk starts past it.
             // The runtime patching path (do_mmap_file → maybe_patch_exec_segment)
-            // will allocate the actual trampoline in this region via MAP_FIXED.
-            info.brk = page_align_up(info.brk)
-                .and_then(|start| page_align_up(size).and_then(|size| start.checked_add(size)))
-                .ok_or(ElfLoadError::InvalidProgramHeader)?;
+            // prefers the start of this region for the trampoline, falling back
+            // to a search within branch reach if it is unavailable.
+            // Match the runtime rewriter's native-page-aligned placement.
+            info.brk = runtime_trampoline_reservation(info.brk)
+                .ok_or(ElfLoadError::InvalidProgramHeader)?
+                .end;
         }
 
+        // The initial writable brk heap must not share native backing with an
+        // executable LOAD or trampoline. Guest mmap/mprotect still use the guest page size.
+        info.brk = info.brk.next_multiple_of(HOST_PAGE_SIZE);
         Ok(info)
     }
 
@@ -579,6 +581,14 @@ impl ElfParsedFile {
             .ok_or(ElfLoadError::InvalidProgramHeader)?;
         let trampoline_start = range.start;
         let trampoline_end = range.end;
+        if M::POPULATES_TRAMPOLINE {
+            info.brk = info.brk.max(trampoline_end);
+            return Ok(());
+        }
+        debug_assert!(
+            trampoline.file_offset.is_multiple_of(PAGE_SIZE as u64),
+            "non-populating loaders map the trampoline directly from its file offset"
+        );
         mapper
             .map_file(
                 trampoline_start,
@@ -658,6 +668,10 @@ pub trait ReadAt {
 
 pub trait MapMemory {
     type Error;
+
+    /// When true, trampoline setup occurs outside [`ElfParsedFile::load`]; the
+    /// loader only advances `brk` past the declared range.
+    const POPULATES_TRAMPOLINE: bool = false;
 
     /// Reserve a region of memory with the given length and alignment,
     /// returning the chosen address.
@@ -863,41 +877,6 @@ mod reserve_regions_tests {
             assert_eq!(addr % PAGE_SIZE, 0, "tail start not page-aligned");
             assert_eq!(size % PAGE_SIZE, 0, "tail size not page-aligned");
         }
-    }
-
-    /// Reservation matches request exactly (`align == PAGE_SIZE`): no
-    /// head or tail trim needed when `len` is a page multiple.
-    #[test]
-    fn page_aligned_len_no_trim() {
-        let mapping_ptr = 0x4000_0000;
-        let len = 0x10_0000; // 1 MiB, page-aligned
-        let align = PAGE_SIZE;
-        let mapping_len = len + (align.max(PAGE_SIZE) - PAGE_SIZE);
-        let r = compute_reserved_regions(mapping_ptr, mapping_len, len, align);
-        assert_eq!(r.aligned_ptr, mapping_ptr);
-        assert_eq!(r.head_unmap, None);
-        assert_eq!(r.tail_unmap, None);
-        assert_page_aligned(&r);
-    }
-
-    /// Larger `align` than PAGE_SIZE: head trim happens when `mapping_ptr`
-    /// isn't already aligned to `align`; tail trim mirrors the slack.
-    #[test]
-    fn larger_align_trims_head_and_tail() {
-        let align = 0x10_0000; // 1 MiB
-        let len = 0x1234_0000; // page-aligned
-        let mapping_len = len + (align - PAGE_SIZE);
-        // mapping_ptr page-aligned but not align-aligned.
-        let mapping_ptr = 0x4000_0000 + PAGE_SIZE;
-        let r = compute_reserved_regions(mapping_ptr, mapping_len, len, align);
-        assert_eq!(r.aligned_ptr % align, 0);
-        assert!(r.aligned_ptr >= mapping_ptr);
-        assert!(r.aligned_ptr + len <= mapping_ptr + mapping_len);
-        // Total trimmed = (align - PAGE_SIZE).
-        let head = r.head_unmap.map_or(0, |(_, s)| s);
-        let tail = r.tail_unmap.map_or(0, |(_, s)| s);
-        assert_eq!(head + tail, align - PAGE_SIZE);
-        assert_page_aligned(&r);
     }
 
     /// With `align == PAGE_SIZE` the over-allocation slack is zero so the

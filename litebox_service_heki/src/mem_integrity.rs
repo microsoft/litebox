@@ -23,7 +23,7 @@ pub(crate) use litebox_common_lvbs::VerificationError;
 use litebox_common_lvbs::{HekiPatch, ModuleSignature, POKE_MAX_OPCODE_SIZE};
 use object::read::pe::PeFile64;
 use rangemap::set::RangeSet;
-use rsa::{PublicKey, pkcs1::DecodeRsaPublicKey, pkcs1v15::Signature, signature::Verifier};
+use rsa::{RsaPublicKey, pkcs1::DecodeRsaPublicKey, pkcs1v15::Signature, signature::Verifier};
 use sha2::{Digest, Sha256, Sha512};
 use thiserror::Error;
 use x86_64::structures::paging::{PageSize, Size4KiB};
@@ -407,7 +407,7 @@ pub(crate) fn verify_kernel_module_signature(
     }
     for cert in certs {
         let key_info = &cert.tbs_certificate.subject_public_key_info;
-        let Ok(rsa_pubkey) = PublicKey::from_pkcs1_der(key_info.subject_public_key.raw_bytes())
+        let Ok(rsa_pubkey) = RsaPublicKey::from_pkcs1_der(key_info.subject_public_key.raw_bytes())
         else {
             continue;
         };
@@ -428,7 +428,10 @@ enum RsaPkcs1v15Verifier {
 }
 
 impl RsaPkcs1v15Verifier {
-    fn new(rsa_pubkey: PublicKey, digest_alg: ObjectIdentifier) -> Result<Self, VerificationError> {
+    fn new(
+        rsa_pubkey: RsaPublicKey,
+        digest_alg: ObjectIdentifier,
+    ) -> Result<Self, VerificationError> {
         match digest_alg {
             ID_SHA_256 => Ok(RsaPkcs1v15Verifier::RsaSha256(
                 rsa::pkcs1v15::VerifyingKey::<Sha256>::new(rsa_pubkey),
@@ -554,7 +557,7 @@ pub(crate) fn verify_kernel_pe_signature(
     // verify the authenticity of the signed attributes using the system certificate
     for cert in certs {
         let key_info = &cert.tbs_certificate.subject_public_key_info;
-        let Ok(rsa_pubkey) = PublicKey::from_pkcs1_der(key_info.subject_public_key.raw_bytes())
+        let Ok(rsa_pubkey) = RsaPublicKey::from_pkcs1_der(key_info.subject_public_key.raw_bytes())
         else {
             continue;
         };

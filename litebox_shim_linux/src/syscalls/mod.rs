@@ -4,43 +4,27 @@
 //! Syscalls Handlers
 
 pub(crate) mod epoll;
-pub(crate) mod eventfd;
+pub(crate) mod fd_cache;
 pub mod file;
+mod futex;
+pub(crate) mod inet;
 pub(crate) mod misc;
 pub(crate) mod mm;
 pub(crate) mod net;
-pub(crate) mod pipe;
+pub(crate) mod pidfd;
 pub mod process;
+mod shm;
+pub(crate) mod timerfd;
 pub(crate) mod unix;
+pub(crate) mod vsock;
 
 pub(crate) mod signal;
 #[cfg(test)]
+pub(crate) mod test_broker;
+#[cfg(test)]
 pub(crate) mod tests;
 
-macro_rules! common_functions_for_file_status {
-    () => {
-        pub(crate) fn get_status(&self) -> litebox::fs::OFlags {
-            litebox::fs::OFlags::from_bits(self.status.load(core::sync::atomic::Ordering::Relaxed))
-                .unwrap()
-                & litebox::fs::OFlags::STATUS_FLAGS_MASK
-        }
-
-        pub(crate) fn set_status(&self, flag: litebox::fs::OFlags, on: bool) {
-            if on {
-                self.status
-                    .fetch_or(flag.bits(), core::sync::atomic::Ordering::Relaxed);
-            } else {
-                self.status.fetch_and(
-                    flag.complement().bits(),
-                    core::sync::atomic::Ordering::Relaxed,
-                );
-            }
-        }
-    };
-}
-
 use crate::{UserPtr, UserPtrMut};
-pub(crate) use common_functions_for_file_status;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 /// Helper function to write a value of type T to user memory.

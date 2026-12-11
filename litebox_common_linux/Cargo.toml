@@ -7,10 +7,12 @@ repository = "https://github.com/microsoft/litebox"
 description = "Common Linux-related definitions shared across LiteBox shims and platforms"
 
 [dependencies]
+litebox_trampoline = { path = "../litebox_trampoline", version = "0.1.0" }
 bitflags = "2.9.0"
 cfg-if = "1.0.0"
 elf = { version = "0.8.0", default-features = false }
 litebox = { path = "../litebox/", version = "0.1.0" }
+litebox_broker_protocol = { path = "../litebox_broker_protocol", version = "0.1.0" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
 thiserror = { version = "2.0.6", default-features = false }
 int-enum = "1.2.0"

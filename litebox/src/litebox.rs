@@ -3,11 +3,21 @@
 
 //! A module to house all the code for the top-level [`LiteBox`] object.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
+
+use litebox_broker_local::BrokerLocal;
+use litebox_broker_protocol::ProcessId;
+use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fd::{FdInfo, FdRequest, FdResponse};
+use litebox_broker_protocol::message::BrokerNotification;
+use litebox_broker_transport::channel::LocalCallChannel;
+use litebox_platform::time::TimeProvider;
 
 use crate::{
+    broker,
     fd::Descriptors,
     sync::{RawSyncPrimitivesProvider, RwLock},
+    thread::Thread,
 };
 
 /// A full LiteBox system.
@@ -23,6 +33,43 @@ pub struct LiteBox<Platform: RawSyncPrimitivesProvider> {
 }
 
 impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
+    /// Sends a descriptor-table operation to the broker.
+    pub fn fd_request(&self, request: FdRequest) -> Result<FdResponse, ErrorCode> {
+        Ok(self
+            .broker_control()
+            .ok_or(ErrorCode::PeerClosed)?
+            .fd_request(request)?)
+    }
+
+    /// Accepts and installs a Unix socket, returning its peer name in the same request.
+    pub fn accept_unix_fd(
+        &self,
+        request: FdRequest,
+    ) -> Result<
+        (
+            FdResponse,
+            Option<litebox_broker_protocol::unix_socket::UnixSocketName>,
+        ),
+        ErrorCode,
+    > {
+        Ok(self
+            .broker_control()
+            .ok_or(ErrorCode::PeerClosed)?
+            .accept_unix_fd(request)?)
+    }
+
+    /// Lists the selected descriptor table, optionally sweeping CLOEXEC first.
+    pub fn list_fds(
+        &self,
+        pending_child: Option<ProcessId>,
+        exec: bool,
+    ) -> Result<(u64, Vec<FdInfo>), ErrorCode> {
+        Ok(self
+            .broker_control()
+            .ok_or(ErrorCode::PeerClosed)?
+            .list_fds(pending_child, exec)?)
+    }
+
     /// Create a new (empty) [`LiteBox`] instance for the given `platform`.
     ///
     /// # Panics
@@ -30,6 +77,68 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
     /// If the `enforce_singleton_litebox_instance` compilation feature has been enabled, and more
     /// than one instance is made, will panic.
     pub fn new(platform: &'static Platform) -> Self {
+        Self::new_inner(
+            platform,
+            None,
+            Arc::new(broker::BrokerPollableRegistry::new()),
+        )
+    }
+
+    /// Create a new [`LiteBox`] instance with a negotiated broker-local control adapter installed.
+    pub fn new_with_broker_local<Channel>(
+        platform: &'static Platform,
+        broker_local: BrokerLocal<Channel>,
+    ) -> Self
+    where
+        Platform: TimeProvider,
+        Channel: LocalCallChannel + Send + Sync + 'static,
+    {
+        Self::new_with_broker_local_inner(platform, broker_local).0
+    }
+
+    fn new_with_broker_local_inner<Channel>(
+        platform: &'static Platform,
+        broker_local: BrokerLocal<Channel>,
+    ) -> (Self, Arc<dyn broker::BrokerControl>)
+    where
+        Platform: TimeProvider,
+        Channel: LocalCallChannel + Send + Sync + 'static,
+    {
+        let broker_pollables = Arc::new(broker::BrokerPollableRegistry::new());
+        let broker_control: Arc<dyn broker::BrokerControl> =
+            Arc::new(broker::BrokerLocalControl::<Platform, Channel>::new(
+                broker_local,
+                Arc::clone(&broker_pollables),
+            ));
+        let litebox = Self::new_inner(
+            platform,
+            Some(Arc::clone(&broker_control)),
+            broker_pollables,
+        );
+        (litebox, broker_control)
+    }
+
+    /// Creates a broker-backed process and its negotiated initial thread.
+    pub fn new_process_with_broker_local<Channel>(
+        platform: &'static Platform,
+        broker_local: BrokerLocal<Channel>,
+    ) -> (Self, ProcessId, Thread)
+    where
+        Platform: TimeProvider,
+        Channel: LocalCallChannel + Send + Sync + 'static,
+    {
+        let process_id = broker_local.process_id();
+        let initial_thread_id = broker_local.initial_thread_id();
+        let (litebox, broker) = Self::new_with_broker_local_inner(platform, broker_local);
+        let initial_thread = Thread::from_broker(initial_thread_id, broker);
+        (litebox, process_id, initial_thread)
+    }
+
+    fn new_inner(
+        platform: &'static Platform,
+        broker_control: Option<Arc<dyn broker::BrokerControl>>,
+        broker_pollables: Arc<broker::BrokerPollableRegistry<Platform>>,
+    ) -> Self {
         // This check ensures that there is exactly one `LiteBox` instance in the process.
         //
         // LiteBox itself supports having multiple instances (and subsystems correctly make any
@@ -62,28 +171,20 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
         // Enable lock tracing, using this platform for time keeping and debug
         // prints, if the feature is enabled.
         #[cfg(feature = "lock_tracing")]
-        crate::sync::lock_tracing::LockTracker::init(platform);
-
-        let descriptors = RwLock::new(Descriptors::new_from_litebox_creation());
+        litebox_platform::sync::init_lock_tracing(platform);
+        #[cfg(not(feature = "lock_tracing"))]
+        let _ = platform;
+        let descriptors: RwLock<Platform, Descriptors<Platform>> =
+            RwLock::new(Descriptors::new_from_litebox_creation());
 
         litebox_util_log::trace!("LiteBox instance initialized");
 
         Self {
             x: Arc::new(LiteBoxX {
-                platform,
                 descriptors,
+                broker: broker_control,
+                broker_pollables,
             }),
-        }
-    }
-}
-
-impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
-    /// An explicitly-crate-internal clone method to prevent outside users from cloning the
-    /// [`LiteBox`] object, which could cause confusion as to the intended use. External users must
-    /// only create it via [`Self::new`].
-    pub(crate) fn clone(&self) -> Self {
-        Self {
-            x: Arc::clone(&self.x),
         }
     }
 
@@ -106,10 +207,72 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
     ) -> impl core::ops::DerefMut<Target = Descriptors<Platform>> + use<'_, Platform> {
         self.x.descriptors.write()
     }
+
+    pub(crate) fn broker_control(&self) -> Option<Arc<dyn broker::BrokerControl>> {
+        self.x.broker.clone()
+    }
+
+    /// Returns a reader of the broker's monotonic and wall-clock times, in that order, for a
+    /// platform that cannot read host clocks itself. The reader does not keep the association
+    /// alive and returns `None` once it ends.
+    pub fn broker_clock_reader(
+        &self,
+    ) -> Option<
+        impl Fn() -> Option<(core::time::Duration, core::time::Duration)> + Send + Sync + use<Platform>,
+    > {
+        let broker = Arc::downgrade(self.x.broker.as_ref()?);
+        Some(move || broker.upgrade()?.read_clocks().ok())
+    }
+
+    pub(crate) fn broker_pollable_registry(&self) -> Arc<broker::BrokerPollableRegistry<Platform>> {
+        Arc::clone(&self.x.broker_pollables)
+    }
+
+    /// Dispatches one broker notification to the matching local-core object.
+    pub fn dispatch_broker_notification(&self, notification: BrokerNotification)
+    where
+        Platform: TimeProvider,
+    {
+        match notification {
+            BrokerNotification::Readiness(notification) => self
+                .x
+                .broker_pollables
+                .notify_readiness(notification.handle, notification.readiness),
+        }
+    }
+
+    /// Returns a narrow dispatcher for moving broker notification handling into deployment code.
+    pub fn broker_notification_dispatcher(&self) -> impl Fn(BrokerNotification) + Send + 'static
+    where
+        Platform: TimeProvider + 'static,
+    {
+        let broker_pollables = Arc::downgrade(&self.x.broker_pollables);
+        move |notification| {
+            if let Some(broker_pollables) = broker_pollables.upgrade() {
+                match notification {
+                    BrokerNotification::Readiness(notification) => {
+                        broker_pollables
+                            .notify_readiness(notification.handle, notification.readiness);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns a dispatcher that fails all broker-backed objects when the association closes.
+    pub fn broker_failure_dispatcher(&self) -> impl Fn() + Send + 'static {
+        let broker = self.x.broker.as_ref().map(Arc::downgrade);
+        move || {
+            if let Some(broker) = broker.as_ref().and_then(alloc::sync::Weak::upgrade) {
+                broker.fail_connection();
+            }
+        }
+    }
 }
 
 /// The actual body of [`LiteBox`], containing any components that might be shared.
 pub(crate) struct LiteBoxX<Platform: RawSyncPrimitivesProvider> {
-    pub(crate) platform: &'static Platform,
     descriptors: RwLock<Platform, Descriptors<Platform>>,
+    broker: Option<Arc<dyn broker::BrokerControl>>,
+    broker_pollables: Arc<broker::BrokerPollableRegistry<Platform>>,
 }

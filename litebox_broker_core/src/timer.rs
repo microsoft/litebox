@@ -1,0 +1,472 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Broker-owned timer object operations.
+//!
+//! A timer's expiration state is derived from its deadline and the provider's
+//! monotonic clock whenever it is observed, so the provider only needs to wake
+//! waiters once the next deadline passes.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::time::Duration;
+
+use litebox_broker_protocol::ObjectHandle;
+use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
+use litebox_broker_protocol::readiness::ReadinessFlags;
+use litebox_broker_protocol::timer::{TimerClock, TimerSetting, TimerSpec};
+
+use crate::object::{ObjectEntry, StatusFlags};
+use crate::readiness::{ReadinessRegistration, ReadinessSink, SharedReadinessWatchers};
+use crate::{BrokerError, BrokerProcess, Result};
+
+/// Trusted provider of the broker's monotonic clock and timer alarms.
+pub trait TimerProvider: Send + Sync {
+    /// Returns the wall-clock time since the Unix epoch.
+    fn current_time(&self) -> Duration;
+
+    /// Returns the current time on a monotonic clock with a fixed origin.
+    fn now(&self) -> Duration;
+
+    /// Creates a disarmed alarm for one timer, whose references watch it
+    /// through `watchers`.
+    ///
+    /// Whenever an armed alarm's deadline passes on [`Self::now`]'s clock, the
+    /// provider must disarm it and call `watchers.publish(ReadinessFlags::READ)`.
+    /// The provider must not hold locks that [`Alarm::set`] or dropping an
+    /// alarm acquires while it publishes.
+    fn create_alarm(&self, watchers: SharedReadinessWatchers) -> Result<Box<dyn Alarm>>;
+}
+
+/// Provider-owned alarm of one timer, cancelled when dropped.
+pub trait Alarm: Send + Sync {
+    /// Replaces the pending deadline, or disarms the alarm if `deadline` is
+    /// `None`.
+    fn set(&self, deadline: Option<Duration>);
+}
+
+/// Timer provider for deployments without timers.
+pub struct UnsupportedTimerProvider;
+
+impl TimerProvider for UnsupportedTimerProvider {
+    fn current_time(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    fn create_alarm(&self, _watchers: SharedReadinessWatchers) -> Result<Box<dyn Alarm>> {
+        Err(BrokerError::UnsupportedOperation)
+    }
+}
+
+/// Creates a disarmed broker-owned timer that uses `guest_clock` for absolute deadlines.
+///
+/// The timer starts with the status flags `flags`, which must be within
+/// [`FileOpenFlags::STATUS`], and its reference publishes readiness through
+/// `readiness_sink`.
+pub fn create(
+    process: &BrokerProcess,
+    readiness_sink: &Arc<dyn ReadinessSink>,
+    flags: FileOpenFlags,
+    guest_clock: TimerClock,
+) -> Result<ObjectHandle> {
+    let status = StatusFlags::new(flags)?;
+    let rights = process
+        .core
+        .policy
+        .principal_object_rights(process.caller_credential)?;
+    let reference = process.reserve_object_reference(rights)?;
+    let registration = ReadinessRegistration::new(reference.handle(), Arc::clone(readiness_sink));
+    let watchers = SharedReadinessWatchers::default();
+    watchers.watch(&registration)?;
+    let clock = Arc::clone(&process.core.timer_provider);
+    let alarm = clock.create_alarm(watchers.clone())?;
+    reference.commit_with_readiness(
+        ObjectEntry::Timer(TimerObject {
+            guest_clock,
+            clock,
+            alarm,
+            watchers,
+            status,
+            deadline: None,
+            interval: Duration::ZERO,
+        }),
+        Some(registration),
+    )
+}
+
+/// Returns the provider's monotonic and wall-clock times, in that order.
+#[must_use]
+pub fn read_clocks(process: &BrokerProcess) -> (Duration, Duration) {
+    let clock = &process.core.timer_provider;
+    (clock.now(), clock.current_time())
+}
+
+/// A timer, whose references share its clock, schedule, and status flags.
+pub(crate) struct TimerObject {
+    guest_clock: TimerClock,
+    clock: Arc<dyn TimerProvider>,
+    alarm: Box<dyn Alarm>,
+    /// Registrations of the timer's references, which its alarm wakes.
+    watchers: SharedReadinessWatchers,
+    status: StatusFlags,
+    /// Next unconsumed expiration, or `None` while disarmed.
+    deadline: Option<Duration>,
+    /// Period of subsequent expirations, or zero for a one-shot timer.
+    interval: Duration,
+}
+
+impl TimerObject {
+    pub(crate) fn readiness(&self) -> ReadinessFlags {
+        if self.expirations(self.clock.now()) > 0 {
+            ReadinessFlags::READ
+        } else {
+            ReadinessFlags::default()
+        }
+    }
+
+    /// Arms or disarms a timer, returning its previous schedule.
+    pub(crate) fn set(&mut self, setting: TimerSetting) -> TimerSpec {
+        let spec = match setting {
+            TimerSetting::Relative(spec) => spec,
+            TimerSetting::Absolute {
+                deadline,
+                interval_ns,
+                realtime_now,
+                monotonic_now,
+            } => {
+                let guest_now = match self.guest_clock {
+                    TimerClock::Monotonic => monotonic_now,
+                    TimerClock::RealTime => realtime_now,
+                };
+                let value_ns = if deadline.is_zero() {
+                    0
+                } else {
+                    // XXX: Preserve the original phase and overruns of a past absolute deadline.
+                    saturating_nanos(deadline.saturating_sub(guest_now)).max(1)
+                };
+                TimerSpec {
+                    value_ns,
+                    interval_ns,
+                }
+            }
+        };
+        let now = self.clock.now();
+        let previous = self.current(now);
+        self.interval = Duration::from_nanos(spec.interval_ns);
+        self.deadline =
+            (spec.value_ns != 0).then(|| now.saturating_add(Duration::from_nanos(spec.value_ns)));
+        self.alarm.set(self.deadline);
+        previous
+    }
+
+    /// Consumes the timer's pending expirations.
+    pub(crate) fn read(&mut self) -> Result<u64> {
+        let now = self.clock.now();
+        let expirations = self.expirations(now);
+        if expirations == 0 {
+            return Err(BrokerError::would_block(self.status.nonblocking()));
+        }
+        self.deadline = self.next_deadline(now);
+        self.alarm.set(self.deadline);
+        Ok(expirations)
+    }
+
+    /// Publishes this timer's later expirations through `registration`
+    /// until every clone of `registration` drops.
+    pub(crate) fn watch(&self, registration: &ReadinessRegistration) -> Result<()> {
+        self.watchers.watch(registration)
+    }
+
+    /// Returns the timer's access mode and status flags.
+    pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
+        self.status.get(FileAccessMode::ReadWrite)
+    }
+
+    /// Changes the status flags in `mask` to their values in `flags`.
+    pub(crate) fn set_status_flags(&mut self, mask: FileOpenFlags, flags: FileOpenFlags) {
+        self.status.set(mask, flags);
+    }
+
+    pub(crate) fn get(&self) -> TimerSpec {
+        self.current(self.clock.now())
+    }
+
+    fn current(&self, now: Duration) -> TimerSpec {
+        let value = self
+            .next_deadline(now)
+            .map_or(Duration::ZERO, |deadline| deadline.saturating_sub(now));
+        TimerSpec {
+            value_ns: saturating_nanos(value),
+            interval_ns: saturating_nanos(self.interval),
+        }
+    }
+
+    /// Returns the number of expirations that passed by `now`.
+    fn expirations(&self, now: Duration) -> u64 {
+        match self.deadline {
+            Some(deadline) if deadline <= now => {
+                if self.interval.is_zero() {
+                    1
+                } else {
+                    let periods =
+                        now.saturating_sub(deadline).as_nanos() / self.interval.as_nanos();
+                    u64::try_from(periods).map_or(u64::MAX, |periods| periods.saturating_add(1))
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Returns the first expiration after `now`, if any.
+    fn next_deadline(&self, now: Duration) -> Option<Duration> {
+        let deadline = self.deadline?;
+        if deadline > now {
+            return Some(deadline);
+        }
+        if self.interval.is_zero() {
+            return None;
+        }
+        let interval = self.interval.as_nanos();
+        let elapsed_in_period = now.saturating_sub(deadline).as_nanos() % interval;
+        let remaining = u64::try_from(interval - elapsed_in_period)
+            .expect("remainder of a u64-nanosecond interval fits in u64");
+        Some(now.saturating_add(Duration::from_nanos(remaining)))
+    }
+}
+
+fn saturating_nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use core::time::Duration;
+
+    use litebox_broker_protocol::ObjectHandle;
+    use litebox_broker_protocol::fs::FileOpenFlags;
+    use litebox_broker_protocol::readiness::ReadinessFlags;
+    use litebox_broker_protocol::timer::{TimerClock, TimerSetting, TimerSpec};
+
+    use crate::readiness::ReadinessSink;
+    use crate::readiness::tests::TestReadinessSink;
+    use crate::test_support::{ManualTimerProvider, TestBrokerBuilder};
+    use crate::{BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine};
+
+    fn spec(value_ns: u64, interval_ns: u64) -> TimerSpec {
+        TimerSpec {
+            value_ns,
+            interval_ns,
+        }
+    }
+
+    fn process(builder: TestBrokerBuilder) -> Arc<BrokerProcess> {
+        builder
+            .build()
+            .unwrap()
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap()
+    }
+
+    fn builder(rights: ObjectRights) -> TestBrokerBuilder {
+        TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
+    }
+
+    fn create(
+        process: &BrokerProcess,
+        sink: &Arc<TestReadinessSink>,
+        flags: FileOpenFlags,
+    ) -> crate::Result<ObjectHandle> {
+        super::create(
+            process,
+            &(sink.clone() as Arc<dyn ReadinessSink>),
+            flags,
+            TimerClock::Monotonic,
+        )
+    }
+
+    fn with_timer<T>(
+        process: &BrokerProcess,
+        handle: ObjectHandle,
+        f: impl FnOnce(&mut super::TimerObject) -> T,
+    ) -> T {
+        let (object, _) = process.object_reference(handle).unwrap();
+        let mut object = object.write();
+        let super::ObjectEntry::Timer(timer) = &mut *object else {
+            panic!("expected a timer");
+        };
+        f(timer)
+    }
+
+    #[test]
+    fn timer_expirations_are_derived_from_the_clock() {
+        let clock = Arc::new(ManualTimerProvider::default());
+        let process = process(builder(ObjectRights::all()).with_timer_provider(clock.clone()));
+        let sink = Arc::new(TestReadinessSink::default());
+        let handle = create(&process, &sink, FileOpenFlags::NONE).unwrap();
+        let republished = || sink.republished.lock().unwrap().clone();
+        let get = || with_timer(&process, handle, |timer| timer.get());
+        let read = || with_timer(&process, handle, super::TimerObject::read);
+        let set = |value| {
+            with_timer(&process, handle, |timer| {
+                timer.set(TimerSetting::Relative(value))
+            })
+        };
+
+        assert_eq!(get(), spec(0, 0));
+        assert_eq!(read(), Err(BrokerError::WouldBlock));
+
+        // One-shot: expires once, then stays disarmed.
+        assert_eq!(set(spec(100, 0)), spec(0, 0));
+        clock.advance(Duration::from_nanos(40));
+        assert_eq!(get(), spec(60, 0));
+        assert_eq!(
+            process.check_readiness(handle),
+            Ok(ReadinessFlags::default())
+        );
+        assert_eq!(republished(), []);
+        clock.advance(Duration::from_nanos(60));
+        assert_eq!(republished(), [(handle, ReadinessFlags::READ)]);
+        assert_eq!(process.check_readiness(handle), Ok(ReadinessFlags::READ));
+        assert_eq!(get(), spec(0, 0));
+        assert_eq!(read(), Ok(1));
+        assert_eq!(read(), Err(BrokerError::WouldBlock));
+        assert_eq!(
+            process.check_readiness(handle),
+            Ok(ReadinessFlags::default())
+        );
+        clock.advance(Duration::from_micros(1));
+        assert_eq!(republished().len(), 1);
+
+        // Periodic: overruns accumulate until read, and the phase is kept.
+        assert_eq!(set(spec(10, 30)), spec(0, 0));
+        clock.advance(Duration::from_nanos(75));
+        assert_eq!(republished().len(), 2);
+        assert_eq!(get(), spec(25, 30));
+        assert_eq!(read(), Ok(3));
+        assert_eq!(get(), spec(25, 30));
+        clock.advance(Duration::from_nanos(25));
+        assert_eq!(republished().len(), 3);
+        assert_eq!(get(), spec(30, 30));
+
+        // Re-arming discards unconsumed expirations and reports the old schedule.
+        assert_eq!(set(spec(50, 0)), spec(30, 30));
+        assert_eq!(read(), Err(BrokerError::WouldBlock));
+        assert_eq!(set(spec(0, 7)), spec(50, 0));
+        assert_eq!(get(), spec(0, 7));
+        clock.advance(Duration::from_micros(1));
+        assert_eq!(republished().len(), 3);
+
+        process.close_object_reference(handle).unwrap();
+        assert_eq!(*sink.retired.lock().unwrap(), [handle]);
+        assert_eq!(clock.alarm_count(), 0);
+    }
+
+    #[test]
+    fn timer_values_saturate_instead_of_overflowing() {
+        let clock = Arc::new(ManualTimerProvider::default());
+        let process = process(builder(ObjectRights::all()).with_timer_provider(clock.clone()));
+        let handle = create(
+            &process,
+            &Arc::new(TestReadinessSink::default()),
+            FileOpenFlags::NONE,
+        )
+        .unwrap();
+
+        with_timer(&process, handle, |timer| {
+            timer.set(spec(u64::MAX, u64::MAX).into());
+            assert_eq!(timer.get(), spec(u64::MAX, u64::MAX));
+
+            timer.set(spec(1, 1).into());
+            clock.advance(Duration::from_secs(u64::MAX / 2));
+            assert_eq!(timer.read(), Ok(u64::MAX));
+            assert_eq!(timer.get(), spec(1, 1));
+        });
+    }
+
+    #[test]
+    fn timer_creation_fails_without_a_provider() {
+        let process = process(builder(ObjectRights::all()));
+        let sink = Arc::new(TestReadinessSink::default());
+        assert_eq!(
+            create(&process, &sink, FileOpenFlags::NONE),
+            Err(BrokerError::UnsupportedOperation)
+        );
+        assert_eq!(sink.retired.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn timer_expirations_wake_every_process_holding_the_timer() {
+        let clock = Arc::new(ManualTimerProvider::default());
+        let broker = builder(ObjectRights::all())
+            .with_timer_provider(clock.clone())
+            .build()
+            .unwrap();
+        let source = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let target = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let source_sink = Arc::new(TestReadinessSink::default());
+        let target_sink = Arc::new(TestReadinessSink::default());
+        let handle = super::create(
+            &source,
+            &(source_sink.clone() as Arc<dyn ReadinessSink>),
+            FileOpenFlags::NONE,
+            TimerClock::RealTime,
+        )
+        .unwrap();
+        let duplicated = source
+            .duplicate_object_reference_to(handle, &target, ObjectRights::all())
+            .unwrap();
+        target
+            .register_readiness(&(target_sink.clone() as Arc<dyn ReadinessSink>))
+            .unwrap();
+
+        // The duplicated reference uses the original clock and arms the shared alarm.
+        with_timer(&target, duplicated, |timer| {
+            timer.set(TimerSetting::Absolute {
+                deadline: Duration::new(1, 10),
+                interval_ns: 0,
+                realtime_now: Duration::from_secs(1),
+                monotonic_now: Duration::ZERO,
+            })
+        });
+        assert_eq!(
+            with_timer(&source, handle, |timer| timer.get()),
+            spec(10, 0)
+        );
+        clock.advance(Duration::from_nanos(10));
+        assert_eq!(
+            *source_sink.republished.lock().unwrap(),
+            [(handle, ReadinessFlags::READ)]
+        );
+        assert_eq!(
+            *target_sink.republished.lock().unwrap(),
+            [(duplicated, ReadinessFlags::READ)]
+        );
+        assert_eq!(with_timer(&source, handle, super::TimerObject::read), Ok(1));
+        assert_eq!(
+            with_timer(&target, duplicated, super::TimerObject::read),
+            Err(BrokerError::WouldBlock)
+        );
+
+        // The alarm outlives the creating reference while another remains.
+        source.close_object_reference(handle).unwrap();
+        assert_eq!(*source_sink.retired.lock().unwrap(), [handle]);
+        assert_eq!(clock.alarm_count(), 1);
+        with_timer(&target, duplicated, |timer| timer.set(spec(5, 0).into()));
+        clock.advance(Duration::from_nanos(5));
+        assert_eq!(source_sink.republished.lock().unwrap().len(), 1);
+        assert_eq!(target_sink.republished.lock().unwrap().len(), 2);
+
+        target.close_object_reference(duplicated).unwrap();
+        assert_eq!(*target_sink.retired.lock().unwrap(), [duplicated]);
+        assert_eq!(clock.alarm_count(), 0);
+    }
+}

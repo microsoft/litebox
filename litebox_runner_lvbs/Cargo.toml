@@ -4,34 +4,40 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/microsoft/litebox"
-description = "A LiteBox runner for running LiteBox in Hyper-V VTL1 kernel space"
-
-[dependencies]
-litebox = { version = "0.1.0", path = "../litebox" }
-litebox_platform_lvbs = { version = "0.1.0", path = "../litebox_platform_lvbs", default-features = false }
-litebox_common_optee = { path = "../litebox_common_optee/", version = "0.1.0" }
-litebox_common_linux = { path = "../litebox_common_linux/", version = "0.1.0" }
-litebox_common_lvbs = { path = "../litebox_common_lvbs/", version = "0.1.0" }
-litebox_service_heki = { path = "../litebox_service_heki/", version = "0.1.0" }
-litebox_shim_optee = { path = "../litebox_shim_optee/", version = "0.1.0" }
-log = { version = "0.4", default-features = false }
-once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
-spin = { version = "0.10.0", default-features = false, features = ["spin_mutex"] }
+description = "LiteBox's stacked runners in Hyper-V VTL1 kernel space (LVBS)"
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
+arrayvec = { version = "0.7.6", default-features = false }
+litebox = { version = "0.1.0", path = "../litebox" }
+litebox_bootloader = { version = "0.1.0", path = "../litebox_bootloader", default-features = false, features = ["vtl1"] }
+litebox_broker_core = { version = "0.1.0", path = "../litebox_broker_core" }
+litebox_broker_protocol = { version = "0.1.0", path = "../litebox_broker_protocol" }
+litebox_broker_vm_kernel = { version = "0.1.0", path = "../litebox_broker_vm_kernel" }
+litebox_common_linux = { version = "0.1.0", path = "../litebox_common_linux" }
+litebox_common_lvbs = { version = "0.1.0", path = "../litebox_common_lvbs" }
+litebox_common_optee = { version = "0.1.0", path = "../litebox_common_optee" }
+litebox_common_vm_abi = { version = "0.1.0", path = "../litebox_common_vm_abi" }
+litebox_hal = { version = "0.1.0", path = "../litebox_hal" }
+litebox_optee_test_client = { version = "0.1.0", path = "../litebox_optee_test_client", optional = true }
+litebox_platform_vm_kernel = { version = "0.1.0", path = "../litebox_platform_vm_kernel" }
+litebox_service_optee = { version = "0.1.0", path = "../litebox_service_optee", features = ["idk"] }
+litebox_shim_vm_kernel = { version = "0.1.0", path = "../litebox_shim_vm_kernel", default-features = false, features = ["optee"] }
+litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+log = { version = "0.4", default-features = false }
+p384 = { version = "0.13.1", default-features = false, features = ["arithmetic", "pkcs8"], optional = true }
+spin = { version = "0.10.0", default-features = false, features = ["once", "spin_mutex"] }
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
-
-[build-dependencies]
-x509-cert = { version = "0.2.5", default-features = false }
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [features]
-devbox = ["litebox_platform_lvbs/devbox"]
-preemption_test_quantum = ["litebox_platform_lvbs/preemption_test_quantum"]
-vault-slots-8 = ["litebox_platform_lvbs/vault-slots-8"]
-vault-slots-16 = ["litebox_platform_lvbs/vault-slots-16"]
-vault-slots-32 = ["litebox_platform_lvbs/vault-slots-32"]
-idks-production = ["litebox_shim_optee/idks-production"]
-allow-unsigned-dynamic-ta = ["litebox_shim_optee/allow-unsigned-dynamic-ta"]
+# Of the embedded ring-3 OP-TEE runner (see `build.rs`), which the `lvbs-*`
+# cargo aliases (see `.cargo/config.toml`) select as the legacy runner's do:
+# also accept raw ELF TAs, unsigned (for tests); production IDKS endorsements.
+allow-unsigned-dynamic-ta = []
+idks-production = []
+# A QEMU test build, never for production: no VSM, and a stand-in for VTL0
+# in VTL1 (see `src/qemu_test.rs`), with unsigned TAs.
+qemu-test = ["allow-unsigned-dynamic-ta", "dep:litebox_optee_test_client", "dep:p384"]
 
 [lints]
 workspace = true

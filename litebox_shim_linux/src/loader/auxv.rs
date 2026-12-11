@@ -62,12 +62,16 @@ pub enum AuxKey {
     AT_SYSINFO = 32,
     /// the start address of the page containing the VDSO
     AT_SYSINFO_EHDR = 33,
+
+    /* 34...50 not used */
+    /// minimal stack size for signal delivery
+    AT_MINSIGSTKSZ = 51,
 }
 
 pub type AuxVec = alloc::collections::btree_map::BTreeMap<AuxKey, usize>;
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    /// Initialize the auxiliary vector with user information and VDSO address.
+    /// Initialize the auxiliary vector entries that do not depend on the loaded program.
     pub fn init_auxv(&self) -> AuxVec {
         let mut aux = AuxVec::new();
 
@@ -76,10 +80,66 @@ impl<Platform: ShimPlatform> Task<Platform> {
         aux.insert(AuxKey::AT_EUID, user_info.euid as usize);
         aux.insert(AuxKey::AT_GID, user_info.gid as usize);
         aux.insert(AuxKey::AT_EGID, user_info.egid as usize);
+        // LiteBox never raises privileges at exec, so as on Linux, secure mode is set exactly when
+        // the effective and real IDs differ.
+        aux.insert(
+            AuxKey::AT_SECURE,
+            usize::from(user_info.uid != user_info.euid || user_info.gid != user_info.egid),
+        );
+        // Linux always provides AT_CLKTCK and AT_FLAGS.
+        aux.insert(AuxKey::AT_CLKTCK, litebox_common_linux::USER_HZ as usize);
+        aux.insert(AuxKey::AT_FLAGS, 0);
 
         if let Some(vdso_base) = self.global.platform.get_vdso_address() {
             aux.insert(AuxKey::AT_SYSINFO_EHDR, vdso_base);
         }
+
+        // Linux always provides it. On x86-64, the XSAVE state in signal frames makes their size
+        // host-dependent.
+        aux.insert(
+            AuxKey::AT_MINSIGSTKSZ,
+            crate::syscalls::signal::max_signal_frame_size(),
+        );
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use litebox::arch::aarch64::CpuFeatures;
+            use litebox::utils::TruncateExt as _;
+
+            // Excluded: SME needs ZA signal-frame records and PR_SME_* prctls; BTI and MTE need
+            // PROT_BTI/PROT_MTE and tagged-address prctls.
+            //
+            // PAUTH caveat: PR_PAC_* prctls fail with EINVAL, as on Linux without pointer
+            // authentication. Key resets and sets must never reach the host: the guest and
+            // LiteBox share one set of PAC keys.
+            let mut supported = CpuFeatures::BASE_STATE_ONLY
+                | CpuFeatures::SVE_STATE_ONLY
+                | CpuFeatures::DIT
+                | CpuFeatures::SSBS
+                | CpuFeatures::PAUTH
+                | CpuFeatures::PAUTH_GENERIC;
+            // Copy-based fork requires runners to disable the PAC address keys, and its child
+            // gets a different generic key.
+            if crate::syscalls::process::COPY_BASED_FORK {
+                supported.remove(CpuFeatures::PAUTH | CpuFeatures::PAUTH_GENERIC);
+            }
+            let hwcaps = litebox_common_linux::hwcap::LinuxHwcaps::from_cpu_features(
+                self.global.platform.get_guest_cpu_features() & supported,
+            );
+            // Linux always provides both, even when zero.
+            aux.insert(AuxKey::AT_HWCAP, hwcaps.hwcap.trunc());
+            aux.insert(AuxKey::AT_HWCAP2, hwcaps.hwcap2.trunc());
+        }
+
+        // One bit per single-letter extension of RV64GC, which LiteBox itself requires. V stays
+        // hidden: LiteBox saves only the F and D registers across context switches and signals.
+        #[cfg(target_arch = "riscv64")]
+        aux.insert(
+            AuxKey::AT_HWCAP,
+            b"imafdc"
+                .iter()
+                .fold(0, |hwcap, letter| hwcap | 1 << (letter - b'a')),
+        );
 
         aux
     }

@@ -5,26 +5,33 @@
 //! backed by a memory [backend](PageManagementProvider). It provides functionality to create, remove, resize,
 //! move, and protect memory mappings within a process's virtual address space.
 
+use core::num::NonZeroU64;
 use core::ops::Range;
 
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use rangemap::RangeMap;
 use thiserror::Error;
 
+use litebox::fs::SharedFileObject;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize, PageRange};
 use litebox::platform::PageManagementProvider;
 use litebox::platform::RawConstPointer;
 use litebox::platform::RawMutPointer;
+use litebox::platform::SharedObjectProvider;
 use litebox::platform::page_mgmt::AllocationDirection;
 use litebox::platform::page_mgmt::AllocationError;
-use litebox::platform::page_mgmt::CowAllocationError;
+use litebox::platform::page_mgmt::AllocationOptions;
 use litebox::platform::page_mgmt::FixedAddressBehavior;
+use litebox::platform::page_mgmt::HintPlacementBehavior;
 use litebox::platform::page_mgmt::MemoryRegionPermissions;
 use litebox::platform::page_mgmt::RemapError;
+use litebox::platform::page_mgmt::SharedObjectOf;
 use litebox::platform::{
     common_providers::reservations::{NoTrackedReservations, TrackedReservations},
     page_mgmt::{DeallocationError, PageReservation, PermissionUpdateError, ReservationStore},
 };
+use litebox_broker_protocol::segment::SegmentId;
+use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 
 use crate::PAGE_SIZE;
 
@@ -53,6 +60,10 @@ bitflags::bitflags! {
 
         /// The area can grow downward upon page fault.
         const VM_GROWSDOWN = 1 << 8;
+        /// The area may hold data even while it has no access: it is file-backed or had access
+        /// at some point. Inaccessible areas without it, such as reservations and guard pages,
+        /// hold only zeros.
+        const VM_HAS_CONTENTS = 1 << 9;
 
         const VM_ACCESS_FLAGS = Self::VM_READ.bits()
             | Self::VM_WRITE.bits()
@@ -82,16 +93,13 @@ impl From<CreatePagesFlags> for FixedAddressBehavior {
 }
 
 impl VmFlags {
-    /// Compute the default `VM_MAY*` and `VM_SHARED` flags for a mapping.
-    ///
-    /// Write permission (`VM_MAYWRITE`) is restricted only for shared **file-backed**
-    /// mappings, because writes cannot be propagated back to the underlying file.
-    pub(super) fn may_flags_for_mapping(shared: bool, file_backed: bool) -> Self {
-        let restrict_write = shared && file_backed;
-        let may = if restrict_write {
-            Self::VM_MAY_ACCESS_FLAGS & !Self::VM_MAYWRITE
-        } else {
+    /// Compute the default `VM_MAY*` and `VM_SHARED` flags for a mapping, which `mprotect` may
+    /// later make writable only if `may_write` is set.
+    fn may_flags_for_mapping(shared: bool, may_write: bool) -> Self {
+        let may = if may_write {
             Self::VM_MAY_ACCESS_FLAGS
+        } else {
+            Self::VM_MAY_ACCESS_FLAGS & !Self::VM_MAYWRITE
         };
         let shared_flag = if shared {
             Self::VM_SHARED
@@ -117,9 +125,6 @@ impl From<MemoryRegionPermissions> for VmFlags {
             VmFlags::VM_EXEC,
             value.contains(MemoryRegionPermissions::EXEC),
         );
-        if value.contains(MemoryRegionPermissions::SHARED) {
-            unimplemented!("SHARED permission is not supported yet");
-        }
         flags
     }
 }
@@ -139,15 +144,9 @@ impl From<VmFlags> for MemoryRegionPermissions {
             MemoryRegionPermissions::EXEC,
             value.contains(VmFlags::VM_EXEC),
         );
-        flags.set(
-            MemoryRegionPermissions::SHARED,
-            value.contains(VmFlags::VM_SHARED),
-        );
         flags
     }
 }
-
-pub const DEFAULT_RESERVED_SPACE_SIZE: usize = 0x100_0000; // 16 MiB
 
 bitflags::bitflags! {
     /// Options for page creation.
@@ -160,9 +159,6 @@ bitflags::bitflags! {
         const IS_STACK       = 1 << 1;
         /// Populate the pages immediately.
         const POPULATE_PAGES_IMMEDIATELY = 1 << 2;
-        /// Ensure there is more space (i.e., `DEFAULT_RESERVED_SPACE_SIZE`) after the
-        /// mapping so that user can grow the mapping later.
-        const ENSURE_SPACE_AFTER = 1 << 3;
         // This flag indicates that the mapping is backed by a file.
         const MAP_FILE = 1 << 4;
         /// When combined with [`Self::FIXED_ADDR`], fail with [`AllocationError::AddressInUse`]
@@ -182,27 +178,153 @@ pub struct VmArea {
     flags: VmFlags,
     /// Whether this area is backed by a file
     is_file_backed: bool,
+    /// Which memory the area maps.
+    sharing: Sharing,
+}
+
+/// The memory an area maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sharing {
+    /// The area's pages are its own.
+    None,
+    /// Shared anonymous memory that has no name yet. The number tells the pieces of one
+    /// `mmap` apart from those of any other, and is never reused within a [`Vmem`].
+    Unnamed(NonZeroU64),
+    /// Named shared memory: shared anonymous memory once named, or a file's host shared object.
+    Named(SharedMemoryView),
+}
+
+/// Where an area maps named shared memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharedMemoryView {
+    memory: SharedMemoryId,
+    /// The `shmat` this area maps, if any.
+    attachment: Option<SysvAttachmentId>,
+    /// Address that offset zero of the memory maps at, which stays the same as the area splits.
+    /// It wraps around for a mapping placed below its offset in the memory.
+    base: usize,
+}
+
+/// One `shmat` in an address space. Neither the segment ID nor its [`SharedMemoryId`], which
+/// every attachment of the segment shares, tells two attachments of the same segment apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SysvAttachmentId(NonZeroU64);
+
+impl SysvAttachmentId {
+    const MIN: Self = Self(NonZeroU64::MIN);
+    const MAX: Self = Self(NonZeroU64::MAX);
+}
+
+type SysvAttachmentKey = (usize, SysvAttachmentId);
+
+/// What a [`VmArea`]'s pages are to other mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AreaKind {
+    /// Pages of this mapping alone: anonymous memory, or a private file mapping.
+    Private,
+    /// Shared anonymous memory.
+    SharedAnonymous,
+    /// A shared file mapping of the file's host shared object, whose pages every mapper of the
+    /// file shares.
+    SharedObject,
+    /// A shared file mapping that is a read-only copy of a file that could not be shared.
+    SharedFileCopy,
 }
 
 impl VmArea {
     /// Get the [flags](`VmFlags`) of this memory area.
     #[inline]
-    pub fn flags(self) -> VmFlags {
+    pub fn flags(&self) -> VmFlags {
         self.flags
     }
 
     /// Check if this area is backed by a file.
     #[inline]
-    pub fn is_file_backed(self) -> bool {
+    pub fn is_file_backed(&self) -> bool {
         self.is_file_backed
     }
 
-    /// Create a new [`VmArea`] with the given flags.
+    /// Check if this area is shared anonymous memory.
     #[inline]
-    pub(super) fn new(flags: VmFlags, is_file_backed: bool) -> Self {
+    pub fn is_shared_anonymous(&self) -> bool {
+        self.flags.contains(VmFlags::VM_SHARED) && !self.is_file_backed
+    }
+
+    /// Returns what this area's pages are to other mappings.
+    #[inline]
+    pub(super) fn kind(&self) -> AreaKind {
+        match (
+            self.flags.contains(VmFlags::VM_SHARED),
+            self.is_file_backed,
+            self.sharing,
+        ) {
+            (false, _, _) => AreaKind::Private,
+            (true, false, _) => AreaKind::SharedAnonymous,
+            (true, true, Sharing::Named(_)) => AreaKind::SharedObject,
+            (true, true, _) => AreaKind::SharedFileCopy,
+        }
+    }
+
+    /// Returns whether this area's pages are shared with other mappings, so that replacing them
+    /// in place would change what those mappings see.
+    #[inline]
+    fn shares_pages(&self) -> bool {
+        matches!(
+            self.kind(),
+            AreaKind::SharedAnonymous | AreaKind::SharedObject
+        )
+    }
+
+    /// Returns the number of the shared anonymous mapping this area is a piece of, if that
+    /// mapping has no name yet.
+    #[inline]
+    pub(super) fn unnamed_shared_mapping(&self) -> Option<NonZeroU64> {
+        match self.sharing {
+            Sharing::Unnamed(mapping) => Some(mapping),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this area is shared anonymous memory that has no name yet.
+    #[inline]
+    pub(super) fn needs_shared_memory_id(&self) -> bool {
+        self.unnamed_shared_mapping().is_some()
+    }
+
+    /// Returns where this area maps named shared memory, if it does.
+    #[inline]
+    fn shared_memory(&self) -> Option<SharedMemoryView> {
+        match self.sharing {
+            Sharing::Named(view) => Some(view),
+            _ => None,
+        }
+    }
+
+    fn sysv_attachment(&self) -> Option<SysvAttachmentId> {
+        self.shared_memory()?.attachment
+    }
+
+    /// Returns the key of the futex word at `address` in this area, if the area maps named
+    /// shared memory.
+    pub(super) fn shared_futex_key(&self, address: usize) -> Option<SharedFutexKey> {
+        let view = self.shared_memory()?;
+        Some(SharedFutexKey {
+            memory: view.memory,
+            offset: u64::try_from(address.wrapping_sub(view.base)).ok()?,
+        })
+    }
+
+    /// Create a new [`VmArea`] with the given flags, adding [`VmFlags::VM_HAS_CONTENTS`] if the
+    /// area is file-backed or has any access.
+    #[inline]
+    pub(super) fn new(mut flags: VmFlags, is_file_backed: bool) -> Self {
+        if is_file_backed || flags.intersects(VmFlags::VM_ACCESS_FLAGS) {
+            flags |= VmFlags::VM_HAS_CONTENTS;
+        }
         Self {
             flags,
             is_file_backed,
+            sharing: Sharing::None,
         }
     }
 }
@@ -215,16 +337,39 @@ pub(super) struct FindAreaRequest<const ALIGN: usize> {
     pub(super) address_range: Range<usize>,
 }
 
+/// A file's host shared object to map, from a byte offset, as a shared file mapping.
+pub struct SharedObjectMapping<Object> {
+    /// The file's shared object, as returned by [`litebox::LiteBox::fd_shared_object`].
+    pub file: SharedFileObject<Object>,
+    /// Byte offset in the object of the mapping's first page.
+    pub offset: usize,
+}
+
 /// Parameters for creating a Linux Vmem mapping.
 pub struct MmapRequest {
     /// Requested address range.
     pub range: Range<usize>,
     /// Properties of the new virtual memory area.
     pub vma: VmArea,
-    /// Whether pages should be populated immediately.
-    pub populate_pages_immediately: bool,
+    /// Page allocation options.
+    pub options: AllocationOptions,
     /// Required fixed-address behavior.
     pub behavior: FixedAddressBehavior,
+}
+
+/// Returns the options to create `vma`'s pages with.
+fn mapping_options(vma: VmArea, populate_pages_immediately: bool) -> AllocationOptions {
+    let mut options = AllocationOptions::empty();
+    options.set(
+        AllocationOptions::GROWS_DOWN,
+        vma.flags.contains(VmFlags::VM_GROWSDOWN),
+    );
+    options.set(AllocationOptions::POPULATE, populate_pages_immediately);
+    // Of shared areas, only anonymous ones need shared pages from the platform. A shared file
+    // mapping shares its file's host object (see `Vmem::create_shared_object_mapping`), or, where
+    // the file cannot be shared, is a read-only copy that never changes, so private pages suffice.
+    options.set(AllocationOptions::SHARED, vma.is_shared_anonymous());
+    options
 }
 
 fn insert_mapped_vma<Platform: PageManagementProvider<ALIGN>, const ALIGN: usize>(
@@ -239,16 +384,41 @@ fn insert_mapped_vma<Platform: PageManagementProvider<ALIGN>, const ALIGN: usize
     vmas.insert(start..end, vma);
 }
 
+/// Reports a platform's refusal to place a mapping at an address that vmem saw free as the
+/// address being used by the platform.
+fn address_in_use_as_platform_collision(error: AllocationError) -> AllocationError {
+    match error {
+        AllocationError::AddressInUse => AllocationError::AddressInUseByPlatform,
+        other => other,
+    }
+}
+
 /// Linux Vmem operations supported by a reservation store.
 pub trait LinuxReservationStore<Platform, const ALIGN: usize>:
     ReservationStore + Send + Sync
 where
     Platform: PageManagementProvider<ALIGN, Reservations = Self>,
 {
+    /// Release all owned reservations and mappings.
+    ///
+    /// On failure, extents not yet attempted remain available for retry. Tracked stores also
+    /// remove mappings for reservations consumed by a failed release.
+    ///
+    /// # Safety
+    ///
+    /// The caller must exclude all users of this address space.
+    unsafe fn release_all(
+        &mut self,
+        vmas: &mut RangeMap<usize, VmArea>,
+        platform: &Platform,
+    ) -> Result<(), DeallocationError>;
+
     /// Create a platform mapping, update reservation ownership, and insert its VMA.
     ///
     /// # Safety
     ///
+    /// Unless `request.behavior` is [`FixedAddressBehavior::Replace`], the requested range must
+    /// not overlap any existing VMA.
     /// When `request.behavior` is [`FixedAddressBehavior::Replace`], the caller must ensure that
     /// any replaced mappings are not in active use.
     unsafe fn mmap(
@@ -259,6 +429,9 @@ where
     ) -> Result<Platform::RawMutPointer<u8>, AllocationError>;
 
     /// Release a range's platform backing, update reservation ownership, and remove its VMAs.
+    ///
+    /// A failed release that consumes a reservation also removes its VMAs; unattempted
+    /// reservations and their VMAs remain tracked.
     ///
     /// # Safety
     ///
@@ -284,6 +457,24 @@ where
         permissions: MemoryRegionPermissions,
     ) -> Result<Platform::RawMutPointer<u8>, RemapError>;
 
+    /// Map a host shared object at exactly `range`, update reservation ownership, and
+    /// insert its VMA.
+    ///
+    /// # Safety
+    ///
+    /// `range` must not overlap any VMA.
+    unsafe fn map_shared_object(
+        &mut self,
+        platform: &Platform,
+        vmas: &mut RangeMap<usize, VmArea>,
+        range: Range<usize>,
+        vma: VmArea,
+        object: &SharedObjectOf<Platform, ALIGN>,
+        offset: u64,
+    ) -> Result<(), AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>;
+
     /// Update permissions using this store's reservation ownership.
     ///
     /// # Safety
@@ -296,7 +487,7 @@ where
         permissions: MemoryRegionPermissions,
     ) -> Result<(), PermissionUpdateError> {
         // SAFETY: The caller guarantees complete mapping coverage and access exclusion. Tracked
-        // stores yield covering handles; reservation-free stores yield an empty iterator.
+        // stores yield covering handles; handle-free stores yield an empty iterator.
         unsafe {
             platform.protect_pages(
                 || self.overlapping(range.clone()),
@@ -313,6 +504,27 @@ where
     Platform: PageManagementProvider<ALIGN, Reservations = Self>,
     Reservation: PageReservation + Send + Sync,
 {
+    unsafe fn release_all(
+        &mut self,
+        vmas: &mut RangeMap<usize, VmArea>,
+        platform: &Platform,
+    ) -> Result<(), DeallocationError> {
+        // Collect contiguous extents from the VMAs to release them with fewer platform calls.
+        let mut extents: Vec<Range<usize>> = Vec::new();
+        for (range, _) in vmas.iter() {
+            match extents.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => extents.push(range.clone()),
+            }
+        }
+        for extent in extents {
+            // SAFETY: The caller relinquishes this provider-owned range without remaining users.
+            unsafe { platform.release_pages(extent.clone()) }?;
+            vmas.remove(extent);
+        }
+        Ok(())
+    }
+
     unsafe fn mmap(
         &mut self,
         platform: &Platform,
@@ -322,20 +534,18 @@ where
         let MmapRequest {
             range,
             vma,
-            populate_pages_immediately,
+            options,
             behavior,
         } = request;
         let length = range.len();
-        let permissions = (vma.flags & VmFlags::VM_ACCESS_FLAGS).into();
-        let can_grow_down = vma.flags.contains(VmFlags::VM_GROWSDOWN);
-        // SAFETY: The caller authorizes replacement and this reservation-free store owns mapping ranges.
+        let permissions = MemoryRegionPermissions::from(vma.flags);
+        // SAFETY: The caller authorizes replacement and this handle-free store owns mapping ranges.
         let reservation = unsafe {
             platform.reserve_and_commit_pages(
                 core::iter::empty,
                 range,
                 permissions,
-                can_grow_down,
-                populate_pages_immediately,
+                options,
                 behavior,
             )
         }?;
@@ -371,6 +581,31 @@ where
             reservation.range().start,
         ))
     }
+
+    unsafe fn map_shared_object(
+        &mut self,
+        platform: &Platform,
+        vmas: &mut RangeMap<usize, VmArea>,
+        range: Range<usize>,
+        vma: VmArea,
+        object: &SharedObjectOf<Platform, ALIGN>,
+        offset: u64,
+    ) -> Result<(), AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+    {
+        // The provider refuses to replace any platform mapping, and the caller guarantees that
+        // the new mapping overlaps no VMA.
+        let reservation = platform.map_shared_object(
+            range.clone(),
+            object,
+            offset,
+            MemoryRegionPermissions::from(vma.flags),
+        )?;
+        debug_assert_eq!(reservation.range(), range);
+        insert_mapped_vma::<Platform, ALIGN>(vmas, range.start, range.len(), vma);
+        Ok(())
+    }
 }
 
 impl<Platform, Reservation, const ALIGN: usize> LinuxReservationStore<Platform, ALIGN>
@@ -379,6 +614,21 @@ where
     Platform: PageManagementProvider<ALIGN, Reservations = Self>,
     Reservation: PageReservation + Send + Sync,
 {
+    unsafe fn release_all(
+        &mut self,
+        vmas: &mut RangeMap<usize, VmArea>,
+        platform: &Platform,
+    ) -> Result<(), DeallocationError> {
+        while let Some(reservation) = self.pop_first() {
+            let extent = reservation.range();
+            // Release consumes reservation ownership even on failure.
+            vmas.remove(extent);
+            // SAFETY: The caller relinquishes this reservation without remaining users.
+            unsafe { platform.release_pages(reservation) }?;
+        }
+        Ok(())
+    }
+
     unsafe fn mmap(
         &mut self,
         platform: &Platform,
@@ -388,11 +638,25 @@ where
         let MmapRequest {
             mut range,
             vma,
-            populate_pages_immediately,
-            behavior,
+            options,
+            mut behavior,
         } = request;
-        let permissions = (vma.flags & VmFlags::VM_ACCESS_FLAGS).into();
-        let can_grow_down = vma.flags.contains(VmFlags::VM_GROWSDOWN);
+        let permissions = MemoryRegionPermissions::from(vma.flags);
+        let can_grow_down = options.contains(AllocationOptions::GROWS_DOWN);
+
+        // Replacement normally recommits pages in place, which cannot turn private pages into
+        // shared ones or shared pages into private ones, and would zero shared pages that other
+        // mappings still see. Detach such replaced pages first instead.
+        if behavior == FixedAddressBehavior::Replace
+            && (vma.shares_pages()
+                || vmas
+                    .overlapping(range.clone())
+                    .any(|(_, replaced)| replaced.shares_pages()))
+        {
+            // SAFETY: Replacement covers only mapped pages, and the caller excludes their users.
+            unsafe { detach_replaced(self, platform, vmas, range.clone()) };
+            behavior = FixedAddressBehavior::NoReplace;
+        }
 
         if range.start.is_multiple_of(Platform::RESERVATION_ALIGNMENT)
             && range.end.is_multiple_of(Platform::RESERVATION_ALIGNMENT)
@@ -405,8 +669,7 @@ where
                     core::iter::empty,
                     range.clone(),
                     permissions,
-                    can_grow_down,
-                    populate_pages_immediately,
+                    options,
                     behavior,
                 )
             } {
@@ -423,12 +686,14 @@ where
         }
 
         // SAFETY: NoReplace limits acquisition to unowned gaps in the requested range.
-        let acquired = match self.reserve_gaps(
-            platform,
-            range.clone(),
-            can_grow_down,
-            FixedAddressBehavior::NoReplace,
-        ) {
+        let acquired = match unsafe {
+            self.reserve_gaps(
+                platform,
+                range.clone(),
+                can_grow_down,
+                FixedAddressBehavior::NoReplace,
+            )
+        } {
             Ok(acquired) => acquired,
             Err(
                 AllocationError::AddressInUse
@@ -436,8 +701,9 @@ where
                 | AllocationError::AddressPartiallyInUse,
             ) if matches!(behavior, FixedAddressBehavior::Hint(_)) => {
                 // SAFETY: A zero-address hint requests a fresh extent and cannot replace memory.
-                let reservation =
-                    Self::reserve_gap(platform, 0..range.len(), can_grow_down, behavior)?;
+                let reservation = unsafe {
+                    Self::reserve_gap(platform, 0..range.len(), can_grow_down, behavior)
+                }?;
                 let base = reservation.range().start;
                 assert!(self.insert(base, reservation).is_none());
                 range = base..base + range.len();
@@ -446,13 +712,14 @@ where
             Err(error) => return Err(error),
         };
 
-        // SAFETY: The tracked reservations now completely cover the requested range.
+        // SAFETY: Reservations cover the range; new mappings target VMA gaps, and replacement
+        // is limited to private backing.
         match unsafe {
             platform.commit_pages(
                 || self.overlapping(range.clone()),
                 range.clone(),
                 permissions,
-                populate_pages_immediately,
+                options,
             )
         } {
             Ok(pointer) => {
@@ -512,14 +779,8 @@ where
                     };
                 }
                 // Lastly release any newly acquired reservations.
-                for base in acquired {
-                    let reservation = self
-                        .take_overlapping(base..base + 1)
-                        .pop()
-                        .expect("new reservation must remain tracked");
-                    // SAFETY: The failed mapping never published this newly acquired reservation.
-                    let _ = unsafe { platform.release_pages(reservation) };
-                }
+                // SAFETY: The failed mapping never published these reservations.
+                unsafe { release_acquired(self, platform, acquired) };
                 Err(error)
             }
         }
@@ -531,25 +792,40 @@ where
         vmas: &mut RangeMap<usize, VmArea>,
         range: Range<usize>,
     ) -> Result<(), DeallocationError> {
-        vmas.remove(range.clone());
-        let reservations = self.take_overlapping(range.clone());
-        let last = reservations.len().saturating_sub(1);
-        for (index, reservation) in reservations.into_iter().enumerate() {
-            if index == 0 || index == last {
-                let extent = reservation.range();
-                if vmas.overlaps(&extent) {
-                    let segment = extent.start.max(range.start)..extent.end.min(range.end);
-                    // SAFETY: The removed segment has no users and remains inside this reservation.
-                    unsafe { platform.decommit_pages(|| core::iter::once(&reservation), segment) }
-                        .expect("failed to decommit unmapped reservation backing");
-                    assert!(self.insert(extent.start, reservation).is_none());
-                    continue;
+        let alignment = Platform::RESERVATION_ALIGNMENT;
+        let mut reservations = self.take_overlapping(range.clone()).into_iter();
+        while let Some(reservation) = reservations.next() {
+            let extent = reservation.range();
+            // Only release the reservation if it is fully aligned and has no overlapping mappings outside the range.
+            let retained = !extent.start.is_multiple_of(alignment)
+                || !extent.end.is_multiple_of(alignment)
+                || vmas.overlapping(extent.clone()).any(|(mapped, _)| {
+                    mapped.start.max(extent.start) < range.start
+                        || mapped.end.min(extent.end) > range.end
+                });
+            if retained {
+                let segment = extent.start.max(range.start)..extent.end.min(range.end);
+                // SAFETY: The removed segment has no users and remains inside this reservation.
+                unsafe {
+                    platform.decommit_pages(|| core::iter::once(&reservation), segment.clone())
                 }
+                .expect("failed to decommit unmapped reservation backing");
+                vmas.remove(segment);
+                assert!(self.insert(extent.start, reservation).is_none());
+                continue;
             }
-            // SAFETY: No VMA uses this reservation after removing the requested range.
-            unsafe { platform.release_pages(reservation) }
-                .expect("failed to release unmapped reservation");
+
+            // Release consumes reservation ownership even on failure.
+            vmas.remove(extent);
+            // SAFETY: This reservation has no surviving users or mappings outside the removed range.
+            if let Err(error) = unsafe { platform.release_pages(reservation) } {
+                for pending in reservations {
+                    assert!(self.insert(pending.range().start, pending).is_none());
+                }
+                return Err(error);
+            }
         }
+        vmas.remove(range);
         Ok(())
     }
 
@@ -561,6 +837,91 @@ where
         _permissions: MemoryRegionPermissions,
     ) -> Result<Platform::RawMutPointer<u8>, RemapError> {
         Err(RemapError::UnsupportedByPlatform)
+    }
+
+    unsafe fn map_shared_object(
+        &mut self,
+        platform: &Platform,
+        vmas: &mut RangeMap<usize, VmArea>,
+        range: Range<usize>,
+        vma: VmArea,
+        object: &SharedObjectOf<Platform, ALIGN>,
+        offset: u64,
+    ) -> Result<(), AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+    {
+        // SAFETY: NoReplace limits acquisition to unowned gaps in the requested range.
+        let acquired = unsafe {
+            self.reserve_gaps(
+                platform,
+                range.clone(),
+                false,
+                FixedAddressBehavior::NoReplace,
+            )
+        }?;
+        // SAFETY: Tracked reservations now cover the range, whose pages are unbacked: the caller
+        // guarantees that no VMA overlaps it, so they were either just reserved or unmapped gaps
+        // of existing reservations.
+        if let Err(error) = unsafe {
+            platform.commit_shared_object(
+                range.clone(),
+                object,
+                offset,
+                MemoryRegionPermissions::from(vma.flags),
+            )
+        } {
+            // SAFETY: The failed mapping never published these reservations.
+            unsafe { release_acquired(self, platform, acquired) };
+            return Err(error);
+        }
+        insert_mapped_vma::<Platform, ALIGN>(vmas, range.start, range.len(), vma);
+        Ok(())
+    }
+}
+
+/// Detaches the replaced pages of `range` from their backing and removes their VMAs, as Linux
+/// unmaps replaced pages before mapping new ones.
+///
+/// # Safety
+///
+/// Every page of `range` must be mapped, and the caller must exclude their users.
+unsafe fn detach_replaced<Platform, Reservation, const ALIGN: usize>(
+    store: &TrackedReservations<Reservation>,
+    platform: &Platform,
+    vmas: &mut RangeMap<usize, VmArea>,
+    range: Range<usize>,
+) where
+    Platform: PageManagementProvider<ALIGN, Reservations = TrackedReservations<Reservation>>,
+    Reservation: PageReservation + Send + Sync,
+{
+    // SAFETY: Mapped pages are reserved, and the caller excludes their users.
+    unsafe { platform.decommit_pages(|| store.overlapping(range.clone()), range.clone()) }
+        .expect("failed to detach replaced pages");
+    vmas.remove(range);
+}
+
+/// Releases the reservations at `acquired` that a failed mapping acquired.
+///
+/// # Safety
+///
+/// The failed mapping must never have published these reservations.
+unsafe fn release_acquired<Platform, Reservation, const ALIGN: usize>(
+    store: &mut TrackedReservations<Reservation>,
+    platform: &Platform,
+    acquired: Vec<usize>,
+) where
+    Platform: PageManagementProvider<ALIGN, Reservations = TrackedReservations<Reservation>>,
+    Reservation: PageReservation + Send + Sync,
+{
+    for base in acquired {
+        let reservation = store
+            .take_overlapping(base..base + 1)
+            .pop()
+            .expect("new reservation must remain tracked");
+        // SAFETY: The caller guarantees nothing published this reservation. A failure to
+        // release it only leaks address space, and the mapping's own error is what matters.
+        let _ = unsafe { platform.release_pages(reservation) };
     }
 }
 
@@ -575,6 +936,18 @@ pub(super) struct Vmem<Platform: PageManagementProvider<ALIGN> + 'static, const 
     vmas: RangeMap<usize, VmArea>,
     /// Reservations selected and owned by the platform.
     reservations: Platform::Reservations,
+    /// The number of shared anonymous mappings created, which numbers each of their areas.
+    shared_anonymous_mappings: u64,
+    /// The last ID issued to a SysV attachment.
+    sysv_attachment_ids: u64,
+    /// The attachments the broker counts for this address space.
+    sysv_attachments: BTreeMap<SysvAttachmentKey, SysvAttachment>,
+}
+
+struct SysvAttachment {
+    segment: SegmentId,
+    /// The end of the attachment as mapped, which bounds the areas left of it.
+    end: usize,
 }
 
 impl<Platform, const ALIGN: usize> Vmem<Platform, ALIGN>
@@ -591,6 +964,9 @@ where
             platform,
             vmas: RangeMap::new(),
             reservations: Platform::Reservations::default(),
+            shared_anonymous_mappings: 0,
+            sysv_attachment_ids: 0,
+            sysv_attachments: BTreeMap::new(),
         }
     }
 
@@ -598,6 +974,162 @@ where
     /// ordered by key range.
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Range<usize>, &VmArea)> {
         self.vmas.iter()
+    }
+
+    pub(super) fn has_sysv_attachments(&self) -> bool {
+        !self.sysv_attachments.is_empty()
+    }
+
+    fn next_sysv_attachment_id(&mut self) -> SysvAttachmentId {
+        self.sysv_attachment_ids = self
+            .sysv_attachment_ids
+            .checked_add(1)
+            .expect("exhausted SysV attachment IDs");
+        SysvAttachmentId(NonZeroU64::new(self.sysv_attachment_ids).unwrap())
+    }
+
+    /// Returns the areas that map the attachment at `key`, which ends at `end`: what `shmdt`
+    /// removes.
+    fn sysv_areas(
+        &self,
+        (base, id): SysvAttachmentKey,
+        end: usize,
+    ) -> impl Iterator<Item = &Range<usize>> {
+        (self.vmas.overlapping(base..end))
+            .filter(move |(_, vma)| vma.sysv_attachment() == Some(id))
+            .map(|(range, _)| range)
+    }
+
+    /// Ends every SysV attachment, returning their segments, one per attachment.
+    pub(super) fn take_sysv_attachments(&mut self) -> Vec<SegmentId> {
+        let attachments = core::mem::take(&mut self.sysv_attachments);
+        attachments.into_values().map(|a| a.segment).collect()
+    }
+
+    /// Ends the SysV attachments overlapping `range` that have no areas left, returning their
+    /// segments, one per attachment.
+    pub(super) fn end_vacated_sysv(&mut self, range: Range<usize>) -> Vec<SegmentId> {
+        // An attachment's areas stay within its mapped range.
+        let keys: Vec<SysvAttachmentKey> = (self.sysv_attachments)
+            .range(..(range.end, SysvAttachmentId::MIN))
+            .filter(|(_, a)| a.end > range.start)
+            .map(|(&key, _)| key)
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.end_sysv_if_vacated(key))
+            .collect()
+    }
+
+    /// Ends the SysV attachment at `key` if it has no areas left, returning its segment.
+    fn end_sysv_if_vacated(&mut self, key: SysvAttachmentKey) -> Option<SegmentId> {
+        let end = self.sysv_attachments.get(&key)?.end;
+        if self.sysv_areas(key, end).next().is_some() {
+            return None;
+        }
+        self.sysv_attachments.remove(&key).map(|a| a.segment)
+    }
+
+    /// Removes the surviving areas of the newest attachment placed at `base` that has any,
+    /// never replacement pages, and ends it unless an area remains.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure no surviving fragment of the selected attachment is in use.
+    pub(super) unsafe fn detach_sysv(
+        &mut self,
+        base: usize,
+    ) -> (Result<(), crate::errno::Errno>, Vec<SegmentId>)
+    where
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let at_base: Vec<SysvAttachmentKey> = (self.sysv_attachments)
+            .range((base, SysvAttachmentId::MIN)..=(base, SysvAttachmentId::MAX))
+            .map(|(&key, _)| key)
+            .collect();
+        let mut ended = Vec::new();
+        // Like Linux's, this detaches the newest attachment whose areas remain at `base`.
+        for key in at_base.into_iter().rev() {
+            if let Some(segment) = self.end_sysv_if_vacated(key) {
+                ended.push(segment);
+                continue;
+            }
+            let end = self.sysv_attachments[&key].end;
+            let pieces: Vec<_> = self
+                .sysv_areas(key, end)
+                .map(|range| PageRange::new(range.start, range.end).unwrap())
+                .collect();
+            // Like Linux, detach as many pieces as possible rather than stopping at a failure.
+            let mut result = Ok(());
+            for piece in pieces {
+                // SAFETY: The caller excludes host users of every selected fragment.
+                if let Err(error) = unsafe { self.remove_mapping(piece) }
+                    && result.is_ok()
+                {
+                    result = Err(error.into());
+                }
+            }
+            ended.extend(self.end_sysv_if_vacated(key));
+            return (result, ended);
+        }
+        (Err(crate::errno::Errno::EINVAL), ended)
+    }
+
+    /// Maps `mapping` as one new SysV attachment of `segment`, which the broker already counts,
+    /// `length` bytes at `address` as `flags` request.
+    ///
+    /// # Safety
+    ///
+    /// For replacement, the caller must ensure overlapping mappings are not in use.
+    pub(super) unsafe fn attach_sysv(
+        &mut self,
+        address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        flags: CreatePagesFlags,
+        permissions: MemoryRegionPermissions,
+        mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
+        segment: SegmentId,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let id = self.next_sysv_attachment_id();
+        // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
+        let ptr = unsafe {
+            self.map_shared_object(address, length, flags, permissions, None, mapping, Some(id))
+        }?;
+        let start = ptr.as_usize();
+        let end = start + length.as_usize();
+        self.sysv_attachments
+            .insert((start, id), SysvAttachment { segment, end });
+        Ok(ptr)
+    }
+
+    /// Names every piece of the unnamed shared anonymous mapping numbered `mapping` as
+    /// `memory`, with offset zero at the start of its lowest piece.
+    pub(super) fn name_shared_mapping(&mut self, mapping: NonZeroU64, memory: SharedMemoryId) {
+        let pieces: Vec<(Range<usize>, VmArea)> = self
+            .vmas
+            .iter()
+            .filter(|(_, vma)| vma.unnamed_shared_mapping() == Some(mapping))
+            .map(|(range, vma)| (range.clone(), *vma))
+            .collect();
+        let Some(base) = pieces.first().map(|(range, _)| range.start) else {
+            return;
+        };
+        for (range, vma) in pieces {
+            self.vmas.insert(
+                range,
+                VmArea {
+                    sharing: Sharing::Named(SharedMemoryView {
+                        memory,
+                        base,
+                        attachment: None,
+                    }),
+                    ..vma
+                },
+            );
+        }
     }
 
     /// Gets an iterator over all the stored ranges that are
@@ -612,7 +1144,8 @@ where
     /// Remove a range from its virtual address space, if all or any of it was present.
     ///
     /// If the range to be removed _partially_ overlaps any ranges, then those ranges will
-    /// be contracted to no longer cover the removed range.
+    /// be contracted to no longer cover the removed range. An error can leave earlier extents
+    /// unmapped.
     ///
     /// # Safety
     ///
@@ -642,13 +1175,14 @@ where
     /// # Safety
     ///
     /// The caller must ensure that no mapped memory remains in use.
-    pub(super) unsafe fn release_all(&mut self) {
+    pub(super) unsafe fn release_all(&mut self) -> Result<(), DeallocationError>
+    where
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
         // SAFETY: The caller relinquishes every owned extent without remaining users.
-        unsafe {
-            self.reservations
-                .release_all::<Platform, ALIGN, _>(&self.vmas, self.platform);
-        };
+        unsafe { self.reservations.release_all(&mut self.vmas, self.platform) }?;
         self.vmas.clear();
+        Ok(())
     }
 
     /// Reset pages without removing its mapping (similar to Linux `madvise` with
@@ -659,10 +1193,7 @@ where
     ///
     /// The current implementation effectively re-inserts the mapping with the same
     /// `VmArea` properties, which will cause the pages to be unmapped and mapped again.
-    ///
-    /// # Panics
-    ///
-    /// File-backed mapping is not supported yet.
+    /// However, shared areas are skipped to keep their contents.
     ///
     /// # Safety
     ///
@@ -679,21 +1210,35 @@ where
         let range: Range<usize> = range.into();
         // Any unmapped regions in the original range will result in this function returning `DeallocationError::AlreadyUnallocated`
         // while still resetting all of the existing vmas in the range.
-        let unmapped_error = self.vmas.gaps(&range).next().is_some();
-        let overlapping_ranges: Vec<(Range<usize>, VmArea)> = self
+        let unmapped_error = self.has_gaps(&range);
+        let overlapping_ranges: Vec<_> = self
             .overlapping(range.clone())
             .map(|(r, vma)| (r.clone(), *vma))
             .collect();
         for (r, vma) in overlapping_ranges {
-            if vma.is_file_backed() {
-                if anonymous_only {
+            match vma.kind() {
+                // Like Linux shared memory, shared anonymous pages keep their contents: other
+                // processes may still see them, so there is nothing to discard.
+                AreaKind::SharedAnonymous => continue,
+                _ if vma.is_file_backed() && anonymous_only => {
                     return Err(VmemResetError::FileBacked);
                 }
-                unimplemented!("resetting file-backed mappings is not supported yet");
+                // Shared file pages are the file's contents, which discarding the mapping's
+                // pages must not change, as on Linux. A read-only copy of a file already holds
+                // them.
+                AreaKind::SharedObject | AreaKind::SharedFileCopy => continue,
+                AreaKind::Private if vma.is_file_backed() => {
+                    litebox_util_log::debug!(
+                        "resetting private file-backed mappings is unsupported"
+                    );
+                    return Err(VmemResetError::FileBacked);
+                }
+                AreaKind::Private => {}
             }
             let start = r.start.max(range.start);
             let end = r.end.min(range.end);
             let new_range = PageRange::new(start, end).unwrap();
+            // SAFETY: The caller relinquishes the contents of the affected range.
             unsafe { self.insert_mapping(new_range, vma, false, FixedAddressBehavior::Replace) }
                 .expect("failed to reset pages");
         }
@@ -728,59 +1273,61 @@ where
     where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        let (start, end) = (suggested_range.start(), suggested_range.end());
-        if start < Platform::TASK_ADDR_MIN {
-            return Err(AllocationError::BelowMinAddress);
-        }
-        if end > Platform::TASK_ADDR_MAX {
-            return Err(AllocationError::AboveMaxAddress);
-        }
-        let platform_fixed_address_behavior = match fixed_address_behavior {
-            FixedAddressBehavior::Hint(direction) => FixedAddressBehavior::Hint(direction),
-            FixedAddressBehavior::NoReplace => {
-                // Ensure there are no mappings managed by us.
-                if self.vmas.overlaps(&(start..end)) {
-                    return Err(AllocationError::AddressInUse);
-                }
-                FixedAddressBehavior::NoReplace
-            }
-            FixedAddressBehavior::Replace => {
-                if self.vmas.overlaps(&(start..end)) {
-                    if self.vmas.gaps(&(start..end)).next().is_some() {
-                        // The range is partially overlapping with existing
-                        // mappings. If we call into the platform with
-                        // `Replace`, then it may overwrite external mappings
-                        // that are not managed by us.
-                        //
-                        // FUTURE: support this case, either by splitting this
-                        // into multiple allocate calls or by separating VA
-                        // allocation from page backing.
-                        return Err(AllocationError::AddressPartiallyInUse);
-                    }
-                    FixedAddressBehavior::Replace
-                } else {
-                    // There are no mappings managed by us, so just treat this
-                    // as NoReplace.
-                    FixedAddressBehavior::NoReplace
-                }
-            }
-        };
+        let platform_fixed_address_behavior =
+            self.platform_placement(&suggested_range.into(), fixed_address_behavior)?;
         // SAFETY: The caller authorizes replacement, and the checks above preserve external gaps.
+        // Other requests target VMA gaps selected by the caller.
         unsafe {
             self.reservations.mmap(
                 self.platform,
                 &mut self.vmas,
                 MmapRequest {
                     range: suggested_range.into(),
+                    options: mapping_options(vma, populate_pages_immediately),
                     vma,
-                    populate_pages_immediately,
                     behavior: platform_fixed_address_behavior,
                 },
             )
         }
-        .map_err(|err| match err {
-            AllocationError::AddressInUse => AllocationError::AddressInUseByPlatform,
-            other => other,
+        .map_err(address_in_use_as_platform_collision)
+    }
+
+    /// Checks that `range` lies within the task's address space and returns how the platform
+    /// should place a mapping there for `behavior`.
+    fn platform_placement(
+        &self,
+        range: &Range<usize>,
+        behavior: FixedAddressBehavior,
+    ) -> Result<FixedAddressBehavior, AllocationError> {
+        if range.start < Platform::TASK_ADDR_MIN {
+            return Err(AllocationError::BelowMinAddress);
+        }
+        if range.end > Platform::TASK_ADDR_MAX {
+            return Err(AllocationError::AboveMaxAddress);
+        }
+        Ok(match behavior {
+            FixedAddressBehavior::Hint(direction) => FixedAddressBehavior::Hint(direction),
+            FixedAddressBehavior::NoReplace => {
+                // Ensure there are no mappings managed by us.
+                if self.vmas.overlaps(range) {
+                    return Err(AllocationError::AddressInUse);
+                }
+                FixedAddressBehavior::NoReplace
+            }
+            FixedAddressBehavior::Replace if self.vmas.overlaps(range) => {
+                if self.has_gaps(range) {
+                    // The range is partially overlapping with existing mappings. If we call into
+                    // the platform with `Replace`, then it may overwrite external mappings that
+                    // are not managed by us.
+                    //
+                    // FUTURE: support this case, either by splitting this into multiple allocate
+                    // calls or by separating VA allocation from page backing.
+                    return Err(AllocationError::AddressPartiallyInUse);
+                }
+                FixedAddressBehavior::Replace
+            }
+            // There are no mappings managed by us, so just treat this as NoReplace.
+            FixedAddressBehavior::Replace => FixedAddressBehavior::NoReplace,
         })
     }
 
@@ -823,60 +1370,112 @@ where
     where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
-        let total_length = (length
-            + if flags.contains(CreatePagesFlags::ENSURE_SPACE_AFTER) {
-                DEFAULT_RESERVED_SPACE_SIZE
-            } else {
-                0
-            })
-        .ok_or(AllocationError::OutOfMemory)?;
+        // SAFETY: The caller supplies the same replacement guarantees as this method.
+        unsafe { self.create_mapping_in_range(suggested_address, length, vma, flags, None) }
+    }
+
+    /// Same as [`Self::create_mapping`], but allows specifying an `allowed_range` for the mapping.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure fixed replacements do not overwrite memory in use.
+    pub(super) unsafe fn create_mapping_in_range(
+        &mut self,
+        suggested_address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        vma: VmArea,
+        flags: CreatePagesFlags,
+        allowed_range: Option<Range<usize>>,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let populate = flags.contains(CreatePagesFlags::POPULATE_PAGES_IMMEDIATELY);
         let behavior = FixedAddressBehavior::from(flags);
-        let direction = match behavior {
-            FixedAddressBehavior::Hint(direction) => Some(direction),
-            FixedAddressBehavior::Replace | FixedAddressBehavior::NoReplace => None,
-        };
+        // A relocated hint may escape the range vmem searched even when the platform preserves
+        // its direction, so enforce an exact address when vmem has a stricter upper bound.
         let platform_behavior = match behavior {
             FixedAddressBehavior::Hint(direction)
-                if !Platform::HINT_PLACEMENT_BEHAVIOR.supports(direction) =>
+                if Platform::PLACEMENT_ADDR_MAX < Platform::TASK_ADDR_MAX
+                    || allowed_range.is_some()
+                    || !Platform::HINT_PLACEMENT_BEHAVIOR.supports(direction) =>
             {
                 FixedAddressBehavior::NoReplace
             }
             _ => behavior,
         };
-        let mut request =
-            Self::build_unmapped_area_request(suggested_address, total_length, behavior);
+        self.place_and_map(
+            suggested_address,
+            length,
+            behavior,
+            platform_behavior,
+            allowed_range,
+            |vmem, range| {
+                // SAFETY: The caller authorizes replacement, and other requests target the VMA
+                // gaps that `place_and_map` finds.
+                unsafe { vmem.insert_mapping(range, vma, populate, platform_behavior) }
+            },
+        )
+    }
+
+    /// Places `length` bytes as `behavior` requires within `allowed_range`, which replaces
+    /// existing mappings for [`FixedAddressBehavior::Replace`], and maps the range with `map`,
+    /// which places it on the platform as `platform_behavior`: `behavior`, or
+    /// [`FixedAddressBehavior::NoReplace`] to place a hint exactly. A hint the platform refuses
+    /// to place exactly because the host uses the range is retried elsewhere, as Linux never
+    /// fails a hint for its address.
+    fn place_and_map(
+        &mut self,
+        suggested_address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        behavior: FixedAddressBehavior,
+        platform_behavior: FixedAddressBehavior,
+        allowed_range: Option<Range<usize>>,
+        mut map: impl FnMut(
+            &mut Self,
+            PageRange<ALIGN>,
+        ) -> Result<Platform::RawMutPointer<u8>, AllocationError>,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError> {
+        let direction = match behavior {
+            FixedAddressBehavior::Hint(direction) => Some(direction),
+            FixedAddressBehavior::Replace | FixedAddressBehavior::NoReplace => None,
+        };
+        let mut request = Self::build_unmapped_area_request(
+            suggested_address,
+            length,
+            behavior,
+            allowed_range.clone(),
+        );
         loop {
             let new_addr = self
                 .find_area(&request)?
                 .ok_or(AllocationError::OutOfMemory)?;
             // new_addr must be ALIGN aligned
             let new_range = PageRange::new(new_addr, new_addr + length.as_usize()).unwrap();
-            match unsafe {
-                self.insert_mapping(
-                    new_range,
-                    vma,
-                    flags.contains(CreatePagesFlags::POPULATE_PAGES_IMMEDIATELY),
-                    platform_behavior,
-                )
-            } {
+            match map(self, new_range) {
                 Err(AllocationError::AddressInUseByPlatform)
                     if direction.is_some()
                         && platform_behavior == FixedAddressBehavior::NoReplace =>
                 {
-                    // Retry if the requested behavior is `Hint` but the suggested address is already
-                    // in use and the platform does not support the required search direction.
+                    // Retry if the requested hint must be placed exactly to preserve its search
+                    // direction or vmem's stricter placement bound.
                     let rejected_hint = request
                         .suggested_address
                         .is_some_and(|address| address.as_usize() == new_addr);
                     if rejected_hint {
-                        request = Self::build_unmapped_area_request(None, total_length, behavior);
+                        request = Self::build_unmapped_area_request(
+                            None,
+                            length,
+                            behavior,
+                            allowed_range.clone(),
+                        );
                     } else if direction == Some(AllocationDirection::TopDown) {
                         request.suggested_address = None;
                         request.address_range.end = new_addr;
                     } else {
                         request.suggested_address = None;
                         request.address_range.start = new_addr
-                            .checked_add(total_length.as_usize())
+                            .checked_add(length.as_usize())
                             .ok_or(AllocationError::OutOfMemory)?;
                     }
                 }
@@ -891,7 +1490,8 @@ where
     /// next mapping after the expansion.
     ///
     /// It fails if it resizes more than one mapping or needs to split the current mapping
-    /// (due to enlarging).
+    /// (due to enlarging). When enlarging, adjacent mappings that differ only in
+    /// [`VmFlags::VM_HAS_CONTENTS`] count as one. Shared mappings can only shrink.
     ///
     /// See <https://elixir.bootlin.com/linux/v5.19.17/source/mm/mremap.c#L886> for reference.
     ///
@@ -907,59 +1507,74 @@ where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
         let range: Range<usize> = range.into();
-        if range.end > Platform::TASK_ADDR_MAX {
-            return Err(VmemResizeError::InvalidRange(range));
-        }
         // `cur_range` contains `range.start`
-        let (cur_range, cur_vma) = self
+        let cur_range = self
             .vmas
             .get_key_value(&range.start)
+            .map(|(cur_range, _)| cur_range.clone())
             .ok_or(VmemResizeError::NotExist(range.start))?;
 
-        let new_end = range
-            .start
-            .checked_add(new_size.as_usize())
-            .ok_or(VmemResizeError::OutOfMemory)?;
-        match new_end.cmp(&range.end) {
-            core::cmp::Ordering::Equal => {
-                // no change
-                return Ok(());
-            }
-            core::cmp::Ordering::Less => {
+        let new_end = range.start.checked_add(new_size.as_usize());
+        if let Some(new_end) = new_end
+            && new_end <= range.end
+        {
+            if new_end < range.end {
                 // shrink
                 let range = PageRange::new(new_end, range.end).unwrap();
-                unsafe { self.remove_mapping(range) }.unwrap();
-                return Ok(());
+                // SAFETY: The caller excludes all users of the removed tail.
+                unsafe { self.remove_mapping(range) }.map_err(|_| VmemResizeError::Unsupported)?;
             }
-            core::cmp::Ordering::Greater => {}
+            return Ok(());
         }
 
         // grow
-        if range.end > cur_range.end {
+        let Some(area) = self.merged_area(range.clone()) else {
             // we can't remap across vm area boundaries
             return Err(VmemResizeError::InvalidAddr {
-                range: cur_range.clone(),
+                range: cur_range,
                 addr: range.end,
             });
+        };
+        // TODO: grow shared areas as Linux does. A shared anonymous area grows its view of its
+        // shared memory, whose size is fixed, so accesses beyond it raise `SIGBUS`, and growing
+        // back after shrinking finds the old pages again; that needs the area to know its
+        // memory. A shared file mapping maps more of the same object, or of the file it copies.
+        if area.kind() != AreaKind::Private {
+            litebox_util_log::warn!(
+                range:? = range, new_size = new_size.as_usize();
+                "growing a shared mapping is unsupported"
+            );
+            return Err(VmemResizeError::Unsupported);
         }
+        let new_end = new_end.ok_or(VmemResizeError::OutOfMemory)?;
+        // `last_range` contains the last page of `range`
+        let (last_range, last_vma) = self
+            .vmas
+            .get_key_value(&(range.end - 1))
+            .map(|(last_range, last_vma)| (last_range.clone(), *last_vma))
+            .unwrap();
 
-        if range.end == cur_range.end {
-            // expand the current range
+        if range.end == last_range.end {
+            // expand the last range
             let r = range.end..new_end;
             if self.vmas.overlaps(&r) {
                 return Err(VmemResizeError::RangeOccupied(r));
             }
-            if cur_vma.is_file_backed() {
-                unimplemented!("file-backed mapping expansion is not supported yet");
+            if last_vma.is_file_backed() {
+                litebox_util_log::debug!("file-backed mapping expansion is unsupported");
+                return Err(VmemResizeError::Unsupported);
             }
             let range = PageRange::new(range.end, new_end).unwrap();
             // Try to extend the mapping. Although we checked that there are no
             // litebox mappings in this range, this may fail if there are
             // platform mappings in the way.
             match unsafe {
-                self.insert_mapping(range, *cur_vma, false, FixedAddressBehavior::NoReplace)
+                self.insert_mapping(range, last_vma, false, FixedAddressBehavior::NoReplace)
             } {
                 Ok(_) => {}
+                Err(AllocationError::PermissionDenied) => {
+                    return Err(VmemResizeError::PermissionDenied);
+                }
                 Err(
                     AllocationError::AddressInUse
                     | AllocationError::AddressInUseByPlatform
@@ -974,8 +1589,31 @@ where
             return Ok(());
         }
 
-        // has to split the current range and move it to somewhere else
-        Err(VmemResizeError::RangeOccupied(range.end..cur_range.end))
+        // has to split the last range and move it to somewhere else
+        Err(VmemResizeError::RangeOccupied(range.end..last_range.end))
+    }
+
+    /// Returns the one area Linux sees over `range`, if areas that differ only in
+    /// [`VmFlags::VM_HAS_CONTENTS`] cover it without gaps.
+    ///
+    /// Such areas, as left by making part of an inaccessible area accessible and back, are one
+    /// area to Linux. The returned area may hold data if any of them may.
+    fn merged_area(&self, range: Range<usize>) -> Option<VmArea> {
+        let (first_range, first) = self.vmas.get_key_value(&range.start)?;
+        let mut area = *first;
+        let mut end = first_range.end;
+        while end < range.end {
+            let (next_range, next) = self.vmas.get_key_value(&end)?;
+            if next.is_file_backed() != first.is_file_backed()
+                || next.sharing != first.sharing
+                || !((next.flags() ^ first.flags()) - VmFlags::VM_HAS_CONTENTS).is_empty()
+            {
+                return None;
+            }
+            area.flags |= next.flags();
+            end = next_range.end;
+        }
+        Some(area)
     }
 
     /// Move a range from `old_range` to `suggested_new_range`.
@@ -994,7 +1632,8 @@ where
     /// # Panics
     ///
     /// Panics if the size of `suggested_new_range` is smaller than the size of `old_range`.
-    /// Panics if the `old_range` is not covered by exactly one mapping.
+    /// Panics if the `old_range` is not covered by exactly one mapping, counting adjacent mappings
+    /// that differ only in [`VmFlags::VM_HAS_CONTENTS`] as one.
     pub(super) unsafe fn move_mappings(
         &mut self,
         old_range: PageRange<ALIGN>,
@@ -1006,41 +1645,65 @@ where
     {
         assert!(new_size.as_usize() >= old_range.len());
 
-        // Check if the given range is covered by exactly one mapping
-        let (cur_range, vma) = self
-            .vmas
-            .get_key_value(&old_range.start())
-            .expect("VMEM: range not found");
-        assert!(cur_range.contains(&(old_range.end() - 1)));
-        let vma = *vma;
+        let vma = self
+            .merged_area(old_range.into())
+            .expect("VMEM: range not covered by one mapping");
 
-        if vma.is_file_backed() {
-            unimplemented!("file-backed mapping move is not supported yet");
+        // TODO: move shared anonymous mappings, which needs platforms that share pages with fork
+        // children to move them rather than leave copies, which would no longer be shared.
+        if vma.is_shared_anonymous() {
+            litebox_util_log::warn!(
+                range:? = Range::from(old_range), new_size = new_size.as_usize();
+                "moving a shared anonymous mapping is unsupported"
+            );
+            return Err(VmemMoveError::Unsupported);
         }
-        let new_addr = self
-            .get_unmmaped_area(
-                suggested_new_address,
-                new_size,
-                FixedAddressBehavior::Hint(AllocationDirection::TopDown),
-            )
-            .map_err(|_| VmemMoveError::OutOfMemory)?
-            .ok_or(VmemMoveError::OutOfMemory)?;
-        let new_range = PageRange::<ALIGN>::new(new_addr, new_addr + new_size.as_usize()).unwrap();
-        // SAFETY: The caller excludes source users, and `get_unmmaped_area` found a disjoint gap.
-        let new_addr = match unsafe {
-            self.reservations.remap(
-                self.platform,
-                old_range.into(),
-                new_range.into(),
-                vma.flags.into(),
-            )
-        } {
-            Ok(new_addr) => new_addr,
-            Err(RemapError::UnsupportedByPlatform) => {
-                // SAFETY: Native remapping left the source unchanged, and the destination is free.
-                return unsafe { self.remap_fallback_with_copy(old_range, new_range, vma) };
+        if vma.is_file_backed() {
+            litebox_util_log::warn!(
+                range:? = Range::from(old_range), new_size = new_size.as_usize();
+                "moving a file-backed mapping is unsupported"
+            );
+            return Err(VmemMoveError::Unsupported);
+        }
+        let mut request = Self::build_unmapped_area_request(
+            suggested_new_address,
+            new_size,
+            FixedAddressBehavior::Hint(AllocationDirection::TopDown),
+            None,
+        );
+        let new_addr = loop {
+            let new_addr = self
+                .find_area(&request)
+                .map_err(|_| VmemMoveError::OutOfMemory)?
+                .ok_or(VmemMoveError::OutOfMemory)?;
+            let new_range =
+                PageRange::<ALIGN>::new(new_addr, new_addr + new_size.as_usize()).unwrap();
+            // SAFETY: The caller excludes source users, and find_area found a disjoint guest gap.
+            match unsafe {
+                self.reservations.remap(
+                    self.platform,
+                    old_range.into(),
+                    new_range.into(),
+                    vma.flags.into(),
+                )
+            } {
+                Ok(new_addr) => break new_addr,
+                Err(RemapError::AddressInUseByPlatform) => {
+                    request.suggested_address = None;
+                    request.address_range.end = new_range.start();
+                }
+                Err(RemapError::AlreadyAllocated)
+                    if Platform::HINT_PLACEMENT_BEHAVIOR == HintPlacementBehavior::Exact =>
+                {
+                    unreachable!("exact-placement platform rejected a free remap destination")
+                }
+                Err(RemapError::UnsupportedByPlatform) => {
+                    // SAFETY: The caller excludes source users, and the copy only places pages
+                    // with hints, which never replace existing mappings.
+                    return unsafe { self.remap_fallback_with_copy(old_range, new_range, vma) };
+                }
+                Err(error) => return Err(VmemMoveError::RemapError(error)),
             }
-            Err(error) => return Err(VmemMoveError::RemapError(error)),
         };
 
         let new_start = new_addr.as_usize();
@@ -1075,7 +1738,7 @@ where
     {
         const COPY_CHUNK_SIZE: usize = 1 << 16;
 
-        let permissions = MemoryRegionPermissions::from(vma.flags());
+        let permissions = MemoryRegionPermissions::from(vma.flags() & VmFlags::VM_ACCESS_FLAGS);
         let temporary = VmArea::new(
             (vma.flags() | VmFlags::VM_READ | VmFlags::VM_WRITE) - VmFlags::VM_EXEC,
             false,
@@ -1155,7 +1818,7 @@ where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
         let range: Range<usize> = range.into();
-        if self.vmas.gaps(&range).next().is_some() {
+        if self.has_gaps(&range) {
             return Err(VmemProtectError::InvalidRange(range));
         }
         // `MemoryRegionPermissions` is a subset of `VmFlags` and we only change the access flags
@@ -1184,100 +1847,163 @@ where
         // SAFETY: The range has complete VMA coverage and the caller excludes conflicting access.
         unsafe { self.reservations.protect(self.platform, range, permissions) }
             .map_err(VmemProtectError::ProtectError)?;
-        for (intersection, vma) in mappings_to_change {
+        for (intersection, mut vma) in mappings_to_change {
             let new_flags = (vma.flags & !VmFlags::VM_ACCESS_FLAGS) | flags;
-            self.vmas.insert(
-                intersection,
-                VmArea {
-                    flags: new_flags,
-                    is_file_backed: vma.is_file_backed,
-                },
-            );
+            vma.flags = VmArea::new(new_flags, vma.is_file_backed).flags;
+            self.vmas.insert(intersection, vma);
         }
 
         Ok(())
     }
 
-    /// Attempt a native CoW mapping and register it in the VMA tracker.
+    /// Maps `mapping`'s host shared object, from its offset, as a shared file mapping of
+    /// `length` bytes, placed as `flags` request.
+    ///
+    /// Fails with [`AllocationError::PermissionDenied`] before changing anything if `permissions`
+    /// include writing but the object may not be mapped writable.
     ///
     /// # Safety
     ///
     /// For replacement, the caller must ensure overlapping mappings are not in use.
-    pub(super) unsafe fn try_create_cow_pages(
+    pub(super) unsafe fn create_shared_object_mapping(
         &mut self,
-        suggested_start: Option<usize>,
-        source_data: &'static [u8],
-        permissions: MemoryRegionPermissions,
+        suggested_address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
         flags: CreatePagesFlags,
-    ) -> Result<Platform::RawMutPointer<u8>, CowAllocationError> {
-        let behavior = FixedAddressBehavior::from(flags);
-        if source_data.is_empty() || !source_data.len().is_multiple_of(ALIGN) {
-            return Err(CowAllocationError::Unaligned);
-        }
-        if suggested_start.is_none() && !matches!(behavior, FixedAddressBehavior::Hint(_)) {
-            return Err(CowAllocationError::InternalFailure);
-        }
-        let suggested_start = if let Some(start) = suggested_start {
-            if !start.is_multiple_of(ALIGN) {
-                return Err(CowAllocationError::Unaligned);
-            }
-            match start.checked_add(source_data.len()) {
-                Some(end) if start >= Platform::TASK_ADDR_MIN && end <= Platform::TASK_ADDR_MAX => {
-                    if behavior == FixedAddressBehavior::NoReplace
-                        && self.vmas.overlaps(&(start..end))
-                    {
-                        return Err(CowAllocationError::InternalFailure);
-                    }
-                    start
-                }
-                _ if matches!(behavior, FixedAddressBehavior::Hint(_)) => 0,
-                _ => return Err(CowAllocationError::InternalFailure),
-            }
-        } else {
-            0
-        };
-        let requested = suggested_start..suggested_start + source_data.len();
-
-        // SAFETY: The caller authorizes replacement; the supplier transfers overlapping ownership
-        // only if the provider successfully performs a replacement.
-        let reservation = unsafe {
-            self.platform.try_allocate_cow_pages(
-                || self.reservations.take_replaced(requested).into_iter(),
-                suggested_start,
-                source_data,
+        permissions: MemoryRegionPermissions,
+        allowed_range: Option<Range<usize>>,
+        mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        // SAFETY: The caller authorizes replacement and excludes users of replaced mappings.
+        unsafe {
+            self.map_shared_object(
+                suggested_address,
+                length,
+                flags,
                 permissions,
-                behavior,
+                allowed_range,
+                mapping,
+                None,
             )
-        }?;
-        let actual = reservation.range();
-        let actual_start = actual.start;
-        let actual_end = actual.end;
-        let ptr = Platform::RawMutPointer::<u8>::from_usize(actual_start);
-        assert_eq!(actual.len(), source_data.len());
-        debug_assert!(
-            matches!(behavior, FixedAddressBehavior::Hint(_)) || suggested_start == actual_start
-        );
-        debug_assert!(
-            actual_start >= Platform::TASK_ADDR_MIN && actual_end <= Platform::TASK_ADDR_MAX
-        );
+        }
+    }
 
-        assert!(
-            self.reservations
-                .insert(actual_start, reservation)
-                .is_none()
-        );
-        self.vmas.insert(
-            actual,
-            VmArea::new(
-                VmFlags::from(permissions)
-                    | VmFlags::may_flags_for_mapping(
-                        flags.contains(CreatePagesFlags::SHARED),
-                        true,
-                    ),
-                true,
-            ),
-        );
-        Ok(ptr)
+    /// Maps `mapping` as [`Self::create_shared_object_mapping`] does, as the areas of SysV
+    /// `attachment` if given, which may write only if mapped writable.
+    ///
+    /// # Safety
+    ///
+    /// For replacement, the caller must ensure overlapping mappings are not in use.
+    #[expect(clippy::too_many_arguments, reason = "the arguments of a shared mmap")]
+    unsafe fn map_shared_object(
+        &mut self,
+        suggested_address: Option<NonZeroAddress<ALIGN>>,
+        length: NonZeroPageSize<ALIGN>,
+        flags: CreatePagesFlags,
+        permissions: MemoryRegionPermissions,
+        allowed_range: Option<Range<usize>>,
+        mapping: SharedObjectMapping<SharedObjectOf<Platform, ALIGN>>,
+        attachment: Option<SysvAttachmentId>,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let SharedObjectMapping { file, offset } = mapping;
+        let writable = permissions.contains(MemoryRegionPermissions::WRITE);
+        if writable && !file.may_write {
+            return Err(AllocationError::PermissionDenied);
+        }
+        let behavior = FixedAddressBehavior::from(flags);
+        // The object maps exactly at the free range found for a hint.
+        let platform_behavior = match behavior {
+            FixedAddressBehavior::Hint(_) => FixedAddressBehavior::NoReplace,
+            behavior => behavior,
+        };
+        let may_write = file.may_write && (writable || attachment.is_none());
+        let may = VmFlags::may_flags_for_mapping(true, may_write);
+        self.place_and_map(
+            suggested_address,
+            length,
+            behavior,
+            platform_behavior,
+            allowed_range,
+            |vmem, range| {
+                let mut vma = VmArea::new(VmFlags::from(permissions) | may, true);
+                vma.sharing = Sharing::Named(SharedMemoryView {
+                    memory: file.memory,
+                    base: range.start().wrapping_sub(offset),
+                    attachment,
+                });
+                // SAFETY: The caller authorizes replacement, and other requests target the VMA
+                // gaps that `place_and_map` finds.
+                unsafe {
+                    vmem.insert_shared_object_mapping(
+                        range,
+                        vma,
+                        &file.object,
+                        offset as u64,
+                        platform_behavior,
+                    )
+                }
+            },
+        )
+    }
+
+    /// Maps `object`, from its byte `offset`, over `range` as `vma`, as
+    /// [`Self::insert_mapping`] maps pages.
+    ///
+    /// A replacement unmaps the replaced pages first, then maps the object only where nothing
+    /// is mapped. A single replacing platform call could fail after the host unmapped the pages,
+    /// leaving a gap that another host thread may map into, which vmem could not tell from the
+    /// replaced pages. A host mapping in the gap instead makes this fail without replacing it,
+    /// with the replaced pages gone, as Linux allows of a failed replacement.
+    /// Failure to release range-backed pages leaves their VMAs unchanged.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that the memory region is not used by any other (i.e., safe
+    /// to unmap all overlapping mappings if any).
+    unsafe fn insert_shared_object_mapping(
+        &mut self,
+        range: PageRange<ALIGN>,
+        vma: VmArea,
+        object: &SharedObjectOf<Platform, ALIGN>,
+        offset: u64,
+        fixed_address_behavior: FixedAddressBehavior,
+    ) -> Result<Platform::RawMutPointer<u8>, AllocationError>
+    where
+        Platform: SharedObjectProvider<ALIGN>,
+        Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
+    {
+        let range: Range<usize> = range.into();
+        if self.platform_placement(&range, fixed_address_behavior)? == FixedAddressBehavior::Replace
+        {
+            // SAFETY: The caller excludes users of the replaced mappings, and
+            // `platform_placement` limits replacement to ranges vmem maps completely.
+            unsafe {
+                self.reservations
+                    .unmap(self.platform, &mut self.vmas, range.clone())
+            }
+            .expect("failed to unmap replaced mappings");
+        }
+        // SAFETY: The range now overlaps no VMA.
+        unsafe {
+            self.reservations.map_shared_object(
+                self.platform,
+                &mut self.vmas,
+                range.clone(),
+                vma,
+                object,
+                offset,
+            )
+        }
+        .map_err(address_in_use_as_platform_collision)?;
+        Ok(Platform::RawMutPointer::<u8>::from_usize(range.start))
     }
 
     /// Create a mapping with the given flags.
@@ -1306,40 +2032,50 @@ where
         length: NonZeroPageSize<ALIGN>,
         flags: CreatePagesFlags,
         perms: MemoryRegionPermissions,
+        allowed_range: Option<Range<usize>>,
     ) -> Result<Platform::RawMutPointer<u8>, MappingError>
     where
         Platform::Reservations: LinuxReservationStore<Platform, ALIGN>,
     {
         let shared = flags.contains(CreatePagesFlags::SHARED);
         let file_backed = flags.contains(CreatePagesFlags::MAP_FILE);
+        // A shared file mapping made here is the fallback for a file whose pages cannot be
+        // shared: a private copy, to which writes would never reach the file. Shared file
+        // mappings of a host shared object are made by `create_shared_object_mapping` instead.
+        let may_write = !(shared && file_backed);
+        let mut vma = VmArea::new(
+            VmFlags::from(perms)
+                | VmFlags::may_flags_for_mapping(shared, may_write)
+                | if flags.contains(CreatePagesFlags::IS_STACK) {
+                    VmFlags::VM_GROWSDOWN
+                } else {
+                    VmFlags::empty()
+                },
+            file_backed,
+        );
+        if vma.is_shared_anonymous() {
+            self.shared_anonymous_mappings += 1;
+            let mapping = NonZeroU64::new(self.shared_anonymous_mappings)
+                .expect("a count that only grows from zero is nonzero after an increment");
+            vma.sharing = Sharing::Unnamed(mapping);
+        }
+        // SAFETY: The caller authorizes any replacement `FIXED_ADDR` requests.
         unsafe {
-            self.create_mapping(
-                suggested_new_address,
-                length,
-                VmArea::new(
-                    VmFlags::from(perms)
-                        | VmFlags::may_flags_for_mapping(shared, file_backed)
-                        | if flags.contains(CreatePagesFlags::IS_STACK) {
-                            VmFlags::VM_GROWSDOWN
-                        } else {
-                            VmFlags::empty()
-                        },
-                    flags.contains(CreatePagesFlags::MAP_FILE),
-                ),
-                flags,
-            )
+            self.create_mapping_in_range(suggested_new_address, length, vma, flags, allowed_range)
         }
         .map_err(MappingError::MapError)
     }
 
-    /// Get the memory permissions of a given address range.
+    /// Returns whether any page in `range` is unmapped.
+    pub(super) fn has_gaps(&self, range: &Range<usize>) -> bool {
+        self.vmas.gaps(range).next().is_some()
+    }
+
+    /// Get the flags of the single area that covers a given address range.
     ///
-    /// `page_range` specifies the range of pages to check the memory permissions.
-    /// This function returns `MemoryRegionPermissions` only if the range is valid.
-    pub(super) fn get_memory_permissions(
-        &self,
-        page_range: PageRange<ALIGN>,
-    ) -> Option<MemoryRegionPermissions> {
+    /// `page_range` specifies the range of pages to check.
+    /// This function returns `VmFlags` only if the range is valid.
+    pub(super) fn get_memory_flags(&self, page_range: PageRange<ALIGN>) -> Option<VmFlags> {
         let (range_start, range_end) = (page_range.start(), page_range.end());
         let range: core::ops::Range<usize> = page_range.into();
         if let Some(iter) = self.overlapping(range).next() {
@@ -1348,8 +2084,7 @@ where
                 // consists of memory pages with different permissions.
                 return None;
             }
-            let vmflags = iter.1.flags();
-            Some(vmflags.into())
+            Some(iter.1.flags())
         } else {
             None
         }
@@ -1357,48 +2092,39 @@ where
 
     /*================================Internal Functions================================ */
 
-    /// Get an unmapped area in the virtual address space.
-    /// `suggested_address` and `behavior` are the hint address and placement policy respectively,
-    /// similar to how `mmap` works.
-    ///
-    /// Returns `None` if no area was found. Otherwise, returns the start address of an
-    /// `ALIGN`-aligned area.
-    pub(super) fn get_unmmaped_area(
-        &self,
-        suggested_address: Option<NonZeroAddress<ALIGN>>,
-        length: NonZeroPageSize<ALIGN>,
-        behavior: FixedAddressBehavior,
-    ) -> Result<Option<usize>, AllocationError> {
-        self.find_area(&Self::build_unmapped_area_request(
-            suggested_address,
-            length,
-            behavior,
-        ))
-    }
-
     fn build_unmapped_area_request(
         suggested_address: Option<NonZeroAddress<ALIGN>>,
         length: NonZeroPageSize<ALIGN>,
         behavior: FixedAddressBehavior,
+        allowed_range: Option<Range<usize>>,
     ) -> FindAreaRequest<ALIGN> {
-        let (address_range_end, alignment) = if suggested_address.is_none() {
-            (
+        // Only fixed-address requests may go above the placement limit; addresses chosen here,
+        // including fallbacks for unusable hints, stay below it.
+        let (address_range_end, alignment) = match (suggested_address, behavior) {
+            (None, _) => (
                 // Some platform may allocate more than requested to satisfy alignment requirements,
                 // so we restrict the maximum address to avoid exceeding the platform's addressable range.
-                Platform::TASK_ADDR_MAX & !(Platform::RESERVATION_ALIGNMENT - 1),
+                Platform::PLACEMENT_ADDR_MAX & !(Platform::RESERVATION_ALIGNMENT - 1),
                 // When no specific address is suggested, use the platform's reservation alignment
                 // to minimize fragmentation and number of system calls.
                 Platform::RESERVATION_ALIGNMENT,
-            )
+            ),
+            (Some(_), FixedAddressBehavior::Hint(_)) => (Platform::PLACEMENT_ADDR_MAX, ALIGN),
+            (Some(_), FixedAddressBehavior::NoReplace | FixedAddressBehavior::Replace) => {
+                (Platform::TASK_ADDR_MAX, ALIGN)
+            }
+        };
+        let address_range = if let Some(range) = allowed_range {
+            Platform::TASK_ADDR_MIN.max(range.start)..address_range_end.min(range.end)
         } else {
-            (Platform::TASK_ADDR_MAX, ALIGN)
+            Platform::TASK_ADDR_MIN..address_range_end
         };
         FindAreaRequest {
             suggested_address,
             length,
             behavior,
             alignment,
-            address_range: Platform::TASK_ADDR_MIN..address_range_end,
+            address_range,
         }
     }
 
@@ -1539,14 +2265,17 @@ pub enum VmemResetError {
 pub(super) enum VmemResizeError {
     #[error("no mapping containing the address {0:?}")]
     NotExist(usize),
-    #[error("range {0:?} extends outside user address space")]
-    InvalidRange(Range<usize>),
     #[error("invalid address {addr:?} exceeds range {range:?}")]
     InvalidAddr { range: Range<usize>, addr: usize },
     #[error("range {0:?} is already (partially) occupied")]
     RangeOccupied(Range<usize>),
+    #[error("requested page permissions are denied")]
+    PermissionDenied,
     #[error("out of memory")]
     OutOfMemory,
+    /// Such as growing a shared anonymous mapping.
+    #[error("unsupported")]
+    Unsupported,
 }
 
 /// Error for moving mappings
@@ -1556,6 +2285,9 @@ pub enum VmemMoveError {
     UnAligned,
     #[error("out of memory")]
     OutOfMemory,
+    /// Such as moving a shared anonymous or file-backed mapping.
+    #[error("unsupported")]
+    Unsupported,
     #[error("remap failed: {0}")]
     RemapError(#[from] litebox::platform::page_mgmt::RemapError),
 }
@@ -1583,6 +2315,8 @@ pub enum MappingError {
     UnAligned,
     #[error("not enough memory")]
     OutOfMemory,
+    #[error("mapping memory is inaccessible")]
+    MemoryAccess,
 
     // Errors from mapping a file
     #[error("bad file descriptor: {0}")]
@@ -1591,10 +2325,12 @@ pub enum MappingError {
     NotAFile,
     #[error("file not open for reading")]
     NotForReading,
+    #[error("invalid memory permissions")]
+    InvalidPermissions,
 
     #[error("mapping failed: {0}")]
     MapError(#[from] litebox::platform::page_mgmt::AllocationError),
-    #[error("protecting mapping failed: {0}")]
+    #[error("failed to apply mapping permissions: {0}")]
     ProtectError(#[from] VmemProtectError),
 }
 
@@ -1604,7 +2340,12 @@ pub trait VmemPageFaultHandler {
     ///
     /// # Safety
     ///
-    /// This should only be called from the kernel page fault handler.
+    /// This should only be called from the kernel page fault handler, serialized with any other
+    /// call of it for the page, and with any change or copy of the page's mapping (e.g., by
+    /// `mprotect`, `munmap`, or a copy of the address space): until this returns, an implementation
+    /// may leave the page's translation in an intermediate state (e.g., while replacing its frame).
+    /// [`crate::mm::VmemManager::handle_page_fault`] calls it holding the lock that its mapping
+    /// changes take.
     unsafe fn handle_page_fault(
         &self,
         fault_addr: usize,
@@ -1646,6 +2387,7 @@ mod tests {
     use super::*;
 
     type AllocationCall = (Range<usize>, FixedAddressBehavior);
+    type PermissionUpdate = (Range<usize>, MemoryRegionPermissions);
 
     litebox::define_page_reservation!(DummyReservation);
 
@@ -1653,30 +2395,108 @@ mod tests {
     type TrackedDummyReservations = TrackedReservations<DummyReservation<PAGE_SIZE>>;
 
     /// A configurable dummy page-management backend.
-    struct DummyVmemBackend<const TOP_DOWN: bool = false, Store = UntrackedDummyReservations> {
+    struct DummyVmemBackend<
+        const TOP_DOWN: bool = false,
+        Store = UntrackedDummyReservations,
+        const LIMITED_PLACEMENT: bool = false,
+        const RESERVATION_ALIGN: usize = PAGE_SIZE,
+    > {
         rejected_address: Option<usize>,
+        rejected_remap_address: Mutex<Option<usize>>,
+        remap_unsupported: bool,
+        remap_calls: Mutex<Vec<Range<usize>>>,
         rejected_commit: Option<usize>,
         calls: Mutex<Vec<AllocationCall>>,
         decommits: Mutex<Vec<Range<usize>>>,
+        shared_allocations: Mutex<Vec<Range<usize>>>,
+        rejected_release: Mutex<Option<usize>>,
         releases: Mutex<Vec<Range<usize>>>,
+        permission_updates: Mutex<Vec<PermissionUpdate>>,
         store: core::marker::PhantomData<fn() -> Store>,
     }
 
-    impl<const TOP_DOWN: bool, Store> litebox::platform::RawPointerProvider
-        for DummyVmemBackend<TOP_DOWN, Store>
+    /// An object delivered to the mock backend.
+    struct DummyObject;
+
+    /// Returns the object for memory `id`, to map from `offset`.
+    fn shared_object_mapping(
+        id: u128,
+        offset: usize,
+        may_write: bool,
+    ) -> SharedObjectMapping<DummyObject> {
+        SharedObjectMapping {
+            file: SharedFileObject {
+                memory: SharedMemoryId(id),
+                object: DummyObject,
+                may_write,
+            },
+            offset,
+        }
+    }
+
+    impl<const TOP_DOWN: bool, Store, const LIMITED_PLACEMENT: bool, const RESERVATION_ALIGN: usize>
+        SharedObjectProvider<PAGE_SIZE>
+        for DummyVmemBackend<TOP_DOWN, Store, LIMITED_PLACEMENT, RESERVATION_ALIGN>
+    where
+        Store: ReservationStore<Reservation = DummyReservation<PAGE_SIZE>> + Default,
+        Store::ReleaseTarget: Into<Range<usize>>,
+    {
+        type SharedObject = DummyObject;
+
+        fn map_shared_object(
+            &self,
+            range: Range<usize>,
+            _object: &DummyObject,
+            _offset: u64,
+            _permissions: MemoryRegionPermissions,
+        ) -> Result<litebox::platform::page_mgmt::ReservationOf<Self, PAGE_SIZE>, AllocationError>
+        {
+            // Shared objects always map exclusively.
+            self.calls
+                .lock()
+                .push((range.clone(), FixedAddressBehavior::NoReplace));
+            if self.rejected_address == Some(range.start) {
+                return Err(AllocationError::AddressInUse);
+            }
+            self.shared_allocations.lock().push(range.clone());
+            // SAFETY: The mock models successful exclusive ownership of this exact range.
+            Ok(unsafe { DummyReservation::new(range) })
+        }
+
+        unsafe fn commit_shared_object(
+            &self,
+            range: Range<usize>,
+            _object: &DummyObject,
+            _offset: u64,
+            _permissions: MemoryRegionPermissions,
+        ) -> Result<(), AllocationError> {
+            if self.rejected_commit == Some(range.start) {
+                return Err(AllocationError::OutOfMemory);
+            }
+            self.shared_allocations.lock().push(range);
+            Ok(())
+        }
+    }
+
+    impl<const TOP_DOWN: bool, Store, const LIMITED_PLACEMENT: bool, const RESERVATION_ALIGN: usize>
+        litebox::platform::RawPointerProvider
+        for DummyVmemBackend<TOP_DOWN, Store, LIMITED_PLACEMENT, RESERVATION_ALIGN>
     {
         type RawConstPointer<T: FromBytes> = TransparentConstPtr<T>;
         type RawMutPointer<T: FromBytes + IntoBytes> = TransparentMutPtr<T>;
     }
 
     #[expect(unused_variables, reason = "dummy/mock backend")]
-    impl<const TOP_DOWN: bool, Store> PageManagementProvider<PAGE_SIZE>
-        for DummyVmemBackend<TOP_DOWN, Store>
+    impl<const TOP_DOWN: bool, Store, const LIMITED_PLACEMENT: bool, const RESERVATION_ALIGN: usize>
+        PageManagementProvider<PAGE_SIZE>
+        for DummyVmemBackend<TOP_DOWN, Store, LIMITED_PLACEMENT, RESERVATION_ALIGN>
     where
         Store: ReservationStore<Reservation = DummyReservation<PAGE_SIZE>> + Default,
         Store::ReleaseTarget: Into<Range<usize>>,
     {
         type Reservations = Store;
+
+        const RESERVATION_ALIGNMENT: usize = RESERVATION_ALIGN;
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         const TASK_ADDR_MIN: usize = 0x1_0000;
@@ -1684,8 +2504,20 @@ mod tests {
         const TASK_ADDR_MAX: usize = 0x7FFF_FFFF_F000;
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         const TASK_ADDR_MAX: usize = 0xFFFF_FFFF_F000;
+        // Some mock mappings borrow the test process's heap, which can be outside Sv39.
+        #[cfg(all(target_arch = "riscv64", target_os = "linux"))]
+        const TASK_ADDR_MAX: usize = (1 << 56) - PAGE_SIZE; // Sv57 user range
         #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-        const TASK_ADDR_MAX: usize = 0x7FFF_FFFF_0000;
+        const TASK_ADDR_MAX: usize = 0x7FFF_FFFE_F000;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        const TASK_ADDR_MIN: usize = 0x1_0000; // Vmem unit-test bound
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        const TASK_ADDR_MAX: usize = 0x7FFF_FE00_0000; // MACH_VM_MAX_ADDRESS
+        const PLACEMENT_ADDR_MAX: usize = if LIMITED_PLACEMENT {
+            Self::TASK_ADDR_MAX - PAGE_SIZE
+        } else {
+            Self::TASK_ADDR_MAX
+        };
         const HINT_PLACEMENT_BEHAVIOR: HintPlacementBehavior =
             HintPlacementBehavior::Directional(if TOP_DOWN {
                 AllocationDirection::TopDown
@@ -1698,7 +2530,7 @@ mod tests {
             _covering_reservations: impl FnOnce() -> Reservations,
             range: Range<usize>,
             _permissions: MemoryRegionPermissions,
-            _populate_pages_immediately: bool,
+            options: AllocationOptions,
         ) -> Result<TransparentMutPtr<u8>, AllocationError>
         where
             Reservations: Iterator<Item = &'reservation DummyReservation<PAGE_SIZE>>,
@@ -1706,6 +2538,9 @@ mod tests {
         {
             if self.rejected_commit == Some(range.start) {
                 return Err(AllocationError::OutOfMemory);
+            }
+            if options.contains(AllocationOptions::SHARED) {
+                self.shared_allocations.lock().push(range.clone());
             }
             Ok(TransparentMutPtr::from_usize(range.start))
         }
@@ -1715,8 +2550,7 @@ mod tests {
             _replaced_reservations: impl FnOnce() -> Reservations,
             suggested_range: Range<usize>,
             initial_permissions: MemoryRegionPermissions,
-            can_grow_down: bool,
-            populate_pages_immediately: bool,
+            options: AllocationOptions,
             fixed_address_behavior: FixedAddressBehavior,
         ) -> Result<litebox::platform::page_mgmt::ReservationOf<Self, PAGE_SIZE>, AllocationError>
         where
@@ -1724,12 +2558,6 @@ mod tests {
                 Iterator<Item = litebox::platform::page_mgmt::ReservationOf<Self, PAGE_SIZE>>,
         {
             debug_assert!(!suggested_range.is_empty());
-            debug_assert!(
-                suggested_range
-                    .start
-                    .is_multiple_of(Self::RESERVATION_ALIGNMENT)
-            );
-            debug_assert!(suggested_range.end.is_multiple_of(PAGE_SIZE));
             debug_assert!(
                 suggested_range.start >= Self::TASK_ADDR_MIN
                     || (suggested_range.start == 0
@@ -1743,6 +2571,9 @@ mod tests {
                 && self.rejected_address == Some(suggested_range.start)
             {
                 return Err(AllocationError::AddressInUse);
+            }
+            if options.contains(AllocationOptions::SHARED) {
+                self.shared_allocations.lock().push(suggested_range.clone());
             }
             // SAFETY: The mock models successful exclusive ownership of this exact range.
             Ok(unsafe { DummyReservation::new(suggested_range) })
@@ -1764,8 +2595,13 @@ mod tests {
         unsafe fn release_pages(
             &self,
             target: litebox::platform::page_mgmt::ReleaseTargetOf<Self, PAGE_SIZE>,
-        ) -> Result<(), litebox::platform::page_mgmt::DeallocationError> {
-            self.releases.lock().push(target.into());
+        ) -> Result<(), DeallocationError> {
+            let range = target.into();
+            let rejected = *self.rejected_release.lock() == Some(range.start);
+            self.releases.lock().push(range);
+            if rejected {
+                return Err(DeallocationError::AlreadyUnallocated);
+            }
             Ok(())
         }
 
@@ -1783,6 +2619,13 @@ mod tests {
             Reservations:
                 Iterator<Item = litebox::platform::page_mgmt::ReservationOf<Self, PAGE_SIZE>>,
         {
+            self.remap_calls.lock().push(new_range.clone());
+            if *self.rejected_remap_address.lock() == Some(new_range.start) {
+                return Err(litebox::platform::page_mgmt::RemapError::AddressInUseByPlatform);
+            }
+            if self.remap_unsupported {
+                return Err(litebox::platform::page_mgmt::RemapError::UnsupportedByPlatform);
+            }
             source_reservations().for_each(drop);
             // SAFETY: The mock models successful transfer to this exact destination.
             Ok(unsafe { DummyReservation::new(new_range) })
@@ -1790,16 +2633,26 @@ mod tests {
 
         unsafe fn protect_pages<'reservation, Reservations>(
             &self,
-            _covering_reservations: impl FnOnce() -> Reservations,
+            covering_reservations: impl FnOnce() -> Reservations,
             range: Range<usize>,
             new_permissions: MemoryRegionPermissions,
         ) -> Result<(), PermissionUpdateError>
         where
-            Reservations: Iterator<
-                Item = &'reservation litebox::platform::page_mgmt::ReservationOf<Self, PAGE_SIZE>,
-            >,
-            litebox::platform::page_mgmt::ReservationOf<Self, PAGE_SIZE>: 'reservation,
+            Reservations: Iterator<Item = &'reservation DummyReservation<PAGE_SIZE>>,
         {
+            let mut reservations = covering_reservations().peekable();
+            let mut updates = self.permission_updates.lock();
+            if reservations.peek().is_none() {
+                updates.push((range, new_permissions));
+            } else {
+                for reservation in reservations {
+                    let extent = reservation.range();
+                    updates.push((
+                        range.start.max(extent.start)..range.end.min(extent.end),
+                        new_permissions,
+                    ));
+                }
+            }
             Ok(())
         }
     }
@@ -1807,27 +2660,460 @@ mod tests {
     fn dummy_backend<const TOP_DOWN: bool>(
         rejected_address: Option<usize>,
     ) -> &'static DummyVmemBackend<TOP_DOWN> {
-        new_dummy_backend(rejected_address, None)
+        new_dummy_backend::<TOP_DOWN, UntrackedDummyReservations, false>(rejected_address, None)
     }
 
     fn tracked_dummy_backend(
         rejected_commit: Option<usize>,
     ) -> &'static DummyVmemBackend<false, TrackedDummyReservations> {
-        new_dummy_backend(None, rejected_commit)
+        new_dummy_backend::<false, TrackedDummyReservations, false>(None, rejected_commit)
     }
 
-    fn new_dummy_backend<const TOP_DOWN: bool, Store: 'static>(
+    fn new_dummy_backend<const TOP_DOWN: bool, Store: 'static, const LIMITED_PLACEMENT: bool>(
         rejected_address: Option<usize>,
         rejected_commit: Option<usize>,
-    ) -> &'static DummyVmemBackend<TOP_DOWN, Store> {
+    ) -> &'static DummyVmemBackend<TOP_DOWN, Store, LIMITED_PLACEMENT> {
+        new_dummy_backend_with_alignment::<TOP_DOWN, Store, LIMITED_PLACEMENT, PAGE_SIZE>(
+            rejected_address,
+            rejected_commit,
+        )
+    }
+
+    fn new_dummy_backend_with_alignment<
+        const TOP_DOWN: bool,
+        Store: 'static,
+        const LIMITED_PLACEMENT: bool,
+        const RESERVATION_ALIGN: usize,
+    >(
+        rejected_address: Option<usize>,
+        rejected_commit: Option<usize>,
+    ) -> &'static DummyVmemBackend<TOP_DOWN, Store, LIMITED_PLACEMENT, RESERVATION_ALIGN> {
         Box::leak(Box::new(DummyVmemBackend {
             rejected_address,
+            rejected_remap_address: Mutex::new(None),
+            remap_unsupported: false,
+            remap_calls: Mutex::new(Vec::new()),
             rejected_commit,
             calls: Mutex::new(Vec::new()),
             decommits: Mutex::new(Vec::new()),
+            shared_allocations: Mutex::new(Vec::new()),
+            rejected_release: Mutex::new(None),
             releases: Mutex::new(Vec::new()),
+            permission_updates: Mutex::new(Vec::new()),
             store: core::marker::PhantomData,
         }))
+    }
+
+    #[test]
+    fn constrained_allocation_retries_without_escaping_range() {
+        let low = DummyVmemBackend::<true>::TASK_ADDR_MIN + 8 * PAGE_SIZE;
+        for top_down in [false, true] {
+            let allowed = low..low + 4 * PAGE_SIZE;
+            let rejected = if top_down {
+                allowed.end - PAGE_SIZE
+            } else {
+                allowed.start
+            };
+            let flags = if top_down {
+                CreatePagesFlags::TOP_DOWN
+            } else {
+                CreatePagesFlags::empty()
+            };
+            for suggested_address in [None, NonZeroAddress::new(rejected)] {
+                let backend = dummy_backend::<true>(Some(rejected));
+                let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+                // SAFETY: The dummy backend owns no live memory and this cannot replace mappings.
+                let pointer = unsafe {
+                    vmem.create_mapping_in_range(
+                        suggested_address,
+                        NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                        VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                        flags,
+                        Some(allowed.clone()),
+                    )
+                }
+                .unwrap();
+                assert_eq!(
+                    pointer.as_usize(),
+                    if top_down {
+                        rejected - PAGE_SIZE
+                    } else {
+                        rejected + PAGE_SIZE
+                    }
+                );
+                let calls = backend.calls.lock();
+                if suggested_address.is_none() {
+                    assert_eq!(calls.len(), 2);
+                }
+                assert!(calls.iter().all(|(range, behavior)| {
+                    range.start >= allowed.start
+                        && range.end <= allowed.end
+                        && *behavior == FixedAddressBehavior::NoReplace
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn constrained_allocation_intersects_platform_placement_limits() {
+        type Backend = DummyVmemBackend<true, UntrackedDummyReservations, true>;
+        let backend = new_dummy_backend::<true, UntrackedDummyReservations, true>(None, None);
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        // SAFETY: The dummy backend owns no live memory and this cannot replace mappings.
+        let pointer = unsafe {
+            vmem.create_mapping_in_range(
+                None,
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                CreatePagesFlags::TOP_DOWN,
+                Some(0..usize::MAX),
+            )
+        }
+        .unwrap();
+        assert_eq!(pointer.as_usize(), Backend::PLACEMENT_ADDR_MAX - PAGE_SIZE);
+        // SAFETY: The interval is outside placement limits and cannot replace mappings.
+        let result = unsafe {
+            vmem.create_mapping_in_range(
+                None,
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                CreatePagesFlags::TOP_DOWN,
+                Some(Backend::PLACEMENT_ADDR_MAX..Backend::TASK_ADDR_MAX),
+            )
+        };
+        assert!(matches!(result, Err(AllocationError::OutOfMemory)));
+        assert_eq!(backend.calls.lock().len(), 1);
+    }
+
+    #[test]
+    fn constrained_allocation_enforces_whole_range_in_both_directions() {
+        for top_down in [false, true] {
+            let backend = dummy_backend::<true>(None);
+            let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+            let low = DummyVmemBackend::<true>::TASK_ADDR_MIN + 8 * PAGE_SIZE;
+            let allowed = low + 1..low + 4 * PAGE_SIZE - 1;
+            let flags = if top_down {
+                CreatePagesFlags::TOP_DOWN
+            } else {
+                CreatePagesFlags::empty()
+            };
+            // SAFETY: The dummy backend owns no live memory and no mappings are replaced.
+            let pointer = unsafe {
+                vmem.create_mapping_in_range(
+                    None,
+                    NonZeroPageSize::new(2 * PAGE_SIZE).unwrap(),
+                    VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                    flags,
+                    Some(allowed.clone()),
+                )
+            }
+            .unwrap();
+            assert_eq!(pointer.as_usize(), low + PAGE_SIZE);
+            // SAFETY: This request cannot replace mappings; the constrained range is too small.
+            let result = unsafe {
+                vmem.create_mapping_in_range(
+                    None,
+                    NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                    VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                    flags,
+                    Some(allowed),
+                )
+            };
+            assert!(matches!(result, Err(AllocationError::OutOfMemory)));
+            assert_eq!(backend.calls.lock().len(), 1);
+        }
+    }
+
+    #[test]
+    fn constrained_allocation_rejects_empty_reversed_and_too_small_ranges() {
+        let low = DummyVmemBackend::<true>::TASK_ADDR_MIN;
+        let backend = dummy_backend::<true>(None);
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        for allowed in [low..low, low + PAGE_SIZE..low, low..low + PAGE_SIZE - 1] {
+            // SAFETY: These non-replacing requests cannot allocate inside an invalid range.
+            let result = unsafe {
+                vmem.create_mapping_in_range(
+                    None,
+                    NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                    VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                    CreatePagesFlags::TOP_DOWN,
+                    Some(allowed),
+                )
+            };
+            assert!(matches!(result, Err(AllocationError::OutOfMemory)));
+        }
+        assert!(backend.calls.lock().is_empty());
+    }
+
+    #[test]
+    fn shared_anonymous_mappings_can_shrink_but_not_grow_or_move() {
+        let backend = dummy_backend::<true>(None);
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
+        let shared = VmArea::new(
+            VmFlags::VM_READ | VmFlags::VM_WRITE | VmFlags::VM_SHARED,
+            false,
+        );
+        let pages = |start: usize, count: usize| {
+            PageRange::<PAGE_SIZE>::new(start, start + count * PAGE_SIZE).unwrap()
+        };
+        let size = |count: usize| NonZeroPageSize::new(count * PAGE_SIZE).unwrap();
+        unsafe {
+            vmem.create_mapping(
+                NonZeroAddress::new(start),
+                size(2),
+                shared,
+                CreatePagesFlags::FIXED_ADDR,
+            )
+        }
+        .unwrap();
+
+        // An invalid range fails as such first.
+        assert!(matches!(
+            unsafe { vmem.resize_mapping(pages(start, 3), size(4)) },
+            Err(VmemResizeError::InvalidAddr { .. })
+        ));
+        unsafe { vmem.resize_mapping(pages(start, 2), size(1)) }.unwrap();
+        let (range, area) = vmem
+            .overlapping(start..start + 2 * PAGE_SIZE)
+            .next()
+            .unwrap();
+        assert_eq!(*range, start..start + PAGE_SIZE);
+        assert!(area.is_shared_anonymous());
+
+        assert!(backend.remap_calls.lock().is_empty());
+    }
+
+    #[test]
+    fn shared_object_mappings_coalesce_only_where_their_object_continues() {
+        let backend = dummy_backend::<true>(None);
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
+        let map = |vmem: &mut Vmem<_, PAGE_SIZE>,
+                   address,
+                   count: usize,
+                   object: SharedObjectMapping<DummyObject>| {
+            let permissions = if object.file.may_write {
+                MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE
+            } else {
+                MemoryRegionPermissions::READ
+            };
+            // SAFETY: The test owns the mock address space, and its objects are mock objects.
+            unsafe {
+                vmem.create_shared_object_mapping(
+                    NonZeroAddress::new(address),
+                    NonZeroPageSize::new(count * PAGE_SIZE).unwrap(),
+                    CreatePagesFlags::FIXED_ADDR,
+                    permissions,
+                    None,
+                    object,
+                )
+            }
+        };
+
+        // Three pages of object 1 from an offset beyond their address, so that the object's
+        // offset zero lies below address zero, then one page of object 2 right after.
+        let offset = start + 4 * PAGE_SIZE;
+        map(&mut vmem, start, 3, shared_object_mapping(1, offset, true)).unwrap();
+        let next = start + 3 * PAGE_SIZE;
+        map(&mut vmem, next, 1, shared_object_mapping(2, 0, false)).unwrap();
+        assert_eq!(
+            *backend.shared_allocations.lock(),
+            [start..next, next..next + PAGE_SIZE]
+        );
+
+        let areas: Vec<_> = vmem.iter().map(|(r, a)| (r.clone(), *a)).collect();
+        assert_eq!(areas.len(), 2, "different objects never coalesce");
+        let (_, area) = areas[0];
+        assert_eq!(area.kind(), AreaKind::SharedObject);
+        assert!(
+            area.flags()
+                .contains(VmFlags::VM_SHARED | VmFlags::VM_MAYWRITE)
+        );
+        assert!(!areas[1].1.flags().contains(VmFlags::VM_MAYWRITE));
+
+        // Unmapping the middle page leaves two pieces of the same object, which key futexes by
+        // their offset in it.
+        // SAFETY: Nothing uses the mock pages.
+        unsafe {
+            vmem.remove_mapping(
+                PageRange::<PAGE_SIZE>::new(start + PAGE_SIZE, start + 2 * PAGE_SIZE).unwrap(),
+            )
+        }
+        .unwrap();
+        let keys: Vec<_> = vmem
+            .overlapping(start..next)
+            .map(|(range, area)| area.shared_futex_key(range.start + 8))
+            .collect();
+        let key = |offset: usize| {
+            Some(SharedFutexKey {
+                memory: SharedMemoryId(1),
+                offset: offset as u64 + 8,
+            })
+        };
+        assert_eq!(keys, [key(offset), key(offset + 2 * PAGE_SIZE)]);
+
+        // Views of one object side by side merge only where their offsets continue: offset 0
+        // twice, then the page continuing the second view.
+        let views = next + PAGE_SIZE;
+        for (page, offset) in [(0, 0), (1, 0), (2, PAGE_SIZE)] {
+            map(
+                &mut vmem,
+                views + page * PAGE_SIZE,
+                1,
+                shared_object_mapping(3, offset, false),
+            )
+            .unwrap();
+        }
+        let areas: Vec<_> = vmem
+            .overlapping(views..views + 3 * PAGE_SIZE)
+            .map(|(range, area)| (range.clone(), area.shared_futex_key(range.start + 8)))
+            .collect();
+        let key = Some(SharedFutexKey {
+            memory: SharedMemoryId(3),
+            offset: 8,
+        });
+        assert_eq!(
+            areas,
+            [
+                (views..views + PAGE_SIZE, key),
+                (views + PAGE_SIZE..views + 3 * PAGE_SIZE, key),
+            ]
+        );
+    }
+
+    #[test]
+    fn hinted_shared_object_mapping_retries_below_a_platform_collision() {
+        let rejected = DummyVmemBackend::<true>::TASK_ADDR_MAX - PAGE_SIZE;
+        let backend = dummy_backend::<true>(Some(rejected));
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        // SAFETY: The test owns the mock address space, and a hint replaces nothing.
+        let address = unsafe {
+            vmem.create_shared_object_mapping(
+                None,
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                CreatePagesFlags::TOP_DOWN,
+                MemoryRegionPermissions::READ,
+                None,
+                shared_object_mapping(1, 0, false),
+            )
+        }
+        .unwrap()
+        .as_usize();
+        assert_eq!(address, rejected - PAGE_SIZE);
+        assert_eq!(
+            *backend.calls.lock(),
+            [
+                (
+                    rejected..rejected + PAGE_SIZE,
+                    FixedAddressBehavior::NoReplace
+                ),
+                (
+                    address..address + PAGE_SIZE,
+                    FixedAddressBehavior::NoReplace
+                ),
+            ]
+        );
+        let mapped = address..address + PAGE_SIZE;
+        assert_eq!(*backend.shared_allocations.lock(), [mapped]);
+    }
+
+    #[test]
+    fn shared_object_replacement_collision_preserves_surviving_mappings() {
+        let start = DummyVmemBackend::<true>::TASK_ADDR_MIN;
+        let original = start..start + 3 * PAGE_SIZE;
+        let middle = start + PAGE_SIZE..start + 2 * PAGE_SIZE;
+        let backend = dummy_backend::<true>(Some(middle.start));
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        // SAFETY: The test exclusively owns the mock address space.
+        unsafe {
+            vmem.create_shared_object_mapping(
+                NonZeroAddress::new(start),
+                NonZeroPageSize::new(3 * PAGE_SIZE).unwrap(),
+                CreatePagesFlags::FIXED_ADDR,
+                MemoryRegionPermissions::READ,
+                None,
+                shared_object_mapping(1, PAGE_SIZE, false),
+            )
+        }
+        .unwrap();
+
+        // SAFETY: No users access the mock pages during replacement.
+        let result = unsafe {
+            vmem.create_shared_object_mapping(
+                NonZeroAddress::new(middle.start),
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                CreatePagesFlags::FIXED_ADDR,
+                MemoryRegionPermissions::READ,
+                None,
+                shared_object_mapping(2, 0, false),
+            )
+        };
+        assert!(matches!(
+            result,
+            Err(AllocationError::AddressInUseByPlatform)
+        ));
+        assert_eq!(
+            collect_mappings(&vmem),
+            [start..middle.start, middle.end..start + 3 * PAGE_SIZE]
+        );
+        assert!(vmem.overlapping(middle.clone()).next().is_none());
+        for (address, offset) in [(start, PAGE_SIZE), (middle.end, 3 * PAGE_SIZE)] {
+            let (_, area) = vmem
+                .overlapping(address..address + PAGE_SIZE)
+                .next()
+                .unwrap();
+            assert_eq!(
+                area.shared_futex_key(address),
+                Some(SharedFutexKey {
+                    memory: SharedMemoryId(1),
+                    offset: offset as u64,
+                })
+            );
+        }
+        assert_eq!(
+            *backend.shared_allocations.lock(),
+            core::slice::from_ref(&original)
+        );
+        // SAFETY: No users remain in the mock address space.
+        unsafe { vmem.release_all() }.unwrap();
+    }
+
+    #[test]
+    fn remap_retries_below_a_platform_collision() {
+        let backend = dummy_backend::<true>(None);
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+        let source = DummyVmemBackend::<true>::TASK_ADDR_MIN;
+        unsafe {
+            vmem.create_mapping(
+                NonZeroAddress::new(source),
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                CreatePagesFlags::FIXED_ADDR,
+            )
+        }
+        .unwrap();
+        let rejected = DummyVmemBackend::<true>::TASK_ADDR_MAX - PAGE_SIZE;
+        *backend.rejected_remap_address.lock() = Some(rejected);
+
+        let destination = unsafe {
+            vmem.move_mappings(
+                PageRange::new(source, source + PAGE_SIZE).unwrap(),
+                None,
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+            )
+        }
+        .unwrap()
+        .as_usize();
+
+        assert_eq!(destination, rejected - PAGE_SIZE);
+        assert_eq!(
+            *backend.remap_calls.lock(),
+            [
+                rejected..rejected + PAGE_SIZE,
+                destination..destination + PAGE_SIZE,
+            ]
+        );
     }
 
     #[test]
@@ -1894,6 +3180,33 @@ mod tests {
             [(
                 address..address + PAGE_SIZE,
                 FixedAddressBehavior::Hint(AllocationDirection::TopDown),
+            )]
+        );
+    }
+
+    #[test]
+    fn limited_placement_range_uses_no_replace() {
+        type Backend = DummyVmemBackend<true, UntrackedDummyReservations, true>;
+        let backend = new_dummy_backend::<true, UntrackedDummyReservations, true>(None, None);
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+
+        let address = unsafe {
+            vmem.create_mapping(
+                None,
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                CreatePagesFlags::TOP_DOWN,
+            )
+        }
+        .unwrap()
+        .as_usize();
+
+        assert_eq!(address, Backend::PLACEMENT_ADDR_MAX - PAGE_SIZE);
+        assert_eq!(
+            *backend.calls.lock(),
+            [(
+                address..address + PAGE_SIZE,
+                FixedAddressBehavior::NoReplace,
             )]
         );
     }
@@ -1989,8 +3302,11 @@ mod tests {
         vmm.iter().map(|v| v.0.start..v.0.end).collect()
     }
 
-    fn collect_reservations(
-        vmm: &Vmem<DummyVmemBackend<false, TrackedDummyReservations>, PAGE_SIZE>,
+    fn collect_reservations<const RESERVATION_ALIGN: usize>(
+        vmm: &Vmem<
+            DummyVmemBackend<false, TrackedDummyReservations, false, RESERVATION_ALIGN>,
+            PAGE_SIZE,
+        >,
     ) -> Vec<Range<usize>> {
         vmm.reservations
             .iter()
@@ -2003,6 +3319,252 @@ mod tests {
             VmFlags::VM_READ | VmFlags::VM_WRITE | VmFlags::VM_MAYREAD | VmFlags::VM_MAYWRITE,
             false,
         )
+    }
+
+    #[test]
+    fn reservation_mmap_registers_vma_and_shares_anonymous_pages() {
+        fn check<Store>(platform: &'static DummyVmemBackend<false, Store>)
+        where
+            Store: LinuxReservationStore<DummyVmemBackend<false, Store>, PAGE_SIZE>
+                + ReservationStore<Reservation = DummyReservation<PAGE_SIZE>>
+                + Default
+                + 'static,
+            Store::ReleaseTarget: Into<Range<usize>>,
+        {
+            let base = 0x10_0000;
+            let range = base..base + 2 * PAGE_SIZE;
+            for (shared, file_backed) in [(false, false), (true, false), (true, true)] {
+                platform.shared_allocations.lock().clear();
+                let mut vmem = Vmem::<_, PAGE_SIZE>::new(platform);
+                let mut flags = VmFlags::VM_READ | VmFlags::VM_MAYREAD | VmFlags::VM_MAYEXEC;
+                flags.set(VmFlags::VM_SHARED, shared);
+                let vma = VmArea::new(flags, file_backed);
+                // SAFETY: The mock records mappings without accessing the simulated addresses.
+                let pointer = unsafe {
+                    vmem.insert_mapping(
+                        PageRange::new(range.start, range.end).unwrap(),
+                        vma,
+                        false,
+                        FixedAddressBehavior::NoReplace,
+                    )
+                }
+                .unwrap();
+                assert_eq!(pointer.as_usize(), base);
+                assert_eq!(vmem.vmas.iter().collect::<Vec<_>>(), [(&range, &vma)]);
+                // Shared file-backed areas made here are copies; shared objects map through
+                // `create_shared_object_mapping`.
+                let expected: &[Range<usize>] = if shared && !file_backed {
+                    core::slice::from_ref(&range)
+                } else {
+                    &[]
+                };
+                assert_eq!(*platform.shared_allocations.lock(), expected);
+                // SAFETY: The simulated mapping has no users.
+                unsafe { vmem.release_all() }.unwrap();
+            }
+        }
+
+        check(dummy_backend::<false>(None));
+        check(tracked_dummy_backend(None));
+    }
+
+    #[test]
+    fn tracked_shared_object_mapping_backs_reserved_gaps_and_rolls_back_acquisitions() {
+        type Backend = DummyVmemBackend<false, TrackedDummyReservations, false, 0x1_0000>;
+        let alignment = 0x1_0000;
+        let base = 0x10_0000;
+        let failing = base + alignment - PAGE_SIZE;
+        let backend =
+            new_dummy_backend_with_alignment::<false, TrackedDummyReservations, false, 0x1_0000>(
+                None,
+                Some(failing),
+            );
+        let mut vmem = Vmem::<_, PAGE_SIZE>::new(backend);
+
+        let map = |vmem: &mut Vmem<Backend, PAGE_SIZE>, address, count: usize| {
+            // SAFETY: The test owns the mock address space, and its objects are mock objects.
+            unsafe {
+                vmem.create_shared_object_mapping(
+                    NonZeroAddress::new(address),
+                    NonZeroPageSize::new(count * PAGE_SIZE).unwrap(),
+                    CreatePagesFlags::FIXED_ADDR,
+                    MemoryRegionPermissions::READ,
+                    None,
+                    shared_object_mapping(1, 0, false),
+                )
+            }
+        };
+        // SAFETY: The mock records mappings without accessing the simulated addresses.
+        unsafe {
+            vmem.insert_mapping(
+                PageRange::new(base, base + PAGE_SIZE).unwrap(),
+                read_write_vma(),
+                false,
+                FixedAddressBehavior::NoReplace,
+            )
+        }
+        .unwrap();
+        let first = base..base + alignment;
+        assert_eq!(collect_reservations(&vmem), core::slice::from_ref(&first));
+
+        // An object backs an unmapped gap of an existing reservation without acquiring another.
+        let shared = base + PAGE_SIZE..base + 2 * PAGE_SIZE;
+        map(&mut vmem, shared.start, 1).unwrap();
+        assert_eq!(
+            *backend.shared_allocations.lock(),
+            core::slice::from_ref(&shared)
+        );
+        assert_eq!(collect_reservations(&vmem), core::slice::from_ref(&first));
+
+        // A failed commit releases only the reservation it acquired and maps nothing.
+        let result = map(&mut vmem, failing, 2);
+        assert!(matches!(result, Err(AllocationError::OutOfMemory)));
+        assert_eq!(collect_reservations(&vmem), [first]);
+        let acquired = base + alignment..base + 2 * alignment;
+        assert_eq!(*backend.releases.lock(), core::slice::from_ref(&acquired));
+        assert_eq!(collect_mappings(&vmem), [base..base + PAGE_SIZE, shared]);
+        // SAFETY: No users remain in the mock address space.
+        unsafe { vmem.release_all() }.unwrap();
+    }
+
+    #[test]
+    fn tracked_release_failure_untracks_consumed_reservations_and_preserves_pending() {
+        let base = 0x10_0000;
+        let page = |index: usize| base + index * PAGE_SIZE;
+        let extents = [page(0)..page(1), page(1)..page(2), page(2)..page(3)];
+        for unmap in [false, true] {
+            for failed in 0..extents.len() {
+                let backend = tracked_dummy_backend(None);
+                *backend.rejected_release.lock() = Some(extents[failed].start);
+                let mut vmm = Vmem::<_, PAGE_SIZE>::new(backend);
+                for extent in &extents {
+                    // SAFETY: The mock models disjoint, exclusively owned reservation pieces.
+                    let reservation = unsafe { DummyReservation::new(extent.clone()) };
+                    vmm.reservations.insert(extent.start, reservation);
+                }
+                vmm.vmas.insert(page(0)..page(3), read_write_vma());
+
+                let result = if unmap {
+                    // SAFETY: These simulated mappings have no active users.
+                    unsafe {
+                        vmm.reservations
+                            .unmap(backend, &mut vmm.vmas, page(0)..page(3))
+                    }
+                } else {
+                    // SAFETY: These simulated mappings have no active users.
+                    unsafe { vmm.release_all() }
+                };
+                assert!(matches!(result, Err(DeallocationError::AlreadyUnallocated)));
+                assert_eq!(*backend.releases.lock(), extents[..=failed]);
+                assert_eq!(collect_reservations(&vmm), extents[failed + 1..]);
+                let pending_range = page(failed + 1)..page(3);
+                let pending: &[Range<usize>] = if pending_range.is_empty() {
+                    &[]
+                } else {
+                    core::slice::from_ref(&pending_range)
+                };
+                assert_eq!(collect_mappings(&vmm), pending);
+
+                *backend.rejected_release.lock() = None;
+                // SAFETY: The remaining simulated mappings still have no active users.
+                unsafe { vmm.release_all() }.unwrap();
+                assert_eq!(*backend.releases.lock(), extents);
+                assert_eq!(collect_reservations(&vmm), []);
+                assert_eq!(collect_mappings(&vmm), []);
+            }
+        }
+    }
+
+    #[test]
+    fn tracked_unmap_retains_unaligned_reservations_until_teardown() {
+        let base = 0x10_0000;
+        let alignment = 0x1_0000;
+        let backend =
+            new_dummy_backend_with_alignment::<false, TrackedDummyReservations, false, 0x1_0000>(
+                None, None,
+            );
+        let mut vmm = Vmem::<_, PAGE_SIZE>::new(backend);
+        let extents = [
+            base..base + PAGE_SIZE,
+            base + PAGE_SIZE..base + 3 * PAGE_SIZE,
+            base + 3 * PAGE_SIZE..base + alignment,
+            base + alignment..base + 2 * alignment,
+        ];
+        for extent in &extents {
+            // SAFETY: The mock models disjoint, exclusively owned native reservation pieces.
+            let reservation = unsafe { DummyReservation::new(extent.clone()) };
+            vmm.reservations.insert(extent.start, reservation);
+        }
+        vmm.vmas
+            .insert(base..base + 2 * alignment, read_write_vma());
+        for extent in &extents {
+            // SAFETY: The simulated mappings have no active users.
+            unsafe { vmm.remove_mapping(PageRange::new(extent.start, extent.end).unwrap()) }
+                .unwrap();
+        }
+        assert!(vmm.vmas.is_empty());
+        assert_eq!(*backend.releases.lock(), [extents[3].clone()]);
+        assert_eq!(*backend.decommits.lock(), extents[..3]);
+        assert_eq!(
+            vmm.reservations
+                .iter()
+                .map(|(_, reservation)| reservation.range())
+                .collect::<Vec<_>>(),
+            extents[..3]
+        );
+        // SAFETY: All simulated pages are unused, including retained unmapped reservations.
+        unsafe { vmm.release_all() }.unwrap();
+        assert_eq!(
+            *backend.releases.lock(),
+            [
+                extents[3].clone(),
+                extents[0].clone(),
+                extents[1].clone(),
+                extents[2].clone()
+            ]
+        );
+        assert_eq!(vmm.reservations.iter().count(), 0);
+    }
+
+    #[test]
+    fn tracked_unmap_releases_middle_reservation_of_coalesced_vma() {
+        let base = 0x10_0000;
+        let page = |index: usize| base + index * PAGE_SIZE;
+        for edge_pages in [1, 2] {
+            let mut vmm = Vmem::new(tracked_dummy_backend(None));
+            for extent in [
+                page(0)..page(edge_pages),
+                page(edge_pages)..page(edge_pages + 1),
+                page(edge_pages + 1)..page(2 * edge_pages + 1),
+            ] {
+                // SAFETY: The mock models disjoint, exclusively owned reservations.
+                let reservation = unsafe { DummyReservation::new(extent.clone()) };
+                vmm.reservations.insert(extent.start, reservation);
+            }
+            vmm.vmas
+                .insert(page(0)..page(2 * edge_pages + 1), read_write_vma());
+            // SAFETY: No simulated page has active users, including partially unmapped edges.
+            unsafe { vmm.remove_mapping(PageRange::new(page(1), page(2 * edge_pages)).unwrap()) }
+                .unwrap();
+            assert_eq!(
+                *vmm.platform.releases.lock(),
+                core::slice::from_ref(&(page(edge_pages)..page(edge_pages + 1)))
+            );
+            assert_eq!(
+                collect_reservations(&vmm),
+                [
+                    page(0)..page(edge_pages),
+                    page(edge_pages + 1)..page(2 * edge_pages + 1),
+                ]
+            );
+            assert_eq!(
+                collect_mappings(&vmm),
+                [
+                    page(0)..page(1),
+                    page(2 * edge_pages)..page(2 * edge_pages + 1)
+                ]
+            );
+        }
     }
 
     #[test]
@@ -2051,7 +3613,7 @@ mod tests {
         unsafe { vmm.remove_mapping(PageRange::new(page(8), page(9)).unwrap()) }.unwrap();
         assert_eq!(*vmm.platform.releases.lock(), vec![page(8)..page(9)]);
 
-        unsafe { vmm.release_all() };
+        unsafe { vmm.release_all() }.unwrap();
         assert_eq!(
             *vmm.platform.releases.lock(),
             [page(8)..page(9), page(0)..page(4)]
@@ -2097,6 +3659,64 @@ mod tests {
     }
 
     #[test]
+    fn tracked_replacement_involving_shared_pages_detaches_them_first() {
+        let base = 0x10_0000;
+        let target = base + PAGE_SIZE..base + 2 * PAGE_SIZE;
+        let private = read_write_vma();
+        let shared = VmArea::new(private.flags() | VmFlags::VM_SHARED, false);
+        for (previous, replacement) in [(private, shared), (shared, private), (shared, shared)] {
+            for commit_fails in [false, true] {
+                let backend = tracked_dummy_backend(commit_fails.then_some(target.start));
+                let mut vmm = Vmem::new(backend);
+                // SAFETY: The mock only records mappings; the fixture owns all simulated pages.
+                unsafe {
+                    vmm.insert_mapping(
+                        PageRange::new(base, target.end).unwrap(),
+                        previous,
+                        false,
+                        FixedAddressBehavior::NoReplace,
+                    )
+                }
+                .unwrap();
+                let original_calls = backend.calls.lock().clone();
+                backend.shared_allocations.lock().clear();
+                // SAFETY: The simulated replacement has no active users.
+                let result = unsafe {
+                    vmm.insert_mapping(
+                        PageRange::new(target.start, target.end).unwrap(),
+                        replacement,
+                        false,
+                        FixedAddressBehavior::Replace,
+                    )
+                };
+                // Like Linux, a failed replacement leaves the replaced pages unmapped.
+                let mut expected_mappings = RangeMap::new();
+                expected_mappings.insert(base..target.start, previous);
+                let mut expected_decommits = vec![target.clone()];
+                if commit_fails {
+                    assert!(matches!(result, Err(AllocationError::OutOfMemory)));
+                    expected_decommits.push(target.clone());
+                } else {
+                    assert_eq!(result.unwrap().as_usize(), target.start);
+                    expected_mappings.insert(target.clone(), replacement);
+                }
+                assert_eq!(vmm.vmas, expected_mappings);
+                assert_eq!(*backend.decommits.lock(), expected_decommits);
+                let expected_shared: &[Range<usize>] =
+                    if replacement.is_shared_anonymous() && !commit_fails {
+                        core::slice::from_ref(&target)
+                    } else {
+                        &[]
+                    };
+                assert_eq!(*backend.shared_allocations.lock(), expected_shared);
+                assert_eq!(*backend.calls.lock(), original_calls);
+                assert_eq!(collect_reservations(&vmm), vec![base..target.end]);
+                assert!(backend.releases.lock().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn tracked_replace_zeroes_existing_contents() {
         let layout = core::alloc::Layout::from_size_align(2 * PAGE_SIZE, PAGE_SIZE).unwrap();
         // SAFETY: The layout is nonzero; the buffer models committed pages and is freed below.
@@ -2137,7 +3757,7 @@ mod tests {
 
     #[test]
     fn test_vmm_mapping() {
-        let start_addr: usize = 0x1_0000;
+        let start_addr = DummyVmemBackend::<false>::TASK_ADDR_MIN;
         let range = PageRange::new(start_addr, start_addr + 12 * PAGE_SIZE).unwrap();
         let mut vmm = Vmem::new(dummy_backend::<false>(None));
 
@@ -2345,6 +3965,238 @@ mod tests {
                 DummyVmemBackend::<false>::TASK_ADDR_MAX - PAGE_SIZE
                     ..DummyVmemBackend::<false>::TASK_ADDR_MAX,
             ]
+        );
+    }
+
+    #[test]
+    fn fixed_mappings_respect_task_address_bounds() {
+        let mut vmm = Vmem::new(dummy_backend::<false>(None));
+        let vma = VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false);
+
+        let below_min = PageRange::new(
+            DummyVmemBackend::<false>::TASK_ADDR_MIN - PAGE_SIZE,
+            DummyVmemBackend::<false>::TASK_ADDR_MIN,
+        )
+        .unwrap();
+        assert!(matches!(
+            unsafe { vmm.insert_mapping(below_min, vma, false, FixedAddressBehavior::NoReplace,) },
+            Err(AllocationError::BelowMinAddress)
+        ));
+
+        let above_max = PageRange::new(
+            DummyVmemBackend::<false>::TASK_ADDR_MAX,
+            DummyVmemBackend::<false>::TASK_ADDR_MAX + PAGE_SIZE,
+        )
+        .unwrap();
+        assert!(matches!(
+            unsafe { vmm.insert_mapping(above_max, vma, false, FixedAddressBehavior::NoReplace,) },
+            Err(AllocationError::AboveMaxAddress)
+        ));
+    }
+
+    #[test]
+    fn inaccessible_areas_remember_whether_they_had_access() {
+        let start = DummyVmemBackend::<false>::TASK_ADDR_MIN;
+        let mut vmm = Vmem::new(dummy_backend::<false>(None));
+        unsafe {
+            vmm.create_pages(
+                Some(NonZeroAddress::new(start).unwrap()),
+                NonZeroPageSize::new(3 * PAGE_SIZE).unwrap(),
+                CreatePagesFlags::FIXED_ADDR,
+                MemoryRegionPermissions::empty(),
+                None,
+            )
+        }
+        .unwrap();
+        let accessed = PageRange::new(start + PAGE_SIZE, start + 2 * PAGE_SIZE).unwrap();
+        for permissions in [
+            MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE,
+            MemoryRegionPermissions::empty(),
+        ] {
+            unsafe { vmm.protect_mapping(accessed, permissions) }.unwrap();
+        }
+        assert_eq!(
+            contents_by_area(&vmm),
+            [
+                (start..start + PAGE_SIZE, false),
+                (start + PAGE_SIZE..start + 2 * PAGE_SIZE, true),
+                (start + 2 * PAGE_SIZE..start + 3 * PAGE_SIZE, false),
+            ]
+        );
+
+        // Growing in place treats areas that differ only in whether they may hold data as one,
+        // without merging them.
+        unsafe {
+            vmm.resize_mapping(
+                PageRange::new(start, start + 3 * PAGE_SIZE).unwrap(),
+                NonZeroPageSize::new(4 * PAGE_SIZE).unwrap(),
+            )
+        }
+        .unwrap();
+        let blocker = start + 5 * PAGE_SIZE..start + 6 * PAGE_SIZE;
+        unsafe {
+            vmm.create_mapping(
+                NonZeroAddress::new(blocker.start),
+                NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                VmArea::new(VmFlags::VM_READ | VmFlags::VM_MAYREAD, false),
+                CreatePagesFlags::FIXED_ADDR,
+            )
+        }
+        .unwrap();
+        let split = [
+            (start..start + PAGE_SIZE, false),
+            (start + PAGE_SIZE..start + 2 * PAGE_SIZE, true),
+            (start + 2 * PAGE_SIZE..start + 4 * PAGE_SIZE, false),
+            (blocker, true),
+        ];
+        assert_eq!(contents_by_area(&vmm), split);
+
+        // Failed growth and moves leave them apart.
+        let grown = PageRange::new(start, start + 4 * PAGE_SIZE).unwrap();
+        let huge = NonZeroPageSize::new(usize::MAX & !(PAGE_SIZE - 1)).unwrap();
+        assert!(matches!(
+            unsafe { vmm.resize_mapping(grown, NonZeroPageSize::new(6 * PAGE_SIZE).unwrap()) },
+            Err(VmemResizeError::RangeOccupied(_))
+        ));
+        assert!(matches!(
+            unsafe { vmm.resize_mapping(grown, huge) },
+            Err(VmemResizeError::OutOfMemory)
+        ));
+        assert!(matches!(
+            unsafe { vmm.move_mappings(grown, None, huge) },
+            Err(VmemMoveError::OutOfMemory)
+        ));
+        assert_eq!(contents_by_area(&vmm), split);
+
+        // Moving them makes one area that may hold data.
+        let moved =
+            unsafe { vmm.move_mappings(grown, None, NonZeroPageSize::new(4 * PAGE_SIZE).unwrap()) }
+                .unwrap()
+                .as_usize();
+        let areas = vmm
+            .iter()
+            .map(|(range, vma)| (range.clone(), vma.flags()))
+            .collect::<Vec<_>>();
+        assert_eq!(areas.len(), 2);
+        assert_eq!(areas[1].0, moved..moved + 4 * PAGE_SIZE);
+        assert!(areas[1].1.contains(VmFlags::VM_HAS_CONTENTS));
+        assert!(!areas[1].1.intersects(VmFlags::VM_ACCESS_FLAGS));
+    }
+
+    #[test]
+    fn growing_across_distinct_areas_fails_before_size_overflows() {
+        let start = DummyVmemBackend::<false>::TASK_ADDR_MIN;
+        let mut vmm = Vmem::new(dummy_backend::<false>(None));
+        for (offset, flags) in [
+            (0, VmFlags::VM_READ | VmFlags::VM_MAYREAD),
+            (PAGE_SIZE, VmFlags::VM_MAYREAD),
+        ] {
+            unsafe {
+                vmm.create_mapping(
+                    NonZeroAddress::new(start + offset),
+                    NonZeroPageSize::new(PAGE_SIZE).unwrap(),
+                    VmArea::new(flags, false),
+                    CreatePagesFlags::FIXED_ADDR,
+                )
+            }
+            .unwrap();
+        }
+
+        assert!(matches!(
+            unsafe {
+                vmm.resize_mapping(
+                    PageRange::new(start, start + 2 * PAGE_SIZE).unwrap(),
+                    NonZeroPageSize::new(usize::MAX & !(PAGE_SIZE - 1)).unwrap(),
+                )
+            },
+            Err(VmemResizeError::InvalidAddr { .. })
+        ));
+    }
+
+    fn contents_by_area(vmm: &Vmem<DummyVmemBackend, PAGE_SIZE>) -> Vec<(Range<usize>, bool)> {
+        vmm.iter()
+            .map(|(range, vma)| {
+                let contents = vma.flags().contains(VmFlags::VM_HAS_CONTENTS);
+                (range.clone(), contents)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn copying_remap_passes_only_access_permissions() {
+        let backend: &'static DummyVmemBackend = Box::leak(Box::new(DummyVmemBackend {
+            rejected_address: None,
+            rejected_remap_address: Mutex::new(None),
+            remap_unsupported: true,
+            remap_calls: Mutex::new(Vec::new()),
+            rejected_commit: None,
+            calls: Mutex::new(Vec::new()),
+            decommits: Mutex::new(Vec::new()),
+            shared_allocations: Mutex::new(Vec::new()),
+            rejected_release: Mutex::new(None),
+            releases: Mutex::new(Vec::new()),
+            permission_updates: Mutex::new(Vec::new()),
+            store: core::marker::PhantomData,
+        }));
+        let data = (0..2 * PAGE_SIZE)
+            .map(|i| u8::try_from(i % 251).unwrap() + 1)
+            .collect::<Vec<_>>();
+        // The copy goes through the mapped addresses, so back them with real memory.
+        let memory = vec![0u8; 9 * PAGE_SIZE].leak();
+        let aligned = memory.as_ptr().align_offset(PAGE_SIZE);
+        let pages = &mut memory[aligned..aligned + 8 * PAGE_SIZE];
+        pages[..data.len()].copy_from_slice(&data);
+        let start = pages.as_mut_ptr() as usize;
+        let flags = VmFlags::VM_READ
+            | VmFlags::VM_WRITE
+            | VmFlags::VM_MAYREAD
+            | VmFlags::VM_MAYWRITE
+            | VmFlags::VM_MAYSHARE;
+        let mut vmm = Vmem::new(backend);
+        unsafe {
+            vmm.create_mapping(
+                NonZeroAddress::new(start),
+                NonZeroPageSize::new(2 * PAGE_SIZE).unwrap(),
+                VmArea::new(flags, false),
+                CreatePagesFlags::FIXED_ADDR,
+            )
+        }
+        .unwrap();
+
+        let destination = unsafe {
+            vmm.move_mappings(
+                PageRange::new(start, start + 2 * PAGE_SIZE).unwrap(),
+                NonZeroAddress::new(start + 4 * PAGE_SIZE),
+                NonZeroPageSize::new(4 * PAGE_SIZE).unwrap(),
+            )
+        }
+        .unwrap()
+        .as_usize();
+
+        assert_eq!(destination, start + 4 * PAGE_SIZE);
+        assert_eq!(
+            TransparentConstPtr::<u8>::from_usize(destination)
+                .to_owned_slice(data.len())
+                .unwrap()[..],
+            data[..]
+        );
+        assert_eq!(
+            *backend.permission_updates.lock(),
+            [(
+                destination..destination + 4 * PAGE_SIZE,
+                MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE,
+            )]
+        );
+        let vmas = vmm
+            .iter()
+            .map(|(range, vma)| (range.clone(), vma.flags()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vmas,
+            [(
+                destination..destination + 4 * PAGE_SIZE,
+                flags | VmFlags::VM_HAS_CONTENTS
+            )]
         );
     }
 }

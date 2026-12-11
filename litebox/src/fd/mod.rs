@@ -668,6 +668,14 @@ impl RawDescriptorStorage {
         Self { stored_fds: vec![] }
     }
 
+    /// Create a raw descriptor store with `len` empty slots, so a descriptor can be stored at any
+    /// raw integer below `len` in any order.
+    pub fn with_len(len: usize) -> Self {
+        Self {
+            stored_fds: core::iter::repeat_with(|| None).take(len).collect(),
+        }
+    }
+
     /// Get the corresponding integer value of the provided `fd`.
     ///
     /// This explicitly consumes the `fd`.
@@ -1038,42 +1046,3 @@ impl Drop for OwnedFd {
         }
     }
 }
-
-/// Enable FD support for a particular subsystem conveniently
-#[doc(hidden)]
-macro_rules! enable_fds_for_subsystem {
-    (
-        $(@ $($sys_param:ident $(: { $($sys_constraint:tt)* })?),*;)?
-        $system:ty;
-        $(@ $($ent_param:ident $(: { $($ent_constraint:tt)* })?),*;)?
-        $entry:ty;
-        $(-> $fd:ident $(<$($fd_param:ident),*>)?;)?
-    ) => {
-        #[doc(hidden)]
-        // This wrapper type exists just to make sure `$entry` itself is not public, but we can
-        // still satisfy requirements for `FdEnabledSubsystem`.
-        pub struct DescriptorEntry $(< $($ent_param $(: $($ent_constraint)*)?),* >)? {
-            entry: $entry,
-        }
-        impl $(< $($sys_param $(: $($sys_constraint)*)?),* >)? $crate::fd::FdEnabledSubsystem
-            for $system
-        {
-            type Entry = DescriptorEntry $(< $($ent_param),* >)?;
-        }
-        impl $(< $($ent_param $(: $($ent_constraint)*)?),* >)? $crate::fd::FdEnabledSubsystemEntry
-            for DescriptorEntry $(< $($ent_param),* >)?
-        {
-        }
-        impl $(< $($ent_param $(: $($ent_constraint)*)?),* >)? From<$entry>
-            for DescriptorEntry $(< $($ent_param),* >)?
-        {
-            fn from(entry: $entry) -> Self {
-                Self { entry }
-            }
-        }
-        $(
-            pub type $fd $(<$($fd_param),*>)? = $crate::fd::TypedFd<$system>;
-        )?
-    };
-}
-pub(crate) use enable_fds_for_subsystem;

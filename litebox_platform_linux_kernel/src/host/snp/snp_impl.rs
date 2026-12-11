@@ -100,22 +100,6 @@ fn current() -> Option<&'static mut bindings::vsbox_task> {
     }
 }
 
-impl SnpLinuxKernel {
-    pub fn init_task(
-        &self,
-        boot_params: &bindings::vmpl2_boot_params,
-    ) -> litebox_common_linux::TaskParams {
-        litebox_common_linux::TaskParams {
-            pid: boot_params.pid,
-            ppid: boot_params.ppid,
-            uid: boot_params.uid,
-            gid: boot_params.gid,
-            euid: boot_params.euid,
-            egid: boot_params.egid,
-        }
-    }
-}
-
 unsafe impl litebox::platform::ThreadLocalStorageProvider for SnpLinuxKernel {
     fn get_thread_local_storage() -> *mut () {
         let tls = get_tls();
@@ -282,6 +266,28 @@ impl litebox::platform::ThreadProvider for SnpLinuxKernel {
     fn interrupt_thread(&self, tid: &Self::ThreadHandle) {
         let _ = HostSnpInterface::interrupt(*tid);
     }
+
+    /// Moves `ctx` back over the guest's `syscall`, which enters [`handle_syscall`] directly.
+    fn rewind_syscall(&self, ctx: &mut Self::ExecutionContext) {
+        ctx.rip = ctx.rip.wrapping_sub(SYSCALL_INSTRUCTION_LEN);
+    }
+}
+
+/// Length of the `syscall` instruction (`0F 05`).
+const SYSCALL_INSTRUCTION_LEN: usize = 2;
+
+// TODO: Preserve guest XSAVE state; signal frames currently expose only this
+// initial-state placeholder until SNP floating-point support is implemented.
+impl litebox::platform::GuestVectorStateProvider for SnpLinuxKernel {
+    type GuestVectorState = litebox_common_linux::GuestVectorState;
+
+    fn get_guest_vector_state(&self) -> Self::GuestVectorState {
+        litebox_common_linux::GuestVectorState::initial(
+            litebox::arch::x86_64::xstate::XsaveLayout::get(),
+        )
+    }
+
+    fn set_guest_vector_state(&self, _state: &Self::GuestVectorState) {}
 }
 
 impl litebox::platform::TimerProvider for SnpLinuxKernel {
@@ -325,9 +331,6 @@ const PAGE_SIZE: u64 = litebox_common_linux::PAGE_SIZE as u64;
 const PHYS_ADDR_MAX: u64 = 0x10_0000_0000u64; // 64GB
 
 const NR_SYSCALL_FUTEX: u32 = 202;
-const NR_SYSCALL_GETRANDOM: u32 = 318;
-const NR_SYSCALL_READ: u32 = 0;
-const NR_SYSCALL_WRITE: u32 = 1;
 const NR_SYSCALL_EXIT: u32 = 60;
 const NR_SYSCALL_EXIT_GROUP: u32 = 231;
 const NR_SYSCALL_CLONE3: u32 = 435;
@@ -433,26 +436,6 @@ impl HostSnpInterface {
 }
 
 impl HostInterface for HostSnpInterface {
-    fn send_ip_packet(packet: &[u8]) -> Result<usize, Errno> {
-        let mut req = bindings::SnpVmplRequestArgs::new_request(
-            bindings::SNP_VMPL_TUN_WRITE_REQ,
-            3,
-            [packet.as_ptr() as u64, packet.len() as u64, 0, 0, 0, 0],
-        );
-        Self::request(&mut req);
-        Self::parse_result(req.ret)
-    }
-
-    fn receive_ip_packet(packet: &mut [u8]) -> Result<usize, Errno> {
-        let mut req = bindings::SnpVmplRequestArgs::new_request(
-            bindings::SNP_VMPL_TUN_READ_REQ,
-            3,
-            [packet.as_ptr() as u64, packet.len() as u64, 0, 0, 0, 0],
-        );
-        Self::request(&mut req);
-        Self::parse_result(req.ret)
-    }
-
     fn log(msg: &str) {
         ghcb_prints(msg);
     }
@@ -535,36 +518,6 @@ impl HostInterface for HostSnpInterface {
         .map(|_| ())
     }
 
-    fn read_from_stdin(buf: &mut [u8]) -> Result<usize, Errno> {
-        Self::syscalls(SyscallN::<3, NR_SYSCALL_READ> {
-            args: [
-                litebox_common_linux::STDIN_FILENO as u64,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-            ],
-        })
-    }
-
-    fn write_to(stream: litebox::platform::StdioOutStream, buf: &[u8]) -> Result<usize, Errno> {
-        Self::syscalls(SyscallN::<3, NR_SYSCALL_WRITE> {
-            args: [
-                u64::from(
-                    match stream {
-                        litebox::platform::StdioOutStream::Stdout => {
-                            litebox_common_linux::STDOUT_FILENO
-                        }
-                        litebox::platform::StdioOutStream::Stderr => {
-                            litebox_common_linux::STDERR_FILENO
-                        }
-                    }
-                    .reinterpret_as_unsigned(),
-                ),
-                buf.as_ptr() as u64,
-                buf.len() as u64,
-            ],
-        })
-    }
-
     fn current_system_time() -> core::time::Duration {
         const NR_SYSCALL_CLOCK_GETTIME: u32 = 228;
         let mut t = litebox_common_linux::Timespec {
@@ -587,32 +540,6 @@ impl HostInterface for HostSnpInterface {
         });
         unreachable!("Should not return to the caller after terminating the process");
     }
-}
-
-impl litebox::platform::CrngProvider for SnpLinuxKernel {
-    fn fill_bytes_crng(&self, buf: &mut [u8]) {
-        fill_bytes_from_host(buf, |buf| {
-            HostSnpInterface::syscalls(SyscallN::<3, NR_SYSCALL_GETRANDOM> {
-                args: [buf.as_mut_ptr() as u64, buf.len() as u64, 0],
-            })
-        })
-        .expect("getrandom failed");
-    }
-}
-
-fn fill_bytes_from_host(
-    mut buf: &mut [u8],
-    mut getrandom: impl FnMut(&mut [u8]) -> Result<usize, Errno>,
-) -> Result<(), Errno> {
-    while !buf.is_empty() {
-        match getrandom(buf) {
-            Ok(len) if len <= buf.len() && len != 0 => buf = &mut buf[len..],
-            Ok(_) => return Err(Errno::EIO),
-            Err(Errno::EINTR) => {}
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 impl litebox::platform::SignalProvider for SnpLinuxKernel {

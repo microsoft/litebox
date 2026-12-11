@@ -1,0 +1,18 @@
+[package]
+name = "litebox_optee_test_client"
+version = "0.1.0"
+edition = "2024"
+description = "Test client for OP-TEE on the VM kernel: a stand-in for the normal world's OP-TEE driver, and a scripted client"
+
+[dependencies]
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+litebox_common_optee = { version = "0.1.0", path = "../litebox_common_optee" }
+litebox_service_optee = { version = "0.1.0", path = "../litebox_service_optee" }
+litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+log = { version = "0.4", default-features = false }
+serde = { version = "1.0.142", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0.142", default-features = false, features = ["alloc"] }
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+
+[lints]
+workspace = true

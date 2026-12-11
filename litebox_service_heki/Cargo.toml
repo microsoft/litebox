@@ -23,13 +23,13 @@ thiserror = { version = "2.0.6", default-features = false }
 once_cell = { version = "1.20.2", default-features = false, features = ["alloc", "race"] }
 elf = { version = "0.8.0", default-features = false }
 cms = { version = "0.2.3", default-features = false, features = ["alloc"] }
-rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
-sha2 = { version = "0.11", default-features = false, features = ["oid"] }
+rsa = { version = "0.9.10", default-features = false }
+sha2 = { version = "0.10.9", default-features = false, features = ["oid"] }
 x509-cert = { version = "0.2.5", default-features = false }
 const-oid = { version = "0.9.6", default-features = false, features = ["db"] }
-authenticode = { version = "0.7.0", default-features = false, features = ["object"] }
-object = { version = "0.41", default-features = false, features = ["pe"] }
-digest = { version = "0.11", default-features = false }
+authenticode = { version = "0.4.3", default-features = false, features = ["object"] }
+object = { version = "0.36.7", default-features = false, features = ["pe"] }
+digest = { version = "0.10.7", default-features = false }
 
 [lints]
 workspace = true

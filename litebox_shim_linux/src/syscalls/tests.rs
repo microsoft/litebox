@@ -1,83 +1,121 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use litebox::fs::{Mode, OFlags};
-use litebox_common_linux::{AtFlags, EfdFlags, FcntlArg, FileDescriptorFlags, errno::Errno};
+use litebox_broker_protocol::fd::GuestFd;
+use litebox_broker_protocol::fs::{FileMode as Mode, FileSeekWhence as SeekWhence};
+use litebox_common_linux::{
+    AtFlags, EfdFlags, EpollCreateFlags, FcntlArg, FileDescriptorFlags, IoctlArg, OFlags,
+    PidfdFlags, errno::Errno,
+};
 use zerocopy::FromBytes as _;
 
-use crate::UserPtrMut;
+use crate::{UserPtr, UserPtrMut};
 
-#[cfg(target_arch = "x86_64")]
 use litebox::shim::{Exception, ExceptionInfo};
-#[cfg(target_arch = "x86_64")]
 use litebox_common_linux::PtRegs;
+#[cfg(target_arch = "riscv64")]
+use litebox_common_linux::signal::BUS_ADRERR;
 #[cfg(target_arch = "x86_64")]
-use litebox_common_linux::signal::{FPE_INTDIV, ILL_ILLOPN, SI_KERNEL, SiginfoData, Signal};
+use litebox_common_linux::signal::FPE_INTDIV;
+use litebox_common_linux::signal::{ILL_ILLOPN, SI_KERNEL, SiginfoData, Signal};
 
 extern crate std;
-
-const TEST_TAR_FILE: &[u8] = include_bytes!("../../../litebox/src/fs/test.tar");
 
 /// The concrete platform used by the shim's unit tests.
 ///
 /// This is selected by the build target so the tests can run against whichever
-/// userland platform matches the host (Linux or Windows) rather than being
+/// userland platform matches the host rather than being
 /// hard-wired to one.
 #[cfg(target_os = "linux")]
 pub(crate) use litebox_platform_linux_userland::LinuxUserland as TestPlatform;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use litebox_platform_macos_userland::MacosUserland4K as TestPlatform;
 #[cfg(target_os = "windows")]
-pub(crate) use litebox_platform_windows_userland::WindowsUserland as TestPlatform;
+pub(crate) type TestPlatform =
+    litebox_platform_windows_userland::WindowsUserland<{ litebox_common_linux::PAGE_SIZE }>;
 
 /// Returns the process-wide test platform, initializing it once.
-pub(crate) fn test_platform(tun_device_name: Option<&str>) -> &'static TestPlatform {
+pub(crate) fn test_platform() -> &'static TestPlatform {
     static PLATFORM: std::sync::OnceLock<&'static TestPlatform> = std::sync::OnceLock::new();
     PLATFORM.get_or_init(|| {
-        // Only the Linux userland platform takes a tun device name.
-        #[cfg(target_os = "linux")]
-        {
-            TestPlatform::new(tun_device_name)
-        }
+        let platform = TestPlatform::new();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        platform.set_guest_tls_mode(litebox_platform_linux_userland::GuestTlsMode::Linux);
         #[cfg(target_os = "windows")]
-        {
-            let _ = tun_device_name;
-            TestPlatform::new()
-        }
+        TestPlatform::set_guest_tls_mode(litebox_platform_windows_userland::GuestTlsMode::Linux);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        litebox_platform_macos_userland::set_guest_abi(
+            litebox_platform_macos_userland::GuestAbi::Linux,
+        );
+        platform
     })
 }
 
+/// Returns a task connected to the process-wide in-memory test broker.
 #[must_use]
-pub(crate) fn init_platform(tun_device_name: Option<&str>) -> crate::Task<TestPlatform> {
-    let platform = test_platform(tun_device_name);
+pub(crate) fn init_platform() -> crate::Task<TestPlatform> {
+    let platform = test_platform();
+    let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+    let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+    shim_builder.build().0.new_test_task()
+}
 
-    let shim_builder = crate::LinuxShimBuilder::new(platform);
-    let in_mem =
-        litebox::fs::in_mem::InMem::new_initialized(crate::default_fs_entries().chain([(
-            "/",
-            litebox::fs::in_mem::InitialNode::Directory {
-                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                owner: litebox::fs::UserInfo::ROOT,
-            },
-        )]));
-    let fs = alloc::sync::Arc::new(shim_builder.default_fs(in_mem, TEST_TAR_FILE.into()));
-    let task = shim_builder.build().0.new_test_task(fs);
+/// Blocks `signal` for `task`, then sends it to `task`, so it stays pending.
+pub(crate) fn block_and_raise(task: &crate::Task<TestPlatform>, signal: Signal) {
+    sigprocmask(
+        task,
+        litebox_common_linux::signal::SigmaskHow::SIG_BLOCK,
+        litebox_common_linux::signal::SigSet::empty().with(signal),
+    );
+    task.sys_tkill(task.tid(), signal.as_i32())
+        .expect("tkill failed");
+}
 
-    if tun_device_name.is_some() {
-        let global = task.global.clone();
-        // Start a background thread to perform network interaction
-        // Naive implementation for testing purpose only
-        std::thread::spawn(move || {
-            loop {
-                while global
-                    .net
-                    .lock()
-                    .perform_platform_interaction()
-                    .call_again_immediately()
-                {}
-                core::hint::spin_loop();
-            }
-        });
+/// Changes `task`'s signal mask with `set` as `how` says.
+pub(crate) fn sigprocmask(
+    task: &crate::Task<TestPlatform>,
+    how: litebox_common_linux::signal::SigmaskHow,
+    set: litebox_common_linux::signal::SigSet,
+) {
+    task.sys_rt_sigprocmask(
+        how,
+        Some(UserPtr::from_ptr(&raw const set)),
+        None,
+        core::mem::size_of::<litebox_common_linux::signal::SigSet>(),
+    )
+    .expect("rt_sigprocmask failed");
+}
+
+/// Makes SIGCHLD pending for `task`. SIGCHLD is ignored by default, but is queued while
+/// blocked, so once unblocked it interrupts waits, yet runs no handler.
+pub(crate) fn queue_ignored_sigchld(task: &crate::Task<TestPlatform>) {
+    block_and_raise(task, Signal::SIGCHLD);
+    sigprocmask(
+        task,
+        litebox_common_linux::signal::SigmaskHow::SIG_UNBLOCK,
+        litebox_common_linux::signal::SigSet::empty().with(Signal::SIGCHLD),
+    );
+    assert!(task.has_pending_signals(), "SIGCHLD should be pending");
+}
+
+pub(crate) fn create_directory(task: &crate::Task<TestPlatform>, path: &str) {
+    task.sys_mkdirat(litebox_common_linux::AT_FDCWD, path, 0o777)
+        .expect("the test directory must be created");
+}
+
+pub(crate) fn create_file(task: &crate::Task<TestPlatform>, path: &str, data: &[u8]) {
+    let fd = task
+        .sys_open(
+            path,
+            OFlags::CREAT | OFlags::EXCL | OFlags::WRONLY,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+        )
+        .expect("the test file must be created");
+    let fd = i32::try_from(fd).unwrap();
+    if !data.is_empty() {
+        assert_eq!(task.sys_write(fd, data, None), Ok(data.len()));
     }
-    task
+    task.sys_close(fd).expect("the test file must close");
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -85,8 +123,8 @@ pub(crate) fn init_platform(tun_device_name: Option<&str>) -> crate::Task<TestPl
 fn exceptions_queue_their_corresponding_signals() {
     const FAULT_PC: usize = 0x4444_0000;
 
-    let task = init_platform(None);
-    let ctx = PtRegs {
+    let task = init_platform();
+    let mut ctx = PtRegs {
         rip: FAULT_PC,
         ..Default::default()
     };
@@ -112,8 +150,114 @@ fn exceptions_queue_their_corresponding_signals() {
                 error_code: 0,
                 cr2: 0,
                 kernel_mode: false,
+                bus_error: false,
             },
-            &ctx,
+            &mut ctx,
+        );
+
+        let siginfo = task.take_pending_siginfo(signal);
+        assert_eq!(siginfo.code, code);
+        let actual_data = siginfo.data.pad;
+        let expected_data = SiginfoData::new_addr(addr).pad;
+        assert_eq!(actual_data, expected_data);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exceptions_queue_their_corresponding_signals() {
+    const FAULT_PC: usize = 0x4444_0000;
+    const FAULT_ADDRESS: usize = 0x5555_0000;
+
+    let task = init_platform();
+    let mut ctx = PtRegs {
+        pc: FAULT_PC,
+        ..Default::default()
+    };
+
+    for (exception, signal, code, addr) in [
+        (Exception::BRK64, Signal::SIGTRAP, Some(SI_KERNEL), 0),
+        (
+            Exception::INSTRUCTION_ABORT_LOWER_EL,
+            Signal::SIGILL,
+            Some(ILL_ILLOPN),
+            FAULT_PC,
+        ),
+        (
+            Exception::DATA_ABORT_LOWER_EL,
+            Signal::SIGSEGV,
+            None,
+            FAULT_ADDRESS,
+        ),
+    ] {
+        task.handle_exception_request(
+            &ExceptionInfo {
+                exception,
+                fault_address: FAULT_ADDRESS,
+                esr: u64::from(exception.0) << 26,
+                kernel_mode: false,
+                bus_error: false,
+            },
+            &mut ctx,
+        );
+
+        let siginfo = task.take_pending_siginfo(signal);
+        if let Some(code) = code {
+            assert_eq!(siginfo.code, code);
+        }
+        let actual_data = siginfo.data.pad;
+        let expected_data = SiginfoData::new_addr(addr).pad;
+        assert_eq!(actual_data, expected_data);
+    }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[test]
+fn exceptions_queue_their_corresponding_signals() {
+    const FAULT_PC: usize = 0x4444_0000;
+    const FAULT_ADDRESS: usize = 0x5555_0000;
+
+    let task = init_platform();
+    let mut ctx = PtRegs {
+        pc: FAULT_PC,
+        ..Default::default()
+    };
+
+    for (exception, signal, code, addr) in [
+        (
+            Exception::ILLEGAL_INSTRUCTION,
+            Signal::SIGILL,
+            ILL_ILLOPN,
+            FAULT_PC,
+        ),
+        (Exception::BREAKPOINT, Signal::SIGTRAP, SI_KERNEL, FAULT_PC),
+        (
+            Exception::LOAD_ADDRESS_MISALIGNED,
+            Signal::SIGBUS,
+            BUS_ADRERR,
+            FAULT_PC,
+        ),
+        (
+            Exception::STORE_PAGE_FAULT,
+            Signal::SIGSEGV,
+            SI_KERNEL,
+            FAULT_ADDRESS,
+        ),
+        (
+            Exception::LOAD_ACCESS_FAULT,
+            Signal::SIGSEGV,
+            SI_KERNEL,
+            FAULT_PC,
+        ),
+    ] {
+        task.handle_exception_request(
+            &ExceptionInfo {
+                exception,
+                fault_address: FAULT_ADDRESS,
+                kernel_mode: false,
+                bus_error: false,
+            },
+            &mut ctx,
         );
 
         let siginfo = task.take_pending_siginfo(signal);
@@ -126,7 +270,7 @@ fn exceptions_queue_their_corresponding_signals() {
 
 #[test]
 fn test_fcntl() {
-    let task = init_platform(None);
+    let task = init_platform();
 
     let check = |fd: i32, flags1: OFlags, flags2: OFlags| {
         assert_eq!(
@@ -147,22 +291,41 @@ fn test_fcntl() {
 
     // Test pipe
     let (read_fd, write_fd) = task
-        .sys_pipe2(OFlags::CLOEXEC | OFlags::NONBLOCK)
+        .do_pipe2(OFlags::CLOEXEC | OFlags::NONBLOCK, |_, _| Ok(()))
         .expect("Failed to create pipe");
-    let read_fd = i32::try_from(read_fd).unwrap();
+    let read_fd = i32::try_from(read_fd.0).unwrap();
     check(read_fd, OFlags::RDONLY | OFlags::NONBLOCK, OFlags::RDONLY);
-    let write_fd = i32::try_from(write_fd).unwrap();
+    let write_fd = i32::try_from(write_fd.0).unwrap();
     check(write_fd, OFlags::WRONLY | OFlags::NONBLOCK, OFlags::WRONLY);
 
-    // Test eventfd
+    // `FIONBIO` changes the status flags `F_GETFL` reports.
+    let (read_fd, _write_fd) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
+    let read_fd = i32::try_from(read_fd.0).unwrap();
+    for (enable, flags) in [(1i32, OFlags::NONBLOCK), (0, OFlags::empty())] {
+        let arg = IoctlArg::FIONBIO(UserPtr::from_usize(&raw const enable as usize));
+        assert_eq!(task.sys_ioctl(read_fd, arg), Ok(0));
+        assert_eq!(
+            task.sys_fcntl(read_fd, FcntlArg::GETFL).unwrap(),
+            (OFlags::RDONLY | flags).bits()
+        );
+    }
+
+    // The broker keeps the status flags of eventfds.
     let eventfd = task
-        .sys_eventfd2(
-            0,
-            EfdFlags::CLOEXEC | EfdFlags::SEMAPHORE | EfdFlags::NONBLOCK,
-        )
-        .expect("Failed to create eventfd");
+        .sys_eventfd2(0, EfdFlags::CLOEXEC | EfdFlags::NONBLOCK)
+        .unwrap();
     let eventfd = i32::try_from(eventfd).unwrap();
     check(eventfd, OFlags::RDWR | OFlags::NONBLOCK, OFlags::RDWR);
+    // Once `FIONBIO` sets `O_NONBLOCK` again, reading the empty counter fails rather than waiting.
+    let enable = 1i32;
+    let arg = IoctlArg::FIONBIO(UserPtr::from_usize(&raw const enable as usize));
+    assert_eq!(task.sys_ioctl(eventfd, arg), Ok(0));
+    assert_eq!(
+        task.sys_fcntl(eventfd, FcntlArg::GETFL).unwrap(),
+        (OFlags::RDWR | OFlags::NONBLOCK).bits()
+    );
+    let mut buf = [0u8; 8];
+    assert_eq!(task.sys_read(eventfd, &mut buf, None), Err(Errno::EAGAIN));
 
     // Test fcntl with DUPFD
     let fd = task
@@ -186,9 +349,131 @@ fn test_fcntl() {
 }
 
 #[test]
+fn test_flock() {
+    const SH: i32 = 1;
+    const EX: i32 = 2;
+    const NB: i32 = 4;
+    const UN: i32 = 8;
+
+    let task = init_platform();
+    let path = "/flock_file";
+    let open = |flags| i32::try_from(task.sys_open(path, flags, Mode::RWXU).unwrap()).unwrap();
+    let first = open(OFlags::CREAT | OFlags::RDONLY);
+    let second = open(OFlags::RDWR | OFlags::NONBLOCK);
+
+    assert_eq!(task.sys_flock(first, EX | NB), Ok(()));
+    assert_eq!(task.sys_flock(first, EX | NB), Ok(()));
+    assert_eq!(task.sys_flock(second, SH | NB), Err(Errno::EAGAIN));
+    // Advisory locks must not prevent ordinary I/O through a conflicting open description.
+    assert_eq!(task.sys_write(second, b"unlocked I/O", None), Ok(12));
+    let dup = i32::try_from(
+        task.sys_fcntl(
+            first,
+            FcntlArg::DUPFD {
+                cloexec: false,
+                min_fd: 0,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    task.sys_close(first).unwrap();
+    assert_eq!(task.sys_flock(second, EX | NB), Err(Errno::EAGAIN));
+    task.sys_close(dup).unwrap();
+    assert_eq!(task.sys_flock(second, SH | NB), Ok(()));
+
+    let third = open(OFlags::RDONLY | OFlags::NONBLOCK);
+    assert_eq!(task.sys_flock(third, SH | NB), Ok(()));
+    // A failed conversion releases the old shared lock, permitting the other holder to upgrade.
+    assert_eq!(task.sys_flock(third, EX | NB), Err(Errno::EAGAIN));
+    assert_eq!(task.sys_flock(second, EX | NB), Ok(()));
+    queue_ignored_sigchld(&task);
+    // O_NONBLOCK does not control flock; an operation without LOCK_NB waits interruptibly.
+    assert_eq!(task.sys_flock(third, EX), Err(Errno::ERESTARTSYS));
+    assert_eq!(task.sys_flock(second, UN), Ok(()));
+    assert_eq!(task.sys_flock(third, EX), Ok(()));
+    assert_eq!(task.sys_flock(third, UN | NB), Ok(()));
+    assert_eq!(task.sys_flock(third, UN), Ok(()));
+
+    task.sys_close(second).unwrap();
+    task.sys_close(third).unwrap();
+    task.sys_unlinkat(0, path, AtFlags::empty()).unwrap();
+}
+
+#[test]
+fn test_flock_errors() {
+    let task = init_platform();
+    for operation in [0, 3, 4, 16, !32] {
+        assert_eq!(task.sys_flock(-1, operation), Err(Errno::EINVAL));
+    }
+    assert_eq!(task.sys_flock(-1, 2), Err(Errno::EBADF));
+    assert_eq!(task.sys_flock(-1, 32), Ok(()));
+
+    let path = "/flock_path_only";
+    create_file(&task, path, b"");
+    let fd = i32::try_from(task.sys_open(path, OFlags::PATH, Mode::empty()).unwrap()).unwrap();
+    assert_eq!(task.sys_flock(fd, 2 | 4), Err(Errno::EBADF));
+    assert_eq!(task.sys_flock(fd, 8), Err(Errno::EBADF));
+    task.sys_close(fd).unwrap();
+    task.sys_unlinkat(0, path, AtFlags::empty()).unwrap();
+
+    let (read, write) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
+    assert_eq!(
+        task.sys_flock(i32::try_from(read.0).unwrap(), 2 | 4),
+        Ok(())
+    );
+    task.sys_close(i32::try_from(read.0).unwrap()).unwrap();
+    task.sys_close(i32::try_from(write.0).unwrap()).unwrap();
+}
+
+#[test]
+fn test_file_status_flags() {
+    let task = init_platform();
+    let path = "/status_flags_file";
+    let open = |flags| i32::try_from(task.sys_open(path, flags, Mode::RWXU).unwrap()).unwrap();
+    let getfl = |fd| OFlags::from_bits_retain(task.sys_fcntl(fd, FcntlArg::GETFL).unwrap());
+
+    // Appending writes go to the end regardless of the file offset.
+    let fd = open(OFlags::CREAT | OFlags::RDWR);
+    assert_eq!(task.sys_write(fd, b"ab", None), Ok(2));
+    assert_eq!(task.sys_fcntl(fd, FcntlArg::SETFL(OFlags::APPEND)), Ok(0));
+    assert_eq!(getfl(fd), OFlags::RDWR | OFlags::APPEND);
+    assert_eq!(
+        task.sys_lseek(fd, 0, SeekWhence::RelativeToBeginning),
+        Ok(0)
+    );
+    assert_eq!(task.sys_write(fd, b"c", None), Ok(1));
+    let mut buf = [0; 4];
+    assert_eq!(task.sys_read(fd, &mut buf, Some(0)), Ok(3));
+    assert_eq!(&buf[..3], b"abc");
+
+    // Status flags of an `O_PATH` descriptor cannot change.
+    let path_fd = open(OFlags::PATH);
+    assert_eq!(getfl(path_fd), OFlags::PATH);
+    assert_eq!(
+        task.sys_fcntl(path_fd, FcntlArg::SETFL(OFlags::NONBLOCK)),
+        Err(Errno::EBADF)
+    );
+    let enable = 1i32;
+    let arg = IoctlArg::FIONBIO(UserPtr::from_usize(&raw const enable as usize));
+    assert_eq!(task.sys_ioctl(path_fd, arg), Err(Errno::EBADF));
+
+    task.sys_close(fd).unwrap();
+    task.sys_close(path_fd).unwrap();
+    task.sys_unlinkat(0, path, AtFlags::empty()).unwrap();
+}
+
+#[test]
 fn test_pipe2_race_with_concurrent_close() {
-    let task = init_platform(None);
-    task.files.borrow().set_max_fd(4);
+    let task = init_platform();
+    task.do_prlimit(
+        litebox_common_linux::RlimitResource::NOFILE,
+        Some(litebox_common_linux::Rlimit {
+            rlim_cur: 4,
+            rlim_max: 4,
+        }),
+    )
+    .unwrap();
 
     let stop = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
     let stop_closer = stop.clone();
@@ -200,7 +485,7 @@ fn test_pipe2_race_with_concurrent_close() {
 
     for iter in 0..50_000 {
         assert_eq!(
-            task.sys_pipe2(OFlags::empty()),
+            task.do_pipe2(OFlags::empty(), |_, _| Ok(())),
             Err(Errno::EMFILE),
             "failed at iteration {iter}"
         );
@@ -212,7 +497,7 @@ fn test_pipe2_race_with_concurrent_close() {
 
 #[test]
 fn test_dup() {
-    let task = init_platform(None);
+    let task = init_platform();
 
     let fd = task
         .sys_open("/dev/stdin", OFlags::RDONLY, Mode::empty())
@@ -243,28 +528,11 @@ fn test_dup() {
 // Note the test was generated by copilot with minor fixes.
 #[test]
 fn test_getdent64() {
-    let task = init_platform(None);
+    let task = init_platform();
 
     // Create test files in root directory for testing
-    let file1_fd = task
-        .sys_open(
-            "/test_file1.txt",
-            OFlags::CREAT | OFlags::WRONLY,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .expect("Failed to create test_file1.txt");
-    task.sys_close(file1_fd.try_into().unwrap())
-        .expect("Failed to close test_file1.txt");
-
-    let file2_fd = task
-        .sys_open(
-            "/test_file2.txt",
-            OFlags::CREAT | OFlags::WRONLY,
-            Mode::RUSR | Mode::WUSR,
-        )
-        .expect("Failed to create test_file2.txt");
-    task.sys_close(file2_fd.try_into().unwrap())
-        .expect("Failed to close test_file2.txt");
+    create_file(&task, "/test_file1.txt", &[]);
+    create_file(&task, "/test_file2.txt", &[]);
 
     // Open the root directory for testing
     let dir_fd = task
@@ -334,16 +602,7 @@ fn test_getdent64() {
     entry_names.sort();
     assert_eq!(
         entry_names,
-        alloc::vec![
-            ".",
-            "..",
-            "bar",
-            "dev",
-            "foo",
-            "proc",
-            "test_file1.txt",
-            "test_file2.txt"
-        ]
+        alloc::vec![".", "..", "dev", "proc", "test_file1.txt", "test_file2.txt"]
     );
 
     // Verify that our test files have the correct type (regular file)
@@ -501,26 +760,17 @@ fn test_getdent64() {
     all_entries.sort();
     assert_eq!(
         all_entries,
-        alloc::vec![
-            ".",
-            "..",
-            "bar",
-            "dev",
-            "foo",
-            "proc",
-            "test_file1.txt",
-            "test_file2.txt"
-        ]
+        alloc::vec![".", "..", "dev", "proc", "test_file1.txt", "test_file2.txt"]
     );
 }
 
 #[test]
 fn test_umask_behavior() {
-    let task = init_platform(None);
+    let task = init_platform();
 
     // 1. Capture original mask without changing final state.
     let orig = task.sys_umask(0).bits(); // sets mask to 0, returns previous
-    let _ = task.sys_umask(orig); // restore original
+    let _ = task.sys_umask(u32::from(orig)); // restore original
 
     // We expect the default (from implementation) to be 0o022.
     assert_eq!(orig, 0o022, "Default umask should be 022 (got {orig:03o})");
@@ -548,8 +798,12 @@ fn test_umask_behavior() {
     // 3. Create a directory with mode 0o777; with umask 0o077 should become 0o700.
     let dir_mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO).bits();
     let test_dir = "/umask_rs_test_dir";
-    task.sys_mkdirat(litebox_common_linux::AT_FDCWD, test_dir, dir_mode)
-        .expect("Failed to create test directory");
+    task.sys_mkdirat(
+        litebox_common_linux::AT_FDCWD,
+        test_dir,
+        u32::from(dir_mode),
+    )
+    .expect("Failed to create directory");
 
     let stat_dir = task
         .sys_stat(test_dir)
@@ -570,14 +824,14 @@ fn test_umask_behavior() {
         "Only low 9 bits should be retained (expected 777)"
     );
     // Restore to original
-    let _ = task.sys_umask(orig);
+    let _ = task.sys_umask(u32::from(orig));
 }
 
 #[test]
 fn test_rlimit_nofile() {
     use litebox_common_linux::{Rlimit, RlimitResource, errno::Errno};
 
-    let task = crate::syscalls::tests::init_platform(None);
+    let task = init_platform();
 
     // 1. Get the current NOFILE limit.
     let cur_lim = task
@@ -618,16 +872,126 @@ fn test_rlimit_nofile() {
             .expect_err("dup should fail due to new cur limit"),
         Errno::EMFILE,
     );
+    for _ in 0..32 {
+        assert_eq!(
+            task.sys_open("/prlimit_file", OFlags::CREAT | OFlags::RDONLY, Mode::RWXU)
+                .expect_err("open should fail due to new cur limit"),
+            Errno::EMFILE,
+            "open must fail before creating a file when no descriptor is available"
+        );
+    }
+    task.do_prlimit(RlimitResource::NOFILE, Some(cur_lim))
+        .expect("restoring the NOFILE limit must succeed");
+    task.sys_close(i32::try_from(probe_fd).unwrap()).unwrap();
     assert_eq!(
-        task.sys_open("/prlimit_file", OFlags::CREAT | OFlags::RDONLY, Mode::RWXU)
-            .expect_err("open should fail due to new cur limit"),
-        Errno::EMFILE,
+        task.sys_unlinkat(
+            litebox_common_linux::AT_FDCWD,
+            "/prlimit_file",
+            AtFlags::empty()
+        ),
+        Err(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn test_rlimit_every_resource() {
+    use litebox_common_linux::{Rlimit, RlimitResource, errno::Errno, rlim_t};
+
+    let task = init_platform();
+    let get = |resource| task.do_prlimit(resource, None).unwrap();
+    assert_eq!(
+        get(RlimitResource::CORE),
+        Rlimit {
+            rlim_cur: 0,
+            rlim_max: rlim_t::MAX
+        }
+    );
+    assert_eq!(
+        get(RlimitResource::CPU),
+        Rlimit {
+            rlim_cur: rlim_t::MAX,
+            rlim_max: rlim_t::MAX
+        }
+    );
+    assert!(get(RlimitResource::SIGPENDING).rlim_cur > 0);
+
+    for resource in 0..RlimitResource::RLIM_NLIMITS {
+        let resource = RlimitResource::try_from(i32::try_from(resource).unwrap()).unwrap();
+        let limit = get(resource);
+        assert!(limit.rlim_cur <= limit.rlim_max, "{resource:?}");
+        let lowered = Rlimit {
+            rlim_cur: 0,
+            rlim_max: limit.rlim_cur,
+        };
+        assert_eq!(task.do_prlimit(resource, Some(lowered)), Ok(limit));
+        assert_eq!(get(resource), lowered, "{resource:?}");
+        if lowered.rlim_max < rlim_t::MAX {
+            let raised = Rlimit {
+                rlim_cur: 0,
+                rlim_max: lowered.rlim_max + 1,
+            };
+            assert_eq!(
+                task.do_prlimit(resource, Some(raised)),
+                Err(Errno::EPERM),
+                "{resource:?}"
+            );
+        }
+    }
+    // LiteBox keeps the limits on CPU time and tasks, rather than this process.
+    for resource in [RlimitResource::CPU, RlimitResource::NPROC] {
+        assert_eq!(
+            task.process().limits.get()[resource as usize],
+            Rlimit {
+                rlim_cur: rlim_t::MAX,
+                rlim_max: rlim_t::MAX
+            },
+            "{resource:?}"
+        );
+    }
+}
+
+#[test]
+fn test_prlimit_and_get_robust_list_by_id() {
+    use litebox_common_linux::{Rlimit64, RlimitResource, errno::Errno};
+
+    let task = init_platform();
+    let mut limit = Rlimit64 {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    task.sys_prlimit(
+        task.pid,
+        RlimitResource::NOFILE,
+        None,
+        Some(UserPtrMut::from_usize(&raw mut limit as usize)),
+    )
+    .expect("prlimit must accept this process's ID");
+    let expected = litebox_common_linux::rlimit_to_rlimit64(
+        task.do_prlimit(RlimitResource::NOFILE, None).unwrap(),
+    );
+    assert_eq!(
+        (limit.rlim_cur, limit.rlim_max),
+        (expected.rlim_cur, expected.rlim_max)
+    );
+    assert_eq!(
+        task.sys_prlimit(i32::MAX, RlimitResource::NOFILE, None, None),
+        Err(Errno::ESRCH)
+    );
+
+    let mut head = usize::MAX;
+    let head_ptr = UserPtrMut::from_usize(&raw mut head as usize);
+    task.sys_get_robust_list(Some(task.tid()), head_ptr)
+        .expect("get_robust_list must accept the calling thread's ID");
+    assert_eq!(head, 0);
+    assert_eq!(
+        task.sys_get_robust_list(Some(i32::MAX), head_ptr),
+        Err(Errno::ESRCH)
     );
 }
 
 #[test]
 fn test_unlinkat() {
-    let task = init_platform(None);
+    let task = init_platform();
 
     // 1. Create a regular file and unlink it.
     let file_path = "/unlink_test_file.txt";
@@ -651,8 +1015,12 @@ fn test_unlinkat() {
     // 2. Create a directory and attempt to unlink without AT_REMOVEDIR -> EISDIR.
     let dir_path = "/unlink_dir";
     let dir_mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO).bits();
-    task.sys_mkdirat(litebox_common_linux::AT_FDCWD, dir_path, dir_mode)
-        .expect("Failed to create directory");
+    task.sys_mkdirat(
+        litebox_common_linux::AT_FDCWD,
+        dir_path,
+        u32::from(dir_mode),
+    )
+    .expect("Failed to create directory");
     assert_eq!(
         task.sys_unlinkat(0, dir_path, AtFlags::empty()),
         Err(Errno::EISDIR),
@@ -661,8 +1029,12 @@ fn test_unlinkat() {
 
     // 3. Create a non-empty directory and remove with AT_REMOVEDIR -> ENOTEMPTY.
     let nonempty_dir = "/unlink_dir_nonempty";
-    task.sys_mkdirat(litebox_common_linux::AT_FDCWD, nonempty_dir, dir_mode)
-        .expect("Failed to create non-empty directory");
+    task.sys_mkdirat(
+        litebox_common_linux::AT_FDCWD,
+        nonempty_dir,
+        u32::from(dir_mode),
+    )
+    .expect("Failed to create non-empty directory");
     let inner_file_fd = task
         .sys_open(
             "/unlink_dir_nonempty/inner.txt",
@@ -700,8 +1072,12 @@ fn test_unlinkat() {
 
     // 6. Create and remove another empty directory to ensure repeatability.
     let empty_dir2 = "/unlink_empty_dir";
-    task.sys_mkdirat(litebox_common_linux::AT_FDCWD, empty_dir2, dir_mode)
-        .expect("Failed to create second empty directory");
+    task.sys_mkdirat(
+        litebox_common_linux::AT_FDCWD,
+        empty_dir2,
+        u32::from(dir_mode),
+    )
+    .expect("Failed to create second empty directory");
     task.sys_unlinkat(0, empty_dir2, AtFlags::AT_REMOVEDIR)
         .expect("Should remove second empty directory");
     assert_eq!(
@@ -734,7 +1110,7 @@ fn test_rwlock_readers_not_starved_after_writer_handoff() {
     }
 
     // Initialize the platform (reuses the global Once-based init).
-    let _task = init_platform(None);
+    let _task = init_platform();
     let join_timeout = std::time::Duration::from_secs(5);
 
     // We run the test many times to increase the probability of hitting the
@@ -771,4 +1147,105 @@ fn test_rwlock_readers_not_starved_after_writer_handoff() {
         join_with_timeout(writer_handle, join_timeout, "writer");
         join_with_timeout(reader_handle, join_timeout, "reader");
     }
+}
+
+#[test]
+fn exec_commit_sweeps_cloexec_and_keeps_sparse_descriptors() {
+    let task = init_platform();
+    let (read_fd, write_fd) = task.do_pipe2(OFlags::CLOEXEC, |_, _| Ok(())).unwrap();
+    let eventfd = task.sys_eventfd2(0, EfdFlags::empty()).unwrap();
+    let epoll = task
+        .sys_epoll_create(EpollCreateFlags::EPOLL_CLOEXEC)
+        .unwrap();
+    task.sys_fcntl(
+        epoll.cast_signed(),
+        FcntlArg::SETFD(FileDescriptorFlags::empty()),
+    )
+    .unwrap();
+    let pidfd = task
+        .sys_pidfd_open(task.sys_getpid(), PidfdFlags::empty())
+        .unwrap();
+    let high = 1000;
+    assert_eq!(task.sys_dup(1, Some(high), None), Ok(high.cast_unsigned()));
+    task.commit_exec_fds().unwrap();
+    for fd in [read_fd.0, write_fd.0, pidfd] {
+        assert_eq!(
+            task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD),
+            Err(Errno::EBADF)
+        );
+        assert!(matches!(task.fd(fd.cast_signed()), Err(Errno::EBADF)));
+    }
+    for fd in [eventfd, epoll, high.cast_unsigned()] {
+        assert_eq!(task.sys_fcntl(fd.cast_signed(), FcntlArg::GETFD), Ok(0));
+        assert!(task.fd(fd.cast_signed()).is_ok());
+    }
+    assert!(matches!(
+        task.fd(eventfd.cast_signed()),
+        Ok(super::fd_cache::Fd::Broker(_))
+    ));
+}
+
+#[test]
+fn proc_self_fd_names_open_descriptions() {
+    let task = init_platform();
+    let readlink = |path: &str| {
+        let mut buffer = [0; 128];
+        task.sys_readlinkat(litebox_common_linux::AT_FDCWD, path, &mut buffer)
+            .map(|length| std::string::String::from_utf8(buffer[..length].to_vec()).unwrap())
+    };
+    let link = |fd: GuestFd| readlink(&std::format!("/proc/self/fd/{}", fd.0));
+    let stat = |fd: GuestFd| task.sys_stat(&std::format!("/proc/self/fd/{}", fd.0));
+    let fstat = |fd: GuestFd| task.sys_fstat(i32::try_from(fd.0).unwrap());
+
+    create_directory(&task, "/proc_self_fd");
+    create_file(&task, "/proc_self_fd/file", b"");
+    let file = GuestFd(
+        task.sys_open(
+            "/proc_self_fd/../proc_self_fd/./file",
+            OFlags::RDONLY,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(link(file).as_deref(), Ok("/proc_self_fd/file"));
+    assert_eq!(stat(file), fstat(file));
+    let tty = GuestFd(
+        task.sys_open("/dev/tty", OFlags::RDWR, Mode::empty())
+            .unwrap(),
+    );
+    assert_eq!(link(tty).as_deref(), Ok("/dev/tty"));
+
+    let (read_end, write_end) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
+    let eventfd = GuestFd(task.sys_eventfd2(0, EfdFlags::empty()).unwrap());
+    let epoll = GuestFd(task.sys_epoll_create(EpollCreateFlags::empty()).unwrap());
+    let pidfd = GuestFd(
+        task.sys_pidfd_open(task.sys_getpid(), PidfdFlags::empty())
+            .unwrap(),
+    );
+    for (fd, expected) in [
+        (read_end, "pipe:[0]"),
+        (write_end, "pipe:[0]"),
+        (eventfd, "anon_inode:[eventfd]"),
+        (epoll, "anon_inode:[eventpoll]"),
+        (pidfd, "anon_inode:[pidfd]"),
+    ] {
+        assert_eq!(link(fd).as_deref(), Ok(expected));
+        assert_eq!(stat(fd), fstat(fd));
+    }
+
+    // Links follow what each descriptor refers to, including the standard streams.
+    task.sys_dup(i32::try_from(read_end.0).unwrap(), Some(0), None)
+        .unwrap();
+    assert_eq!(link(GuestFd(0)).as_deref(), Ok("pipe:[0]"));
+    assert_eq!(stat(GuestFd(0)), fstat(GuestFd(0)));
+    task.sys_dup(i32::try_from(file.0).unwrap(), Some(1), None)
+        .unwrap();
+    assert_eq!(link(GuestFd(1)).as_deref(), Ok("/proc_self_fd/file"));
+
+    // Only open descriptors have links.
+    task.sys_close(i32::try_from(file.0).unwrap()).unwrap();
+    assert_eq!(link(file), Err(Errno::ENOENT));
+    assert_eq!(stat(file), Err(Errno::ENOENT));
+    assert_eq!(readlink("/proc/self/fd/+1"), Err(Errno::ENOENT));
+    assert_eq!(readlink("/proc/self/fd/x"), Err(Errno::ENOENT));
 }
