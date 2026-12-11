@@ -21,6 +21,10 @@ pub(crate) const COW: PageTableFlags = PageTableFlags::BIT_10;
 // `MemoryProvider::share_count`), as Linux `MAP_SHARED` memory.
 pub(crate) const SHARED: PageTableFlags = PageTableFlags::BIT_11;
 
+// A `SHARED` leaf of a `SharedMemory`'s frame. Bit 52: hardware ignores it, unlike bits 59 to 62
+// with protection keys.
+pub(crate) const SHMEM: PageTableFlags = PageTableFlags::BIT_52;
+
 pub(crate) struct PageTableAllocator<M: super::MemoryProvider> {
     _provider: core::marker::PhantomData<M>,
 }

@@ -814,8 +814,9 @@ impl VmKernel {
         self.page_table_manager.task_page_tables.read().len()
     }
 
-    /// How many frames address spaces share copy-on-write (see
-    /// [`Self::clone_address_space`]): exact only while no mapping changes
+    /// How many frames more than one owner holds: address spaces sharing them
+    /// copy-on-write (see [`Self::clone_address_space`]), or a shared memory
+    /// with leaves mapping its pages. Exact only while no mapping changes
     /// (e.g., at quiescence), as it reads their counts one by one.
     pub fn shared_frame_count(&self) -> usize {
         let shared = |frame| {

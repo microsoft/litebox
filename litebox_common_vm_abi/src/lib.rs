@@ -103,6 +103,26 @@
 //!   ([`StartupInfo`]), including the runner image; kernel-placed objects go
 //!   only here.
 //!
+//! Shared memory is memory whose pages every mapping shares, as Linux's
+//! shmem; a process gets it as an [object](crate#objects). Pages fault in
+//! lazily. A fault at or past the end is an exception with
+//! [`UpcallFlags::BUS_ERROR`] (`SIGBUS`); pages mapped before a shrink stay
+//! mapped. W^X holds per mapping only, as on Linux: shared memory may be
+//! mapped writable at one address and executable at another (e.g., by .NET's
+//! JIT or libffi's closures). W^X mitigates exploits of the guest's programs;
+//! it is no boundary (see [Trust](crate#trust)).
+//!
+//! # Objects
+//!
+//! The kernel delivers objects to a process under handles, as a host delivers
+//! descriptors to a hosted runner: the broker, as it answers a request (e.g.,
+//! with the shared memory of a file to map). The process holds each until
+//! [`CallId::Release`], or its end; a process clone holds none. Handles are
+//! never zero, nor reused. Calls name objects by handle: [`CallId::Map`] with
+//! [`Sharing::Memory`] maps shared memory ([`MapRequest::object`]), with at
+//! most the access it was delivered with, a ceiling for `Map` and
+//! [`CallId::Protect`] ([`Status::Denied`]). A mapping holds what it maps.
+//!
 //! # Threads
 //!
 //! A process starts with one thread, its main thread, which alone serves
@@ -117,7 +137,7 @@
 //! - [`CloneKind::Process`]: a *process clone*, as Linux's `fork`: a process
 //!   with a copy-on-write copy of the calling process's whole address space
 //!   (but see [Broker](crate#broker)), sharing the pages of
-//!   [`Sharing::Shared`] mappings instead, and with its mappings, identity, upcall entry,
+//!   [`Sharing::Shared`] and [`Sharing::Memory`] mappings instead, and with its mappings, identity, upcall entry,
 //!   lockdown, and ability to start child processes, and one thread, a copy
 //!   of the calling one (registers, FS and GS bases, and extended state),
 //!   which, as its main thread, has the main thread's upcall stack and
@@ -154,7 +174,8 @@
 //! The runner is untrusted: the guest shares its address space and can make
 //! any call. Every call is scoped to the calling process, and identity-bound
 //! results (derived keys) bind to [`StartupInfo::identity`], fixed at process
-//! creation; a process clone has its parent's.
+//! creation; a process clone has its parent's. An object grants only the
+//! access it was delivered with, and only to the process it was delivered to.
 //!
 //! # Broker
 //!
@@ -422,13 +443,14 @@ kernel_calls! {
     /// only while serving a request, and never in a launched process (see
     /// [Messages](crate#messages)).
     2 => ReplyAndWait(Message) -> Message;
-    /// Zeroed anonymous pages. Writable and executable together is
-    /// [`Status::Denied`].
+    /// Zeroed anonymous pages, or shared memory ([`Sharing::Memory`]).
+    /// Writable and executable together is [`Status::Denied`].
     3 => Map(MapRequest) -> MapReply;
     /// Unmapped pages in the range are ignored.
     4 => Unmap(UnmapRequest) -> ();
     /// Unmapped pages in the range are ignored. Writable and executable
-    /// together is [`Status::Denied`].
+    /// together is [`Status::Denied`], as is access beyond shared memory's
+    /// grant.
     5 => Protect(ProtectRequest) -> ();
     /// `litebox_broker_protocol` wire frames. One attempt, successful or not;
     /// later ones are [`Status::Denied`]. See [Broker](crate#broker).
@@ -467,6 +489,10 @@ kernel_calls! {
     15 => InterruptThread(InterruptThreadRequest) -> ();
     /// As Linux's `getrusage`, one [`Resource`] at a time.
     16 => ResourceUsage(ResourceUsageRequest) -> ResourceUsage;
+    /// Releases a handle to an [object](crate#objects), as `close` does a
+    /// descriptor; mappings of the object keep it. [`Status::InvalidArgument`]
+    /// for a handle the process does not hold.
+    17 => Release(ReleaseRequest) -> ();
 }
 
 /// One bit per [`CallId`] value.
@@ -655,7 +681,8 @@ pub enum Placement {
 pub enum Populate {
     /// On first access.
     Lazy = 0,
-    /// Before the call returns.
+    /// Before the call returns, except for [`Sharing::Memory`], whose pages
+    /// fault in on first access whatever this says.
     Now = 1,
 }
 
@@ -668,6 +695,10 @@ pub enum Sharing {
     /// Shared, as Linux `MAP_SHARED | MAP_ANONYMOUS` memory. The kernel populates the pages
     /// before the call returns, whatever [`Populate`] says, so that clones share every page.
     Shared = 1,
+    /// The shared memory [`MapRequest::object`] names, from [`MapRequest::offset`] (see
+    /// [Objects](crate#objects)). Its pages fault in on first access, whatever [`Populate`]
+    /// says.
+    Memory = 2,
 }
 
 /// Maps exactly `range`: nonempty, page-aligned, within the runner-managed
@@ -680,9 +711,14 @@ pub struct MapRequest {
     pub placement: Placement,
     pub populate: Populate,
     pub sharing: Sharing,
+    /// [`Sharing::Memory`]'s object handle; else zero.
+    pub object: u64,
+    /// [`Sharing::Memory`]'s page-aligned byte offset; else zero.
+    pub offset: u64,
 }
 
 impl MapRequest {
+    /// Anonymous memory: [`Sharing::Private`] or [`Sharing::Shared`].
     pub const fn new(
         range: UserRange,
         prot: Prot,
@@ -696,6 +732,8 @@ impl MapRequest {
             placement,
             populate,
             sharing,
+            object: 0,
+            offset: 0,
         }
     }
 }
@@ -1078,13 +1116,47 @@ pub struct ResourceUsage {
     pub values: [u64; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct ReleaseRequest {
+    pub handle: u64,
+}
+
+/// [`UpcallFrame::flags`] of an exception.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(transparent)]
+pub struct UpcallFlags(u32);
+
+impl UpcallFlags {
+    pub const NONE: Self = Self(0);
+    /// A fault at or past the end of shared memory: `SIGBUS` (`BUS_ADRERR`).
+    pub const BUS_ERROR: Self = Self(1);
+
+    /// Keeps unknown bits, unlike the sets' `from_bits`: a runner ignores
+    /// flags it does not know.
+    pub const fn from_bits_retain(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
 /// See [Upcalls](crate#upcalls). An upcall while `rsp` is on the thread's
 /// upcall stack kills the process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 pub struct UpcallFrame {
     pub kind: UpcallKind,
-    reserved: Reserved,
+    /// Exceptions only.
+    pub flags: UpcallFlags,
     pub regs: Registers,
     /// Exceptions only.
     pub vector: u64,
@@ -1097,6 +1169,7 @@ pub struct UpcallFrame {
 impl UpcallFrame {
     pub const fn new(
         kind: UpcallKind,
+        flags: UpcallFlags,
         regs: Registers,
         vector: u64,
         error_code: u64,
@@ -1104,7 +1177,7 @@ impl UpcallFrame {
     ) -> Self {
         Self {
             kind,
-            reserved: Reserved::Zero,
+            flags,
             regs,
             vector,
             error_code,
@@ -1189,6 +1262,8 @@ mod tests {
             placement: Placement::NoReplace,
             populate: Populate::Lazy,
             sharing: Sharing::Private,
+            object: 0,
+            offset: 0,
         };
         assert!(matches!(
             Request::decode(CallId::Map, request.as_bytes()),
@@ -1202,7 +1277,7 @@ mod tests {
             Status::InvalidArgument
         );
         bytes.copy_from_slice(request.as_bytes());
-        bytes[28] = 2; // `sharing` out of range
+        bytes[28] = 3; // `sharing` out of range
         assert_eq!(
             Request::decode(CallId::Map, &bytes).unwrap_err(),
             Status::InvalidArgument
@@ -1329,7 +1404,7 @@ mod tests {
     fn upcall_frames_validate_their_kind() {
         let frame = UpcallFrame {
             kind: UpcallKind::Syscall,
-            reserved: Reserved::Zero,
+            flags: UpcallFlags::NONE,
             regs: Registers::default(),
             vector: 0,
             error_code: 0,

@@ -66,6 +66,7 @@ use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo};
 use litebox::utils::TruncateExt as _;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::process::ProcessExitStatus;
+use litebox_broker_vm_kernel::objects::Object;
 use litebox_broker_vm_kernel::{Association, BrokerHandle, PendingRunnerAssociation, Ticket, Wait};
 use litebox_common_linux::PtRegs;
 use litebox_common_vm_abi::envelope::Envelope;
@@ -73,9 +74,9 @@ use litebox_common_vm_abi::{
     ABI_VERSION, CallId, CloneKind, DERIVED_KEY_LEN, DeriveKeyReply, DeriveKeyRequest,
     IDENTITY_LEN, Image, KernelCall, LogLevel, LogRequest, MAX_IMAGES, MAX_KDF_CONTEXT_LEN,
     MAX_LOG_LEN, MapReply, MapRequest, Message, PAGE_SIZE, Placement, Populate, Prot,
-    ProtectRequest, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Registers, Request, RestrictRequest,
-    SetTimerRequest, Sharing, StartupInfo, Status, UnmapRequest, UpcallFrame, UpcallKind,
-    UserRange, WallClock,
+    ProtectRequest, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Registers, ReleaseRequest, Request,
+    RestrictRequest, SetTimerRequest, Sharing, StartupInfo, Status, UnmapRequest, UpcallFlags,
+    UpcallFrame, UpcallKind, UserRange, WallClock,
 };
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 #[cfg(doc)]
@@ -85,7 +86,9 @@ use litebox_platform_vm_kernel::{AddressSpaceId, Instant, PinnedUserPages, RunEn
 use zerocopy::IntoBytes;
 
 use claim::{Claim, Owned};
-use memory::{Mappings, checked_range, copy_from_user, copy_to_user};
+use memory::{
+    Mappings, MemoryRef, Paged, SharedRegion, checked_range, copy_from_user, copy_to_user,
+};
 use sched::Scheduler;
 use thread::{FutexWait, Thread};
 
@@ -1172,6 +1175,7 @@ impl Inner {
             Request::Futex(r) => self.futex(thread, &r, slot),
             Request::InterruptThread(r) => respond(&r, slot, self.interrupt_thread(r)),
             Request::ResourceUsage(r) => respond(&r, slot, self.resource_usage(thread, r)),
+            Request::Release(r) => respond(&r, slot, self.release(r)),
         }
     }
 
@@ -1298,16 +1302,45 @@ impl Inner {
     // backs page tables.
     fn map(&self, r: &MapRequest) -> Result<MapReply, Status> {
         Self::check_wx(r.prot)?;
-        self.mappings.map(
-            Self::managed(r.range.start, r.range.len)?,
-            r.prot,
-            r.placement,
-            r.populate,
-            r.sharing,
-        )?;
+        let range = Self::managed(r.range.start, r.range.len)?;
+        match r.sharing {
+            Sharing::Private | Sharing::Shared => {
+                if r.object != 0 || r.offset != 0 {
+                    return Err(Status::InvalidArgument);
+                }
+                self.mappings
+                    .map(range, r.prot, r.placement, r.populate, r.sharing)?;
+            }
+            Sharing::Memory => {
+                // The range's last page must have an offset, as Linux's
+                // `EOVERFLOW`.
+                r.offset
+                    .checked_add(r.range.len)
+                    .ok_or(Status::InvalidArgument)?;
+                let Some(Object::Memory { memory, ceiling }) = self.broker.object(r.object) else {
+                    return Err(Status::InvalidArgument);
+                };
+                // Lazy whatever `r.populate` says (see `Sharing::Memory`).
+                self.mappings.map_shared(
+                    range,
+                    r.prot,
+                    r.placement,
+                    SharedRegion {
+                        memory: MemoryRef(memory),
+                        offset: r.offset,
+                        ceiling,
+                    },
+                )?;
+            }
+        }
         Ok(MapReply {
             addr: r.range.start,
         })
+    }
+
+    fn release(&self, r: ReleaseRequest) -> Result<(), Status> {
+        let object = self.broker.release_object(r.handle);
+        object.map(drop).ok_or(Status::InvalidArgument)
     }
 
     fn unmap(&self, r: &UnmapRequest) -> Result<(), Status> {
@@ -1385,6 +1418,7 @@ impl Inner {
         thread: &Thread,
         ctx: &mut PtRegs,
         info: &ExceptionInfo,
+        flags: UpcallFlags,
     ) -> ContinueOperation {
         log::debug!(
             "user exception {} error {:#x} at {:#x} address {:#x}",
@@ -1402,6 +1436,7 @@ impl Inner {
             thread,
             ctx,
             UpcallKind::Exception,
+            flags,
             u64::from(info.exception.0),
             u64::from(info.error_code),
             fault_address,
@@ -1410,11 +1445,16 @@ impl Inner {
 
     /// Kills the process without an upcall entry, on a nested upcall, or if
     /// the frame cannot be written. On `thread`'s upcall stack.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an upcall frame's fields, and where it goes"
+    )]
     fn upcall(
         &self,
         thread: &Thread,
         ctx: &mut PtRegs,
         kind: UpcallKind,
+        flags: UpcallFlags,
         vector: u64,
         error_code: u64,
         fault_address: u64,
@@ -1437,7 +1477,14 @@ impl Inner {
         if stack.contains(ctx.rsp as u64) {
             return self.kill_and_stop("upcall during upcall delivery");
         }
-        let frame = UpcallFrame::new(kind, registers(ctx), vector, error_code, fault_address);
+        let frame = UpcallFrame::new(
+            kind,
+            flags,
+            registers(ctx),
+            vector,
+            error_code,
+            fault_address,
+        );
         let frame_addr = (stack.end() - size_of::<UpcallFrame>() as u64) & !0xf;
         if copy_to_user(frame_addr, frame.as_bytes()).is_err() {
             return self.kill_and_stop("cannot write the upcall frame");
@@ -1568,7 +1615,7 @@ impl Inner {
         if !self.is_kernel_call(ctx) {
             // A guest syscall: reflect it.
             self.reflected.set(self.reflected.get() + 1);
-            return self.upcall(thread, ctx, UpcallKind::Syscall, 0, 0, 0);
+            return self.upcall(thread, ctx, UpcallKind::Syscall, UpcallFlags::NONE, 0, 0, 0);
         }
         match self.dispatch(thread, ctx) {
             Flow::Return(result) => {
@@ -1593,15 +1640,21 @@ impl Inner {
         info: &ExceptionInfo,
     ) -> ContinueOperation {
         self.entries.set(self.entries.get() + 1);
-        if info.exception == Exception::PAGE_FAULT
-            && self
+        let mut flags = UpcallFlags::NONE;
+        if info.exception == Exception::PAGE_FAULT {
+            match self
                 .mappings
                 .demand_page(info.cr2, u64::from(info.error_code))
-        {
-            self.rearm_timer(thread);
-            return ContinueOperation::Resume;
+            {
+                Paged::Resolved => {
+                    self.rearm_timer(thread);
+                    return ContinueOperation::Resume;
+                }
+                Paged::BusError => flags = UpcallFlags::BUS_ERROR,
+                Paged::Unresolved => {}
+            }
         }
-        self.deliver_exception(thread, ctx, info)
+        self.deliver_exception(thread, ctx, info, flags)
     }
 
     /// An interrupt (e.g., the timer's, or a device's) stopped `thread`. Past its
@@ -1662,7 +1715,15 @@ impl Inner {
                 // The upcall is for everything published so far.
                 self.notified.set(false);
                 thread.kicked.set(false);
-                self.upcall(thread, ctx, UpcallKind::Interrupt, 0, 0, 0)
+                self.upcall(
+                    thread,
+                    ctx,
+                    UpcallKind::Interrupt,
+                    UpcallFlags::NONE,
+                    0,
+                    0,
+                    0,
+                )
             }
         }
     }
@@ -1999,6 +2060,7 @@ impl EnterShim for Running<'_, '_> {
                 && inner
                     .mappings
                     .demand_page(info.cr2, u64::from(info.error_code))
+                    == Paged::Resolved
             {
                 ContinueOperation::Resume
             } else {

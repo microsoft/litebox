@@ -10,6 +10,7 @@ use x86_64::structures::paging::page::PageRange;
 use x86_64::structures::paging::{Page, PageSize as _};
 
 pub(crate) mod pgtable;
+pub mod shared_memory;
 
 #[cfg(test)]
 mod tests;
@@ -77,8 +78,9 @@ pub(crate) trait MemoryProvider {
     /// [`crate::tlb::shootdown`]'s requirements.
     fn flush_tlb(cpus: &crate::tlb::Cpus, root: PhysFrame, pages: PageRange<Size4KiB>);
 
-    /// How many user leaves map `frame`, but one: 0 while one or none does
-    /// (e.g., as the frame is allocated, and freed).
+    /// How many owners hold `frame`, but one: 0 while one or none does (e.g.,
+    /// as the frame is allocated, and freed). Owners are the user leaves that
+    /// map it and, for a page of shared memory, the memory.
     ///
     /// # Safety
     ///
