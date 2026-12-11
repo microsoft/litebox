@@ -2636,6 +2636,55 @@ fn a_reset_after_both_sides_closed_is_reported_while_data_was_unacknowledged() {
     );
 }
 
+/// Checks that `socket`, whose peer reset it, is closed both ways, as on
+/// Linux.
+fn assert_closed_by_reset(test: &Test, process: &BrokerProcess, socket: ObjectHandle) {
+    let closed = ReadinessFlags::READ
+        | ReadinessFlags::WRITE
+        | ReadinessFlags::HANGUP
+        | ReadinessFlags::CLOSED;
+    assert_eq!(test.published(socket), Some(closed | ReadinessFlags::ERROR));
+    for error in [SocketError::ConnectionReset, SocketError::Shutdown] {
+        assert_eq!(
+            core_socket::send(process, socket, b"x", SendFlags::NONE),
+            Ok(SocketOutcome::Failed(error))
+        );
+    }
+    assert_eq!(
+        core_socket::shutdown(process, socket, ShutdownMode::Write),
+        Ok(SocketOutcome::Failed(SocketError::NotConnected))
+    );
+    assert_eq!(receive(process, socket, 8), END);
+    assert_eq!(test.published(socket), Some(closed));
+}
+
+#[test]
+fn an_external_connection_reset_is_closed_both_ways() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let (process, socket) = echo_connection(&test, &mut host);
+    host.sockets.get_mut::<tcp::Socket>(host.echo).abort();
+    pump(&test, &mut host, |_| {
+        test.published(socket)
+            .unwrap()
+            .contains(ReadinessFlags::ERROR)
+    });
+    assert_closed_by_reset(&test, &process, socket);
+}
+
+#[test]
+fn a_guest_connection_reset_is_closed_both_ways() {
+    let test = Test::new(None);
+    let pair = pair(&test, [127, 0, 0, 1]);
+    assert_eq!(
+        core_socket::shutdown(&pair.server, pair.accepted, ShutdownMode::Abort),
+        Ok(SocketOutcome::Completed(()))
+    );
+    pair.server.close_object_reference(pair.accepted).unwrap();
+    assert_closed_by_reset(&test, &pair.client, pair.connector);
+}
+
 #[test]
 fn a_closed_connection_keeps_time_wait() {
     let wire: &'static Wire = Box::leak(Box::default());

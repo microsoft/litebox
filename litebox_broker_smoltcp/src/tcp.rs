@@ -474,6 +474,10 @@ impl Tcp {
         if !self.write_shutdown && (writable || self.reset) {
             flags = flags | ReadinessFlags::WRITE;
         }
+        // As Linux's `tcp_done`.
+        if self.reset {
+            flags = flags | ReadinessFlags::CLOSED;
+        }
         if self.pending_error.is_some() {
             flags = flags | ReadinessFlags::ERROR;
         }
@@ -673,10 +677,8 @@ impl Tcp {
             self.observe(pair, end);
         }
         if self.reset {
-            let error = self
-                .pending_error
-                .take()
-                .unwrap_or(SocketError::ConnectionReset);
+            // Reported once, then `EPIPE`.
+            let error = self.pending_error.take().unwrap_or(SocketError::Shutdown);
             return Ok(SocketOutcome::Failed(error));
         }
         let sent = match self.phase {
@@ -1027,6 +1029,8 @@ impl Stack {
         }
         if !matches!(tcp.phase, Phase::Internal(..) | Phase::External(_))
             || tcp.status != SocketConnectionStatus::Connected
+            // As Linux's, closed (`ENOTCONN`), its error left pending.
+            || tcp.reset
         {
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
         }
