@@ -2666,11 +2666,11 @@ fn socket_readiness_reaches_readiness_queues() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        crate::readiness_queue::take_ready(&process, queue, 4),
+        crate::readiness_queue::take_ready(&process, queue, 4).map(|taken| taken.events),
         Ok(vec![event])
     );
     assert_eq!(
-        crate::readiness_queue::take_ready(&process, queue, 4),
+        crate::readiness_queue::take_ready(&process, queue, 4).map(|taken| taken.events),
         Ok(vec![])
     );
 
@@ -2694,7 +2694,7 @@ fn socket_readiness_reaches_readiness_queues() {
         [(queue, ReadinessFlags::READ)]
     );
     assert_eq!(
-        crate::readiness_queue::take_ready(&process, queue, 4),
+        crate::readiness_queue::take_ready(&process, queue, 4).map(|taken| taken.events),
         Ok(vec![event])
     );
 
@@ -2747,7 +2747,7 @@ fn takes_wake_callers_that_found_the_queue_empty_meanwhile() {
         );
     }));
     assert_eq!(
-        crate::readiness_queue::take_ready(&process, queue, 4),
+        crate::readiness_queue::take_ready(&process, queue, 4).map(|taken| taken.events),
         Ok(vec![event])
     );
     provider.state.readiness_hook.lock().unwrap().take();
@@ -2759,7 +2759,7 @@ fn takes_wake_callers_that_found_the_queue_empty_meanwhile() {
     // Otherwise, queueing the entry again wakes no one.
     queue_sink.republished.lock().unwrap().clear();
     assert_eq!(
-        crate::readiness_queue::take_ready(&process, queue, 4),
+        crate::readiness_queue::take_ready(&process, queue, 4).map(|taken| taken.events),
         Ok(vec![event])
     );
     assert_eq!(*queue_sink.republished.lock().unwrap(), []);

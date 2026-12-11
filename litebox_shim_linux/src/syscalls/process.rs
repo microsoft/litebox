@@ -743,8 +743,10 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             self.init_process.load(Ordering::Relaxed),
         )?;
         if queued {
-            // Publish before waking, so the thread finds the signal when it rechecks.
-            thread.interrupt();
+            // Publish before waking, so the thread finds the signal when it rechecks. Like
+            // Linux, the signal also wakes the process's signal file waiters, such as a sibling
+            // whose edge-triggered entry reports its own pending signals again.
+            interrupt_threads(&self.inner, None);
         }
         Ok(())
     }

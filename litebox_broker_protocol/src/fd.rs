@@ -626,6 +626,31 @@ wire_enum! {
         EpollCtl { queue: GuestFd, target: GuestFd, control: EpollControl },
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
+        /// Writes up to `buffer.length() / GUEST_ENTRY_SIZE` encoded `GuestEntry`s of the
+        /// queue's enabled entries whose readiness the guest decides that the caller added, in ID
+        /// order from the first after `after`, or if `None`, after the entry last claimed,
+        /// wrapping around. Entries whose targets closed are removed instead.
+        EpollListGuest {
+            queue: GuestFd,
+            expected: Option<ObjectHandle>,
+            after: Option<u64>,
+            buffer: SharedBufferSequence,
+        },
+        /// Claims the report of an entry whose readiness the guest decides, as listed at
+        /// `revision`, atomically with other claims.
+        ///
+        /// The claim fails if the entry was removed, disabled, revised, or its target closed
+        /// since. Otherwise a one-shot entry is disabled until modified, and an edge-triggered
+        /// entry is claimed only if `edge`, a value the guest changes once the entry may be
+        /// ready again, differs from the edge it was last claimed at, which it records,
+        /// revising the entry. A level-triggered entry is always claimed.
+        EpollClaimGuest {
+            queue: GuestFd,
+            expected: Option<ObjectHandle>,
+            id: u64,
+            revision: u32,
+            edge: u64,
+        },
         Socket { socket: SocketTarget, operation: FdSocketOperation },
     }
 }
@@ -695,7 +720,16 @@ wire_enum! {
         ConnectInterrupted,
         EpollCtlFailed(ReadinessQueueError),
         /// Ready events written to the shared buffer, and the identity to wait on if empty.
-        EpollReady { object: ObjectHandle, count: u32 },
+        ///
+        /// `guest_entries` counts the queue's enabled entries whose readiness the guest decides
+        /// that the caller added, which `EpollListGuest` lists. `guest_turn` reports that the
+        /// take left the queue's ready entries for a later take so that the caller reports those
+        /// entries first: while both kinds may be ready, takes alternate which kind goes first.
+        EpollReady { object: ObjectHandle, count: u32, guest_entries: u32, guest_turn: bool },
+        /// Number of `GuestEntry` records written to the shared buffer.
+        EpollGuestEntries(u32),
+        /// Whether `EpollClaimGuest` claimed the entry.
+        EpollClaimed(bool),
         SocketWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration>, interest: ReadinessFlags },
         UnixName(u8),
         UnixOption(SocketOptionValue),

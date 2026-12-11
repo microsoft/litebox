@@ -14,13 +14,14 @@ use litebox::{
 use litebox_broker_protocol::{
     ObjectHandle,
     error::ErrorCode,
-    fd::{FD_POLL_BITMAP_SIZE, FdPollEvent, FdPollState, GuestFd},
+    fd::{FD_POLL_BITMAP_SIZE, FdKind, FdPollEvent, FdPollState, GuestFd},
     readiness::ReadinessFlags,
     readiness_queue::{ReadinessQueueEntryFlags, ReadinessQueueInterest},
 };
 use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
 use super::fd_cache::fd_errno;
+use super::signal::SignalFileReadiness;
 use crate::{ShimPlatform, Task};
 
 bitflags::bitflags! {
@@ -201,6 +202,7 @@ impl PollSet {
     ) -> PollState {
         let mut ready = false;
         let mut pending = None;
+        let mut poll_epoll = false;
         for entry in &mut self.entries {
             entry.object = None;
             entry.revents = match entry.fd {
@@ -209,7 +211,28 @@ impl PollSet {
                     Ok(index) => match samples[index].state {
                         FdPollState::Ready { object, flags } => {
                             entry.object = Some(object);
-                            readiness_events(flags) & entry.mask
+                            let events = readiness_events(flags) & entry.mask;
+                            if entry.mask.contains(Events::IN)
+                                && !events.contains(Events::IN)
+                                && task.files.borrow().fd(fd).is_ok_and(|info| {
+                                    info.kind == FdKind::Epoll && info.handle == object
+                                })
+                            {
+                                poll_epoll = true;
+                                let guest = task.global.litebox.fd_epoll_guest_ready(
+                                    task.pending_fd_child(),
+                                    fd,
+                                    Some(object),
+                                    &mut SignalFileReadiness::new(task),
+                                );
+                                match guest {
+                                    Ok(true) => events | Events::IN,
+                                    Ok(false) => events,
+                                    Err(_) => events | Events::ERR,
+                                }
+                            } else {
+                                events
+                            }
                         }
                         FdPollState::SignalMask(mask) => {
                             let signals = *pending.get_or_insert_with(|| task.signalfd_pending());
@@ -227,7 +250,7 @@ impl PollSet {
         }
         if ready {
             PollState::Complete
-        } else if pending.is_some() {
+        } else if pending.is_some() || poll_epoll {
             // Blocked signals and mask changes wake the thread without notifying an fd.
             PollState::WaitForAnyWake
         } else {

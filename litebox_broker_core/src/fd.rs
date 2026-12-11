@@ -16,7 +16,7 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
 use litebox_broker_protocol::readiness::ReadinessFlags;
-use litebox_broker_protocol::readiness_queue::ReadyEvent;
+use litebox_broker_protocol::readiness_queue::GuestEntry;
 use litebox_broker_protocol::terminal::TerminalOperation;
 use litebox_broker_protocol::timer::TimerSetting;
 use litebox_broker_protocol::{ObjectHandle, ThreadId};
@@ -25,6 +25,7 @@ use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink};
+use crate::readiness_queue::Taken;
 use crate::{BrokerError, BrokerProcess, Result};
 
 /// A fresh `Slot::id`, unique across the broker so that any procfs mount can use it.
@@ -1075,14 +1076,52 @@ impl BrokerProcess {
         fd: GuestFd,
         expected: Option<ObjectHandle>,
         count: usize,
-    ) -> Result<(ObjectHandle, Vec<ReadyEvent>)> {
+    ) -> Result<(ObjectHandle, Taken)> {
+        let (identity, queue) = self.epoll_queue(fd, expected)?;
+        Ok((identity, queue.take(self, count)?))
+    }
+
+    /// Lists up to `count` of the addressed queue's enabled entries whose readiness the guest
+    /// decides that this process added, from the first after `after`, or if `None`, after the
+    /// one last claimed, wrapping around.
+    pub fn fd_epoll_list_guest(
+        &self,
+        fd: GuestFd,
+        expected: Option<ObjectHandle>,
+        after: Option<u64>,
+        count: usize,
+    ) -> Result<Vec<GuestEntry>> {
+        let (_, queue) = self.epoll_queue(fd, expected)?;
+        queue.list_guest_entries(self, after, count)
+    }
+
+    /// Claims the report of the addressed queue's entry `id`, whose readiness the guest decides,
+    /// as listed at `revision`, returning whether it did.
+    pub fn fd_epoll_claim_guest(
+        &self,
+        fd: GuestFd,
+        expected: Option<ObjectHandle>,
+        id: u64,
+        revision: u32,
+        edge: u64,
+    ) -> Result<bool> {
+        let (_, queue) = self.epoll_queue(fd, expected)?;
+        Ok(queue.claim_guest_entry(self, id, revision, edge))
+    }
+
+    /// Resolves the readiness queue at `fd`, failing if it is not `expected`.
+    fn epoll_queue(
+        &self,
+        fd: GuestFd,
+        expected: Option<ObjectHandle>,
+    ) -> Result<(ObjectHandle, Arc<crate::readiness_queue::Queue>)> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         if expected.is_some_and(|object| object != file.identity) {
             return Err(BrokerError::UnknownObject);
         }
         file.require(ObjectRights::WAIT)?;
         let queue = crate::readiness_queue::queue_from_object(&file.object)?;
-        Ok((file.identity, queue.take_ready(count)?))
+        Ok((file.identity, queue))
     }
 
     /// Captures the requested installed descriptors and samples their readiness.
