@@ -132,10 +132,6 @@ const NATIVE_SKIPPED_C_TESTS: &[(&str, &str)] = &[
         "udp_broker_namespace.c",
         "needs arguments from its broker test",
     ),
-    (
-        "vsock_unsupported.c",
-        "checks LiteBox's policy; Linux supports AF_VSOCK",
-    ),
 ];
 
 // Programs the LiteBox sweeps skip on RISC-V, and why. The native sweep still runs them.
