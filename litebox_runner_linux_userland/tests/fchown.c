@@ -158,19 +158,105 @@ static void check_not_owner(void) {
         errno = 0;
         TEST_ASSERT(fchownat(fd, "", uid, -1, AT_EMPTY_PATH) == -1 && errno == EPERM,
                     "nonowner fchownat AT_EMPTY_PATH is EPERM");
+        // A directory has no set-ID bits to clear, so a nonowner may change neither ID.
+        TEST_ASSERT(fchown(fd, -1, -1) == 0, "nonowner fchown leaving ids unchanged");
+        TEST_ASSERT(chown("/tmp", -1, -1) == 0, "nonowner chown leaving ids unchanged");
     } else {
         fprintf(stderr, "skipping nonowner checks: /tmp is not a nonowner fixture\n");
     }
     TEST_ASSERT(close(fd) == 0, "close nonowner directory");
 }
 
-// Linux changes pipes like files; LiteBox accepts the change without recording it.
+// A pipe has no set-ID bits, so changing neither ID succeeds. Linux also changes a pipe's IDs,
+// whose ownership LiteBox does not track, so that is not checked.
 static void check_pipe(void) {
     int fds[2];
     TEST_ASSERT(pipe(fds) == 0, "create pipe");
-    TEST_ASSERT(fchown(fds[0], uid, -1) == 0, "fchown pipe to own uid");
-    TEST_ASSERT(fchown(fds[1], -1, -1) == 0, "fchown pipe unchanged");
+    TEST_ASSERT(fchown(fds[0], -1, -1) == 0, "fchown pipe read end unchanged");
+    TEST_ASSERT(fchown(fds[1], -1, -1) == 0, "fchown pipe write end unchanged");
     TEST_ASSERT(close(fds[0]) == 0 && close(fds[1]) == 0, "close pipe");
+}
+
+static mode_t mode_of(int fd) {
+    struct stat status;
+    TEST_ASSERT(fstat(fd, &status) == 0, "fstat");
+    return status.st_mode & 07777;
+}
+
+// Even a change of neither ID clears a file's set-user-ID bit, and its set-group-ID bit when it
+// is group-executable.
+static void check_set_id_bits(void) {
+    int fd = open("set-id", O_CREAT | O_EXCL | O_RDWR, 0600);
+    TEST_ASSERT(fd >= 0, "create set-id file");
+    TEST_ASSERT(fchmod(fd, 06755) == 0, "fchmod set-id");
+    if (mode_of(fd) == 06755) {
+        TEST_ASSERT(fchown(fd, -1, -1) == 0, "fchown set-id file");
+        TEST_ASSERT(mode_of(fd) == 0755, "fchown clears set-id bits");
+        TEST_ASSERT(fchmod(fd, 04755) == 0 && chown("set-id", -1, -1) == 0, "chown set-uid file");
+        TEST_ASSERT(mode_of(fd) == 0755, "chown clears set-uid bit");
+    } else {
+        fprintf(stderr, "skipping set-id checks: set-id bits were not kept by fchmod\n");
+    }
+    TEST_ASSERT(close(fd) == 0 && unlink("set-id") == 0, "remove set-id file");
+}
+
+static int in_groups(gid_t group) {
+    int count = getgroups(0, NULL);
+    TEST_ASSERT(count >= 0, "count groups");
+    gid_t *groups = calloc((size_t)count + 1, sizeof(*groups));
+    TEST_ASSERT(groups != NULL, "allocate groups");
+    count = getgroups(count, groups);
+    TEST_ASSERT(count >= 0, "getgroups");
+    int found = group == getegid();
+    for (int i = 0; i < count; i++) {
+        found |= groups[i] == group;
+    }
+    free(groups);
+    return found;
+}
+
+// Returns whether `group` is mapped into this user namespace, as it is when there is no map.
+static int gid_mapped(gid_t group) {
+    FILE *map = fopen("/proc/self/gid_map", "r");
+    if (map == NULL) {
+        return 1;
+    }
+    unsigned long inside, outside, count;
+    int mapped = 0;
+    while (fscanf(map, "%lu %lu %lu", &inside, &outside, &count) == 3) {
+        mapped |= group >= inside && group - inside < count;
+    }
+    fclose(map);
+    return mapped;
+}
+
+// An unprivileged owner may only give its file to a group it is in.
+static void check_foreign_group(void) {
+    if (uid == 0) {
+        fprintf(stderr, "skipping foreign group check: running as root\n");
+        return;
+    }
+    int fd = open("group", O_CREAT | O_EXCL | O_RDWR, 0600);
+    TEST_ASSERT(fd >= 0, "create group file");
+    struct stat status;
+    TEST_ASSERT(fstat(fd, &status) == 0, "fstat group file");
+    gid_t foreign = 54321;
+    while (foreign == status.st_gid || in_groups(foreign)) {
+        foreign++;
+    }
+    if (!gid_mapped(foreign)) {
+        // Linux refuses an unmapped group with EINVAL before checking permission.
+        fprintf(stderr, "skipping foreign group check: no foreign group is mapped\n");
+        TEST_ASSERT(close(fd) == 0 && unlink("group") == 0, "remove group file");
+        return;
+    }
+    errno = 0;
+    TEST_ASSERT(fchown(fd, -1, foreign) == -1 && errno == EPERM, "fchown foreign group is EPERM");
+    errno = 0;
+    TEST_ASSERT(chown("group", -1, foreign) == -1 && errno == EPERM,
+                "chown foreign group is EPERM");
+    check_owned(fd, status.st_gid);
+    TEST_ASSERT(close(fd) == 0 && unlink("group") == 0, "remove group file");
 }
 
 int main(int argc, char **argv) {
@@ -181,6 +267,8 @@ int main(int argc, char **argv) {
     check_files();
     check_directories();
     check_pipe();
+    check_set_id_bits();
+    check_foreign_group();
     if (symlinks) {
         check_symlinks();
     }

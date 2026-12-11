@@ -20,8 +20,8 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo,
-    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerChange, PermissionCheck,
+    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -905,8 +905,7 @@ where
     fn try_chown_handle(
         &self,
         _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
+        _change: OwnerChange,
     ) -> Result<bool, ChownError> {
         // Fails closed rather than walking by name, which could reach a different object; this
         // drops descriptor chown that worked by name before. TODO: enable this only for servers
@@ -914,12 +913,8 @@ where
         Err(ChownError::NotSupported)
     }
 
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
+    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+        let OwnerChange { user, group, .. } = change;
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
             ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,

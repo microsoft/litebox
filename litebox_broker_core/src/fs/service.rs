@@ -398,10 +398,10 @@ impl OpenFile for PathOnlyObject {
     fn chown_handle(
         &self,
         _context: Context<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> ServiceResult<()> {
-        Ok(Err(FileError::NotSupported))
+        Ok(non_file_chown(user, group))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -902,15 +902,21 @@ where
 
     /// Runs `change` on the open entry through the caller's resolver when it shares both the
     /// object and the anchor the entry was opened from, since changing metadata may walk to it.
+    /// With `lock_metadata`, `change` runs holding the resolver's metadata lock, taken before the
+    /// entry's like a pathname change, whose walk may read the entry (through `/proc/self/fd`).
     fn change_metadata<T>(
         &self,
         caller: Caller<'_>,
+        lock_metadata: bool,
         change: impl FnOnce(&Resolver<Platform, Backend>, &ResolverEntry<Backend>) -> T,
     ) -> Result<T> {
         let view = caller_view(caller)?;
+        let _metadata = lock_metadata.then(|| self.resolver.lock_metadata());
         let entry = self.entry.read();
         let resolver = self.resolver_for(view.as_deref(), |view| {
-            view.shares_object(&self.resolver, &entry) && view.shares_anchor(&self.resolver, &entry)
+            view.shares_metadata_lock(&self.resolver)
+                && view.shares_object(&self.resolver, &entry)
+                && view.shares_anchor(&self.resolver, &entry)
         });
         Ok(change(resolver, &entry))
     }
@@ -1237,7 +1243,7 @@ where
     }
 
     fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), |resolver, entry| {
+        self.change_metadata(context.caller(), false, |resolver, entry| {
             resolver
                 .set_times(context, entry, times)
                 .map_err(file_set_times_error)
@@ -1245,9 +1251,9 @@ where
     }
 
     fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), |resolver, entry| {
+        self.change_metadata(context.caller(), true, |resolver, entry| {
             resolver
-                .chmod_handle(context, entry, mode & FileMode::SUPPORTED)
+                .chmod_handle_locked(context, entry, mode & FileMode::SUPPORTED)
                 .map_err(file_chmod_error)
         })
     }
@@ -1258,9 +1264,9 @@ where
         user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), |resolver, entry| {
+        self.change_metadata(context.caller(), true, |resolver, entry| {
             resolver
-                .chown_handle(context, entry, user, group)
+                .chown_handle_locked(context, entry, user, group)
                 .map_err(file_chown_error)
         })
     }
@@ -1504,7 +1510,13 @@ pub fn file_attribute_operation(
             let Some(file) = process.fd_file(fd)? else {
                 return Ok(match operation {
                     FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
-                    _ => FdResponse::FileFailed(FileError::NotSupported),
+                    FileAttributeOperation::Chown { owner, group, .. } => {
+                        non_file_chown(owner, group)
+                            .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done)
+                    }
+                    FileAttributeOperation::Chmod { .. } => {
+                        FdResponse::FileFailed(FileError::NotSupported)
+                    }
                 });
             };
             if rejects_path_only && file.get_status_flags().flags.contains(FileOpenFlags::PATH) {
@@ -1538,6 +1550,17 @@ pub fn file_attribute_operation(
             .chown_handle(Context::new(user, Caller::new(process)), owner, group)?,
     };
     Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
+}
+
+/// Changes the owner of an object other than a file, whose ownership is not tracked, so only a
+/// change of neither ID, which has no set-ID bits to clear, succeeds.
+// TODO: Track the ownership of pipes, sockets, and other non-file objects.
+fn non_file_chown(user: Option<u32>, group: Option<u32>) -> FileResult<()> {
+    if user.is_none() && group.is_none() {
+        Ok(())
+    } else {
+        Err(FileError::NotSupported)
+    }
 }
 
 /// Checks whether the descriptor can be mapped shared and returns its host object if available.
@@ -2770,6 +2793,39 @@ mod tests {
         assert_eq!(
             handle_status(&process, handle).unwrap().unwrap().owner.user,
             5
+        );
+    }
+
+    /// A pipe's owner is not tracked: changing neither ID succeeds, and changing one is refused
+    /// rather than dropped.
+    #[test]
+    fn pipe_chown_changes_only_nothing() {
+        let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
+            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
+        ));
+        let (_broker, process, sink) = broker_with_rights(resolver, ObjectRights::all());
+        let (reader, _writer) = crate::pipe::create(&process, 4, 1, FileOpenFlags::NONE).unwrap();
+        let ([info], _) = process
+            .reserve_fds::<1>(false)
+            .unwrap()
+            .install(&process, &process, [(reader, FdKind::PipeRead)], &sink)
+            .unwrap();
+        let chown = |owner| {
+            file_attribute_operation(
+                &process,
+                FileTarget::Fd(info.number),
+                FileAttributeOperation::Chown {
+                    user: FileUser::ROOT,
+                    owner,
+                    group: None,
+                    allow_path: true,
+                },
+            )
+        };
+        assert_eq!(chown(None), Ok(FdResponse::Done));
+        assert_eq!(
+            chown(Some(5)),
+            Ok(FdResponse::FileFailed(FileError::NotSupported))
         );
     }
 

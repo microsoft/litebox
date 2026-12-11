@@ -25,8 +25,8 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo,
+    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1167,17 +1167,8 @@ where
         Ok(())
     }
 
-    fn chown(
-        &self,
-        target: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
-        let attr = owner_attr(user, group);
-        if attr.valid == 0 {
-            return Ok(());
-        }
-        self.setattr(&Self::target_node(target), attr)?;
+    fn chown(&self, target: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+        self.setattr(&Self::target_node(target), owner_attr(change)?)?;
         Ok(())
     }
 
@@ -1194,21 +1185,19 @@ where
         })
     }
 
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<bool, ChownError> {
-        let attr = owner_attr(user, group);
-        if attr.valid != 0 {
-            self.setattr_handle(h, attr)?;
-        }
+    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
+        self.setattr_handle(h, owner_attr(change)?)?;
         Ok(true)
     }
 }
 
-fn owner_attr(user: Option<u32>, group: Option<u32>) -> client::SetAttr {
+/// The `SETATTR` for an ownership change. The server applies its own set-ID rules to an ID change,
+/// but no attribute expresses the change time and set-ID updates of one changing neither ID.
+fn owner_attr(change: OwnerChange) -> Result<client::SetAttr, ChownError> {
+    let OwnerChange { user, group, .. } = change;
+    if user.is_none() && group.is_none() {
+        return Err(ChownError::NotSupported);
+    }
     let mut attr = client::SetAttr::default();
     if let Some(user) = user {
         attr.valid |= abi::fattr::UID;
@@ -1218,7 +1207,7 @@ fn owner_attr(user: Option<u32>, group: Option<u32>) -> client::SetAttr {
         attr.valid |= abi::fattr::GID;
         attr.gid = group;
     }
-    attr
+    Ok(attr)
 }
 
 /// Transfers `len` bytes in `step(done, count)`s of at most `max` bytes, until one transfers less.
@@ -1617,6 +1606,7 @@ impl From<Error> for ChownError {
             Error::Remote(errno) => match errno {
                 EPERM | EACCES => Self::NotTheOwner,
                 EROFS => Self::ReadOnlyFileSystem,
+                ENOSYS | EOPNOTSUPP => Self::NotSupported,
                 _ => path_error(errno).map_or(Self::Io, Self::PathError),
             },
             Error::Io | Error::InvalidResponse | Error::Broker(_) => Self::Io,

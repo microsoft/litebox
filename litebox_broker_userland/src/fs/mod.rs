@@ -126,8 +126,8 @@ use io_errors::{
 
 use litebox_broker_core::fs::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use litebox_broker_core::fs::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1628,12 +1628,9 @@ impl Backend for LocalFs {
         result.map_err(chmod_error)
     }
 
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
+    /// The host applies its own set-ID rules.
+    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+        let OwnerChange { user, group, .. } = change;
         guard_path_operations!(self, Err(ChownError::Io));
         let (location, file_type) = match &h {
             ResolvedTarget::Dir(dir) => {
@@ -1653,12 +1650,8 @@ impl Backend for LocalFs {
         chown_location(location, file_type, user, group)
     }
 
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<bool, ChownError> {
+    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
+        let OwnerChange { user, group, .. } = change;
         match h {
             HandleRef::File(h) => {
                 let file = h.get_typed::<Self>();

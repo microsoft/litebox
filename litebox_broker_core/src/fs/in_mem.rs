@@ -14,8 +14,8 @@ use litebox_platform::sync;
 
 use super::backend::Caller;
 use super::backend::{
-    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget,
+    LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -994,29 +994,23 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     fn try_chown_handle(
         &self,
         h: super::backend::HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
+        change: OwnerChange,
     ) -> Result<bool, ChownError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_owner(user, group);
+        .set_owner(change);
         Ok(true)
     }
 
-    /// Symbolic links keep their own owner, so a link target is changed itself.
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
+    /// Symbolic links keep their own owner.
+    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_owner(user, group);
+        .set_owner(change);
         Ok(())
     }
 
@@ -1129,31 +1123,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         Ok(())
     }
 
-    fn set_owner(&self, user: Option<u32>, group: Option<u32>) {
-        let (mut perms, regular_file) = match self {
-            Node::File(file) => {
-                let file = file.write();
-                let regular = file.file_type() == FileType::RegularFile;
-                (sync::RwLockWriteGuard::map(file, |f| &mut f.perms), regular)
-            }
-            Node::Dir(dir) => (
-                sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
-                false,
-            ),
+    fn set_owner(&self, change: OwnerChange) {
+        let mut perms = match self {
+            Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.perms),
+            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        // TODO: This is Linux's set-ID rule, which belongs in the shim. Let the caller pass the bits
-        // to clear, and have host- and server-backed backends honour them too.
-        if regular_file {
-            let executable_by_group = perms.mode.contains(Mode::XGRP);
-            perms.mode.remove(Mode::SUID);
-            if executable_by_group {
-                perms.mode.remove(Mode::SGID);
-            }
-        }
-        if let Some(user) = user {
+        perms.mode.remove(change.clear_mode);
+        if let Some(user) = change.user {
             perms.userinfo.user = user;
         }
-        if let Some(group) = group {
+        if let Some(group) = change.group {
             perms.userinfo.group = group;
         }
     }

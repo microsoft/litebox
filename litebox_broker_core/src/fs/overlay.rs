@@ -27,8 +27,8 @@ use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir as ScopedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -920,6 +920,24 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
 
     /// Run `f` against the layer that currently backs an open `file`: the one it was opened
     /// against, or the upper backend if it has been copied up since.
+    /// Runs `f` on the layer owning the open directory `handle`, refreshed and with the namespace
+    /// locked throughout.
+    fn with_owning_dir<R>(
+        &self,
+        handle: &DirHandle,
+        f: impl FnOnce(Option<usize>, &dyn Backend, &DirHandle) -> R,
+    ) -> Result<R, WalkError> {
+        let locked = self.namespace.lock();
+        let layers = {
+            let mut directory = handle.get_typed::<Self>().directory.lock();
+            self.refresh_directory(&locked, &mut directory)
+                .map_err(open_to_walk_error)?;
+            directory.layers.clone()
+        };
+        let (layer, backend, handle) = self.owning_dir(&layers).ok_or(WalkError::Io)?;
+        Ok(f(layer, backend, handle))
+    }
+
     fn with_file<R>(
         &self,
         file: &OverlayFile,
@@ -1665,20 +1683,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     Ok(self.map_status(status, layer))
                 })
             }
-            HandleRef::Dir(handle) => {
-                let locked = self.namespace.lock();
-                let layers = {
-                    let mut directory = handle.get_typed::<Self>().directory.lock();
-                    self.refresh_directory(&locked, &mut directory)
-                        .map_err(open_to_walk_error)
-                        .map_err(walk_error_or(FileStatusError::Io))?;
-                    directory.layers.clone()
-                };
-                let (layer, backend, handle) =
-                    self.owning_dir(&layers).ok_or(FileStatusError::Io)?;
-                let status = backend.status(Caller::default(), HandleRef::Dir(handle))?;
-                Ok(self.map_status(status, layer))
-            }
+            HandleRef::Dir(handle) => self
+                .with_owning_dir(handle, |layer, backend, handle| {
+                    let status = backend.status(Caller::default(), HandleRef::Dir(handle))?;
+                    Ok(self.map_status(status, layer))
+                })
+                .map_err(walk_error_or(FileStatusError::Io))?,
         }
     }
 
@@ -2212,46 +2222,29 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
 
     /// Changes an upper object in place.
     /// An object still in a lower layer must be copied up first, which needs its name.
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<bool, ChownError> {
+    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
         match h {
             HandleRef::File(handle) => {
                 self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::File(handle), user, group)
+                    backend.try_chown_handle(HandleRef::File(handle), change)
                 })
             }
-            HandleRef::Dir(handle) => {
-                let locked = self.namespace.lock();
-                let layers = {
-                    let mut directory = handle.get_typed::<Self>().directory.lock();
-                    self.refresh_directory(&locked, &mut directory)
-                        .map_err(|_| ChownError::Io)?;
-                    directory.layers.clone()
-                };
-                let (layer, _, handle) = self.owning_dir(&layers).ok_or(ChownError::Io)?;
-                if layer.is_some() {
-                    return Ok(false);
-                }
-                self.upper
-                    .try_chown_handle(HandleRef::Dir(handle), user, group)
-            }
+            HandleRef::Dir(handle) => self
+                .with_owning_dir(handle, |layer, backend, handle| {
+                    if layer.is_some() {
+                        return Ok(false);
+                    }
+                    backend.try_chown_handle(HandleRef::Dir(handle), change)
+                })
+                .map_err(walk_error_or(ChownError::Io))?,
         }
     }
 
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
-        self.with_upper(h, |target| self.upper.chown(target, user, group))
+    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+        self.with_upper(h, |target| self.upper.chown(target, change))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChownError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
