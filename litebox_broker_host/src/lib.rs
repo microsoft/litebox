@@ -26,7 +26,6 @@ use core::any::Any;
 
 use litebox_broker_core::fs::FileResult;
 use litebox_broker_core::readiness::ReadinessSink;
-use litebox_broker_core::unix_socket::UnixSocketResult;
 use litebox_broker_core::{
     BrokerError, BrokerProcess, CallerCredential, ChildImage, ProcessImage, ProcessKey,
 };
@@ -44,7 +43,6 @@ use litebox_broker_protocol::message::{
     FileRequest, FileResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
     ProcessResponse, SegmentRequest, SegmentResponse, SharedFutexRequest, SharedFutexResponse,
     SignalRequest, SignalResponse, SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
-    UnixSocketRequest, UnixSocketResponse,
 };
 use litebox_broker_protocol::process::{
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
@@ -66,13 +64,6 @@ use litebox_broker_protocol::socket::{
     SendSocketResponse, SendToSocketResponse, SocketOutcome,
 };
 use litebox_broker_protocol::timer::ReadClocksResponse;
-use litebox_broker_protocol::unix_socket::{
-    AcceptUnixSocketResponse, CreateUnixSocketPairResponse, CreateUnixSocketResponse,
-    ENCODED_TRANSFERRED_OBJECT_SIZE, GetUnixSocketNameResponse, GetUnixSocketOptionResponse,
-    MAX_ENCODED_UNIX_SOCKET_ADDRESS_SIZE, MAX_ENCODED_UNIX_SOCKET_NAME_SIZE,
-    MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE, ReceiveOptions,
-    ReceiveUnixSocketResponse, SendUnixSocketResponse, UnixSocketAddress, UnixSocketError,
-};
 use litebox_broker_protocol::{
     BROKER_PROTOCOL_VERSION, ObjectHandle, ProcessId, RequestId, SharedObjectToken,
 };
@@ -80,7 +71,6 @@ use litebox_broker_transport::channel::{HostReceive, HostSetupChannel, PeerCrede
 use litebox_broker_transport::shared_memory::{
     SharedBuffer, SharedBufferError, SharedBufferPool, SharedMemory,
 };
-use litebox_platform::buffer::{Buffer, Fault, ReadBuffer, WriteBuffer};
 use spin::mutex::SpinMutex;
 
 mod error;
@@ -532,10 +522,6 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::Socket(request) => {
             handle_socket_request(process, request, shared_buffers, readiness_sink)
                 .map(BrokerResult::Socket)
-        }
-        BrokerOperation::UnixSocket(request) => {
-            handle_unix_socket_request(process, request, shared_buffers, readiness_sink)
-                .map(BrokerResult::UnixSocket)
         }
         BrokerOperation::FillRandom(buffer) => {
             validate_shared_buffer(buffer, MAX_RANDOM_TRANSFER_SIZE)?;
@@ -1674,268 +1660,6 @@ fn handle_socket_request<Memory: SharedMemory>(
                 .map_err(RequestFailure::from)
         }
     }
-}
-
-fn handle_unix_socket_request<Memory: SharedMemory>(
-    process: &BrokerProcess,
-    request: UnixSocketRequest,
-    shared_buffers: &SharedBufferPool<Memory>,
-    readiness_sink: &Arc<dyn ReadinessSink>,
-) -> RequestResult<UnixSocketResponse> {
-    use litebox_broker_core::unix_socket;
-
-    match request {
-        UnixSocketRequest::Create(request) => {
-            let handle =
-                unix_socket::create(process, request.socket_type, request.flags, readiness_sink)?;
-            Ok(UnixSocketResponse::Create(CreateUnixSocketResponse {
-                handle,
-            }))
-        }
-        UnixSocketRequest::CreatePair(request) => {
-            let (first, second) = unix_socket::create_pair(
-                process,
-                request.socket_type,
-                request.flags,
-                readiness_sink,
-            )?;
-            Ok(UnixSocketResponse::CreatePair(
-                CreateUnixSocketPairResponse { first, second },
-            ))
-        }
-        UnixSocketRequest::Bind(request) => {
-            let address = match read_unix_socket_address(shared_buffers, request.address)? {
-                Ok(address) => address,
-                Err(error) => return Ok(UnixSocketResponse::Failed(error)),
-            };
-            Ok(unix_socket::bind(
-                process,
-                request.handle,
-                &address,
-                request.user,
-                request.mode,
-            )?
-            .map_or_else(UnixSocketResponse::Failed, |()| UnixSocketResponse::Bind))
-        }
-        UnixSocketRequest::Listen(request) => {
-            Ok(
-                unix_socket::listen(process, request.handle, request.backlog)?
-                    .map_or_else(UnixSocketResponse::Failed, |()| UnixSocketResponse::Listen),
-            )
-        }
-        UnixSocketRequest::Connect(request) => {
-            let address = match read_unix_socket_address(shared_buffers, request.address)? {
-                Ok(address) => address,
-                Err(error) => return Ok(UnixSocketResponse::Failed(error)),
-            };
-            Ok(
-                unix_socket::connect(process, request.handle, &address, request.user)?
-                    .map_or_else(UnixSocketResponse::Failed, |()| UnixSocketResponse::Connect),
-            )
-        }
-        UnixSocketRequest::Accept(request) => {
-            Ok(
-                unix_socket::accept(process, request.handle, request.flags, readiness_sink)?
-                    .map_or_else(UnixSocketResponse::Failed, |handle| {
-                        UnixSocketResponse::Accept(AcceptUnixSocketResponse { handle })
-                    }),
-            )
-        }
-        UnixSocketRequest::Send(request) => {
-            let buffer = shared_buffer(
-                shared_buffers,
-                request.buffer,
-                MAX_UNIX_SOCKET_TRANSFER_SIZE,
-            )?;
-            let address_length = request.address_length as usize;
-            if request.object_count > MAX_UNIX_SOCKET_OBJECTS {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            let objects_length = request.object_count as usize * ObjectHandle::ENCODED_SIZE;
-            let length = (request.buffer.length() as usize)
-                .checked_sub(address_length)
-                .and_then(|length| length.checked_sub(objects_length))
-                .ok_or(RequestFailure::Abort(ErrorCode::MalformedRequest))?;
-            let address = if address_length == 0 {
-                None
-            } else {
-                let mut address = allocate_zeroed(address_length)?;
-                buffer
-                    .copy_to_slice_at(0, &mut address)
-                    .map_err(|Fault| RequestFailure::Abort(ErrorCode::Internal))?;
-                match UnixSocketAddress::decode(&address) {
-                    Ok(address) => Some(address),
-                    Err(_) => {
-                        return Ok(UnixSocketResponse::Failed(UnixSocketError::InvalidArgument));
-                    }
-                }
-            };
-            let mut objects = Vec::new();
-            objects
-                .try_reserve_exact(request.object_count as usize)
-                .map_err(|_| RequestFailure::Respond(ErrorCode::OutOfMemory))?;
-            for offset in (address_length..address_length + objects_length)
-                .step_by(ObjectHandle::ENCODED_SIZE)
-            {
-                let mut encoded = [0; ObjectHandle::ENCODED_SIZE];
-                buffer
-                    .copy_to_slice_at(offset, &mut encoded)
-                    .map_err(|Fault| RequestFailure::Abort(ErrorCode::Internal))?;
-                objects.push(ObjectHandle::decode(&encoded));
-            }
-            Ok(unix_socket::send(
-                process,
-                request.handle,
-                address.as_ref(),
-                &objects,
-                &buffer.sub_buffer(address_length + objects_length, length),
-                request.user,
-                readiness_sink,
-            )?
-            .map_or_else(UnixSocketResponse::Failed, |sent| {
-                UnixSocketResponse::Send(SendUnixSocketResponse {
-                    sent: u32::try_from(sent).expect("sent bytes fit in the request"),
-                })
-            }))
-        }
-        UnixSocketRequest::Receive(request) => {
-            let mut buffer = shared_buffer(
-                shared_buffers,
-                request.buffer,
-                MAX_UNIX_SOCKET_TRANSFER_SIZE,
-            )?;
-            let name_size = if request.source {
-                MAX_ENCODED_UNIX_SOCKET_NAME_SIZE
-            } else {
-                0
-            };
-            if request.max_objects > MAX_UNIX_SOCKET_OBJECTS {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            let objects_offset = request.capacity.checked_add(name_size);
-            if objects_offset
-                .and_then(|offset| {
-                    offset.checked_add(request.max_objects * ENCODED_TRANSFERRED_OBJECT_SIZE)
-                })
-                .is_none_or(|length| length > request.buffer.length())
-            {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            let objects_offset = objects_offset.expect("checked above") as usize;
-            // Reserved before receiving, which gives the caller handles that a
-            // later failure must release.
-            let mut encoded_objects = Vec::new();
-            encoded_objects
-                .try_reserve_exact(
-                    request.max_objects as usize * ENCODED_TRANSFERRED_OBJECT_SIZE as usize,
-                )
-                .map_err(|_| RequestFailure::Respond(ErrorCode::OutOfMemory))?;
-            let options = ReceiveOptions {
-                peek: request.peek,
-                source: request.source,
-                nonblocking: request.nonblocking,
-                max_objects: request.max_objects as usize,
-            };
-            let received = match unix_socket::receive(
-                process,
-                request.handle,
-                &mut (&mut buffer).sub_buffer(0, request.capacity as usize),
-                options,
-                readiness_sink,
-            )? {
-                Ok(received) => received,
-                Err(error) => return Ok(UnixSocketResponse::Failed(error)),
-            };
-            for object in &received.objects {
-                encoded_objects.extend_from_slice(&object.encode());
-            }
-            let response = (|| {
-                let length = u32::try_from(received.length)
-                    .map_err(|_| RequestFailure::Abort(ErrorCode::Internal))?;
-                let source_length = match &received.source {
-                    Some(source) => {
-                        let source = source
-                            .encode()
-                            .ok_or(RequestFailure::Abort(ErrorCode::Internal))?;
-                        buffer
-                            .copy_from_slice_at(received.received, &source)
-                            .map_err(|Fault| RequestFailure::Abort(ErrorCode::Internal))?;
-                        source.len()
-                    }
-                    None => 0,
-                };
-                buffer
-                    .copy_from_slice_at(objects_offset, &encoded_objects)
-                    .map_err(|Fault| RequestFailure::Abort(ErrorCode::Internal))?;
-                Ok(UnixSocketResponse::Receive(ReceiveUnixSocketResponse {
-                    received: u32::try_from(received.received)
-                        .expect("received bytes fit the capacity"),
-                    length,
-                    source_length: u32::try_from(source_length).expect("encoded names fit in u32"),
-                    object_count: u32::try_from(received.objects.len())
-                        .expect("received objects fit the request's limit"),
-                    objects_truncated: received.objects_truncated,
-                }))
-            })();
-            if response.is_err() {
-                // The caller never learns of the handles.
-                for object in &received.objects {
-                    let _ = process.close_object_reference(object.handle);
-                }
-            }
-            response
-        }
-        UnixSocketRequest::Shutdown(request) => {
-            Ok(
-                unix_socket::shutdown(process, request.handle, request.mode)?
-                    .map_or_else(UnixSocketResponse::Failed, |()| {
-                        UnixSocketResponse::Shutdown
-                    }),
-            )
-        }
-        UnixSocketRequest::GetName(request) => {
-            validate_shared_buffer(request.buffer, MAX_ENCODED_UNIX_SOCKET_NAME_SIZE)?;
-            let name = match unix_socket::name(process, request.handle, request.peer)? {
-                Ok(name) => name,
-                Err(error) => return Ok(UnixSocketResponse::Failed(error)),
-            };
-            let encoded = name
-                .encode()
-                .ok_or(RequestFailure::Abort(ErrorCode::Internal))?;
-            if encoded.len() > request.buffer.length() as usize {
-                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
-            }
-            write_shared_buffer(
-                shared_buffers,
-                request.buffer,
-                &encoded,
-                MAX_ENCODED_UNIX_SOCKET_NAME_SIZE,
-            )?;
-            Ok(UnixSocketResponse::GetName(GetUnixSocketNameResponse {
-                length: u32::try_from(encoded.len()).expect("encoded names fit in u32"),
-            }))
-        }
-        UnixSocketRequest::SetOption(request) => {
-            unix_socket::set_option(process, request.handle, request.value)?;
-            Ok(UnixSocketResponse::SetOption)
-        }
-        UnixSocketRequest::GetOption(request) => {
-            let value = unix_socket::get_option(process, request.handle, request.name)?;
-            Ok(UnixSocketResponse::GetOption(GetUnixSocketOptionResponse {
-                value,
-            }))
-        }
-    }
-}
-
-/// Reads an encoded Unix socket address, reporting an undecodable one as
-/// an invalid argument.
-fn read_unix_socket_address<Memory: SharedMemory>(
-    shared_buffers: &SharedBufferPool<Memory>,
-    buffer: SharedBufferSequence,
-) -> RequestResult<UnixSocketResult<UnixSocketAddress>> {
-    let encoded = read_shared_buffer(shared_buffers, buffer, MAX_ENCODED_UNIX_SOCKET_ADDRESS_SIZE)?;
-    Ok(UnixSocketAddress::decode(&encoded).map_err(|_| UnixSocketError::InvalidArgument))
 }
 
 /// Handles a keyed shared segment request.

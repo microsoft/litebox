@@ -4,14 +4,16 @@
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
+use litebox_broker_protocol::fd::FdPeer;
 use litebox_broker_protocol::fd::{
     FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
-    GuestFd, VsockOperation,
+    GuestFd, ReceivedFd, UnixOperation, VsockOperation,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
+use litebox_broker_protocol::unix_socket::UNIX_SOCKET_NAME_SLOT;
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_broker_transport::channel::LocalCallChannel;
 
@@ -160,6 +162,88 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         )
     }
 
+    /// Stages Unix socket data and descriptor records for one I/O attempt.
+    pub fn fd_unix_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        operation: FdOperation,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, Channel::Error> {
+        let invalid = BrokerLocalError::Broker(ErrorCode::InvalidArgument);
+        let (buffer, input, capacity, names, max_fds) = match &operation {
+            FdOperation::Unix { operation, .. } => match *operation {
+                UnixOperation::Send { buffer, .. }
+                | UnixOperation::Bind { buffer, .. }
+                | UnixOperation::Connect { buffer, .. } => (buffer, true, 0, false, 0),
+                UnixOperation::Receive {
+                    buffer,
+                    capacity,
+                    options,
+                } => (
+                    buffer,
+                    false,
+                    capacity as usize,
+                    options.source,
+                    options.max_fds,
+                ),
+                UnixOperation::Name { buffer, .. } => (buffer, false, 0, true, 0),
+                _ => return Err(invalid),
+            },
+            FdOperation::Create {
+                object:
+                    FdCreate::AcceptUnix {
+                        name: Some(buffer), ..
+                    },
+                ..
+            } => (*buffer, false, 0, true, 0),
+            _ => return Err(invalid),
+        };
+        if bytes.len() != buffer.length() as usize {
+            return Err(invalid);
+        }
+        if input {
+            self.write_shared_buffer(buffer, bytes);
+        }
+        let response = self.fd_request(FdRequest {
+            pending_child,
+            operation,
+        })?;
+        let error = BrokerLocalError::Broker(ErrorCode::Internal);
+        match response {
+            FdResponse::UnixReceived {
+                received,
+                fds,
+                source_length,
+                ..
+            } => {
+                let received = received as usize;
+                let name_len = usize::from(source_length);
+                let name_size = usize::from(names) * UNIX_SOCKET_NAME_SLOT;
+                if input || received > capacity || fds > max_fds || name_len > name_size {
+                    return Err(error);
+                }
+                let fd_offset = capacity + name_size;
+                let end = fd_offset + fds as usize * ReceivedFd::STRIDE;
+                let (data, tail) = bytes.get_mut(..end).ok_or(error)?.split_at_mut(capacity);
+                self.read_shared_buffer(buffer, &mut data[..received]);
+                self.read_shared_buffer_at(buffer, capacity, &mut tail[..name_len]);
+                self.read_shared_buffer_at(buffer, fd_offset, &mut tail[name_size..]);
+            }
+            FdResponse::UnixName(len)
+            | FdResponse::Installed {
+                peer: Some(FdPeer::Unix(len)),
+                ..
+            } => {
+                if !names || len == 0 {
+                    return Err(error);
+                }
+                self.read_shared_buffer(buffer, bytes.get_mut(..usize::from(len)).ok_or(error)?);
+            }
+            _ => (),
+        }
+        Ok(response)
+    }
+
     fn transfer_fd(
         &self,
         pending_child: Option<ProcessId>,
@@ -216,22 +300,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 cloexec,
             },
         })
-    }
-
-    /// Copies the Unix peer name staged by an fd accept operation.
-    pub fn fd_unix_peer(
-        &self,
-        buffer: SharedBufferSequence,
-        len: u8,
-    ) -> Result<litebox_broker_protocol::unix_socket::UnixSocketName, Channel::Error> {
-        let mut bytes =
-            [0; litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE as usize];
-        let bytes = bytes
-            .get_mut(..usize::from(len))
-            .ok_or(BrokerLocalError::Broker(ErrorCode::Internal))?;
-        self.read_shared_buffer(buffer, bytes);
-        litebox_broker_protocol::unix_socket::UnixSocketName::decode(bytes)
-            .map_err(|_| BrokerLocalError::Broker(ErrorCode::Internal))
     }
 
     /// Lists the selected table, optionally sweeping CLOEXEC first.

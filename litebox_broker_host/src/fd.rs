@@ -5,21 +5,22 @@ use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
-    FdOperation, FdPeer, FdPollEvent, FdRequest, FdResponse, GuestFd, VsockOperation,
+    FdOperation, FdPeer, FdPollEvent, FdRequest, FdResponse, GuestFd, UnixOperation,
+    VsockOperation,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
 };
 use litebox_broker_protocol::readiness_queue::{MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE};
 use litebox_broker_protocol::socket::{MAX_SOCKET_TRANSFER_SIZE, SocketType};
-use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
+use litebox_broker_protocol::unix_socket::{MAX_UNIX_SOCKET_TRANSFER_SIZE, UNIX_SOCKET_NAME_SLOT};
+use litebox_platform::buffer::ReadBuffer;
 use litebox_platform::buffer::WriteBuffer as _;
 
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
     ReadinessSink, RequestResult, SharedBufferPool, SharedBufferSequence, SharedMemory,
-    SocketRequest, SocketResponse, UnixSocketRequest, UnixSocketResponse, handle_request,
-    handle_unix_socket_request, write_shared_buffer,
+    SocketRequest, SocketResponse, handle_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -59,6 +60,26 @@ pub(super) fn handle<Memory: SharedMemory>(
                 }
                 _ => target.fd_vsock(socket, operation, None::<&mut super::SharedBuffer<'_>>)?,
             },
+            FdOperation::Unix { socket, operation } => {
+                let mut staged = match operation {
+                    UnixOperation::Send { buffer, .. } | UnixOperation::Receive { buffer, .. } => {
+                        Some(super::shared_buffer(
+                            buffers,
+                            buffer,
+                            MAX_UNIX_SOCKET_TRANSFER_SIZE,
+                        )?)
+                    }
+                    UnixOperation::Bind { buffer, .. }
+                    | UnixOperation::Connect { buffer, .. }
+                    | UnixOperation::Name { buffer, .. } => Some(super::shared_buffer(
+                        buffers,
+                        buffer,
+                        u32::try_from(UNIX_SOCKET_NAME_SLOT).unwrap(),
+                    )?),
+                    _ => None,
+                };
+                target.fd_unix(socket.into(), operation, staged.as_mut(), readiness)?
+            }
             FdOperation::Close(fd) => FdResponse::Changed(target.close_fd(fd)?),
             FdOperation::Rollback {
                 first,
@@ -262,30 +283,7 @@ fn create<Memory: SharedMemory>(
     buffers: &SharedBufferPool<Memory>,
     readiness: &Arc<dyn ReadinessSink>,
 ) -> RequestResult<FdResponse> {
-    let name_buffer = match &object {
-        FdCreate::AcceptUnix { name, .. } => *name,
-        _ => None,
-    };
-    if let Some(buffer) = name_buffer {
-        super::validate_shared_buffer(buffer, MAX_ENCODED_UNIX_SOCKET_NAME_SIZE)?;
-        if buffer.length() != MAX_ENCODED_UNIX_SOCKET_NAME_SIZE {
-            return Err(super::RequestFailure::Abort(
-                super::ErrorCode::MalformedRequest,
-            ));
-        }
-    }
     let (operation, kind) = match object {
-        FdCreate::Import(handle) => {
-            let pending = target.reserve_fds::<1>(cloexec)?;
-            let object = process.duplicate_fd_object(handle)?;
-            let ([first], revision) = pending.install(process, target, [object], readiness)?;
-            return Ok(FdResponse::Installed {
-                first,
-                second: None,
-                revision,
-                peer: None,
-            });
-        }
         FdCreate::Open(request) => (
             BrokerOperation::File(FileRequest::Open(request)),
             FdKind::File,
@@ -314,23 +312,14 @@ fn create<Memory: SharedMemory>(
         FdCreate::UnixPair(request) => {
             let pending = target.reserve_fds::<2>(cloexec)?;
             let kind = FdKind::Unix(request.socket_type);
-            let response = handle_unix_socket_request(
-                process,
-                UnixSocketRequest::CreatePair(request),
-                buffers,
-                readiness,
-            )?;
-            let response = match response {
-                UnixSocketResponse::CreatePair(response) => response,
-                UnixSocketResponse::Failed(error) => return Ok(FdResponse::UnixFailed(error)),
-                _ => unreachable!(),
-            };
-            let ([first, second], revision) = pending.install(
-                process,
+            let (first, second) = litebox_broker_core::unix_socket::create_pair(
                 target,
-                [(response.first, kind), (response.second, kind)],
+                request.socket_type,
+                request.flags,
                 readiness,
             )?;
+            let ([first, second], revision) =
+                pending.install(target, target, [(first, kind), (second, kind)], readiness)?;
             return Ok(FdResponse::Installed {
                 first,
                 second: Some(second),
@@ -342,10 +331,24 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::Socket(SocketRequest::Create(request)),
             FdKind::Inet(request.socket_type),
         ),
-        FdCreate::Unix(request) => (
-            BrokerOperation::UnixSocket(UnixSocketRequest::Create(request)),
-            FdKind::Unix(request.socket_type),
-        ),
+        FdCreate::Unix(request) => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = litebox_broker_core::unix_socket::create(
+                target,
+                request.socket_type,
+                request.flags,
+                readiness,
+            )?;
+            let kind = FdKind::Unix(request.socket_type);
+            let ([first], revision) =
+                pending.install(target, target, [(handle, kind)], readiness)?;
+            return Ok(FdResponse::Installed {
+                first,
+                revision,
+                second: None,
+                peer: None,
+            });
+        }
         FdCreate::Vsock(request) => {
             let pending = target.reserve_fds::<1>(cloexec)?;
             let handle =
@@ -363,10 +366,28 @@ fn create<Memory: SharedMemory>(
             BrokerOperation::Socket(SocketRequest::Accept(request)),
             FdKind::Inet(SocketType::Stream),
         ),
-        FdCreate::AcceptUnix { request, kind, .. } => (
-            BrokerOperation::UnixSocket(UnixSocketRequest::Accept(request)),
-            FdKind::Unix(kind),
-        ),
+        FdCreate::AcceptUnix {
+            listener,
+            flags,
+            name,
+        } => {
+            let mut staged = name
+                .map(|buffer| {
+                    super::shared_buffer(
+                        buffers,
+                        buffer,
+                        u32::try_from(UNIX_SOCKET_NAME_SLOT).unwrap(),
+                    )
+                })
+                .transpose()?;
+            return Ok(target.fd_accept_unix(
+                listener.into(),
+                flags,
+                staged.as_mut().map(|buffer| buffer as &mut dyn ReadBuffer),
+                cloexec,
+                readiness,
+            )?);
+        }
         FdCreate::AcceptVsock { listener, flags } => {
             return Ok(target.fd_accept_vsock(process, listener, flags, cloexec, readiness)?);
         }
@@ -451,42 +472,14 @@ fn create<Memory: SharedMemory>(
             (response.handle, None)
         }
         BrokerResult::Socket(SocketResponse::Create(response)) => (response.handle, None),
-        BrokerResult::UnixSocket(UnixSocketResponse::Create(response)) => (response.handle, None),
         BrokerResult::Socket(SocketResponse::Accept(response)) => {
             (response.handle, Some(FdPeer::Inet(response.remote_address)))
-        }
-        BrokerResult::UnixSocket(UnixSocketResponse::Accept(response)) => {
-            let peer = name_buffer
-                .map(|buffer| {
-                    let bytes =
-                        litebox_broker_core::unix_socket::name(process, response.handle, true)?
-                            .ok()
-                            .and_then(|name| name.encode())
-                            .ok_or(BrokerError::Internal)?;
-                    write_shared_buffer(
-                        buffers,
-                        buffer,
-                        &bytes,
-                        MAX_ENCODED_UNIX_SOCKET_NAME_SIZE,
-                    )?;
-                    Ok::<_, super::RequestFailure>(FdPeer::Unix(
-                        u8::try_from(bytes.len()).expect("bounded Unix peer name"),
-                    ))
-                })
-                .transpose();
-            if peer.is_err() {
-                let _ = process.close_object_reference(response.handle);
-            }
-            (response.handle, peer?)
         }
         BrokerResult::File(FileResponse::Failed(error)) => {
             return Ok(FdResponse::FileFailed(error));
         }
         BrokerResult::Socket(SocketResponse::Failed(error)) => {
             return Ok(FdResponse::SocketFailed(error));
-        }
-        BrokerResult::UnixSocket(UnixSocketResponse::Failed(error)) => {
-            return Ok(FdResponse::UnixFailed(error));
         }
         _ => unreachable!(),
     };

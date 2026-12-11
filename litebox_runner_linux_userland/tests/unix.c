@@ -262,7 +262,40 @@ void *client_thread(void *arg) {
     return NULL;
 }
 
+static void test_relative_addresses(void) {
+    int saved = open(".", O_RDONLY | O_DIRECTORY);
+    char *dir = test_path("unix-relative-XXXXXX");
+    TEST_ASSERT(saved >= 0 && mkdtemp(dir) != NULL && chdir(dir) == 0, "enter test cwd");
+    TEST_ASSERT(mkdir("original", 0700) == 0 && chdir("original") == 0, "enter child cwd");
+    struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = "socket"};
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + sizeof("socket");
+    int server = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int client = socket(AF_UNIX, SOCK_DGRAM, 0);
+    TEST_ASSERT(server >= 0 && client >= 0, "create datagram sockets");
+    TEST_ASSERT(bind(server, (struct sockaddr *)&addr, len) == 0, "bind relative to cwd");
+    TEST_ASSERT(rename("../original", "../renamed") == 0, "rename cwd");
+    TEST_ASSERT(sendto(client, "a", 1, 0, (struct sockaddr *)&addr, len) == 1,
+                "sendto relative to renamed cwd");
+    TEST_ASSERT(connect(client, (struct sockaddr *)&addr, len) == 0,
+                "connect relative to renamed cwd");
+    TEST_ASSERT(send(client, "b", 1, 0) == 1, "send to connected peer");
+    char byte;
+    TEST_ASSERT(recv(server, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'a' &&
+                    recv(server, &byte, 1, MSG_DONTWAIT) == 1 && byte == 'b',
+                "receive both messages");
+    struct sockaddr_un name;
+    socklen_t name_len = sizeof(name);
+    TEST_ASSERT(getsockname(server, (struct sockaddr *)&name, &name_len) == 0 &&
+                    name_len == len && strcmp(name.sun_path, "socket") == 0,
+                "preserve relative name");
+    TEST_ASSERT(close(client) == 0 && close(server) == 0 && unlink("socket") == 0 &&
+                    chdir("..") == 0 && rmdir("renamed") == 0 && fchdir(saved) == 0 &&
+                    close(saved) == 0 && rmdir(dir) == 0, "clean up");
+    free(dir);
+}
+
 int main() {
+    test_relative_addresses();
     pthread_t server_tid, client_tid;
     struct test_context ctx;
     int test_failed = 0;

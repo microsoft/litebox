@@ -3,47 +3,38 @@
 
 //! Unix domain sockets for the Linux shim layer.
 //!
-//! Each socket is a LiteBox [`unix_socket::UnixSocket`], so processes that share a socket through
-//! inheritance see one socket. This module translates between Linux socket calls and LiteBox's
-//! guest-neutral Unix socket operations.
-
-use alloc::{
-    string::String,
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::{string::String, vec::Vec};
 use core::mem::{offset_of, size_of};
 use litebox::{
-    event::{Events, IOPollable, observer::Observer, wait::WaitContext},
-    unix_socket::{self, ReceivedObject},
+    event::{
+        Events,
+        wait::{WaitContext, WaitError},
+    },
+    guest_fd::FdIoError,
 };
 use litebox_broker_protocol::{
-    ObjectHandle,
-    fd::{FdCreate, FdOperation, FdResponse},
-    fs::{FileMode as Mode, FileUser},
+    fd::{
+        FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdResponse, GuestFd, ReceivedFd,
+        UnixOperation,
+    },
+    fs::{FileMode as Mode, FileOpenFlags, FileUser},
+    shared_buffer::SharedBufferSequence,
     socket::SocketType,
     unix_socket::{
-        MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UnixSocketAddress,
+        MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UNIX_SOCKET_NAME_SLOT,
         UnixSocketName,
     },
 };
 use litebox_common_linux::{
-    AddressFamily, CmsgHdr, OFlags, ReceiveFlags, SCM_MAX_FD, SendFlags, ShutdownHow, SockType,
+    AddressFamily, CmsgHdr, ReceiveFlags, SCM_MAX_FD, SendFlags, SockType,
     SocketControlMessageName, SocketControlMessageType, SocketOption, SocketOptionLevel,
     SocketOptionName, UnixProtocol, errno::Errno,
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use zerocopy::IntoBytes as _;
 
-use crate::{
-    GlobalState, ShimPlatform, Task, UserPtr, UserPtrMut,
-    syscalls::{
-        file::{linux_status_flags, status_flags_change},
-        net::{ReceivePlan, control_messages, shutdown_mode},
-    },
-};
-
-pub(crate) type UnixSocketFd<Platform> = UnixSocket<Platform>;
+use super::{fd_cache::fd_errno, net::control_messages};
+use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 
 /// C-compatible structure for Unix socket addresses.
 const UNIX_PATH_MAX: usize = 108;
@@ -121,24 +112,14 @@ pub(crate) enum UnixSocketAddr {
     Abstract(Vec<u8>),
 }
 
-impl UnixSocketAddr {
-    /// Returns the guest-neutral address naming `self`, resolving a relative path against the
-    /// current working directory of `task`.
-    ///
-    /// Fails with `EINVAL` for an unnamed address, which names no socket.
-    fn to_address<Platform: ShimPlatform>(
-        &self,
-        task: &Task<Platform>,
-    ) -> Result<UnixSocketAddress, Errno> {
-        match self {
+impl TryFrom<UnixSocketAddr> for UnixSocketName {
+    type Error = Errno;
+
+    fn try_from(address: UnixSocketAddr) -> Result<Self, Errno> {
+        match address {
             UnixSocketAddr::Unnamed => Err(Errno::EINVAL),
-            UnixSocketAddr::Abstract(name) => Ok(UnixSocketAddress::Abstract(name.clone())),
-            // Sent unnormalized: the broker resolves `..` after following symlinks and enforces
-            // trailing slashes.
-            UnixSocketAddr::Path(path) => Ok(UnixSocketAddress::Path {
-                path: task.absolute_name(path.as_str())?,
-                name: path.as_bytes().to_vec(),
-            }),
+            UnixSocketAddr::Abstract(bytes) => Ok(Self::Abstract(bytes)),
+            UnixSocketAddr::Path(path) => Ok(Self::Path(path.into_bytes())),
         }
     }
 }
@@ -146,291 +127,368 @@ impl UnixSocketAddr {
 impl From<UnixSocketName> for UnixSocketAddr {
     fn from(name: UnixSocketName) -> Self {
         match name {
-            UnixSocketName::Unnamed => UnixSocketAddr::Unnamed,
-            UnixSocketName::Path(name) => {
-                UnixSocketAddr::Path(String::from_utf8_lossy(&name).into_owned())
-            }
-            UnixSocketName::Abstract(name) => UnixSocketAddr::Abstract(name),
+            UnixSocketName::Unnamed => Self::Unnamed,
+            UnixSocketName::Abstract(bytes) => Self::Abstract(bytes),
+            UnixSocketName::Path(path) => Self::Path(String::from_utf8_lossy(&path).into_owned()),
         }
     }
 }
 
-/// Objects that data received from a Unix socket carried, for which the receiver gets descriptors.
-#[derive(Debug, Default)]
-pub(super) struct ReceivedObjects {
-    /// Most objects to receive.
+fn io_errno(error: FdIoError) -> Errno {
+    match error {
+        FdIoError::Unix(error) => error.into(),
+        FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
+        FdIoError::Wait(WaitError::TimedOut) => Errno::EAGAIN,
+        FdIoError::TimedSocketInterrupted => Errno::EINTR,
+        FdIoError::Fault => Errno::EFAULT,
+        FdIoError::Broker(error) => fd_errno(error, Errno::ENOBUFS),
+        _ => Errno::EIO,
+    }
+}
+
+/// Descriptors that data received from a Unix socket carried, which the broker installed.
+#[derive(Default)]
+pub(super) struct ReceivedFds {
+    /// Most descriptors to receive.
     pub(super) limit: usize,
-    /// The received objects.
-    pub(super) objects: Vec<ReceivedObject>,
-    /// Whether the data carried objects beyond `objects`.
+    /// The installed descriptors.
+    pub(super) installed: Vec<ReceivedFd>,
+    /// Whether the data carried descriptors beyond `installed`.
     pub(super) truncated: bool,
 }
 
-/// A Unix domain socket descriptor's open file description.
-pub(crate) struct UnixSocket<Platform: ShimPlatform> {
-    socket: Arc<unix_socket::UnixSocket<Platform>>,
-}
-
-impl<Platform: ShimPlatform> From<unix_socket::UnixSocket<Platform>> for UnixSocket<Platform> {
-    fn from(socket: unix_socket::UnixSocket<Platform>) -> Self {
-        Self {
-            socket: Arc::new(socket),
+impl<Platform: ShimPlatform> Task<Platform> {
+    /// Removes received descriptors the guest will not learn of. Rolling back by install
+    /// revision leaves alone a number another thread has since reused.
+    fn rollback_received_fds(&self, fds: &[ReceivedFd]) {
+        if fds.is_empty() {
+            return;
         }
-    }
-}
-
-impl<Platform: ShimPlatform> UnixSocket<Platform> {
-    /// The LiteBox socket, which a child process inherits.
-    pub(crate) fn unix_socket(&self) -> &Arc<unix_socket::UnixSocket<Platform>> {
-        &self.socket
-    }
-
-    pub(super) fn is_stream(&self) -> bool {
-        self.socket.socket_type() == SocketType::Stream
-    }
-
-    /// Plans a receive call, which receives once since Unix sockets don't support
-    /// `MSG_WAITALL`.
-    pub(super) fn receive_plan(&self) -> ReceivePlan {
-        ReceivePlan {
-            is_stream: self.is_stream(),
-            wait_all: false,
-            // LiteBox bounds each receive by the socket's receive timeout.
-            timeout: None,
-            copies_data: true,
+        let files = self.files.borrow().clone();
+        let mutation = files.mutation();
+        for fd in fds {
+            self.rollback_fds(&mutation, fd.info.number, None, fd.revision);
         }
     }
 
-    /// Binds the socket to `addr`, creating a filesystem node for a path with the permissions
-    /// that the umask of `task` allows.
-    pub(super) fn bind(&self, task: &Task<Platform>, addr: UnixSocketAddr) -> Result<(), Errno> {
-        let address = addr.to_address(task)?;
-        let mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO) & !task.fs.borrow().umask();
-        self.socket.bind(&address, acting_user(task), mode)?;
-        Ok(())
+    fn unix_request(&self, fd: FdInfo, operation: UnixOperation) -> Result<FdResponse, Errno> {
+        match self.fd_request(FdOperation::Unix {
+            socket: fd.into(),
+            operation,
+        })? {
+            FdResponse::UnixFailed(error) => Err(error.into()),
+            response => Ok(response),
+        }
     }
 
-    pub(super) fn listen(&self, backlog: u16) -> Result<(), Errno> {
-        self.socket.listen(u32::from(backlog))?;
-        Ok(())
+    pub(super) fn unix_control(&self, fd: FdInfo, operation: UnixOperation) -> Result<(), Errno> {
+        match self.unix_request(fd, operation)? {
+            FdResponse::Done => Ok(()),
+            _ => Err(Errno::EIO),
+        }
     }
 
-    pub(super) fn connect(&self, task: &Task<Platform>, addr: UnixSocketAddr) -> Result<(), Errno> {
-        let address = addr.to_address(task)?;
-        self.socket
-            .connect(&task.wait_cx(), &address, acting_user(task), false)?;
-        Ok(())
+    pub(super) fn unix_bind(&self, fd: FdInfo, address: UnixSocketAddr) -> Result<(), Errno> {
+        let mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO) & !self.fs.borrow().umask();
+        let user = acting_user(self);
+        self.unix_address(fd, address, |buffer| UnixOperation::Bind {
+            buffer,
+            user,
+            mode,
+        })
     }
 
-    /// Accepts a connection, storing the connecting socket's name in `peer` if requested.
-    ///
-    /// `flags` sets the status flags of the new socket only.
-    pub(super) fn sendto(
+    pub(super) fn unix_connect(&self, fd: FdInfo, address: UnixSocketAddr) -> Result<(), Errno> {
+        let user = acting_user(self);
+        self.unix_address(fd, address, |buffer| UnixOperation::Connect {
+            buffer,
+            user,
+        })
+    }
+
+    fn unix_address(
         &self,
-        task: &Task<Platform>,
+        fd: FdInfo,
+        address: UnixSocketAddr,
+        operation: impl Fn(SharedBufferSequence) -> UnixOperation,
+    ) -> Result<(), Errno> {
+        let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
+        let length = UnixSocketName::try_from(address)?
+            .encode(&mut bytes)
+            .ok_or(Errno::EINVAL)?;
+        match self
+            .global
+            .litebox
+            .fd_unix_buffered(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                &mut bytes[..usize::from(length)],
+                |socket, buffer| FdOperation::Unix {
+                    socket,
+                    operation: operation(buffer),
+                },
+            )
+            .map_err(io_errno)?
+        {
+            FdResponse::Done => Ok(()),
+            FdResponse::UnixFailed(error) => Err(error.into()),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    pub(super) fn unix_accept(
+        &self,
+        fd: FdInfo,
+        flags: FileOpenFlags,
+        cloexec: bool,
+        peer: bool,
+    ) -> Result<(FdResponse, Option<UnixSocketAddr>), Errno> {
+        let pending = self.pending_fd_child();
+        let cx = self.wait_cx();
+        let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
+        let response = if peer {
+            self.global.litebox.fd_unix_buffered(
+                pending,
+                fd,
+                &cx,
+                &mut bytes,
+                |listener, buffer| FdOperation::Create {
+                    object: FdCreate::AcceptUnix {
+                        listener,
+                        flags,
+                        name: Some(buffer),
+                    },
+                    cloexec,
+                },
+            )
+        } else {
+            self.global.litebox.wait_fd(
+                pending,
+                fd,
+                &cx,
+                Events::IN,
+                |listener| FdOperation::Create {
+                    object: FdCreate::AcceptUnix {
+                        listener: listener.try_into().expect("unpositioned accept"),
+                        flags,
+                        name: None,
+                    },
+                    cloexec,
+                },
+                None,
+            )
+        }
+        .map_err(io_errno)?;
+        let peer = if let FdResponse::Installed {
+            peer: Some(FdPeer::Unix(length)),
+            ..
+        } = response
+        {
+            Some(
+                UnixSocketName::decode(bytes.get(..usize::from(length)).ok_or(Errno::EIO)?)
+                    .ok_or(Errno::EIO)?
+                    .into(),
+            )
+        } else {
+            None
+        };
+        Ok((response, peer))
+    }
+
+    pub(super) fn unix_send(
+        &self,
+        fd: FdInfo,
         buf: impl WriteBuffer,
         flags: SendFlags,
         addr: Option<UnixSocketAddr>,
-        objects: &[ObjectHandle],
+        fds: &[GuestFd],
     ) -> Result<usize, Errno> {
-        // Like Linux, Unix sockets ignore `MSG_EOR`; each sequenced-packet send already ends a
-        // record.
-        let supported_flags = SendFlags::DONTWAIT | SendFlags::NOSIGNAL | SendFlags::EOR;
-        if flags.intersects(supported_flags.complement()) {
+        // MSG_EOR is redundant for sequenced packets; Linux ignores their destination.
+        let supported = SendFlags::DONTWAIT | SendFlags::NOSIGNAL | SendFlags::EOR;
+        if flags.intersects(supported.complement()) {
             log_unsupported!("Unsupported sendto flags: {:?}", flags);
             return Err(Errno::EINVAL);
         }
-        // Like Linux, a sequenced-packet socket ignores the destination.
-        let address = match addr {
-            Some(addr) if self.socket.socket_type() != SocketType::SeqPacket => {
-                Some(addr.to_address(task)?)
-            }
-            _ => None,
+        let address = if fd.kind == FdKind::Unix(SocketType::SeqPacket) {
+            None
+        } else {
+            addr.map(UnixSocketName::try_from).transpose()?
         };
-        Ok(self.socket.send(
-            &task.wait_cx(),
-            address.as_ref(),
-            buf,
-            objects,
-            acting_user(task),
-            flags.contains(SendFlags::DONTWAIT),
-        )?)
+        self.global
+            .litebox
+            .fd_unix_send(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                buf,
+                address,
+                fds,
+                acting_user(self),
+                flags.contains(SendFlags::DONTWAIT),
+            )
+            .map_err(io_errno)
     }
 
-    /// Receives into `buf`, returning the length of the received data, which for a datagram
-    /// or sequenced-packet socket may exceed `buf`.
-    ///
-    /// A datagram or sequenced-packet socket stores its sender's name in `source_addr` if
-    /// requested.
-    ///
-    /// The received data's carried objects are stored in `objects` up to its limit, and discarded
-    /// otherwise unless peeking.
-    pub(super) fn recvfrom(
+    pub(super) fn unix_receive(
         &self,
+        fd: FdInfo,
         cx: &WaitContext<'_, Platform>,
-        buf: impl ReadBuffer,
+        mut buf: impl ReadBuffer,
         flags: ReceiveFlags,
-        source_addr: Option<&mut Option<UnixSocketAddr>>,
-        objects: Option<&mut ReceivedObjects>,
+        source: Option<&mut Option<UnixSocketAddr>>,
+        fds: Option<&mut ReceivedFds>,
     ) -> Result<usize, Errno> {
-        let supported_flags = ReceiveFlags::DONTWAIT
+        let supported = ReceiveFlags::DONTWAIT
             | ReceiveFlags::PEEK
             | ReceiveFlags::TRUNC
             | ReceiveFlags::CMSG_CLOEXEC;
-        if flags.intersects(supported_flags.complement()) {
+        if flags.intersects(supported.complement()) {
             log_unsupported!("Unsupported recvfrom flags: {:?}", flags);
             return Err(Errno::EINVAL);
         }
         let options = ReceiveOptions {
             peek: flags.contains(ReceiveFlags::PEEK),
-            source: source_addr.is_some() && !self.is_stream(),
             nonblocking: flags.contains(ReceiveFlags::DONTWAIT),
-            max_objects: objects.as_ref().map_or(0, |objects| objects.limit),
+            cloexec: flags.contains(ReceiveFlags::CMSG_CLOEXEC),
+            source: source.is_some() && fd.kind != FdKind::Unix(SocketType::Stream),
+            max_fds: fds
+                .as_ref()
+                .map_or(0, |fds| u32::try_from(fds.limit).expect("bounded fd count")),
         };
-        let received = self.socket.receive(cx, buf, options)?;
-        if let (Some(source_addr), Some(source)) = (source_addr, received.source) {
-            *source_addr = Some(source.into());
+        let files = (options.max_fds != 0).then(|| self.files.borrow().clone());
+        let mutation = files.as_ref().map(|files| files.mutation());
+        let received = self
+            .global
+            .litebox
+            .fd_unix_receive(self.pending_fd_child(), fd, cx, buf.len(), options)
+            .map_err(io_errno)?;
+        // Like Linux, which discards carried descriptors when the data copy faults.
+        if !received.data.is_empty() && buf.copy_from_slice_at(0, &received.data).is_err() {
+            self.rollback_received_fds(&received.fds);
+            return Err(Errno::EFAULT);
         }
-        if let Some(objects) = objects {
-            objects.objects = received.objects;
-            objects.truncated = received.objects_truncated;
+        if let Some(fds) = fds {
+            fds.truncated = received.truncated;
+            for fd in &received.fds {
+                let cached = mutation
+                    .as_ref()
+                    .ok_or(Errno::EIO)
+                    .and_then(|mutation| mutation.install(&self.global, fd.revision, fd.info));
+                match cached {
+                    Ok(closed) => self.finalize_closed(closed),
+                    Err(error) => {
+                        self.rollback_received_fds(&received.fds);
+                        return Err(error);
+                    }
+                }
+            }
+            fds.installed = received.fds;
+        }
+        if let (Some(source), Some(received)) = (source, received.source) {
+            *source = Some(received.into());
         }
         Ok(received.length)
     }
 
-    pub(super) fn get_local_addr(&self) -> Result<UnixSocketAddr, Errno> {
-        Ok(self.socket.name(false)?.into())
+    pub(super) fn unix_name(&self, fd: FdInfo, peer: bool) -> Result<UnixSocketAddr, Errno> {
+        let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
+        match self
+            .global
+            .litebox
+            .fd_unix_buffered(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                &mut bytes,
+                |socket, buffer| FdOperation::Unix {
+                    socket,
+                    operation: UnixOperation::Name { buffer, peer },
+                },
+            )
+            .map_err(io_errno)?
+        {
+            FdResponse::UnixName(length) => UnixSocketName::decode(&bytes[..usize::from(length)])
+                .map(Into::into)
+                .ok_or(Errno::EIO),
+            FdResponse::UnixFailed(error) => Err(error.into()),
+            _ => Err(Errno::EIO),
+        }
     }
 
-    pub(super) fn get_peer_addr(&self) -> Result<UnixSocketAddr, Errno> {
-        Ok(self.socket.name(true)?.into())
-    }
-
-    pub(super) fn setsockopt(
+    pub(super) fn unix_setsockopt(
         &self,
-        global: &GlobalState<Platform>,
+        fd: FdInfo,
         optname: SocketOptionName,
         optval: UserPtr<u8>,
         optlen: usize,
     ) -> Result<(), Errno> {
-        match global.setsockopt_common(optname, optval, optlen, |value| {
-            Ok(self.socket.set_option(value)?)
-        }) {
-            Err(Errno::ENOPROTOOPT) => {} // continue to handle unix
+        match self
+            .global
+            .setsockopt_common(optname, optval, optlen, |value| {
+                self.unix_control(fd, UnixOperation::SetOption(value))
+            }) {
+            Err(Errno::ENOPROTOOPT) => {}
             other => return other,
         }
-
         match optname {
-            SocketOptionName::Socket(so) => match so {
-                // handled by `setsockopt_common`
-                SocketOption::RCVTIMEO
-                | SocketOption::SNDTIMEO
-                | SocketOption::LINGER
-                | SocketOption::REUSEADDR
-                | SocketOption::KEEPALIVE
-                | SocketOption::BROADCAST => {
-                    unreachable!()
-                }
-                // Don't allow changing socket type and credentials
-                SocketOption::TYPE | SocketOption::PEERCRED | SocketOption::ERROR => {
-                    Err(Errno::ENOPROTOOPT)
-                }
-                // SO_RCVBUF / SO_SNDBUF are advisory hints. Accept them and keep
-                // the fixed internal buffer size, instead of returning EOPNOTSUPP.
-                // Log at debug so the accepted-but-ignored option stays visible.
-                SocketOption::RCVBUF | SocketOption::SNDBUF => {
-                    litebox_util_log::debug!(
-                        "accepting and ignoring setsockopt(SO_RCVBUF/SO_SNDBUF) on unix socket; using fixed buffer size"
-                    );
-                    Ok(())
-                }
-            },
-            SocketOptionName::IP(_) | SocketOptionName::TCP(_) => Err(Errno::EOPNOTSUPP),
+            SocketOptionName::Socket(SocketOption::RCVBUF | SocketOption::SNDBUF) => {
+                // These advisory hints do not change the fixed queue capacity.
+                Ok(())
+            }
+            SocketOptionName::Socket(_) => Err(Errno::ENOPROTOOPT),
+            _ => Err(Errno::EOPNOTSUPP),
         }
     }
 
-    pub(super) fn getsockopt(
+    pub(super) fn unix_getsockopt(
         &self,
-        global: &GlobalState<Platform>,
+        fd: FdInfo,
         optname: SocketOptionName,
         optval: UserPtrMut<u8>,
         len: u32,
     ) -> Result<usize, Errno> {
-        match global.getsockopt_common(optname, optval, len, |name| {
-            Ok(self.socket.get_option(name)?)
+        match self.global.getsockopt_common(optname, optval, len, |name| {
+            match self.unix_request(fd, UnixOperation::GetOption(name))? {
+                FdResponse::UnixOption(value) => Ok(value),
+                _ => Err(Errno::EIO),
+            }
         }) {
-            Err(Errno::ENOPROTOOPT) => {} // continue to handle unix
+            Err(Errno::ENOPROTOOPT) => {}
             other => return other,
         }
-
-        let val: u32 = match optname {
-            SocketOptionName::Socket(so) => match so {
-                // handled by `getsockopt_common`
-                SocketOption::RCVTIMEO
-                | SocketOption::SNDTIMEO
-                | SocketOption::LINGER
-                | SocketOption::REUSEADDR
-                | SocketOption::KEEPALIVE
-                | SocketOption::BROADCAST => {
-                    unreachable!()
+        let value = match optname {
+            SocketOptionName::Socket(SocketOption::ERROR) => 0,
+            SocketOptionName::Socket(SocketOption::TYPE) => match fd.kind {
+                FdKind::Unix(SocketType::Stream) => SockType::Stream as u32,
+                FdKind::Unix(SocketType::SeqPacket) => SockType::SeqPacket as u32,
+                _ => SockType::Datagram as u32,
+            },
+            SocketOptionName::Socket(SocketOption::RCVBUF | SocketOption::SNDBUF) => {
+                UNIX_SOCKET_BUFFER_SIZE
+            }
+            SocketOptionName::Socket(SocketOption::PEERCRED) => {
+                if fd.kind == FdKind::Unix(SocketType::Datagram) {
+                    return Err(Errno::EOPNOTSUPP);
                 }
-                // Unix sockets don't track async errors
-                SocketOption::ERROR => 0,
-                SocketOption::TYPE => match self.socket.socket_type() {
-                    SocketType::Stream => SockType::Stream as u32,
-                    SocketType::SeqPacket => SockType::SeqPacket as u32,
-                    _ => SockType::Datagram as u32,
-                },
-                SocketOption::RCVBUF | SocketOption::SNDBUF => UNIX_SOCKET_BUFFER_SIZE,
-                SocketOption::PEERCRED => {
-                    if self.socket.socket_type() == SocketType::Datagram {
-                        log_unsupported!("get PEERCRED for unix datagram socket");
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    if self.socket.name(true).is_ok() {
-                        log_unsupported!("get PEERCRED for unix socket");
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    let ucred = litebox_common_linux::Ucred {
+                match self.unix_name(fd, true) {
+                    Err(Errno::ENOTCONN) => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(Errno::EOPNOTSUPP),
+                }
+                return super::write_to_user::<_, Platform>(
+                    litebox_common_linux::Ucred {
                         pid: 0,
                         uid: u32::MAX,
                         gid: u32::MAX,
-                    };
-                    return super::write_to_user::<_, Platform>(ucred, optval, len);
-                }
-            },
-            SocketOptionName::IP(_) | SocketOptionName::TCP(_) => return Err(Errno::EOPNOTSUPP),
+                    },
+                    optval,
+                    len,
+                );
+            }
+            _ => return Err(Errno::EOPNOTSUPP),
         };
-        super::write_to_user::<_, Platform>(val, optval, len)
-    }
-
-    pub(super) fn shutdown(&self, how: ShutdownHow) -> Result<(), Errno> {
-        self.socket.shutdown(shutdown_mode(how))?;
-        Ok(())
-    }
-
-    /// Returns the `F_GETFL` flags of the socket, which every descriptor sharing it sees.
-    pub(super) fn get_status_flags(&self) -> Result<OFlags, Errno> {
-        linux_status_flags(self.socket.get_status_flags()?)
-    }
-
-    /// Changes the status flags in `mask` of the socket to their values in `flags`, ignoring
-    /// flags other than `O_NONBLOCK` and `O_APPEND`.
-    pub(super) fn set_status_flags(&self, mask: OFlags, flags: OFlags) -> Result<(), Errno> {
-        let (mask, flags) = status_flags_change(mask, flags);
-        self.socket.set_status_flags(mask, flags)?;
-        Ok(())
-    }
-}
-
-impl<Platform: ShimPlatform> GlobalState<Platform> {
-    /// Runs `f` on the Unix socket at `fd`, without holding shim descriptor locks.
-    pub(super) fn with_unix_socket<R>(
-        &self,
-        fd: &UnixSocketFd<Platform>,
-        f: impl FnOnce(&UnixSocket<Platform>) -> Result<R, Errno>,
-    ) -> Result<R, Errno> {
-        f(fd)
+        super::write_to_user::<_, Platform>(value, optval, len)
     }
 }
 
@@ -442,138 +500,79 @@ pub(super) fn max_received_fds(capacity: usize) -> usize {
     (capacity.saturating_sub(CmsgHdr::LEN) / size_of::<i32>()).min(SCM_MAX_FD)
 }
 
-impl<Platform: ShimPlatform> Task<Platform> {
-    /// Returns the objects of the descriptors that the `SCM_RIGHTS` messages among a Unix socket's
-    /// `control` messages pass, as Linux's `__scm_send`.
-    pub(super) fn passed_objects(&self, control: &[u8]) -> Result<Vec<ObjectHandle>, Errno> {
-        let mut objects = Vec::new();
-        for message in control_messages(control) {
-            let message = message?;
-            let Some(SocketControlMessageName::Socket(kind)) = message.name else {
-                continue;
-            };
-            match kind {
-                SocketControlMessageType::Rights => {
-                    let (fds, _) = message.data.as_chunks::<{ size_of::<i32>() }>();
-                    if objects.len() + fds.len() > SCM_MAX_FD {
-                        return Err(Errno::EINVAL);
-                    }
-                    for &fd in fds {
-                        objects.push(
-                            self.files
-                                .borrow()
-                                .transferable_handle(i32::from_ne_bytes(fd))?,
-                        );
-                    }
-                }
-                SocketControlMessageType::Credentials => {
-                    log_unsupported!("SCM_CREDENTIALS control messages");
+/// Returns the descriptors that the `SCM_RIGHTS` messages among a Unix socket's `control`
+/// messages pass, as Linux's `__scm_send`.
+pub(super) fn passed_fds(control: &[u8]) -> Result<Vec<GuestFd>, Errno> {
+    let mut numbers = Vec::new();
+    for message in control_messages(control) {
+        let message = message?;
+        let Some(SocketControlMessageName::Socket(kind)) = message.name else {
+            continue;
+        };
+        match kind {
+            SocketControlMessageType::Rights => {
+                let (fds, _) = message.data.as_chunks::<{ size_of::<i32>() }>();
+                if numbers.len() + fds.len() > SCM_MAX_FD {
                     return Err(Errno::EINVAL);
                 }
+                for &fd in fds {
+                    numbers
+                        .push(GuestFd::try_from(i32::from_ne_bytes(fd)).map_err(|_| Errno::EBADF)?);
+                }
+            }
+            SocketControlMessageType::Credentials => {
+                log_unsupported!("SCM_CREDENTIALS control messages");
+                return Err(Errno::EINVAL);
             }
         }
-        Ok(objects)
     }
-
-    /// Installs descriptors for `received`'s objects, close-on-exec if `close_on_exec` is set, and
-    /// writes the `SCM_RIGHTS` message listing them to the `capacity` control bytes at `control`,
-    /// as Linux's `scm_detach_fds`.
-    ///
-    /// Returns the control bytes used, and whether any objects were discarded (`MSG_CTRUNC`).
-    pub(super) fn install_received_objects(
-        &self,
-        received: ReceivedObjects,
-        control: UserPtrMut<u8>,
-        capacity: usize,
-        close_on_exec: bool,
-    ) -> (usize, bool) {
-        let count = received.objects.len();
-        let mut installed = 0;
-        // Like Linux, which writes each descriptor before installing it, this stops at the first
-        // it cannot write or install, discarding the rest.
-        for object in received.objects {
-            let slot = (CmsgHdr::LEN + installed * size_of::<i32>())
-                .checked_add(control.as_usize())
-                .map(UserPtrMut::<u8>::from_usize);
-            let publish = |fd: i32| {
-                slot.and_then(|slot| slot.write_slice_at_offset::<Platform>(0, &fd.to_ne_bytes()))
-                    .ok_or(Errno::EFAULT)
-            };
-            if self
-                .install_received_object(object, close_on_exec, publish)
-                .is_err()
-            {
-                break;
-            }
-            installed += 1;
-        }
-        let truncated = received.truncated || installed < count;
-        if installed == 0 {
-            return (0, truncated);
-        }
-        let length = CmsgHdr::LEN + installed * size_of::<i32>();
-        let header = CmsgHdr {
-            cmsg_len: length,
-            cmsg_level: SocketOptionLevel::SOCKET as i32,
-            cmsg_type: SocketControlMessageType::Rights.into(),
-        };
-        // Like Linux, the descriptors stay installed even if the header cannot be written, which
-        // then reports no control bytes.
-        if control
-            .write_slice_at_offset::<Platform>(0, header.as_bytes())
-            .is_none()
-        {
-            return (0, truncated);
-        }
-        (CmsgHdr::align(length).min(capacity), truncated)
-    }
-
-    /// Installs a descriptor for `object` at the lowest free number, which `publish` must report
-    /// successfully or the broker installation is rolled back.
-    fn install_received_object(
-        &self,
-        object: ReceivedObject,
-        close_on_exec: bool,
-        publish: impl FnOnce(i32) -> Result<(), Errno>,
-    ) -> Result<i32, Errno> {
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
-        // XXX: Import adds a reference and dropping `object` then closes the received one, so N
-        // received fds cost 1 + 2N broker calls. Import should take over the received reference
-        // or be batched; K1 will have the broker install received fds directly.
-        let response = self.fd_request(FdOperation::Create {
-            object: FdCreate::Import(object.handle()),
-            cloexec: close_on_exec,
-        })?;
-        let FdResponse::Installed {
-            first,
-            second: None,
-            revision,
-            ..
-        } = response
-        else {
-            return self
-                .cache_installed(&mutation, response)
-                .and(Err(Errno::EIO));
-        };
-        let number = i32::try_from(first.number.0).expect("descriptor numbers fit in i32");
-        if let Err(error) = publish(number) {
-            self.rollback_fds(&mutation, first.number, None, revision);
-            return Err(error);
-        }
-        self.cache_installed(&mutation, response)?;
-        Ok(number)
-    }
+    Ok(numbers)
 }
 
-impl<Platform: ShimPlatform> IOPollable for UnixSocket<Platform> {
-    fn register_observer(&self, observer: Weak<dyn Observer<Events>>, mask: Events) {
-        self.socket.register_observer(observer, mask);
+/// Writes the `SCM_RIGHTS` message listing `received`'s descriptors to the `capacity` control
+/// bytes at `control`, as Linux's `scm_detach_fds`.
+///
+/// Returns the control bytes used, and whether any descriptors were discarded (`MSG_CTRUNC`).
+pub(super) fn write_received_fds<Platform: ShimPlatform>(
+    task: &Task<Platform>,
+    received: ReceivedFds,
+    control: UserPtrMut<u8>,
+    capacity: usize,
+) -> (usize, bool) {
+    // Like Linux, a descriptor whose number cannot be reported is not left installed.
+    let close_from = |start: usize| task.rollback_received_fds(&received.installed[start..]);
+    let written = received
+        .installed
+        .iter()
+        .enumerate()
+        .take_while(|&(index, fd)| {
+            let offset = isize::try_from(CmsgHdr::LEN + index * size_of::<i32>())
+                .expect("bounded control offset");
+            let number = i32::try_from(fd.info.number.0).expect("descriptor numbers fit in i32");
+            control
+                .write_slice_at_offset::<Platform>(offset, &number.to_ne_bytes())
+                .is_some()
+        })
+        .count();
+    let truncated = received.truncated || written < received.installed.len();
+    close_from(written);
+    if written == 0 {
+        return (0, truncated);
     }
-
-    fn check_io_events(&self) -> Events {
-        self.socket.check_io_events()
+    let length = CmsgHdr::LEN + written * size_of::<i32>();
+    let header = CmsgHdr {
+        cmsg_len: length,
+        cmsg_level: SocketOptionLevel::SOCKET as i32,
+        cmsg_type: SocketControlMessageType::Rights.into(),
+    };
+    if control
+        .write_slice_at_offset::<Platform>(0, header.as_bytes())
+        .is_none()
+    {
+        close_from(0);
+        return (0, true);
     }
+    (CmsgHdr::align(length).min(capacity), truncated)
 }
 
 /// The socket type of a Unix socket of type `sock_type` for `protocol`.

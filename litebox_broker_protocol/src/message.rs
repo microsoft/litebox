@@ -3,7 +3,8 @@
 
 use crate::error::ErrorCode;
 use crate::fd::{
-    FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, VsockOperation,
+    FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, UnixOperation,
+    VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
@@ -48,14 +49,6 @@ use crate::socket::{
     TakeSocketErrorResponse,
 };
 use crate::timer::ReadClocksResponse;
-use crate::unix_socket::{
-    AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
-    ConnectUnixSocketRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
-    CreateUnixSocketResponse, GetUnixSocketNameRequest, GetUnixSocketNameResponse,
-    GetUnixSocketOptionRequest, GetUnixSocketOptionResponse, ListenUnixSocketRequest,
-    ReceiveUnixSocketRequest, ReceiveUnixSocketResponse, SendUnixSocketRequest,
-    SendUnixSocketResponse, SetUnixSocketOptionRequest, ShutdownUnixSocketRequest, UnixSocketError,
-};
 use crate::{ObjectHandle, ProcessId, ProtocolVersion, RequestId, SharedObjectToken, ThreadId};
 
 wire_struct! {
@@ -96,8 +89,6 @@ wire_enum! {
         ReadClocks,
         /// Signal request family.
         Signal(SignalRequest),
-        /// Unix socket request family.
-        UnixSocket(UnixSocketRequest),
         /// Futex in shared memory request family.
         SharedFutex(SharedFutexRequest),
         /// Keyed shared segment request family.
@@ -121,6 +112,15 @@ impl BrokerOperation {
                     | FdOperation::EpollTake { buffer, .. }
                     | FdOperation::Vsock {
                         operation: VsockOperation::Io { buffer, .. },
+                        ..
+                    }
+                    | FdOperation::Unix {
+                        operation:
+                            UnixOperation::Send { buffer, .. }
+                            | UnixOperation::Receive { buffer, .. }
+                            | UnixOperation::Bind { buffer, .. }
+                            | UnixOperation::Connect { buffer, .. }
+                            | UnixOperation::Name { buffer, .. },
                         ..
                     }
                     | FdOperation::File {
@@ -180,17 +180,6 @@ impl BrokerOperation {
                 })
                 | ProcessRequest::GetHostNames(GetHostNamesRequest { buffer, .. })
                 | ProcessRequest::SetHostName(SetHostNameRequest { name: buffer, .. }),
-            )
-            | Self::UnixSocket(
-                UnixSocketRequest::Bind(BindUnixSocketRequest {
-                    address: buffer, ..
-                })
-                | UnixSocketRequest::Connect(ConnectUnixSocketRequest {
-                    address: buffer, ..
-                })
-                | UnixSocketRequest::Send(SendUnixSocketRequest { buffer, .. })
-                | UnixSocketRequest::Receive(ReceiveUnixSocketRequest { buffer, .. })
-                | UnixSocketRequest::GetName(GetUnixSocketNameRequest { buffer, .. }),
             ) => Some(*buffer),
             Self::Thread(_)
             | Self::Fd(_)
@@ -240,15 +229,6 @@ impl BrokerOperation {
                 | FileRequest::HandleStatus(_)
                 | FileRequest::SetTimes(_)
                 | FileRequest::SetProcessExecutable(_),
-            )
-            | Self::UnixSocket(
-                UnixSocketRequest::Create(_)
-                | UnixSocketRequest::CreatePair(_)
-                | UnixSocketRequest::Listen(_)
-                | UnixSocketRequest::Accept(_)
-                | UnixSocketRequest::Shutdown(_)
-                | UnixSocketRequest::SetOption(_)
-                | UnixSocketRequest::GetOption(_),
             ) => None,
         }
     }
@@ -514,37 +494,6 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// Broker-owned Unix socket request.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum UnixSocketRequest {
-        /// Create an unbound, unconnected socket.
-        Create(CreateUnixSocketRequest),
-        /// Create a pair of connected unnamed sockets.
-        CreatePair(CreateUnixSocketRequest),
-        /// Bind a socket to a name.
-        Bind(BindUnixSocketRequest),
-        /// Make a bound stream or sequenced-packet socket accept connections.
-        Listen(ListenUnixSocketRequest),
-        /// Connect a socket to a named socket.
-        Connect(ConnectUnixSocketRequest),
-        /// Accept one pending connection.
-        Accept(AcceptUnixSocketRequest),
-        /// Send bytes staged in shared memory.
-        Send(SendUnixSocketRequest),
-        /// Receive bytes into shared memory.
-        Receive(ReceiveUnixSocketRequest),
-        /// Shut down one or both directions.
-        Shutdown(ShutdownUnixSocketRequest),
-        /// Read the name of a socket or its peer.
-        GetName(GetUnixSocketNameRequest),
-        /// Store one socket option.
-        SetOption(SetUnixSocketOptionRequest),
-        /// Read one socket option.
-        GetOption(GetUnixSocketOptionRequest),
-    }
-}
-
-wire_enum! {
     /// Broker-owned socket object request.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum SocketRequest {
@@ -611,8 +560,6 @@ wire_enum! {
         ReadClocks(ReadClocksResponse),
         /// Signal response family.
         Signal(SignalResponse),
-        /// Unix socket response family.
-        UnixSocket(UnixSocketResponse),
         /// Futex in shared memory response family.
         SharedFutex(SharedFutexResponse),
         /// Operation failed with an ABI-neutral broker error.
@@ -816,42 +763,6 @@ wire_enum! {
         /// Broker and request-validation failures use [`BrokerResult::Error`]
         /// instead.
         Failed(SocketError),
-    }
-}
-
-wire_enum! {
-    /// Broker-owned Unix socket response.
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum UnixSocketResponse {
-        /// Create operation response.
-        Create(CreateUnixSocketResponse),
-        /// Pair create operation response.
-        CreatePair(CreateUnixSocketPairResponse),
-        /// Bind operation completed.
-        Bind,
-        /// Listen operation completed.
-        Listen,
-        /// Connect operation completed.
-        Connect,
-        /// Accept operation response.
-        Accept(AcceptUnixSocketResponse),
-        /// Send operation response.
-        Send(SendUnixSocketResponse),
-        /// Receive operation response.
-        Receive(ReceiveUnixSocketResponse),
-        /// Shutdown operation completed.
-        Shutdown,
-        /// Name operation response.
-        GetName(GetUnixSocketNameResponse),
-        /// Option was stored.
-        SetOption,
-        /// Option read response.
-        GetOption(GetUnixSocketOptionResponse),
-        /// The operation failed in a way the guest ABI reports.
-        ///
-        /// Waiting, resource, and request-validation failures use
-        /// [`BrokerResult::Error`] instead.
-        Failed(UnixSocketError),
     }
 }
 

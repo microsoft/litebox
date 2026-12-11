@@ -5,6 +5,7 @@
 
 use core::net::SocketAddrV4;
 use core::num::TryFromIntError;
+use core::time::Duration;
 
 use crate::fs::{
     DirectoryRecordBudget, FileError, FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence,
@@ -18,11 +19,12 @@ use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
 use crate::socket::{
-    AcceptSocketRequest, CreateSocketRequest, ShutdownMode, SocketError, SocketType,
+    AcceptSocketRequest, CreateSocketRequest, ShutdownMode, SocketError, SocketOptionName,
+    SocketOptionValue, SocketType,
 };
 use crate::terminal::{TerminalOperation, TerminalResponse};
 use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
-use crate::unix_socket::{AcceptUnixSocketRequest, CreateUnixSocketRequest, UnixSocketError};
+use crate::unix_socket::{CreateUnixSocketRequest, ReceiveOptions, UnixSocketError};
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
@@ -177,14 +179,13 @@ wire_enum! {
         UnixPair(CreateUnixSocketRequest),
         Vsock(CreateVsockSocketRequest),
         AcceptInet(AcceptSocketRequest),
-        AcceptUnix { request: AcceptUnixSocketRequest, kind: SocketType, name: Option<SharedBufferSequence> },
+        AcceptUnix { listener: UnixIoTarget, flags: FileOpenFlags, name: Option<SharedBufferSequence> },
         AcceptVsock { listener: FdIoTarget, flags: FileOpenFlags },
         /// An eventfd; semaphore mode consumes one credit per read instead of the full count.
         Event { initial_count: u64, flags: FileOpenFlags, semaphore: bool },
         Timer(CreateTimerRequest),
         Epoll,
         Pidfd(OpenProcessHandleRequest),
-        Import(ObjectHandle),
     }
 }
 
@@ -207,6 +208,86 @@ impl From<FdInfo> for FdIoTarget {
             fd: info.number,
             handle: info.handle,
         }
+    }
+}
+
+wire_enum! {
+    /// Socket I/O cannot be positioned; omitting the offset keeps Unix requests in one control slot.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum UnixIoTarget {
+        Number { fd: GuestFd, handle: ObjectHandle },
+        Retry(u64),
+    }
+}
+
+impl From<UnixIoTarget> for FdIoTarget {
+    fn from(target: UnixIoTarget) -> Self {
+        match target {
+            UnixIoTarget::Number { fd, handle } => Self::Number { fd, handle },
+            UnixIoTarget::Retry(retry) => Self::Retry(retry),
+        }
+    }
+}
+
+impl TryFrom<FdIoTarget> for UnixIoTarget {
+    type Error = crate::error::ErrorCode;
+
+    fn try_from(target: FdIoTarget) -> Result<Self, Self::Error> {
+        match target {
+            FdIoTarget::Number { fd, handle } => Ok(Self::Number { fd, handle }),
+            FdIoTarget::Retry(retry) => Ok(Self::Retry(retry)),
+            FdIoTarget::Positioned { .. } => Err(Self::Error::InvalidArgument),
+        }
+    }
+}
+
+impl From<FdInfo> for UnixIoTarget {
+    fn from(info: FdInfo) -> Self {
+        Self::Number {
+            fd: info.number,
+            handle: info.handle,
+        }
+    }
+}
+
+wire_struct! {
+    /// A descriptor installed by recvmsg and the revision at which it was installed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ReceivedFd {
+        pub info: FdInfo,
+        pub revision: u64,
+    }
+}
+
+impl ReceivedFd {
+    pub const STRIDE: usize = Self::MAX_SIZE;
+
+    #[must_use]
+    pub fn encode(self) -> [u8; Self::STRIDE] {
+        crate::wire::encode_padded(&self)
+    }
+
+    pub fn decode(bytes: &[u8; Self::STRIDE]) -> Result<Self, WireError> {
+        crate::wire::decode_padded(bytes)
+    }
+}
+
+wire_enum! {
+    /// Operations on an open Unix socket.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum UnixOperation {
+        Bind { buffer: SharedBufferSequence, user: FileUser, mode: FileMode },
+        Listen(u32),
+        Connect { buffer: SharedBufferSequence, user: FileUser },
+        Shutdown(ShutdownMode),
+        Name { buffer: SharedBufferSequence, peer: bool },
+        SetOption(SocketOptionValue),
+        GetOption(SocketOptionName),
+        /// An optional encoded destination, then `fds` little-endian u32 numbers, then data.
+        Send { buffer: SharedBufferSequence, fds: u8, address_length: u8,
+            user: FileUser, nonblocking: bool, more: bool },
+        /// Data space, a name slot if requested, and space for `options.max_fds` records.
+        Receive { buffer: SharedBufferSequence, capacity: u32, options: ReceiveOptions },
     }
 }
 
@@ -330,6 +411,7 @@ wire_enum! {
         EpollCtl { queue: GuestFd, target: GuestFd, control: EpollControl },
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
+        Unix { socket: UnixIoTarget, operation: UnixOperation },
     }
 }
 
@@ -392,5 +474,10 @@ wire_enum! {
         EpollCtlFailed(ReadinessQueueError),
         /// Ready events written to the shared buffer, and the identity to wait on if empty.
         EpollReady { object: ObjectHandle, count: u32 },
+        UnixWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration> },
+        UnixName(u8),
+        UnixOption(SocketOptionValue),
+        UnixReceived { received: u32, length: u32, source_length: u8,
+            fds: u32, truncated: bool },
     }
 }

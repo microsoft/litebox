@@ -10,12 +10,17 @@ use litebox_broker_protocol::{
     error::ErrorCode,
     fd::{
         FdInfo, FdIoTarget, FdKind, FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd,
-        MAX_FD_IO_SIZE,
+        MAX_FD_IO_SIZE, ReceivedFd, UnixIoTarget, UnixOperation,
     },
-    fs::{FileError, MAX_FILE_TRANSFER_SIZE},
+    fs::{FileError, FileUser, MAX_FILE_TRANSFER_SIZE},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
-    socket::{MAX_SOCKET_TRANSFER_SIZE, SocketError},
+    shared_buffer::SharedBufferSequence,
+    socket::{MAX_SOCKET_TRANSFER_SIZE, SocketError, SocketType},
     terminal::{TerminalOperation, TerminalResponse},
+    unix_socket::{
+        MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE, ReceiveOptions,
+        UNIX_SOCKET_BUFFER_SIZE, UNIX_SOCKET_NAME_SLOT, UnixSocketError, UnixSocketName,
+    },
 };
 use litebox_platform::{
     buffer::{Buffer, ReadBuffer, WriteBuffer},
@@ -44,6 +49,10 @@ pub enum FdIoError {
     File(#[from] FileError),
     #[error("socket error: {0:?}")]
     Socket(SocketError),
+    #[error(transparent)]
+    Unix(#[from] UnixSocketError),
+    #[error("interrupted while waiting with a socket timeout")]
+    TimedSocketInterrupted,
     #[error(transparent)]
     Wait(#[from] WaitError),
     #[error("guest buffer access faulted")]
@@ -139,6 +148,15 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> Drop for FdReadinessWait<P> {
                 .unregister_observer(observer.clone());
         }
     }
+}
+
+/// Data and installed descriptors returned by one Unix socket receive.
+pub struct UnixReceived {
+    pub data: Vec<u8>,
+    pub length: usize,
+    pub source: Option<UnixSocketName>,
+    pub fds: Vec<ReceivedFd>,
+    pub truncated: bool,
 }
 
 impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
@@ -367,6 +385,206 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         )
     }
 
+    /// Sends a Unix message. Streams may continue across windows; only the first
+    /// successful window carries descriptors.
+    #[expect(clippy::too_many_arguments, reason = "Unix send request fields")]
+    pub fn fd_unix_send(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        data: impl WriteBuffer,
+        address: Option<UnixSocketName>,
+        fds: &[GuestFd],
+        user: FileUser,
+        nonblocking: bool,
+    ) -> Result<usize, FdIoError> {
+        let stream = fd.kind == FdKind::Unix(SocketType::Stream);
+        let count = u8::try_from(fds.len()).map_err(|_| ErrorCode::InvalidArgument)?;
+        if u32::from(count) > MAX_UNIX_SOCKET_OBJECTS {
+            return Err(ErrorCode::InvalidArgument.into());
+        }
+        let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        let mut address_bytes = [0; UNIX_SOCKET_NAME_SLOT];
+        let address_length = match address {
+            Some(address) => address
+                .encode(&mut address_bytes)
+                .ok_or(UnixSocketError::InvalidArgument)?,
+            None => 0,
+        };
+        let address_bytes = &address_bytes[..usize::from(address_length)];
+        let overhead = address_bytes.len() + core::mem::size_of_val(fds);
+        let limit = if stream {
+            UNIX_SOCKET_BUFFER_SIZE as usize
+        } else {
+            if data.len() > MAX_UNIX_SOCKET_TRANSFER_SIZE as usize - overhead {
+                return Err(UnixSocketError::MessageTooLarge.into());
+            }
+            data.len()
+        };
+        let mut sent = 0;
+        let mut target = fd.into();
+        with_staging(data.len().min(limit) + overhead, |staging| {
+            loop {
+                let length = (data.len() - sent).min(limit);
+                let fds = if sent == 0 { fds } else { &[] };
+                let prefix = address_bytes.len() + core::mem::size_of_val(fds);
+                let bytes = &mut staging[..prefix + length];
+                bytes[..address_bytes.len()].copy_from_slice(address_bytes);
+                let (numbers, _) =
+                    bytes[address_bytes.len()..prefix].as_chunks_mut::<{ size_of::<u32>() }>();
+                for (number, encoded) in fds.iter().zip(numbers) {
+                    *encoded = number.0.to_le_bytes();
+                }
+                if data.copy_to_slice_at(sent, &mut bytes[prefix..]).is_err() {
+                    if let FdIoTarget::Retry(retry) = target {
+                        let _ = broker.fd_request(FdRequest {
+                            pending_child,
+                            operation: FdOperation::CancelIo(retry),
+                        });
+                    }
+                    return if sent == 0 {
+                        Err(FdIoError::Fault)
+                    } else {
+                        Ok(sent)
+                    };
+                }
+                let result = self.wait_fd_attempt(
+                    pending_child,
+                    fd,
+                    target,
+                    cx,
+                    Events::IN | Events::OUT,
+                    |socket| {
+                        let socket =
+                            UnixIoTarget::try_from(socket).map_err(BrokerControlError::Broker)?;
+                        broker.fd_unix_io(
+                            pending_child,
+                            &|buffer| FdOperation::Unix {
+                                socket,
+                                operation: UnixOperation::Send {
+                                    buffer,
+                                    fds: if sent == 0 { count } else { 0 },
+                                    address_length,
+                                    user,
+                                    nonblocking,
+                                    more: sent + length < data.len(),
+                                },
+                            },
+                            bytes,
+                        )
+                    },
+                    None,
+                );
+                match result {
+                    Ok(FdResponse::Io(count)) => return Ok(sent + count as usize),
+                    Ok(FdResponse::Continue { retry, transferred }) => {
+                        target = FdIoTarget::Retry(retry);
+                        sent += transferred as usize;
+                    }
+                    _ if sent != 0 => return Ok(sent),
+                    Ok(FdResponse::UnixFailed(error)) => return Err(error.into()),
+                    Ok(_) => return Err(ErrorCode::Internal.into()),
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+    }
+
+    /// Receives a Unix message and its already-installed descriptors in one operation.
+    pub fn fd_unix_receive(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        capacity: usize,
+        options: ReceiveOptions,
+    ) -> Result<UnixReceived, FdIoError> {
+        let capacity = capacity.min(UNIX_SOCKET_BUFFER_SIZE as usize);
+        if options.max_fds > MAX_UNIX_SOCKET_OBJECTS {
+            return Err(ErrorCode::InvalidArgument.into());
+        }
+        let mut data = Vec::new();
+        let mut fds = Vec::new();
+        let fd_offset = capacity + usize::from(options.source) * UNIX_SOCKET_NAME_SLOT;
+        let staged_len = fd_offset + options.max_fds as usize * ReceivedFd::STRIDE;
+        data.try_reserve_exact(staged_len)
+            .map_err(|_| ErrorCode::OutOfMemory)?;
+        fds.try_reserve_exact(options.max_fds as usize)
+            .map_err(|_| ErrorCode::OutOfMemory)?;
+        data.resize(staged_len, 0);
+        let capacity_field = u32::try_from(capacity).map_err(|_| ErrorCode::Internal)?;
+        let response =
+            self.fd_unix_buffered(pending_child, fd, cx, &mut data, |socket, buffer| {
+                FdOperation::Unix {
+                    socket,
+                    operation: UnixOperation::Receive {
+                        buffer,
+                        capacity: capacity_field,
+                        options,
+                    },
+                }
+            })?;
+        match response {
+            FdResponse::UnixReceived {
+                received,
+                length,
+                source_length,
+                fds: count,
+                truncated,
+            } => {
+                let end = fd_offset + count as usize * ReceivedFd::STRIDE;
+                for record in data[fd_offset..end].as_chunks::<{ ReceivedFd::STRIDE }>().0 {
+                    fds.push(ReceivedFd::decode(record).map_err(|_| ErrorCode::Internal)?);
+                }
+                let source = if source_length == 0 {
+                    None
+                } else {
+                    Some(
+                        UnixSocketName::decode(
+                            &data[capacity..capacity + usize::from(source_length)],
+                        )
+                        .ok_or(ErrorCode::Internal)?,
+                    )
+                };
+                data.truncate(received as usize);
+                Ok(UnixReceived {
+                    data,
+                    length: length as usize,
+                    source,
+                    fds,
+                    truncated,
+                })
+            }
+            FdResponse::UnixFailed(error) => Err(error.into()),
+            _ => Err(ErrorCode::Internal.into()),
+        }
+    }
+
+    /// Submits a Unix fd operation with staged data, preserving the target across waits.
+    pub fn fd_unix_buffered(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        cx: &WaitContext<'_, P>,
+        bytes: &mut [u8],
+        operation: impl Fn(UnixIoTarget, SharedBufferSequence) -> FdOperation,
+    ) -> Result<FdResponse, FdIoError> {
+        let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        self.wait_fd_attempt(
+            pending_child,
+            fd,
+            fd.into(),
+            cx,
+            Events::IN | Events::OUT,
+            |socket| {
+                let socket = UnixIoTarget::try_from(socket).map_err(BrokerControlError::Broker)?;
+                broker.fd_unix_io(pending_child, &|buffer| operation(socket, buffer), bytes)
+            },
+            None,
+        )
+    }
+
     /// Controls a terminal, retaining its open file while waiting for it to drain.
     pub fn fd_terminal(
         &self,
@@ -401,6 +619,37 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         cancel: Option<fn(FdIoTarget) -> FdOperation>,
     ) -> Result<FdResponse, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
+        self.wait_fd_attempt(
+            pending_child,
+            fd,
+            fd.into(),
+            cx,
+            events,
+            |file| {
+                broker.fd_request(FdRequest {
+                    pending_child,
+                    operation: operation(file),
+                })
+            },
+            cancel,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared wait for buffered and unbuffered fd operations"
+    )]
+    fn wait_fd_attempt(
+        &self,
+        pending_child: Option<ProcessId>,
+        fd: FdInfo,
+        mut file: FdIoTarget,
+        cx: &WaitContext<'_, P>,
+        events: Events,
+        mut attempt: impl FnMut(FdIoTarget) -> Result<FdResponse, BrokerControlError>,
+        cancel: Option<fn(FdIoTarget) -> FdOperation>,
+    ) -> Result<FdResponse, FdIoError> {
+        let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let pollable = self.observe_fd(fd.handle);
         let observer = Arc::new(PolleeObserver::new(cx.waker().clone()));
         pollable
@@ -416,20 +665,22 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             BrokerControlError::Broker(error) => FdIoError::Broker(error),
             _ => ErrorCode::Internal.into(),
         };
-        let mut file = fd.into();
+        let mut timeout = None;
+        let mut bounded_cx = None;
         loop {
             observer.reset();
-            match request(operation(file)) {
-                Ok(FdResponse::WouldBlock { object, retry, .. }) => {
-                    debug_assert_eq!(object, fd.handle);
-                    file = FdIoTarget::Retry(retry);
-                    if let Err(error) = cx.wait_until(|| observer.is_ready()) {
-                        if let Some(cancel) = cancel {
-                            return request(cancel(file)).map_err(broker_error);
-                        }
-                        let _ = request(FdOperation::CancelIo(retry));
-                        return Err(error.into());
+            let (object, retry) = match attempt(file) {
+                Ok(FdResponse::WouldBlock { object, retry, .. }) => (object, retry),
+                Ok(FdResponse::UnixWouldBlock {
+                    object,
+                    retry,
+                    timeout: socket_timeout,
+                }) => {
+                    if bounded_cx.is_none() {
+                        timeout = socket_timeout;
+                        bounded_cx = Some(cx.with_timeout(timeout));
                     }
+                    (object, retry)
                 }
                 Ok(response) => return Ok(response),
                 Err(BrokerControlError::Broker(error)) => return Err(error.into()),
@@ -439,6 +690,25 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     }
                     return Err(broker_error(error));
                 }
+            };
+            debug_assert_eq!(object, fd.handle);
+            file = FdIoTarget::Retry(retry);
+            if let Err(error) = bounded_cx
+                .as_ref()
+                .unwrap_or(cx)
+                .wait_until(|| observer.is_ready())
+            {
+                if let Some(cancel) = cancel {
+                    return request(cancel(file)).map_err(broker_error);
+                }
+                let _ = request(FdOperation::CancelIo(retry));
+                return Err(
+                    if matches!(error, WaitError::Interrupted) && timeout.is_some() {
+                        FdIoError::TimedSocketInterrupted
+                    } else {
+                        error.into()
+                    },
+                );
             }
         }
     }

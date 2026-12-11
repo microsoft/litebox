@@ -8,7 +8,7 @@ use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation,
     FdRequest, FdResponse, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget,
-    VsockOperation,
+    UnixIoTarget, UnixOperation, VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -25,8 +25,7 @@ use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
     ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification, SegmentRequest,
     SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
-    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse, UnixSocketRequest,
-    UnixSocketResponse,
+    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -74,14 +73,7 @@ use crate::socket::{
     TakeSocketErrorRequest, TakeSocketErrorResponse,
 };
 use crate::timer::{CreateTimerRequest, ReadClocksResponse, TimerClock, TimerSetting, TimerSpec};
-use crate::unix_socket::{
-    AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
-    ConnectUnixSocketRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
-    CreateUnixSocketResponse, GetUnixSocketNameRequest, GetUnixSocketNameResponse,
-    GetUnixSocketOptionRequest, GetUnixSocketOptionResponse, ListenUnixSocketRequest,
-    ReceiveUnixSocketRequest, ReceiveUnixSocketResponse, SendUnixSocketRequest,
-    SendUnixSocketResponse, SetUnixSocketOptionRequest, ShutdownUnixSocketRequest, UnixSocketError,
-};
+use crate::unix_socket::{CreateUnixSocketRequest, ReceiveOptions, UnixSocketError};
 use crate::{
     ObjectHandle, ProcessGroupId, ProcessId, ProtocolVersion, RequestId, SessionId, ThreadId,
 };
@@ -855,84 +847,73 @@ fn request_codec_round_trips_all_variants() {
             kind: HostNameKind::Domain,
             name: sequence(0, 0),
         })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Create(CreateUnixSocketRequest {
-            socket_type: SocketType::Stream,
-            flags: FileOpenFlags::NONBLOCKING,
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::CreatePair(CreateUnixSocketRequest {
-            socket_type: SocketType::Datagram,
-            flags: FileOpenFlags::NONE,
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::CreatePair(CreateUnixSocketRequest {
-            socket_type: SocketType::SeqPacket,
-            flags: FileOpenFlags::NONE,
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Bind(BindUnixSocketRequest {
-            handle,
-            address: largest_sequence,
-            user: FileUser {
-                user: 1000,
-                group: u32::MAX
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Unix {
+                socket: UnixIoTarget::Number {
+                    fd: GuestFd(u32::MAX),
+                    handle,
+                },
+                operation: UnixOperation::Bind {
+                    buffer: largest_sequence,
+                    user: FileUser {
+                        user: 1000,
+                        group: u32::MAX,
+                    },
+                    mode: FileMode::from_bits(0o755).unwrap(),
+                },
             },
-            mode: FileMode::from_bits(0o755).unwrap(),
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Listen(ListenUnixSocketRequest {
-            handle,
-            backlog: u32::MAX
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Connect(ConnectUnixSocketRequest {
-            handle,
-            address: largest_sequence,
-            user: FileUser { user: 0, group: 0 },
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Accept(AcceptUnixSocketRequest {
-            handle,
-            flags: FileOpenFlags::NONBLOCKING,
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Send(SendUnixSocketRequest {
-            handle,
-            buffer: largest_sequence,
-            address_length: u32::MAX,
-            object_count: u32::MAX,
-            user: FileUser { user: 1, group: 2 },
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Receive(ReceiveUnixSocketRequest {
-            handle,
-            buffer: largest_sequence,
-            capacity: u32::MAX,
-            max_objects: u32::MAX,
-            peek: true,
-            source: true,
-            nonblocking: true,
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::Shutdown(ShutdownUnixSocketRequest {
-            handle,
-            mode: ShutdownMode::Both
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::GetName(GetUnixSocketNameRequest {
-            handle,
-            peer: true,
-            buffer: largest_sequence,
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::SetOption(SetUnixSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::ReceiveTimeout(Some(core::time::Duration::new(
-                u64::MAX,
-                999_999_999
-            ))),
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::SetOption(SetUnixSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::Linger(None),
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::SetOption(SetUnixSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::Broadcast(true),
-        })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::GetOption(GetUnixSocketOptionRequest {
-            handle,
-            name: SocketOptionName::SendTimeout,
-        })),
+        }),
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(process_id(u32::MAX)),
+            operation: FdOperation::Unix {
+                socket: UnixIoTarget::Number {
+                    fd: GuestFd(u32::MAX),
+                    handle
+                },
+                operation: UnixOperation::Send {
+                    buffer: largest_sequence,
+                    fds: 253,
+                    address_length: 109,
+                    user: FileUser {
+                        user: u32::MAX,
+                        group: u32::MAX
+                    },
+                    nonblocking: true,
+                    more: true,
+                },
+            },
+        }),
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(process_id(u32::MAX)),
+            operation: FdOperation::Unix {
+                socket: UnixIoTarget::Number {
+                    fd: GuestFd(u32::MAX),
+                    handle
+                },
+                operation: UnixOperation::Receive {
+                    buffer: largest_sequence,
+                    capacity: u32::MAX,
+                    options: ReceiveOptions {
+                        peek: true,
+                        source: true,
+                        nonblocking: true,
+                        cloexec: true,
+                        max_fds: 253
+                    },
+                },
+            },
+        }),
+        BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Create {
+                object: FdCreate::UnixPair(CreateUnixSocketRequest {
+                    socket_type: SocketType::SeqPacket,
+                    flags: FileOpenFlags::NONE
+                }),
+                cloexec: true,
+            },
+        }),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(process_id(u32::MAX)),
             operation: FdOperation::Create {
@@ -1352,55 +1333,27 @@ fn response_codec_round_trips_all_variants() {
             times: None,
         })),
         BrokerResult::Fd(FdResponse::Polled(u32::MAX)),
+        BrokerResult::Fd(FdResponse::UnixWouldBlock {
+            object: handle,
+            retry: u64::MAX,
+            timeout: Some(Duration::new(u64::MAX, 999_999_999))
+        }),
+        BrokerResult::Fd(FdResponse::UnixReceived {
+            received: 1,
+            length: u32::MAX,
+            source_length: 109,
+            fds: 253,
+            truncated: true
+        }),
+        BrokerResult::Fd(FdResponse::UnixFailed(UnixSocketError::TooManyReferences)),
+        BrokerResult::Fd(FdResponse::UnixOption(SocketOptionValue::ReceiveTimeout(
+            None
+        ))),
+        BrokerResult::Fd(FdResponse::UnixName(109)),
         BrokerResult::ReadClocks(ReadClocksResponse {
             monotonic: Duration::new(1, 2),
             realtime: Duration::new(u64::MAX, 999_999_999),
         }),
-        BrokerResult::UnixSocket(UnixSocketResponse::Create(CreateUnixSocketResponse {
-            handle
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::CreatePair(
-            CreateUnixSocketPairResponse {
-                first: handle,
-                second: ObjectHandle(u64::MAX)
-            }
-        )),
-        BrokerResult::UnixSocket(UnixSocketResponse::Bind),
-        BrokerResult::UnixSocket(UnixSocketResponse::Listen),
-        BrokerResult::UnixSocket(UnixSocketResponse::Connect),
-        BrokerResult::UnixSocket(UnixSocketResponse::Accept(AcceptUnixSocketResponse {
-            handle
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::Send(SendUnixSocketResponse {
-            sent: u32::MAX
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::Receive(ReceiveUnixSocketResponse {
-            received: 1,
-            length: u32::MAX,
-            source_length: 109,
-            object_count: 253,
-            objects_truncated: true,
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::Shutdown),
-        BrokerResult::UnixSocket(UnixSocketResponse::GetName(GetUnixSocketNameResponse {
-            length: 3
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::SetOption),
-        BrokerResult::UnixSocket(UnixSocketResponse::GetOption(GetUnixSocketOptionResponse {
-            value: SocketOptionValue::ReceiveTimeout(Some(core::time::Duration::new(u64::MAX, 1))),
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::GetOption(GetUnixSocketOptionResponse {
-            value: SocketOptionValue::KeepAlive(false)
-        })),
-        BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::AddressInUse)),
-        BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::NotPermitted)),
-        BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::ConnectionReset)),
-        BrokerResult::UnixSocket(UnixSocketResponse::Failed(
-            UnixSocketError::TooManyReferences,
-        )),
-        BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::File(
-            FileError::NoSuchFileOrDirectory
-        ))),
         BrokerResult::SharedFutex(SharedFutexResponse::IssueMemoryId(IssueMemoryIdResponse {
             memory: SharedMemoryId(u128::MAX - 1)
         })),

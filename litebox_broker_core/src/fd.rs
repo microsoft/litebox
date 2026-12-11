@@ -88,6 +88,8 @@ pub(crate) struct OpenFile {
     pub(crate) identity: ObjectHandle,
     rights: ObjectRights,
     pub(crate) offset: Option<u64>,
+    // A blocked SCM_RIGHTS send pins the original objects, even if their fd numbers are reused.
+    pub(crate) unix_send: Option<crate::unix_socket::Carrying>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
 }
@@ -245,29 +247,6 @@ impl<const N: usize> PendingFds<N> {
 }
 
 impl BrokerProcess {
-    /// Duplicates a transferable object for installation in a descriptor table.
-    pub fn duplicate_fd_object(&self, handle: ObjectHandle) -> Result<(ObjectHandle, FdKind)> {
-        use litebox_broker_protocol::ObjectKind;
-        let (object, rights) = self.object_reference(handle)?;
-        let kind = match object.read().transferred_kind() {
-            Some(ObjectKind::File) => FdKind::File,
-            Some(ObjectKind::PipeReadEnd) => FdKind::PipeRead,
-            Some(ObjectKind::PipeWriteEnd) => FdKind::PipeWrite,
-            Some(ObjectKind::UnixSocket(ty)) => FdKind::Unix(ty),
-            Some(ObjectKind::InetSocket(ty)) => FdKind::Inet(ty),
-            Some(ObjectKind::VsockSocket) => FdKind::Vsock,
-            Some(ObjectKind::EventCounter) => FdKind::Event,
-            Some(ObjectKind::Timer) => FdKind::Timer,
-            Some(ObjectKind::ReadinessQueue) => FdKind::Epoll,
-            Some(ObjectKind::Process) => FdKind::Pidfd,
-            None => return Err(BrokerError::UnsupportedOperation),
-        };
-        Ok((
-            self.create_object_reference_with_rights(object, rights)?,
-            kind,
-        ))
-    }
-
     fn fd_limit(&self) -> Result<u64> {
         Ok(self
             .get_resource_limit(self.id(), ResourceKind::OpenFiles)?
@@ -553,6 +532,7 @@ impl BrokerProcess {
             identity,
             rights: reference.rights,
             offset: None,
+            unix_send: None,
             _readiness: reference.readiness.clone(),
         })
     }

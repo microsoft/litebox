@@ -815,50 +815,34 @@ impl From<litebox::sync::futex::FutexError> for Errno {
     }
 }
 
-impl From<litebox::unix_socket::errors::UnixSocketError> for Errno {
-    fn from(value: litebox::unix_socket::errors::UnixSocketError) -> Self {
-        use litebox::unix_socket::errors::UnixSocketError;
+impl From<litebox_broker_protocol::unix_socket::UnixSocketError> for Errno {
+    fn from(value: litebox_broker_protocol::unix_socket::UnixSocketError) -> Self {
         use litebox_broker_protocol::fs::FileError;
         use litebox_broker_protocol::unix_socket::UnixSocketError as SocketError;
         match value {
-            UnixSocketError::Socket(error) => match error {
-                SocketError::AddressInUse => Errno::EADDRINUSE,
-                SocketError::ConnectionRefused => Errno::ECONNREFUSED,
-                SocketError::WrongType => Errno::EPROTOTYPE,
-                SocketError::InvalidArgument => Errno::EINVAL,
-                SocketError::AlreadyConnected => Errno::EISCONN,
-                SocketError::NotConnected => Errno::ENOTCONN,
-                SocketError::Unsupported => Errno::EOPNOTSUPP,
-                SocketError::MessageTooLarge => Errno::EMSGSIZE,
-                SocketError::BrokenPipe => Errno::EPIPE,
-                SocketError::NotPermitted => Errno::EPERM,
-                SocketError::ConnectionReset => Errno::ECONNRESET,
-                SocketError::TooManyReferences => Errno::ETOOMANYREFS,
-                SocketError::File(error) => match error {
-                    FileError::NoSuchFileOrDirectory | FileError::MissingComponent => Errno::ENOENT,
-                    FileError::AccessNotAllowed
-                    | FileError::NoWritePermissions
-                    | FileError::NoSearchPermissions => Errno::EACCES,
-                    FileError::ReadOnlyFs => Errno::EROFS,
-                    FileError::AlreadyExists => Errno::EADDRINUSE,
-                    FileError::InvalidPathname => Errno::EINVAL,
-                    FileError::ComponentNotDirectory | FileError::NotDirectory => Errno::ENOTDIR,
-                    _ => Errno::EIO,
-                },
+            SocketError::AddressInUse => Errno::EADDRINUSE,
+            SocketError::ConnectionRefused => Errno::ECONNREFUSED,
+            SocketError::WrongType => Errno::EPROTOTYPE,
+            SocketError::InvalidArgument => Errno::EINVAL,
+            SocketError::AlreadyConnected => Errno::EISCONN,
+            SocketError::NotConnected => Errno::ENOTCONN,
+            SocketError::Unsupported => Errno::EOPNOTSUPP,
+            SocketError::MessageTooLarge => Errno::EMSGSIZE,
+            SocketError::BrokenPipe => Errno::EPIPE,
+            SocketError::NotPermitted => Errno::EPERM,
+            SocketError::ConnectionReset => Errno::ECONNRESET,
+            SocketError::TooManyReferences => Errno::ETOOMANYREFS,
+            SocketError::File(error) => match error {
+                FileError::NoSuchFileOrDirectory | FileError::MissingComponent => Errno::ENOENT,
+                FileError::AccessNotAllowed
+                | FileError::NoWritePermissions
+                | FileError::NoSearchPermissions => Errno::EACCES,
+                FileError::ReadOnlyFs => Errno::EROFS,
+                FileError::AlreadyExists => Errno::EADDRINUSE,
+                FileError::InvalidPathname => Errno::EINVAL,
+                FileError::ComponentNotDirectory | FileError::NotDirectory => Errno::ENOTDIR,
                 _ => Errno::EIO,
             },
-            UnixSocketError::Closed => Errno::EBADF,
-            UnixSocketError::WouldBlock => Errno::EAGAIN,
-            UnixSocketError::Interrupted => Errno::EINTR,
-            UnixSocketError::WaitError(error) => match error {
-                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
-                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
-            },
-            UnixSocketError::ResourceExhausted => Errno::ENOBUFS,
-            UnixSocketError::OutOfMemory => Errno::ENOMEM,
-            UnixSocketError::PermissionDenied => Errno::EACCES,
-            UnixSocketError::Unsupported => Errno::EINVAL,
-            UnixSocketError::Fault => Errno::EFAULT,
             _ => Errno::EIO,
         }
     }
