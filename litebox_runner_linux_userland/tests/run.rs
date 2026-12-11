@@ -232,6 +232,22 @@ fn test_fchmod_through_broker_mounts() {
     }
 }
 
+/// Runs the ownership test on a host mount, where LocalFs changes host objects through their
+/// pinned descriptors.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_fchown_through_broker_mount() {
+    run_test_through_broker_mount(
+        "./tests/fchown.c",
+        "fchown_broker_mount",
+        "fchown: OK",
+        |runner| {
+            // LocalFs does not support guest-created symlinks.
+            runner.arg("no-symlinks");
+        },
+    );
+}
+
 /// A held directory from the read-only lower layer, once its entry and then itself are removed,
 /// must not bring back the entry the lower layer still holds.
 #[test]

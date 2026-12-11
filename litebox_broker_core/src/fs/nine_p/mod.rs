@@ -20,8 +20,8 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo,
-    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerAndMode, PermissionCheck,
+    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -883,12 +883,22 @@ where
             .map_err(Into::into)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: super::Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: super::Mode,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<bool, ChmodError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChmodError::NotSupported)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: super::Mode,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<(), ChmodError> {
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
             ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
@@ -902,11 +912,25 @@ where
             .setattr(&fid.fid, fcall::SetattrMask::MODE, stat)?)
     }
 
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: super::Mode,
+        _checked: Option<OwnerAndMode>,
+    ) -> Result<bool, ChownError> {
+        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+        Err(ChownError::NotSupported)
+    }
+
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        _clear_mode: super::Mode,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,

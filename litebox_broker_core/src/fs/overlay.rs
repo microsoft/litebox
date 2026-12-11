@@ -27,8 +27,8 @@ use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir as ScopedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -920,6 +920,24 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
 
     /// Run `f` against the layer that currently backs an open `file`: the one it was opened
     /// against, or the upper backend if it has been copied up since.
+    /// Runs `f` on the layer owning the open directory `handle`, refreshed and with the namespace
+    /// locked throughout.
+    fn with_owning_dir<R>(
+        &self,
+        handle: &DirHandle,
+        f: impl FnOnce(Option<usize>, &dyn Backend, &DirHandle) -> R,
+    ) -> Result<R, WalkError> {
+        let locked = self.namespace.lock();
+        let layers = {
+            let mut directory = handle.get_typed::<Self>().directory.lock();
+            self.refresh_directory(&locked, &mut directory)
+                .map_err(open_to_walk_error)?;
+            directory.layers.clone()
+        };
+        let (layer, backend, handle) = self.owning_dir(&layers).ok_or(WalkError::Io)?;
+        Ok(f(layer, backend, handle))
+    }
+
     fn with_file<R>(
         &self,
         file: &OverlayFile,
@@ -1665,20 +1683,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     Ok(self.map_status(status, layer))
                 })
             }
-            HandleRef::Dir(handle) => {
-                let locked = self.namespace.lock();
-                let layers = {
-                    let mut directory = handle.get_typed::<Self>().directory.lock();
-                    self.refresh_directory(&locked, &mut directory)
-                        .map_err(open_to_walk_error)
-                        .map_err(walk_error_or(FileStatusError::Io))?;
-                    directory.layers.clone()
-                };
-                let (layer, backend, handle) =
-                    self.owning_dir(&layers).ok_or(FileStatusError::Io)?;
-                let status = backend.status(Caller::default(), HandleRef::Dir(handle))?;
-                Ok(self.map_status(status, layer))
-            }
+            HandleRef::Dir(handle) => self
+                .with_owning_dir(handle, |layer, backend, handle| {
+                    let status = backend.status(Caller::default(), HandleRef::Dir(handle))?;
+                    Ok(self.map_status(status, layer))
+                })
+                .map_err(walk_error_or(FileStatusError::Io))?,
         }
     }
 
@@ -2184,7 +2194,12 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
 
     /// Changes an upper file in place. A file still in a lower layer must be copied up first,
     /// which needs its name, as does a directory.
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: Mode,
+        checked_owner: Option<UserInfo>,
+    ) -> Result<bool, ChmodError> {
         let HandleRef::File(handle) = h else {
             return Ok(false);
         };
@@ -2192,17 +2207,22 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chmod_handle(HandleRef::File(handle), mode)
+            backend.try_chmod_handle(HandleRef::File(handle), mode, checked_owner)
         })
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        checked_owner: Option<UserInfo>,
+    ) -> Result<(), ChmodError> {
         if let ResolvedTarget::File(file) = &h
             && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChmodError::IsSymlink);
         }
-        self.with_upper(h, |target| self.upper.chmod(target, mode))
+        self.with_upper(h, |target| self.upper.chmod(target, mode, checked_owner))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChmodError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChmodError::ReadOnlyFileSystem,
@@ -2210,22 +2230,63 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             })?
     }
 
+    /// Changes an upper object in place.
+    /// An object still in a lower layer must be copied up first, which needs its name.
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
+        checked: Option<OwnerAndMode>,
+    ) -> Result<bool, ChownError> {
+        match h {
+            HandleRef::File(handle) => {
+                self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
+                    if layer.is_some() {
+                        return Ok(false);
+                    }
+                    backend.try_chown_handle(
+                        HandleRef::File(handle),
+                        user,
+                        group,
+                        clear_mode,
+                        checked,
+                    )
+                })
+            }
+            HandleRef::Dir(handle) => self
+                .with_owning_dir(handle, |layer, backend, handle| {
+                    if layer.is_some() {
+                        return Ok(false);
+                    }
+                    backend.try_chown_handle(
+                        HandleRef::Dir(handle),
+                        user,
+                        group,
+                        clear_mode,
+                        checked,
+                    )
+                })
+                .map_err(walk_error_or(ChownError::Io))?,
+        }
+    }
+
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        clear_mode: Mode,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        if let ResolvedTarget::File(file) = &h
-            && file.file_type() == FileType::SymbolicLink
-        {
-            return Err(ChownError::IsSymlink);
-        }
-        self.with_upper(h, |target| self.upper.chown(target, user, group))
-            .map_err(|error| match error {
-                OpenError::PathError(error) => ChownError::PathError(error),
-                OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
-                _ => ChownError::Io,
-            })?
+        self.with_upper(h, |target| {
+            self.upper.chown(target, user, group, clear_mode, checked)
+        })
+        .map_err(|error| match error {
+            OpenError::PathError(error) => ChownError::PathError(error),
+            OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
+            _ => ChownError::Io,
+        })?
     }
 }

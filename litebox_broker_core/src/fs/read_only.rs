@@ -20,8 +20,8 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
     Backend, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle, FileTerminal,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError,
@@ -287,12 +287,33 @@ impl<B: Backend> Backend for ReadOnly<B> {
         Err(SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(&self, _h: ResolvedTarget<'_>, _mode: Mode) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        _h: ResolvedTarget<'_>,
+        _mode: Mode,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: Mode,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
+    }
+
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: Mode,
+        _checked: Option<OwnerAndMode>,
+    ) -> Result<bool, ChownError> {
+        Err(ChownError::ReadOnlyFileSystem)
     }
 
     fn chown(
@@ -300,6 +321,8 @@ impl<B: Backend> Backend for ReadOnly<B> {
         _h: ResolvedTarget<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
+        _clear_mode: Mode,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

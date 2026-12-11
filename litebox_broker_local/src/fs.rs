@@ -369,12 +369,17 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ///
     /// Panics if the buffer sequence is inconsistent or the broker returns
     /// a response for another file operation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one parameter per chown request field, plus the path's shared buffer"
+    )]
     pub fn chown_file(
         &self,
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
         acting_user: FileUser,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
@@ -383,6 +388,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             dir,
             path: path_buffer,
             acting_user,
+            follow_symlinks,
             user,
             group,
         }))? {

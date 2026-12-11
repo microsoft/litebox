@@ -38,8 +38,8 @@ use super::{DirEntry, FileType};
 use super::{
     Mode, NodeInfo, OFlags, UserInfo,
     backend::{
-        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck,
-        PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode,
+        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
     },
     errors::{
         ChmodError, ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
@@ -484,12 +484,33 @@ impl super::backend::Backend for TarRo {
         Err(super::errors::SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(&self, _h: ResolvedTarget<'_>, _mode: Mode) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        _h: ResolvedTarget<'_>,
+        _mode: Mode,
+        _checked_owner: Option<UserInfo>,
+    ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: Mode,
+        _checked_owner: Option<UserInfo>,
+    ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
+    }
+
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: Mode,
+        _checked: Option<OwnerAndMode>,
+    ) -> Result<bool, ChownError> {
+        Err(ChownError::ReadOnlyFileSystem)
     }
 
     fn chown(
@@ -497,6 +518,8 @@ impl super::backend::Backend for TarRo {
         _h: ResolvedTarget<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
+        _clear_mode: Mode,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

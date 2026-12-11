@@ -694,18 +694,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn sys_fchown(&self, fd: i32, owner: u32, group: u32) -> Result<(), Errno> {
-        self.chown_fd(fd, chown_id(owner), chown_id(group), false)
+        let (owner, group) = (chown_id(owner), chown_id(group));
+        self.chown_target(Some(fd), owner, group, false)
     }
 
-    fn chown_fd(
+    /// Changes the ownership of descriptor `fd`, or of the working directory if `None`.
+    fn chown_target(
         &self,
-        fd: i32,
+        fd: Option<i32>,
         owner: Option<u32>,
         group: Option<u32>,
         allow_path: bool,
     ) -> Result<(), Errno> {
         self.file_attribute_done(
-            file_target(fd)?,
+            fd.map_or(Ok(FileTarget::Cwd), file_target)?,
             FileAttributeOperation::Chown {
                 user: self.fs_context().acting_user(),
                 owner,
@@ -714,13 +716,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
             |error| match error {
                 FileError::PathOnly => Errno::EBADF,
-                FileError::NotSupported => Errno::EOPNOTSUPP,
                 error => ChownError::from(error).into(),
             },
         )
     }
 
-    /// Handle path-based `chown` and `fchownat`.
+    /// Handle syscalls `chown`, `lchown`, and `fchownat`.
     pub(crate) fn sys_fchownat(
         &self,
         dirfd: i32,
@@ -733,29 +734,30 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if flags.intersects(valid_flags.complement()) {
             return Err(Errno::EINVAL);
         }
-        // XXX: Path-based chown still follows symlinks.
-        if flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW) && !pathname.is_empty() {
-            log_unsupported!("fchownat flags: {flags:?}");
-            return Err(Errno::ENOSYS);
+        if pathname.is_empty() && !flags.contains(AtFlags::AT_EMPTY_PATH) {
+            return Err(Errno::ENOENT);
         }
         let owner = chown_id(owner);
         let group = chown_id(group);
-        if pathname.is_empty()
-            && flags.contains(AtFlags::AT_EMPTY_PATH)
-            && dirfd != litebox_common_linux::AT_FDCWD
-        {
-            return self.chown_fd(dirfd, owner, group, true);
-        }
-        let pathname = if pathname.is_empty() && flags.contains(AtFlags::AT_EMPTY_PATH) {
-            "."
-        } else {
-            pathname
+        // An empty `pathname` reaches here only with `AT_EMPTY_PATH`.
+        let path = match FsPath::new(dirfd, pathname)? {
+            FsPath::Fd(fd) => return self.chown_target(Some(fd), owner, group, true),
+            FsPath::Cwd => return self.chown_target(None, owner, group, true),
+            FsPath::Absolute { path } => LookupPath { dir: None, path },
+            FsPath::FdRelative { fd, path } => Self::lookup_relative(fd, path),
         };
-        let path = self.lookup_path_at(dirfd, pathname)?;
         let context = self.fs_context();
+        let follow_symlinks = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         self.global
             .litebox
-            .chown_file(&context, path.anchor(self), &path.path, owner, group)
+            .chown_file(
+                &context,
+                path.anchor(self),
+                &path.path,
+                follow_symlinks,
+                owner,
+                group,
+            )
             .map_err(Errno::from)
     }
 
@@ -3044,6 +3046,58 @@ mod tests {
     use alloc::string::String;
 
     extern crate std;
+
+    #[test]
+    fn fchownat_empty_path_changes_unsearchable_and_removed_cwd() {
+        use crate::syscalls::tests::{create_directory, init_platform};
+        use litebox_common_linux::AT_FDCWD;
+
+        let task = init_platform();
+        create_directory(&task, "/chown_cwd");
+        task.sys_chdir("/chown_cwd").unwrap();
+        task.sys_fchmodat(AT_FDCWD, "/chown_cwd", 0).unwrap();
+        task.fs.borrow().context.write().set_acting_user(FileUser {
+            user: 1000,
+            group: 1000,
+        });
+        // The owner check uses guest credentials, not the credentials used to enter the directory.
+        assert_eq!(
+            task.sys_fchownat(AT_FDCWD, "", 1000, u32::MAX, AtFlags::AT_EMPTY_PATH),
+            Err(Errno::EPERM)
+        );
+        // As on Linux, changing neither ID needs no ownership.
+        task.sys_fchownat(AT_FDCWD, "", u32::MAX, u32::MAX, AtFlags::AT_EMPTY_PATH)
+            .unwrap();
+        task.fs
+            .borrow()
+            .context
+            .write()
+            .set_acting_user(FileUser::ROOT);
+        task.sys_fchownat(AT_FDCWD, "", 1000, 1000, AtFlags::AT_EMPTY_PATH)
+            .unwrap();
+        task.fs.borrow().context.write().set_acting_user(FileUser {
+            user: 1000,
+            group: 1000,
+        });
+        task.sys_fchownat(
+            AT_FDCWD,
+            "",
+            u32::MAX,
+            1000,
+            AtFlags::AT_EMPTY_PATH | AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .unwrap();
+        task.fs
+            .borrow()
+            .context
+            .write()
+            .set_acting_user(FileUser::ROOT);
+        task.sys_unlinkat(AT_FDCWD, "/chown_cwd", AtFlags::AT_REMOVEDIR)
+            .unwrap();
+        task.sys_fchownat(AT_FDCWD, "", 123, u32::MAX, AtFlags::AT_EMPTY_PATH)
+            .unwrap();
+        assert_eq!(task.broker_stat(FileTarget::Cwd).unwrap().owner.user, 123);
+    }
 
     #[test]
     fn fspath_new() {

@@ -25,8 +25,8 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo,
+    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1142,7 +1142,12 @@ where
         Ok(())
     }
 
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: super::Mode,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<bool, ChmodError> {
         self.setattr_handle(
             h,
             client::SetAttr {
@@ -1154,7 +1159,12 @@ where
         Ok(true)
     }
 
-    fn chmod(&self, target: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        target: ResolvedTarget<'_>,
+        mode: super::Mode,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<(), ChmodError> {
         let node = Self::target_node(target);
         self.setattr(
             &node,
@@ -1172,21 +1182,12 @@ where
         target: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        _clear_mode: super::Mode,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        let node = Self::target_node(target);
-        let mut attr = client::SetAttr::default();
-        if let Some(user) = user {
-            attr.valid |= abi::fattr::UID;
-            attr.uid = user;
+        if let Some(attr) = owner_attr(user, group) {
+            self.setattr(&Self::target_node(target), attr)?;
         }
-        if let Some(group) = group {
-            attr.valid |= abi::fattr::GID;
-            attr.gid = group;
-        }
-        if attr.valid == 0 {
-            return Ok(());
-        }
-        self.setattr(&node, attr)?;
         Ok(())
     }
 
@@ -1202,6 +1203,43 @@ where
             alloc::boxed::Box::new(fuse)
         })
     }
+
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        _clear_mode: super::Mode,
+        _checked: Option<OwnerAndMode>,
+    ) -> Result<bool, ChownError> {
+        if let Some(attr) = owner_attr(user, group) {
+            self.setattr_handle(h, attr)?;
+        }
+        Ok(true)
+    }
+}
+
+/// The `SETATTR` for an ownership change, to whose ID changes the server applies its own set-ID
+/// rules, or `None` for one changing neither ID.
+fn owner_attr(user: Option<u32>, group: Option<u32>) -> Option<client::SetAttr> {
+    if user.is_none() && group.is_none() {
+        // No attribute expresses the change time and set-ID updates of such a change, so it
+        // succeeds without them.
+        litebox_util_log::warn!(
+            "FUSE chown changing neither ID skips its ctime and set-ID updates"
+        );
+        return None;
+    }
+    let mut attr = client::SetAttr::default();
+    if let Some(user) = user {
+        attr.valid |= abi::fattr::UID;
+        attr.uid = user;
+    }
+    if let Some(group) = group {
+        attr.valid |= abi::fattr::GID;
+        attr.gid = group;
+    }
+    Some(attr)
 }
 
 /// Transfers `len` bytes in `step(done, count)`s of at most `max` bytes, until one transfers less.
@@ -1600,6 +1638,7 @@ impl From<Error> for ChownError {
             Error::Remote(errno) => match errno {
                 EPERM | EACCES => Self::NotTheOwner,
                 EROFS => Self::ReadOnlyFileSystem,
+                ENOSYS | EOPNOTSUPP => Self::NotSupported,
                 _ => path_error(errno).map_or(Self::Io, Self::PathError),
             },
             Error::Io | Error::InvalidResponse | Error::Broker(_) => Self::Io,

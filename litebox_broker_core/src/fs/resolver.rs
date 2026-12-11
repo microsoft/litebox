@@ -30,7 +30,8 @@ use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
         Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
-        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
+        OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget,
+        SeekBehavior,
     },
 };
 use crate::readiness::ReadinessSource;
@@ -39,6 +40,35 @@ use crate::terminal::TerminalEndpoint;
 /// Maximum number of symbolic links followed while resolving a single path; following more fails
 /// with [`PathError::TooManySymlinks`].
 const MAX_SYMLINKS: usize = 40;
+
+/// How many times an owner or mode change is authorized and attempted before failing with `Io`
+/// when its object's owner or mode keeps changing under it. Each retry means that another change
+/// to the object succeeded.
+const METADATA_CHANGE_ATTEMPTS: usize = 8;
+
+/// Runs `attempt`, an authorized metadata change, until it does not fail `is_stale`, at most
+/// [`METADATA_CHANGE_ATTEMPTS`] times, then fails with `exhausted`.
+fn retry_stale<E>(
+    is_stale: fn(&E) -> bool,
+    exhausted: E,
+    mut attempt: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    for _ in 0..METADATA_CHANGE_ATTEMPTS {
+        match attempt() {
+            Err(error) if is_stale(&error) => {}
+            result => return result,
+        }
+    }
+    Err(exhausted)
+}
+
+fn chmod_stale(error: &ChmodError) -> bool {
+    matches!(error, ChmodError::Stale)
+}
+
+fn chown_stale(error: &ChownError) -> bool {
+    matches!(error, ChownError::Stale)
+}
 
 /// The broker-core filesystem resolver, generic over its synchronization platform and
 /// [`Backend`](super::backend::Backend).
@@ -1461,25 +1491,28 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if entry.path_only {
             return Err(ChmodError::PathOnly);
         }
-        match entry.permission_check {
-            OpenPermissionCheck::ReadOnlyFs => return Err(ChmodError::ReadOnlyFileSystem),
-            OpenPermissionCheck::ByBackend => {}
-            OpenPermissionCheck::ByResolver => {
-                let owner = self
-                    .backend
-                    .status(context.caller, entry.handle.as_ref())
-                    .map_err(|_| ChmodError::Io)?
-                    .owner;
-                if !Self::owns_or_root(&context, owner) {
-                    return Err(ChmodError::NotTheOwner);
-                }
+        retry_stale(chmod_stale, ChmodError::Io, || {
+            let permissions = self.handle_permissions(
+                &context,
+                entry,
+                ChmodError::ReadOnlyFileSystem,
+                ChmodError::Io,
+            )?;
+            if let Some(permissions) = &permissions
+                && !Self::owns_or_root(&context, permissions.owner)
+            {
+                return Err(ChmodError::NotTheOwner);
             }
-        }
-        if self.backend.try_chmod_handle(entry.handle.as_ref(), mode)? {
-            Ok(())
-        } else {
-            self.chmod_by_walk(&context, entry, mode)
-        }
+            let checked_owner = permissions.as_ref().map(|permissions| permissions.owner);
+            if self
+                .backend
+                .try_chmod_handle(entry.handle.as_ref(), mode, checked_owner)?
+            {
+                Ok(())
+            } else {
+                self.chmod_by_walk(&context, entry, mode)
+            }
+        })
     }
 
     /// Fallback for backends that cannot change an open object directly.
@@ -1504,7 +1537,98 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
-        self.backend.chmod(target, mode)
+        let checked_owner = match target.permissions() {
+            PermissionCheck::ByResolver(permissions) => Some(permissions.owner),
+            PermissionCheck::ByBackend => None,
+        };
+        self.backend.chmod(target, mode, checked_owner)
+    }
+
+    /// The permissions the resolver checks for a metadata change of the object an open entry
+    /// holds, or `None` if the backend checks them.
+    fn handle_permissions<E: From<PathError>>(
+        &self,
+        context: &Context,
+        entry: &ResolverEntry<Backend>,
+        read_only: E,
+        io: E,
+    ) -> Result<Option<PermissionInfo>, E> {
+        match entry.permission_check {
+            OpenPermissionCheck::ReadOnlyFs => Err(read_only),
+            OpenPermissionCheck::ByBackend => Ok(None),
+            OpenPermissionCheck::ByResolver => {
+                let status = self
+                    .backend
+                    .status(context.caller, entry.handle.as_ref())
+                    .map_err(|error| match error {
+                        FileStatusError::PathError(error) => error.into(),
+                        FileStatusError::ClosedFd | FileStatusError::Io => io,
+                    })?;
+                Ok(Some(PermissionInfo {
+                    mode: status.mode,
+                    owner: status.owner,
+                    on_read_only_fs: false,
+                }))
+            }
+        }
+    }
+
+    /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
+    /// the object's if the resolver checks them, returning the set-ID bits the change clears.
+    // TODO: The acting identity comes from the request; derive it from broker-owned process
+    // credentials instead.
+    fn authorize_chown(
+        context: &Context,
+        permissions: Option<&PermissionInfo>,
+        is_dir: bool,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> Result<Mode, ChownError> {
+        let Some(permissions) = permissions else {
+            return Ok(Mode::empty());
+        };
+        if permissions.on_read_only_fs {
+            return Err(ChownError::ReadOnlyFileSystem);
+        }
+        let owner = permissions.owner;
+        if (user.is_some() || group.is_some())
+            && !Self::may_change_owner(context, owner, user, group)
+        {
+            return Err(ChownError::NotTheOwner);
+        }
+        if !is_dir {
+            // As on Linux: the set-user-ID bit always goes, and the set-group-ID bit if group
+            // execution makes it privileged or the caller is neither in its group nor root.
+            // Clearing them changes the mode, which needs ownership even when no ID changes.
+            let acting = context.acting_user();
+            let mode = permissions.mode;
+            let mut clear_mode = mode & Mode::SUID;
+            if mode.contains(Mode::SGID)
+                && (mode.contains(Mode::XGRP)
+                    || (acting.user != UserInfo::ROOT.user && acting.group != owner.group))
+            {
+                clear_mode |= Mode::SGID;
+            }
+            if !clear_mode.is_empty() && !Self::owns_or_root(context, owner) {
+                return Err(ChownError::NotTheOwner);
+            }
+            return Ok(clear_mode);
+        }
+        Ok(Mode::empty())
+    }
+
+    /// Whether the caller may change an object owned by `owner` to `user` and `group`.
+    fn may_change_owner(
+        context: &Context,
+        owner: UserInfo,
+        user: Option<u32>,
+        group: Option<u32>,
+    ) -> bool {
+        let acting = context.acting_user();
+        acting.user == UserInfo::ROOT.user
+            || (acting.user == owner.user
+                && user.is_none_or(|user| user == owner.user)
+                && group.is_none_or(|group| group == owner.group || group == acting.group))
     }
 
     fn owns_or_root(context: &Context, owner: UserInfo) -> bool {
@@ -1513,11 +1637,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     fn may_change_metadata(context: &Context, target: &ResolvedTarget<'_>) -> bool {
-        let permissions = match target {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
-        };
-        let PermissionCheck::ByResolver(permissions) = permissions else {
+        let PermissionCheck::ByResolver(permissions) = target.permissions() else {
             return true;
         };
         Self::owns_or_root(context, permissions.owner)
@@ -1534,11 +1654,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         ) {
             return Ok(());
         }
-        let permissions = match target {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
-        };
-        let PermissionCheck::ByResolver(permissions) = permissions else {
+        let PermissionCheck::ByResolver(permissions) = target.permissions() else {
             return Ok(());
         };
         if permissions.on_read_only_fs {
@@ -1636,46 +1752,76 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         mode: Mode,
     ) -> Result<(), ChmodError> {
         let context = context.into();
-        let (path, walked) = self
-            .resolve_path(&context, anchor, path, true, false)
-            .map_err(walk_error_or(ChmodError::Io))?;
-        let target = self
-            .resolve_target(&context, &path, walked)
-            .map_err(walk_error_or(ChmodError::Io))?;
-        self.chmod_target(&context, target, mode)
+        retry_stale(chmod_stale, ChmodError::Io, || {
+            let (path, walked) = self
+                .resolve_path(&context, anchor.clone(), path, true, false)
+                .map_err(walk_error_or(ChmodError::Io))?;
+            let target = self
+                .resolve_target(&context, &path, walked)
+                .map_err(walk_error_or(ChmodError::Io))?;
+            self.chmod_target(&context, target, mode)
+        })
     }
 
-    /// Change the owner of a file.
+    /// Change the owner of a file; unless `follow_symlinks`, a final symbolic link is changed
+    /// itself.
     pub fn chown<'a>(
         &self,
         context: impl Into<Context<'a>>,
         anchor: Option<DirAnchor>,
         path: &str,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
         let context = context.into();
-        let (path, walked) = self
-            .resolve_path(&context, anchor, path, true, false)
-            .map_err(walk_error_or(ChownError::Io))?;
-        let target = self
-            .resolve_target(&context, &path, walked)
-            .map_err(walk_error_or(ChownError::Io))?;
-        self.chown_target(&context, target, user, group)
+        retry_stale(chown_stale, ChownError::Io, || {
+            let (path, walked) = self
+                .resolve_path(&context, anchor.clone(), path, follow_symlinks, false)
+                .map_err(walk_error_or(ChownError::Io))?;
+            let target = self
+                .resolve_target(&context, &path, walked)
+                .map_err(walk_error_or(ChownError::Io))?;
+            self.chown_target(&context, target, user, group)
+        })
     }
 
-    // XXX: Add a backend operation for ownership changes on renamed or unlinked files.
-    pub(crate) fn chown_handle(
+    /// Change the owner of the object held by an open descriptor.
+    pub fn chown_handle<'a>(
         &self,
-        context: Context<'_>,
+        context: impl Into<Context<'a>>,
         entry: &ResolverEntry<Backend>,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let target = self
-            .walk_to_open_object(&context, entry)
-            .map_err(walk_error_or(ChownError::Io))?;
-        self.chown_target(&context, target, user, group)
+        let context = context.into();
+        let is_dir = matches!(entry.handle, Handle::Dir(_));
+        retry_stale(chown_stale, ChownError::Io, || {
+            let permissions = self.handle_permissions(
+                &context,
+                entry,
+                ChownError::ReadOnlyFileSystem,
+                ChownError::Io,
+            )?;
+            let clear_mode =
+                Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
+            let checked = permissions.as_ref().map(OwnerAndMode::from);
+            if self.backend.try_chown_handle(
+                entry.handle.as_ref(),
+                user,
+                group,
+                clear_mode,
+                checked,
+            )? {
+                return Ok(());
+            }
+            // The remembered name is already link-expanded, so a path-only handle on a symbolic
+            // link walks to the link itself.
+            let target = self
+                .walk_to_open_object(&context, entry)
+                .map_err(open_object_walk_error(ChownError::Io))?;
+            self.chown_target(&context, target, user, group)
+        })
     }
 
     fn chown_target(
@@ -1685,10 +1831,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        if !Self::may_change_metadata(context, &target) {
-            return Err(ChownError::NotTheOwner);
-        }
-        self.backend.chown(target, user, group)
+        let permissions = match target.permissions() {
+            PermissionCheck::ByResolver(permissions) => Some(permissions),
+            PermissionCheck::ByBackend => None,
+        };
+        let is_dir = matches!(target, ResolvedTarget::Dir(_));
+        let clear_mode = Self::authorize_chown(context, permissions, is_dir, user, group)?;
+        let checked = permissions.map(OwnerAndMode::from);
+        self.backend.chown(target, user, group, clear_mode, checked)
     }
 
     /// Unlink a file.
@@ -2655,7 +2805,7 @@ mod tests {
         }
         fs.chmod(user, Some(src.anchor()), "relative", Mode::RUSR)
             .unwrap();
-        fs.chown(user, Some(src.anchor()), "relative", Some(42), None)
+        fs.chown(user, Some(src.anchor()), "relative", true, Some(42), None)
             .unwrap();
         fs.rename(
             user,
@@ -2697,6 +2847,7 @@ mod tests {
             user,
             None,
             "/dst/moved",
+            true,
             Some(owner.user),
             Some(owner.group),
         )

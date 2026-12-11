@@ -571,6 +571,7 @@ fn canonical_root_live_io_and_open_file_handles() {
         .chmod(
             ResolvedTarget::File(resolved_file(&local, "moved_file")),
             Mode::RUSR,
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -825,7 +826,7 @@ fn resolution_is_unopened_and_reports_component_failures() {
                 .mode,
             Mode::empty()
         );
-        local.chmod(target, Mode::RUSR | Mode::WUSR).unwrap();
+        local.chmod(target, Mode::RUSR | Mode::WUSR, None).unwrap();
     }
     assert_eq!(fs::read(temp.path().join("file")).unwrap(), b"intact");
     for (components, component, non_directory) in [
@@ -1022,7 +1023,7 @@ fn read_only_backend_reads_live_and_refuses_every_host_mutation() {
         ChmodError::ReadOnlyFileSystem
     );
     assert_err!(
-        resolver.chown(USER, None, "/ro/file", None, None),
+        resolver.chown(USER, None, "/ro/file", true, None, None),
         ChownError::ReadOnlyFileSystem
     );
     let explicit = FileTimeUpdate::Set(FileTimestamp {
@@ -1549,13 +1550,20 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         second
             .chmod(
                 ResolvedTarget::File(resolved_file(&first, "f")),
-                Mode::empty()
+                Mode::empty(),
+                None
             )
             .is_err()
     );
     assert!(
         second
-            .chown(ResolvedTarget::File(resolved_file(&first, "f")), None, None)
+            .chown(
+                ResolvedTarget::File(resolved_file(&first, "f")),
+                None,
+                None,
+                Mode::empty(),
+                None
+            )
             .is_err()
     );
     let times = SetFileTimes {
@@ -1585,6 +1593,7 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         .chmod(
             ResolvedTarget::File(resolved_file(&first, "f")),
             Mode::RUSR | Mode::SUID | Mode::SGID,
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -1610,13 +1619,17 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
             ResolvedTarget::File(resolved_file(&first, "f")),
             Some(uid),
             Some(gid),
+            Mode::empty(),
+            None,
         )
         .unwrap();
     assert!(matches!(
         first.chown(
             ResolvedTarget::File(resolved_file(&first, "f")),
             Some(uid.wrapping_add(1)),
-            None
+            None,
+            Mode::empty(),
+            None,
         ),
         Err(ChownError::NotTheOwner)
     ));
@@ -1777,4 +1790,95 @@ fn held_directories_name_themselves_and_walk_up_to_the_root() {
         dir = parent;
     }
     assert!(local.parent_dir(Caller::default(), &dir).unwrap().is_none());
+}
+
+/// Ownership changes reach open host objects through their pinned descriptors, even after rename
+/// or removal, and change a host symlink itself unless asked to follow it.
+#[cfg(target_os = "linux")]
+#[test]
+fn chown_removed_directories_and_symlinks_themselves() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("d")).unwrap();
+    symlink("missing", temp.path().join("l")).unwrap();
+    let metadata = fs::metadata(temp.path()).unwrap();
+    let (uid, gid) = (metadata.uid(), metadata.gid());
+    let local: Resolver<TestPlatform, _> = Resolver::new(backend(temp.path()));
+
+    let dir = local
+        .open(USER, None, "/d", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs::remove_dir(temp.path().join("d")).unwrap();
+    local.chown_handle(USER, &dir, Some(uid), None).unwrap();
+
+    assert!(matches!(
+        local.chown(USER, None, "/l", true, Some(uid), None),
+        Err(ChownError::PathError(PathError::NoSuchFileOrDirectory))
+    ));
+    local
+        .chown(USER, None, "/l", false, Some(uid), Some(gid))
+        .unwrap();
+    let link = local
+        .open(
+            USER,
+            None,
+            "/l",
+            OFlags::PATH | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .unwrap();
+    local.chown_handle(USER, &link, None, Some(gid)).unwrap();
+    assert!(
+        fs::symlink_metadata(temp.path().join("l"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn descriptor_chown_rejects_a_directory_moved_outside_the_export() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("export");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("directory")).unwrap();
+    let local = Resolver::<TestPlatform, _>::new(backend(&root));
+    let held = local
+        .open(USER, None, "/directory", OFlags::PATH, Mode::empty())
+        .unwrap();
+    fs::rename(root.join("directory"), temp.path().join("outside")).unwrap();
+    assert!(matches!(
+        local.chown_handle(USER, &held, None, None),
+        Err(ChownError::PathError(PathError::NoSuchFileOrDirectory))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn descriptor_chown_survives_replacement_and_unlink() {
+    let temp = tempfile::tempdir().unwrap();
+    let set_uid = fs::Permissions::from_mode(0o4755);
+    let mode = |name: &str| fs::metadata(temp.path().join(name)).unwrap().mode() & 0o7777;
+    fs::write(temp.path().join("original"), b"held").unwrap();
+    fs::set_permissions(temp.path().join("original"), set_uid.clone()).unwrap();
+    let local = Resolver::<TestPlatform, _>::new(backend(temp.path()));
+    let held = local
+        .open(USER, None, "/original", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    fs::rename(temp.path().join("original"), temp.path().join("renamed")).unwrap();
+    fs::write(temp.path().join("original"), b"replacement").unwrap();
+    fs::set_permissions(temp.path().join("original"), set_uid).unwrap();
+    local.chown_handle(USER, &held, None, None).unwrap();
+    // Linux clears set-user-ID even when no id changes, which shows which inode was changed.
+    if cfg!(target_os = "linux") {
+        assert_eq!(mode("renamed"), 0o755);
+    }
+    assert_eq!(mode("original"), 0o4755);
+    fs::remove_file(temp.path().join("renamed")).unwrap();
+    local.chown_handle(USER, &held, None, None).unwrap();
+    assert_eq!(mode("original"), 0o4755);
+    assert_eq!(
+        fs::read(temp.path().join("original")).unwrap(),
+        b"replacement"
+    );
 }

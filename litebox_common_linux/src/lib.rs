@@ -4010,8 +4010,16 @@ impl SyscallRequest {
                 group: ctx.sys_req_arg(2),
                 flags: AtFlags::empty(),
             },
-            Sysno::fchown => sys_req!(Fchown { fd, owner, group }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::lchown => SyscallRequest::Fchownat {
+                dirfd: AT_FDCWD,
+                pathname: ctx.sys_req_ptr(0),
+                owner: ctx.sys_req_arg(1),
+                group: ctx.sys_req_arg(2),
+                flags: AtFlags::AT_SYMLINK_NOFOLLOW,
+            },
             Sysno::fchownat => sys_req!(Fchownat { dirfd, pathname:*, owner, group, flags }),
+            Sysno::fchown => sys_req!(Fchown { fd, owner, group }),
             Sysno::mmap => sys_req!(Mmap {
                 addr,
                 length,

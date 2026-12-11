@@ -184,6 +184,10 @@ pub enum ChmodError {
     ReadOnlyFileSystem,
     #[error("the named file is a symbolic link")]
     IsSymlink,
+    /// The object's owner or mode changed after the change was authorized (see
+    /// [`super::backend::OwnerAndMode`]). Only backends report it; the resolver retries.
+    #[error("the file's permissions changed concurrently")]
+    Stale,
     #[error("I/O error")]
     Io,
     #[error(transparent)]
@@ -207,9 +211,12 @@ pub enum SetTimesError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`super::resolver::Resolver::chown`]
+/// Possible errors from [`super::resolver::Resolver::chown`] and
+/// [`super::resolver::Resolver::chown_handle`]
 #[derive(Error, Debug)]
 pub enum ChownError {
+    #[error("operation not supported")]
+    NotSupported,
     #[error(
         "the effective UID does not match the owner of the file, \
          and the process is not privileged"
@@ -217,8 +224,9 @@ pub enum ChownError {
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
-    #[error("the named file is a symbolic link")]
-    IsSymlink,
+    /// As [`ChmodError::Stale`].
+    #[error("the file's permissions changed concurrently")]
+    Stale,
     #[error("I/O error")]
     Io,
     #[error(transparent)]

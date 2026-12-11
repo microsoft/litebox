@@ -770,6 +770,8 @@ wire_struct! {
         pub path: SharedBufferSequence,
         /// Caller identity for permission checks.
         pub acting_user: FileUser,
+        /// Whether a final symbolic link is followed rather than changed itself.
+        pub follow_symlinks: bool,
         /// New user ID, if changed.
         pub user: Option<u32>,
         /// New group ID, if changed.

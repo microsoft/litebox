@@ -461,6 +461,7 @@ fn request_codec_round_trips_all_variants() {
             dir: PathAnchor::Fd(GuestFd(7)),
             path: sequence(7, 9),
             acting_user: FileUser { user: 0, group: 0 },
+            follow_symlinks: true,
             user: Some(2),
             group: None,
         })),
@@ -571,6 +572,21 @@ fn request_codec_round_trips_all_variants() {
             follow: false,
         }),
         BrokerOperation::File(FileRequest::SetProcessExecutable(handle)),
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(ProcessId(77)),
+            operation: FdOperation::FileAttribute {
+                target: FileTarget::Cwd,
+                operation: FileAttributeOperation::Chown {
+                    user: FileUser {
+                        user: 1000,
+                        group: 1001
+                    },
+                    owner: Some(23),
+                    group: None,
+                    allow_path: true,
+                },
+            },
+        }),
         BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
             address_family: AddressFamily::Ipv4,
             socket_type: SocketType::Stream,
@@ -2395,6 +2411,7 @@ fn decode_rejects_malformed_fs_request_frames() {
             dir: PathAnchor::None,
             path: sequence(1, 9),
             acting_user: FileUser { user: 0, group: 0 },
+            follow_symlinks: true,
             user: Some(2),
             group: None,
         })),
