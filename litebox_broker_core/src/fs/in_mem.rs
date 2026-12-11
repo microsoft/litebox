@@ -14,8 +14,8 @@ use litebox_platform::sync;
 
 use super::backend::Caller;
 use super::backend::{
-    ExpectedPermissions, LinkTarget, ModeChange, OwnerChange, PermissionCheck, PermissionInfo,
-    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+    ExpectedPermissions, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir, ResolvedFile, ResolvedTarget,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -973,22 +973,28 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     fn try_chmod_handle(
         &self,
         h: super::backend::HandleRef<'_>,
-        change: ModeChange,
+        mode: Mode,
+        expected: Option<ExpectedPermissions>,
     ) -> Result<bool, ChmodError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_mode(change)?;
+        .set_mode(mode, expected)?;
         Ok(true)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_mode(change)
+        .set_mode(mode, expected)
     }
 
     fn try_chown_handle(
@@ -1107,7 +1113,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         }
     }
 
-    fn set_mode(&self, change: ModeChange) -> Result<(), ChmodError> {
+    fn set_mode(
+        &self,
+        mode: Mode,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError> {
         let mut perms = match self {
             Node::File(file) => {
                 let file = file.write();
@@ -1118,10 +1128,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             }
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if !perms.matches(change.expected) {
+        if !perms.matches(expected) {
             return Err(ChmodError::Stale);
         }
-        perms.mode = change.mode;
+        perms.mode = mode;
         Ok(())
     }
 
@@ -1256,7 +1266,7 @@ mod tests {
 
     #[test]
     fn stale_permission_changes_are_refused() {
-        use crate::fs::backend::{ExpectedPermissions, ModeChange, OwnerChange};
+        use crate::fs::backend::{ExpectedPermissions, OwnerChange};
 
         let backend = InMem::<TestPlatform>::new_initialized(
             [(
@@ -1295,10 +1305,7 @@ mod tests {
         };
         for expected in stale {
             assert!(matches!(
-                file.set_mode(ModeChange {
-                    mode: Mode::empty(),
-                    expected: Some(expected),
-                }),
+                file.set_mode(Mode::empty(), Some(expected)),
                 Err(ChmodError::Stale)
             ));
             assert!(matches!(

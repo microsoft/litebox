@@ -125,8 +125,8 @@ use io_errors::{
 };
 
 use litebox_broker_core::fs::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, ModeChange, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileHandle,
+    HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
     ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use litebox_broker_core::fs::errors::{
@@ -1567,8 +1567,12 @@ impl Backend for LocalFs {
 
     /// Changes an open regular file through its host descriptor. Directories hold no I/O
     /// descriptor.
-    fn try_chmod_handle(&self, h: HandleRef<'_>, change: ModeChange) -> Result<bool, ChmodError> {
-        let mode = change.mode;
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChmodError> {
         let HandleRef::File(file) = h else {
             return Ok(false);
         };
@@ -1591,8 +1595,12 @@ impl Backend for LocalFs {
         Ok(true)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError> {
-        let mode = change.mode;
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError> {
         guard_path_operations!(self, Err(ChmodError::Io));
         #[cfg(windows)]
         log_windows_chmod(mode);

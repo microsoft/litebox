@@ -19,8 +19,8 @@ use alloc::vec::Vec;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
-    Backend, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle, FileTerminal,
-    HandleRef, LinkTarget, ModeChange, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    Backend, Caller, CreationMetadata, DirHandle, DirPathResult, ExpectedPermissions, FileHandle,
+    FileTerminal, HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
     ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -29,7 +29,7 @@ use super::errors::{
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::shared_storage::SharedFile;
-use super::{DirEntry, FileStatus, FileType, OFlags};
+use super::{DirEntry, FileStatus, FileType, Mode, OFlags};
 use crate::readiness::ReadinessSource;
 
 /// A [`Backend`] that refuses changes to an inner backend.
@@ -287,11 +287,21 @@ impl<B: Backend> Backend for ReadOnly<B> {
         Err(SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(&self, _h: ResolvedTarget<'_>, _change: ModeChange) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        _h: ResolvedTarget<'_>,
+        _mode: Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _change: ModeChange) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
