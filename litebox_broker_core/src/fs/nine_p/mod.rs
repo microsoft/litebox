@@ -20,7 +20,7 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, ModeChange, OwnerChange,
+    DirHandle, DirPathResult, ExpectedPermissions, FileHandle, HandleRef, LinkTarget, OwnerChange,
     PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
     SeekBehavior,
 };
@@ -884,13 +884,22 @@ where
             .map_err(Into::into)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _change: ModeChange) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: super::Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChmodError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChmodError::NotSupported)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError> {
-        let mode = change.mode;
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: super::Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError> {
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
             ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,

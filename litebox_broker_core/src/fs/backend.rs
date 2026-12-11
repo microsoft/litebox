@@ -367,14 +367,25 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<(), SetTimesError>;
 
     /// Apply an authorized permission change to a resolved target, failing with
-    /// [`ChmodError::Stale`] if its `expected` permissions no longer hold.
-    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError>;
+    /// [`ChmodError::Stale`] if it no longer has the `expected` permissions it was authorized
+    /// against.
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
     /// did. A backend whose handle lacks what the change needs returns `false`, so the resolver
     /// walks to the object, verifying its identity, and changes it through [`Self::chmod`].
     #[must_use = "`false` means the mode was not changed and the object must be walked to"]
-    fn try_chmod_handle(&self, h: HandleRef<'_>, change: ModeChange) -> Result<bool, ChmodError>;
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: Mode,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChmodError>;
 
     /// Apply an authorized ownership change to a resolved target, failing with
     /// [`ChownError::Stale`] if its `expected` permissions no longer hold.
@@ -415,15 +426,6 @@ impl From<&PermissionInfo> for ExpectedPermissions {
             mode: permissions.mode,
         }
     }
-}
-
-/// A permission change the resolver has authorized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ModeChange {
-    /// The new mode.
-    pub mode: Mode,
-    /// What the object must still have for the change to apply.
-    pub expected: Option<ExpectedPermissions>,
 }
 
 /// An ownership change the resolver has authorized.

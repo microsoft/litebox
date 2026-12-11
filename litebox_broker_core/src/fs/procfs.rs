@@ -14,8 +14,8 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, ModeChange, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileHandle,
+    HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
     ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -704,11 +704,21 @@ impl Backend for ProcFs {
         Err(SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(&self, _h: ResolvedTarget<'_>, _change: ModeChange) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        _h: ResolvedTarget<'_>,
+        _mode: Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _change: ModeChange) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: Mode,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 

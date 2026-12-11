@@ -30,8 +30,8 @@ use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
         Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileTerminal, Handle, HandleRef,
-        LinkTarget, ModeChange, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
-        ResolvedDir, ResolvedTarget, SeekBehavior,
+        LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+        ResolvedTarget, SeekBehavior,
     },
 };
 use crate::readiness::ReadinessSource;
@@ -1503,13 +1503,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             {
                 return Err(ChmodError::NotTheOwner);
             }
-            let change = ModeChange {
-                mode,
-                expected: permissions.as_ref().map(ExpectedPermissions::from),
-            };
+            let expected = permissions.as_ref().map(ExpectedPermissions::from);
             if self
                 .backend
-                .try_chmod_handle(entry.handle.as_ref(), change)?
+                .try_chmod_handle(entry.handle.as_ref(), mode, expected)?
             {
                 Ok(())
             } else {
@@ -1544,7 +1541,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             PermissionCheck::ByResolver(permissions) => Some(permissions.into()),
             PermissionCheck::ByBackend => None,
         };
-        self.backend.chmod(target, ModeChange { mode, expected })
+        self.backend.chmod(target, mode, expected)
     }
 
     /// The permissions the resolver checks for a metadata change of the object an open entry
