@@ -17,6 +17,8 @@ eventfd.c
 exact_paths.c
 execve.c
 fchdir.c
+fchmod.c
+fork_after_leader_exit.c
 fork_epoll_parent.c
 fork_event_parent.c
 fork_flock_parent.c
@@ -24,6 +26,7 @@ fork_interrupt_parent.c
 fork_parent.c
 fork_threads_parent.c
 fork_unix_parent.c
+fsync.c
 getitimer.c
 getrandom_broker.c
 hello.c
@@ -46,6 +49,7 @@ regular_file_readiness.c
 rename.c
 rlimit_parent.c
 scm_rights_parent.c
+seek_past_eof.c
 sendfile.c
 sendmmsg.c
 sendmsg_control.c
