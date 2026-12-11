@@ -19,6 +19,14 @@ use crate::{ShimPlatform, Task, UserPtrMut};
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `futex`
     pub(crate) fn sys_futex(&self, arg: FutexArgs) -> Result<usize, Errno> {
+        // Like Linux, which reads the timeout before it checks the operation's flags, and takes
+        // FUTEX_CLOCK_REALTIME only with FUTEX_WAIT_BITSET and the PI operations LiteBox lacks.
+        let timeout = arg.timeout().read::<Platform>()?;
+        if arg.flags().contains(FutexFlags::CLOCK_REALTIME)
+            && !matches!(arg, FutexArgs::WaitBitset { .. })
+        {
+            return Err(Errno::ENOSYS);
+        }
         let res = match arg {
             FutexArgs::Wake { addr, flags, count } => self.futex_wake(addr, flags, count, None)?,
             FutexArgs::WakeBitset {
@@ -32,15 +40,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.futex_wake(addr, flags, count, Some(bitmask))?
             }
             FutexArgs::Wait {
-                addr,
-                flags,
-                val,
-                timeout,
+                addr, flags, val, ..
             } => {
                 // Like Linux, a relative timeout ends at a deadline, which a resumed wait keeps.
-                let deadline = timeout
-                    .read::<Platform>()?
-                    .map(|timeout| self.relative_deadline(timeout));
+                let deadline = timeout.map(|timeout| self.relative_deadline(timeout));
                 self.futex_wait_for(addr, flags, val, None, deadline)?;
                 0
             }
@@ -48,11 +51,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 addr,
                 flags,
                 val,
-                timeout,
                 bitmask,
+                ..
             } => {
                 let deadline = timeout
-                    .read::<Platform>()?
                     .map(|timeout| {
                         let clock_id = if flags.contains(FutexFlags::CLOCK_REALTIME) {
                             ClockId::RealTime
@@ -536,6 +538,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clock_realtime_is_rejected_except_with_wait_bitset() {
+        // Linux returns ENOSYS for FUTEX_CLOCK_REALTIME with any operation that does not take it,
+        // but only after reading the timeout, so a bad timeout still faults first.
+        let task = init_platform();
+        let word_value = core::sync::atomic::AtomicU32::new(1);
+        let addr = word(word_value.as_ptr() as usize);
+        let flags = FutexFlags::PRIVATE | FutexFlags::CLOCK_REALTIME;
+        let call = |args| task.sys_futex(args);
+        for count in [0, 1] {
+            assert_eq!(
+                call(FutexArgs::Wake { addr, flags, count }),
+                Err(Errno::ENOSYS)
+            );
+        }
+        // The flag fails before the empty mask does.
+        for bitmask in [0, u32::MAX] {
+            assert_eq!(
+                call(FutexArgs::WakeBitset {
+                    addr,
+                    flags,
+                    count: 1,
+                    bitmask,
+                }),
+                Err(Errno::ENOSYS)
+            );
+        }
+        for val in [0, 1] {
+            assert_eq!(
+                call(FutexArgs::Wait {
+                    addr,
+                    flags,
+                    val,
+                    timeout: TimeParam::Milliseconds(1),
+                }),
+                Err(Errno::ENOSYS)
+            );
+        }
+        assert_eq!(
+            call(FutexArgs::Wait {
+                addr,
+                flags,
+                val: 0,
+                timeout: TimeParam::Timespec64(UserPtrMut::from_usize(0x10)),
+            }),
+            Err(Errno::EFAULT)
+        );
+        // FUTEX_WAIT_BITSET takes the flag, so it reaches the value check.
+        assert_eq!(
+            call(FutexArgs::WaitBitset {
+                addr,
+                flags,
+                val: 0,
+                timeout: TimeParam::None,
+                bitmask: u32::MAX,
+            }),
+            Err(Errno::EAGAIN)
+        );
     }
 
     #[test]
