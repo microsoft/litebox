@@ -245,13 +245,13 @@ impl<P: ShimPlatform> Task<P> {
             }
             return Ok(());
         }
-        let (read, write, execute) = if u32::from(status.owner.user) == self.params.uid {
+        let (read, write, execute) = if status.owner.user == self.params.uid {
             (
                 status.mode.contains(FileMode::RUSR),
                 status.mode.contains(FileMode::WUSR),
                 status.mode.contains(FileMode::XUSR),
             )
-        } else if u32::from(status.owner.group) == self.params.gid {
+        } else if status.owner.group == self.params.gid {
             (
                 status.mode.contains(FileMode::RGRP),
                 status.mode.contains(FileMode::WGRP),

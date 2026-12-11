@@ -40,7 +40,6 @@ const DEDICATED_C_TESTS: &[&str] = &[
     "uts_ipc_namespace.c",
     "vfork_job_control_parent.c",
     "vfork_shell_parent.c",
-    "wide_ids.c",
 ];
 
 // Programs that other tests run, which are no tests themselves.

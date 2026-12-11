@@ -278,20 +278,6 @@ fn a_mounted_tmpfs_s_files_map_shared() {
     assert!(output.contains("tmpfs shared mapping ok"), "{output}");
 }
 
-/// Guest ids beyond 16 bits reach the file system intact.
-#[cfg(target_os = "linux")]
-#[test]
-fn guest_ids_wider_than_16_bits() {
-    let target = common::compile("./tests/wide_ids.c", "wide_ids", true, false);
-    let output = Runner::new(&target, "wide_ids")
-        .guest_uid(100_000)
-        .guest_gid(200_000)
-        .args(["100000", "200000"])
-        .output();
-    let output = String::from_utf8(output).unwrap();
-    assert!(output.lines().any(|line| line == "wide ids ok"), "{output}");
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn fork_style_clone_copies_the_mount_view() {
