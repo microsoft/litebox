@@ -20,8 +20,9 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerChange, PermissionCheck,
-    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, ModeChange, OwnerChange,
+    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+    SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -883,12 +884,13 @@ where
             .map_err(Into::into)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: super::Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(&self, _h: HandleRef<'_>, _change: ModeChange) -> Result<bool, ChmodError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChmodError::NotSupported)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
+    fn chmod(&self, h: ResolvedTarget<'_>, change: ModeChange) -> Result<(), ChmodError> {
+        let mode = change.mode;
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
             ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
