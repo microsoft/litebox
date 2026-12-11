@@ -367,13 +367,13 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<(), SetTimesError>;
 
     /// Apply an authorized permission change to a resolved target, failing with
-    /// [`ChmodError::Stale`] if it no longer has the `checked_owner` it was authorized against.
-    /// Only the owner decides who may change the mode, so a concurrent mode change does not.
+    /// [`ChmodError::Stale`] if it is no longer owned by the `checked_user` it was authorized
+    /// against.
     fn chmod(
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
@@ -384,7 +384,7 @@ pub trait Backend: Send + Sync + Any {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<bool, ChmodError>;
 
     /// Apply an authorized ownership change to a resolved target, failing with

@@ -573,6 +573,88 @@ where
         self.setattr(node, attr)
     }
 
+    fn change_metadata<E: From<Error>>(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        change: impl FnOnce(&abi::Attr) -> Result<Option<client::SetAttr>, E>,
+    ) -> Result<(), E> {
+        let _metadata = self.client.lock_metadata();
+        // As in `status`, only a file's handle goes with `FUSE_GETATTR_FH`.
+        let current = self.getattr(node, fh.filter(|_| node.file_type != abi::S_IFDIR))?;
+        if let Some(mut attr) = change(&current)? {
+            if let Some(fh) = fh {
+                attr.valid |= abi::fattr::FH;
+                attr.fh = fh;
+            }
+            self.setattr(node, attr)?;
+        }
+        Ok(())
+    }
+
+    fn chmod_node(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.change_metadata(node, fh, |current| {
+            if checked_user.is_some_and(|user| user != current.uid) {
+                return Err(ChmodError::Stale);
+            }
+            Ok(Some(client::SetAttr {
+                valid: abi::fattr::MODE,
+                mode: host_mode(mode),
+                ..Default::default()
+            }))
+        })
+    }
+
+    // TODO: Linux updates the change time even for a chown that changes neither ID. Here such a
+    // chown sends no `SETATTR`, so the change time stays as it was: this ABI has no attribute
+    // that updates only the change time.
+    fn chown_node(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: super::Mode,
+        checked: Option<OwnerAndMode>,
+    ) -> Result<(), ChownError> {
+        self.change_metadata(node, fh, |current| {
+            let mode = super::Mode::from_u32_bits_truncate(current.mode);
+            let owner = super::UserInfo {
+                user: current.uid,
+                group: current.gid,
+            };
+            if checked.is_some_and(|checked| checked != OwnerAndMode { owner, mode }) {
+                return Err(ChownError::Stale);
+            }
+            let mut attr = client::SetAttr::default();
+            if let Some(user) = user {
+                attr.valid |= abi::fattr::UID;
+                attr.uid = user;
+            }
+            if let Some(group) = group {
+                attr.valid |= abi::fattr::GID;
+                attr.gid = group;
+            }
+            if !clear_mode.is_empty() {
+                attr.valid |= abi::fattr::MODE;
+                attr.mode = host_mode(mode - clear_mode);
+            } else if checked.is_none()
+                && attr.valid == 0
+                && mode_to_file_type(current.mode) != Some(super::FileType::Directory)
+                && mode.intersects(super::Mode::SUID | super::Mode::SGID)
+            {
+                return Err(ChownError::NotSupported);
+            }
+            Ok((attr.valid != 0).then_some(attr))
+        })
+    }
+
     fn target_node(target: ResolvedTarget<'_>) -> Arc<Node<Platform, T>> {
         match target {
             ResolvedTarget::File(file) => file.into_typed::<Self>().node,
@@ -1146,16 +1228,10 @@ where
         &self,
         h: HandleRef<'_>,
         mode: super::Mode,
-        _checked_owner: Option<super::UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
-        self.setattr_handle(
-            h,
-            client::SetAttr {
-                valid: abi::fattr::MODE,
-                mode: host_mode(mode),
-                ..Default::default()
-            },
-        )?;
+        let (node, fh) = Self::handle_parts(h);
+        self.chmod_node(node, fh, mode, checked_user)?;
         Ok(true)
     }
 
@@ -1163,18 +1239,9 @@ where
         &self,
         target: ResolvedTarget<'_>,
         mode: super::Mode,
-        _checked_owner: Option<super::UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
-        let node = Self::target_node(target);
-        self.setattr(
-            &node,
-            client::SetAttr {
-                valid: abi::fattr::MODE,
-                mode: host_mode(mode),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
+        self.chmod_node(&Self::target_node(target), None, mode, checked_user)
     }
 
     fn chown(
@@ -1182,13 +1249,11 @@ where
         target: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _clear_mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        clear_mode: super::Mode,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        if let Some(attr) = owner_attr(user, group) {
-            self.setattr(&Self::target_node(target), attr)?;
-        }
-        Ok(())
+        let node = Self::target_node(target);
+        self.chown_node(&node, None, user, group, clear_mode, checked)
     }
 
     fn subtree(
@@ -1209,37 +1274,13 @@ where
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _clear_mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        clear_mode: super::Mode,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        if let Some(attr) = owner_attr(user, group) {
-            self.setattr_handle(h, attr)?;
-        }
+        let (node, fh) = Self::handle_parts(h);
+        self.chown_node(node, fh, user, group, clear_mode, checked)?;
         Ok(true)
     }
-}
-
-/// The `SETATTR` for an ownership change, to whose ID changes the server applies its own set-ID
-/// rules, or `None` for one changing neither ID.
-fn owner_attr(user: Option<u32>, group: Option<u32>) -> Option<client::SetAttr> {
-    if user.is_none() && group.is_none() {
-        // No attribute expresses the change time and set-ID updates of such a change, so it
-        // succeeds without them.
-        litebox_util_log::warn!(
-            "FUSE chown changing neither ID skips its ctime and set-ID updates"
-        );
-        return None;
-    }
-    let mut attr = client::SetAttr::default();
-    if let Some(user) = user {
-        attr.valid |= abi::fattr::UID;
-        attr.uid = user;
-    }
-    if let Some(group) = group {
-        attr.valid |= abi::fattr::GID;
-        attr.gid = group;
-    }
-    Some(attr)
 }
 
 /// Transfers `len` bytes in `step(done, count)`s of at most `max` bytes, until one transfers less.

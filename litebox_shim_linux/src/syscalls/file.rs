@@ -654,19 +654,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     pub(crate) fn sys_fchown(&self, fd: i32, owner: u32, group: u32) -> Result<(), Errno> {
         let (owner, group) = (chown_id(owner), chown_id(group));
-        self.chown_target(Some(fd), owner, group, false)
+        self.chown_target(file_target(fd)?, owner, group, false)
     }
 
-    /// Changes the ownership of descriptor `fd`, or of the working directory if `None`.
+    /// Changes the ownership of a descriptor or of the working directory.
     fn chown_target(
         &self,
-        fd: Option<i32>,
+        target: FileTarget,
         owner: Option<u32>,
         group: Option<u32>,
         allow_path: bool,
     ) -> Result<(), Errno> {
         self.file_attribute_done(
-            fd.map_or(Ok(FileTarget::Cwd), file_target)?,
+            target,
             FileAttributeOperation::Chown {
                 user: self.fs_context().acting_user(),
                 owner,
@@ -700,8 +700,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let group = chown_id(group);
         // An empty `pathname` reaches here only with `AT_EMPTY_PATH`.
         let path = match FsPath::new(dirfd, pathname)? {
-            FsPath::Fd(fd) => return self.chown_target(Some(fd), owner, group, true),
-            FsPath::Cwd => return self.chown_target(None, owner, group, true),
+            FsPath::Fd(fd) => return self.chown_target(file_target(fd)?, owner, group, true),
+            FsPath::Cwd => return self.chown_target(FileTarget::Cwd, owner, group, true),
             FsPath::Absolute { path } => LookupPath { dir: None, path },
             FsPath::FdRelative { fd, path } => Self::lookup_relative(fd, path),
         };

@@ -1571,7 +1571,7 @@ impl Backend for LocalFs {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        _checked_owner: Option<UserInfo>,
+        _checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
         let HandleRef::File(file) = h else {
             return Ok(false);
@@ -1599,7 +1599,9 @@ impl Backend for LocalFs {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        _checked_owner: Option<UserInfo>,
+        // Unenforced but cannot go stale through the broker, whose `chown` keeps the host's ids;
+        // only the trusted host can change them, and it checks its own owner.
+        _checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
         guard_path_operations!(self, Err(ChmodError::Io));
         #[cfg(windows)]
@@ -1638,7 +1640,8 @@ impl Backend for LocalFs {
         result.map_err(chmod_error)
     }
 
-    /// The host applies its own set-ID rules.
+    /// The host applies its own set-ID rules. `checked` is unenforced, as in `chmod`: changes
+    /// keep the host's ids, and the broker never sets set-ID bits.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
@@ -1698,8 +1701,8 @@ impl Backend for LocalFs {
                 }
                 #[cfg(windows)]
                 {
-                    let _ = (user, group);
-                    Ok(false)
+                    check_windows_chown_ids(user, group)?;
+                    Ok(true)
                 }
             }
             HandleRef::Dir(h) => {
@@ -1781,17 +1784,21 @@ fn chown_location(
     }
 
     #[cfg(windows)]
+    check_windows_chown_ids(user, group)
+}
+
+/// Emulates a Windows ownership change against the root owner every file reports.
+#[cfg(windows)]
+fn check_windows_chown_ids(user: Option<u32>, group: Option<u32>) -> Result<(), ChownError> {
+    litebox_util_log::debug!(
+        user:? = user, group:? = group;
+        "emulating Windows chown against the reported root owner"
+    );
+    if user.is_some_and(|user| user != UserInfo::ROOT.user)
+        || group.is_some_and(|group| group != UserInfo::ROOT.group)
     {
-        litebox_util_log::debug!(
-            user:? = user, group:? = group;
-            "emulating Windows chown against the reported root owner"
-        );
-        if user.is_some_and(|user| user != UserInfo::ROOT.user)
-            || group.is_some_and(|group| group != UserInfo::ROOT.group)
-        {
-            Err(ChownError::NotTheOwner)
-        } else {
-            Ok(())
-        }
+        Err(ChownError::NotTheOwner)
+    } else {
+        Ok(())
     }
 }

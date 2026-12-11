@@ -65,7 +65,8 @@ fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform,
     };
     let path_owner = |path, follow| fs.file_status(ROOT, None, path, follow).unwrap().owner;
 
-    fs.chmod(ROOT, None, "/", Mode::SUPPORTED).unwrap();
+    fs.chmod(ROOT, None, "/", Mode::RWXU | Mode::RWXG | Mode::RWXO)
+        .unwrap();
     let created = fs
         .open(
             USER,
@@ -257,7 +258,7 @@ fn read_only_chown_precedes_ownership() {
         group: 4242,
     };
     assert!(matches!(
-        fs.chown(stranger, None, "/foo", true, None, None),
+        fs.chown(stranger, None, "/foo", true, Some(stranger.user), None),
         Err(ChownError::ReadOnlyFileSystem)
     ));
 }

@@ -368,6 +368,95 @@ where
             }
         }
     }
+
+    fn target_fid(target: ResolvedTarget<'_>) -> Arc<OwnedFid<Platform, T>> {
+        match target {
+            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
+            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
+        }
+    }
+
+    fn change_metadata<E: From<Error>>(
+        &self,
+        fid: &client::Fid<Platform>,
+        change: impl FnOnce(&fcall::Rgetattr) -> Result<Option<(fcall::SetattrMask, fcall::SetAttr)>, E>,
+    ) -> Result<(), E> {
+        const OWNER_AND_MODE: fcall::GetattrMask = fcall::GetattrMask::MODE
+            .union(fcall::GetattrMask::UID)
+            .union(fcall::GetattrMask::GID);
+        let _metadata = self.client.lock_metadata();
+        let current = self.client.getattr(fid, OWNER_AND_MODE)?;
+        if !current.valid.contains(OWNER_AND_MODE) {
+            return Err(Error::InvalidResponse.into());
+        }
+        if let Some((valid, stat)) = change(&current)? {
+            self.client.setattr(fid, valid, stat)?;
+        }
+        Ok(())
+    }
+
+    fn chmod_fid(
+        &self,
+        fid: &client::Fid<Platform>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.change_metadata(fid, |current| {
+            if checked_user.is_some_and(|user| user != current.stat.uid) {
+                return Err(ChmodError::Stale);
+            }
+            let stat = fcall::SetAttr {
+                mode: mode.bits().into(),
+                ..Default::default()
+            };
+            Ok(Some((fcall::SetattrMask::MODE, stat)))
+        })
+    }
+
+    fn chown_fid(
+        &self,
+        fid: &client::Fid<Platform>,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: super::Mode,
+        checked: Option<OwnerAndMode>,
+    ) -> Result<(), ChownError> {
+        self.change_metadata(fid, |current| {
+            let mode = super::Mode::from_u32_bits_truncate(current.stat.mode);
+            let owner = super::UserInfo {
+                user: current.stat.uid,
+                group: current.stat.gid,
+            };
+            if checked.is_some_and(|checked| checked != OwnerAndMode { owner, mode }) {
+                return Err(ChownError::Stale);
+            }
+            // Only the fields actually supplied are marked valid, so the rest are left alone.
+            let mut valid = fcall::SetattrMask::empty();
+            let mut stat = fcall::SetAttr::default();
+            if let Some(user) = user {
+                valid |= fcall::SetattrMask::UID;
+                stat.uid = user;
+            }
+            if let Some(group) = group {
+                valid |= fcall::SetattrMask::GID;
+                stat.gid = group;
+            }
+            if !clear_mode.is_empty() {
+                valid |= fcall::SetattrMask::MODE;
+                stat.mode = (mode - clear_mode).bits().into();
+            } else if checked.is_none()
+                && valid.is_empty()
+                && qid_type_to_file_type(current.qid.typ) != super::FileType::Directory
+                && mode.intersects(super::Mode::SUID | super::Mode::SGID)
+            {
+                return Err(ChownError::NotSupported);
+            }
+            if valid.is_empty() {
+                valid = fcall::SetattrMask::CTIME;
+            }
+            Ok(Some((valid, stat)))
+        })
+    }
 }
 
 impl<Platform, T> super::backend::Backend for NineP<Platform, T>
@@ -844,10 +933,7 @@ where
         times: &super::SetFileTimes,
     ) -> Result<(), super::errors::SetTimesError> {
         use super::FileTimeUpdate;
-        let fid = match target {
-            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
-            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
-        };
+        let fid = Self::target_fid(target);
         let mut valid = fcall::SetattrMask::empty();
         let mut stat = fcall::SetAttr::default();
         for (update, value, mask, set_mask) in [
@@ -887,7 +973,7 @@ where
         &self,
         _h: HandleRef<'_>,
         _mode: super::Mode,
-        _checked_owner: Option<super::UserInfo>,
+        _checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChmodError::NotSupported)
@@ -897,19 +983,9 @@ where
         &self,
         h: ResolvedTarget<'_>,
         mode: super::Mode,
-        _checked_owner: Option<super::UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
-        let fid = match h {
-            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
-            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
-        };
-        let stat = fcall::SetAttr {
-            mode: mode.bits().into(),
-            ..Default::default()
-        };
-        Ok(self
-            .client
-            .setattr(&fid.fid, fcall::SetattrMask::MODE, stat)?)
+        self.chmod_fid(&Self::target_fid(h).fid, mode, checked_user)
     }
 
     fn try_chown_handle(
@@ -929,35 +1005,10 @@ where
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _clear_mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        clear_mode: super::Mode,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        let fid = match h {
-            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
-            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
-        };
-        // Only the fields actually supplied are marked valid, so the rest are left alone.
-        let mut valid = fcall::SetattrMask::empty();
-        let uid = match user {
-            Some(u) => {
-                valid |= fcall::SetattrMask::UID;
-                u
-            }
-            None => 0,
-        };
-        let gid = match group {
-            Some(g) => {
-                valid |= fcall::SetattrMask::GID;
-                g
-            }
-            None => 0,
-        };
-        let stat = fcall::SetAttr {
-            uid,
-            gid,
-            ..Default::default()
-        };
-        Ok(self.client.setattr(&fid.fid, valid, stat)?)
+        self.chown_fid(&Self::target_fid(h).fid, user, group, clear_mode, checked)
     }
 }
 

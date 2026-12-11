@@ -708,7 +708,7 @@ impl Backend for ProcFs {
         &self,
         _h: ResolvedTarget<'_>,
         _mode: Mode,
-        _checked_owner: Option<UserInfo>,
+        _checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -717,7 +717,7 @@ impl Backend for ProcFs {
         &self,
         _h: HandleRef<'_>,
         _mode: Mode,
-        _checked_owner: Option<UserInfo>,
+        _checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }

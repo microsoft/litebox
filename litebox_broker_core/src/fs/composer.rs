@@ -1797,32 +1797,21 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         target: ResolvedTarget<'_>,
         times: &super::SetFileTimes,
     ) -> Result<(), super::errors::SetTimesError> {
-        match target {
-            ResolvedTarget::File(h) => {
-                let h = h.into_typed::<Self>();
-                self.backend(h.mount_index).set_times(h.target, times)
-            }
-            ResolvedTarget::Dir(h) => match h.into_typed::<Self>().inner {
-                ComposerWalkingDirHandleInner::Virtual { .. } => {
-                    Err(super::errors::SetTimesError::ReadOnlyFileSystem)
-                }
-                ComposerWalkingDirHandleInner::Mounted {
-                    mount_index,
-                    target,
-                    ..
-                } => self.backend(mount_index).set_times(target, times),
-            },
-        }
+        self.with_metadata_target(
+            target,
+            super::errors::SetTimesError::ReadOnlyFileSystem,
+            |backend, target| backend.set_times(target, times),
+        )
     }
 
     fn try_chmod_handle(
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
         self.with_metadata_handle(h, ChmodError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chmod_handle(handle, mode, checked_owner)
+            backend.try_chmod_handle(handle, mode, checked_user)
         })
     }
 
@@ -1830,10 +1819,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
         self.with_metadata_target(h, ChmodError::ReadOnlyFileSystem, |backend, target| {
-            backend.chmod(target, mode, checked_owner)
+            backend.chmod(target, mode, checked_user)
         })
     }
 

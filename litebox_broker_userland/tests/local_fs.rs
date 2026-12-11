@@ -1867,15 +1867,20 @@ fn descriptor_chown_survives_replacement_and_unlink() {
         .unwrap();
     fs::rename(temp.path().join("original"), temp.path().join("renamed")).unwrap();
     fs::write(temp.path().join("original"), b"replacement").unwrap();
-    fs::set_permissions(temp.path().join("original"), set_uid).unwrap();
+    fs::set_permissions(temp.path().join("original"), set_uid.clone()).unwrap();
     local.chown_handle(USER, &held, None, None).unwrap();
     // Linux clears set-user-ID even when no id changes, which shows which inode was changed.
     if cfg!(target_os = "linux") {
         assert_eq!(mode("renamed"), 0o755);
     }
     assert_eq!(mode("original"), 0o4755);
+    fs::set_permissions(temp.path().join("renamed"), set_uid).unwrap();
     fs::remove_file(temp.path().join("renamed")).unwrap();
     local.chown_handle(USER, &held, None, None).unwrap();
+    if cfg!(target_os = "linux") {
+        let held_mode = local.handle_status(Caller::default(), &held).unwrap().mode;
+        assert!(!held_mode.contains(Mode::SUID));
+    }
     assert_eq!(mode("original"), 0o4755);
     assert_eq!(
         fs::read(temp.path().join("original")).unwrap(),

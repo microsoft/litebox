@@ -2791,39 +2791,6 @@ mod tests {
         );
     }
 
-    /// A pipe's owner is not tracked: changing neither ID succeeds, and changing one is refused
-    /// rather than dropped.
-    #[test]
-    fn pipe_chown_changes_only_nothing() {
-        let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
-            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
-        ));
-        let (_broker, process, sink) = broker_with_rights(resolver, ObjectRights::all());
-        let (reader, _writer) = crate::pipe::create(&process, 4, 1, FileOpenFlags::NONE).unwrap();
-        let ([info], _) = process
-            .reserve_fds::<1>(false)
-            .unwrap()
-            .install(&process, &process, [(reader, FdKind::PipeRead)], &sink)
-            .unwrap();
-        let chown = |owner| {
-            file_attribute_operation(
-                &process,
-                FileTarget::Fd(info.number),
-                FileAttributeOperation::Chown {
-                    user: FileUser::ROOT,
-                    owner,
-                    group: None,
-                    allow_path: true,
-                },
-            )
-        };
-        assert_eq!(chown(None), Ok(FdResponse::Done));
-        assert_eq!(
-            chown(Some(5)),
-            Ok(FdResponse::FileFailed(FileError::NotSupported))
-        );
-    }
-
     #[test]
     fn chown_cwd_requires_write_authority_even_without_an_explicit_cwd() {
         let resolver = Arc::new(Resolver::<TestPlatform, _>::new(

@@ -918,8 +918,6 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         }
     }
 
-    /// Run `f` against the layer that currently backs an open `file`: the one it was opened
-    /// against, or the upper backend if it has been copied up since.
     /// Runs `f` on the layer owning the open directory `handle`, refreshed and with the namespace
     /// locked throughout.
     fn with_owning_dir<R>(
@@ -2198,7 +2196,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
         let HandleRef::File(handle) = h else {
             return Ok(false);
@@ -2207,7 +2205,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chmod_handle(HandleRef::File(handle), mode, checked_owner)
+            backend.try_chmod_handle(HandleRef::File(handle), mode, checked_user)
         })
     }
 
@@ -2215,14 +2213,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
         if let ResolvedTarget::File(file) = &h
             && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChmodError::IsSymlink);
         }
-        self.with_upper(h, |target| self.upper.chmod(target, mode, checked_owner))
+        self.with_upper(h, |target| self.upper.chmod(target, mode, checked_user))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChmodError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChmodError::ReadOnlyFileSystem,
@@ -2240,33 +2238,20 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        match h {
-            HandleRef::File(handle) => {
-                self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
-                    if layer.is_some() {
-                        return Ok(false);
-                    }
-                    backend.try_chown_handle(
-                        HandleRef::File(handle),
-                        user,
-                        group,
-                        clear_mode,
-                        checked,
-                    )
-                })
+        let in_upper = |layer: Option<usize>, backend: &dyn Backend, handle: HandleRef<'_>| {
+            if layer.is_some() {
+                return Ok(false);
             }
+            backend.try_chown_handle(handle, user, group, clear_mode, checked)
+        };
+        match h {
+            HandleRef::File(handle) => self
+                .with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
+                    in_upper(layer, backend, HandleRef::File(handle))
+                }),
             HandleRef::Dir(handle) => self
                 .with_owning_dir(handle, |layer, backend, handle| {
-                    if layer.is_some() {
-                        return Ok(false);
-                    }
-                    backend.try_chown_handle(
-                        HandleRef::Dir(handle),
-                        user,
-                        group,
-                        clear_mode,
-                        checked,
-                    )
+                    in_upper(layer, backend, HandleRef::Dir(handle))
                 })
                 .map_err(walk_error_or(ChownError::Io))?,
         }

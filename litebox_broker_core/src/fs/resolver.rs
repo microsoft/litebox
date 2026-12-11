@@ -1503,10 +1503,12 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             {
                 return Err(ChmodError::NotTheOwner);
             }
-            let checked_owner = permissions.as_ref().map(|permissions| permissions.owner);
+            let checked_user = permissions
+                .as_ref()
+                .map(|permissions| permissions.owner.user);
             if self
                 .backend
-                .try_chmod_handle(entry.handle.as_ref(), mode, checked_owner)?
+                .try_chmod_handle(entry.handle.as_ref(), mode, checked_user)?
             {
                 Ok(())
             } else {
@@ -1537,11 +1539,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
-        let checked_owner = match target.permissions() {
-            PermissionCheck::ByResolver(permissions) => Some(permissions.owner),
+        let checked_user = match target.permissions() {
+            PermissionCheck::ByResolver(permissions) => Some(permissions.owner.user),
             PermissionCheck::ByBackend => None,
         };
-        self.backend.chmod(target, mode, checked_owner)
+        self.backend.chmod(target, mode, checked_user)
     }
 
     /// The permissions the resolver checks for a metadata change of the object an open entry
@@ -1574,7 +1576,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
-    /// the object's if the resolver checks them, returning the set-ID bits the change clears.
+    /// the object's if the resolver checks them, returning the set-ID bits the change clears and
+    /// the owner and mode it was authorized against.
     // TODO: The acting identity comes from the request; derive it from broker-owned process
     // credentials instead.
     fn authorize_chown(
@@ -1583,9 +1586,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         is_dir: bool,
         user: Option<u32>,
         group: Option<u32>,
-    ) -> Result<Mode, ChownError> {
+    ) -> Result<(Mode, Option<OwnerAndMode>), ChownError> {
         let Some(permissions) = permissions else {
-            return Ok(Mode::empty());
+            return Ok((Mode::empty(), None));
         };
         if permissions.on_read_only_fs {
             return Err(ChownError::ReadOnlyFileSystem);
@@ -1596,13 +1599,12 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         {
             return Err(ChownError::NotTheOwner);
         }
+        let mut clear_mode = Mode::empty();
         if !is_dir {
-            // As on Linux: the set-user-ID bit always goes, and the set-group-ID bit if group
-            // execution makes it privileged or the caller is neither in its group nor root.
-            // Clearing them changes the mode, which needs ownership even when no ID changes.
+            // TODO: this is Linux policy; have the shim send the bits to clear instead.
             let acting = context.acting_user();
             let mode = permissions.mode;
-            let mut clear_mode = mode & Mode::SUID;
+            clear_mode = mode & Mode::SUID;
             if mode.contains(Mode::SGID)
                 && (mode.contains(Mode::XGRP)
                     || (acting.user != UserInfo::ROOT.user && acting.group != owner.group))
@@ -1612,9 +1614,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             if !clear_mode.is_empty() && !Self::owns_or_root(context, owner) {
                 return Err(ChownError::NotTheOwner);
             }
-            return Ok(clear_mode);
         }
-        Ok(Mode::empty())
+        Ok((clear_mode, Some(OwnerAndMode::from(permissions))))
     }
 
     /// Whether the caller may change an object owned by `owner` to `user` and `group`.
@@ -1803,9 +1804,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 ChownError::ReadOnlyFileSystem,
                 ChownError::Io,
             )?;
-            let clear_mode =
+            let (clear_mode, checked) =
                 Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
-            let checked = permissions.as_ref().map(OwnerAndMode::from);
             if self.backend.try_chown_handle(
                 entry.handle.as_ref(),
                 user,
@@ -1836,8 +1836,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             PermissionCheck::ByBackend => None,
         };
         let is_dir = matches!(target, ResolvedTarget::Dir(_));
-        let clear_mode = Self::authorize_chown(context, permissions, is_dir, user, group)?;
-        let checked = permissions.map(OwnerAndMode::from);
+        let (clear_mode, checked) =
+            Self::authorize_chown(context, permissions, is_dir, user, group)?;
         self.backend.chown(target, user, group, clear_mode, checked)
     }
 

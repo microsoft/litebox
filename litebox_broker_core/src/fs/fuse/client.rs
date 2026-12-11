@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use hashbrown::HashSet;
 use litebox_platform::buffer::{RawBytes, ReadBuffer, WriteBuffer};
-use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider};
+use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::abi::{self, Attr, Dirent, EntryOut, InitOut, Opcode, OpenOut, Reader, Request};
 use super::transport::{self, Transport};
@@ -230,6 +230,8 @@ impl<T: Transport> State<T> {
 
 pub(super) struct Client<Platform: RawSyncPrimitivesProvider, T: Transport> {
     state: Mutex<Platform, State<T>>,
+    /// Serializes the connection's mode and owner changes (see `Fuse::change_metadata`).
+    metadata: Mutex<Platform, ()>,
     max_read: usize,
     max_write: usize,
     atomic_o_trunc: bool,
@@ -295,10 +297,15 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
         let (max_read, max_write) = io_sizes(&init, max_payload);
         Ok(Self {
             state: Mutex::new(state),
+            metadata: Mutex::new(()),
             max_read,
             max_write,
             atomic_o_trunc: init.flags & abi::INIT_ATOMIC_O_TRUNC != 0,
         })
+    }
+
+    pub(super) fn lock_metadata(&self) -> MutexGuard<'_, Platform, ()> {
+        self.metadata.lock()
     }
 
     fn call<R>(

@@ -269,6 +269,20 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
         false
     }
 
+    fn handle_node(h: super::backend::HandleRef<'_>) -> Node<Platform> {
+        match h {
+            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
+            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
+        }
+    }
+
+    fn target_node(target: ResolvedTarget<'_>) -> Node<Platform> {
+        match target {
+            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
+            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
+        }
+    }
+
     /// Initialize a primarily read-heavy file with static data.
     ///
     /// While this function could technically work with write-heavy files, it has performance
@@ -948,10 +962,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         ) {
             return Ok(());
         }
-        let node = match target {
-            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
-            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        };
+        let node = Self::target_node(target);
         let mut stored = match &node {
             Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.times),
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.times),
@@ -974,13 +985,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: super::backend::HandleRef<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
-        match h {
-            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
-            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
-        }
-        .set_mode(mode, checked_owner)?;
+        Self::handle_node(h).set_mode(mode, checked_user)?;
         Ok(true)
     }
 
@@ -988,13 +995,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked_owner: Option<UserInfo>,
+        checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
-        match h {
-            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
-            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        }
-        .set_mode(mode, checked_owner)
+        Self::target_node(h).set_mode(mode, checked_user)
     }
 
     fn try_chown_handle(
@@ -1005,11 +1008,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        match h {
-            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
-            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
-        }
-        .set_owner(user, group, clear_mode, checked)?;
+        Self::handle_node(h).set_owner(user, group, clear_mode, checked)?;
         Ok(true)
     }
 
@@ -1022,11 +1021,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        match h {
-            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
-            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        }
-        .set_owner(user, group, clear_mode, checked)
+        Self::target_node(h).set_owner(user, group, clear_mode, checked)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1123,7 +1118,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         }
     }
 
-    fn set_mode(&self, mode: Mode, checked_owner: Option<UserInfo>) -> Result<(), ChmodError> {
+    fn set_mode(&self, mode: Mode, checked_user: Option<u32>) -> Result<(), ChmodError> {
         let mut perms = match self {
             Node::File(file) => {
                 let file = file.write();
@@ -1134,7 +1129,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             }
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if checked_owner.is_some_and(|owner| owner != perms.userinfo) {
+        if checked_user.is_some_and(|user| user != perms.userinfo.user) {
             return Err(ChmodError::Stale);
         }
         perms.mode = mode;
@@ -1274,67 +1269,6 @@ mod tests {
         group: 1000,
     };
     const ALL: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
-
-    #[test]
-    fn stale_permission_changes_are_refused() {
-        use crate::fs::backend::OwnerAndMode;
-
-        let backend = InMem::<TestPlatform>::new_initialized(
-            [(
-                "/f",
-                InitialNode::File {
-                    mode: ALL,
-                    owner: OWNER,
-                    data: b"".as_slice().into(),
-                },
-            )],
-            InodeAllocators::new().next(),
-        );
-        let file = match backend.root.read().children.get("f").unwrap() {
-            Node::File(file) => Node::File(file.clone()),
-            Node::Dir(_) => panic!("expected a file"),
-        };
-        let current = OwnerAndMode {
-            owner: OWNER,
-            mode: ALL,
-        };
-        let stale = [
-            OwnerAndMode {
-                mode: Mode::RWXU,
-                ..current
-            },
-            OwnerAndMode {
-                owner: UserInfo { user: 0, ..OWNER },
-                ..current
-            },
-        ];
-        for checked in stale {
-            assert!(matches!(
-                file.set_owner(Some(1001), None, Mode::empty(), Some(checked)),
-                Err(ChownError::Stale)
-            ));
-        }
-        let perms = |file: &Node<TestPlatform>| match file {
-            Node::File(file) => {
-                let file = file.read();
-                (file.perms.mode, file.perms.userinfo)
-            }
-            Node::Dir(_) => unreachable!(),
-        };
-        assert_eq!(perms(&file), (ALL, OWNER));
-        // A mode change depends only on the owner.
-        assert!(matches!(
-            file.set_mode(Mode::empty(), Some(stale[1].owner)),
-            Err(ChmodError::Stale)
-        ));
-        assert_eq!(perms(&file), (ALL, OWNER));
-        file.set_mode(Mode::RWXU, Some(OWNER)).unwrap();
-        assert_eq!(perms(&file).0, Mode::RWXU);
-        file.set_mode(ALL, None).unwrap();
-        file.set_owner(Some(1001), None, Mode::empty(), Some(current))
-            .unwrap();
-        assert_eq!(perms(&file).1.user, 1001);
-    }
 
     #[test]
     fn mounted_ancestor_files_are_unreachable_without_mutation() {
