@@ -1178,7 +1178,12 @@ where
         Ok(())
     }
 
-    fn chown(&self, target: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+    fn chown(
+        &self,
+        target: ResolvedTarget<'_>,
+        change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         self.setattr(&Self::target_node(target), owner_attr(change)?)?;
         Ok(())
     }
@@ -1196,7 +1201,12 @@ where
         })
     }
 
-    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChownError> {
         self.setattr_handle(h, owner_attr(change)?)?;
         Ok(true)
     }

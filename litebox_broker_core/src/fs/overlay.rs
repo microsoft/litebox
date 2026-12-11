@@ -2233,14 +2233,19 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
 
     /// Changes an upper object in place.
     /// An object still in a lower layer must be copied up first, which needs its name.
-    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChownError> {
         match h {
             HandleRef::File(handle) => {
                 self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::File(handle), change)
+                    backend.try_chown_handle(HandleRef::File(handle), change, expected)
                 })
             }
             HandleRef::Dir(handle) => self
@@ -2248,14 +2253,19 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::Dir(handle), change)
+                    backend.try_chown_handle(HandleRef::Dir(handle), change, expected)
                 })
                 .map_err(walk_error_or(ChownError::Io))?,
         }
     }
 
-    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
-        self.with_upper(h, |target| self.upper.chown(target, change))
+    fn chown(
+        &self,
+        h: ResolvedTarget<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
+        self.with_upper(h, |target| self.upper.chown(target, change, expected))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChownError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,

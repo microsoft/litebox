@@ -507,11 +507,17 @@ impl super::backend::Backend for TarRo {
         &self,
         _h: HandleRef<'_>,
         _change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
 
-    fn chown(&self, _h: ResolvedTarget<'_>, _change: OwnerChange) -> Result<(), ChownError> {
+    fn chown(
+        &self,
+        _h: ResolvedTarget<'_>,
+        _change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
 }

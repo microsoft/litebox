@@ -1588,12 +1588,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             user,
             group,
             clear_mode: Mode::empty(),
-            expected: None,
         };
         let Some(permissions) = permissions else {
             return Ok(change);
         };
-        change.expected = Some(permissions.into());
         if permissions.on_read_only_fs {
             return Err(ChownError::ReadOnlyFileSystem);
         }
@@ -1811,9 +1809,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             )?;
             let change =
                 Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
+            let expected = permissions.as_ref().map(ExpectedPermissions::from);
             if self
                 .backend
-                .try_chown_handle(entry.handle.as_ref(), change)?
+                .try_chown_handle(entry.handle.as_ref(), change, expected)?
             {
                 return Ok(());
             }
@@ -1839,7 +1838,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         };
         let is_dir = matches!(target, ResolvedTarget::Dir(_));
         let change = Self::authorize_chown(context, permissions, is_dir, user, group)?;
-        self.backend.chown(target, change)
+        let expected = permissions.map(ExpectedPermissions::from);
+        self.backend.chown(target, change, expected)
     }
 
     /// Unlink a file.

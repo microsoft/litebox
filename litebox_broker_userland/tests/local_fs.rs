@@ -201,7 +201,6 @@ fn owner_change(
         user,
         group,
         clear_mode: Mode::empty(),
-        expected: None,
     }
 }
 
@@ -1572,7 +1571,8 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         second
             .chown(
                 ResolvedTarget::File(resolved_file(&first, "f")),
-                owner_change(None, None)
+                owner_change(None, None),
+                None
             )
             .is_err()
     );
@@ -1628,12 +1628,14 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         .chown(
             ResolvedTarget::File(resolved_file(&first, "f")),
             owner_change(Some(uid), Some(gid)),
+            None,
         )
         .unwrap();
     assert!(matches!(
         first.chown(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            owner_change(Some(uid.wrapping_add(1)), None)
+            owner_change(Some(uid.wrapping_add(1)), None),
+            None,
         ),
         Err(ChownError::NotTheOwner)
     ));

@@ -1001,22 +1001,28 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: super::backend::HandleRef<'_>,
         change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
     ) -> Result<bool, ChownError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_owner(change)?;
+        .set_owner(change, expected)?;
         Ok(true)
     }
 
     /// Symbolic links keep their own owner.
-    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+    fn chown(
+        &self,
+        h: ResolvedTarget<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_owner(change)
+        .set_owner(change, expected)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1135,12 +1141,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         Ok(())
     }
 
-    fn set_owner(&self, change: OwnerChange) -> Result<(), ChownError> {
+    fn set_owner(
+        &self,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         let mut perms = match self {
             Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.perms),
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if !perms.matches(change.expected) {
+        if !perms.matches(expected) {
             return Err(ChownError::Stale);
         }
         perms.mode.remove(change.clear_mode);
@@ -1297,11 +1307,10 @@ mod tests {
                 ..current
             },
         ];
-        let owner_change = |expected| OwnerChange {
+        let owner_change = OwnerChange {
             user: Some(1001),
             group: None,
             clear_mode: Mode::empty(),
-            expected: Some(expected),
         };
         for expected in stale {
             assert!(matches!(
@@ -1309,7 +1318,7 @@ mod tests {
                 Err(ChmodError::Stale)
             ));
             assert!(matches!(
-                file.set_owner(owner_change(expected)),
+                file.set_owner(owner_change, Some(expected)),
                 Err(ChownError::Stale)
             ));
         }
@@ -1321,7 +1330,7 @@ mod tests {
             Node::Dir(_) => unreachable!(),
         };
         assert_eq!(perms(&file), (ALL, OWNER));
-        file.set_owner(owner_change(current)).unwrap();
+        file.set_owner(owner_change, Some(current)).unwrap();
         assert_eq!(perms(&file).1.user, 1001);
     }
 
