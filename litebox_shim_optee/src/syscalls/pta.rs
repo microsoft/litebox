@@ -8,7 +8,7 @@ use crate::msg_handler::{ParamOutputs, ShmInfo, TaRequestInfo, client_pta_params
 use crate::{Task, UserConstPtr, UserMutPtr, idk::IdksPta, syscalls::Cleanup};
 use alloc::vec;
 use alloc::vec::Vec;
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use litebox::platform::{DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _};
 use litebox::utils::TruncateExt;
 use litebox_common_optee::PAGE_SIZE;

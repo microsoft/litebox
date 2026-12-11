@@ -1442,7 +1442,7 @@ mod tests {
 
         let mut stack = crate::loader::ta_stack::allocate_stack(&task, None).unwrap();
         let layout = stack
-            .init(platform, &request.params, &request.shm_info)
+            .init(platform, &request.params, &request.shm_info, [0; 16])
             .unwrap();
         let ptr = crate::UserMutPtr::<Platform, UteeParams>::from_usize(layout.params_address);
         let mut params = ptr.read_at_offset(0).unwrap();

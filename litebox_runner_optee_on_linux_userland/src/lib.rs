@@ -3,6 +3,7 @@
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use litebox_broker_local_userland as broker;
 use litebox_common_optee::UteeEntryFunc;
 use litebox_platform_linux_userland::LinuxUserland as Platform;
 use litebox_shim_optee::msg_handler::TaRequestInfo;
@@ -25,6 +26,15 @@ pub struct CliArgs {
     /// Allow using unstable options
     #[arg(short = 'Z', long = "unstable")]
     pub unstable: bool,
+    /// Broker-supplied Unix socket for the local control channel.
+    #[arg(
+        long = "broker-control-channel",
+        value_name = "PATH",
+        hide = true,
+        requires = "unstable",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_control_channel: PathBuf,
     /// Apply syscall-rewriter to the ELF file before running it
     ///
     /// This is meant as a convenience feature; real deployments would likely prefer ahead-of-time
@@ -37,7 +47,9 @@ pub struct CliArgs {
     pub rewrite_syscalls: bool,
 }
 
-/// Test OP-TEE TAs with LiteBox on unmodified Linux
+/// Test OP-TEE TAs with LiteBox on unmodified Linux.
+///
+/// The userland broker launches this runner and supplies its control channel.
 ///
 /// # Panics
 ///
@@ -46,6 +58,7 @@ pub struct CliArgs {
 /// message could be thrown instead.
 pub fn run(cli_args: CliArgs) -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_timer(tracing_subscriber::fmt::time::uptime())
         .with_level(true)
         .with_env_filter(
@@ -81,13 +94,33 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
     });
 
     // TODO(jb): Clean up platform initialization once we have https://github.com/MSRSSP/litebox/issues/24
-    let platform = Platform::new(None);
+    let platform = Platform::new();
+    #[cfg(target_arch = "x86_64")]
+    platform.set_guest_tls_mode(litebox_platform_linux_userland::GuestTlsMode::Linux);
+
     // Leaked because the shim requires a `'static` session manager.
     let session_manager: &'static SessionManager<Platform> =
         Box::leak(Box::new(SessionManager::new()));
-    let shim_builder = litebox_shim_optee::OpteeShimBuilder::new(platform, session_manager);
-    let _litebox = shim_builder.litebox();
-    let shim = shim_builder.build();
+    let (connection, startup) = broker::connect(&cli_args.broker_control_channel)?;
+    if startup.is_some() {
+        return Err(anyhow::anyhow!("unsupported child OP-TEE process startup"));
+    }
+    let broker::BrokerConnection {
+        local,
+        notifications,
+        coordinator,
+        ..
+    } = connection;
+    let litebox = litebox::LiteBox::new_with_broker_local(platform, local);
+    coordinator.install_dispatch(litebox.broker_failure_dispatcher());
+    broker::start_notification_receiver(
+        notifications,
+        coordinator,
+        litebox.broker_notification_dispatcher(),
+    )?;
+    let shim =
+        litebox_shim_optee::OpteeShimBuilder::new_with_litebox(platform, session_manager, litebox)
+            .build();
 
     platform.initialize_boot_specific_kdf_support();
 

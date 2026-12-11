@@ -4,9 +4,10 @@
 //! Implementation of generic TEE related syscalls
 
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
+use litebox::platform::RawConstPointer;
 use litebox::platform::RawMutPointer;
-use litebox::platform::{RawConstPointer, page_mgmt::MemoryRegionPermissions};
 use litebox::utils::TruncateExt;
+use litebox_common_linux::vmem::VmFlags;
 use litebox_common_optee::{
     PAGE_SIZE, TeeIdentity, TeeMemoryAccessRights, TeeOrigin, TeePropSet, TeeResult, TeeTime,
     TeeTimeCategory, TeeUuid, UserTaPropType, UteeParams,
@@ -57,12 +58,19 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
         litebox_common_optee::TeeResult::TargetDead as usize
     }
 
-    /// A system call to print out a message.
-    #[expect(
-        clippy::unused_self,
-        reason = "self was used by the old platform-threaded logging API"
-    )]
+    /// A system call to print out a message: to the log file, as is (OP-TEE
+    /// traces end their lines, and `printf` may log fragments), waiting while
+    /// it has no room, else to the log (see
+    /// [`OpteeShimBuilder::with_log_file`](crate::OpteeShimBuilder::with_log_file)).
+    /// A message the file takes in part is not logged again.
     pub fn sys_log(&self, buf: &[u8]) -> Result<(), TeeResult> {
+        if let Some(file) = &self.global.log_file
+            && file
+                .write(buf, None, Some(&self.wait_state.context()))
+                .is_ok_and(|written| written != 0 || buf.is_empty())
+        {
+            return Ok(());
+        }
         let msg = core::str::from_utf8(buf).map_err(|_| TeeResult::BadFormat)?;
         litebox_util_log::info!(msg:% = msg; "sys_log");
         Ok(())
@@ -304,13 +312,13 @@ impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
             .as_usize()
             .checked_add(aligned_len.as_usize())
             .ok_or(TeeResult::AccessConflict)?;
-        if let Some(perms) = self.global.mm.get_memory_permissions(start, aligned_len) {
+        if let Some(vm_flags) = self.global.mm.get_memory_flags(start, aligned_len) {
             if (flags.contains(TeeMemoryAccessRights::TEE_MEMORY_ACCESS_READ)
-                && !perms.contains(MemoryRegionPermissions::READ))
+                && !vm_flags.contains(VmFlags::VM_READ))
                 || (flags.contains(TeeMemoryAccessRights::TEE_MEMORY_ACCESS_WRITE)
-                    && !perms.contains(MemoryRegionPermissions::WRITE))
+                    && !vm_flags.contains(VmFlags::VM_WRITE))
                 || (!flags.contains(TeeMemoryAccessRights::TEE_MEMORY_ACCESS_ANY_OWNER)
-                    && perms.contains(MemoryRegionPermissions::SHARED))
+                    && vm_flags.contains(VmFlags::VM_SHARED))
             {
                 // TODO: currently, we don't consider the following flags:
                 // - `TEE_MEMORY_ACCESS_NONSECURE`: should be non-secure (VTL0) mapping

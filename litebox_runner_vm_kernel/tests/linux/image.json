@@ -1,0 +1,15 @@
+[
+  { "argv": ["/hello"], "expect_stdout": "hello, world\n", "expect_stderr": "" },
+  { "argv": ["/hello-dyn"], "expect_stdout": "hello, world\n", "expect_stderr": "" },
+  {
+    "argv": ["/init"],
+    "expect_stdout": "parent 0\nleader 1\nprocess 1 adopted the orphan 1\nno children 1\n"
+  },
+  {
+    "argv": ["/terminal"],
+    "terminal": true,
+    "console_stdin": true,
+    "expect_stdout": "tty 1 pts 1 controlling 1\r\nsize 24x80\r\nready\r\nread: hello from the host\r\n",
+    "expect_stderr": ""
+  }
+]

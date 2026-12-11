@@ -6,11 +6,12 @@ Run [byte-unixbench](https://github.com/kdlucas/byte-unixbench) benchmarks nativ
 
 - The UnixBench source tree at `byte-unixbench-6.0.0/UnixBench/` (extracted from `v6.0.0.zip`).
 - `gcc`, `make`, `ldd`, `tar` on the host.
-- Pre-built LiteBox binaries (`litebox_runner_linux_userland` and `litebox_syscall_rewriter`).
+- Pre-built LiteBox binaries (`litebox-broker-userland`,
+  `litebox_runner_linux_userland`, and `litebox_packager`).
 
 Build LiteBox (from workspace root):
 ```bash
-cargo build --release -p litebox_runner_linux_userland -p litebox_syscall_rewriter
+cargo build --release -p litebox_broker_userland -p litebox_runner_linux_userland -p litebox_packager
 ```
 
 ## Quick Start
@@ -56,7 +57,7 @@ The following benchmarks match the official UnixBench `./Run` script invocations
 
 (\*) `fstime` uses its own `SIGALRM` handler, not `timeit.c`.
 
-(\*\*) Requires `fork`. Runs natively but is skipped under LiteBox (reports N/A) until fork support is added.
+(\*\*) Requires `fork`. Under LiteBox the script runs it with the broker's `--unstable --allow-process-duplication` flags, since the broker denies fork by default. `shell1` and `shell8` still fail under LiteBox because the packaged rootfs lacks `/bin/sh`, the benchmark scripts, and the tools they call.
 
 ### Notes on Alarm-based Benchmarks
 
@@ -129,8 +130,8 @@ This creates `dev_bench/unixbench/prepared/` containing:
 Build the Windows runner, then run benchmarks using the prepared artifacts:
 
 ```powershell
-# Build the Windows runner
-cargo build -p litebox_runner_linux_on_windows_userland --release
+# Build the Windows runner and broker
+cargo build -p litebox_runner_linux_on_windows_userland -p litebox_broker_userland --release
 
 # Run benchmarks
 python run_unixbench.py --mode litebox --windows --prepared-dir ./prepared --release
@@ -143,5 +144,4 @@ python run_unixbench.py --mode litebox --windows --prepared-dir ./prepared --run
 ```
 
 **Key differences from Linux mode:**
-- No `--rewrite-syscalls` needed — binaries are already pre-rewritten
 - No native baseline (Linux binaries can't run natively on Windows)

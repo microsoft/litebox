@@ -21,9 +21,5 @@ log = { version = "0.4", optional = true, default-features = false }
 tracing = { version = "0.1", optional = true, default-features = false }
 litebox_util_log_macros = { version = "0.1.0", path = "../litebox_util_log_macros" }
 
-[dev-dependencies]
-env_logger = { version = "0.11", features = ["unstable-kv"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
 [lints]
 workspace = true

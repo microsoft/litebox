@@ -12,21 +12,29 @@
 
 use core::cell::{Cell, UnsafeCell};
 use core::panic;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::time::Duration;
 use std::cell::RefCell;
 use std::os::raw::c_void;
 use std::os::windows::io::AsRawHandle as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use litebox::arch::x86_64::xstate::{XsaveArea, XsaveChunk, XsaveLayout, XsaveLegacyArea};
-use litebox::platform::ImmediatelyWokenUp;
-use litebox::platform::UnblockedOrTimedOut;
+use litebox::arch::x86_64::xstate::{
+    XFeatureMask, XSAVE_HEADER_OFFSET, XsaveArea, XsaveChunk, XsaveHeader, XsaveLayout,
+    XsaveLegacyArea,
+};
 use litebox::platform::page_mgmt::{
     AllocationError, FixedAddressBehavior, MemoryRegionPermissions,
 };
 use litebox::shim::{ContinueOperation, Exception};
 use litebox::utils::TruncateExt as _;
+use litebox_platform::sync::{
+    ImmediatelyWokenUp, RawMutex as RawMutexTrait, RawMutexProvider, UnblockedOrTimedOut,
+    WaitWakerProvider,
+};
+use litebox_platform::time::{
+    CpuTime, Instant as InstantTrait, SystemTime as SystemTimeTrait, TimeProvider,
+};
 
 use windows_sys::Win32::Foundation::{self as Win32_Foundation, FILETIME};
 use windows_sys::Win32::{
@@ -47,14 +55,32 @@ use zerocopy::{FromBytes, IntoBytes};
 
 extern crate alloc;
 
+pub mod process;
+mod teb;
+
+use teb::{
+    GUEST_TEB_SIZE, TEB_RUNTIME_TLS_OFFSET, get_tls_ptr, install_guest_teb, install_tls,
+    restore_host_teb, uninstall_tls,
+};
+
+const PF_RDWRFSGSBASE_AVAILABLE: u32 = 22;
+
+/// Determines how the guest accesses its thread-local storage.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestTlsMode {
+    /// A Linux guest uses FS as its TLS base.
+    Linux = 1,
+    /// A Windows guest uses native GS with exchanged host/guest TEB state.
+    Windows = 2,
+}
+
 const PAGE_SIZE: usize = 4096;
 
 mod page_mgmt;
 
-// Thread-local storage for FS base state
-thread_local! {
-    static THREAD_FS_BASE: Cell<usize> = const { Cell::new(0) };
-}
+const GUEST_TLS_MODE_UNCONFIGURED: u8 = 0;
+static GUEST_TLS_MODE: AtomicU8 = AtomicU8::new(GUEST_TLS_MODE_UNCONFIGURED);
 
 /// The userland Windows platform.
 ///
@@ -62,6 +88,7 @@ thread_local! {
 /// traits.
 pub struct WindowsUserland<const ALIGN: usize = PAGE_SIZE> {
     sys_info: std::sync::RwLock<Win32_SysInfo::SYSTEM_INFO>,
+    use_placeholders: bool,
 }
 
 impl<const ALIGN: usize> core::fmt::Debug for WindowsUserland<ALIGN> {
@@ -77,29 +104,60 @@ impl<const ALIGN: usize> core::fmt::Debug for WindowsUserland<ALIGN> {
 unsafe impl<const ALIGN: usize> Send for WindowsUserland<ALIGN> {}
 unsafe impl<const ALIGN: usize> Sync for WindowsUserland<ALIGN> {}
 
-/// Helper functions for managing per-thread FS base
 impl<const ALIGN: usize> WindowsUserland<ALIGN> {
-    /// Get the current thread's FS base state
-    fn get_thread_fs_base() -> usize {
-        THREAD_FS_BASE.get()
-    }
-
-    /// Set the current thread's FS base
-    fn set_thread_fs_base(new_base: usize) {
-        THREAD_FS_BASE.set(new_base);
-        Self::restore_thread_fs_base();
-    }
-
-    /// Restore the current thread's FS base from saved state
-    fn restore_thread_fs_base() {
-        unsafe {
-            litebox::arch::x86_64::wrfsbase(THREAD_FS_BASE.get());
+    /// Configures the process-wide guest TLS mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a different mode has already been configured.
+    pub fn set_guest_tls_mode(guest_tls_mode: GuestTlsMode) {
+        let guest_tls_mode = guest_tls_mode as u8;
+        if let Err(configured_mode) = GUEST_TLS_MODE.compare_exchange(
+            GUEST_TLS_MODE_UNCONFIGURED,
+            guest_tls_mode,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            assert_eq!(
+                configured_mode, guest_tls_mode,
+                "guest TLS mode is already configured",
+            );
         }
     }
 
-    /// Initialize FS base state for a new thread
-    fn init_thread_fs_base() {
-        Self::set_thread_fs_base(0);
+    fn set_guest_teb(teb: usize) {
+        // SAFETY: Called on a managed thread while host TEB state is installed.
+        let tls = unsafe { &*get_tls_ptr().expect("TLS not initialized") };
+        tls.guest_teb.set(teb);
+    }
+
+    fn set_thread_fs_base(fs_base: usize) {
+        if let Some(tls) = get_tls_ptr() {
+            unsafe {
+                (*tls).guest_fs_base.set(fs_base);
+            }
+        }
+        unsafe { litebox::arch::x86_64::wrfsbase(fs_base) };
+    }
+
+    fn get_thread_fs_base() -> usize {
+        get_tls_ptr().map_or_else(
+            || unsafe { litebox::arch::x86_64::rdfsbase() },
+            |tls| unsafe { &*tls }.guest_fs_base.get(),
+        )
+    }
+
+    fn restore_thread_fs_base(tls: &TlsState) {
+        unsafe { litebox::arch::x86_64::wrfsbase(tls.guest_fs_base.get()) };
+    }
+}
+
+fn guest_tls_mode() -> GuestTlsMode {
+    match GUEST_TLS_MODE.load(Ordering::Relaxed) {
+        mode if mode == GuestTlsMode::Linux as u8 => GuestTlsMode::Linux,
+        mode if mode == GuestTlsMode::Windows as u8 => GuestTlsMode::Windows,
+        GUEST_TLS_MODE_UNCONFIGURED => panic!("guest TLS mode is not configured"),
+        _ => unreachable!("invalid guest TLS mode"),
     }
 }
 
@@ -144,47 +202,72 @@ unsafe extern "system" fn vectored_exception_handler(
 unsafe extern "system" fn vectored_exception_handler_inner(
     exception_info: *mut EXCEPTION_POINTERS,
 ) -> i32 {
-    let Some(tls) = get_tls_ptr() else {
-        // TLS slot not initialized yet; cannot be in guest
-        return EXCEPTION_CONTINUE_SEARCH;
-    };
-    let tls = unsafe { &*tls };
+    // SAFETY: The owning thread keeps an installed `TlsState` alive until it clears the slot.
+    let tls = get_tls_ptr().map(|tls| unsafe { &*tls });
     let (info, exception_record, context);
     unsafe {
         info = *exception_info;
         exception_record = &*info.ExceptionRecord;
         context = &mut *info.ContextRecord;
     }
+    let is_access_violation =
+        exception_record.ExceptionCode == Win32_Foundation::EXCEPTION_ACCESS_VIOLATION;
+    let retry_after_shared_view_split = || {
+        is_access_violation
+            && page_mgmt::retry_after_shared_view_split(
+                exception_record.ExceptionInformation[1],
+                exception_record.ExceptionInformation[0],
+            )
+    };
 
-    if !tls.is_in_guest.get() {
+    // A thread without TLS is outside the guest too: LiteBox can access guest memory before
+    // a thread installs TLS or after it uninstalls it, as when the shim is dropped.
+    let Some(tls) = tls.filter(|tls| tls.is_in_guest.get()) else {
+        if retry_after_shared_view_split() {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // This might be a faulting guest memory access in LiteBox code. Try to
         // recover.
-        if exception_record.ExceptionCode == Win32_Foundation::EXCEPTION_ACCESS_VIOLATION
+        if is_access_violation
             && let Some(recover) =
                 litebox::mm::exception_table::search_exception_tables(context.Rip.trunc())
         {
             // Found a matching exception table entry.
             context.Rip = recover as u64;
             return EXCEPTION_CONTINUE_EXECUTION;
-        } else {
-            // Not one of our exceptions; let other handlers process it.
-            return EXCEPTION_CONTINUE_SEARCH;
         }
+        // Not one of our exceptions; let other handlers process it.
+        return EXCEPTION_CONTINUE_SEARCH;
+    };
+
+    // `ThreadHandle::interrupt` suspended this thread while the kernel was still dispatching a
+    // guest exception, saved the guest context, and redirected the thread to
+    // `interrupt_callback`; the kernel then dispatched the exception with that redirected
+    // context. The saved guest context is already correct, so resume at the callback without
+    // overwriting it. The faulting guest instruction runs again after the interrupt.
+    if context.Rip == interrupt_callback as *const () as usize as u64 {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
+
+    // Leave the guest before calling anything outside ntdll and this module, so that
+    // `ThreadHandle::interrupt` does not mistake host code for guest code.
     tls.is_in_guest.set(false);
 
     let regs = unsafe { &mut *tls.guest_context_top.get().wrapping_sub(1) };
     save_guest_context(tls, regs, context);
 
-    // If it looks like fs base was cleared, then go through the interrupt path
-    // instead of the exception path to restore the fs base and try again.
+    // If the fault hit a shared view that a concurrent split briefly unmapped, or if it looks
+    // like fs base was cleared, then go through the interrupt path instead of the exception
+    // path to retry the faulting instruction (restoring fs base on the way).
     //
-    // This is done instead of just fixing up fsbase and returning here to avoid
-    // missing a real interrupt that arrives while resuming the guest. Go through
-    // the interrupt path to ensure that any pending interrupts are also handled.
-    if exception_record.ExceptionCode == Win32_Foundation::EXCEPTION_ACCESS_VIOLATION
-        && unsafe { litebox::arch::x86_64::rdfsbase() } == 0
-        && WindowsUserland::<PAGE_SIZE>::get_thread_fs_base() != 0
+    // This is done instead of just returning to the guest here to avoid missing a real
+    // interrupt that arrives while resuming the guest. Go through the interrupt path to ensure
+    // that any pending interrupts are also handled.
+    if retry_after_shared_view_split()
+        || (is_access_violation
+            && guest_tls_mode() == GuestTlsMode::Linux
+            && unsafe { litebox::arch::x86_64::rdfsbase() } == 0
+            && tls.guest_fs_base.get() != 0)
     {
         set_context_to_interrupt_callback(context);
     } else {
@@ -283,8 +366,29 @@ impl<const ALIGN: usize> WindowsUserland<ALIGN> {
     ///
     /// # Panics
     ///
-    /// Panics if the TLS slot cannot be created.
+    /// Panics if Windows has not enabled user-mode FSGSBASE instructions.
     pub fn new() -> &'static Self {
+        Self::new_with_placeholders(true)
+    }
+
+    /// Create a platform with an immutable placeholder reservation policy.
+    ///
+    /// Enable placeholders to support shared pages. Disabling them reduces ordinary reservation
+    /// and committed allocation to one native allocation call and makes shared pages
+    /// unsupported. Mergeable reservations always use placeholders.
+    /// [`Self::new`] enables placeholders by default.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Windows has not enabled user-mode FSGSBASE instructions.
+    pub fn new_with_placeholders(use_placeholders: bool) -> &'static Self {
+        assert!(
+            // SAFETY: `IsProcessorFeaturePresent` accepts any feature identifier and has no
+            // pointer or lifetime requirements.
+            unsafe { Win32_Threading::IsProcessorFeaturePresent(PF_RDWRFSGSBASE_AVAILABLE) != 0 },
+            "Windows has not enabled user-mode FSGSBASE instructions",
+        );
+
         let mut sys_info = Win32_SysInfo::SYSTEM_INFO::default();
         Self::get_system_information(&mut sys_info);
 
@@ -307,10 +411,8 @@ impl<const ALIGN: usize> WindowsUserland<ALIGN> {
 
         let platform = Self {
             sys_info: std::sync::RwLock::new(sys_info),
+            use_placeholders,
         };
-
-        // Initialize it's own fs-base (for the main thread)
-        Self::init_thread_fs_base();
 
         // Windows sets FS_BASE to 0 regularly upon scheduling; we register an exception handler
         // to set FS_BASE back to a "stored" value whenever we notice that it has become 0.
@@ -335,20 +437,6 @@ impl<const ALIGN: usize> WindowsUserland<ALIGN> {
             Win32_SysInfo::GetSystemInfo(sys_info);
         }
     }
-
-    pub fn init_task(&self) -> litebox_common_linux::TaskParams {
-        // TODO: Currently we are using a static thread ID and credentials (faked).
-        // This is a placeholder for future implementation to use passthrough.
-        litebox_common_linux::TaskParams {
-            pid: 1000,
-            // TODO: placeholder for actual PPID
-            ppid: 0,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-        }
-    }
 }
 
 impl litebox::platform::Provider for WindowsUserland {}
@@ -369,31 +457,6 @@ impl<const ALIGN: usize> litebox::platform::SignalProvider for WindowsUserland<A
     }
 }
 
-/// Ensures the module-wide TLS slot index ([`TLS_INDEX`]) has been allocated.
-///
-/// This must be called before any code that reads `TLS_INDEX`. Both
-/// [`run_thread`] (guest threads) and [`run_test_thread`](WindowsUserland::run_test_thread)
-/// (test threads) go through here.
-fn ensure_tls_index() {
-    // Allocate a TLS slot for this module if not already done. This is used as
-    // a place to store data across calls to the guest, since all the registers
-    // are used by the guest and will be clobbered.
-    //
-    // We use this instead of native TLS because accesses are easier from
-    // assembly. In particular, finding the module's TLS base requires extra
-    // registers and/or clobbering flags, whereas we can get the value of a
-    // TLS slot with only one register and no changes to flags.
-    static REGISTER_KEY: std::sync::Once = const { std::sync::Once::new() };
-    REGISTER_KEY.call_once(|| {
-        let index = unsafe { windows_sys::Win32::System::Threading::TlsAlloc() };
-        assert!(
-            index < 64,
-            "no non-extended TLS slots available: {index:#x}"
-        );
-        TLS_INDEX.store(index, Ordering::Relaxed);
-    });
-}
-
 /// Runs a guest thread using the provided shim and the given initial context.
 ///
 /// This will run until the thread terminates.
@@ -404,15 +467,54 @@ pub unsafe fn run_thread(
     shim: impl litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
     ctx: &mut litebox_common_linux::PtRegs,
 ) {
-    ensure_tls_index();
     run_thread_inner(&shim, ctx);
+}
+
+/// Clears inherited managed-thread registration in the fork child.
+///
+/// # Panics
+///
+/// Panics if copied platform thread-state locks are poisoned.
+///
+/// # Safety
+///
+/// The caller must be the sole thread in a newly cloned process and must never return through the
+/// copied guest-thread stack after calling this function.
+pub unsafe fn reset_current_thread_after_process_clone() {
+    // The clone inherits no handles, so copied `OwnedHandle`s name handles this process does not
+    // own. Leak them rather than close whatever their values may refer to here.
+    let current = CURRENT_THREAD_HANDLE.take();
+    core::mem::forget(core::mem::take(
+        &mut *ACTIVE_THREADS
+            .lock()
+            .expect("active thread registry mutex poisoned"),
+    ));
+    if let Some(current) = current
+        && let Some(inner) = current
+            .0
+            .lock()
+            .expect("thread handle mutex poisoned")
+            .take()
+    {
+        core::mem::forget(inner.handle);
+    }
+    uninstall_tls();
 }
 
 fn run_thread_inner(
     shim: &dyn litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
     ctx: &mut litebox_common_linux::PtRegs,
 ) {
-    let tls_state = TlsState::new();
+    run_thread_inner_with_xstate(shim, ctx, XsaveArea::initial(XsaveLayout::get()));
+}
+
+fn run_thread_inner_with_xstate(
+    shim: &dyn litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
+    ctx: &mut litebox_common_linux::PtRegs,
+    guest_xsave_area: XsaveArea,
+) {
+    process::record_first_guest_entry_depth();
+    let tls_state = TlsState::with_guest_xsave_area(guest_xsave_area);
     tls_state
         .guest_context_top
         .set(std::ptr::from_mut(ctx).wrapping_add(1));
@@ -438,7 +540,8 @@ static HOST_MXCSR: u32 = core::arch::x86_64::_MM_MASK_MASK;
 fn debug_assert_host_fx_control_state() {
     #[cfg(debug_assertions)]
     {
-        const HOST_MXCSR_CONTROL_MASK: u32 = 0xffc0;
+        use litebox::arch::x86_64::xstate::Mxcsr;
+        const HOST_MXCSR_CONTROL_MASK: u32 = Mxcsr::all().difference(Mxcsr::EXCEPTION_FLAGS).bits();
         let mut x87_control_word = 0_u16;
         let mut mxcsr = 0_u32;
         unsafe {
@@ -468,7 +571,7 @@ fn restore_xsave_to_context(
         CONTEXT_XSTATE_AMD64, LocateXStateFeature, SetXStateFeaturesMask, XSAVE_FORMAT,
     };
 
-    let legacy_state = xsave.materialized_legacy_area();
+    let legacy_state = xsave.sanitized_legacy_area();
     context.MxCsr = legacy_state.mxcsr;
     // SAFETY: XSAVE_FORMAT is Windows' representation of the architectural
     // legacy area, and its size is checked above.
@@ -502,6 +605,55 @@ fn restore_xsave_to_context(
     // SAFETY: The context owns initialized XSTATE storage for the enabled features.
     let ok = unsafe { SetXStateFeaturesMask(context, xstate_bv & layout.mask) };
     assert_ne!(ok, 0, "SetXStateFeaturesMask failed");
+}
+
+/// Converts the FP state in a Windows context to a standard-layout XSAVE area,
+/// the inverse of [`restore_xsave_to_context`].
+fn xsave_from_context(
+    context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+) -> XsaveArea {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT_XSTATE_AMD64, GetXStateFeaturesMask, LocateXStateFeature,
+    };
+
+    let layout = XsaveLayout::get();
+    let mut bytes = vec![0_u8; layout.size];
+    // SAFETY: FltSave is Windows' representation of the architectural legacy
+    // area, whose size is checked above, and `bytes` holds at least that much.
+    unsafe {
+        core::ptr::from_ref(&context.Anonymous.FltSave)
+            .cast::<u8>()
+            .copy_to_nonoverlapping(bytes.as_mut_ptr(), size_of::<XsaveLegacyArea>());
+    }
+    // Windows contexts always hold materialized x87 and SSE state.
+    let mut xstate_bv = XFeatureMask::LEGACY.bits();
+    if context.ContextFlags & CONTEXT_XSTATE_AMD64 == CONTEXT_XSTATE_AMD64 {
+        let mut features = 0;
+        // SAFETY: The context has initialized XSTATE storage, checked above.
+        let ok = unsafe { GetXStateFeaturesMask(context, &raw mut features) };
+        assert_ne!(ok, 0, "GetXStateFeaturesMask failed");
+        for component in &layout.components {
+            if features & (1 << component.id) == 0 {
+                continue;
+            }
+            let mut length = 0;
+            // SAFETY: The context has initialized XSTATE storage, checked above.
+            let source =
+                unsafe { LocateXStateFeature(context, component.id, &raw mut length).cast::<u8>() };
+            assert!(!source.is_null());
+            assert_eq!(length as usize, component.size);
+            bytes[component.offset..component.offset + component.size]
+                // SAFETY: Windows reports `length` valid bytes at `source`.
+                .copy_from_slice(unsafe { core::slice::from_raw_parts(source, component.size) });
+            xstate_bv |= 1 << component.id;
+        }
+    }
+    let header = XsaveHeader {
+        xstate_bv,
+        ..Default::default()
+    };
+    bytes[XSAVE_HEADER_OFFSET..][..size_of::<XsaveHeader>()].copy_from_slice(header.as_bytes());
+    XsaveArea::from_bytes(&bytes, layout).expect("Windows captured restorable XSAVE state")
 }
 
 /// Represents an extended CPU context, including the XSAVE area.
@@ -588,8 +740,6 @@ enum GuestXstateFormat {
     Windows,
 }
 
-static TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
-
 struct TlsState {
     host_sp: Cell<*mut u128>,
     host_bp: Cell<*mut u128>,
@@ -604,17 +754,24 @@ struct TlsState {
     guest_xsave_area: UnsafeCell<XsaveArea>,
     guest_xsave_mask: u64,
     guest_xstate_format: Cell<GuestXstateFormat>,
+    guest_fs_base: Cell<usize>,
+    guest_teb: Cell<usize>,
+    host_teb: Cell<*mut u8>,
+    host_teb_shadow: Box<UnsafeCell<[usize; GUEST_TEB_SIZE / size_of::<usize>()]>>,
     /// Bitmask of pending host-originated signals for this thread.
     pending_host_signals: AtomicU32,
     /// Pointer to the `Waker` currently being waited on, or null if not
     /// waiting.
-    waiting_waker: std::sync::atomic::AtomicPtr<litebox::event::wait::Waker<WindowsUserland>>,
+    waiting_waker: std::sync::atomic::AtomicPtr<core::task::Waker>,
 }
 
 impl TlsState {
     /// Creates a new `TlsState` with all fields zeroed / defaulted.
     fn new() -> Self {
-        let mut guest_xsave_area = XsaveArea::initial(XsaveLayout::get());
+        Self::with_guest_xsave_area(XsaveArea::initial(XsaveLayout::get()))
+    }
+
+    fn with_guest_xsave_area(mut guest_xsave_area: XsaveArea) -> Self {
         let guest_xsave_ptr = guest_xsave_area.as_mut_ptr();
         Self {
             host_sp: Cell::new(core::ptr::null_mut()),
@@ -629,44 +786,14 @@ impl TlsState {
             guest_xsave_area: UnsafeCell::new(guest_xsave_area),
             guest_xsave_mask: XsaveLayout::get().mask,
             guest_xstate_format: Cell::new(GuestXstateFormat::Native),
+            guest_fs_base: Cell::new(0),
+            guest_teb: Cell::new(0),
+            host_teb: Cell::new(core::ptr::null_mut()),
+            host_teb_shadow: Box::new(UnsafeCell::new([0; GUEST_TEB_SIZE / size_of::<usize>()])),
             pending_host_signals: AtomicU32::new(0),
             waiting_waker: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }
     }
-}
-
-/// Stores `tls` in the current thread's Windows TLS slot.
-///
-/// # Safety
-///
-/// The caller must ensure `tls` remains valid for the duration of its use.
-unsafe fn install_tls(tls: &TlsState) {
-    let tls_index = TLS_INDEX.load(Ordering::Relaxed);
-    unsafe {
-        windows_sys::Win32::System::Threading::TlsSetValue(
-            tls_index,
-            core::ptr::from_ref(tls).cast(),
-        );
-    }
-}
-
-/// Clears the current thread's Windows TLS slot.
-fn uninstall_tls() {
-    let tls_index = TLS_INDEX.load(Ordering::Relaxed);
-    unsafe { windows_sys::Win32::System::Threading::TlsSetValue(tls_index, core::ptr::null()) };
-}
-
-fn get_tls_ptr() -> Option<*const TlsState> {
-    let tls_index = TLS_INDEX.load(Ordering::Relaxed);
-    if tls_index == u32::MAX {
-        return None;
-    }
-    let ptr =
-        unsafe { windows_sys::Win32::System::Threading::TlsGetValue(tls_index).cast::<TlsState>() };
-    if ptr.is_null() {
-        return None;
-    }
-    Some(ptr)
 }
 
 /// Runs the guest thread until it terminates.
@@ -728,9 +855,6 @@ unsafe extern "C-unwind" fn run_thread_arch(thread_ctx: &mut ThreadContext, tls_
     .seh_savexmm xmm15, 9*16
     .seh_endprologue
 
-    // Offset into the TEB (gs segment) where TLS slots are stored.
-    .equ TEB_TLS_SLOTS_OFFSET, 5248
-
     push    rcx // Alignment
     push    rcx // Save thread_ctx
 
@@ -750,8 +874,7 @@ unsafe extern "C-unwind" fn run_thread_arch(thread_ctx: &mut ThreadContext, tls_
     .globl  syscall_callback
 syscall_callback:
     // Get the TLS state from the TLS slot and clear the in-guest flag.
-    mov     r11d, DWORD PTR [rip + {TLS_INDEX}]
-    mov     r11, QWORD PTR gs:[r11 * 8 + TEB_TLS_SLOTS_OFFSET]
+    mov     r11, QWORD PTR gs:[{TEB_RUNTIME_TLS_OFFSET}]
     mov     BYTE PTR [r11 + {IS_IN_GUEST}], 0
     // Set rsp to the top of the guest context.
     mov     QWORD PTR [r11 + {SCRATCH}], rsp
@@ -793,6 +916,13 @@ syscall_callback:
     /// Reestablish the stack and frame pointers.
     mov     rsp, [r11 + {HOST_SP}]
     mov     rbp, [r11 + {HOST_BP}]
+    cmp     BYTE PTR [rip + {GUEST_TLS_MODE}], {WINDOWS_TLS_MODE}
+    jne     2f
+    mov     rcx, r11
+    sub     rsp, 32
+    call    {restore_host_teb}
+    add     rsp, 32
+2:
 
     // Handle the syscall. This will jump back to the guest but
     // will return if the thread is exiting.
@@ -807,17 +937,37 @@ exception_callback:
     // Handle the exception. The stack and frame pointers are already restored,
     // and the guest context is up to date. rcx contains a pointer to the
     // guest pt_regs, and rdx contains a pointer to the exception record.
+    mov  r11, QWORD PTR gs:[{TEB_RUNTIME_TLS_OFFSET}]
+    cmp  BYTE PTR [rip + {GUEST_TLS_MODE}], {WINDOWS_TLS_MODE}
+    jne  2f
+    sub  rsp, 48
+    mov  [rsp + 32], rcx
+    mov  [rsp + 40], rdx
+    mov  rcx, r11
+    call {restore_host_teb}
+    mov  rcx, [rsp + 32]
+    mov  rdx, [rsp + 40]
+    add  rsp, 48
+2:
     call {exception_handler}
     jmp .Ldone
 
+    .globl  interrupt_callback
 interrupt_callback:
-    mov     r11d, DWORD PTR [rip + {TLS_INDEX}]
-    mov     r11, QWORD PTR gs:[r11 * 8 + TEB_TLS_SLOTS_OFFSET]
+    mov  r11, QWORD PTR gs:[{TEB_RUNTIME_TLS_OFFSET}]
+    mov  BYTE PTR [r11 + {IS_IN_GUEST}], 0
     mov     rsp, [r11 + {HOST_SP}]
     mov     rbp, [r11 + {HOST_BP}]
 ",
     restore_host_fp_controls!(),
 "
+    cmp  BYTE PTR [rip + {GUEST_TLS_MODE}], {WINDOWS_TLS_MODE}
+    jne  2f
+    mov  rcx, r11
+    sub  rsp, 32
+    call {restore_host_teb}
+    add  rsp, 32
+2:
     mov  rcx, QWORD PTR [rsp] // thread_ctx
     call {interrupt_handler}
     jmp .Ldone
@@ -851,9 +1001,12 @@ interrupt_callback:
     syscall_handler = sym syscall_handler,
     exception_handler = sym exception_handler,
     interrupt_handler = sym interrupt_handler,
-    TLS_INDEX = sym TLS_INDEX,
+    TEB_RUNTIME_TLS_OFFSET = const TEB_RUNTIME_TLS_OFFSET,
     HOST_SP = const core::mem::offset_of!(TlsState, host_sp),
     HOST_BP = const core::mem::offset_of!(TlsState, host_bp),
+    GUEST_TLS_MODE = sym GUEST_TLS_MODE,
+    WINDOWS_TLS_MODE = const GuestTlsMode::Windows as u8,
+    restore_host_teb = sym restore_host_teb,
     GUEST_CONTEXT_TOP = const core::mem::offset_of!(TlsState, guest_context_top),
     SCRATCH = const core::mem::offset_of!(TlsState, scratch),
     IS_IN_GUEST = const core::mem::offset_of!(TlsState, is_in_guest),
@@ -886,6 +1039,17 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
         // `switch_to_guest_end` and will set the `interrupt` and jump to
         // `interrupt_callback`.
         core::arch::naked_asm!(
+            "cmp BYTE PTR [rip + {GUEST_TLS_MODE}], {WINDOWS_TLS_MODE}",
+            "jne 3f",
+            "sub rsp, 56",
+            "mov [rsp + 32], rcx",
+            "mov [rsp + 40], rdx",
+            "mov rcx, rdx",
+            "call {install_guest_teb}",
+            "mov rcx, [rsp + 32]",
+            "mov rdx, [rsp + 40]",
+            "add rsp, 56",
+            "3:",
             "switch_to_guest_start:",
             "mov BYTE PTR [rdx + {IS_IN_GUEST}], 1",
             "cmp BYTE PTR [rdx + {INTERRUPT}], 0",
@@ -924,6 +1088,9 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
             INTERRUPT = const core::mem::offset_of!(TlsState, interrupt),
             GUEST_XSAVE_PTR = const core::mem::offset_of!(TlsState, guest_xsave_ptr),
             XSAVE_MASK = const core::mem::offset_of!(TlsState, guest_xsave_mask),
+            GUEST_TLS_MODE = sym GUEST_TLS_MODE,
+            WINDOWS_TLS_MODE = const GuestTlsMode::Windows as u8,
+            install_guest_teb = sym install_guest_teb,
             interrupt_callback = sym interrupt_callback,
         );
     }
@@ -975,6 +1142,12 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
         // Ensure the context is written before we set `is_in_guest` so that
         // `ThreadHandle::interrupt` can see a consistent state.
         std::sync::atomic::compiler_fence(Ordering::Release);
+        let windows_guest = guest_tls_mode() == GuestTlsMode::Windows;
+        // SAFETY: This thread owns both TEB states. Only the transition assembly
+        // and the native NtContinue stub run before control reaches the guest.
+        if windows_guest {
+            unsafe { install_guest_teb(tls) };
+        }
         unsafe {
             core::arch::asm!(
                 "mov BYTE PTR [{tls} + {IS_IN_GUEST}], 1",
@@ -990,6 +1163,10 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
         }
         unsafe {
             let status = NtContinue(win_ctx, 0);
+            tls.is_in_guest.set(false);
+            if windows_guest {
+                restore_host_teb(tls);
+            }
             panic!(
                 "NtContinue failed: {}",
                 std::io::Error::from_raw_os_error(
@@ -1002,9 +1179,18 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
 
     let tls = unsafe { &*get_tls_ptr().expect("TLS not initialized") };
     assert!(!tls.is_in_guest.get());
-
-    // Restore fsbase for the guest.
-    WindowsUserland::<PAGE_SIZE>::restore_thread_fs_base();
+    // Resuming the guest at `interrupt_callback` would re-enter the interrupt path forever
+    // instead of running the guest.
+    assert_ne!(
+        ctx.rip, interrupt_callback as *const () as usize,
+        "guest RIP is interrupt_callback"
+    );
+    match guest_tls_mode() {
+        GuestTlsMode::Linux => WindowsUserland::<PAGE_SIZE>::restore_thread_fs_base(tls),
+        GuestTlsMode::Windows => {
+            debug_assert_ne!(tls.guest_teb.get(), 0, "guest TEB is not configured");
+        }
+    }
 
     // The fast path for switching to the guest relies on rcx == rip. This is
     // the common case, because the syscall instruction sets rcx to rip at entry
@@ -1025,14 +1211,49 @@ fn thread_start(
         dyn litebox::shim::InitThread<ExecutionContext = litebox_common_linux::PtRegs>,
     >,
     mut ctx: litebox_common_linux::PtRegs,
+    guest_xsave_area: XsaveArea,
 ) {
     // Allow caller to run some code before we return to the new thread.
     let shim = init_thread.init();
 
-    run_thread_inner(shim.as_ref(), &mut ctx);
+    run_thread_inner_with_xstate(shim.as_ref(), &mut ctx, guest_xsave_area);
+}
+
+impl<const ALIGN: usize> litebox::platform::GuestVectorStateProvider for WindowsUserland<ALIGN> {
+    type GuestVectorState = XsaveArea;
+
+    fn get_guest_vector_state(&self) -> Self::GuestVectorState {
+        let tls = get_tls_ptr().expect("current thread is not managed by LiteBox");
+        // SAFETY: managed threads own their TLS until `run_thread_arch` returns,
+        // and guest state is accessed only while execution is on the host.
+        let tls = unsafe { &*tls };
+        match tls.guest_xstate_format.get() {
+            // SAFETY: the guest XSAVE area has no overlapping access while on the host.
+            GuestXstateFormat::Native => unsafe { (&*tls.guest_xsave_area.get()).clone() },
+            // Exceptions and interrupts capture the live state in `continue_context`.
+            // SAFETY: no other code accesses `continue_context` while on the host.
+            GuestXstateFormat::Windows => {
+                xsave_from_context(unsafe { &*(*tls.continue_context.get()).as_ptr() })
+            }
+        }
+    }
+
+    fn set_guest_vector_state(&self, state: &Self::GuestVectorState) {
+        let tls = get_tls_ptr().expect("current thread is not managed by LiteBox");
+        // SAFETY: managed threads own their TLS until `run_thread_arch` returns,
+        // and guest state is accessed only while execution is on the host.
+        let tls = unsafe { &*tls };
+        // SAFETY: the guest XSAVE area has no overlapping access while on the host.
+        unsafe { *tls.guest_xsave_area.get() = state.clone() };
+        // Replacing `XsaveArea` changes its backing allocation.
+        let pointer = unsafe { (&mut *tls.guest_xsave_area.get()).as_mut_ptr() };
+        tls.guest_xsave_ptr.set(pointer);
+        tls.guest_xstate_format.set(GuestXstateFormat::Native);
+    }
 }
 
 impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<ALIGN> {
+    // TODO: Implement wait_for_thread_teardown and synchronize the runner's initial-thread teardown.
     type ExecutionContext = litebox_common_linux::PtRegs;
     type ThreadSpawnError = std::io::Error;
     type ThreadHandle = ThreadHandle;
@@ -1045,9 +1266,10 @@ impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<A
         >,
     ) -> Result<(), Self::ThreadSpawnError> {
         let ctx = ctx.clone();
-        // TODO: Inherit the calling guest's saved extended CPU state.
-        // TODO: do we need to wait for the handle in the main thread?
-        let _handle = std::thread::Builder::new().spawn(move || thread_start(init_thread, ctx))?;
+        let guest_xsave_area =
+            litebox::platform::GuestVectorStateProvider::get_guest_vector_state(self);
+        let _handle = std::thread::Builder::new()
+            .spawn(move || thread_start(init_thread, ctx, guest_xsave_area))?;
 
         Ok(())
     }
@@ -1066,10 +1288,16 @@ impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<A
         });
     }
 
+    /// Moves `ctx` back over the rewriter trampoline's `JMP [RIP + disp32]` into
+    /// `syscall_callback`, through which every guest syscall reaches the shim.
+    fn rewind_syscall(&self, ctx: &mut litebox_common_linux::PtRegs) {
+        ctx.rip = ctx
+            .rip
+            .wrapping_sub(litebox_trampoline::SYSCALL_ENTRY_INSTRUCTION_LEN);
+    }
+
     #[cfg(debug_assertions)]
     fn run_test_thread<R>(f: impl FnOnce() -> R) -> R {
-        // Ensure the module-wide TLS slot is allocated.
-        ensure_tls_index();
         let tls = TlsState::new();
         ThreadHandle::run_with_handle(&tls, f)
     }
@@ -1302,7 +1530,7 @@ impl ThreadHandle {
                     // mutex before freeing the old pointer, and we hold that
                     // mutex now.
                     let waker = unsafe { &*waker };
-                    waker.wake();
+                    waker.wake_by_ref();
                 }
             }
         }
@@ -1502,13 +1730,12 @@ fn is_in_ntdll_or_this(ip: usize) -> bool {
     bounds.iter().any(|b| b.contains(&ip))
 }
 
-impl litebox::platform::RawMutexProvider for WindowsUserland {
+impl RawMutexProvider for WindowsUserland {
     type RawMutex = RawMutex;
+}
 
-    fn update_waker(&self, waker: Option<litebox::event::wait::Waker<Self>>)
-    where
-        Self: litebox::sync::RawSyncPrimitivesProvider,
-    {
+impl WaitWakerProvider for WindowsUserland {
+    fn update_waker(&self, waker: Option<core::task::Waker>) {
         if let Some(tls) = get_tls_ptr().map(|p| unsafe { &*p }) {
             let waker_ptr = waker.map_or(std::ptr::null_mut(), |w| Box::into_raw(Box::new(w)));
             let old = tls.waiting_waker.swap(waker_ptr, Ordering::AcqRel);
@@ -1580,7 +1807,7 @@ impl RawMutex {
     }
 }
 
-impl litebox::platform::RawMutex for RawMutex {
+impl RawMutexTrait for RawMutex {
     const INIT: Self = Self::new();
 
     fn underlying_atomic(&self) -> &AtomicU32 {
@@ -1627,26 +1854,7 @@ impl litebox::platform::RawMutex for RawMutex {
     }
 }
 
-impl<const ALIGN: usize> litebox::platform::IPInterfaceProvider for WindowsUserland<ALIGN> {
-    fn send_ip_packet(&self, packet: &[u8]) -> Result<(), litebox::platform::SendError> {
-        unimplemented!(
-            "send_ip_packet is not implemented for Windows yet. packet length: {}",
-            packet.len()
-        );
-    }
-
-    fn receive_ip_packet(
-        &self,
-        packet: &mut [u8],
-    ) -> Result<usize, litebox::platform::ReceiveError> {
-        unimplemented!(
-            "receive_ip_packet is not implemented for Windows yet. packet length: {}",
-            packet.len()
-        );
-    }
-}
-
-impl<const ALIGN: usize> litebox::platform::TimeProvider for WindowsUserland<ALIGN> {
+impl<const ALIGN: usize> TimeProvider for WindowsUserland<ALIGN> {
     type Instant = Instant;
     type SystemTime = SystemTime;
 
@@ -1671,13 +1879,59 @@ impl<const ALIGN: usize> litebox::platform::TimeProvider for WindowsUserland<ALI
         let filetime = (u64::from(high) << 32) | u64::from(low);
         SystemTime { filetime }
     }
+
+    fn thread_cpu_time(&self) -> Option<CpuTime> {
+        let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: The current-thread pseudo handle has query access and every output is
+        // writable.
+        let result = unsafe {
+            Win32_Threading::GetThreadTimes(
+                Win32_Threading::GetCurrentThread(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        (result != 0).then(|| filetimes_cpu_time(kernel, user))
+    }
+
+    fn process_cpu_time(&self) -> Option<CpuTime> {
+        let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: The current-process pseudo handle has query access and every output is
+        // writable.
+        let result = unsafe {
+            Win32_Threading::GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        (result != 0).then(|| filetimes_cpu_time(kernel, user))
+    }
+}
+
+/// Converts kernel and user `FILETIME` intervals, counted in 100ns units, to a CPU time.
+fn filetimes_cpu_time(kernel: FILETIME, user: FILETIME) -> CpuTime {
+    const UNITS_PER_SECOND: u64 = 10_000_000;
+    let duration = |time: FILETIME| {
+        let units = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        Duration::from_secs(units / UNITS_PER_SECOND)
+            + Duration::from_nanos(units % UNITS_PER_SECOND * 100)
+    };
+    CpuTime {
+        user: duration(user),
+        system: duration(kernel),
+    }
 }
 
 /// 100ns units returned by `QueryUnbiasedInterruptTimePrecise`.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(u64);
 
-impl litebox::platform::Instant for Instant {
+impl InstantTrait for Instant {
     fn checked_duration_since(&self, earlier: &Self) -> Option<core::time::Duration> {
         let diff = self.0.checked_sub(earlier.0)?;
         // Convert from 100ns intervals to nanoseconds. This won't overflow in
@@ -1690,6 +1944,11 @@ impl litebox::platform::Instant for Instant {
         let new = self.0.checked_add(duration_100ns)?;
         Some(Instant(new))
     }
+
+    fn saturating_add(&self, duration: core::time::Duration) -> Self {
+        let duration_100ns = u64::try_from(duration.as_nanos() / 100).unwrap_or(u64::MAX);
+        Instant(self.0.saturating_add(duration_100ns))
+    }
 }
 
 pub struct SystemTime {
@@ -1697,7 +1956,7 @@ pub struct SystemTime {
     filetime: u64,
 }
 
-impl litebox::platform::SystemTime for SystemTime {
+impl SystemTimeTrait for SystemTime {
     // Windows epoch: Jan 1, 1601
     // Unix epoch: Jan 1, 1970
     // Difference: 11644473600 seconds
@@ -1733,8 +1992,17 @@ impl<const ALIGN: usize> litebox::platform::ArchSpecificProvider for WindowsUser
         match reg {
             litebox::platform::ArchSpecificRegister::FsBase => {
                 if litebox::arch::x86_64::is_valid_user_fs_base(val) {
-                    // Use WindowsUserland's per-thread FS base management system
                     Self::set_thread_fs_base(val);
+                    Ok(())
+                } else {
+                    Err(litebox::platform::ArchSpecificError::RegisterUnpermittedValue)
+                }
+            }
+            litebox::platform::ArchSpecificRegister::GsBase
+                if guest_tls_mode() == GuestTlsMode::Windows =>
+            {
+                if val != 0 && litebox::arch::x86_64::is_valid_user_fs_base(val) {
+                    Self::set_guest_teb(val);
                     Ok(())
                 } else {
                     Err(litebox::platform::ArchSpecificError::RegisterUnpermittedValue)
@@ -1756,6 +2024,13 @@ impl<const ALIGN: usize> litebox::platform::ArchSpecificProvider for WindowsUser
     ) -> Result<usize, litebox::platform::ArchSpecificError> {
         match reg {
             litebox::platform::ArchSpecificRegister::FsBase => Ok(Self::get_thread_fs_base()),
+            litebox::platform::ArchSpecificRegister::GsBase
+                if guest_tls_mode() == GuestTlsMode::Windows =>
+            {
+                get_tls_ptr()
+                    .map(|tls| unsafe { &*tls }.guest_teb.get())
+                    .ok_or(litebox::platform::ArchSpecificError::RegisterUnsupported)
+            }
             litebox::platform::ArchSpecificRegister::GsBase => {
                 // See note above: gs base is reserved by the Windows host.
                 Err(litebox::platform::ArchSpecificError::RegisterReserved)
@@ -1777,57 +2052,6 @@ type UserMutPtr<T> = litebox::platform::common_providers::userspace_pointers::Us
 impl<const ALIGN: usize> litebox::platform::RawPointerProvider for WindowsUserland<ALIGN> {
     type RawConstPointer<T: FromBytes> = UserConstPtr<T>;
     type RawMutPointer<T: FromBytes + IntoBytes> = UserMutPtr<T>;
-}
-
-impl<const ALIGN: usize> litebox::platform::StdioProvider for WindowsUserland<ALIGN> {
-    fn read_from_stdin(&self, buf: &mut [u8]) -> Result<usize, litebox::platform::StdioReadError> {
-        use std::io::Read as _;
-        std::io::stdin().read(buf).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::BrokenPipe {
-                litebox::platform::StdioReadError::Closed
-            } else {
-                panic!("unhandled error {err}")
-            }
-        })
-    }
-
-    fn write_to(
-        &self,
-        stream: litebox::platform::StdioOutStream,
-        buf: &[u8],
-    ) -> Result<usize, litebox::platform::StdioWriteError> {
-        use std::io::Write as _;
-        match stream {
-            litebox::platform::StdioOutStream::Stdout => {
-                std::io::stdout().write(buf).map_err(|err| {
-                    if err.kind() == std::io::ErrorKind::BrokenPipe {
-                        litebox::platform::StdioWriteError::Closed
-                    } else {
-                        panic!("unhandled error {err}")
-                    }
-                })
-            }
-            litebox::platform::StdioOutStream::Stderr => {
-                std::io::stderr().write(buf).map_err(|err| {
-                    if err.kind() == std::io::ErrorKind::BrokenPipe {
-                        litebox::platform::StdioWriteError::Closed
-                    } else {
-                        panic!("unhandled error {err}")
-                    }
-                })
-            }
-        }
-    }
-
-    fn is_a_tty(&self, stream: litebox::platform::StdioStream) -> bool {
-        use litebox::platform::StdioStream;
-        use std::io::IsTerminal as _;
-        match stream {
-            StdioStream::Stdin => std::io::stdin().is_terminal(),
-            StdioStream::Stdout => std::io::stdout().is_terminal(),
-            StdioStream::Stderr => std::io::stderr().is_terminal(),
-        }
-    }
 }
 
 unsafe extern "C" {
@@ -1860,7 +2084,14 @@ unsafe extern "C-unwind" fn exception_handler(
                 // This is probably a #GP, not a #PF.
                 (Exception::GENERAL_PROTECTION_FAULT, 0, 0)
             } else {
-                let error_code = 4 | if read_write_flag == 0 { 0 } else { 1 << 1 }; // PF error code: bit 1 = write
+                // The flag is 0 for a read, 1 for a write, and 8 for an execution prevented by
+                // DEP, which become page fault error code bits 1 (write) and 4 (fetch).
+                let access = match read_write_flag {
+                    0 => 0,
+                    8 => 1 << 4,
+                    _ => 1 << 1,
+                };
+                let error_code = 4 | access; // bit 2: user mode
                 (Exception::PAGE_FAULT, error_code, faulting_address)
             }
         }
@@ -1875,13 +2106,13 @@ unsafe extern "C-unwind" fn exception_handler(
         error_code,
         cr2,
         kernel_mode: false,
+        bus_error: false,
     };
 
     thread_ctx.call_shim(|shim, ctx, _interrupt| shim.exception(ctx, &info));
 }
 
 unsafe extern "C-unwind" fn interrupt_handler(thread_ctx: &mut ThreadContext<'_>) {
-    thread_ctx.tls.is_in_guest.set(false);
     thread_ctx.call_shim(|shim, ctx, interrupt| {
         if interrupt {
             shim.interrupt(ctx)
@@ -1950,12 +2181,6 @@ unsafe impl<const ALIGN: usize> litebox::platform::ThreadLocalStorageProvider
     }
 }
 
-impl<const ALIGN: usize> litebox::platform::CrngProvider for WindowsUserland<ALIGN> {
-    fn fill_bytes_crng(&self, buf: &mut [u8]) {
-        getrandom::fill(buf).expect("getrandom failed");
-    }
-}
-
 /// Dummy `VmemPageFaultHandler`.
 ///
 /// Page faults are handled transparently by the host Windows kernel.
@@ -1983,7 +2208,7 @@ mod tests {
     use std::thread::sleep;
 
     use crate::{PAGE_SIZE, XsaveArea, XsaveLayout};
-    use litebox::platform::RawMutex;
+    use litebox_platform::sync::RawMutex;
 
     #[test]
     fn interrupt_capture_preserves_xstate_on_reuse() {
@@ -2118,6 +2343,11 @@ mod tests {
             }
         }
 
+        crate::GUEST_TLS_MODE.store(
+            crate::GuestTlsMode::Linux as u8,
+            core::sync::atomic::Ordering::Release,
+        );
+
         // Place the spin loop outside this module so `is_in_ntdll_or_this`
         // classifies its RIP as guest code and `interrupt` exercises case 4,
         // which captures the live guest context and XSTATE.
@@ -2176,7 +2406,6 @@ mod tests {
             let ready_ref = &ready;
             let stop_ref = &stop;
             let worker = scope.spawn(move || {
-                crate::ensure_tls_index();
                 let shim = InterruptShim {
                     count: Cell::new(0),
                     avx: std::is_x86_feature_detected!("avx"),
@@ -2239,6 +2468,62 @@ mod tests {
             }
             assert_eq!(worker.join().unwrap(), 2);
         });
+    }
+
+    #[test]
+    fn exception_after_interrupt_redirect_keeps_saved_guest_context() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            CONTEXT, CONTEXT_CONTROL_AMD64, EXCEPTION_POINTERS, EXCEPTION_RECORD,
+        };
+
+        const GUEST_RIP: usize = 0x418e1f;
+
+        crate::GUEST_TLS_MODE.store(
+            crate::GuestTlsMode::Linux as u8,
+            core::sync::atomic::Ordering::Release,
+        );
+        std::thread::spawn(|| {
+            let mut regs = litebox_common_linux::PtRegs {
+                rip: GUEST_RIP,
+                ..Default::default()
+            };
+            let tls = crate::TlsState::new();
+            tls.guest_context_top
+                .set(core::ptr::from_mut(&mut regs).wrapping_add(1));
+            // SAFETY: `tls` outlives its installation on this thread.
+            unsafe { crate::teb::install_tls(&tls) };
+            tls.is_in_guest.set(true);
+
+            // An interrupt saved the guest context and redirected the thread while the kernel
+            // was dispatching a guest access violation.
+            let callback = crate::interrupt_callback as *const () as usize as u64;
+            let mut context = CONTEXT {
+                ContextFlags: CONTEXT_CONTROL_AMD64,
+                Rip: callback,
+                ..Default::default()
+            };
+            let mut record = EXCEPTION_RECORD {
+                ExceptionCode: windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION,
+                NumberParameters: 2,
+                ..Default::default()
+            };
+            record.ExceptionInformation[1] = 0x2d0;
+            let mut pointers = EXCEPTION_POINTERS {
+                ExceptionRecord: &raw mut record,
+                ContextRecord: &raw mut context,
+            };
+            // SAFETY: The exception pointers reference live records for the call.
+            let result = unsafe { crate::vectored_exception_handler_inner(&raw mut pointers) };
+
+            let in_guest = tls.is_in_guest.replace(false);
+            crate::teb::uninstall_tls();
+            assert_eq!(result, crate::EXCEPTION_CONTINUE_EXECUTION);
+            assert!(in_guest);
+            assert_eq!(context.Rip, callback);
+            assert_eq!(regs.rip, GUEST_RIP);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -2338,7 +2623,7 @@ mod tests {
                 self.calls.set(call);
                 // SAFETY: This is the active guest's host callback; capture has finished.
                 let area = unsafe { &*(*crate::get_tls_ptr().unwrap()).guest_xsave_area.get() };
-                let legacy = area.materialized_legacy_area();
+                let legacy = area.sanitized_legacy_area();
                 assert_eq!(legacy.control_word, TEST_CW);
                 assert_eq!(legacy.status_word & pending_status, pending_status);
                 assert_eq!(legacy.mxcsr, TEST_MXCSR);
@@ -2380,6 +2665,10 @@ mod tests {
             }
         }
 
+        crate::GUEST_TLS_MODE.store(
+            crate::GuestTlsMode::Linux as u8,
+            core::sync::atomic::Ordering::Release,
+        );
         for fast_entry in [false, true] {
             let shim = StateShim {
                 calls: Cell::new(0),
@@ -2397,7 +2686,6 @@ mod tests {
                 eflags: 0x202,
                 ..Default::default()
             };
-            crate::ensure_tls_index();
             crate::run_thread_inner(&shim, &mut ctx);
             assert_eq!(shim.calls.get(), 6);
             assert_eq!(
@@ -2408,6 +2696,28 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn fallible_access_recovers_on_thread_without_tls() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+
+        let _ = crate::WindowsUserland::<PAGE_SIZE>::new();
+        assert!(crate::get_tls_ptr().is_none());
+        // SAFETY: Reserving address space has no preconditions.
+        let reserved =
+            unsafe { VirtualAlloc(core::ptr::null(), PAGE_SIZE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!reserved.is_null());
+        let _free = litebox::utils::defer(|| {
+            // SAFETY: The reservation is uniquely owned and no longer accessed.
+            assert_ne!(unsafe { VirtualFree(reserved, 0, MEM_RELEASE) }, 0);
+        });
+
+        // SAFETY: `reserved` is non-Rust memory that outlives the read.
+        let result = unsafe { litebox::mm::exception_table::read_u64_fallible(reserved.cast()) };
+        assert!(result.is_err());
     }
 
     #[test]

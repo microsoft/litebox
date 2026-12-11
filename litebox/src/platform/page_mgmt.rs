@@ -14,11 +14,19 @@ pub trait PageReservation: Into<Range<usize>> {
     /// Return the owned address range.
     fn range(&self) -> Range<usize>;
 
-    /// Split ownership into `(lower prefix, range, upper suffix)`.
+    /// Split ownership into the prefix, requested extent, and suffix without changing memory.
     ///
     /// `range` must be nonempty, page-aligned, and contained in the owned extent. The returned
-    /// handles are disjoint and together own the original extent; empty outer parts are `None`.
+    /// handles must be disjoint and together own exactly the original extent.
     fn split(self, range: Range<usize>) -> (Option<Self>, Self, Option<Self>)
+    where
+        Self: Sized;
+
+    /// Join ownership with the immediately following extent without changing memory.
+    ///
+    /// `next` must start exactly where this extent ends. The returned handle owns both extents.
+    #[must_use]
+    fn merge(self, next: Self) -> Self
     where
         Self: Sized;
 }
@@ -67,18 +75,6 @@ pub trait ReservationStore {
     /// Ownership representation consumed when this store releases pages.
     type ReleaseTarget;
 
-    /// Release every extent represented by this store.
-    ///
-    /// # Safety
-    ///
-    /// Every represented extent must belong to `platform` and have no remaining users.
-    unsafe fn release_all<Platform, const ALIGN: usize, V>(
-        &mut self,
-        vmas: &rangemap::RangeMap<usize, V>,
-        platform: &Platform,
-    ) where
-        Platform: PageManagementProvider<ALIGN, Reservations = Self>;
-
     /// Insert a reservation at `base`.
     fn insert(&mut self, base: usize, reservation: Self::Reservation) -> Option<Self::Reservation>;
 
@@ -116,8 +112,20 @@ bitflags::bitflags! {
         const WRITE = 1 << 1;
         /// Executable
         const EXEC = 1 << 2;
-        /// Sharable between processes
-        const SHARED = 1 << 3;
+    }
+}
+
+bitflags::bitflags! {
+    /// How page allocations back pages, beyond their permissions.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct AllocationOptions: u8 {
+        /// The region may grow downward (towards zero) upon a page fault.
+        const GROWS_DOWN = 1 << 0;
+        /// Populate the pages immediately rather than lazily.
+        const POPULATE = 1 << 1;
+        /// Back the pages with fresh, zero-filled memory that could be shared
+        /// across processes rather than copied, as Linux `MAP_SHARED` memory.
+        const SHARED = 1 << 2;
     }
 }
 
@@ -159,6 +167,14 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     ///
     /// Note it must be aligned to `ALIGN`.
     const TASK_ADDR_MAX: usize;
+    /// The upper bound (exclusive) for addresses that the memory manager chooses itself.
+    ///
+    /// Mappings at caller-specified fixed addresses may still extend up to
+    /// [`Self::TASK_ADDR_MAX`]. Platforms whose host allocates in the upper part of the task
+    /// range can lower this to keep self-placed task memory clear of host memory.
+    ///
+    /// Note it must be aligned to `ALIGN` and greater than [`Self::TASK_ADDR_MIN`].
+    const PLACEMENT_ADDR_MAX: usize = Self::TASK_ADDR_MAX;
 
     /// Alignment of native reservation base addresses, in bytes.
     ///
@@ -178,21 +194,23 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     ///
     /// - `replaced_reservations`: On replacement, lazily transfers handles whose extents together
     ///   cover exactly the replaced range, which may be smaller than `suggested_range`;
-    ///   reservation-free mappings may yield no handles.
-    /// - `suggested_range`: A suggested address range for the allocation. A relocatable hint may
-    ///   instead start at zero to specify only the requested length.
+    ///   handle-free mappings may yield no handles.
+    /// - `suggested_range`: A suggested address range for the allocation.
     /// - `can_grow_down`: If `true`, the region is allowed to grow downward (towards zero) upon
     ///   a page fault.
     /// - `fixed_address_behavior`: Specifies the required semantics of `suggested_range`.
     ///
     /// # Errors
     ///
-    /// Returns [`AllocationError::UnsupportedByPlatform`] when the platform cannot implement the
-    /// requested operation or placement behavior, such as replacement or relocating a zero-address
-    /// hint in the requested direction.
+    /// Returns [`AllocationError::UnsupportedByPlatform`] when `suggested_range` starts at zero
+    /// and the platform cannot relocate the hint in the requested direction.
     ///
     /// # Safety
     ///
+    /// `suggested_range` must be nonempty and lie within
+    /// [`Self::TASK_ADDR_MIN`]..[`Self::TASK_ADDR_MAX`] for fixed placement. A relocatable hint may
+    /// instead start at zero to specify only the requested length. Its start must be aligned to
+    /// [`Self::RESERVATION_ALIGNMENT`], and its end must be aligned to `ALIGN`.
     /// When `fixed_address_behavior` is [`FixedAddressBehavior::Replace`], the caller must ensure
     /// any replaced mappings are not in active use.
     unsafe fn reserve_pages<Reservations>(
@@ -212,11 +230,66 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
                 replaced_reservations,
                 suggested_range,
                 MemoryRegionPermissions::empty(),
-                can_grow_down,
-                false,
+                if can_grow_down {
+                    AllocationOptions::GROWS_DOWN
+                } else {
+                    AllocationOptions::empty()
+                },
                 fixed_address_behavior,
             )
         }
+    }
+
+    /// Reserve virtual address space that can later be joined with adjacent mergeable
+    /// reservations by [`Self::merge_reservations`].
+    ///
+    /// Parameters, errors, and safety requirements match [`Self::reserve_pages`]. Reservations
+    /// split from the returned handle remain mergeable. The default forwards to
+    /// [`Self::reserve_pages`], which suits platforms whose native operations can already span
+    /// adjacent reservations.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::reserve_pages`].
+    unsafe fn reserve_mergeable_pages<Reservations>(
+        &self,
+        replaced_reservations: impl FnOnce() -> Reservations,
+        suggested_range: Range<usize>,
+        can_grow_down: bool,
+        fixed_address_behavior: FixedAddressBehavior,
+    ) -> Result<ReservationOf<Self, ALIGN>, AllocationError>
+    where
+        Reservations: Iterator<Item = ReservationOf<Self, ALIGN>>,
+    {
+        // SAFETY: Forwarded caller contract.
+        unsafe {
+            self.reserve_pages(
+                replaced_reservations,
+                suggested_range,
+                can_grow_down,
+                fixed_address_behavior,
+            )
+        }
+    }
+
+    /// Join adjacent mergeable reservations into one native reservation.
+    ///
+    /// The default only joins the handles, which suits platforms whose native operations can
+    /// already span adjacent reservations.
+    ///
+    /// # Safety
+    ///
+    /// `reservations` must be nonempty, in ascending address order, and contiguous. Each must
+    /// come from [`Self::reserve_mergeable_pages`] or be split from such a reservation. No page in
+    /// them may be committed, and the caller must exclude all users of their extents.
+    unsafe fn merge_reservations(
+        &self,
+        reservations: Vec<ReservationOf<Self, ALIGN>>,
+    ) -> ReservationOf<Self, ALIGN> {
+        reservations
+            .into_iter()
+            .reduce(PageReservation::merge)
+            .expect("merge_reservations requires at least one reservation")
     }
 
     /// Commit backing within live reservations.
@@ -227,23 +300,22 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     /// # Parameters
     ///
     /// - `covering_reservations`: Lazily supplies borrowed reservations covering `range`; their
-    ///   extents may extend beyond it. Reservation-free mappings may yield no reservations.
+    ///   extents may extend beyond it.
     /// - `range`: The address range to commit.
     /// - `permissions`: The permissions to apply to the committed pages.
-    /// - `populate_pages_immediately`: If `true`, populate pages immediately; otherwise,
-    ///   populate them lazily.
+    /// - `options`: How to back newly committed pages; see [`AllocationOptions`].
     ///
     /// # Safety
     ///
-    /// For handle-retaining providers, the supplied reservations must collectively cover `range`.
-    /// The caller must exclude accesses to `range` that could conflict with changes to its backing
-    /// or permissions.
+    /// The supplied reservations must collectively cover `range`. The caller must exclude
+    /// accesses to `range` that could conflict with changes to its backing or permissions.
+    /// Shared pages must not be recommitted; use protection to change their permissions.
     unsafe fn commit_pages<'reservation, Reservations>(
         &self,
         covering_reservations: impl FnOnce() -> Reservations,
         range: Range<usize>,
         permissions: MemoryRegionPermissions,
-        populate_pages_immediately: bool,
+        options: AllocationOptions,
     ) -> Result<Self::RawMutPointer<u8>, AllocationError>
     where
         Reservations: Iterator<Item = &'reservation ReservationOf<Self, ALIGN>>,
@@ -253,17 +325,13 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     ///
     /// # Parameters
     ///
-    /// - `suggested_range`: A suggested address range for the allocation. A relocatable hint may
-    ///   start at zero to indicate only the requested length.
+    /// - `suggested_range`: A suggested address range for the allocation.
     /// - `replaced_reservations`: On replacement, lazily transfers handles whose extents together
     ///   cover exactly the replaced range, which may be smaller than `suggested_range`;
-    ///   reservation-free mappings may yield no handles. Ownership outside the replaced range remains
+    ///   handle-free mappings may yield no handles. Ownership outside the replaced range remains
     ///   with the caller.
     /// - `initial_permissions`: The permissions to apply to the allocated memory region.
-    /// - `can_grow_down`: If `true`, the region is allowed to grow downward (towards zero) upon
-    ///   a page fault.
-    /// - `populate_pages_immediately`: If `true`, the pages are populated immediately; otherwise,
-    ///   they are populated lazily.
+    /// - `options`: How to back the pages; see [`AllocationOptions`].
     /// - `fixed_address_behavior`: Specifies the required semantics of `suggested_range`.
     ///
     /// # Returns
@@ -272,21 +340,24 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`AllocationError::UnsupportedByPlatform`] when the platform cannot implement the
-    /// requested operation or placement behavior, such as replacement or relocating a zero-address
-    /// hint in the requested direction.
+    /// Returns [`AllocationError::UnsupportedByPlatform`] when `suggested_range` starts at zero
+    /// and the platform cannot relocate the hint in the requested direction.
     ///
     /// # Safety
     ///
-    /// The caller must ensure any replaced mappings are not in active use when `fixed_address_behavior`
-    /// is [`FixedAddressBehavior::Replace`].
+    /// `suggested_range` must be nonempty and lie within
+    /// [`Self::TASK_ADDR_MIN`]..[`Self::TASK_ADDR_MAX`] for fixed placement. A relocatable hint may
+    /// instead start at zero to specify only the requested length. Its start must be aligned to
+    /// [`Self::RESERVATION_ALIGNMENT`], and its end must be aligned to `ALIGN`. The caller must
+    /// ensure any replaced mappings are not in active use when `fixed_address_behavior` is
+    /// [`FixedAddressBehavior::Replace`], and retain the returned reservation as the unique
+    /// ownership handle for the allocated extent.
     unsafe fn reserve_and_commit_pages<Reservations>(
         &self,
         replaced_reservations: impl FnOnce() -> Reservations,
         suggested_range: Range<usize>,
         initial_permissions: MemoryRegionPermissions,
-        can_grow_down: bool,
-        populate_pages_immediately: bool,
+        options: AllocationOptions,
         fixed_address_behavior: FixedAddressBehavior,
     ) -> Result<ReservationOf<Self, ALIGN>, AllocationError>
     where
@@ -350,9 +421,8 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     /// # Parameters
     ///
     /// - `source_reservations`: Lazily transfers ownership of reservations covering `old_range`.
-    ///   Reservation-free mappings may yield no handles.
     /// - `old_range`: The existing address range to remap.
-    /// - `new_range`: The requested address range for the remapped pages.
+    /// - `new_range`: The exact address range for the remapped pages.
     /// - `permissions`: The permissions to apply to the remapped pages.
     ///
     /// # Returns
@@ -362,8 +432,9 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     /// # Safety
     ///
     /// `source_reservations` must yield every retained reservation covering `old_range`,
-    /// transferring their ownership to the provider. Reservation-free mappings may yield no handles.
-    /// The caller must ensure that the source pages are not in active use.
+    /// transferring their ownership to the provider. Handle-free mappings transfer ownership
+    /// through `old_range` and may yield no handles. The provider must not invoke the supplier on
+    /// recoverable failure. The caller must ensure that the source pages are not in active use.
     ///
     /// The `new_range` must be larger than `old_range`, and must not overlap with `old_range`.
     ///
@@ -382,51 +453,100 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
         Err(RemapError::UnsupportedByPlatform)
     }
 
-    /// Attempt to allocate pages with copy-on-write semantics backed by static data.
+    /// Hints that the caller is about to fill the allocated pages in `range` with data from their
+    /// start, possibly stopping short of the end (e.g., at the end of a file copied into them).
     ///
-    /// This method allows platforms that support it to create CoW mappings instead of performing
-    /// expensive page-by-page memory copies. This is particularly useful when mapping pre-loaded
-    /// file data that was mmap'd by the host.
+    /// A platform may, for example, back these pages with larger host pages, which take fewer
+    /// faults to fill but can leave up to one larger page past the filled part resident.
     ///
-    /// The default implementation returns unsupported CoW. Platforms that DO support COW should
-    /// override this method to unlock better performance.
-    /// On success, the returned reservation owns exactly `source_data.len()` bytes. Replacement
-    /// consumes every retained overlapping reservation supplied by `replaced_reservations`.
-    /// Recoverable failure must leave the supplier uninvoked. Other placement modes must not
-    /// invoke it.
+    /// The default implementation does nothing.
+    #[expect(unused_variables, reason = "default body")]
+    fn advise_fill(&self, range: Range<usize>) {}
+}
+
+/// A provider for mapping host shared objects that the broker delivers to this process out of
+/// band, such as the memfd or section that holds a shared file's contents.
+///
+/// Every mapping of the same object, in this or any other process, shares its pages, which is
+/// how `MAP_SHARED` file mappings stay coherent across processes, and a native fork child keeps
+/// sharing them. Accessing a mapped page past the end of the object faults as a bus error (see
+/// [`crate::shim::ExceptionInfo`]).
+pub trait SharedObjectProvider<const ALIGN: usize>: PageManagementProvider<ALIGN> {
+    /// A host shared object that the broker delivered to this process, such as a descriptor or
+    /// a section handle. Dropping it releases the object; its mappings keep it alive.
+    type SharedObject: Send;
+
+    /// Takes the host shared object that the broker delivered under `token`.
     ///
-    /// # Parameters
-    ///
-    /// - `replaced_reservations`: On replacement, lazily transfers ownership of the reservations
-    ///   overlapping the requested range.
-    /// - `suggested_start`: The suggested starting address for the allocation.
-    /// - `source_data`: The static data to use as copy-on-write backing.
-    /// - `permissions`: The permissions to apply to the allocated pages.
-    /// - `fixed_address_behavior`: Specifies the required placement of `suggested_start`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CowAllocationError::UnsupportedByPlatform`] when the platform cannot implement
-    /// copy-on-write allocation with the requested placement behavior.
+    /// The default implementation fails with [`SharedObjectReceiveError::UnsupportedByPlatform`].
     ///
     /// # Safety
     ///
-    /// Replacement ownership follows [`Self::reserve_pages`]. The caller must track the returned
-    /// reservation directly and must not construct duplicate ownership from its range.
+    /// `token` must be one the broker delivered to this process that has not been taken yet: on
+    /// some platforms it is the object's handle, which the returned object then owns.
     #[expect(unused_variables, reason = "default body, non-underscored param names")]
-    unsafe fn try_allocate_cow_pages<Reservations>(
+    unsafe fn take_shared_object(
         &self,
-        replaced_reservations: impl FnOnce() -> Reservations,
-        suggested_start: usize,
-        source_data: &'static [u8],
-        permissions: MemoryRegionPermissions,
-        fixed_address_behavior: FixedAddressBehavior,
-    ) -> Result<ReservationOf<Self, ALIGN>, CowAllocationError>
-    where
-        Reservations: Iterator<Item = ReservationOf<Self, ALIGN>>,
-    {
-        Err(CowAllocationError::UnsupportedByPlatform)
+        token: u64,
+    ) -> Result<Self::SharedObject, SharedObjectReceiveError> {
+        Err(SharedObjectReceiveError::UnsupportedByPlatform)
     }
+
+    /// Maps the host shared object `object`, starting at its byte `offset`, over exactly `range`
+    /// with `permissions`.
+    ///
+    /// The default implementation fails with [`AllocationError::UnsupportedByPlatform`].
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    fn map_shared_object(
+        &self,
+        range: Range<usize>,
+        object: &Self::SharedObject,
+        offset: u64,
+        permissions: MemoryRegionPermissions,
+    ) -> Result<ReservationOf<Self, ALIGN>, AllocationError> {
+        Err(AllocationError::UnsupportedByPlatform)
+    }
+
+    /// Backs the reserved but unbacked `range`, within live reservations, with the host shared
+    /// object `object`, starting at its byte `offset`, with `permissions`.
+    ///
+    /// This is [`Self::map_shared_object`] for platforms that track reservations, as
+    /// [`PageManagementProvider::commit_pages`] is to
+    /// [`PageManagementProvider::reserve_and_commit_pages`]. On failure, `range` remains
+    /// reserved and unbacked.
+    ///
+    /// The default implementation fails with [`AllocationError::UnsupportedByPlatform`].
+    ///
+    /// # Safety
+    ///
+    /// `range` must lie within live reservations that the caller owns and have no backing, and
+    /// the caller must exclude its users.
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    unsafe fn commit_shared_object(
+        &self,
+        range: Range<usize>,
+        object: &Self::SharedObject,
+        offset: u64,
+        permissions: MemoryRegionPermissions,
+    ) -> Result<(), AllocationError> {
+        Err(AllocationError::UnsupportedByPlatform)
+    }
+}
+
+/// Host shared object type of a shared-object provider.
+pub type SharedObjectOf<Platform, const ALIGN: usize> =
+    <Platform as SharedObjectProvider<ALIGN>>::SharedObject;
+
+/// Possible errors when taking a broker-delivered host shared object.
+#[derive(Error, Debug)]
+#[non_exhaustive]
+pub enum SharedObjectReceiveError {
+    #[error("shared-object receipt is not supported by this platform")]
+    UnsupportedByPlatform,
+    #[error("insufficient resources to receive the shared object")]
+    OutOfMemory,
+    #[error("shared-object delivery failed")]
+    Io,
 }
 
 /// Behavior when allocating pages at a fixed address.
@@ -457,6 +577,8 @@ pub enum AllocationError {
     AboveMaxAddress,
     #[error("out of memory")]
     OutOfMemory,
+    #[error("requested page permissions are denied")]
+    PermissionDenied,
     #[error("provided fixed address range is in use")]
     AddressInUse,
     #[error("provided fixed address range is in use by the platform")]
@@ -491,6 +613,10 @@ pub enum RemapError {
     Overlapping,
     #[error("provided new range is already allocated")]
     AlreadyAllocated,
+    #[error("provided new range is in use by the platform")]
+    AddressInUseByPlatform,
+    #[error("requested page permissions are denied")]
+    PermissionDenied,
     #[error("out of memory")]
     OutOfMemory,
 }
@@ -503,30 +629,10 @@ pub enum PermissionUpdateError {
     Unaligned,
     #[error("provided range contains unallocated pages")]
     Unallocated,
-}
-
-/// Possible errors for [`PageManagementProvider::try_allocate_cow_pages`]
-///
-/// ```text
-///  ____________________
-/// ( Maybe the grass is )
-/// ( greener on the     )
-/// ( other side?        )
-///  --------------------
-///         o   ^__^
-///          o  (oo)\_______
-///             (__)\       )\/\
-///                 ||----w |
-///                 ||     ||
-/// ```
-#[derive(Error, Debug)]
-pub enum CowAllocationError {
-    #[error("copy-on-write page allocation is not supported for this particular platform")]
-    UnsupportedByPlatform,
-    #[error("source region is not copy-on-writable")]
-    UnsupportedSourceRegion,
-    #[error("unaligned request")]
-    Unaligned,
-    #[error("internal failure in creating CoW pages")]
-    InternalFailure,
+    #[error("requested page permissions are denied")]
+    PermissionDenied,
+    #[error("out of memory")]
+    OutOfMemory,
+    #[error("platform failed to update page permissions")]
+    PlatformFailure,
 }

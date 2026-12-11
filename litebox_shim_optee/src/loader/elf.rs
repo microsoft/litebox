@@ -220,7 +220,7 @@ impl<'a, Platform: crate::OpteeShimPlatform> ElfLoader<'a, Platform> {
         let global = &task.global;
         let ldelf_info = self
             .parsed
-            .load(&mut self.file, &mut &*global.platform, None)?;
+            .load(&mut self.file, &mut &*global.platform, false)?;
 
         let mut ta_stack = crate::loader::ta_stack::allocate_stack(task, None).ok_or(
             ElfLoaderError::MappingError(litebox_common_linux::vmem::MappingError::OutOfMemory),
@@ -271,6 +271,8 @@ pub enum ElfLoaderError {
     MappingError(#[from] MappingError),
     #[error("dynamic TA failed signature or UUID verification")]
     UnverifiedTa,
+    #[error("failed to generate stack canary")]
+    StackCanaryError(#[from] litebox::random::FillRandomError),
 }
 
 impl From<ElfLoaderError> for litebox_common_linux::errno::Errno {
@@ -283,6 +285,7 @@ impl From<ElfLoaderError> for litebox_common_linux::errno::Errno {
             }
             ElfLoaderError::LoadError(e) => e.into(),
             ElfLoaderError::UnverifiedTa => litebox_common_linux::errno::Errno::EACCES,
+            ElfLoaderError::StackCanaryError(_) => litebox_common_linux::errno::Errno::EIO,
         }
     }
 }

@@ -1,0 +1,29 @@
+[
+  {
+    "concurrent": [
+      { "argv": ["/alarm", "default"], "expect_signal": 14 },
+      { "argv": ["/timerfd"] },
+      { "argv": ["/sched", "sleep", "200", "3", "150"] },
+      { "argv": ["/sched", "spin", "1000", "0", "150"] }
+    ]
+  },
+  {
+    "concurrent": [
+      { "argv": ["/sched", "input", "1000"], "console_stdin": true },
+      { "argv": ["/sched", "spin", "3000", "0", "150"] },
+      { "argv": ["/sched", "spin", "1000", "0", "1000", "1000"] }
+    ]
+  },
+  {
+    "concurrent": [
+      { "argv": ["/sched", "calls", "100", "500"] },
+      { "argv": ["/sched", "spin", "2000", "0", "2000"] }
+    ]
+  },
+  {
+    "concurrent": [
+      { "argv": ["/sched", "calls", "100", "1500", "1"] },
+      { "argv": ["/sched", "spin", "3000", "0", "3000"] }
+    ]
+  }
+]

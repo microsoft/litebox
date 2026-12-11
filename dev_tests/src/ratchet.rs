@@ -14,6 +14,7 @@ fn ratchet_transmutes() -> Result<()> {
             ("dev_tests/", 2),
             ("litebox/", 8),
             ("litebox_platform_linux_userland/", 2),
+            ("litebox_platform_macos_userland/", 2),
         ],
         |file| {
             Ok(file
@@ -30,19 +31,70 @@ fn ratchet_transmutes() -> Result<()> {
 }
 
 #[test]
+fn ratchet_pub_uses() -> Result<()> {
+    ratchet(
+        &[
+            ("litebox/", 8),
+            ("litebox_broker_core/", 6),
+            ("litebox_broker_host/", 1),
+            ("litebox_broker_local/", 1),
+            ("litebox_broker_local_userland/", 2),
+            ("litebox_broker_platform_linux_userland/", 2),
+            ("litebox_broker_platform_windows_userland/", 2),
+            ("litebox_broker_transport/", 2),
+            ("litebox_broker_transport_linux_userland/", 2),
+            ("litebox_broker_transport_windows_userland/", 4),
+            ("litebox_common_linux/", 1),
+            ("litebox_common_macos/", 2),
+            ("litebox_platform/", 3),
+            ("litebox_platform_linux_kernel/", 3),
+            ("litebox_platform_lvbs/", 3),
+            ("litebox_platform_vm_kernel/", 1),
+            ("litebox_platform_vm_userland/", 1),
+            ("litebox_shim_optee/", 3),
+            ("litebox_syscall_rewriter/", 1),
+            ("litebox_util_log/", 7),
+        ],
+        |file| {
+            Ok(file
+                .lines()
+                .filter(|line| line.as_ref().unwrap().trim_start().starts_with("pub use "))
+                .count())
+        },
+    )
+}
+
+#[test]
 fn ratchet_globals() -> Result<()> {
     ratchet(
         &[
             ("dev_bench/", 1),
-            ("litebox/", 10),
+            ("litebox/", 8),
+            // 7 linker symbols, the allocator, and the front ends': `pvh`'s boot state
+            // and ELF note; `vtl1`'s boot state and stack, and its hypercall page's anchor.
+            ("litebox_bootloader/", 13),
+            ("litebox_broker_core/", 1),
+            ("litebox_broker_transport_linux_userland/", 1),
+            ("litebox_broker_transport_windows_userland/", 1),
+            ("litebox_broker_userland/", 2),
+            ("litebox_hal/", 2),
+            ("litebox_platform/", 2),
             ("litebox_platform_linux_kernel/", 5),
-            ("litebox_platform_linux_userland/", 6),
-            ("litebox_platform_lvbs/", 25),
-            ("litebox_platform_windows_userland/", 10),
-            ("litebox_runner_lvbs/", 7),
+            ("litebox_platform_linux_userland/", 14),
+            ("litebox_platform_macos_userland/", 7),
+            ("litebox_platform_lvbs/", 24),
+            ("litebox_platform_vm_kernel/", 9),
+            ("litebox_platform_vm_userland/", 4),
+            ("litebox_platform_windows_userland/", 12),
+            ("litebox_runner_lvbs/", 3),
+            ("litebox_runner_lvbs_legacy/", 7),
+            ("litebox_runner_optee_on_qemu/", 1),
+            ("litebox_runner_vm_kernel/", 1),
             ("litebox_runner_snp/", 2),
-            ("litebox_shim_linux/", 1),
+            ("litebox_runner_windows_userland/", 3),
+            ("litebox_shim_linux/", 3),
             ("litebox_shim_optee/", 7),
+            ("litebox_shim_windows/", 1),
         ],
         |file| {
             Ok(file
@@ -69,7 +121,9 @@ fn ratchet_maybe_uninit() -> Result<()> {
         &[
             ("dev_tests/", 1),
             ("litebox/", 1),
-            ("litebox_platform_linux_userland/", 2),
+            ("litebox_broker_transport_linux_userland/", 2),
+            ("litebox_platform_linux_userland/", 1),
+            ("litebox_platform_macos_userland/", 2),
         ],
         |file| {
             Ok(file

@@ -6,6 +6,7 @@
 use core::sync::atomic::AtomicBool;
 
 use alloc::sync::{Arc, Weak};
+use litebox_platform::time::TimeProvider;
 use thiserror::Error;
 
 use super::{
@@ -14,7 +15,6 @@ use super::{
 };
 use crate::{
     event::wait::{WaitContext, WaitError},
-    platform::TimeProvider,
     sync::RawSyncPrimitivesProvider,
 };
 
@@ -141,28 +141,33 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> Pollee<Platform> {
     pub fn notify_observers(&self, events: Events) {
         self.subject.notify_observers(events);
     }
+
+    /// Wake every observer so it rechecks authoritative state.
+    pub(crate) fn wake_observers(&self) {
+        self.subject.notify_all_observers(Events::empty());
+    }
 }
 
-/// Private observer, used solely to help implement [`WaitContext::wait_on_events`].
-struct PolleeObserver<Platform: RawSyncPrimitivesProvider> {
+/// Observer that records any notification and wakes the waiting thread.
+pub(crate) struct PolleeObserver<Platform: RawSyncPrimitivesProvider> {
     ready: AtomicBool,
     waker: super::wait::Waker<Platform>,
 }
 
 impl<Platform: RawSyncPrimitivesProvider> PolleeObserver<Platform> {
-    fn new(waker: super::wait::Waker<Platform>) -> Self {
+    pub(crate) fn new(waker: super::wait::Waker<Platform>) -> Self {
         Self {
             ready: AtomicBool::new(false),
             waker,
         }
     }
 
-    fn reset(&self) {
+    pub(crate) fn reset(&self) {
         self.ready
             .store(false, core::sync::atomic::Ordering::SeqCst);
     }
 
-    fn is_ready(&self) -> bool {
+    pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(core::sync::atomic::Ordering::SeqCst)
     }
 }

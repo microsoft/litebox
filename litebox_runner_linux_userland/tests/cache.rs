@@ -21,7 +21,7 @@ impl CacheEntry {
         let mut input_summaries = Vec::new();
 
         for input_path in input_paths {
-            let summary = compute_file_summary(input_path)?;
+            let summary = compute_input_summary(input_path)?;
             input_summaries.push(summary);
         }
 
@@ -50,7 +50,7 @@ impl CacheEntry {
         }
 
         for (i, input_path) in input_paths.iter().enumerate() {
-            let current_summary = compute_file_summary(input_path)?;
+            let current_summary = compute_input_summary(input_path)?;
             if current_summary != self.input_summaries[i] {
                 return Ok(false);
             }
@@ -69,7 +69,8 @@ impl CacheEntry {
     }
 
     fn save_to_file(&self, cache_path: &Path) -> std::io::Result<()> {
-        let mut file = std::fs::File::create(cache_path)?;
+        // Replace the entry whole, as another process may be reading it.
+        let mut file = tempfile::NamedTempFile::new_in(cache_path.parent().unwrap())?;
 
         for summary in &self.input_summaries {
             writeln!(file, "input:{summary}")?;
@@ -77,6 +78,7 @@ impl CacheEntry {
         writeln!(file, "output:{}", self.output_summary)?;
         writeln!(file, "command:{}", self.command_hash)?;
 
+        file.persist(cache_path).map_err(|error| error.error)?;
         Ok(())
     }
 
@@ -112,6 +114,26 @@ impl CacheEntry {
     }
 }
 
+fn compute_input_summary(path: &Path) -> std::io::Result<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let source_roots = [
+        root.join("litebox_runner_linux_userland/tests"),
+        root.join("litebox_syscall_rewriter/src"),
+        root.join("litebox_trampoline/src"),
+    ];
+    if source_roots
+        .iter()
+        .any(|source| std::path::absolute(path).is_ok_and(|p| p.starts_with(source)))
+    {
+        // Hash source contents so fixtures restored into a fresh checkout (new
+        // mtimes) stay valid. Other inputs use the metadata check below.
+        let mut hasher = Sha256::new();
+        hasher.update(std::fs::read(path)?);
+        return Ok(format!("{}:sha256:{:x}", path.display(), hasher.finalize()));
+    }
+    compute_file_summary(path)
+}
+
 fn compute_file_summary(path: &Path) -> std::io::Result<String> {
     let metadata = std::fs::metadata(path)?;
     let mtime = metadata
@@ -123,13 +145,9 @@ fn compute_file_summary(path: &Path) -> std::io::Result<String> {
 }
 
 fn compute_string_hash(content: &str) -> String {
-    use std::fmt::Write as _;
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    hasher.finalize().iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    format!("{:x}", hasher.finalize())
 }
 
 fn get_cache_path(output_path: &Path) -> PathBuf {

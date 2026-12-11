@@ -58,14 +58,6 @@ impl HostInterface for MockHostInterface {
         todo!()
     }
 
-    fn send_ip_packet(_packet: &[u8]) -> Result<usize, crate::Errno> {
-        todo!()
-    }
-
-    fn receive_ip_packet(_packet: &mut [u8]) -> Result<usize, crate::Errno> {
-        todo!()
-    }
-
     fn log(msg: &str) {
         let _ = unsafe {
             syscalls::syscall3(
@@ -86,17 +78,6 @@ impl HostInterface for MockHostInterface {
         _val: u32,
         _timeout: Option<core::time::Duration>,
     ) -> Result<(), crate::Errno> {
-        todo!()
-    }
-
-    fn read_from_stdin(_buf: &mut [u8]) -> Result<usize, litebox_common_linux::errno::Errno> {
-        todo!()
-    }
-
-    fn write_to(
-        _stream: litebox::platform::StdioOutStream,
-        _buf: &[u8],
-    ) -> Result<usize, litebox_common_linux::errno::Errno> {
         todo!()
     }
 

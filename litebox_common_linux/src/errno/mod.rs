@@ -26,7 +26,9 @@ mod generated;
 /// to provide some type safety by expecting explicit conversions to/from `i32`s.
 #[derive(PartialEq, Eq, Clone, Copy, Error)]
 pub struct Errno {
-    value: core::num::NonZeroU8,
+    // `u16`, not `u8`, to hold the kernel-internal restart codes, whose Linux values (512 and 514)
+    // exceed 255.
+    value: core::num::NonZeroU16,
 }
 
 impl From<Errno> for i32 {
@@ -48,6 +50,22 @@ impl core::fmt::Debug for Errno {
 }
 
 impl Errno {
+    // Kernel-internal codes for a syscall interrupted by a signal, with Linux's values. They exceed
+    // the largest real errno, `Errno::MAX`, so conversions from integers never produce them. They
+    // never reach the guest: signal delivery either restarts the syscall or replaces them with
+    // `EINTR`.
+
+    /// Restart the syscall unless a handler without `SA_RESTART` runs. Interrupted waits convert
+    /// to this, as in Linux.
+    pub const ERESTARTSYS: Self = Self::from_const(512);
+    /// Restart the syscall, even after a handler runs.
+    pub const ERESTARTNOINTR: Self = Self::from_const(513);
+    /// Restart the syscall only if no handler runs.
+    pub const ERESTARTNOHAND: Self = Self::from_const(514);
+    /// Restart through `restart_syscall`, which resumes the syscall from its saved state, only if
+    /// no handler runs.
+    pub const ERESTART_RESTARTBLOCK: Self = Self::from_const(516);
+
     /// Provide the negative integer representation of the error
     ///
     /// ```
@@ -60,11 +78,26 @@ impl Errno {
         -i32::from(self)
     }
 
+    /// Returns `EINTR` in place of a restart code, for an interrupted syscall that must not
+    /// restart.
+    #[must_use]
+    pub fn without_restart(self) -> Self {
+        if self == Self::ERESTARTSYS
+            || self == Self::ERESTARTNOINTR
+            || self == Self::ERESTARTNOHAND
+            || self == Self::ERESTART_RESTARTBLOCK
+        {
+            Self::EINTR
+        } else {
+            self
+        }
+    }
+
     /// (Private-only) Helper function that makes the associated constants on [`Errno`] significantly more
     /// readable. Not intended to be used outside this crate, or even this module.
-    const fn from_const(v: u8) -> Self {
+    const fn from_const(v: u16) -> Self {
         Self {
-            value: core::num::NonZeroU8::new(v).unwrap(),
+            value: core::num::NonZeroU16::new(v).unwrap(),
         }
     }
 }
@@ -101,12 +134,47 @@ impl TryFrom<u32> for Errno {
 impl TryFrom<u8> for Errno {
     type Error = ErrnoConversionError;
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        let value =
-            core::num::NonZeroU8::new(value).ok_or(ErrnoConversionError::ExpectedNonZero)?;
+        let value = core::num::NonZeroU16::new(value.into())
+            .ok_or(ErrnoConversionError::ExpectedNonZero)?;
         if value.get() <= Self::MAX.value.get() {
             Ok(Self { value })
         } else {
             Err(ErrnoConversionError::ExpectedSmallEnough)
+        }
+    }
+}
+
+impl From<litebox::process::ProcessError> for Errno {
+    fn from(value: litebox::process::ProcessError) -> Self {
+        match value {
+            litebox::process::ProcessError::PolicyDenied => Errno::EPERM,
+            litebox::process::ProcessError::Unavailable => Errno::ENOSYS,
+            litebox::process::ProcessError::Busy
+            | litebox::process::ProcessError::ResourceExhausted => Errno::EAGAIN,
+            litebox::process::ProcessError::OutOfMemory => Errno::ENOMEM,
+            litebox::process::ProcessError::ServiceFailed
+            | litebox::process::ProcessError::InvalidChild => Errno::EIO,
+            litebox::process::ProcessError::NoSuchProcess
+            | litebox::process::ProcessError::NoSuchProcessGroup => Errno::ESRCH,
+            litebox::process::ProcessError::NotControllingTerminal => Errno::ENOTTY,
+            litebox::process::ProcessError::NotInSession => Errno::EPERM,
+            litebox::process::ProcessError::HandleClosed => Errno::EBADF,
+        }
+    }
+}
+
+impl From<litebox::segment::SegmentError> for Errno {
+    fn from(error: litebox::segment::SegmentError) -> Self {
+        use litebox::segment::SegmentError;
+        match error {
+            SegmentError::Unavailable => Self::ENOSYS,
+            SegmentError::Exists => Self::EEXIST,
+            SegmentError::Missing => Self::ENOENT,
+            SegmentError::Invalid => Self::EINVAL,
+            SegmentError::AccessDenied => Self::EACCES,
+            SegmentError::NoSpace => Self::ENOSPC,
+            SegmentError::NoMemory => Self::ENOMEM,
+            SegmentError::Io | SegmentError::ServiceFailed => Self::EIO,
         }
     }
 }
@@ -120,6 +188,7 @@ impl From<litebox::fs::errors::PathError> for Errno {
             litebox::fs::errors::PathError::MissingComponent => Errno::ENOENT,
             litebox::fs::errors::PathError::ComponentNotADirectory => Errno::ENOTDIR,
             litebox::fs::errors::PathError::TooManySymlinks => Errno::ELOOP,
+            litebox::fs::errors::PathError::BadDescriptor => Errno::EBADF,
         }
     }
 }
@@ -143,6 +212,54 @@ impl From<litebox::fs::errors::OpenError> for Errno {
             litebox::fs::errors::OpenError::ReadOnlyFileSystem => Errno::EROFS,
             litebox::fs::errors::OpenError::AlreadyExists => Errno::EEXIST,
             litebox::fs::errors::OpenError::Io => Errno::EIO,
+            litebox::fs::errors::OpenError::NoSuchDevice => Errno::ENXIO,
+            litebox::fs::errors::OpenError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::OpenError::TruncateError(error) => error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::fs::errors::ChmodError> for Errno {
+    fn from(value: litebox::fs::errors::ChmodError) -> Self {
+        match value {
+            litebox::fs::errors::ChmodError::NotTheOwner => Errno::EPERM,
+            litebox::fs::errors::ChmodError::NotSupported => Errno::EOPNOTSUPP,
+            litebox::fs::errors::ChmodError::PathOnly
+            | litebox::fs::errors::ChmodError::ClosedFd => Errno::EBADF,
+            litebox::fs::errors::ChmodError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::ChmodError::Io => Errno::EIO,
+            litebox::fs::errors::ChmodError::PathError(path_error) => path_error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::fs::errors::SyncError> for Errno {
+    fn from(value: litebox::fs::errors::SyncError) -> Self {
+        match value {
+            litebox::fs::errors::SyncError::AccessNotAllowed => Errno::EACCES,
+            litebox::fs::errors::SyncError::PathOnly => Errno::EBADF,
+            // Linux's answer for objects without an `fsync` file operation.
+            litebox::fs::errors::SyncError::NotSyncable => Errno::EINVAL,
+            litebox::fs::errors::SyncError::OperationNotSupported => Errno::EOPNOTSUPP,
+            litebox::fs::errors::SyncError::Interrupted => Errno::EINTR,
+            litebox::fs::errors::SyncError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::SyncError::QuotaExceeded => Errno::EDQUOT,
+            litebox::fs::errors::SyncError::ReadOnlyFileSystem => Errno::EROFS,
+            _ => Errno::EIO,
+        }
+    }
+}
+
+impl From<litebox::fs::errors::ChownError> for Errno {
+    fn from(value: litebox::fs::errors::ChownError) -> Self {
+        match value {
+            litebox::fs::errors::ChownError::NotTheOwner => Errno::EPERM,
+            litebox::fs::errors::ChownError::NotSupported => Errno::EOPNOTSUPP,
+            litebox::fs::errors::ChownError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::ChownError::Io => Errno::EIO,
+            litebox::fs::errors::ChownError::PathError(path_error) => path_error.into(),
             _ => unimplemented!(),
         }
     }
@@ -156,6 +273,24 @@ impl From<litebox::fs::errors::UnlinkError> for Errno {
             litebox::fs::errors::UnlinkError::ReadOnlyFileSystem => Errno::EROFS,
             litebox::fs::errors::UnlinkError::Io => Errno::EIO,
             litebox::fs::errors::UnlinkError::PathError(path_error) => path_error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::fs::errors::RenameError> for Errno {
+    fn from(value: litebox::fs::errors::RenameError) -> Self {
+        match value {
+            litebox::fs::errors::RenameError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::RenameError::Busy => Errno::EBUSY,
+            litebox::fs::errors::RenameError::CrossDevice => Errno::EXDEV,
+            litebox::fs::errors::RenameError::InvalidArgument => Errno::EINVAL,
+            litebox::fs::errors::RenameError::IsADirectory => Errno::EISDIR,
+            litebox::fs::errors::RenameError::NotADirectory => Errno::ENOTDIR,
+            litebox::fs::errors::RenameError::NotEmpty => Errno::ENOTEMPTY,
+            litebox::fs::errors::RenameError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::RenameError::Io => Errno::EIO,
+            litebox::fs::errors::RenameError::PathError(path_error) => path_error.into(),
             _ => unimplemented!(),
         }
     }
@@ -176,31 +311,20 @@ impl From<litebox::fs::errors::RmdirError> for Errno {
     }
 }
 
-impl From<litebox::fs::errors::CloseError> for Errno {
-    fn from(value: litebox::fs::errors::CloseError) -> Self {
-        #[expect(clippy::match_single_binding)]
-        match value {
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::net::errors::CloseError> for Errno {
-    fn from(value: litebox::net::errors::CloseError) -> Self {
-        match value {
-            litebox::net::errors::CloseError::InvalidFd => Errno::EBADF,
-            _ => unimplemented!(),
-        }
-    }
-}
-
 impl From<litebox::fs::errors::ReadError> for Errno {
     fn from(value: litebox::fs::errors::ReadError) -> Self {
         match value {
             litebox::fs::errors::ReadError::ClosedFd => Errno::EBADF,
             litebox::fs::errors::ReadError::NotAFile => Errno::EISDIR,
             litebox::fs::errors::ReadError::NotForReading => Errno::EBADF,
+            litebox::fs::errors::ReadError::WouldBlock => Errno::EAGAIN,
+            litebox::fs::errors::ReadError::WaitError(e) => match e {
+                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
+                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
+            },
             litebox::fs::errors::ReadError::Io => Errno::EIO,
+            litebox::fs::errors::ReadError::Fault => Errno::EFAULT,
+            litebox::fs::errors::ReadError::InvalidOffset => Errno::EINVAL,
             _ => unimplemented!(),
         }
     }
@@ -211,7 +335,15 @@ impl From<litebox::fs::errors::WriteError> for Errno {
         match value {
             litebox::fs::errors::WriteError::NotAFile => Errno::EISDIR,
             litebox::fs::errors::WriteError::NotForWriting => Errno::EBADF,
+            litebox::fs::errors::WriteError::WouldBlock => Errno::EAGAIN,
+            litebox::fs::errors::WriteError::WaitError(e) => match e {
+                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
+                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
+            },
             litebox::fs::errors::WriteError::Io => Errno::EIO,
+            litebox::fs::errors::WriteError::Fault => Errno::EFAULT,
+            litebox::fs::errors::WriteError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::WriteError::InvalidOffset => Errno::EINVAL,
             _ => unimplemented!(),
         }
     }
@@ -227,6 +359,20 @@ impl From<litebox::fs::errors::SeekError> for Errno {
             litebox::fs::errors::SeekError::NonSeekable => Errno::ESPIPE,
             litebox::fs::errors::SeekError::NotOpenForSeeking => Errno::EBADF,
             litebox::fs::errors::SeekError::Io => Errno::EIO,
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::fs::errors::SymlinkError> for Errno {
+    fn from(value: litebox::fs::errors::SymlinkError) -> Self {
+        match value {
+            litebox::fs::errors::SymlinkError::PathError(path_error) => path_error.into(),
+            litebox::fs::errors::SymlinkError::AlreadyExists => Errno::EEXIST,
+            litebox::fs::errors::SymlinkError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::SymlinkError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::SymlinkError::NotSupported => Errno::EPERM,
+            litebox::fs::errors::SymlinkError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
@@ -248,8 +394,13 @@ impl From<litebox::fs::errors::MkdirError> for Errno {
 impl From<litebox::platform::page_mgmt::AllocationError> for Errno {
     fn from(value: litebox::platform::page_mgmt::AllocationError) -> Self {
         match value {
+            litebox::platform::page_mgmt::AllocationError::UnsupportedByPlatform => {
+                litebox_util_log::debug!("page allocation is unsupported by the platform");
+                Errno::ENOSYS
+            }
             litebox::platform::page_mgmt::AllocationError::Unaligned => Errno::EINVAL,
             litebox::platform::page_mgmt::AllocationError::BelowMinAddress => Errno::EPERM,
+            litebox::platform::page_mgmt::AllocationError::PermissionDenied => Errno::EACCES,
             litebox::platform::page_mgmt::AllocationError::OutOfMemory
             | litebox::platform::page_mgmt::AllocationError::AboveMaxAddress
             | litebox::platform::page_mgmt::AllocationError::AddressPartiallyInUse
@@ -297,9 +448,12 @@ impl From<crate::vmem::MappingError> for Errno {
         match value {
             crate::vmem::MappingError::UnAligned => Errno::EINVAL,
             crate::vmem::MappingError::OutOfMemory => Errno::ENOMEM,
+            crate::vmem::MappingError::MemoryAccess => Errno::EFAULT,
             crate::vmem::MappingError::BadFD(_) => Errno::EBADF,
-            crate::vmem::MappingError::NotAFile => Errno::EISDIR,
+            // Linux has no `mmap` for directories.
+            crate::vmem::MappingError::NotAFile => Errno::ENODEV,
             crate::vmem::MappingError::NotForReading => Errno::EACCES,
+            crate::vmem::MappingError::InvalidPermissions => Errno::EINVAL,
             crate::vmem::MappingError::MapError(e) => e.into(),
             crate::vmem::MappingError::ProtectError(e) => e.into(),
         }
@@ -315,7 +469,8 @@ impl From<litebox::platform::page_mgmt::RemapError> for Errno {
             litebox::platform::page_mgmt::RemapError::InvalidRange
             | litebox::platform::page_mgmt::RemapError::AlreadyAllocated
             | litebox::platform::page_mgmt::RemapError::AlreadyUnallocated => Errno::EFAULT,
-            litebox::platform::page_mgmt::RemapError::OutOfMemory => Errno::ENOMEM,
+            litebox::platform::page_mgmt::RemapError::OutOfMemory
+            | litebox::platform::page_mgmt::RemapError::PermissionDenied => Errno::ENOMEM,
             _ => unimplemented!(),
         }
     }
@@ -325,7 +480,10 @@ impl From<litebox::platform::page_mgmt::PermissionUpdateError> for Errno {
     fn from(value: litebox::platform::page_mgmt::PermissionUpdateError) -> Self {
         match value {
             litebox::platform::page_mgmt::PermissionUpdateError::Unaligned => Errno::EINVAL,
-            litebox::platform::page_mgmt::PermissionUpdateError::Unallocated => Errno::ENOMEM,
+            litebox::platform::page_mgmt::PermissionUpdateError::Unallocated
+            | litebox::platform::page_mgmt::PermissionUpdateError::OutOfMemory => Errno::ENOMEM,
+            litebox::platform::page_mgmt::PermissionUpdateError::PermissionDenied => Errno::EACCES,
+            litebox::platform::page_mgmt::PermissionUpdateError::PlatformFailure => Errno::EINVAL,
             _ => unimplemented!(),
         }
     }
@@ -347,200 +505,253 @@ impl From<litebox::fs::errors::FileStatusError> for Errno {
     fn from(value: litebox::fs::errors::FileStatusError) -> Self {
         match value {
             litebox::fs::errors::FileStatusError::ClosedFd => Errno::EBADF,
-            litebox::fs::errors::FileStatusError::Io => Errno::EIO,
             litebox::fs::errors::FileStatusError::PathError(path_error) => path_error.into(),
+            litebox::fs::errors::FileStatusError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::SocketError> for Errno {
-    fn from(value: litebox::net::errors::SocketError) -> Self {
+impl From<litebox::fs::errors::SetTimesError> for Errno {
+    fn from(value: litebox::fs::errors::SetTimesError) -> Self {
         match value {
-            litebox::net::errors::SocketError::UnsupportedProtocol(_) => Errno::EPROTONOSUPPORT,
+            litebox::fs::errors::SetTimesError::NotTheOwner => Errno::EPERM,
+            litebox::fs::errors::SetTimesError::AccessNotAllowed => Errno::EACCES,
+            litebox::fs::errors::SetTimesError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::SetTimesError::NotSupported => Errno::EOPNOTSUPP,
+            litebox::fs::errors::SetTimesError::ClosedFd => Errno::EBADF,
+            litebox::fs::errors::SetTimesError::Io => Errno::EIO,
+            litebox::fs::errors::SetTimesError::PathError(path_error) => path_error.into(),
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::AcceptError> for Errno {
-    fn from(value: litebox::net::errors::AcceptError) -> Self {
+impl From<litebox::fs::errors::FilePathError> for Errno {
+    fn from(value: litebox::fs::errors::FilePathError) -> Self {
         match value {
-            litebox::net::errors::AcceptError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::AcceptError::NotListening => Errno::EINVAL,
-            litebox::net::errors::AcceptError::NoConnectionsReady => Errno::EAGAIN,
+            litebox::fs::errors::FilePathError::ClosedFd => Errno::EBADF,
+            litebox::fs::errors::FilePathError::NoSuchFileOrDirectory => Errno::ENOENT,
+            litebox::fs::errors::FilePathError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::ShutdownError> for Errno {
-    fn from(value: litebox::net::errors::ShutdownError) -> Self {
+impl From<litebox::fs::errors::TerminalControlError> for Errno {
+    fn from(value: litebox::fs::errors::TerminalControlError) -> Self {
         match value {
-            litebox::net::errors::ShutdownError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::ShutdownError::NotConnected => Errno::ENOTCONN,
+            litebox::fs::errors::TerminalControlError::ClosedFd
+            | litebox::fs::errors::TerminalControlError::PathOnly => Errno::EBADF,
+            litebox::fs::errors::TerminalControlError::NotATerminal => Errno::ENOTTY,
+            litebox::fs::errors::TerminalControlError::InvalidControl => Errno::EINVAL,
+            litebox::fs::errors::TerminalControlError::WouldBlock => Errno::EAGAIN,
+            litebox::fs::errors::TerminalControlError::WaitError(e) => match e {
+                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
+                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
+            },
+            litebox::fs::errors::TerminalControlError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::BindError> for Errno {
-    fn from(value: litebox::net::errors::BindError) -> Self {
+impl From<litebox::fs::errors::LockError> for Errno {
+    fn from(value: litebox::fs::errors::LockError) -> Self {
+        use litebox::fs::errors::LockError;
         match value {
-            litebox::net::errors::BindError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::BindError::UnsupportedAddress(_) => Errno::EAFNOSUPPORT,
-            litebox::net::errors::BindError::PortAlreadyInUse(_) => Errno::EADDRINUSE,
-            litebox::net::errors::BindError::AlreadyBound => Errno::EINVAL,
+            LockError::ClosedFd | LockError::NotForLocking => Errno::EBADF,
+            LockError::WouldBlock => Errno::EAGAIN,
+            LockError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::ConnectError> for Errno {
-    fn from(value: litebox::net::errors::ConnectError) -> Self {
+impl From<litebox::fs::errors::StatusFlagsError> for Errno {
+    fn from(value: litebox::fs::errors::StatusFlagsError) -> Self {
         match value {
-            litebox::net::errors::ConnectError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::ConnectError::UnsupportedAddress(_) => Errno::EAFNOSUPPORT,
-            litebox::net::errors::ConnectError::PortAllocationFailure(_) => Errno::EADDRINUSE,
-            litebox::net::errors::ConnectError::Unaddressable => Errno::ECONNREFUSED,
-            litebox::net::errors::ConnectError::InProgress => Errno::EINPROGRESS,
-            litebox::net::errors::ConnectError::AlreadyInProgress => Errno::EALREADY,
-            litebox::net::errors::ConnectError::AlreadyConnected => Errno::EISCONN,
-            litebox::net::errors::ConnectError::InvalidState => Errno::ECONNREFUSED,
-            litebox::net::errors::ConnectError::TimedOut => Errno::ETIMEDOUT,
-            litebox::net::errors::ConnectError::ConnectionReset => Errno::ECONNRESET,
-            litebox::net::errors::ConnectError::ConnectionAborted => Errno::ECONNABORTED,
+            litebox::fs::errors::StatusFlagsError::ClosedFd
+            | litebox::fs::errors::StatusFlagsError::PathOnly => Errno::EBADF,
+            litebox::fs::errors::StatusFlagsError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::SocketAsyncError> for Errno {
-    fn from(value: litebox::net::errors::SocketAsyncError) -> Self {
+impl From<litebox::inet_socket::errors::SocketError> for Errno {
+    fn from(value: litebox::inet_socket::errors::SocketError) -> Self {
         match value {
-            litebox::net::errors::SocketAsyncError::ConnectionRefused => Errno::ECONNREFUSED,
-            litebox::net::errors::SocketAsyncError::ConnectionReset => Errno::ECONNRESET,
-            litebox::net::errors::SocketAsyncError::TimedOut => Errno::ETIMEDOUT,
+            litebox::inet_socket::errors::SocketError::UnsupportedType => Errno::ESOCKTNOSUPPORT,
+            litebox::inet_socket::errors::SocketError::BrokerUnavailable => Errno::EAFNOSUPPORT,
+            litebox::inet_socket::errors::SocketError::ResourceExhausted => Errno::ENOBUFS,
+            litebox::inet_socket::errors::SocketError::PermissionDenied => Errno::EACCES,
+            litebox::inet_socket::errors::SocketError::BackendFailure => Errno::EIO,
             _ => unimplemented!(),
         }
     }
 }
 
-impl TryFrom<Errno> for litebox::net::errors::SocketAsyncError {
+impl From<litebox::inet_socket::errors::AcceptError> for Errno {
+    fn from(value: litebox::inet_socket::errors::AcceptError) -> Self {
+        match value {
+            litebox::inet_socket::errors::AcceptError::NotListening => Errno::EINVAL,
+            litebox::inet_socket::errors::AcceptError::NoConnectionsReady
+            | litebox::inet_socket::errors::AcceptError::NonBlocking => Errno::EAGAIN,
+            litebox::inet_socket::errors::AcceptError::UnsupportedOperation => Errno::EOPNOTSUPP,
+            litebox::inet_socket::errors::AcceptError::OperationFailed(error) => error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::inet_socket::errors::BindError> for Errno {
+    fn from(value: litebox::inet_socket::errors::BindError) -> Self {
+        match value {
+            litebox::inet_socket::errors::BindError::UnsupportedAddress(_) => Errno::EAFNOSUPPORT,
+            litebox::inet_socket::errors::BindError::PortAlreadyInUse(_) => Errno::EADDRINUSE,
+            litebox::inet_socket::errors::BindError::UnsupportedOperation => Errno::EOPNOTSUPP,
+            litebox::inet_socket::errors::BindError::OperationFailed(error) => error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::inet_socket::errors::ConnectError> for Errno {
+    fn from(value: litebox::inet_socket::errors::ConnectError) -> Self {
+        match value {
+            litebox::inet_socket::errors::ConnectError::UnsupportedAddress(_) => {
+                Errno::EAFNOSUPPORT
+            }
+            litebox::inet_socket::errors::ConnectError::InProgress => Errno::EINPROGRESS,
+            litebox::inet_socket::errors::ConnectError::AlreadyInProgress => Errno::EALREADY,
+            litebox::inet_socket::errors::ConnectError::AlreadyConnected => Errno::EISCONN,
+            litebox::inet_socket::errors::ConnectError::InvalidState => Errno::ECONNREFUSED,
+            litebox::inet_socket::errors::ConnectError::TimedOut => Errno::ETIMEDOUT,
+            litebox::inet_socket::errors::ConnectError::OperationFailed(error) => error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::inet_socket::errors::SocketAsyncError> for Errno {
+    fn from(value: litebox::inet_socket::errors::SocketAsyncError) -> Self {
+        match value {
+            litebox::inet_socket::errors::SocketAsyncError::ConnectionRefused => {
+                Errno::ECONNREFUSED
+            }
+            litebox::inet_socket::errors::SocketAsyncError::ConnectionReset => Errno::ECONNRESET,
+            litebox::inet_socket::errors::SocketAsyncError::TimedOut => Errno::ETIMEDOUT,
+            litebox::inet_socket::errors::SocketAsyncError::ConnectionAborted => {
+                Errno::ECONNABORTED
+            }
+            litebox::inet_socket::errors::SocketAsyncError::NetworkUnreachable => {
+                Errno::ENETUNREACH
+            }
+            litebox::inet_socket::errors::SocketAsyncError::HostUnreachable => Errno::EHOSTUNREACH,
+            litebox::inet_socket::errors::SocketAsyncError::AddressInUse => Errno::EADDRINUSE,
+            litebox::inet_socket::errors::SocketAsyncError::AddressNotAvailable => {
+                Errno::EADDRNOTAVAIL
+            }
+            litebox::inet_socket::errors::SocketAsyncError::NotConnected => Errno::ENOTCONN,
+            litebox::inet_socket::errors::SocketAsyncError::InvalidArgument => Errno::EINVAL,
+            litebox::inet_socket::errors::SocketAsyncError::PolicyDenied => Errno::EACCES,
+            litebox::inet_socket::errors::SocketAsyncError::ResourceExhausted => Errno::ENOBUFS,
+            litebox::inet_socket::errors::SocketAsyncError::UnsupportedOperation => {
+                Errno::EOPNOTSUPP
+            }
+            litebox::inet_socket::errors::SocketAsyncError::BackendFailure => Errno::EIO,
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::inet_socket::errors::ShutdownError> for Errno {
+    fn from(value: litebox::inet_socket::errors::ShutdownError) -> Self {
+        match value {
+            litebox::inet_socket::errors::ShutdownError::Listening => Errno::ENOTCONN,
+            litebox::inet_socket::errors::ShutdownError::UnsupportedOperation => Errno::EOPNOTSUPP,
+            litebox::inet_socket::errors::ShutdownError::OperationFailed(error) => error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl TryFrom<Errno> for litebox::inet_socket::errors::SocketAsyncError {
     type Error = Errno;
 
     fn try_from(value: Errno) -> Result<Self, Self::Error> {
         match value {
-            Errno::ECONNREFUSED => Ok(litebox::net::errors::SocketAsyncError::ConnectionRefused),
-            Errno::ECONNRESET => Ok(litebox::net::errors::SocketAsyncError::ConnectionReset),
-            Errno::ETIMEDOUT => Ok(litebox::net::errors::SocketAsyncError::TimedOut),
+            Errno::ECONNREFUSED => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::ConnectionRefused)
+            }
+            Errno::ECONNRESET => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::ConnectionReset)
+            }
+            Errno::ETIMEDOUT => Ok(litebox::inet_socket::errors::SocketAsyncError::TimedOut),
+            Errno::ECONNABORTED => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::ConnectionAborted)
+            }
+            Errno::ENETUNREACH => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::NetworkUnreachable)
+            }
+            Errno::EHOSTUNREACH => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::HostUnreachable)
+            }
+            Errno::EADDRINUSE => Ok(litebox::inet_socket::errors::SocketAsyncError::AddressInUse),
+            Errno::EADDRNOTAVAIL => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::AddressNotAvailable)
+            }
+            Errno::ENOTCONN => Ok(litebox::inet_socket::errors::SocketAsyncError::NotConnected),
+            Errno::EINVAL => Ok(litebox::inet_socket::errors::SocketAsyncError::InvalidArgument),
+            Errno::EACCES => Ok(litebox::inet_socket::errors::SocketAsyncError::PolicyDenied),
+            Errno::ENOBUFS => Ok(litebox::inet_socket::errors::SocketAsyncError::ResourceExhausted),
+            Errno::EOPNOTSUPP => {
+                Ok(litebox::inet_socket::errors::SocketAsyncError::UnsupportedOperation)
+            }
+            Errno::EIO => Ok(litebox::inet_socket::errors::SocketAsyncError::BackendFailure),
             _ => Err(value),
         }
     }
 }
 
-impl From<litebox::net::errors::LocalAddrError> for Errno {
-    fn from(value: litebox::net::errors::LocalAddrError) -> Self {
+impl From<litebox::inet_socket::errors::RemoteAddrError> for Errno {
+    fn from(value: litebox::inet_socket::errors::RemoteAddrError) -> Self {
         match value {
-            litebox::net::errors::LocalAddrError::InvalidFd => Errno::EBADF,
+            litebox::inet_socket::errors::RemoteAddrError::NotConnected => Errno::ENOTCONN,
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::errors::RemoteAddrError> for Errno {
-    fn from(value: litebox::net::errors::RemoteAddrError) -> Self {
+impl From<litebox::inet_socket::errors::ListenError> for Errno {
+    fn from(value: litebox::inet_socket::errors::ListenError) -> Self {
         match value {
-            litebox::net::errors::RemoteAddrError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::RemoteAddrError::NotConnected => Errno::ENOTCONN,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::net::errors::ListenError> for Errno {
-    fn from(value: litebox::net::errors::ListenError) -> Self {
-        match value {
-            litebox::net::errors::ListenError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::ListenError::InvalidAddress => Errno::EINVAL,
-            litebox::net::errors::ListenError::InvalidState => Errno::EINVAL,
-            litebox::net::errors::ListenError::NoAvailableFreeEphemeralPorts => Errno::ENOSPC,
+            litebox::inet_socket::errors::ListenError::InvalidAddress => Errno::EINVAL,
+            litebox::inet_socket::errors::ListenError::InvalidState => Errno::EINVAL,
+            litebox::inet_socket::errors::ListenError::UnsupportedOperation => Errno::EOPNOTSUPP,
+            litebox::inet_socket::errors::ListenError::OperationFailed(error) => error.into(),
 
             _ => unimplemented!(),
         }
     }
 }
 
-impl From<litebox::net::local_ports::LocalPortAllocationError> for Errno {
-    fn from(value: litebox::net::local_ports::LocalPortAllocationError) -> Self {
+impl From<litebox::inet_socket::errors::SocketWriteError> for Errno {
+    fn from(value: litebox::inet_socket::errors::SocketWriteError) -> Self {
         match value {
-            litebox::net::local_ports::LocalPortAllocationError::AlreadyInUse(_) => {
-                Errno::EADDRINUSE
-            }
-            litebox::net::local_ports::LocalPortAllocationError::NoAvailableFreePorts => {
-                Errno::EAGAIN
-            }
-        }
-    }
-}
-
-impl From<litebox::net::errors::SendError> for Errno {
-    fn from(value: litebox::net::errors::SendError) -> Self {
-        match value {
-            litebox::net::errors::SendError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::SendError::SocketInInvalidState => Errno::EPIPE,
-            litebox::net::errors::SendError::Unaddressable => Errno::EINVAL,
-            litebox::net::errors::SendError::BufferFull => Errno::EAGAIN,
-            litebox::net::errors::SendError::PortAllocationFailure(e) => e.into(),
-            litebox::net::errors::SendError::UnnecessaryDestinationAddress => Errno::EISCONN,
-            litebox::net::errors::SendError::DestinationAddressRequired => Errno::EDESTADDRREQ,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::net::socket_channel::ChannelWriteError> for Errno {
-    fn from(value: litebox::net::socket_channel::ChannelWriteError) -> Self {
-        match value {
-            litebox::net::socket_channel::ChannelWriteError::WriteShutdown
-            | litebox::net::socket_channel::ChannelWriteError::NotConnected
-            | litebox::net::socket_channel::ChannelWriteError::ConnectionClosed => Errno::EPIPE,
-            litebox::net::socket_channel::ChannelWriteError::Unaddressable => Errno::EINVAL,
-            litebox::net::socket_channel::ChannelWriteError::BufferFull => Errno::EAGAIN,
-            litebox::net::socket_channel::ChannelWriteError::DestinationAddressRequired => {
+            litebox::inet_socket::errors::SocketWriteError::WriteShutdown
+            | litebox::inet_socket::errors::SocketWriteError::NotConnected
+            | litebox::inet_socket::errors::SocketWriteError::ConnectionClosed => Errno::EPIPE,
+            litebox::inet_socket::errors::SocketWriteError::Unaddressable => Errno::EINVAL,
+            litebox::inet_socket::errors::SocketWriteError::BufferFull
+            | litebox::inet_socket::errors::SocketWriteError::NonBlocking => Errno::EAGAIN,
+            litebox::inet_socket::errors::SocketWriteError::MessageTooLong => Errno::EMSGSIZE,
+            litebox::inet_socket::errors::SocketWriteError::DestinationAddressRequired => {
                 Errno::EDESTADDRREQ
             }
-        }
-    }
-}
-
-impl From<litebox::net::errors::ReceiveError> for Errno {
-    fn from(value: litebox::net::errors::ReceiveError) -> Self {
-        match value {
-            litebox::net::errors::ReceiveError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::ReceiveError::SocketInInvalidState => Errno::EAGAIN,
-            litebox::net::errors::ReceiveError::OperationFinished => Errno::ESHUTDOWN,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::net::errors::SetTcpOptionError> for Errno {
-    fn from(value: litebox::net::errors::SetTcpOptionError) -> Self {
-        match value {
-            litebox::net::errors::SetTcpOptionError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::SetTcpOptionError::NotTcpSocket => Errno::ENOPROTOOPT,
-            _ => unimplemented!(),
-        }
-    }
-}
-
-impl From<litebox::net::errors::GetTcpOptionError> for Errno {
-    fn from(value: litebox::net::errors::GetTcpOptionError) -> Self {
-        match value {
-            litebox::net::errors::GetTcpOptionError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::GetTcpOptionError::NotTcpSocket => Errno::ENOPROTOOPT,
-            _ => unimplemented!(),
+            litebox::inet_socket::errors::SocketWriteError::Fault => Errno::EFAULT,
+            litebox::inet_socket::errors::SocketWriteError::Socket(error) => error.into(),
         }
     }
 }
@@ -553,10 +764,42 @@ where
         match value {
             litebox::event::polling::TryOpError::TryAgain => Errno::EAGAIN,
             litebox::event::polling::TryOpError::WaitError(e) => match e {
-                litebox::event::wait::WaitError::Interrupted => Errno::EINTR,
+                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
                 litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
             },
             litebox::event::polling::TryOpError::Other(e) => e.into(),
+        }
+    }
+}
+
+impl From<litebox::sync::futex::shared::SharedFutexError> for Errno {
+    /// Maps broker failures, which Linux futexes cannot have, to the errnos LiteBox reports for
+    /// other broker objects.
+    fn from(value: litebox::sync::futex::shared::SharedFutexError) -> Self {
+        use litebox::sync::futex::shared::SharedFutexError;
+        match value {
+            SharedFutexError::ResourceExhausted => Errno::ENOMEM,
+            SharedFutexError::PermissionDenied => Errno::EACCES,
+            SharedFutexError::Io | SharedFutexError::Unavailable => Errno::EIO,
+            _ => Errno::EIO,
+        }
+    }
+}
+
+impl From<litebox::event::readiness_queue::ReadinessQueueError> for Errno {
+    fn from(value: litebox::event::readiness_queue::ReadinessQueueError) -> Self {
+        use litebox::event::readiness_queue::ReadinessQueueError;
+        match value {
+            ReadinessQueueError::AlreadyRegistered => Errno::EEXIST,
+            ReadinessQueueError::NotRegistered => Errno::ENOENT,
+            ReadinessQueueError::UnsupportedTarget | ReadinessQueueError::PermissionDenied => {
+                Errno::EPERM
+            }
+            ReadinessQueueError::WouldBlock => Errno::EAGAIN,
+            ReadinessQueueError::ResourceExhausted => Errno::ENOSPC,
+            ReadinessQueueError::OutOfMemory => Errno::ENOMEM,
+            ReadinessQueueError::Io | ReadinessQueueError::Unavailable => Errno::EIO,
+            _ => Errno::EIO,
         }
     }
 }
@@ -565,8 +808,12 @@ impl From<litebox::fs::errors::ReadDirError> for Errno {
     fn from(value: litebox::fs::errors::ReadDirError) -> Self {
         match value {
             litebox::fs::errors::ReadDirError::NotADirectory => Errno::ENOTDIR,
-            litebox::fs::errors::ReadDirError::NotOpenForReading => Errno::EBADF,
-            _ => unimplemented!(),
+            litebox::fs::errors::ReadDirError::Removed => Errno::ENOENT,
+            litebox::fs::errors::ReadDirError::ClosedFd
+            | litebox::fs::errors::ReadDirError::NotForReading
+            | litebox::fs::errors::ReadDirError::NotOpenForReading => Errno::EBADF,
+            litebox::fs::errors::ReadDirError::BufferTooSmall => Errno::EINVAL,
+            _ => Errno::EIO,
         }
     }
 }
@@ -577,47 +824,77 @@ impl From<litebox::sync::futex::FutexError> for Errno {
             litebox::sync::futex::FutexError::NotAligned => Errno::EINVAL,
             litebox::sync::futex::FutexError::ImmediatelyWokenBecauseValueMismatch => Errno::EAGAIN,
             litebox::sync::futex::FutexError::WaitError(e) => match e {
-                litebox::event::wait::WaitError::Interrupted => Errno::EINTR,
+                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
                 litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
             },
             litebox::sync::futex::FutexError::Fault => Errno::EFAULT,
+            litebox::sync::futex::FutexError::Shared(error) => error.into(),
         }
     }
 }
 
-impl From<litebox::pipes::errors::ReadError> for Errno {
-    fn from(value: litebox::pipes::errors::ReadError) -> Self {
+impl From<litebox::unix_socket::errors::UnixSocketError> for Errno {
+    fn from(value: litebox::unix_socket::errors::UnixSocketError) -> Self {
+        use litebox::unix_socket::errors::UnixSocketError;
+        use litebox_broker_protocol::fs::FileError;
+        use litebox_broker_protocol::unix_socket::UnixSocketError as SocketError;
         match value {
-            litebox::pipes::errors::ReadError::ClosedFd => Errno::EBADFD,
-            litebox::pipes::errors::ReadError::NotForReading => Errno::EINVAL,
-            litebox::pipes::errors::ReadError::WouldBlock => Errno::EWOULDBLOCK,
-            _ => todo!(),
+            UnixSocketError::Socket(error) => match error {
+                SocketError::AddressInUse => Errno::EADDRINUSE,
+                SocketError::ConnectionRefused => Errno::ECONNREFUSED,
+                SocketError::WrongType => Errno::EPROTOTYPE,
+                SocketError::InvalidArgument => Errno::EINVAL,
+                SocketError::AlreadyConnected => Errno::EISCONN,
+                SocketError::NotConnected => Errno::ENOTCONN,
+                SocketError::Unsupported => Errno::EOPNOTSUPP,
+                SocketError::MessageTooLarge => Errno::EMSGSIZE,
+                SocketError::BrokenPipe => Errno::EPIPE,
+                SocketError::NotPermitted => Errno::EPERM,
+                SocketError::ConnectionReset => Errno::ECONNRESET,
+                SocketError::TooManyReferences => Errno::ETOOMANYREFS,
+                SocketError::File(error) => match error {
+                    FileError::NoSuchFileOrDirectory | FileError::MissingComponent => Errno::ENOENT,
+                    FileError::AccessNotAllowed
+                    | FileError::NoWritePermissions
+                    | FileError::NoSearchPermissions => Errno::EACCES,
+                    FileError::ReadOnlyFs => Errno::EROFS,
+                    FileError::AlreadyExists => Errno::EADDRINUSE,
+                    FileError::InvalidPathname => Errno::EINVAL,
+                    FileError::ComponentNotDirectory | FileError::NotDirectory => Errno::ENOTDIR,
+                    _ => Errno::EIO,
+                },
+                _ => Errno::EIO,
+            },
+            UnixSocketError::Closed => Errno::EBADF,
+            UnixSocketError::WouldBlock => Errno::EAGAIN,
+            UnixSocketError::Interrupted => Errno::EINTR,
+            UnixSocketError::WaitError(error) => match error {
+                litebox::event::wait::WaitError::Interrupted => Errno::ERESTARTSYS,
+                litebox::event::wait::WaitError::TimedOut => Errno::ETIMEDOUT,
+            },
+            UnixSocketError::ResourceExhausted => Errno::ENOBUFS,
+            UnixSocketError::OutOfMemory => Errno::ENOMEM,
+            UnixSocketError::PermissionDenied => Errno::EACCES,
+            UnixSocketError::Unsupported => Errno::EINVAL,
+            UnixSocketError::Fault => Errno::EFAULT,
+            _ => Errno::EIO,
         }
     }
 }
 
-impl From<litebox::pipes::errors::WriteError> for Errno {
-    fn from(value: litebox::pipes::errors::WriteError) -> Self {
+impl From<litebox::fs::errors::SharedObjectError> for Errno {
+    fn from(value: litebox::fs::errors::SharedObjectError) -> Self {
         match value {
-            litebox::pipes::errors::WriteError::ClosedFd => Errno::EBADF,
-            litebox::pipes::errors::WriteError::ReadEndClosed => Errno::EPIPE,
-            litebox::pipes::errors::WriteError::NotForWriting => Errno::EINVAL,
-            litebox::pipes::errors::WriteError::WouldBlock => Errno::EWOULDBLOCK,
-            _ => todo!(),
-        }
-    }
-}
-
-impl From<litebox::pipes::errors::CloseError> for Errno {
-    fn from(_value: litebox::pipes::errors::CloseError) -> Self {
-        todo!()
-    }
-}
-
-impl From<litebox::pipes::errors::ClosedError> for Errno {
-    fn from(value: litebox::pipes::errors::ClosedError) -> Self {
-        match value {
-            litebox::pipes::errors::ClosedError::ClosedFd => Errno::EBADF,
+            litebox::fs::errors::SharedObjectError::ClosedFd
+            | litebox::fs::errors::SharedObjectError::PathOnly => Errno::EBADF,
+            litebox::fs::errors::SharedObjectError::IsDirectory
+            | litebox::fs::errors::SharedObjectError::Unsupported => Errno::ENODEV,
+            litebox::fs::errors::SharedObjectError::NotForReading => Errno::EACCES,
+            litebox::fs::errors::SharedObjectError::Overflow => Errno::EOVERFLOW,
+            // `mmap` has no `EIO`; it reports a failure to set the mapping up as `ENOMEM`.
+            litebox::fs::errors::SharedObjectError::NoMemory
+            | litebox::fs::errors::SharedObjectError::Io => Errno::ENOMEM,
+            _ => unimplemented!(),
         }
     }
 }
@@ -630,12 +907,15 @@ impl From<litebox::fs::errors::TruncateError> for Errno {
             litebox::fs::errors::TruncateError::NotOpenForWriting => Errno::EBADF,
             litebox::fs::errors::TruncateError::IsTerminalDevice => Errno::EINVAL,
             litebox::fs::errors::TruncateError::ClosedFd => Errno::EBADF,
+            // `ETXTBSY` is what `truncate` and `open(O_TRUNC)` report for a file the system
+            // keeps in use, whereas `EBUSY` is not among their documented errors.
+            litebox::fs::errors::TruncateError::Busy => Errno::ETXTBSY,
+            litebox::fs::errors::TruncateError::NoSpace => Errno::ENOSPC,
             litebox::fs::errors::TruncateError::Io => Errno::EIO,
         }
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 impl From<litebox::platform::ArchSpecificError> for Errno {
     fn from(value: litebox::platform::ArchSpecificError) -> Self {
         match value {
@@ -648,6 +928,34 @@ impl From<litebox::platform::ArchSpecificError> for Errno {
             litebox::platform::ArchSpecificError::RegisterReserved => Errno::EINVAL,
             litebox::platform::ArchSpecificError::RegisterUnpermittedValue => Errno::EPERM,
             _ => unimplemented!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Errno;
+    use litebox::process::ProcessError;
+
+    #[test]
+    fn process_errors_map_to_linux_errno() {
+        let cases = [
+            (ProcessError::PolicyDenied, Errno::EPERM),
+            (ProcessError::Unavailable, Errno::ENOSYS),
+            (ProcessError::Busy, Errno::EAGAIN),
+            (ProcessError::ResourceExhausted, Errno::EAGAIN),
+            (ProcessError::OutOfMemory, Errno::ENOMEM),
+            (ProcessError::ServiceFailed, Errno::EIO),
+            (ProcessError::InvalidChild, Errno::EIO),
+            (ProcessError::NoSuchProcess, Errno::ESRCH),
+            (ProcessError::NotControllingTerminal, Errno::ENOTTY),
+            (ProcessError::NoSuchProcessGroup, Errno::ESRCH),
+            (ProcessError::NotInSession, Errno::EPERM),
+            (ProcessError::HandleClosed, Errno::EBADF),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(Errno::from(error), expected);
         }
     }
 }

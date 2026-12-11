@@ -422,7 +422,6 @@ const BENCHMARKS: &[(&str, BenchFn)] = benchtable![
     rewriter_node,
     run_rewritten_node,
     rewriter_iperf3,
-    run_rewritten_iperf3,
     //
 ];
 
@@ -451,9 +450,16 @@ fn run_rewritten_hello_static(ctx: BenchCtx<'_>) -> Result<()> {
         is_init,
         lock_tracing,
     } = ctx;
+    let tar_file = sh.current_dir().join("hello_static_rootfs.tar");
     if is_init {
         rewriter_hello_static(ctx.with_init(true))?;
         rewriter_hello_static(ctx.with_init(false))?;
+        sh.remove_path(&tar_file)?;
+        cmd!(
+            sh,
+            "tar --format=ustar -cf {tar_file} hello_static_rewritten"
+        )
+        .run()?;
         let features: &[&str] = if lock_tracing {
             &["--features", "lock_tracing"]
         } else {
@@ -464,11 +470,15 @@ fn run_rewritten_hello_static(ctx: BenchCtx<'_>) -> Result<()> {
             "cargo build -p litebox_runner_linux_userland --release {features...}"
         )
         .run()?;
+        cmd!(sh, "cargo build -p litebox_broker_userland --release").run()?;
     } else {
+        let broker = project_root.join("target/release/litebox-broker-userland");
+        let runner = project_root.join("target/release/litebox_runner_linux_userland");
         cmd!(
             sh,
-            "{project_root}/target/release/litebox_runner_linux_userland --unstable hello_static_rewritten"
-        ).run()?;
+            "{broker} --fs-initial-files {tar_file} --runner {runner} /hello_static_rewritten"
+        )
+        .run()?;
     }
     Ok(())
 }
@@ -587,9 +597,13 @@ fn run_rewritten_node(ctx: BenchCtx<'_>) -> Result<()> {
         rewriter_node(ctx.with_init(false))?;
 
         let tar_base_dir = sh.current_dir().join("node_tar_base");
-        sh.write_file(tar_base_dir.join("hello_world.js"), HELLO_WORLD_JS)?;
-        let libs = find_dependencies(sh, "node")?;
         sh.create_dir(&tar_base_dir)?;
+        sh.write_file(tar_base_dir.join("hello_world.js"), HELLO_WORLD_JS)?;
+        std::fs::copy(
+            sh.current_dir().join("node_rewritten"),
+            tar_base_dir.join("node_rewritten"),
+        )?;
+        let libs = find_dependencies(sh, "node")?;
         for lib in libs {
             let dest_path = tar_base_dir
                 .join(lib.strip_prefix("/").unwrap_or_else(|_| {
@@ -619,11 +633,14 @@ fn run_rewritten_node(ctx: BenchCtx<'_>) -> Result<()> {
             "cargo build -p litebox_runner_linux_userland {release...} {features...}"
         )
         .run()?;
+        cmd!(sh, "cargo build -p litebox_broker_userland {release...}").run()?;
     } else {
         let mode = if release_mode { "release" } else { "debug" };
+        let broker = project_root.join(format!("target/{mode}/litebox-broker-userland"));
+        let runner = project_root.join(format!("target/{mode}/litebox_runner_linux_userland"));
         cmd!(
             sh,
-            "{project_root}/target/{mode}/litebox_runner_linux_userland --unstable --env HOME=/ --initial-files {tar_file} node_rewritten hello_world.js"
+            "{broker} --fs-initial-files {tar_file} --runner {runner} --env HOME=/ /node_rewritten hello_world.js"
         ).run()?;
     }
     Ok(())
@@ -650,6 +667,10 @@ fn rewriter_iperf3(ctx: BenchCtx) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    dead_code,
+    reason = "requires explicit broker TCP publication from a later PR"
+)]
 fn run_rewritten_iperf3(ctx: BenchCtx<'_>) -> Result<()> {
     let BenchCtx {
         sh,
@@ -695,55 +716,11 @@ fn run_rewritten_iperf3(ctx: BenchCtx<'_>) -> Result<()> {
             "cargo build -p litebox_runner_linux_userland {release...} {features...}"
         )
         .run()?;
+        cmd!(sh, "cargo build -p litebox_broker_userland {release...}").run()?;
     } else {
-        let mode = if release_mode { "release" } else { "debug" };
-        let iperf3_host = locate_command(sh, "iperf3")?;
-        let runner = format!(
-            "{}/target/{mode}/litebox_runner_linux_userland",
-            project_root.display()
-        );
-        let iperf3_rewritten = sh.current_dir().join("iperf3_rewritten");
-
-        // Spawn the sandboxed iperf3 server in a background thread so we can run the client
-        // from the host side. The server uses `-1` to exit after handling one client.
-        let server_handle = std::thread::spawn(move || -> Result<()> {
-            let sh = xshell::Shell::new()?;
-            cmd!(
-                sh,
-                "{runner} --unstable --env LD_LIBRARY_PATH=/lib64:/lib32:/lib --env HOME=/ --tun-device-name tun99 --initial-files {tar_file} {iperf3_rewritten} -s -1 -B 10.0.0.2"
-            ).run()?;
-            Ok(())
-        });
-
-        // Retry the client connection until the server is ready, using a short
-        // connect-timeout so we don't waste time sleeping for a fixed duration.
-        debug!("Connecting iperf3 client to sandboxed server");
-        let client_sh = xshell::Shell::new()?;
-        let max_attempts = 50;
-        for attempt in 1..=max_attempts {
-            let result = cmd!(
-                client_sh,
-                "{iperf3_host} -c 10.0.0.2 --bytes 1G --connect-timeout 50"
-            )
-            .quiet()
-            .ignore_stdout()
-            .ignore_stderr()
-            .run();
-            if result.is_ok() {
-                break;
-            }
-            if attempt == max_attempts {
-                return Err(anyhow!(
-                    "iperf3 client failed to connect after {max_attempts} attempts"
-                ));
-            }
-            debug!(attempt, "iperf3 client connection failed, retrying");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        server_handle
-            .join()
-            .map_err(|e| anyhow!("iperf3 server thread panicked: {e:?}"))??;
+        return Err(anyhow!(
+            "sandboxed iperf3 server benchmarks require explicit broker TCP publication"
+        ));
     }
     Ok(())
 }

@@ -29,6 +29,17 @@ impl Pty {
             )
         };
         assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+        // Only the stdio a test chooses may reach its children.
+        for fd in [master, slave] {
+            // SAFETY: fd is an owned file descriptor returned by openpty above.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(
+                rc,
+                0,
+                "fcntl(F_SETFD) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
 
         // SAFETY: master is an owned file descriptor returned by openpty above.
         let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
@@ -76,6 +87,53 @@ impl Pty {
 
     pub fn close_slave(&mut self) {
         drop(self.slave.take());
+    }
+
+    pub fn slave(&self) -> &std::fs::File {
+        self.slave.as_ref().expect("PTY slave is already closed")
+    }
+
+    /// The slave's terminal attributes: input, output, control, and local
+    /// modes, and control characters.
+    pub fn attributes(
+        &self,
+    ) -> (
+        libc::tcflag_t,
+        libc::tcflag_t,
+        libc::tcflag_t,
+        libc::tcflag_t,
+        [libc::cc_t; libc::NCCS],
+    ) {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: termios contains only integer fields.
+        let mut attributes: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: the slave is live and attributes is writable storage for its attributes.
+        assert_eq!(
+            unsafe { libc::tcgetattr(self.slave().as_raw_fd(), &raw mut attributes) },
+            0
+        );
+        (
+            attributes.c_iflag,
+            attributes.c_oflag,
+            attributes.c_cflag,
+            attributes.c_lflag,
+            attributes.c_cc,
+        )
+    }
+
+    pub fn set_window_size(&self, rows: u16, columns: u16) {
+        use std::os::fd::AsRawFd as _;
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: master is a live PTY and size is a valid winsize.
+        assert_eq!(
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) },
+            0
+        );
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) {

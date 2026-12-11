@@ -6,12 +6,14 @@
 #![no_std]
 #![allow(non_camel_case_types)]
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_uint};
 use core::time::Duration;
 use int_enum::IntEnum;
-use litebox::{
-    fs::OFlags,
-    utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
+use litebox::utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _};
+use litebox_broker_protocol::fs::{FileMode, FileNodeInfo, FileStatus, FileType, FileUser};
+use litebox_broker_protocol::terminal::{
+    ControlCharacters, GUEST_ATTRIBUTES_LEN, InputFlags, LocalFlags, OutputFlags, TerminalSettings,
+    WindowSize,
 };
 use syscalls::Sysno;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
@@ -19,14 +21,42 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::signal::SigSet;
 
 pub mod errno;
+#[cfg(target_arch = "aarch64")]
+pub mod hwcap;
 pub mod loader;
 pub mod mm;
+pub mod program_startup;
 pub mod signal;
+mod guest_vector_state {
+    cfg_if::cfg_if! {
+        if #[cfg(target_arch = "x86_64")] {
+            pub type Selected = litebox::arch::x86_64::xstate::XsaveArea;
+        } else if #[cfg(target_arch = "aarch64")] {
+            pub type Selected = litebox::arch::aarch64::vector::VectorArea;
+        } else if #[cfg(target_arch = "riscv64")] {
+            pub type Selected = litebox::arch::riscv64::fp::FpState;
+        } else {
+            pub type Selected = ();
+        }
+    }
+}
+pub use guest_vector_state::Selected as GuestVectorState;
 pub mod vmem;
 
 extern crate alloc;
 
 use litebox::user_pointers::{UserPtr, UserPtrMut};
+
+#[cfg(test)]
+mod tests;
+
+/// Host page size in bytes.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub const HOST_PAGE_SIZE: usize = 4096;
+
+/// Host page size in bytes.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const HOST_PAGE_SIZE: usize = 16384;
 
 // TODO(jayb): Should errno::Errno be publicly re-exported?
 
@@ -37,6 +67,117 @@ pub const STDIN_FILENO: i32 = 0;
 pub const STDOUT_FILENO: i32 = 1;
 pub const STDERR_FILENO: i32 = 2;
 
+bitflags::bitflags! {
+    /// `shm_perm.mode` of a shared memory segment. Its low nine bits are the segment's mode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShmMode: u32 {
+        /// The segment is marked for removal.
+        const SHM_DEST = 0o1000;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `shmflg` argument to `shmget(2)`. Its low nine bits are the new segment's mode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShmgetFlags: core::ffi::c_int {
+        const IPC_CREAT = 0o1000;
+        const IPC_EXCL = 0o2000;
+        const SHM_HUGETLB = 0o4000;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `shmflg` argument to `shmat(2)`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ShmatFlags: core::ffi::c_int {
+        const SHM_RDONLY = 0o10000;
+        const SHM_RND = 0o20000;
+        const SHM_REMAP = 0o40000;
+        const SHM_EXEC = 0o100000;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+/// `cmd` argument to `shmctl(2)`, limited to the supported commands.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntEnum)]
+pub enum ShmctlCmd {
+    /// `IPC_RMID`.
+    Remove = 0,
+    /// `IPC_SET`.
+    Set = 1,
+    /// `IPC_STAT`.
+    Stat = 2,
+    /// `IPC_INFO`, which reads [`ShmLimits`].
+    Limits = 3,
+    /// `SHM_STAT`, which takes an index rather than a segment ID.
+    StatIndex = 13,
+    /// `SHM_INFO`, which reads [`ShmUsage`].
+    Usage = 14,
+    /// `SHM_STAT_ANY`, `SHM_STAT` without the read permission check.
+    StatIndexAny = 15,
+}
+
+/// Linux `ipc64_perm` on x86-64 and AArch64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable)]
+pub struct IpcPerm {
+    pub key: i32,
+    pub uid: u32,
+    pub gid: u32,
+    pub cuid: u32,
+    pub cgid: u32,
+    pub mode: u32,
+    pub seq: u16,
+    pub reserved_pad: [u8; 6],
+    pub reserved: [u64; 2],
+}
+
+/// Linux `shmid64_ds` passed to `shmctl` on x86-64 and AArch64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable)]
+pub struct ShmidDs {
+    pub shm_perm: IpcPerm,
+    pub shm_segsz: u64,
+    pub shm_atime: i64,
+    pub shm_dtime: i64,
+    pub shm_ctime: i64,
+    pub shm_cpid: i32,
+    pub shm_lpid: i32,
+    pub shm_nattch: u64,
+    pub reserved: [u64; 2],
+}
+
+/// Linux `shminfo64`, which `shmctl(IPC_INFO)` writes, on x86-64 and AArch64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable)]
+pub struct ShmLimits {
+    pub shmmax: u64,
+    pub shmmin: u64,
+    pub shmmni: u64,
+    pub shmseg: u64,
+    pub shmall: u64,
+    pub unused: [u64; 4],
+}
+
+/// Linux `shm_info`, which `shmctl(SHM_INFO)` writes, on x86-64 and AArch64.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable)]
+pub struct ShmUsage {
+    pub used_ids: i32,
+    pub pad: [u8; 4],
+    pub shm_tot: u64,
+    pub shm_rss: u64,
+    pub shm_swp: u64,
+    pub swap_attempts: u64,
+    pub swap_successes: u64,
+}
+
 // linux/futex.h
 pub const FUTEX_WAIT: i32 = 0;
 pub const FUTEX_WAKE: i32 = 1;
@@ -45,12 +186,99 @@ pub const FUTEX_REQUEUE: i32 = 3;
 // linux/time.h
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+pub const CLOCK_MONOTONIC_RAW: i32 = 4;
 pub const CLOCK_REALTIME_COARSE: i32 = 5;
 pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
+pub const CLOCK_BOOTTIME: i32 = 7;
 
 /// Special value `libc::AT_FDCWD` used to indicate openat should use
 /// the current working directory.
 pub const AT_FDCWD: i32 = -100;
+
+bitflags::bitflags! {
+    /// `O_*` constants for use with open, ...
+    #[repr(transparent)]
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+    pub struct OFlags: c_uint {
+        /// `O_RDONLY`: read-only
+        const RDONLY = 0x0;
+        /// `O_WRONLY`: write-only
+        const WRONLY = 0x1;
+        /// `O_RDWR`: read/write.
+        ///
+        /// This is not equal to `RDONLY | WRONLY`. It's a distinct flag.
+        const RDWR = 0x2;
+        /// `O_APPEND`: append mode
+        const APPEND = 0x400;
+        /// `O_ASYNC`: signal-driven I/O
+        const ASYNC = 0x2000;
+        /// `O_CLOEXEC`: close-on-exec flag
+        const CLOEXEC = 0x80000;
+        /// `O_CREAT`: if path does not exist, create it as a regular file
+        const CREAT = 0x40;
+        /// `O_DIRECT`: try to minimize cache effects of I/O
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        const DIRECT = 0x4000;
+        #[cfg(target_arch = "aarch64")]
+        const DIRECT = 0x10000;
+        /// `O_DIRECTORY`: fail if not a directory
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        const DIRECTORY = 0x10000;
+        #[cfg(target_arch = "aarch64")]
+        const DIRECTORY = 0x4000;
+        /// `O_DSYNC`: write operations on the file will complete according to the requirements of
+        /// synchronized I/O *data* integrity completion.
+        const DSYNC = 0x1000;
+        /// `O_EXCL`: exclusive use
+        const EXCL = 0x80;
+        /// `O_LARGEFILE`: allow large file support
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        const LARGEFILE = 0x8000;
+        #[cfg(target_arch = "aarch64")]
+        const LARGEFILE = 0x20000;
+        /// `O_NOATIME`: do not update access time
+        const NOATIME = 0x40000;
+        /// `O_NOCTTY`: do not assign controlling terminal
+        const NOCTTY = 0x100;
+        /// `O_NOFOLLOW`: fail if the path does not point to a regular file
+        #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+        const NOFOLLOW = 0x20000;
+        #[cfg(target_arch = "aarch64")]
+        const NOFOLLOW = 0x8000;
+        /// `O_NDELAY`: non-blocking mode (same as NONBLOCK)
+        const NDELAY = 0x800;
+        /// `O_NONBLOCK`: non-blocking mode (same as NDELAY)
+        const NONBLOCK = 0x800;
+        /// `O_PATH`: open a file descriptor for path resolution only
+        const PATH = 0x200000;
+        /// `O_SYNC`: write operations on the file will complete according to the requirements of
+        /// synchronized I/O file integrity completion (by contrast with the synchronized I/O data
+        /// integrity completion provided by `O_DSYNC`.)
+        const SYNC = 0x101000;
+        /// `O_TMPFILE`: create an unnamed temporary file
+        const TMPFILE = 0x400000 | Self::DIRECTORY.bits();
+        /// `O_TRUNC`: truncate the file to zero length
+        const TRUNC = 0x200;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+
+        /// All file status flags + access modes
+        const STATUS_FLAGS_MASK = Self::APPEND.bits()
+            | Self::NONBLOCK.bits()
+            | Self::DSYNC.bits()
+            | Self::ASYNC.bits()
+            | Self::DIRECT.bits()
+            | Self::LARGEFILE.bits()
+            | Self::NOATIME.bits()
+            | Self::SYNC.bits()
+            | Self::PATH.bits()
+            | Self::RDONLY.bits()
+            | Self::WRONLY.bits()
+            | Self::RDWR.bits();
+    }
+}
 
 /// Encoding for ioctl commands.
 pub mod ioctl {
@@ -226,6 +454,8 @@ bitflags::bitflags! {
 #[repr(u32)]
 #[derive(IntEnum)]
 pub enum InodeType {
+    /// Anonymous inode with no file-type mode bits.
+    Anonymous = 0,
     /// FIFO (named pipe)
     NamedPipe = 0o010000,
     /// character device
@@ -242,13 +472,16 @@ pub enum InodeType {
     Socket = 0o140000,
 }
 
-impl From<litebox::fs::FileType> for InodeType {
-    fn from(value: litebox::fs::FileType) -> Self {
+impl From<FileType> for InodeType {
+    fn from(value: FileType) -> Self {
         match value {
-            litebox::fs::FileType::RegularFile => InodeType::File,
-            litebox::fs::FileType::Directory => InodeType::Dir,
-            litebox::fs::FileType::CharacterDevice => InodeType::CharDevice,
-            litebox::fs::FileType::SymbolicLink => InodeType::SymLink,
+            FileType::RegularFile => InodeType::File,
+            FileType::Directory => InodeType::Dir,
+            FileType::CharacterDevice => InodeType::CharDevice,
+            FileType::SymbolicLink => InodeType::SymLink,
+            FileType::AnonymousInode => InodeType::Anonymous,
+            FileType::Fifo => InodeType::NamedPipe,
+            FileType::Socket => InodeType::Socket,
             _ => unimplemented!(),
         }
     }
@@ -274,13 +507,16 @@ pub enum DirentType {
     Socket = 12,
 }
 
-impl From<litebox::fs::FileType> for DirentType {
-    fn from(value: litebox::fs::FileType) -> Self {
+impl From<FileType> for DirentType {
+    fn from(value: FileType) -> Self {
         match value {
-            litebox::fs::FileType::RegularFile => DirentType::Regular,
-            litebox::fs::FileType::Directory => DirentType::Directory,
-            litebox::fs::FileType::CharacterDevice => DirentType::CharDevice,
-            litebox::fs::FileType::SymbolicLink => DirentType::SymLink,
+            FileType::RegularFile => DirentType::Regular,
+            FileType::Directory => DirentType::Directory,
+            FileType::CharacterDevice => DirentType::CharDevice,
+            FileType::SymbolicLink => DirentType::SymLink,
+            FileType::AnonymousInode => DirentType::Unknown,
+            FileType::Fifo => DirentType::NamedPipe,
+            FileType::Socket => DirentType::Socket,
             _ => unimplemented!(),
         }
     }
@@ -313,9 +549,8 @@ pub struct FileStat {
     pub __unused: [i64; 3],
 }
 
-/// Linux's `stat` struct for aarch64.
-/// Uses the generic `struct stat` layout from <asm-generic/stat.h>.
-#[cfg(target_arch = "aarch64")]
+/// Linux's generic `struct stat` from `asm-generic/stat.h`, in its LP64 layout.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 #[repr(C)]
 #[derive(Clone, Default, PartialEq, Debug, FromBytes, IntoBytes)]
 pub struct FileStat {
@@ -362,40 +597,50 @@ pub struct IoReadVec {
 /// `iovec` struct for both read and write
 pub type IoVec = IoReadVec;
 
-impl From<litebox::fs::FileStatus> for FileStat {
-    fn from(value: litebox::fs::FileStatus) -> Self {
+impl TryFrom<FileStatus> for FileStat {
+    type Error = errno::Errno;
+
+    fn try_from(value: FileStatus) -> Result<Self, Self::Error> {
         // TODO: add more fields
-        let litebox::fs::FileStatus {
+        let FileStatus {
             file_type,
             mode,
             size,
-            owner: litebox::fs::UserInfo { user, group },
-            node_info: litebox::fs::NodeInfo { dev, ino, rdev },
-            blksize,
-            ..
+            owner: FileUser { user, group },
+            node_info: FileNodeInfo { dev, ino, rdev },
+            blksize: block_size,
+            times,
         } = value;
-        Self {
-            st_dev: <_>::try_from(dev).unwrap(),
-            st_ino: <_>::try_from(ino).unwrap(),
+        let times = times.unwrap_or_default();
+        // Linux exposes signed sizes even where the Rust ABI struct uses `usize`.
+        let size = i64::try_from(size).map_err(|_| errno::Errno::EOVERFLOW)?;
+        #[cfg(target_arch = "x86_64")]
+        let block_size = i64::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?;
+        Ok(Self {
+            st_dev: dev,
+            st_ino: ino,
             st_nlink: 1,
-            st_mode: (mode.bits() | InodeType::from(file_type) as u32).trunc(),
+            st_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),
             st_uid: <_>::from(user),
             st_gid: <_>::from(group),
-            st_rdev: rdev.map_or_default(|r| <_>::try_from(r.get()).unwrap()),
+            st_rdev: rdev.map_or(0, core::num::NonZeroU64::get),
             #[cfg(target_arch = "x86_64")]
-            #[allow(clippy::cast_possible_wrap)]
+            st_size: usize::try_from(size).map_err(|_| errno::Errno::EOVERFLOW)?,
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             st_size: size,
-            #[cfg(target_arch = "aarch64")]
-            #[allow(clippy::cast_possible_wrap)]
-            st_size: size as i64,
             #[cfg(target_arch = "x86_64")]
-            st_blksize: blksize,
-            #[cfg(target_arch = "aarch64")]
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            st_blksize: blksize as i32,
+            st_blksize: usize::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            st_blksize: i32::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
             st_blocks: 0,
+            st_atime: times.accessed.seconds,
+            st_atime_nsec: i64::from(times.accessed.nanoseconds),
+            st_mtime: times.modified.seconds,
+            st_mtime_nsec: i64::from(times.modified.nanoseconds),
+            st_ctime: times.changed.seconds,
+            st_ctime_nsec: i64::from(times.changed.nanoseconds),
             ..Default::default()
-        }
+        })
     }
 }
 
@@ -429,8 +674,8 @@ bitflags::bitflags! {
             | Self::STATX_INO.bits()
             | Self::STATX_SIZE.bits()
             | Self::STATX_BLOCKS.bits();
-        /// The basic-stats fields LiteBox actually fills. Excludes the
-        /// time bits because `FileStatus` doesn't carry timestamps.
+        /// The basic-stats fields always filled by LiteBox. Timestamp bits
+        /// are added separately when `FileStatus::times` is available.
         const STATX_BASIC_FILLED = Self::STATX_BASIC_STATS.bits()
             & !(Self::STATX_ATIME.bits() | Self::STATX_MTIME.bits() | Self::STATX_CTIME.bits());
         const STATX_BTIME = 0x0000_0800;
@@ -501,35 +746,51 @@ fn dev_minor(dev: u64) -> u32 {
     ((dev & 0xff) | ((dev >> 12) & !0xff)).trunc()
 }
 
-impl From<litebox::fs::FileStatus> for Statx {
-    fn from(value: litebox::fs::FileStatus) -> Self {
-        let litebox::fs::FileStatus {
+impl TryFrom<FileStatus> for Statx {
+    type Error = errno::Errno;
+
+    fn try_from(value: FileStatus) -> Result<Self, Self::Error> {
+        let FileStatus {
             file_type,
             mode,
             size,
-            owner: litebox::fs::UserInfo { user, group },
-            node_info: litebox::fs::NodeInfo { dev, ino, rdev },
-            blksize,
-            ..
+            owner: FileUser { user, group },
+            node_info: FileNodeInfo { dev, ino, rdev },
+            blksize: block_size,
+            times,
         } = value;
-        let dev = dev as u64;
-        let rdev = rdev.map_or(0u64, |r| r.get() as u64);
-        Self {
+        let rdev = rdev.map_or(0, core::num::NonZeroU64::get);
+        let mut statx = Self {
             stx_mask: StatxMask::STATX_BASIC_FILLED.bits(),
-            stx_blksize: blksize.trunc(),
+            stx_blksize: u32::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
             stx_nlink: 1,
             stx_uid: u32::from(user),
             stx_gid: u32::from(group),
-            stx_mode: (mode.bits() | InodeType::from(file_type) as u32).trunc(),
-            stx_ino: ino as u64,
-            stx_size: size as u64,
+            stx_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),
+            stx_ino: ino,
+            stx_size: size,
             stx_blocks: 0,
             stx_rdev_major: dev_major(rdev),
             stx_rdev_minor: dev_minor(rdev),
             stx_dev_major: dev_major(dev),
             stx_dev_minor: dev_minor(dev),
             ..Default::default()
+        };
+        if let Some(times) = times {
+            statx.stx_mask |=
+                (StatxMask::STATX_ATIME | StatxMask::STATX_MTIME | StatxMask::STATX_CTIME).bits();
+            statx.stx_atime = statx_timestamp(
+                times.accessed.seconds,
+                i64::from(times.accessed.nanoseconds),
+            );
+            statx.stx_mtime = statx_timestamp(
+                times.modified.seconds,
+                i64::from(times.modified.nanoseconds),
+            );
+            statx.stx_ctime =
+                statx_timestamp(times.changed.seconds, i64::from(times.changed.nanoseconds));
         }
+        Ok(statx)
     }
 }
 
@@ -547,7 +808,7 @@ impl From<FileStat> for Statx {
             stx_mask: StatxMask::STATX_BASIC_STATS.bits(),
             #[cfg(target_arch = "x86_64")]
             stx_blksize: value.st_blksize.trunc(),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             stx_blksize: value.st_blksize.reinterpret_as_unsigned(),
             stx_nlink: value.st_nlink.trunc(),
             stx_uid: value.st_uid,
@@ -556,7 +817,7 @@ impl From<FileStat> for Statx {
             stx_ino: value.st_ino,
             #[cfg(target_arch = "x86_64")]
             stx_size: value.st_size as u64,
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             stx_size: value.st_size.reinterpret_as_unsigned(),
             stx_blocks: value.st_blocks.reinterpret_as_unsigned(),
             stx_atime: statx_timestamp(value.st_atime, value.st_atime_nsec),
@@ -669,11 +930,84 @@ impl FcntlArg {
 }
 
 bitflags::bitflags! {
+    /// `close_range` flags.
+    #[derive(Debug, Clone, Copy)]
+    pub struct CloseRangeFlags: core::ffi::c_uint {
+        /// Unshare the descriptor table before closing.
+        const UNSHARE = 1 << 1;
+        /// Mark the descriptors close-on-exec instead of closing them.
+        const CLOEXEC = 1 << 2;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `wait4` and `waitid` options.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct WaitOptions: core::ffi::c_uint {
+        /// Return immediately if no child has changed state.
+        const WNOHANG = 0x1;
+        /// Report stopped children; `WSTOPPED` for `waitid`.
+        const WUNTRACED = 0x2;
+        /// Report terminated children (`waitid` only).
+        const WEXITED = 0x4;
+        /// Report children continued by `SIGCONT`.
+        const WCONTINUED = 0x8;
+        /// Leave the reported child waitable (`waitid` only).
+        const WNOWAIT = 0x0100_0000;
+        /// Wait only for children of the calling thread.
+        const WNOTHREAD = 0x2000_0000;
+        /// Wait for children regardless of their exit signal.
+        const WALL = 0x4000_0000;
+        /// Wait only for children whose exit signal is not `SIGCHLD`.
+        const WCLONE = 0x8000_0000;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
     #[derive(Debug, Clone, Copy)]
     pub struct EfdFlags: core::ffi::c_uint {
         const SEMAPHORE = 1;
-        const CLOEXEC = litebox::fs::OFlags::CLOEXEC.bits();
-        const NONBLOCK = litebox::fs::OFlags::NONBLOCK.bits();
+        const CLOEXEC = OFlags::CLOEXEC.bits();
+        const NONBLOCK = OFlags::NONBLOCK.bits();
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `timerfd_create` flags.
+    #[derive(Debug, Clone, Copy)]
+    pub struct TfdFlags: core::ffi::c_uint {
+        const CLOEXEC = OFlags::CLOEXEC.bits();
+        const NONBLOCK = OFlags::NONBLOCK.bits();
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `timerfd_settime` flags.
+    #[derive(Debug, Clone, Copy)]
+    pub struct TfdTimerFlags: core::ffi::c_uint {
+        const ABSTIME = 1 << 0;
+        const CANCEL_ON_SET = 1 << 1;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `pidfd_open` flags.
+    #[derive(Debug, Clone, Copy)]
+    pub struct PidfdFlags: core::ffi::c_uint {
+        /// `PIDFD_NONBLOCK`: `waitid` on the descriptor does not block.
+        const NONBLOCK = OFlags::NONBLOCK.bits();
+        /// `PIDFD_THREAD`: the descriptor refers to a thread rather than a thread group.
+        const THREAD = OFlags::EXCL.bits();
         /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
         const _ = !0;
     }
@@ -681,8 +1015,9 @@ bitflags::bitflags! {
 
 type cc_t = ::core::ffi::c_uchar;
 type tcflag_t = ::core::ffi::c_uint;
+type speed_t = ::core::ffi::c_uint;
 #[repr(C)]
-#[derive(Debug, Clone, FromBytes, IntoBytes)]
+#[derive(Debug, Clone, FromBytes, IntoBytes, Immutable)]
 pub struct Termios {
     pub c_iflag: tcflag_t,
     pub c_oflag: tcflag_t,
@@ -690,6 +1025,15 @@ pub struct Termios {
     pub c_lflag: tcflag_t,
     pub c_line: cc_t,
     pub c_cc: [cc_t; 19usize],
+}
+
+/// Linux `struct termios2`: a [`Termios`] followed by explicit input and output speeds.
+#[repr(C)]
+#[derive(Debug, Clone, FromBytes, IntoBytes)]
+pub struct Termios2 {
+    pub termios: Termios,
+    pub c_ispeed: speed_t,
+    pub c_ospeed: speed_t,
 }
 
 #[derive(Debug, Clone, FromBytes, IntoBytes)]
@@ -701,12 +1045,425 @@ pub struct Winsize {
     pub ypixel: u16,
 }
 
+const TERMIOS_INPUT: &[(u32, InputFlags)] = &[
+    (0x20, InputFlags::STRIP_HIGH_BIT),
+    (0x40, InputFlags::NEWLINE_TO_CARRIAGE_RETURN),
+    (0x80, InputFlags::IGNORE_CARRIAGE_RETURN),
+    (0x100, InputFlags::CARRIAGE_RETURN_TO_NEWLINE),
+    (0x400, InputFlags::SOFTWARE_FLOW_CONTROL),
+    (0x800, InputFlags::RESTART_OUTPUT_ON_INPUT),
+    (0x4000, InputFlags::UTF8_ERASE),
+];
+const TERMIOS_OUTPUT: &[(u32, OutputFlags)] = &[
+    (1, OutputFlags::PROCESS),
+    (4, OutputFlags::NEWLINE_TO_CRLF),
+    (8, OutputFlags::CARRIAGE_RETURN_TO_NEWLINE),
+    (0x10, OutputFlags::OMIT_CARRIAGE_RETURN_AT_COLUMN_ZERO),
+    (0x20, OutputFlags::NEWLINE_RETURNS_CARRIAGE),
+    // TAB3 is one value of the two-bit TABDLY field; TAB1 and TAB2 are unsupported.
+    (0x1800, OutputFlags::EXPAND_TABS),
+];
+const TERMIOS_LOCAL: &[(u32, LocalFlags)] = &[
+    (1, LocalFlags::GENERATE_EVENTS),
+    (2, LocalFlags::CANONICAL),
+    (8, LocalFlags::ECHO),
+    (0x10, LocalFlags::ECHO_ERASE),
+    (0x20, LocalFlags::ECHO_KILL),
+    (0x40, LocalFlags::ECHO_NEWLINE),
+    (0x80, LocalFlags::NO_FLUSH_ON_EVENT),
+    (0x200, LocalFlags::ECHO_CONTROL),
+    (0x800, LocalFlags::ECHO_KILL_ERASE),
+    (0x8000, LocalFlags::EXTENDED_EDITING),
+];
+// Modes a Linux pseudoterminal stores but never acts on, which the shared
+// terminal therefore keeps as `InertTermios`. Input: IGNBRK | BRKINT | IGNPAR |
+// INPCK only concern breaks and parity errors, which a pseudoterminal never
+// receives; IXOFF | IMAXBEL are ignored.
+const TERMIOS_INPUT_INERT: u32 = 0x1 | 0x2 | 0x4 | 0x10 | 0x1000 | 0x2000;
+// OFILL | OFDEL and the NL, CR, BS, VT, and FF delays.
+const TERMIOS_OUTPUT_INERT: u32 = 0x40 | 0x80 | 0x100 | 0x600 | 0x2000 | 0x4000 | 0x8000;
+// The tab delay field: TAB3 expands tabs, but TAB1 and TAB2 are inert.
+const TERMIOS_TAB_DELAY: u32 = 0x1800;
+// XCASE | FLUSHO | PENDIN.
+const TERMIOS_LOCAL_INERT: u32 = 0x4 | 0x1000 | 0x4000;
+// VTIME, VSWTC, VSUSP, VDISCARD, and the two unnamed `c_cc` entries. VTIME is
+// inert only for canonical reads; timed noncanonical reads are rejected.
+const TERMIOS_INERT_CHARACTERS: [usize; 6] = [5, 7, 10, 13, 17, 18];
+const VTIME: usize = 5;
+// The output speed field (CBAUD). Its CBAUDEX bit selects the extended speeds,
+// except alone, as BOTHER, which selects `Termios2`'s arbitrary speed. The input
+// speed field (CIBAUD) is the same, shifted; zero there means the output speed.
+const TERMIOS_SPEED_FIELD: u32 = 0x100f;
+const TERMIOS_SPEED_EXTENDED: u32 = 0x1000;
+const TERMIOS_INPUT_SPEED_SHIFT: u32 = 16;
+// Like Linux, a pseudoterminal transports eight-bit bytes without parity: CSIZE
+// and PARENB are replaced with CS8 | CREAD, and ADDRB stays clear.
+const TERMIOS_CONTROL_FORCED: u32 = 0x30 | 0x80;
+const TERMIOS_CONTROL_CLEARED: u32 = 0x30 | 0x100 | 0x2000_0000;
+// The speeds of B0..=B38400 and then, with CBAUDEX (0x1000), B57600..=B4000000.
+const TERMIOS_SPEEDS: [speed_t; 31] = [
+    0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600,
+    115_200, 230_400, 460_800, 500_000, 576_000, 921_600, 1_000_000, 1_152_000, 1_500_000,
+    2_000_000, 2_500_000, 3_000_000, 3_500_000, 4_000_000,
+];
+
+/// Termios state that a Linux pseudoterminal stores but never acts on, kept in
+/// [`TerminalSettings::guest_attributes`].
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
+struct InertTermios {
+    c_iflag: tcflag_t,
+    c_oflag: tcflag_t,
+    c_cflag: tcflag_t,
+    c_lflag: tcflag_t,
+    /// The `c_cc` entries at [`TERMIOS_INERT_CHARACTERS`].
+    c_cc: [cc_t; TERMIOS_INERT_CHARACTERS.len()],
+    c_line: cc_t,
+    _reserved: [u8; 9],
+}
+
+impl InertTermios {
+    /// A new Linux pseudoterminal's state: B38400 | CS8 | CREAD, VSUSP `^Z`, and
+    /// VDISCARD `^O`.
+    const DEFAULT: Self = Self {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0xf | TERMIOS_CONTROL_FORCED,
+        c_lflag: 0,
+        c_cc: [0, 0, 0x1a, 0x0f, 0, 0],
+        c_line: 0,
+        _reserved: [0; 9],
+    };
+
+    /// Encodes as the difference from [`Self::DEFAULT`], so a new terminal's
+    /// zeroed attributes decode as Linux's defaults.
+    fn encode(&self) -> [u8; GUEST_ATTRIBUTES_LEN] {
+        let mut attributes = [0; GUEST_ATTRIBUTES_LEN];
+        for (attribute, (byte, default)) in attributes
+            .iter_mut()
+            .zip(self.as_bytes().iter().zip(Self::DEFAULT.as_bytes()))
+        {
+            *attribute = byte ^ default;
+        }
+        attributes
+    }
+
+    fn decode(attributes: &[u8; GUEST_ATTRIBUTES_LEN]) -> Self {
+        let mut inert = Self::DEFAULT;
+        for (byte, attribute) in inert.as_mut_bytes().iter_mut().zip(attributes) {
+            *byte ^= attribute;
+        }
+        inert
+    }
+}
+
+const _: () = assert!(size_of::<InertTermios>() == GUEST_ATTRIBUTES_LEN);
+
+/// The speed that a speed-field `code` other than BOTHER selects.
+fn termios_speed(code: u32) -> speed_t {
+    let index = if code & TERMIOS_SPEED_EXTENDED == 0 {
+        code
+    } else {
+        (code & !TERMIOS_SPEED_EXTENDED) + 15
+    };
+    TERMIOS_SPEEDS.get(index as usize).copied().unwrap_or(0)
+}
+
+/// The output and input speeds that `c_cflag` selects.
+fn termios_speeds(c_cflag: tcflag_t) -> (speed_t, speed_t) {
+    let output = termios_speed(c_cflag & TERMIOS_SPEED_FIELD);
+    match (c_cflag >> TERMIOS_INPUT_SPEED_SHIFT) & TERMIOS_SPEED_FIELD {
+        0 => (output, output),
+        input => (output, termios_speed(input)),
+    }
+}
+
+/// Maps termios mode bits through `table`, matching each entry's whole value;
+/// `None` if any bit is left unmatched.
+fn termios_flags<F: bitflags::Flags + Copy>(bits: u32, table: &[(u32, F)]) -> Option<F> {
+    let mut rest = bits;
+    let mut flags = F::empty();
+    for &(value, flag) in table {
+        if rest & value == value {
+            flags.insert(flag);
+            rest &= !value;
+        }
+    }
+    (rest == 0).then_some(flags)
+}
+
+impl From<TerminalSettings> for Termios {
+    fn from(settings: TerminalSettings) -> Self {
+        let inert = InertTermios::decode(&settings.guest_attributes);
+        let c = settings.characters;
+        let mut c_cc = [
+            c.interrupt,
+            c.quit,
+            c.erase,
+            c.kill,
+            c.end_of_file,
+            0,
+            settings.minimum_read,
+            0,
+            c.start,
+            c.stop,
+            0,
+            c.end_of_line,
+            c.reprint,
+            0,
+            c.word_erase,
+            c.literal_next,
+            c.end_of_line2,
+            0,
+            0,
+        ];
+        for (index, value) in TERMIOS_INERT_CHARACTERS.into_iter().zip(inert.c_cc) {
+            c_cc[index] = value;
+        }
+        Termios {
+            c_iflag: TERMIOS_INPUT
+                .iter()
+                .filter(|(_, f)| settings.input.contains(*f))
+                .map(|(b, _)| *b)
+                .sum::<u32>()
+                | (inert.c_iflag & TERMIOS_INPUT_INERT),
+            c_oflag: TERMIOS_OUTPUT
+                .iter()
+                .filter(|(_, f)| settings.output.contains(*f))
+                .map(|(b, _)| *b)
+                .sum::<u32>()
+                | (inert.c_oflag & (TERMIOS_OUTPUT_INERT | TERMIOS_TAB_DELAY)),
+            c_lflag: TERMIOS_LOCAL
+                .iter()
+                .filter(|(_, f)| settings.local.contains(*f))
+                .map(|(b, _)| *b)
+                .sum::<u32>()
+                | (inert.c_lflag & TERMIOS_LOCAL_INERT),
+            c_cflag: inert.c_cflag,
+            c_line: inert.c_line,
+            c_cc,
+        }
+    }
+}
+
+impl TryFrom<&Termios> for TerminalSettings {
+    type Error = errno::Errno;
+
+    /// Fails with `EINVAL` for settings that a Linux pseudoterminal acts on but
+    /// the shared terminal does not support.
+    fn try_from(termios: &Termios) -> Result<Self, errno::Errno> {
+        let output_inert = if termios.c_oflag & TERMIOS_TAB_DELAY == TERMIOS_TAB_DELAY {
+            TERMIOS_OUTPUT_INERT
+        } else {
+            TERMIOS_OUTPUT_INERT | TERMIOS_TAB_DELAY
+        };
+        let (Some(input), Some(output), Some(local)) = (
+            termios_flags(termios.c_iflag & !TERMIOS_INPUT_INERT, TERMIOS_INPUT),
+            termios_flags(termios.c_oflag & !output_inert, TERMIOS_OUTPUT),
+            termios_flags(termios.c_lflag & !TERMIOS_LOCAL_INERT, TERMIOS_LOCAL),
+        ) else {
+            return Err(errno::Errno::EINVAL);
+        };
+        let c = termios.c_cc;
+        // Arbitrary speeds are not stored, and timed reads are not emulated.
+        if [0, TERMIOS_INPUT_SPEED_SHIFT]
+            .into_iter()
+            .any(|shift| (termios.c_cflag >> shift) & TERMIOS_SPEED_FIELD == TERMIOS_SPEED_EXTENDED)
+            || (!local.contains(LocalFlags::CANONICAL) && c[VTIME] != 0)
+        {
+            return Err(errno::Errno::EINVAL);
+        }
+        let inert = InertTermios {
+            c_iflag: termios.c_iflag & TERMIOS_INPUT_INERT,
+            c_oflag: termios.c_oflag & output_inert,
+            c_cflag: (termios.c_cflag & !TERMIOS_CONTROL_CLEARED) | TERMIOS_CONTROL_FORCED,
+            c_lflag: termios.c_lflag & TERMIOS_LOCAL_INERT,
+            c_cc: TERMIOS_INERT_CHARACTERS.map(|index| c[index]),
+            c_line: termios.c_line,
+            _reserved: [0; 9],
+        };
+        let settings = Self {
+            input,
+            output,
+            local,
+            characters: ControlCharacters {
+                interrupt: c[0],
+                quit: c[1],
+                erase: c[2],
+                kill: c[3],
+                end_of_file: c[4],
+                start: c[8],
+                stop: c[9],
+                end_of_line: c[11],
+                reprint: c[12],
+                word_erase: c[14],
+                literal_next: c[15],
+                end_of_line2: c[16],
+            },
+            minimum_read: c[6],
+            guest_attributes: inert.encode(),
+        };
+        if !settings.is_supported() {
+            return Err(errno::Errno::EINVAL);
+        }
+        Ok(settings)
+    }
+}
+
+impl From<TerminalSettings> for Termios2 {
+    fn from(settings: TerminalSettings) -> Self {
+        let termios = Termios::from(settings);
+        let (output, input) = termios_speeds(termios.c_cflag);
+        Self {
+            termios,
+            c_ispeed: input,
+            c_ospeed: output,
+        }
+    }
+}
+
+impl TryFrom<&Termios2> for TerminalSettings {
+    type Error = errno::Errno;
+
+    /// Like Linux, ignores the explicit speeds, which `c_cflag` supersedes unless it selects
+    /// arbitrary speeds (BOTHER), an unsupported setting.
+    fn try_from(termios: &Termios2) -> Result<Self, errno::Errno> {
+        Self::try_from(&termios.termios)
+    }
+}
+
+impl From<WindowSize> for Winsize {
+    fn from(size: WindowSize) -> Self {
+        Self {
+            row: size.rows,
+            col: size.columns,
+            xpixel: size.x_pixels,
+            ypixel: size.y_pixels,
+        }
+    }
+}
+
+impl From<Winsize> for WindowSize {
+    fn from(size: Winsize) -> Self {
+        Self {
+            rows: size.row,
+            columns: size.col,
+            x_pixels: size.xpixel,
+            y_pixels: size.ypixel,
+        }
+    }
+}
+
+#[cfg(test)]
+mod termios_tests {
+    use super::*;
+    use crate::errno::Errno;
+
+    fn round_trip(termios: &Termios) -> Result<Termios, Errno> {
+        TerminalSettings::try_from(termios).map(Termios::from)
+    }
+
+    #[test]
+    fn new_terminals_report_linux_defaults_and_settings_round_trip() {
+        let settings = TerminalSettings::default();
+        let termios = Termios::from(settings);
+        assert_eq!(termios.c_cflag, 0xbf); // B38400 | CS8 | CREAD
+        assert_eq!((termios.c_cc[10], termios.c_cc[13]), (0x1a, 0x0f)); // VSUSP, VDISCARD
+        assert_eq!(TerminalSettings::try_from(&termios), Ok(settings));
+        let mut raw = termios;
+        raw.c_iflag = 0;
+        raw.c_oflag = 0;
+        raw.c_lflag = 0;
+        assert_eq!(round_trip(&raw).unwrap().as_bytes(), raw.as_bytes());
+    }
+
+    #[test]
+    fn inert_modes_round_trip_without_changing_behavior() {
+        let settings = TerminalSettings::default();
+        let mut termios = Termios::from(settings);
+        termios.c_iflag |= TERMIOS_INPUT_INERT;
+        termios.c_oflag |= TERMIOS_OUTPUT_INERT;
+        termios.c_lflag |= TERMIOS_LOCAL_INERT;
+        termios.c_cflag = 0xd | 0x30 | 0x80 | 0x40 | 0x400 | 0x800 | (0xf << 16); // CSTOPB, HUPCL, CLOCAL
+        termios.c_line = 2;
+        for (value, index) in (1..).zip(TERMIOS_INERT_CHARACTERS) {
+            termios.c_cc[index] = value;
+        }
+        let stored = TerminalSettings::try_from(&termios).unwrap();
+        assert_eq!(
+            TerminalSettings {
+                guest_attributes: settings.guest_attributes,
+                ..stored
+            },
+            settings
+        );
+        assert_eq!(Termios::from(stored).as_bytes(), termios.as_bytes());
+    }
+
+    #[test]
+    fn control_modes_are_normalized_like_linux() {
+        let mut termios = Termios::from(TerminalSettings::default());
+        termios.c_cflag = 0xf | 0x20 | 0x100 | 0x200 | 0x2000_0000; // CS7, PARENB, PARODD, ADDRB
+        assert_eq!(
+            round_trip(&termios).unwrap().c_cflag,
+            0xf | 0x30 | 0x80 | 0x200
+        );
+    }
+
+    #[test]
+    fn tab_expansion_and_tab_delays_round_trip() {
+        let mut termios = Termios::from(TerminalSettings::default());
+        for (tab_delay, expands) in [(0x800, false), (0x1000, false), (0x1800, true)] {
+            termios.c_oflag = 1 | tab_delay;
+            let settings = TerminalSettings::try_from(&termios).unwrap();
+            assert_eq!(settings.output.contains(OutputFlags::EXPAND_TABS), expands);
+            assert_eq!(Termios::from(settings).c_oflag, termios.c_oflag);
+        }
+    }
+
+    #[test]
+    fn termios2_speeds_follow_the_control_modes() {
+        assert_eq!(core::mem::size_of::<Termios2>(), 0x2c);
+        let mut termios = Termios2::from(TerminalSettings::default());
+        assert_eq!((termios.c_ispeed, termios.c_ospeed), (38400, 38400));
+        // Like Linux, `c_cflag` speeds other than BOTHER supersede the explicit ones, and an input
+        // speed of B0 means the output speed.
+        for (c_cflag_speeds, input, output) in [
+            (0xd, 9600, 9600),                           // B9600
+            (0x1 | (0xf << 16), 38400, 50),              // B50, input B38400
+            (0x1001 | (0x100f << 16), 4_000_000, 57600), // B57600, input B4000000
+        ] {
+            termios.termios.c_cflag = c_cflag_speeds | 0x30 | 0x80;
+            termios.c_ispeed = 1;
+            termios.c_ospeed = 2;
+            let reported = Termios2::from(TerminalSettings::try_from(&termios).unwrap());
+            assert_eq!(reported.termios.c_cflag, termios.termios.c_cflag);
+            assert_eq!((reported.c_ispeed, reported.c_ospeed), (input, output));
+        }
+    }
+}
+
 pub const TCGETS: u32 = 0x5401;
 pub const TCSETS: u32 = 0x5402;
+pub const TCSETSW: u32 = 0x5403;
+pub const TCSETSF: u32 = 0x5404;
+pub const TCSBRK: u32 = 0x5409;
+pub const TCFLSH: u32 = 0x540b;
+pub const TIOCSCTTY: u32 = 0x540e;
+pub const TIOCGPGRP: u32 = 0x540f;
+pub const TIOCSPGRP: u32 = 0x5410;
 pub const TIOCGWINSZ: u32 = 0x5413;
+pub const TIOCSWINSZ: u32 = 0x5414;
 pub const FIONBIO: u32 = 0x5421;
+pub const TIOCGSID: u32 = 0x5429;
+pub const TCGETS2: u32 = 0x802c542a;
+pub const TCSETS2: u32 = 0x402c542b;
+pub const TCSETSW2: u32 = 0x402c542c;
+pub const TCSETSF2: u32 = 0x402c542d;
 pub const FIOCLEX: u32 = 0x5451;
 pub const TIOCGPTN: u32 = 0x80045430;
+pub const TIOCSPTLCK: u32 = 0x40045431;
+pub const TIOCGPTLCK: u32 = 0x80045439;
 
 /// Commands for use with `ioctl`.
 #[non_exhaustive]
@@ -716,11 +1473,42 @@ pub enum IoctlArg {
     TCGETS(UserPtrMut<Termios>),
     /// Set the current serial port settings.
     TCSETS(UserPtr<Termios>),
+    /// Set attributes after draining output.
+    TCSETSW(UserPtr<Termios>),
+    /// Set attributes after draining output and discarding input.
+    TCSETSF(UserPtr<Termios>),
+    /// Like [`Self::TCGETS`], with explicit speeds.
+    TCGETS2(UserPtrMut<Termios2>),
+    /// Like [`Self::TCSETS`], with explicit speeds.
+    TCSETS2(UserPtr<Termios2>),
+    /// Like [`Self::TCSETSW`], with explicit speeds.
+    TCSETSW2(UserPtr<Termios2>),
+    /// Like [`Self::TCSETSF`], with explicit speeds.
+    TCSETSF2(UserPtr<Termios2>),
+    /// Drain output when nonzero; zero requests an unsupported serial break.
+    TCSBRK(u32),
+    /// Discard input (0), output (1), or both (2).
+    TCFLSH(u32),
+    /// Make the terminal the caller's controlling terminal, stealing it from
+    /// another session when nonzero.
+    TIOCSCTTY(u32),
     /// Get window size.
     TIOCGWINSZ(UserPtrMut<Winsize>),
+    /// Set window size.
+    TIOCSWINSZ(UserPtr<Winsize>),
+    /// Get the terminal's foreground process group.
+    TIOCGPGRP(UserPtrMut<i32>),
+    /// Set the terminal's foreground process group.
+    TIOCSPGRP(UserPtr<i32>),
+    /// Get the session the terminal controls.
+    TIOCGSID(UserPtrMut<i32>),
     /// Obtain device unit number, which can be used to generate
     /// the filename of the pseudo-terminal slave device.
     TIOCGPTN(UserPtrMut<u32>),
+    /// Lock (nonzero) or unlock (zero) the pseudo-terminal slave device.
+    TIOCSPTLCK(UserPtr<i32>),
+    /// Get whether the pseudo-terminal slave device is locked.
+    TIOCGPTLCK(UserPtrMut<i32>),
     /// Enables or disables non-blocking mode
     FIONBIO(UserPtr<i32>),
     /// Set close on exec
@@ -746,6 +1534,21 @@ bitflags::bitflags! {
     }
 }
 
+bitflags::bitflags! {
+    /// Flags controlling synchronization of memory mappings with their backing files.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MsyncFlags: u32 {
+        /// Schedule the write-back without waiting for it.
+        const MS_ASYNC = 1;
+        /// Invalidate other mappings of the same file.
+        const MS_INVALIDATE = 2;
+        /// Write back and wait for the write-back to complete.
+        const MS_SYNC = 4;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
 #[repr(u32)]
 #[non_exhaustive]
 #[derive(Debug, IntEnum)]
@@ -754,7 +1557,28 @@ pub enum AddressFamily {
     INET = 2,
     INET6 = 10,
     NETLINK = 16,
+    VSOCK = 40,
 }
+
+/// `PF_VSOCK`, the protocol an `AF_VSOCK` socket takes besides 0.
+pub const PF_VSOCK: u8 = 40;
+
+/// `VMADDR_FLAG_TO_HOST`, the only [`SockAddrVm::svm_flags`] bit Linux accepts.
+pub const VMADDR_FLAG_TO_HOST: u8 = 1;
+
+/// `struct sockaddr_vm`, an `AF_VSOCK` address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
+pub struct SockAddrVm {
+    pub svm_family: u16,
+    pub svm_reserved1: u16,
+    pub svm_port: u32,
+    pub svm_cid: u32,
+    pub svm_flags: u8,
+    pub svm_zero: [u8; 3],
+}
+
+const _: () = assert!(size_of::<SockAddrVm>() == 16);
 
 #[repr(u32)]
 #[non_exhaustive]
@@ -763,6 +1587,7 @@ pub enum SockType {
     Stream = 1,
     Datagram = 2,
     Raw = 3,
+    SeqPacket = 5,
 }
 
 bitflags::bitflags! {
@@ -803,9 +1628,11 @@ pub enum UnixProtocol {
 }
 
 #[repr(u32)]
+#[non_exhaustive]
 #[derive(Debug, IntEnum, Clone, Copy)]
 pub enum IpOption {
     TOS = 1,
+    RECVERR = 11,
 }
 
 #[repr(u32)]
@@ -880,17 +1707,27 @@ pub struct Ucred {
     pub gid: u32,
 }
 
-// Following libc's definition of time_t and suseconds_t.
-// They are not same as isize on all architectures, e.g.,
-// `suseconds_t` is i64 on riscv32:
-// https://github.com/rust-lang/libc/blob/151c3a971e423c76e7acb54aa2d21a6e2706c4e6/src/unix/linux_like/linux/gnu/b32/mod.rs#L22
+// Linux's LP64 `__kernel_old_time_t` and `__kernel_suseconds_t` are both signed `long`.
 cfg_if::cfg_if! {
-    if #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))] {
+    if #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))] {
         pub type time_t = i64;
-        pub type suseconds_t = u64;
+        pub type suseconds_t = i64;
     } else {
         compile_error!("Unsupported architecture");
     }
+}
+
+/// Set a file timestamp to the current time.
+pub const UTIME_NOW: u64 = (1 << 30) - 1;
+/// Leave a file timestamp unchanged.
+pub const UTIME_OMIT: u64 = (1 << 30) - 2;
+
+/// Linux's `struct utimbuf` for `utime`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, FromBytes, IntoBytes, Immutable)]
+pub struct Utimbuf {
+    pub actime: i64,
+    pub modtime: i64,
 }
 
 /// timespec from [Linux](https://elixir.bootlin.com/linux/v5.19.17/source/include/uapi/linux/time_types.h#L7)
@@ -930,6 +1767,17 @@ impl From<Duration> for Timespec {
     }
 }
 
+/// itimerspec from [Linux](https://elixir.bootlin.com/linux/v5.19.17/source/include/uapi/linux/time_types.h#L12)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Default)]
+#[repr(C)]
+pub struct Itimerspec {
+    /// Timer period.
+    pub it_interval: Timespec,
+
+    /// Time until the next expiration.
+    pub it_value: Timespec,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes)]
 pub struct Timespec32 {
@@ -967,8 +1815,98 @@ impl From<Duration> for Timespec32 {
 #[repr(C)]
 #[derive(Default, Clone, Copy, FromBytes, IntoBytes, Immutable)]
 pub struct TimeVal {
-    tv_sec: time_t,
-    tv_usec: suseconds_t,
+    pub tv_sec: time_t,
+    pub tv_usec: suseconds_t,
+}
+
+impl TimeVal {
+    /// Converts a `select` timeout. Like Linux, this carries whole seconds out of
+    /// `tv_usec` before validating; the plain `TryFrom` conversion requires a
+    /// normalized value.
+    fn select_timeout(self) -> Result<Duration, errno::Errno> {
+        let normalized = Self {
+            tv_sec: self
+                .tv_sec
+                .checked_add(self.tv_usec / 1_000_000)
+                .ok_or(errno::Errno::EINVAL)?,
+            tv_usec: self.tv_usec % 1_000_000,
+        };
+        normalized.try_into()
+    }
+}
+
+/// Linux `struct rusage`.
+///
+/// Counters use the guest's 64-bit `long`, not the host's `c_long`.
+#[repr(C)]
+#[derive(Default, Clone, Copy, FromBytes, IntoBytes, Immutable)]
+#[allow(clippy::struct_field_names, reason = "field names match Linux")]
+pub struct Rusage {
+    /// User time used.
+    ru_utime: TimeVal,
+    /// System time used.
+    ru_stime: TimeVal,
+    /// Maximum resident set size.
+    ru_maxrss: i64,
+    /// Integral shared memory size.
+    ru_ixrss: i64,
+    /// Integral unshared data size.
+    ru_idrss: i64,
+    /// Integral unshared stack size.
+    ru_isrss: i64,
+    /// Page reclaims.
+    ru_minflt: i64,
+    /// Page faults.
+    ru_majflt: i64,
+    /// Swaps.
+    ru_nswap: i64,
+    /// Block input operations.
+    ru_inblock: i64,
+    /// Block output operations.
+    ru_oublock: i64,
+    /// Messages sent.
+    ru_msgsnd: i64,
+    /// Messages received.
+    ru_msgrcv: i64,
+    /// Signals received.
+    ru_nsignals: i64,
+    /// Voluntary context switches.
+    ru_nvcsw: i64,
+    /// Involuntary context switches.
+    ru_nivcsw: i64,
+}
+
+impl Rusage {
+    /// Returns the usage of `user` and `system` CPU time, with the other counters zero.
+    pub fn from_cpu_time(user: Duration, system: Duration) -> Self {
+        Self {
+            ru_utime: user.into(),
+            ru_stime: system.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Clock ticks per second of the `clock_t` values reported to user space (`USER_HZ`).
+pub const USER_HZ: u32 = 100;
+
+/// Converts `duration` to `clock_t` ticks of [`USER_HZ`], saturating on overflow.
+pub fn clock_ticks(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis() / u128::from(1000 / USER_HZ)).unwrap_or(i64::MAX)
+}
+
+/// Linux `struct tms`, in `clock_t` ticks of [`USER_HZ`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, FromBytes, IntoBytes, Immutable)]
+pub struct Tms {
+    /// User time used.
+    pub tms_utime: i64,
+    /// System time used.
+    pub tms_stime: i64,
+    /// User time used by waited-for children.
+    pub tms_cutime: i64,
+    /// System time used by waited-for children.
+    pub tms_cstime: i64,
 }
 #[repr(C)]
 #[derive(Clone, Default, FromBytes, IntoBytes, Immutable)]
@@ -1002,7 +1940,7 @@ impl TryFrom<TimeVal> for Duration {
     type Error = errno::Errno;
 
     fn try_from(value: TimeVal) -> Result<Self, Self::Error> {
-        let usec: u32 = value.tv_usec.trunc();
+        let usec = u32::try_from(value.tv_usec).map_err(|_| errno::Errno::EINVAL)?;
         if usec >= 1_000_000 {
             return Err(errno::Errno::EINVAL);
         }
@@ -1165,8 +2103,6 @@ pub const TASK_COMM_LEN: usize = 16;
 pub struct TaskParams {
     /// Process ID
     pub pid: i32,
-    /// Parent Process ID
-    pub ppid: i32,
     /// The initial uid.
     pub uid: u32,
     /// The initial effective uid.
@@ -1175,7 +2111,37 @@ pub struct TaskParams {
     pub gid: u32,
     /// The initial effective gid.
     pub egid: u32,
+    /// The initially blocked signals.
+    pub blocked_signals: SigSet,
+    /// The signals initially ignored; all other dispositions start as default.
+    pub ignored_signals: SigSet,
+    /// Queued signals pending at start for the process or its main thread, with their `siginfo`.
+    pub pending_signals: program_startup::PendingSignalQueues,
+    /// Whether the broker already has this process's descriptor table from its parent.
+    pub inherited: bool,
+    /// Initial launch directory, or `None` to keep the broker's working directory.
+    pub cwd: Option<program_startup::InheritedCwd>,
+    /// The file mode creation mask inherited from the parent, or `None` to start with `0o022`.
+    pub umask: Option<u32>,
+    /// The resource limits inherited from the parent, or `None` to start with the defaults.
+    pub resource_limits: Option<ResourceLimitValues>,
+    /// Whether the initial thread starts with `no_new_privs` set, as kept across `execve`.
+    pub no_new_privs: bool,
+    /// Whether the initial thread starts with `PR_SVE_VL_INHERIT` set, as kept across `execve`.
+    #[cfg(target_arch = "aarch64")]
+    pub sve_vl_inherit: bool,
+    /// The filename the program was executed with, exposed as `AT_EXECFN`, or `None` to use the
+    /// program path as given to the loader.
+    pub execfn: Option<alloc::string::String>,
 }
+
+/// The longest host name or NIS domain name, in bytes, not counting a terminating NUL (Linux's
+/// `__NEW_UTS_LEN`).
+pub const UTS_NAME_LENGTH: usize = 64;
+
+// Every name Linux accepts fits in LiteBox's host names.
+const _: () =
+    assert!(UTS_NAME_LENGTH <= litebox_broker_protocol::process::MAX_HOST_NAME_SIZE as usize);
 
 #[repr(C)]
 #[derive(Clone, FromBytes, IntoBytes)]
@@ -1186,6 +2152,29 @@ pub struct Utsname {
     pub version: [u8; 65],
     pub machine: [u8; 65],
     pub domainname: [u8; 65],
+}
+
+/// Linux's 64-bit `struct statfs`.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64"
+))]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, FromBytes, IntoBytes, Immutable)]
+pub struct Statfs {
+    pub f_type: i64,
+    pub f_bsize: i64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: i64,
+    pub f_frsize: i64,
+    pub f_flags: i64,
+    pub f_spare: [i64; 4],
 }
 
 bitflags::bitflags! {
@@ -1208,7 +2197,7 @@ pub type rlim_t = usize;
 
 /// Used by getrlimit and setrlimit syscalls
 #[repr(C)]
-#[derive(Clone, Copy, Debug, FromBytes, IntoBytes)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable)]
 pub struct Rlimit {
     pub rlim_cur: rlim_t,
     pub rlim_max: rlim_t,
@@ -1293,6 +2282,20 @@ impl RlimitResource {
     pub const RLIM_NLIMITS: usize = RlimitResource::RTTIME as usize + 1;
 }
 
+/// Shim-owned soft and hard limits. NOFILE has no slot because it lives in the broker.
+pub type ResourceLimitValues = [Rlimit; RlimitResource::RLIM_NLIMITS - 1];
+
+impl RlimitResource {
+    /// Index in the shim's limit array, or `None` for broker-owned NOFILE.
+    pub const fn shim_limit_index(self) -> Option<usize> {
+        match self {
+            Self::NOFILE => None,
+            _ if (self as usize) < Self::NOFILE as usize => Some(self as usize),
+            _ => Some(self as usize - 1),
+        }
+    }
+}
+
 // FUTURE: The rust compiler is currently confused (in the shim, where a pointer
 // to this is taken) by the overly recursive nature of the trait bounds if we
 // actually set the types up for this the way they are in the comments, rather
@@ -1349,7 +2352,7 @@ pub struct RobustListHead {
 bitflags::bitflags! {
     #[derive(Debug)]
     pub struct EpollCreateFlags: core::ffi::c_uint {
-        const EPOLL_CLOEXEC = litebox::fs::OFlags::CLOEXEC.bits();
+        const EPOLL_CLOEXEC = OFlags::CLOEXEC.bits();
         /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
         const _ = !0;
     }
@@ -1364,10 +2367,24 @@ pub enum EpollOp {
 }
 
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes)]
-#[repr(C, packed)]
+#[repr(C)]
+#[cfg_attr(target_arch = "x86_64", repr(packed))]
 pub struct EpollEvent {
     pub events: u32,
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    pub padding: u32,
     pub data: u64,
+}
+
+impl EpollEvent {
+    pub fn new(events: u32, data: u64) -> Self {
+        Self {
+            events,
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            padding: 0,
+            data,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, FromBytes, IntoBytes)]
@@ -1440,6 +2457,8 @@ pub enum MadviseBehavior {
     DontNeedLocked = 24,
 }
 
+/// Linux's `struct sysinfo`.
+#[repr(C)]
 #[derive(Clone, Debug, Default, FromBytes, IntoBytes)]
 pub struct Sysinfo {
     /// Seconds since boot
@@ -1462,6 +2481,9 @@ pub struct Sysinfo {
     pub procs: u16,
     /// Explicit padding for m68k
     pub pad: u16,
+    /// Padding that aligns `totalhigh`.
+    #[allow(clippy::pub_underscore_fields)]
+    pub _pad_high: u32,
     /// Total high memory size
     pub totalhigh: usize,
     /// Available high memory size
@@ -1471,6 +2493,9 @@ pub struct Sysinfo {
     /// Padding: libc5 uses this..
     #[allow(clippy::pub_underscore_fields)]
     pub _f: [u8; 20 - 2 * core::mem::size_of::<usize>() - core::mem::size_of::<u32>()],
+    /// Padding that rounds the size up to the alignment of `usize`.
+    #[allow(clippy::pub_underscore_fields)]
+    pub _pad_end: u32,
 }
 
 bitflags::bitflags! {
@@ -1540,6 +2565,13 @@ pub struct CapData {
     pub inheritable: u32,
 }
 
+/// Linux's `struct sched_param`.
+#[repr(C)]
+#[derive(Clone, Debug, Default, FromBytes, IntoBytes)]
+pub struct SchedParam {
+    pub sched_priority: i32,
+}
+
 #[repr(C, packed)]
 #[derive(Clone, FromBytes, IntoBytes)]
 pub struct LinuxDirent64 {
@@ -1560,13 +2592,129 @@ pub struct LinuxDirent64 {
     pub __name: [u8; 0],
 }
 
+/// A clock named by a clock ID.
 #[non_exhaustive]
-#[repr(i32)]
-#[derive(Debug, IntEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockId {
-    RealTime = 0,
-    Monotonic = 1,
-    MonotonicCoarse = 6,
+    RealTime,
+    Monotonic,
+    MonotonicRaw,
+    RealTimeCoarse,
+    MonotonicCoarse,
+    BootTime,
+    /// A clock measuring CPU time.
+    Cpu(CpuClock),
+}
+
+impl TryFrom<i32> for ClockId {
+    type Error = i32;
+
+    /// Decodes `clock_id`, returning it back if it names no supported clock.
+    fn try_from(clock_id: i32) -> Result<Self, i32> {
+        Ok(match clock_id {
+            CLOCK_REALTIME => Self::RealTime,
+            CLOCK_MONOTONIC => Self::Monotonic,
+            CLOCK_PROCESS_CPUTIME_ID => Self::Cpu(CpuClock {
+                target: CpuClockTarget::Process(0),
+                kind: CpuClockKind::Sched,
+            }),
+            CLOCK_THREAD_CPUTIME_ID => Self::Cpu(CpuClock {
+                target: CpuClockTarget::Thread(0),
+                kind: CpuClockKind::Sched,
+            }),
+            CLOCK_MONOTONIC_RAW => Self::MonotonicRaw,
+            CLOCK_REALTIME_COARSE => Self::RealTimeCoarse,
+            CLOCK_MONOTONIC_COARSE => Self::MonotonicCoarse,
+            CLOCK_BOOTTIME => Self::BootTime,
+            // A negative clock ID encodes a CPU clock as `!id << 3 | thread << 2 | kind`. Kind 3
+            // names no CPU clock, but a clock backed by a file descriptor if thread is 0.
+            ..0 => {
+                let kind = match clock_id & 3 {
+                    0 => CpuClockKind::Prof,
+                    1 => CpuClockKind::Virt,
+                    2 => CpuClockKind::Sched,
+                    _ => return Err(clock_id),
+                };
+                let id = !(clock_id >> 3);
+                let target = if clock_id & 4 == 0 {
+                    CpuClockTarget::Process(id)
+                } else {
+                    CpuClockTarget::Thread(id)
+                };
+                Self::Cpu(CpuClock { target, kind })
+            }
+            _ => return Err(clock_id),
+        })
+    }
+}
+
+/// A clock measuring the CPU time of a process or thread, as named by `CLOCK_PROCESS_CPUTIME_ID`,
+/// `CLOCK_THREAD_CPUTIME_ID`, or a negative clock ID such as those from `clock_getcpuclockid` and
+/// `pthread_getcpuclockid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuClock {
+    pub target: CpuClockTarget,
+    pub kind: CpuClockKind,
+}
+
+/// The process or thread whose CPU time a [`CpuClock`] measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuClockTarget {
+    /// The process with this ID, or the caller's process if 0.
+    Process(i32),
+    /// The thread with this ID, or the calling thread if 0.
+    Thread(i32),
+}
+
+/// The CPU time a [`CpuClock`] counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuClockKind {
+    /// User and system time.
+    Prof,
+    /// User time.
+    Virt,
+    /// Time scheduled on a CPU.
+    Sched,
+}
+
+#[cfg(test)]
+mod clock_id_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_cpu_clocks() {
+        let cpu = |target, kind| Ok(ClockId::Cpu(CpuClock { target, kind }));
+        assert_eq!(
+            ClockId::try_from(CLOCK_PROCESS_CPUTIME_ID),
+            cpu(CpuClockTarget::Process(0), CpuClockKind::Sched)
+        );
+        assert_eq!(
+            ClockId::try_from(CLOCK_THREAD_CPUTIME_ID),
+            cpu(CpuClockTarget::Thread(0), CpuClockKind::Sched)
+        );
+        // `clock_getcpuclockid(0)`.
+        assert_eq!(
+            ClockId::try_from(-6),
+            cpu(CpuClockTarget::Process(0), CpuClockKind::Sched)
+        );
+        // `pthread_getcpuclockid` for thread 42.
+        assert_eq!(
+            ClockId::try_from((!42 << 3) | 4 | 2),
+            cpu(CpuClockTarget::Thread(42), CpuClockKind::Sched)
+        );
+        assert_eq!(
+            ClockId::try_from(!7 << 3),
+            cpu(CpuClockTarget::Process(7), CpuClockKind::Prof)
+        );
+        assert_eq!(
+            ClockId::try_from((!7 << 3) | 1),
+            cpu(CpuClockTarget::Process(7), CpuClockKind::Virt)
+        );
+        // Clocks backed by a file descriptor, an invalid kind, and unassigned IDs.
+        for clock_id in [(!3 << 3) | 3, (!3 << 3) | 4 | 3, 12] {
+            assert_eq!(ClockId::try_from(clock_id), Err(clock_id));
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -1585,10 +2733,11 @@ pub enum FutexOperation {
     Wait = 0,
     Wake = 1,
     WaitBitset = 9,
+    WakeBitset = 10,
 }
 
 bitflags::bitflags! {
-    #[derive(Debug)]
+    #[derive(Clone, Copy, Debug)]
     pub struct FutexFlags: i32 {
         const PRIVATE = 0x80; // FUTEX_PRIVATE_FLAG
         const CLOCK_REALTIME = 0x100; // FUTEX_CLOCK_REALTIME
@@ -1622,6 +2771,17 @@ pub enum FutexArgs {
         addr: UserPtrMut<u32>,
         flags: FutexFlags,
         count: u32,
+    },
+    /// Wakes waiters on `addr` whose `FUTEX_WAIT_BITSET` bitset intersects `bitmask`.
+    WakeBitset {
+        /// The futex word whose waiters to wake.
+        addr: UserPtrMut<u32>,
+        /// Option flags, such as [`FutexFlags::PRIVATE`].
+        flags: FutexFlags,
+        /// The most waiters to wake.
+        count: u32,
+        /// The bitset that selects waiters.
+        bitmask: u32,
     },
 }
 
@@ -1677,14 +2837,57 @@ pub enum PrctlOption {
     SetFpMode = 45,
     GetFpMode = 46,
     CapAmbient = 47,
+    /// PR_SVE_SET_VL
+    #[cfg(target_arch = "aarch64")]
+    SveSetVl = 50,
+    /// PR_SVE_GET_VL
+    #[cfg(target_arch = "aarch64")]
+    SveGetVl = 51,
+}
+
+#[cfg(target_arch = "aarch64")]
+bitflags::bitflags! {
+    /// Flags of `prctl(PR_SVE_SET_VL)` alongside the vector length in bits 0-15.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SveSetVlFlags: usize {
+        /// `PR_SVE_VL_INHERIT`: keep the vector length across `execve`.
+        const INHERIT = 1 << 17;
+        /// `PR_SVE_SET_VL_ONEXEC`: defer the change until the next `execve`.
+        const ONEXEC = 1 << 18;
+    }
 }
 
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum PrctlArg {
+    /// PR_SET_PDEATHSIG: set the calling thread's parent-death signal, or 0 for none
+    SetPDeathSig(usize),
+    /// PR_GET_PDEATHSIG: read the calling thread's parent-death signal
+    GetPDeathSig(UserPtrMut<i32>),
     SetName(UserPtr<u8>),
     GetName(UserPtrMut<u8>),
     CapBSetRead(usize),
+    /// PR_SET_CHILD_SUBREAPER: set whether this process adopts orphaned descendants
+    SetChildSubreaper(usize),
+    /// PR_GET_CHILD_SUBREAPER: read whether this process adopts orphaned descendants
+    GetChildSubreaper(UserPtrMut<i32>),
+    /// PR_GET_DUMPABLE: read whether this process is dumpable
+    GetDumpable,
+    /// PR_SET_DUMPABLE: set whether this process is dumpable
+    SetDumpable(bool),
+    /// PR_SET_NO_NEW_PRIVS: set the calling thread's `no_new_privs` flag, which can't be cleared
+    SetNoNewPrivs,
+    /// PR_GET_NO_NEW_PRIVS: read the calling thread's `no_new_privs` flag
+    GetNoNewPrivs,
+    /// PR_SVE_SET_VL: request vector length `vl` in bytes
+    #[cfg(target_arch = "aarch64")]
+    SveSetVl {
+        vl: u16,
+        flags: SveSetVlFlags,
+    },
+    /// PR_SVE_GET_VL
+    #[cfg(target_arch = "aarch64")]
+    SveGetVl,
 }
 
 #[repr(i32)]
@@ -1709,6 +2912,8 @@ bitflags::bitflags! {
     impl ReceiveFlags: u32 {
         /// `MSG_CMSG_CLOEXEC`: close-on-exec for the associated file descriptor
         const CMSG_CLOEXEC = 0x40000000;
+        /// `MSG_CTRUNC`: some control data was discarded, reported in `msg_flags`
+        const CTRUNC = 0x8;
         /// `MSG_DONTWAIT`: non-blocking operation
         const DONTWAIT = 0x40;
         /// `MSG_ERRQUEUE`: destination for error messages
@@ -1790,6 +2995,75 @@ pub struct UserMsgHdr {
     _pad2: u32,
 }
 
+/// Linux's `struct cmsghdr`, which heads each control message in a `msghdr`'s ancillary data.
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+pub struct CmsgHdr {
+    /// Length of the message, header included.
+    pub cmsg_len: usize,
+    /// Level of the message, such as [`SocketOptionLevel::SOCKET`].
+    pub cmsg_level: i32,
+    /// Type of the message within its level, such as a [`SocketControlMessageType`] for
+    /// [`SocketOptionLevel::SOCKET`].
+    pub cmsg_type: i32,
+}
+
+impl CmsgHdr {
+    /// `CMSG_LEN(0)`: the length of the header, which a message's data follows.
+    pub const LEN: usize = Self::align(size_of::<Self>());
+
+    /// Rounds `length` up as `CMSG_ALIGN` does.
+    #[must_use]
+    pub const fn align(length: usize) -> usize {
+        length.next_multiple_of(size_of::<usize>())
+    }
+}
+
+/// Linux's `SCM_MAX_FD`, the most descriptors the `SCM_RIGHTS` messages of one `sendmsg` pass.
+pub const SCM_MAX_FD: usize = 253;
+
+/// Type of a `SOL_SOCKET` control message.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, IntEnum)]
+pub enum SocketControlMessageType {
+    /// `SCM_RIGHTS`, which passes descriptors.
+    Rights = 1,
+    /// `SCM_CREDENTIALS`, which passes credentials.
+    Credentials = 2,
+}
+
+/// A control message's level and type, as [`SocketOptionName`] is a socket option's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketControlMessageName {
+    /// A `SOL_IP` message, of a type LiteBox doesn't interpret.
+    IP(i32),
+    /// A `SOL_SOCKET` message.
+    Socket(SocketControlMessageType),
+    /// A `SOL_UDP` message, of a type LiteBox doesn't interpret.
+    UDP(i32),
+}
+
+impl SocketControlMessageName {
+    /// Returns the name of a message of `level` and `kind`, or `None` for a level with no control
+    /// messages LiteBox knows, which every socket ignores.
+    ///
+    /// Fails with `EINVAL` for an unknown `SOL_SOCKET` type, which every socket that parses
+    /// control messages rejects, as Linux's `sock_cmsg_send` and `__scm_send` do.
+    pub fn try_from(level: i32, kind: i32) -> Result<Option<Self>, errno::Errno> {
+        let Ok(level) = SocketOptionLevel::try_from(level.cast_unsigned()) else {
+            return Ok(None);
+        };
+        Ok(match level {
+            SocketOptionLevel::IP => Some(Self::IP(kind)),
+            SocketOptionLevel::SOCKET => Some(Self::Socket(
+                SocketControlMessageType::try_from(kind).map_err(|_| errno::Errno::EINVAL)?,
+            )),
+            SocketOptionLevel::UDP => Some(Self::UDP(kind)),
+            SocketOptionLevel::TCP | SocketOptionLevel::RAW => None,
+        })
+    }
+}
+
 /// Linux's `struct mmsghdr`: a `msghdr` paired with the number of bytes
 /// transmitted, used by `sendmmsg`/`recvmmsg`.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes)]
@@ -1828,28 +3102,75 @@ pub enum SocketcallType {
     Sendmmsg = 20,
 }
 
-/// `how` argument to the `shutdown(2)` syscall: disallow further receptions.
-pub const SHUT_RD: i32 = 0;
-/// `how` argument to the `shutdown(2)` syscall: disallow further transmissions.
-pub const SHUT_WR: i32 = 1;
-/// `how` argument to the `shutdown(2)` syscall: disallow further receptions and transmissions.
-pub const SHUT_RDWR: i32 = 2;
+/// `how` argument to the `shutdown(2)` syscall.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, IntEnum)]
+pub enum ShutdownHow {
+    /// `SHUT_RD`.
+    Read = 0,
+    /// `SHUT_WR`.
+    Write = 1,
+    /// `SHUT_RDWR`.
+    Both = 2,
+}
 
-/// Decodes the `how` argument to the `shutdown(2)` syscall, returning `None` if it is invalid.
-#[must_use]
-pub fn shutdown_from_how(how: i32) -> Option<litebox::net::Shutdown> {
-    match how {
-        SHUT_RD => Some(litebox::net::Shutdown::Read),
-        SHUT_WR => Some(litebox::net::Shutdown::Write),
-        SHUT_RDWR => Some(litebox::net::Shutdown::Both),
-        _ => None,
+impl ShutdownHow {
+    /// Returns `true` when this `how` disables the receive side (`SHUT_RD` or `SHUT_RDWR`).
+    #[must_use]
+    pub fn is_shutdown_read(self) -> bool {
+        matches!(self, Self::Read | Self::Both)
     }
+    /// Returns `true` when this `how` disables the send side (`SHUT_WR` or `SHUT_RDWR`).
+    #[must_use]
+    pub fn is_shutdown_write(self) -> bool {
+        matches!(self, Self::Write | Self::Both)
+    }
+}
+
+/// `idtype` argument to the `waitid(2)` syscall.
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, IntEnum)]
+pub enum WaitIdType {
+    /// `P_ALL`.
+    All = 0,
+    /// `P_PID`.
+    Pid = 1,
+    /// `P_PGID`.
+    Pgid = 2,
+    /// `P_PIDFD`.
+    Pidfd = 3,
+}
+
+/// The IDs a `set*uid` or `set*gid` syscall asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetIds {
+    /// `setuid`/`setgid`.
+    Id(u32),
+    /// `setreuid`/`setregid`: the real and effective IDs.
+    RealEffective(u32, u32),
+    /// `setresuid`/`setresgid`: the real, effective and saved IDs.
+    RealEffectiveSaved(u32, u32, u32),
 }
 
 /// Request to syscall handler
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum SyscallRequest {
+    Fork,
+    Vfork,
+    Wait4 {
+        pid: i32,
+        wstatus: Option<UserPtrMut<i32>>,
+        options: WaitOptions,
+        rusage: Option<UserPtrMut<Rusage>>,
+    },
+    Waitid {
+        idtype: i32,
+        id: i32,
+        infop: Option<UserPtrMut<signal::Siginfo>>,
+        options: WaitOptions,
+        rusage: Option<UserPtrMut<Rusage>>,
+    },
     Exit {
         status: i32,
     },
@@ -1874,6 +3195,15 @@ pub enum SyscallRequest {
     Close {
         fd: i32,
     },
+    Flock {
+        fd: i32,
+        operation: i32,
+    },
+    CloseRange {
+        first: u32,
+        last: u32,
+        flags: CloseRangeFlags,
+    },
     Stat {
         pathname: UserPtr<c_char>,
         buf: UserPtrMut<FileStat>,
@@ -1891,8 +3221,52 @@ pub enum SyscallRequest {
         pathname: UserPtr<c_char>,
         mode: u32,
     },
+    Mount {
+        source: Option<UserPtr<c_char>>,
+        target: UserPtr<c_char>,
+        filesystemtype: Option<UserPtr<c_char>>,
+        mountflags: usize,
+        data: Option<UserPtr<u8>>,
+    },
+    Symlinkat {
+        target: UserPtr<c_char>,
+        dirfd: i32,
+        linkpath: UserPtr<c_char>,
+    },
     Chdir {
         pathname: UserPtr<c_char>,
+    },
+    Fchdir {
+        fd: i32,
+    },
+    Fchmod {
+        fd: i32,
+        mode: u32,
+    },
+    Fchmodat {
+        dirfd: i32,
+        pathname: UserPtr<c_char>,
+        mode: u32,
+    },
+    Utimensat {
+        dirfd: i32,
+        /// NULL operates on `dirfd` itself (used by `futimens`).
+        pathname: Option<UserPtr<c_char>>,
+        /// Points to [atime, mtime]; NULL sets both to the current time.
+        times: Option<UserPtr<Timespec>>,
+        flags: AtFlags,
+    },
+    Fchown {
+        fd: i32,
+        owner: u32,
+        group: u32,
+    },
+    Fchownat {
+        dirfd: i32,
+        pathname: UserPtr<c_char>,
+        owner: u32,
+        group: u32,
+        flags: AtFlags,
     },
     Mmap {
         addr: usize,
@@ -1901,6 +3275,24 @@ pub enum SyscallRequest {
         flags: MapFlags,
         fd: i32,
         offset: usize,
+    },
+    Shmget {
+        key: i32,
+        size: usize,
+        shmflg: ShmgetFlags,
+    },
+    Shmat {
+        shmid: i32,
+        shmaddr: usize,
+        shmflg: ShmatFlags,
+    },
+    Shmdt {
+        shmaddr: usize,
+    },
+    Shmctl {
+        shmid: i32,
+        cmd: ShmctlCmd,
+        buf: UserPtrMut<ShmidDs>,
     },
     Mprotect {
         addr: UserPtrMut<u8>,
@@ -1927,6 +3319,20 @@ pub enum SyscallRequest {
         oldset: Option<UserPtrMut<SigSet>>,
         sigsetsize: usize,
     },
+    RtSigpending {
+        set: UserPtrMut<SigSet>,
+        sigsetsize: usize,
+    },
+    RtSigtimedwait {
+        set: UserPtr<SigSet>,
+        info: Option<UserPtrMut<signal::Siginfo>>,
+        timeout: TimeParam,
+        sigsetsize: usize,
+    },
+    RtSigsuspend {
+        mask: UserPtr<SigSet>,
+        sigsetsize: usize,
+    },
     RtSigaction {
         signum: signal::Signal,
         act: Option<UserPtr<signal::SigAction>>,
@@ -1946,6 +3352,16 @@ pub enum SyscallRequest {
         tgid: i32,
         tid: i32,
         sig: i32,
+    },
+    PidfdOpen {
+        pid: i32,
+        flags: PidfdFlags,
+    },
+    PidfdSendSignal {
+        pidfd: i32,
+        sig: i32,
+        info: Option<UserPtr<signal::Siginfo>>,
+        flags: u32,
     },
     Sigaltstack {
         ss: Option<UserPtr<signal::SigAltStack>>,
@@ -2008,10 +3424,15 @@ pub enum SyscallRequest {
         length: usize,
         behavior: MadviseBehavior,
     },
+    Msync {
+        addr: UserPtrMut<u8>,
+        length: usize,
+        flags: MsyncFlags,
+    },
     Dup {
         oldfd: i32,
         newfd: Option<i32>,
-        flags: Option<litebox::fs::OFlags>,
+        flags: Option<OFlags>,
     },
     Socket {
         domain: u32,
@@ -2114,6 +3535,22 @@ pub enum SyscallRequest {
     Uname {
         buf: UserPtrMut<Utsname>,
     },
+    Sethostname {
+        name: UserPtr<u8>,
+        len: i32,
+    },
+    Setdomainname {
+        name: UserPtr<u8>,
+        len: i32,
+    },
+    Statfs {
+        pathname: UserPtr<c_char>,
+        buf: UserPtrMut<Statfs>,
+    },
+    Fstatfs {
+        fd: i32,
+        buf: UserPtrMut<Statfs>,
+    },
     Fcntl {
         fd: i32,
         arg: FcntlArg,
@@ -2140,6 +3577,11 @@ pub enum SyscallRequest {
         size: i32,
         flags: EpollCreateFlags,
     },
+    Poll {
+        fds: UserPtrMut<Pollfd>,
+        nfds: usize,
+        timeout: TimeParam,
+    },
     Ppoll {
         fds: UserPtrMut<Pollfd>,
         nfds: usize,
@@ -2161,23 +3603,28 @@ pub enum SyscallRequest {
     Readlink {
         pathname: UserPtr<c_char>,
         buf: UserPtrMut<u8>,
-        bufsiz: usize,
+        bufsiz: i32,
     },
     Readlinkat {
         dirfd: i32,
         pathname: UserPtr<c_char>,
         buf: UserPtrMut<u8>,
-        bufsiz: usize,
+        bufsiz: i32,
     },
     Openat {
         dirfd: i32,
         pathname: UserPtr<c_char>,
-        flags: litebox::fs::OFlags,
-        mode: litebox::fs::Mode,
+        flags: OFlags,
+        mode: FileMode,
     },
     Ftruncate {
         fd: i32,
         length: usize,
+    },
+    /// `fsync`, or `fdatasync` when `data_only` is set.
+    Fsync {
+        fd: i32,
+        data_only: bool,
     },
     Mknodat {
         dirfd: i32,
@@ -2190,11 +3637,34 @@ pub enum SyscallRequest {
         pathname: UserPtr<c_char>,
         flags: AtFlags,
     },
+    Renameat2 {
+        olddirfd: i32,
+        oldpath: UserPtr<c_char>,
+        newdirfd: i32,
+        newpath: UserPtr<c_char>,
+        flags: u32,
+    },
     Newfstatat {
         dirfd: i32,
         pathname: UserPtr<c_char>,
         buf: UserPtrMut<FileStat>,
         flags: AtFlags,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Utime {
+        pathname: UserPtr<c_char>,
+        times: Option<UserPtr<Utimbuf>>,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Utimes {
+        pathname: UserPtr<c_char>,
+        times: Option<UserPtr<TimeVal>>,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Futimesat {
+        dirfd: i32,
+        pathname: Option<UserPtr<c_char>>,
+        times: Option<UserPtr<TimeVal>>,
     },
     Eventfd2 {
         initval: u32,
@@ -2202,13 +3672,15 @@ pub enum SyscallRequest {
     },
     Pipe2 {
         pipefd: UserPtrMut<u32>,
-        flags: litebox::fs::OFlags,
+        flags: OFlags,
     },
     Clone {
         args: CloneArgs,
     },
     Clone3 {
         args: UserPtr<CloneArgs>,
+        /// The size in bytes of the caller's version of the structure at `args`.
+        size: usize,
     },
     /// Manipulate thread-local storage information.
     /// Returns `ENOSYS` on x86_64.
@@ -2235,6 +3707,13 @@ pub enum SyscallRequest {
     },
     Time {
         tloc: Option<UserPtrMut<time_t>>,
+    },
+    Getrusage {
+        who: i32,
+        usage: UserPtrMut<Rusage>,
+    },
+    Times {
+        buf: Option<UserPtrMut<Tms>>,
     },
     Getrlimit {
         resource: RlimitResource,
@@ -2274,10 +3753,51 @@ pub enum SyscallRequest {
     },
     Getpid,
     Getppid,
+    Unshare {
+        flags: CloneFlags,
+    },
+    Setns {
+        fd: i32,
+        nstype: CloneFlags,
+    },
+    Setpgid {
+        pid: i32,
+        pgid: i32,
+    },
+    Getpgid {
+        pid: i32,
+    },
+    Getpgrp,
+    Setsid,
+    Getsid {
+        pid: i32,
+    },
     Getuid,
     Geteuid,
     Getgid,
     Getegid,
+    Getgroups {
+        size: i32,
+        list: UserPtrMut<u32>,
+    },
+    /// `setuid`, `setreuid` and `setresuid`.
+    SetUserIds {
+        ids: SetIds,
+    },
+    /// `setgid`, `setregid` and `setresgid`.
+    SetGroupIds {
+        ids: SetIds,
+    },
+    Getresuid {
+        ruid: UserPtrMut<u32>,
+        euid: UserPtrMut<u32>,
+        suid: UserPtrMut<u32>,
+    },
+    Getresgid {
+        rgid: UserPtrMut<u32>,
+        egid: UserPtrMut<u32>,
+        sgid: UserPtrMut<u32>,
+    },
     Sysinfo {
         buf: UserPtrMut<Sysinfo>,
     },
@@ -2294,6 +3814,13 @@ pub enum SyscallRequest {
         pid: Option<i32>,
         len: usize,
         mask: UserPtrMut<u8>,
+    },
+    SchedGetParam {
+        pid: i32,
+        param: Option<UserPtrMut<SchedParam>>,
+    },
+    SchedGetScheduler {
+        pid: i32,
     },
     SchedYield,
     Futex {
@@ -2314,6 +3841,7 @@ pub enum SyscallRequest {
         seconds: u32,
     },
     Pause,
+    RestartSyscall,
     SetITimer {
         which: IntervalTimer,
         new_value: Option<UserPtr<ItimerVal>>,
@@ -2329,6 +3857,20 @@ pub enum SyscallRequest {
         flags: AtFlags,
         mask: StatxMask,
         statxbuf: UserPtrMut<Statx>,
+    },
+    TimerfdCreate {
+        clockid: i32,
+        flags: TfdFlags,
+    },
+    TimerfdSettime {
+        fd: i32,
+        flags: TfdTimerFlags,
+        new_value: UserPtr<Itimerspec>,
+        old_value: Option<UserPtrMut<Itimerspec>>,
+    },
+    TimerfdGettime {
+        fd: i32,
+        curr_value: UserPtrMut<Itimerspec>,
     },
 }
 
@@ -2424,6 +3966,8 @@ impl SyscallRequest {
             Sysno::read => sys_req!(Read { fd, buf:*, count }),
             Sysno::write => sys_req!(Write { fd, buf:*, count }),
             Sysno::close => sys_req!(Close { fd }),
+            Sysno::flock => sys_req!(Flock { fd, operation }),
+            Sysno::close_range => sys_req!(CloseRange { first, last, flags }),
             Sysno::lseek => sys_req!(Lseek { fd, offset, whence }),
             #[cfg(target_arch = "x86_64")]
             Sysno::stat => sys_req!(Stat { pathname:*, buf:* }),
@@ -2437,7 +3981,37 @@ impl SyscallRequest {
                 mode: ctx.sys_req_arg(1),
             },
             Sysno::mkdirat => sys_req!(Mkdirat { dirfd, pathname:*, mode }),
+            Sysno::mount => {
+                sys_req!(Mount { source:*, target:*, filesystemtype:*, mountflags, data:* })
+            }
+            #[cfg(target_arch = "x86_64")]
+            Sysno::symlink => SyscallRequest::Symlinkat {
+                target: ctx.sys_req_ptr(0),
+                dirfd: AT_FDCWD,
+                linkpath: ctx.sys_req_ptr(1),
+            },
+            Sysno::symlinkat => sys_req!(Symlinkat { target:*, dirfd, linkpath:* }),
             Sysno::chdir => sys_req!(Chdir { pathname:* }),
+            Sysno::fchdir => sys_req!(Fchdir { fd }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::chmod => SyscallRequest::Fchmodat {
+                dirfd: AT_FDCWD,
+                pathname: ctx.sys_req_ptr(0),
+                mode: ctx.sys_req_arg(1),
+            },
+            Sysno::fchmodat => sys_req!(Fchmodat { dirfd, pathname:*, mode }),
+            Sysno::fchmod => sys_req!(Fchmod { fd, mode }),
+            Sysno::utimensat => sys_req!(Utimensat { dirfd, pathname:*, times:*, flags }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::chown => SyscallRequest::Fchownat {
+                dirfd: AT_FDCWD,
+                pathname: ctx.sys_req_ptr(0),
+                owner: ctx.sys_req_arg(1),
+                group: ctx.sys_req_arg(2),
+                flags: AtFlags::empty(),
+            },
+            Sysno::fchown => sys_req!(Fchown { fd, owner, group }),
+            Sysno::fchownat => sys_req!(Fchownat { dirfd, pathname:*, owner, group, flags }),
             Sysno::mmap => sys_req!(Mmap {
                 addr,
                 length,
@@ -2448,6 +4022,14 @@ impl SyscallRequest {
             }),
             Sysno::mprotect => sys_req!(Mprotect { addr:*, length, prot }),
             Sysno::munmap => sys_req!(Munmap { addr:*, length }),
+            Sysno::shmget => sys_req!(Shmget { key, size, shmflg }),
+            Sysno::shmat => sys_req!(Shmat {
+                shmid,
+                shmaddr,
+                shmflg
+            }),
+            Sysno::shmdt => sys_req!(Shmdt { shmaddr }),
+            Sysno::shmctl => sys_req!(Shmctl { shmid, cmd:?, buf:* }),
             Sysno::brk => sys_req!(Brk { addr:* }),
             Sysno::mremap => sys_req!(Mremap { old_addr:*, old_size, new_size, flags, new_addr }),
             Sysno::rt_sigprocmask => sys_req!(RtSigprocmask {
@@ -2456,6 +4038,14 @@ impl SyscallRequest {
                 oldset:*,
                 sigsetsize,
             }),
+            Sysno::rt_sigpending => sys_req!(RtSigpending { set:*, sigsetsize }),
+            Sysno::rt_sigtimedwait => sys_req!(RtSigtimedwait {
+                set:*,
+                info:*,
+                timeout: { =*> TimeParam::timespec_old },
+                sigsetsize,
+            }),
+            Sysno::rt_sigsuspend => sys_req!(RtSigsuspend { mask:*, sigsetsize }),
             Sysno::rt_sigaction => sys_req!(RtSigaction {
                 signum:?,
                 act:*,
@@ -2466,6 +4056,8 @@ impl SyscallRequest {
             Sysno::kill => sys_req!(Kill { pid, sig }),
             Sysno::tkill => sys_req!(Tkill { tid, sig }),
             Sysno::tgkill => sys_req!(Tgkill { tgid, tid, sig }),
+            Sysno::pidfd_open => sys_req!(PidfdOpen { pid, flags }),
+            Sysno::pidfd_send_signal => sys_req!(PidfdSendSignal { pidfd, sig, info:*, flags }),
             Sysno::sigaltstack => sys_req!(Sigaltstack { ss:*, old_ss:* }),
             Sysno::ioctl => SyscallRequest::Ioctl {
                 fd: ctx.sys_req_arg(0),
@@ -2474,8 +4066,23 @@ impl SyscallRequest {
                     match cmd {
                         TCGETS => IoctlArg::TCGETS(ctx.sys_req_ptr(2)),
                         TCSETS => IoctlArg::TCSETS(ctx.sys_req_ptr(2)),
+                        TCSETSW => IoctlArg::TCSETSW(ctx.sys_req_ptr(2)),
+                        TCSETSF => IoctlArg::TCSETSF(ctx.sys_req_ptr(2)),
+                        TCGETS2 => IoctlArg::TCGETS2(ctx.sys_req_ptr(2)),
+                        TCSETS2 => IoctlArg::TCSETS2(ctx.sys_req_ptr(2)),
+                        TCSETSW2 => IoctlArg::TCSETSW2(ctx.sys_req_ptr(2)),
+                        TCSETSF2 => IoctlArg::TCSETSF2(ctx.sys_req_ptr(2)),
+                        TCSBRK => IoctlArg::TCSBRK(ctx.sys_req_arg(2)),
+                        TCFLSH => IoctlArg::TCFLSH(ctx.sys_req_arg(2)),
+                        TIOCSCTTY => IoctlArg::TIOCSCTTY(ctx.sys_req_arg(2)),
                         TIOCGWINSZ => IoctlArg::TIOCGWINSZ(ctx.sys_req_ptr(2)),
+                        TIOCSWINSZ => IoctlArg::TIOCSWINSZ(ctx.sys_req_ptr(2)),
+                        TIOCGPGRP => IoctlArg::TIOCGPGRP(ctx.sys_req_ptr(2)),
+                        TIOCSPGRP => IoctlArg::TIOCSPGRP(ctx.sys_req_ptr(2)),
+                        TIOCGSID => IoctlArg::TIOCGSID(ctx.sys_req_ptr(2)),
                         TIOCGPTN => IoctlArg::TIOCGPTN(ctx.sys_req_ptr(2)),
+                        TIOCSPTLCK => IoctlArg::TIOCSPTLCK(ctx.sys_req_ptr(2)),
+                        TIOCGPTLCK => IoctlArg::TIOCGPTLCK(ctx.sys_req_ptr(2)),
                         FIONBIO => IoctlArg::FIONBIO(ctx.sys_req_ptr(2)),
                         FIOCLEX => IoctlArg::FIOCLEX,
                         _ => IoctlArg::Raw {
@@ -2517,9 +4124,10 @@ impl SyscallRequest {
             },
             Sysno::faccessat2 => sys_req!(Faccessat { dirfd, pathname:*, mode, flags }),
             #[cfg(target_arch = "x86_64")]
-            Sysno::pipe => sys_req!(Pipe2 { pipefd:*, flags: { litebox::fs::OFlags::empty() } }),
+            Sysno::pipe => sys_req!(Pipe2 { pipefd:*, flags: { OFlags::empty() } }),
             Sysno::pipe2 => sys_req!(Pipe2 { pipefd:* ,flags }),
             Sysno::madvise => sys_req!(Madvise { addr:*, length, behavior:? }),
+            Sysno::msync => sys_req!(Msync { addr:*, length, flags }),
             Sysno::dup => SyscallRequest::Dup {
                 oldfd: ctx.sys_req_arg(0),
                 newfd: None,
@@ -2588,7 +4196,33 @@ impl SyscallRequest {
             Sysno::getpeername => sys_req!(Getpeername { sockfd, addr:*, addrlen:* }),
             Sysno::exit => sys_req!(Exit { status }),
             Sysno::exit_group => sys_req!(ExitGroup { status }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::fork => SyscallRequest::Fork,
+            #[cfg(target_arch = "x86_64")]
+            Sysno::vfork => SyscallRequest::Vfork,
+            Sysno::wait4 => sys_req!(Wait4 { pid, wstatus:*, options, rusage:* }),
+            Sysno::waitid => sys_req!(Waitid { idtype, id, infop:*, options, rusage:* }),
             Sysno::uname => sys_req!(Uname { buf:* }),
+            Sysno::sethostname => sys_req!(Sethostname { name:*, len }),
+            Sysno::setdomainname => sys_req!(Setdomainname { name:*, len }),
+            Sysno::statfs => sys_req!(Statfs { pathname:*, buf:* }),
+            // LiteBox's file systems keep no extended attributes.
+            Sysno::setxattr
+            | Sysno::lsetxattr
+            | Sysno::fsetxattr
+            | Sysno::getxattr
+            | Sysno::lgetxattr
+            | Sysno::fgetxattr
+            | Sysno::listxattr
+            | Sysno::llistxattr
+            | Sysno::flistxattr
+            | Sysno::removexattr
+            | Sysno::lremovexattr
+            | Sysno::fremovexattr => {
+                log_unsupported(format_args!("unsupported syscall {sysno:?}"));
+                return Err(errno::Errno::EOPNOTSUPP);
+            }
+            Sysno::fstatfs => sys_req!(Fstatfs { fd, buf:* }),
             Sysno::fcntl => {
                 let cmd: i32 = ctx.sys_req_arg(1);
                 let arg = ctx.sys_req_arg(2);
@@ -2600,6 +4234,8 @@ impl SyscallRequest {
                 }
             }
             Sysno::gettimeofday => sys_req!(Gettimeofday { tv:*, tz:* }),
+            Sysno::getrusage => sys_req!(Getrusage { who, usage:* }),
+            Sysno::times => sys_req!(Times { buf:* }),
             Sysno::clock_gettime => {
                 sys_req!(ClockGettime { clockid, tp: { =*> TimeParam::timespec_old } })
             }
@@ -2617,7 +4253,7 @@ impl SyscallRequest {
             Sysno::nanosleep => sys_req!(ClockNanosleep {
                 request: { =*> TimeParam::timespec_old },
                 remain: { =*> TimeParam::timespec_old },
-                clockid: { ClockId::Monotonic.into() },
+                clockid: { CLOCK_MONOTONIC },
                 flags: { TimerFlags::empty() },
             }),
             #[cfg(target_arch = "x86_64")]
@@ -2631,10 +4267,55 @@ impl SyscallRequest {
             Sysno::prlimit64 => sys_req!(Prlimit { pid, resource:?, new_limit:*, old_limit:* }),
             Sysno::getpid => SyscallRequest::Getpid,
             Sysno::getppid => SyscallRequest::Getppid,
+            Sysno::unshare => SyscallRequest::Unshare {
+                flags: CloneFlags::from_bits_retain(ctx.syscall_arg(0) as u64),
+            },
+            Sysno::setns => SyscallRequest::Setns {
+                fd: ctx.sys_req_arg(0),
+                // Sign-extended, as Linux widens the `int`.
+                nstype: CloneFlags::from_bits_retain(
+                    i64::from(ctx.sys_req_arg::<i32>(1)).cast_unsigned(),
+                ),
+            },
+            Sysno::setpgid => sys_req!(Setpgid { pid, pgid }),
+            Sysno::getpgid => sys_req!(Getpgid { pid }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::getpgrp => SyscallRequest::Getpgrp,
+            Sysno::setsid => SyscallRequest::Setsid,
+            Sysno::getsid => sys_req!(Getsid { pid }),
             Sysno::getuid => SyscallRequest::Getuid,
             Sysno::getgid => SyscallRequest::Getgid,
             Sysno::geteuid => SyscallRequest::Geteuid,
             Sysno::getegid => SyscallRequest::Getegid,
+            Sysno::getgroups => sys_req!(Getgroups { size, list:* }),
+            Sysno::setuid => SyscallRequest::SetUserIds {
+                ids: SetIds::Id(ctx.sys_req_arg(0)),
+            },
+            Sysno::setreuid => SyscallRequest::SetUserIds {
+                ids: SetIds::RealEffective(ctx.sys_req_arg(0), ctx.sys_req_arg(1)),
+            },
+            Sysno::setresuid => SyscallRequest::SetUserIds {
+                ids: SetIds::RealEffectiveSaved(
+                    ctx.sys_req_arg(0),
+                    ctx.sys_req_arg(1),
+                    ctx.sys_req_arg(2),
+                ),
+            },
+            Sysno::setgid => SyscallRequest::SetGroupIds {
+                ids: SetIds::Id(ctx.sys_req_arg(0)),
+            },
+            Sysno::setregid => SyscallRequest::SetGroupIds {
+                ids: SetIds::RealEffective(ctx.sys_req_arg(0), ctx.sys_req_arg(1)),
+            },
+            Sysno::setresgid => SyscallRequest::SetGroupIds {
+                ids: SetIds::RealEffectiveSaved(
+                    ctx.sys_req_arg(0),
+                    ctx.sys_req_arg(1),
+                    ctx.sys_req_arg(2),
+                ),
+            },
+            Sysno::getresuid => sys_req!(Getresuid { ruid:*, euid:*, suid:* }),
+            Sysno::getresgid => sys_req!(Getresgid { rgid:*, egid:*, sgid:* }),
             Sysno::epoll_ctl => sys_req!(EpollCtl { epfd, op:?, fd, event:* }),
             #[cfg(target_arch = "x86_64")]
             Sysno::epoll_wait => {
@@ -2653,9 +4334,7 @@ impl SyscallRequest {
                 sys_req!(Ppoll { fds:*, nfds, timeout: { =*> TimeParam::timespec_old }, sigmask:*, sigsetsize })
             }
             #[cfg(target_arch = "x86_64")]
-            Sysno::poll => {
-                sys_req!(Ppoll { fds:*, nfds, timeout: { => TimeParam::Milliseconds }, sigmask: { None }, sigsetsize: { 0 } })
-            }
+            Sysno::poll => sys_req!(Poll { fds:*, nfds, timeout: { => TimeParam::Milliseconds } }),
             #[cfg(target_arch = "x86_64")]
             Sysno::select => {
                 sys_req!(Pselect {
@@ -2681,6 +4360,12 @@ impl SyscallRequest {
                 let op: u32 = ctx.sys_req_arg(0);
                 if let Ok(op) = PrctlOption::try_from(op) {
                     match op {
+                        PrctlOption::SetPDeathSig => SyscallRequest::Prctl {
+                            args: PrctlArg::SetPDeathSig(ctx.sys_req_arg(1)),
+                        },
+                        PrctlOption::GetPDeathSig => SyscallRequest::Prctl {
+                            args: PrctlArg::GetPDeathSig(ctx.sys_req_ptr(1)),
+                        },
                         PrctlOption::SetName => SyscallRequest::Prctl {
                             args: PrctlArg::SetName(ctx.sys_req_ptr(1)),
                         },
@@ -2689,6 +4374,60 @@ impl SyscallRequest {
                         },
                         PrctlOption::CapBSetRead => SyscallRequest::Prctl {
                             args: PrctlArg::CapBSetRead(ctx.sys_req_arg(1)),
+                        },
+                        PrctlOption::SetChildSubreaper => SyscallRequest::Prctl {
+                            args: PrctlArg::SetChildSubreaper(ctx.sys_req_arg(1)),
+                        },
+                        PrctlOption::GetChildSubreaper => SyscallRequest::Prctl {
+                            args: PrctlArg::GetChildSubreaper(ctx.sys_req_ptr(1)),
+                        },
+                        PrctlOption::GetDumpable => SyscallRequest::Prctl {
+                            args: PrctlArg::GetDumpable,
+                        },
+                        PrctlOption::SetDumpable => {
+                            // Like Linux, only `SUID_DUMP_DISABLE` (0) and `SUID_DUMP_USER` (1).
+                            let dumpable = match ctx.sys_req_arg::<usize>(1) {
+                                0 => false,
+                                1 => true,
+                                _ => return Err(errno::Errno::EINVAL),
+                            };
+                            SyscallRequest::Prctl {
+                                args: PrctlArg::SetDumpable(dumpable),
+                            }
+                        }
+                        PrctlOption::SetNoNewPrivs => {
+                            // Like Linux, the second argument must be 1 and the others zero.
+                            let args: [usize; 4] = core::array::from_fn(|i| ctx.sys_req_arg(i + 1));
+                            if args != [1, 0, 0, 0] {
+                                return Err(errno::Errno::EINVAL);
+                            }
+                            SyscallRequest::Prctl {
+                                args: PrctlArg::SetNoNewPrivs,
+                            }
+                        }
+                        PrctlOption::GetNoNewPrivs => {
+                            // Like Linux, the unused arguments must be zero.
+                            let args: [usize; 4] = core::array::from_fn(|i| ctx.sys_req_arg(i + 1));
+                            if args != [0; 4] {
+                                return Err(errno::Errno::EINVAL);
+                            }
+                            SyscallRequest::Prctl {
+                                args: PrctlArg::GetNoNewPrivs,
+                            }
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        PrctlOption::SveSetVl => {
+                            let arg: usize = ctx.sys_req_arg(1);
+                            let vl: u16 = arg.trunc();
+                            let flags = SveSetVlFlags::from_bits(arg & !usize::from(u16::MAX))
+                                .ok_or(errno::Errno::EINVAL)?;
+                            SyscallRequest::Prctl {
+                                args: PrctlArg::SveSetVl { vl, flags },
+                            }
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        PrctlOption::SveGetVl => SyscallRequest::Prctl {
+                            args: PrctlArg::SveGetVl,
                         },
                         _ => {
                             return Err(unsupported_einval(format_args!("prctl({op:?})")));
@@ -2737,6 +4476,24 @@ impl SyscallRequest {
                 mode_and_type: ctx.sys_req_arg(1),
                 dev: ctx.sys_req_arg(2),
             },
+            Sysno::renameat2 => sys_req!(Renameat2 { olddirfd,oldpath:*,newdirfd,newpath:*,flags }),
+            // RISC-V omits __ARCH_WANT_RENAMEAT; syscall 38 is unassigned.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            Sysno::renameat => SyscallRequest::Renameat2 {
+                olddirfd: ctx.sys_req_arg(0),
+                oldpath: ctx.sys_req_ptr(1),
+                newdirfd: ctx.sys_req_arg(2),
+                newpath: ctx.sys_req_ptr(3),
+                flags: 0,
+            },
+            #[cfg(target_arch = "x86_64")]
+            Sysno::rename => SyscallRequest::Renameat2 {
+                olddirfd: AT_FDCWD,
+                oldpath: ctx.sys_req_ptr(0),
+                newdirfd: AT_FDCWD,
+                newpath: ctx.sys_req_ptr(1),
+                flags: 0,
+            },
             Sysno::unlinkat => sys_req!(Unlinkat { dirfd,pathname:*,flags }),
             #[cfg(target_arch = "x86_64")]
             Sysno::unlink => {
@@ -2762,16 +4519,28 @@ impl SyscallRequest {
                 SyscallRequest::Openat {
                     dirfd: AT_FDCWD,
                     pathname: ctx.sys_req_ptr(0),
-                    flags: litebox::fs::OFlags::CREAT
-                        | litebox::fs::OFlags::WRONLY
-                        | litebox::fs::OFlags::TRUNC,
+                    flags: OFlags::CREAT | OFlags::WRONLY | OFlags::TRUNC,
                     mode: ctx.sys_req_arg(1),
                 }
             }
             Sysno::ftruncate => sys_req!(Ftruncate { fd, length }),
+            Sysno::fsync => sys_req!(Fsync {
+                fd,
+                data_only: { false }
+            }),
+            Sysno::fdatasync => sys_req!(Fsync {
+                fd,
+                data_only: { true }
+            }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::utime => sys_req!(Utime { pathname:*, times:* }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::utimes => sys_req!(Utimes { pathname:*, times:* }),
+            #[cfg(target_arch = "x86_64")]
+            Sysno::futimesat => sys_req!(Futimesat { dirfd, pathname:*, times:* }),
             #[cfg(target_arch = "x86_64")]
             Sysno::newfstatat => sys_req!(Newfstatat { dirfd,pathname:*,buf:*,flags }),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Sysno::fstatat => sys_req!(Newfstatat { dirfd,pathname:*,buf:*,flags }),
             #[cfg(target_arch = "x86_64")]
             Sysno::eventfd => SyscallRequest::Eventfd2 {
@@ -2779,6 +4548,11 @@ impl SyscallRequest {
                 flags: EfdFlags::empty(),
             },
             Sysno::eventfd2 => sys_req!(Eventfd2 { initval, flags }),
+            Sysno::timerfd_create => sys_req!(TimerfdCreate { clockid, flags }),
+            Sysno::timerfd_settime => {
+                sys_req!(TimerfdSettime { fd, flags, new_value:*, old_value:* })
+            }
+            Sysno::timerfd_gettime => sys_req!(TimerfdGettime { fd, curr_value:* }),
             Sysno::getrandom => sys_req!(GetRandom { buf:*,count,flags }),
             Sysno::clone => {
                 let args = CloneArgs {
@@ -2789,9 +4563,8 @@ impl SyscallRequest {
                     // The order of the `child_tid` and `tls` arguments depends on
                     // CONFIG_CLONE_BACKWARDS (see kernel/fork.c): when set, the layout
                     // is (..., tls=arg3, child_tid=arg4); otherwise it is
-                    // (..., child_tid=arg3, tls=arg4). arm64 selects CLONE_BACKWARDS
-                    // (arch/arm64/Kconfig), whereas x86_64 does not (only X86_32 does,
-                    // arch/x86/Kconfig), so the indices are swapped between the arches.
+                    // (..., child_tid=arg3, tls=arg4). Both arm64 and RISC-V select
+                    // CLONE_BACKWARDS; x86_64 does not.
                     child_tid: ctx.sys_req_arg(if cfg!(target_arch = "x86_64") { 3 } else { 4 }),
                     tls: ctx.sys_req_arg(if cfg!(target_arch = "x86_64") { 4 } else { 3 }),
                     pidfd: ctx.sys_req_arg(2), // aliases parent_tid
@@ -2803,16 +4576,7 @@ impl SyscallRequest {
                 };
                 SyscallRequest::Clone { args }
             }
-            Sysno::clone3 => {
-                debug_assert_eq!(
-                    ctx.sys_req_arg::<usize>(1),
-                    size_of::<CloneArgs>(),
-                    "legacy clone3 struct"
-                );
-                SyscallRequest::Clone3 {
-                    args: ctx.sys_req_ptr(0),
-                }
-            }
+            Sysno::clone3 => sys_req!(Clone3 { args:*, size }),
             Sysno::set_robust_list => {
                 if ctx.sys_req_arg::<usize>(1) == size_of::<RobustListHead>() {
                     sys_req!(SetRobustList { head })
@@ -2839,6 +4603,8 @@ impl SyscallRequest {
                     mask: ctx.sys_req_ptr(2),
                 }
             }
+            Sysno::sched_getparam => sys_req!(SchedGetParam { pid, param:* }),
+            Sysno::sched_getscheduler => sys_req!(SchedGetScheduler { pid }),
             Sysno::sched_yield => SyscallRequest::SchedYield,
             Sysno::futex => Self::parse_futex(ctx, TimeParam::timespec_old, unsupported_einval)?,
             Sysno::execve => sys_req!(Execve { pathname:*, argv:*, envp:* }),
@@ -2847,6 +4613,7 @@ impl SyscallRequest {
             Sysno::alarm => sys_req!(Alarm { seconds }),
             #[cfg(target_arch = "x86_64")]
             Sysno::pause => SyscallRequest::Pause,
+            Sysno::restart_syscall => SyscallRequest::RestartSyscall,
             Sysno::setitimer => sys_req!(SetITimer { which:?, new_value:*, old_value:* }),
             Sysno::getitimer => sys_req!(GetITimer { which:?, curr_value:* }),
             Sysno::statx => sys_req!(Statx {
@@ -2857,7 +4624,7 @@ impl SyscallRequest {
                 statxbuf:*,
             }),
             // Noisy unsupported syscalls.
-            Sysno::io_uring_setup | Sysno::rseq | Sysno::statfs => {
+            Sysno::io_uring_setup | Sysno::rseq => {
                 return Err(errno::Errno::ENOSYS);
             }
             sysno => {
@@ -2902,12 +4669,18 @@ impl SyscallRequest {
                 flags,
                 count: val,
             },
+            FutexOperation::WakeBitset => FutexArgs::WakeBitset {
+                addr,
+                flags,
+                count: val,
+                bitmask: ctx.sys_req_arg(5),
+            },
         };
         Ok(SyscallRequest::Futex { args })
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum TimeParam {
     None,
     Milliseconds(i32),
@@ -2953,7 +4726,7 @@ impl TimeParam {
             }
             TimeParam::TimeVal(tv) => {
                 let tv = tv.read_at_offset::<P>(0).ok_or(errno::Errno::EFAULT)?;
-                Duration::try_from(tv).map_err(|_| errno::Errno::EINVAL)?
+                tv.select_timeout()?
             }
             TimeParam::Timespec32(ts) => {
                 let ts = ts.read_at_offset::<P>(0).ok_or(errno::Errno::EFAULT)?;
@@ -3001,7 +4774,7 @@ impl TimeParam {
 /// pt_regs from [Linux](https://elixir.bootlin.com/linux/v5.19.17/source/arch/x86/include/asm/ptrace.h#L59)
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, FromBytes, IntoBytes, Immutable)]
 pub struct PtRegs {
     /*
      * C ABI says these regs are callee-preserved. They aren't saved on kernel entry
@@ -3043,7 +4816,7 @@ pub struct PtRegs {
 /// pt_regs from [Linux](https://elixir.bootlin.com/linux/v5.19.17/source/arch/arm64/include/asm/ptrace.h#L178)
 #[cfg(target_arch = "aarch64")]
 #[repr(C, align(16))]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, FromBytes, IntoBytes, Immutable)]
 pub struct PtRegs {
     /// General-purpose registers x0-x30.
     pub regs: [usize; litebox::arch::aarch64::GENERAL_REGISTER_COUNT],
@@ -3060,6 +4833,55 @@ pub struct PtRegs {
     pub syscallno: i32,
     pub unused2: u32,
     /* add remaining fields if needed */
+}
+
+/// Saved RV64 guest integer context. Through `t6` this matches the RISC-V Linux
+/// UAPI `user_regs_struct`: the PC followed by x1..x31 (x0 is always zero).
+/// LiteBox appends the original syscall argument, not the kernel's supervisor CSRs.
+#[cfg(target_arch = "riscv64")]
+#[repr(C)]
+#[derive(Clone, Debug, Default, FromBytes, IntoBytes, Immutable)]
+pub struct PtRegs {
+    /// Guest resume PC, not the gate continuation in live `t0`.
+    pub pc: usize,
+    pub ra: usize,
+    pub sp: usize,
+    /// Guest-visible `gp`, not physical `gp`, which points to runner TLS.
+    pub gp: usize,
+    /// Guest TLS pointer.
+    pub tp: usize,
+    /// Guest `t0` (the gate's `spill`), not the live continuation.
+    pub t0: usize,
+    pub t1: usize,
+    pub t2: usize,
+    pub s0: usize,
+    pub s1: usize,
+    /// Argument zero on entry; result on return.
+    pub a0: usize,
+    pub a1: usize,
+    pub a2: usize,
+    pub a3: usize,
+    pub a4: usize,
+    pub a5: usize,
+    pub a6: usize,
+    /// Linux syscall number.
+    pub a7: usize,
+    pub s2: usize,
+    pub s3: usize,
+    pub s4: usize,
+    pub s5: usize,
+    pub s6: usize,
+    pub s7: usize,
+    pub s8: usize,
+    pub s9: usize,
+    pub s10: usize,
+    pub s11: usize,
+    pub t3: usize,
+    pub t4: usize,
+    pub t5: usize,
+    pub t6: usize,
+    /// `a0` captured at syscall entry before installing a return value.
+    pub orig_a0: usize,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3088,6 +4910,19 @@ pub mod arch {
 
     /// PSTATE bits a guest may keep when returning to EL0.
     pub const SAFE_USER_PSTATE: u64 = PSR_NZCV_MASK | PSR_SSBS_BIT | PSR_DIT_BIT;
+
+    /// The arm64 kernel's `pt_regs::syscallno` sentinel for "this context is not
+    /// in a syscall" (`NO_SYSCALL` in `arch/arm64/include/asm/ptrace.h`).
+    ///
+    /// Platforms write this on the exception and interrupt paths so the shim can
+    /// tell an in-flight syscall from one that never happened.
+    pub const NO_SYSCALL: i32 = -1;
+
+    /// Returns whether `base` lies within LiteBox's guest address range.
+    #[must_use]
+    pub fn is_valid_user_tls_base(base: usize) -> bool {
+        base < litebox::arch::aarch64::USER_ADDR_END
+    }
 }
 
 impl PtRegs {
@@ -3096,12 +4931,14 @@ impl PtRegs {
     pub fn has_user_return_addresses(&self) -> bool {
         #[cfg(target_arch = "aarch64")]
         use litebox::arch::aarch64 as arch;
+        #[cfg(target_arch = "riscv64")]
+        use litebox::arch::riscv64 as arch;
         #[cfg(target_arch = "x86_64")]
         use litebox::arch::x86_64 as arch;
 
         #[cfg(target_arch = "x86_64")]
         let sp = self.rsp;
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let sp = self.sp;
 
         let user_range = arch::USER_ADDR_MIN..arch::USER_ADDR_END;
@@ -3149,6 +4986,49 @@ impl PtRegs {
         true
     }
 
+    /// Validates the context for return to RV64 Linux user mode.
+    ///
+    /// Returns `false` if `pc` or `sp` are outside the RV64 user address range, or if
+    /// `pc` is not 2-byte aligned. The frame holds no privileged state, so nothing is modified.
+    #[cfg(target_arch = "riscv64")]
+    #[must_use]
+    pub fn sanitize_for_user_return(&mut self) -> bool {
+        self.has_user_return_addresses() && self.pc.is_multiple_of(2)
+    }
+
+    /// Returns the Linux syscall number saved at entry.
+    pub fn syscall_number(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.orig_rax
+        }
+        // AArch64 syscall ABI: `w8`, mirrored in `pt_regs::syscallno`.
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.syscallno.cast_unsigned() as usize
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.a7
+        }
+    }
+
+    /// Installs a raw Linux return value without changing the saved syscall arguments.
+    pub fn set_syscall_result(&mut self, value: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.rax = value;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.regs[0] = value;
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            self.a0 = value;
+        }
+    }
+
     /// Get the `idx`th syscall argument.
     ///
     /// # Panics
@@ -3174,10 +5054,31 @@ impl PtRegs {
     /// If `idx` is greater than 5, this function will panic.
     #[cfg(target_arch = "aarch64")]
     pub fn syscall_arg(&self, idx: usize) -> usize {
-        if idx < 6 {
-            self.regs[idx]
-        } else {
-            panic!("Invalid syscall argument index: {idx}")
+        match idx {
+            // Not `regs[0]`: the arm64 kernel overwrites it with `-ENOSYS` on
+            // syscall entry and keeps the caller's `x0` in `orig_x0`, which is
+            // what `syscall_get_arguments` reads.
+            0 => self.orig_x0,
+            1..6 => self.regs[idx],
+            _ => panic!("Invalid syscall argument index: {idx}"),
+        }
+    }
+
+    /// Returns the syscall argument captured at entry, even after `a0` holds a result.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is greater than 5.
+    #[cfg(target_arch = "riscv64")]
+    pub fn syscall_arg(&self, idx: usize) -> usize {
+        match idx {
+            0 => self.orig_a0,
+            1 => self.a1,
+            2 => self.a2,
+            3 => self.a3,
+            4 => self.a4,
+            5 => self.a5,
+            _ => panic!("Invalid syscall argument index: {idx}"),
         }
     }
 
@@ -3199,9 +5100,21 @@ impl PtRegs {
     }
 
     /// Get the instruction pointer (IP)
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     pub fn get_ip(&self) -> usize {
         self.pc
+    }
+
+    /// Set the stack pointer
+    pub fn set_stack_pointer(&mut self, sp: usize) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.rsp = sp;
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        {
+            self.sp = sp;
+        }
     }
 }
 
@@ -3270,18 +5183,26 @@ reinterpret_truncated_from_usize_for! {
         ProtFlags,
         MapFlags,
         MRemapFlags,
+        MsyncFlags,
         AccessFlags,
-        litebox::fs::Mode,
-        litebox::fs::OFlags,
+        CloseRangeFlags,
+        WaitOptions,
+        FileMode,
+        OFlags,
         AtFlags,
         SockFlags,
         SendFlags,
         ReceiveFlags,
         EpollCreateFlags,
         EfdFlags,
+        TfdFlags,
+        TfdTimerFlags,
+        PidfdFlags,
         RngFlags,
         TimerFlags,
         StatxMask,
+        ShmgetFlags,
+        ShmatFlags,
     ],
 }
 

@@ -52,6 +52,13 @@ macro_rules! define_page_reservation {
                     }),
                 )
             }
+
+            fn merge(self, next: Self) -> Self {
+                assert_eq!(self.range.end, next.range.start);
+                Self {
+                    range: self.range.start..next.range.end,
+                }
+            }
         }
 
         impl<const ALIGN: usize> From<$name<ALIGN>> for ::core::ops::Range<usize> {
@@ -93,20 +100,6 @@ where
     type Reservation = Reservation;
     type ReleaseTarget = Range<usize>;
 
-    unsafe fn release_all<Platform, const PAGE_ALIGN: usize, V>(
-        &mut self,
-        vmas: &rangemap::RangeMap<usize, V>,
-        platform: &Platform,
-    ) where
-        Platform: crate::platform::PageManagementProvider<PAGE_ALIGN, Reservations = Self>,
-    {
-        for (range, _) in vmas.iter() {
-            // SAFETY: The caller relinquishes this provider-owned range without remaining users.
-            unsafe { platform.release_pages(range.clone()) }
-                .expect("failed to release provider-owned page range");
-        }
-    }
-
     fn insert(
         &mut self,
         _base: usize,
@@ -145,7 +138,13 @@ impl<Reservation> Default for TrackedReservations<Reservation> {
 }
 
 impl<Reservation: PageReservation> TrackedReservations<Reservation> {
-    fn gaps(&self, range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
+    /// Removes and returns the lowest reservation, if any.
+    pub fn pop_first(&mut self) -> Option<Reservation> {
+        self.0.pop_first().map(|(_, reservation)| reservation)
+    }
+
+    /// Returns the ascending sub-ranges of `range` that no tracked reservation covers.
+    pub fn gaps(&self, range: Range<usize>) -> impl Iterator<Item = Range<usize>> {
         let mut cursor = range.start;
         self.overlapping(range.clone())
             .map(PageReservation::range)
@@ -158,9 +157,16 @@ impl<Reservation: PageReservation> TrackedReservations<Reservation> {
             })
     }
 
-    /// Round and reserve one currently unowned gap, or allow platform to pick a suitable address
-    /// to reserve if the requested start address is zero.
-    pub fn reserve_gap<Platform, const ALIGN: usize>(
+    /// Round and reserve one currently unowned gap, or place one addressless hint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a zero-address request does not use [`FixedAddressBehavior::Hint`].
+    ///
+    /// # Safety
+    ///
+    /// A nonzero `requested` range must be unowned. `placement` must not permit replacement.
+    pub unsafe fn reserve_gap<Platform, const ALIGN: usize>(
         platform: &Platform,
         requested: Range<usize>,
         can_grow_down: bool,
@@ -176,14 +182,16 @@ impl<Reservation: PageReservation> TrackedReservations<Reservation> {
             .checked_next_multiple_of(alignment)
             .ok_or(AllocationError::OutOfMemory)?;
         let placement = if requested.start == 0 {
-            if !matches!(placement, FixedAddressBehavior::Hint(_)) {
-                return Err(AllocationError::UnsupportedByPlatform);
-            }
+            assert!(
+                matches!(placement, FixedAddressBehavior::Hint(_)),
+                "a zero-address reservation must be an addressless hint"
+            );
             placement
         } else {
             FixedAddressBehavior::NoReplace
         };
-        // SAFETY: only pass `Hint` and `NoReplace` to the platform.
+        // SAFETY: Stored reservations use the same native rounding, so this rounded gap remains
+        // unowned. A zero-address hint permits relocation without replacement.
         unsafe { platform.reserve_pages(core::iter::empty, start..end, can_grow_down, placement) }
     }
 
@@ -197,7 +205,11 @@ impl<Reservation: PageReservation> TrackedReservations<Reservation> {
     ///
     /// Panics if `requested` starts at zero.
     /// Panics if the platform returns a reservation whose base is already tracked.
-    pub fn reserve_gaps<Platform, const ALIGN: usize>(
+    ///
+    /// # Safety
+    ///
+    /// `placement` must not permit replacement of existing reservations.
+    pub unsafe fn reserve_gaps<Platform, const ALIGN: usize>(
         &mut self,
         platform: &Platform,
         requested: Range<usize>,
@@ -210,13 +222,14 @@ impl<Reservation: PageReservation> TrackedReservations<Reservation> {
         assert_ne!(requested.start, 0, "reserve_gaps requires a concrete range");
         let mut acquired = Vec::new();
         for gap in self.gaps(requested) {
-            match Self::reserve_gap(platform, gap, can_grow_down, placement) {
+            // SAFETY: The gap is disjoint from tracked reservations, or a zero-address hint that
+            // permits relocation without replacement.
+            match unsafe { Self::reserve_gap(platform, gap, can_grow_down, placement) } {
                 Ok(reservation) => acquired.push(reservation),
                 Err(error) => {
                     for reservation in acquired {
                         // SAFETY: These unpublished reservations have no users.
-                        unsafe { platform.release_pages(reservation) }
-                            .expect("failed to roll back unpublished page reservation");
+                        let _ = unsafe { platform.release_pages(reservation) };
                     }
                     return Err(error);
                 }
@@ -235,20 +248,6 @@ impl<Reservation: PageReservation> TrackedReservations<Reservation> {
 impl<Reservation: PageReservation> ReservationStore for TrackedReservations<Reservation> {
     type Reservation = Reservation;
     type ReleaseTarget = Reservation;
-
-    unsafe fn release_all<Platform, const ALIGN: usize, V>(
-        &mut self,
-        _vmas: &rangemap::RangeMap<usize, V>,
-        platform: &Platform,
-    ) where
-        Platform: crate::platform::PageManagementProvider<ALIGN, Reservations = Self>,
-    {
-        for (_, reservation) in core::mem::take(&mut self.0) {
-            // SAFETY: The caller relinquishes this reservation without remaining users.
-            unsafe { platform.release_pages(reservation) }
-                .expect("failed to release tracked page reservation");
-        }
-    }
 
     fn insert(&mut self, base: usize, reservation: Reservation) -> Option<Reservation> {
         let replaced = self.0.insert(base, reservation);
