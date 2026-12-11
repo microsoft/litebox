@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use litebox_broker_protocol::error::ErrorCode;
@@ -12,46 +11,14 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_common_linux::errno::Errno;
 
-use super::file::AnyTypedFd;
-use super::inet::InetSocket;
 use crate::{GlobalState, ShimPlatform, Task};
 
-// A late duplicate reply may be the only descriptor left for an object whose old
-// typed view is still in use by another syscall. Reuse its readiness registration.
-enum WeakFd<P: ShimPlatform> {
-    Inet(Weak<InetSocket<P>>),
-}
-
-macro_rules! fd_variants {
-    ($value:expr, $from:ident, $to:ident, $map:expr) => {
-        match $value {
-            $from::Inet(fd) => $map(fd).map($to::Inet),
-        }
-    };
-}
-
-impl<P: ShimPlatform> WeakFd<P> {
-    fn new(fd: &AnyTypedFd<P>) -> Self {
-        fd_variants!(fd, AnyTypedFd, WeakFd, |fd| Some(Arc::downgrade(fd))).unwrap()
-    }
-
-    fn upgrade(&self) -> Option<AnyTypedFd<P>> {
-        fd_variants!(self, WeakFd, AnyTypedFd, Weak::upgrade)
-    }
-}
-
 pub(crate) struct FilesState<P: ShimPlatform> {
-    cache: litebox::sync::RwLock<P, Cache<P>>,
+    cache: litebox::sync::RwLock<P, Cache>,
 }
 
-pub(crate) enum Fd<P: ShimPlatform> {
-    Typed(AnyTypedFd<P>),
-    Broker(FdInfo),
-}
-
-struct Cache<P: ShimPlatform> {
-    slots: BTreeMap<GuestFd, (u64, ObjectHandle, Fd<P>)>,
-    objects: BTreeMap<ObjectHandle, WeakFd<P>>,
+struct Cache {
+    slots: BTreeMap<GuestFd, (u64, ObjectHandle, FdInfo)>,
     // Broker replies may apply out of order; retain invalidations until all overlapping
     // in-flight requests have applied theirs.
     // XXX: Add concurrency tests for out-of-order replies (close vs. reuse, dup2 vs. install,
@@ -65,33 +32,22 @@ impl<P: ShimPlatform> FilesState<P> {
         Self {
             cache: litebox::sync::RwLock::new(Cache {
                 slots: BTreeMap::new(),
-                objects: BTreeMap::new(),
                 removed: Vec::new(),
                 active: 0,
             }),
         }
     }
 
-    pub(super) fn fd(&self, number: GuestFd) -> Result<Fd<P>, Errno> {
+    pub(super) fn fd(&self, number: GuestFd) -> Result<FdInfo, Errno> {
         let cache = self.cache.read();
         let (_, _, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
-        Ok(match fd {
-            Fd::Typed(fd) => Fd::Typed(fd.clone()),
-            Fd::Broker(info) => Fd::Broker(*info),
-        })
+        Ok(*fd)
     }
 
     pub(crate) fn file_info(&self, handle: ObjectHandle) -> Option<FdInfo> {
-        self.cache
-            .read()
-            .slots
-            .values()
-            .find_map(|(_, _, fd)| match fd {
-                Fd::Broker(info) if info.kind == FdKind::File && info.handle == handle => {
-                    Some(*info)
-                }
-                _ => None,
-            })
+        self.cache.read().slots.values().find_map(|(_, _, info)| {
+            (info.kind == FdKind::File && info.handle == handle).then_some(*info)
+        })
     }
 
     pub(crate) fn mutation(&self) -> Mutation<'_, P> {
@@ -110,7 +66,7 @@ impl<P: ShimPlatform> FilesState<P> {
         let files = Self::new();
         let mutation = files.mutation();
         for entry in entries {
-            mutation.install(global, revision, entry)?;
+            mutation.install(revision, entry);
         }
         drop(mutation);
         Ok(files)
@@ -126,19 +82,11 @@ impl<P: ShimPlatform> Drop for Mutation<'_, P> {
         if cache.active == 0 {
             cache.removed.clear();
         }
-        if cache.objects.len() > cache.slots.len().saturating_mul(2).max(64) {
-            cache.objects.retain(|_, fd| fd.upgrade().is_some());
-        }
     }
 }
 
 impl<P: ShimPlatform> Mutation<'_, P> {
-    pub(crate) fn install(
-        &self,
-        global: &GlobalState<P>,
-        revision: u64,
-        info: FdInfo,
-    ) -> Result<Option<ObjectHandle>, Errno> {
+    pub(crate) fn install(&self, revision: u64, info: FdInfo) -> Option<ObjectHandle> {
         let mut cache = self.0.cache.write();
         if cache
             .slots
@@ -148,19 +96,12 @@ impl<P: ShimPlatform> Mutation<'_, P> {
                 newer >= revision && (first..=last).contains(&info.number)
             })
         {
-            return Ok(None);
+            return None;
         }
-        let fd = if !matches!(info.kind, FdKind::Inet(_)) {
-            Fd::Broker(info)
-        } else if let Some(fd) = cache.objects.get(&info.handle).and_then(WeakFd::upgrade) {
-            Fd::Typed(fd)
-        } else {
-            let fd = global.borrow_fd(info)?;
-            cache.objects.insert(info.handle, WeakFd::new(&fd));
-            Fd::Typed(fd)
-        };
-        let replaced = cache.slots.insert(info.number, (revision, info.handle, fd));
-        Ok(replaced.and_then(|(_, _, fd)| closed_file(&cache, fd)))
+        let replaced = cache
+            .slots
+            .insert(info.number, (revision, info.handle, info));
+        replaced.and_then(|(_, _, fd)| closed_file(&cache, fd))
     }
 
     pub(crate) fn remove(&self, first: GuestFd, last: GuestFd, revision: u64) -> Vec<ObjectHandle> {
@@ -202,11 +143,10 @@ impl<P: ShimPlatform> Mutation<'_, P> {
     }
 }
 
-fn closed_file<P: ShimPlatform>(cache: &Cache<P>, fd: Fd<P>) -> Option<ObjectHandle> {
+fn closed_file(cache: &Cache, info: FdInfo) -> Option<ObjectHandle> {
     // XXX: The ELF patch cache is process-wide, but this only checks this descriptor table, so a
     // close here drops patch state that another table (without `CLONE_FILES`) may still use.
     // Keying by handle also lets a reused handle inherit state if a close is not seen here.
-    let Fd::Broker(info) = fd else { return None };
     (info.kind == FdKind::File
         && !cache
             .slots
@@ -215,20 +155,8 @@ fn closed_file<P: ShimPlatform>(cache: &Cache<P>, fd: Fd<P>) -> Option<ObjectHan
     .then_some(info.handle)
 }
 
-impl<P: ShimPlatform> GlobalState<P> {
-    fn borrow_fd(&self, info: FdInfo) -> Result<AnyTypedFd<P>, Errno> {
-        let handle = info.handle;
-        Ok(match info.kind {
-            FdKind::Inet(kind) => AnyTypedFd::Inet(Arc::new(
-                self.litebox.borrow_fd_inet_socket(handle, kind)?.into(),
-            )),
-            _ => unreachable!("descriptor has no typed view"),
-        })
-    }
-}
-
 impl<P: ShimPlatform> Task<P> {
-    pub(crate) fn fd(&self, raw: i32) -> Result<Fd<P>, Errno> {
+    pub(crate) fn fd(&self, raw: i32) -> Result<FdInfo, Errno> {
         self.files
             .borrow()
             .fd(GuestFd::try_from(raw).map_err(|_| Errno::EBADF)?)
@@ -345,9 +273,9 @@ impl<P: ShimPlatform> Task<P> {
                 peer,
                 revision,
             } => {
-                self.finalize_closed(mutation.install(&self.global, revision, first)?);
+                self.finalize_closed(mutation.install(revision, first));
                 if let Some(second) = second {
-                    self.finalize_closed(mutation.install(&self.global, revision, second)?);
+                    self.finalize_closed(mutation.install(revision, second));
                 }
                 Ok((first, second, peer))
             }
@@ -357,9 +285,7 @@ impl<P: ShimPlatform> Task<P> {
             FdResponse::FileFailed(error) => {
                 Err(litebox::fs::errors::OpenError::from(error).into())
             }
-            FdResponse::SocketFailed(error) => {
-                Err(litebox::inet_socket::errors::SocketAsyncError::from(error).into())
-            }
+            FdResponse::SocketFailed(error) => Err(error.into()),
             FdResponse::UnixFailed(error) => Err(error.into()),
             _ => Err(Errno::EIO),
         }

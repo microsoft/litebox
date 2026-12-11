@@ -7,8 +7,8 @@ use core::time::Duration;
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation,
-    FdRequest, FdResponse, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget,
-    UnixIoTarget, UnixOperation, VsockOperation,
+    FdRequest, FdResponse, FileAttributeOperation, FileTarget, GuestFd, InetOperation, InetTarget,
+    InetTransfer, PidfdWaitTarget, UnixIoTarget, UnixOperation, VsockOperation,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -25,7 +25,7 @@ use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
     ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification, SegmentRequest,
     SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
-    SocketRequest, SocketResponse, ThreadRequest, ThreadResponse,
+    ThreadRequest, ThreadResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -61,16 +61,9 @@ use crate::signal::{
     TakeSignalRequest,
 };
 use crate::socket::{
-    AcceptSocketRequest, AcceptSocketResponse, AddressFamily, BindSocketRequest,
-    BindSocketResponse, CheckConnectSocketRequest, ConnectSocketRequest, ConnectSocketResponse,
-    CreateSocketRequest, CreateSocketResponse, GetSocketNameRequest, GetSocketNameResponse,
-    GetSocketOptionRequest, GetSocketOptionResponse, IpProtocol, ListenSocketRequest,
-    ListenSocketResponse, ReceiveFlags, ReceiveFromFlags, ReceiveFromSocketRequest,
-    ReceiveFromSocketResponse, ReceiveSocketRequest, ReceiveSocketResponse, SendFlags,
-    SendSocketRequest, SendSocketResponse, SendToSocketRequest, SendToSocketResponse,
-    SetSocketErrorRequest, SetSocketOptionRequest, ShutdownMode, ShutdownSocketRequest,
-    SocketConnectionStatus, SocketError, SocketOptionName, SocketOptionValue, SocketType,
-    TakeSocketErrorRequest, TakeSocketErrorResponse,
+    AddressFamily, CreateSocketRequest, IpProtocol, ReceiveFlags, ReceiveFromFlags,
+    ReceiveFromSocketResponse, SendFlags, ShutdownMode, SocketError, SocketOptionName,
+    SocketOptionValue, SocketType,
 };
 use crate::timer::{CreateTimerRequest, ReadClocksResponse, TimerClock, TimerSetting, TimerSpec};
 use crate::unix_socket::{CreateUnixSocketRequest, ReceiveOptions, UnixSocketError};
@@ -571,136 +564,6 @@ fn request_codec_round_trips_all_variants() {
             follow: false,
         }),
         BrokerOperation::File(FileRequest::SetProcessExecutable(handle)),
-        BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
-            address_family: AddressFamily::Ipv4,
-            socket_type: SocketType::Stream,
-            protocol: IpProtocol::Tcp,
-            flags: FileOpenFlags::NONE,
-        })),
-        BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
-            address_family: AddressFamily::Ipv4,
-            socket_type: SocketType::Datagram,
-            protocol: IpProtocol::Udp,
-            flags: FileOpenFlags::NONBLOCKING,
-        })),
-        BrokerOperation::Socket(SocketRequest::Bind(BindSocketRequest {
-            handle,
-            address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-        })),
-        BrokerOperation::Socket(SocketRequest::Listen(ListenSocketRequest {
-            handle,
-            backlog: 4096
-        })),
-        BrokerOperation::Socket(SocketRequest::Accept(AcceptSocketRequest {
-            handle,
-            flags: FileOpenFlags::NONBLOCKING,
-        })),
-        BrokerOperation::Socket(SocketRequest::Connect(ConnectSocketRequest {
-            handle,
-            address: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443),
-        })),
-        BrokerOperation::Socket(SocketRequest::Send(SendSocketRequest {
-            handle,
-            buffer: sequence(15, 3),
-            flags: SendFlags::NONE,
-        })),
-        BrokerOperation::Socket(SocketRequest::SendTo(SendToSocketRequest {
-            handle,
-            buffer: sequence(15, 3),
-            flags: SendFlags::NONE,
-            destination: Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 53)),
-        })),
-        BrokerOperation::Socket(SocketRequest::SendTo(SendToSocketRequest {
-            handle,
-            buffer: largest_sequence,
-            flags: SendFlags::NONE,
-            destination: Some(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 53)),
-        })),
-        BrokerOperation::Socket(SocketRequest::SendTo(SendToSocketRequest {
-            handle,
-            buffer: sequence(15, 0),
-            flags: SendFlags::NONE,
-            destination: None,
-        })),
-        BrokerOperation::Socket(SocketRequest::Receive(ReceiveSocketRequest {
-            handle,
-            buffer: sequence(15, 3),
-            flags: ReceiveFlags::PEEK,
-            peek_offset: 2,
-            peek_length: 5,
-        })),
-        BrokerOperation::Socket(SocketRequest::Receive(ReceiveSocketRequest {
-            handle,
-            buffer: largest_sequence,
-            flags: ReceiveFlags::PEEK,
-            peek_offset: u32::MAX,
-            peek_length: u32::MAX,
-        })),
-        BrokerOperation::Socket(SocketRequest::ReceiveFrom(ReceiveFromSocketRequest {
-            handle,
-            buffer: sequence(15, 3),
-            flags: ReceiveFromFlags::PEEK,
-        })),
-        BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-            handle,
-            mode: ShutdownMode::Read
-        })),
-        BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-            handle,
-            mode: ShutdownMode::Write
-        })),
-        BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-            handle,
-            mode: ShutdownMode::Both
-        })),
-        BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-            handle,
-            mode: ShutdownMode::Abort
-        })),
-        BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-            handle,
-            mode: ShutdownMode::StopListening
-        })),
-        BrokerOperation::Socket(SocketRequest::SetOption(SetSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::NoDelay(true),
-        })),
-        BrokerOperation::Socket(SocketRequest::SetOption(SetSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::KeepAlive(false),
-        })),
-        BrokerOperation::Socket(SocketRequest::SetOption(SetSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::ReceiveTimeout(Some(core::time::Duration::new(3, 4))),
-        })),
-        BrokerOperation::Socket(SocketRequest::SetOption(SetSocketOptionRequest {
-            handle,
-            value: SocketOptionValue::Linger(None),
-        })),
-        BrokerOperation::Socket(SocketRequest::GetOption(GetSocketOptionRequest {
-            handle,
-            name: SocketOptionName::NoDelay
-        })),
-        BrokerOperation::Socket(SocketRequest::GetOption(GetSocketOptionRequest {
-            handle,
-            name: SocketOptionName::SendTimeout
-        })),
-        BrokerOperation::Socket(SocketRequest::CheckConnect(CheckConnectSocketRequest {
-            handle
-        })),
-        BrokerOperation::Socket(SocketRequest::GetName(GetSocketNameRequest {
-            handle,
-            peer: false
-        })),
-        BrokerOperation::Socket(SocketRequest::GetName(GetSocketNameRequest {
-            handle,
-            peer: true
-        })),
-        BrokerOperation::Socket(SocketRequest::TakeError(TakeSocketErrorRequest { handle })),
-        BrokerOperation::Socket(SocketRequest::SetError(SetSocketErrorRequest {
-            handle,
-            error: SocketError::ConnectionReset
-        })),
         BrokerOperation::Thread(ThreadRequest::Create),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(u32::MAX))),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
@@ -961,9 +824,61 @@ fn request_codec_round_trips_all_variants() {
             },
         }),
     ];
+    let target = InetTarget::Number {
+        fd: GuestFd(3),
+        handle,
+    };
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
+    let inet = [
+        InetOperation::Bind(address),
+        InetOperation::Listen(16),
+        InetOperation::Connect {
+            address,
+            restart: false,
+        },
+        InetOperation::Name { peer: true },
+        InetOperation::Shutdown(ShutdownMode::Both),
+        InetOperation::GetOption(SocketOptionName::ReceiveTimeout),
+        InetOperation::SetOption(SocketOptionValue::NoDelay(true)),
+        InetOperation::TakeError,
+        InetOperation::ReceiveErrors(Some(true)),
+        InetOperation::Io {
+            buffer: largest_sequence,
+            transfer: InetTransfer::Send {
+                destination: Some(address),
+                nonblocking: true,
+            },
+        },
+    ]
+    .map(|operation| FdOperation::Inet {
+        socket: target,
+        operation,
+    });
+    let create = [
+        FdCreate::Inet(CreateSocketRequest {
+            address_family: AddressFamily::Ipv4,
+            socket_type: SocketType::Stream,
+            protocol: IpProtocol::Tcp,
+            flags: FileOpenFlags::NONE,
+        }),
+        FdCreate::AcceptInet {
+            listener: InetTarget::Retry(u64::MAX),
+            flags: FileOpenFlags::NONBLOCKING,
+        },
+    ]
+    .map(|object| FdOperation::Create {
+        object,
+        cloexec: true,
+    });
+    let inet_operations = inet.into_iter().chain(create).map(|operation| {
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(process_id(u32::MAX)),
+            operation,
+        })
+    });
     let mut maximum_encoded_size = 0;
 
-    for operation in operations {
+    for operation in operations.into_iter().chain(inet_operations) {
         let request = BrokerRequest {
             request_id: TEST_REQUEST_ID,
             operation,
@@ -991,31 +906,29 @@ fn flag_bits_round_trip_unmasked() {
     let handle = ObjectHandle(13);
     let buffer = sequence(15, 3);
     let unsupported = 0x8000_0001;
-    for operation in [
-        BrokerOperation::Socket(SocketRequest::Send(SendSocketRequest {
-            handle,
-            buffer,
-            flags: SendFlags(unsupported),
-        })),
-        BrokerOperation::Socket(SocketRequest::Receive(ReceiveSocketRequest {
-            handle,
-            buffer,
-            flags: ReceiveFlags(unsupported),
-            peek_offset: 0,
-            peek_length: 0,
-        })),
-        BrokerOperation::Socket(SocketRequest::ReceiveFrom(ReceiveFromSocketRequest {
-            handle,
-            buffer,
-            flags: ReceiveFromFlags(unsupported),
-        })),
-    ] {
-        let request = BrokerRequest {
-            request_id: TEST_REQUEST_ID,
-            operation,
-        };
-        assert_eq!(decode_request(&encode_request(&request)).unwrap(), request);
-    }
+    let request = BrokerRequest {
+        request_id: TEST_REQUEST_ID,
+        operation: BrokerOperation::Fd(FdRequest {
+            pending_child: None,
+            operation: FdOperation::Inet {
+                socket: InetTarget::Number {
+                    fd: GuestFd(3),
+                    handle,
+                },
+                operation: InetOperation::Io {
+                    buffer,
+                    transfer: InetTransfer::Receive {
+                        flags: ReceiveFlags(unsupported),
+                        more: true,
+                        nonblocking: false,
+                        preserve_error: true,
+                    },
+                },
+            },
+        }),
+    };
+    assert_eq!(request.operation.shared_buffer(), Some(buffer));
+    assert_eq!(decode_request(&encode_request(&request)).unwrap(), request);
 
     assert!(SendFlags(unsupported).has_unsupported_bits());
     assert!(ReceiveFlags(unsupported).has_unsupported_bits());
@@ -1053,16 +966,13 @@ fn socket_error_codec_round_trips_all_variants() {
         SocketError::ResourceExhausted,
         SocketError::UnsupportedOperation,
     ] {
-        for socket_response in [
-            SocketResponse::Failed(error),
-            SocketResponse::Connect(ConnectSocketResponse {
-                status: SocketConnectionStatus::Failed(error),
-            }),
-            SocketResponse::TakeError(TakeSocketErrorResponse { error: Some(error) }),
+        for fd_response in [
+            FdResponse::SocketFailed(error),
+            FdResponse::SocketError(Some(error)),
         ] {
             let response = BrokerResponse {
                 request_id: TEST_REQUEST_ID,
-                result: BrokerResult::Socket(socket_response),
+                result: BrokerResult::Fd(fd_response),
             };
             assert_eq!(
                 decode_response(&encode_response(&response)).unwrap(),
@@ -1443,73 +1353,23 @@ fn response_codec_round_trips_all_variants() {
             blksize: 4096,
             times: None,
         })),
-        BrokerResult::Socket(SocketResponse::Create(CreateSocketResponse { handle })),
-        BrokerResult::Socket(SocketResponse::Bind(BindSocketResponse {
-            local_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152)
+        BrokerResult::Fd(FdResponse::InetWouldBlock {
+            object: handle,
+            retry: u64::MAX,
+            timeout: Some(core::time::Duration::new(3, 5000)),
+            already_connecting: true,
+        }),
+        BrokerResult::Fd(FdResponse::InetName(Some(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            80
+        )))),
+        BrokerResult::Fd(FdResponse::InetOption(SocketOptionValue::NoDelay(true))),
+        BrokerResult::Fd(FdResponse::InetReceiveErrors(true)),
+        BrokerResult::Fd(FdResponse::InetDatagram(ReceiveFromSocketResponse {
+            received: 60,
+            datagram_length: 90,
+            source_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53),
         })),
-        BrokerResult::Socket(SocketResponse::Listen(ListenSocketResponse {
-            local_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152)
-        })),
-        BrokerResult::Socket(SocketResponse::Accept(AcceptSocketResponse {
-            handle,
-            local_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152),
-            remote_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49153),
-        })),
-        BrokerResult::Socket(SocketResponse::CheckConnect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Unconnected
-        })),
-        BrokerResult::Socket(SocketResponse::Connect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connecting
-        })),
-        BrokerResult::Socket(SocketResponse::Connect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connected
-        })),
-        BrokerResult::Socket(SocketResponse::Connect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Failed(SocketError::ConnectionRefused)
-        })),
-        BrokerResult::Socket(SocketResponse::Send(SendSocketResponse { sent: 3 })),
-        BrokerResult::Socket(SocketResponse::SendTo(SendToSocketResponse { sent: 3 })),
-        BrokerResult::Socket(SocketResponse::Receive(ReceiveSocketResponse::Received(3))),
-        BrokerResult::Socket(SocketResponse::Receive(ReceiveSocketResponse::Received(0))),
-        BrokerResult::Socket(SocketResponse::Receive(ReceiveSocketResponse::EndOfStream)),
-        BrokerResult::Socket(SocketResponse::ReceiveFrom(ReceiveFromSocketResponse {
-            received: 3,
-            datagram_length: 7,
-            source_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49153)
-        })),
-        BrokerResult::Socket(SocketResponse::ReceiveFrom(ReceiveFromSocketResponse {
-            received: 0,
-            datagram_length: 0,
-            source_address: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49153)
-        })),
-        BrokerResult::Socket(SocketResponse::Shutdown),
-        BrokerResult::Socket(SocketResponse::SetOption),
-        BrokerResult::Socket(SocketResponse::GetOption(GetSocketOptionResponse {
-            value: SocketOptionValue::NoDelay(true)
-        })),
-        BrokerResult::Socket(SocketResponse::GetOption(GetSocketOptionResponse {
-            value: SocketOptionValue::SendTimeout(Some(core::time::Duration::new(5, 6)))
-        })),
-        BrokerResult::Socket(SocketResponse::CheckConnect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connecting
-        })),
-        BrokerResult::Socket(SocketResponse::CheckConnect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connected
-        })),
-        BrokerResult::Socket(SocketResponse::GetName(GetSocketNameResponse {
-            address: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 49152))
-        })),
-        BrokerResult::Socket(SocketResponse::GetName(GetSocketNameResponse {
-            address: None
-        })),
-        BrokerResult::Socket(SocketResponse::TakeError(TakeSocketErrorResponse {
-            error: Some(SocketError::ConnectionReset)
-        })),
-        BrokerResult::Socket(SocketResponse::TakeError(TakeSocketErrorResponse {
-            error: None
-        })),
-        BrokerResult::Socket(SocketResponse::SetError),
-        BrokerResult::Socket(SocketResponse::Failed(SocketError::ConnectionReset)),
         BrokerResult::RandomFilled,
         BrokerResult::File(FileResponse::Open(OpenFileResponse { handle })),
         BrokerResult::File(FileResponse::Read(ReadFileResponse { read: 11 })),
@@ -2336,15 +2196,13 @@ fn decode_rejects_malformed_fs_request_frames() {
         })),
     };
 
-    let mut unknown_operation = Vec::from([1]);
-    unknown_operation.extend_from_slice(&TEST_REQUEST_ID.0.to_le_bytes());
-    unknown_operation.extend_from_slice(&[9, 0xff]);
+    let open = encode_request(&open);
+    let mut unknown_operation = open.clone();
+    unknown_operation[10] = 0xff;
     assert_eq!(
         decode_request(&unknown_operation),
         Err(WireError::InvalidTag)
     );
-
-    let open = encode_request(&open);
     let mut invalid_dir = open.clone();
     invalid_dir[11] = 0xff;
     assert_eq!(decode_request(&invalid_dir), Err(WireError::InvalidTag));
@@ -2455,224 +2313,6 @@ fn decode_rejects_malformed_fs_response_frames() {
     });
     *invalid_error.last_mut().unwrap() = 0xff;
     assert_eq!(decode_response(&invalid_error), Err(WireError::InvalidTag));
-}
-
-#[test]
-fn decode_rejects_malformed_socket_request_frames() {
-    let mut unknown_operation = Vec::from([1]);
-    unknown_operation.extend_from_slice(&TEST_REQUEST_ID.0.to_le_bytes());
-    unknown_operation.extend_from_slice(&[7, 0xff]);
-    assert_eq!(
-        decode_request(&unknown_operation),
-        Err(WireError::InvalidTag)
-    );
-
-    // A socket envelope carrying no family tag at all.
-    assert_eq!(
-        decode_request(&unknown_operation[..unknown_operation.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    // Address family, type, and protocol precede the two-byte status flags
-    // at the end of a create frame, so each unknown tag, and unknown flag
-    // bits, are rejected on their own.
-    let create = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Socket(SocketRequest::Create(CreateSocketRequest {
-            address_family: AddressFamily::Ipv4,
-            socket_type: SocketType::Stream,
-            protocol: IpProtocol::Tcp,
-            flags: FileOpenFlags::NONE,
-        })),
-    });
-    for offset in [1, 3, 4, 5] {
-        let mut frame = create.clone();
-        let index = frame.len() - offset;
-        frame[index] = 0xff;
-        assert_eq!(decode_request(&frame), Err(WireError::InvalidTag));
-    }
-    assert_eq!(
-        decode_request(&create[..create.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let set_option = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Socket(SocketRequest::SetOption(SetSocketOptionRequest {
-            handle: ObjectHandle(13),
-            value: SocketOptionValue::NoDelay(true),
-        })),
-    });
-    for offset in 1..=2 {
-        let mut frame = set_option.clone();
-        let index = frame.len() - offset;
-        frame[index] = 0xff;
-        assert_eq!(decode_request(&frame), Err(WireError::InvalidTag));
-    }
-
-    let mut unknown_shutdown_mode = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Socket(SocketRequest::Shutdown(ShutdownSocketRequest {
-            handle: ObjectHandle(9),
-            mode: ShutdownMode::Both,
-        })),
-    });
-    *unknown_shutdown_mode.last_mut().unwrap() = 0xff;
-    assert_eq!(
-        decode_request(&unknown_shutdown_mode),
-        Err(WireError::InvalidTag)
-    );
-
-    let connect = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Socket(SocketRequest::Connect(ConnectSocketRequest {
-            handle: ObjectHandle(9),
-            address: SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443),
-        })),
-    });
-    assert_eq!(
-        decode_request(&connect[..connect.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let mut unknown_send_to_destination = encode_request(&BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Socket(SocketRequest::SendTo(SendToSocketRequest {
-            handle: ObjectHandle(9),
-            buffer: sequence(1, 0),
-            flags: SendFlags::NONE,
-            destination: None,
-        })),
-    });
-    *unknown_send_to_destination.last_mut().unwrap() = 2;
-    assert_eq!(
-        decode_request(&unknown_send_to_destination),
-        Err(WireError::InvalidTag)
-    );
-
-    let mut trailing = connect;
-    trailing.push(0);
-    assert_eq!(decode_request(&trailing), Err(WireError::TrailingBytes));
-}
-
-#[test]
-fn decode_rejects_malformed_socket_response_frames() {
-    let mut unknown_response = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::Shutdown),
-    });
-    *unknown_response.last_mut().unwrap() = 0xff;
-    assert_eq!(
-        decode_response(&unknown_response),
-        Err(WireError::InvalidTag)
-    );
-    assert_eq!(
-        decode_response(&unknown_response[..unknown_response.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let mut unknown_connect_status = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::Connect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Connecting,
-        })),
-    });
-    *unknown_connect_status.last_mut().unwrap() = 0xff;
-    assert_eq!(
-        decode_response(&unknown_connect_status),
-        Err(WireError::InvalidTag)
-    );
-
-    let mut unknown_optional_error = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::TakeError(TakeSocketErrorResponse {
-            error: None,
-        })),
-    });
-    *unknown_optional_error.last_mut().unwrap() = 0xff;
-    assert_eq!(
-        decode_response(&unknown_optional_error),
-        Err(WireError::InvalidTag)
-    );
-
-    let get_option = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::GetOption(GetSocketOptionResponse {
-            value: SocketOptionValue::KeepAlive(true),
-        })),
-    });
-    for offset in 1..=2 {
-        let mut frame = get_option.clone();
-        let index = frame.len() - offset;
-        frame[index] = 0xff;
-        assert_eq!(decode_response(&frame), Err(WireError::InvalidTag));
-    }
-
-    let process_group_error = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::ProcessGroup(ProcessGroupResponse::Failed(
-            ProcessGroupError::NotInSession,
-        )),
-    });
-    let mut unknown_process_group_error = process_group_error.clone();
-    *unknown_process_group_error.last_mut().unwrap() = 3;
-    assert_eq!(
-        decode_response(&unknown_process_group_error),
-        Err(WireError::InvalidTag)
-    );
-    assert_eq!(
-        decode_response(&process_group_error[..process_group_error.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let socket_error = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::Failed(SocketError::TimedOut)),
-    });
-    for raw in [19, 20, u8::MAX] {
-        let mut unknown_socket_error = socket_error.clone();
-        *unknown_socket_error.last_mut().unwrap() = raw;
-        assert_eq!(
-            decode_response(&unknown_socket_error),
-            Err(WireError::InvalidTag)
-        );
-    }
-    assert_eq!(
-        decode_response(&socket_error[..socket_error.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let failed_connection = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::Connect(ConnectSocketResponse {
-            status: SocketConnectionStatus::Failed(SocketError::ConnectionRefused),
-        })),
-    });
-    assert_eq!(
-        decode_response(&failed_connection[..failed_connection.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let received = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::Receive(ReceiveSocketResponse::Received(
-            4096,
-        ))),
-    });
-    assert_eq!(
-        decode_response(&received[..received.len() - 1]),
-        Err(WireError::TruncatedFrame)
-    );
-
-    let mut unknown_receive_result = encode_response(&BrokerResponse {
-        request_id: TEST_REQUEST_ID,
-        result: BrokerResult::Socket(SocketResponse::Receive(ReceiveSocketResponse::EndOfStream)),
-    });
-    *unknown_receive_result.last_mut().unwrap() = 0xff;
-    assert_eq!(
-        decode_response(&unknown_receive_result),
-        Err(WireError::InvalidTag)
-    );
 }
 
 #[test]

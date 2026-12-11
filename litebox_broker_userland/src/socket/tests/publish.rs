@@ -103,10 +103,10 @@ impl Guest {
         loop {
             let mut buffer = [0; 16];
             match receive_into(&self.process, socket, &mut buffer, ReceiveFlags::NONE, 0, 0) {
-                Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(count))) => {
-                    received.extend_from_slice(&buffer[..count as usize]);
+                Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(count))) => {
+                    received.extend_from_slice(&buffer[..count]);
                 }
-                Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream)) => {
+                Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream)) => {
                     return received;
                 }
                 Err(BrokerError::WouldBlock) => self.wait(socket),

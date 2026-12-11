@@ -178,20 +178,9 @@ pub(super) fn create_request(
     })
 }
 
-pub(super) fn socket_errno(error: SocketError) -> Errno {
-    match error {
-        SocketError::Listening => Errno::EINVAL,
-        SocketError::AlreadyConnected => Errno::EISCONN,
-        SocketError::AlreadyInProgress => Errno::EALREADY,
-        SocketError::Shutdown => Errno::EPIPE,
-        SocketError::DestinationAddressRequired => Errno::EDESTADDRREQ,
-        error => litebox::inet_socket::errors::SocketAsyncError::from(error).into(),
-    }
-}
-
 pub(super) fn io_errno(error: FdIoError) -> Errno {
     match error {
-        FdIoError::Socket(error) => socket_errno(error),
+        FdIoError::Socket(error) => error.into(),
         FdIoError::Broker(error) => super::fd_cache::fd_errno(error, Errno::ENOBUFS),
         FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
         FdIoError::Wait(WaitError::TimedOut) => Errno::ETIMEDOUT,
@@ -206,7 +195,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             socket: fd.into(),
             operation,
         })? {
-            FdResponse::SocketFailed(error) => Err(socket_errno(error)),
+            FdResponse::SocketFailed(error) => Err(error.into()),
             response => Ok(response),
         }
     }
@@ -244,7 +233,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 error => io_errno(error),
             })?;
         match response {
-            FdResponse::SocketFailed(error) => Err(socket_errno(error)),
+            FdResponse::SocketFailed(error) => Err(error.into()),
             response => Ok(response),
         }
     }
@@ -284,7 +273,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FdResponse::SocketFailed(SocketError::NetworkUnreachable) if address.is_none() => {
                 Err(Errno::EINVAL)
             }
-            FdResponse::SocketFailed(error) => Err(socket_errno(error)),
+            FdResponse::SocketFailed(error) => Err(error.into()),
             _ => Err(Errno::EIO),
         }
     }
@@ -363,7 +352,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .map_err(io_errno)?
         {
             FdResponse::Io(count) => Ok(count != 0),
-            FdResponse::SocketFailed(error) => Err(socket_errno(error)),
+            FdResponse::SocketFailed(error) => Err(error.into()),
             _ => Err(Errno::EIO),
         }
     }
@@ -395,8 +384,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Ok(SocketOption::TYPE) => SockType::Stream as u32,
                 Ok(SocketOption::ERROR) => {
                     match self.vsock_request(fd, VsockOperation::TakeError)? {
-                        FdResponse::VsockError(error) => {
-                            error.map_or(0, |error| i32::from(socket_errno(error)).cast_unsigned())
+                        FdResponse::SocketError(error) => {
+                            error.map_or(0, |error| i32::from(Errno::from(error)).cast_unsigned())
                         }
                         _ => return Err(Errno::EIO),
                     }

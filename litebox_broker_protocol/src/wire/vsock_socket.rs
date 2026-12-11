@@ -116,8 +116,8 @@ mod tests {
             FdResponse::ConnectInterrupted,
             FdResponse::VsockName(Some(HOST)),
             FdResponse::VsockName(None),
-            FdResponse::VsockError(Some(SocketError::ConnectionReset)),
-            FdResponse::VsockError(None),
+            FdResponse::SocketError(Some(SocketError::ConnectionReset)),
+            FdResponse::SocketError(None),
         ] {
             let response = BrokerResponse {
                 request_id: RequestId(1),

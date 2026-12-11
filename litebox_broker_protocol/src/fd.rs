@@ -19,8 +19,8 @@ use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
 use crate::socket::{
-    AcceptSocketRequest, CreateSocketRequest, ShutdownMode, SocketError, SocketOptionName,
-    SocketOptionValue, SocketType,
+    CreateSocketRequest, ReceiveFlags, ReceiveFromSocketResponse, ShutdownMode, SocketError,
+    SocketOptionName, SocketOptionValue, SocketType,
 };
 use crate::terminal::{TerminalOperation, TerminalResponse};
 use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
@@ -174,11 +174,14 @@ wire_enum! {
     pub enum FdCreate {
         Open(OpenFileRequest),
         Pipe { capacity: u64, atomic_write_size: u64, flags: FileOpenFlags },
+        /// Creates an unbound, unconnected IPv4 socket.
         Inet(CreateSocketRequest),
         Unix(CreateUnixSocketRequest),
         UnixPair(CreateUnixSocketRequest),
         Vsock(CreateVsockSocketRequest),
-        AcceptInet(AcceptSocketRequest),
+        /// Accepts one connection from a TCP listener. `flags` sets only the new socket's
+        /// status flags and must be within [`FileOpenFlags::STATUS`].
+        AcceptInet { listener: InetTarget, flags: FileOpenFlags },
         AcceptUnix { listener: UnixIoTarget, flags: FileOpenFlags, name: Option<SharedBufferSequence> },
         AcceptVsock { listener: FdIoTarget, flags: FileOpenFlags },
         /// An eventfd; semaphore mode consumes one credit per read instead of the full count.
@@ -292,6 +295,78 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Starts IPv4 socket I/O by descriptor number or resumes on the retained open file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum InetTarget {
+        /// Start only if the descriptor still refers to the expected open file.
+        Number { fd: GuestFd, handle: ObjectHandle },
+        /// Resume using the ID from [`FdResponse::InetWouldBlock`] or [`FdResponse::Continue`].
+        Retry(u64),
+    }
+}
+
+impl From<FdInfo> for InetTarget {
+    fn from(info: FdInfo) -> Self {
+        Self::Number {
+            fd: info.number,
+            handle: info.handle,
+        }
+    }
+}
+
+impl From<InetTarget> for FdIoTarget {
+    fn from(target: InetTarget) -> Self {
+        match target {
+            InetTarget::Number { fd, handle } => Self::Number { fd, handle },
+            InetTarget::Retry(retry) => Self::Retry(retry),
+        }
+    }
+}
+
+wire_enum! {
+    /// Operations on an open IPv4 socket.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum InetOperation {
+        /// Binds to a local IPv4 address. Port zero requests an ephemeral port.
+        Bind(SocketAddrV4),
+        /// Starts listening on a TCP socket with the given maximum backlog.
+        Listen(u32),
+        /// Starts a connect to `address` or checks its progress on retry. A blocking call also
+        /// waits for an earlier attempt; with `restart` set, it replaces that attempt if it
+        /// was abandoned without connecting.
+        Connect { address: SocketAddrV4, restart: bool },
+        /// Reads the local address, or the connected peer's address if `peer` is set.
+        Name { peer: bool },
+        /// Shuts down one or both directions. Shutting down a TCP listener's read side stops
+        /// it listening without closing the socket.
+        Shutdown(ShutdownMode),
+        GetOption(SocketOptionName),
+        SetOption(SocketOptionValue),
+        /// Takes the oldest pending socket error, if any.
+        TakeError,
+        /// Sets (`Some`) or reads (`None`) the UDP `IP_RECVERR` flag. This does not enable
+        /// an error queue.
+        ReceiveErrors(Option<bool>),
+        /// Sends staged bytes or receives bytes into the leased shared-buffer region.
+        Io { buffer: SharedBufferSequence, transfer: InetTransfer },
+    }
+}
+
+wire_enum! {
+    /// Transfer on an IPv4 socket. The broker selects stream or datagram I/O.
+    /// `nonblocking` is per call; a nonblocking socket also returns without waiting.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum InetTransfer {
+        /// Sends stream bytes or one complete datagram. TCP ignores `destination`; UDP
+        /// uses the connected peer when no destination is specified.
+        Send { destination: Option<SocketAddrV4>, nonblocking: bool },
+        /// `more` indicates a subsequent stream window in a consuming WAITALL receive.
+        /// `preserve_error` leaves a suppressed network error pending after partial progress.
+        Receive { flags: ReceiveFlags, more: bool, nonblocking: bool, preserve_error: bool },
+    }
+}
+
+wire_enum! {
     /// Operations on an open vsock socket.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum VsockOperation {
@@ -388,7 +463,10 @@ wire_enum! {
         Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
         CancelIo(u64),
         Stat(FileTarget),
+        /// Reads access mode and status flags from the open file description.
         GetStatus(GuestFd),
+        /// Changes flags in `mask` (within [`FileOpenFlags::STATUS`]) to their values in
+        /// `flags`.
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
@@ -412,6 +490,7 @@ wire_enum! {
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
         Unix { socket: UnixIoTarget, operation: UnixOperation },
+        Inet { socket: InetTarget, operation: InetOperation },
     }
 }
 
@@ -447,8 +526,11 @@ wire_enum! {
         Listed { revision: u64, entries: u32 },
         RolledBack { revision: u64, first: bool, second: bool },
         FileFailed(FileError),
+        /// An ordinary socket failure, distinct from broker and request-validation failures.
         SocketFailed(SocketError),
         UnixFailed(UnixSocketError),
+        /// Bytes accepted on write or placed in shared memory on read. An IPv4 TCP read may
+        /// report zero for end of stream, read shutdown, or a zero-length receive.
         Io(u32),
         WouldBlock { object: ObjectHandle, retry: u64, transferred: u32 },
         Done,
@@ -457,7 +539,8 @@ wire_enum! {
         Timer(TimerSpec),
         /// Number of `FdPollEvent` records written to the shared buffer.
         Polled(u32),
-        /// Some or all bytes were accepted. Continue without waiting for readiness.
+        /// Some or all bytes were transferred. Continue on the same open file without
+        /// waiting for readiness.
         Continue { retry: u64, transferred: u32 },
         Offset(u64),
         Directory(ReadDirectoryResponse),
@@ -466,7 +549,8 @@ wire_enum! {
         ChildExit(ChildExit),
         JoinedNamespaces(JoinedNamespaces),
         VsockName(Option<VsockAddress>),
-        VsockError(Option<SocketError>),
+        /// The oldest pending error that was taken, or `None` if there was no pending error.
+        SocketError(Option<SocketError>),
         /// A nonblocking connect started.
         Connecting,
         /// A blocking connect was canceled before it completed.
@@ -479,5 +563,13 @@ wire_enum! {
         UnixOption(SocketOptionValue),
         UnixReceived { received: u32, length: u32, source_length: u8,
             fds: u32, truncated: bool },
+        /// The requested local or peer address, or `None` if it is not set.
+        InetName(Option<SocketAddrV4>),
+        InetOption(SocketOptionValue),
+        InetReceiveErrors(bool),
+        InetDatagram(ReceiveFromSocketResponse),
+        /// The open socket's identity and retry ID. The timeout is the socket's limit for this
+        /// operation, or `None` to wait indefinitely.
+        InetWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration>, already_connecting: bool },
     }
 }

@@ -6,14 +6,13 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::net::SocketAddrV4;
 
 use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
-    GuestFd,
+    GuestFd, InetTarget, InetTransfer,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -37,12 +36,6 @@ use litebox_broker_protocol::segment::{
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
-use litebox_broker_protocol::socket::{
-    AcceptSocketResponse, MAX_SOCKET_TRANSFER_SIZE, MAX_UDP_DATAGRAM_SIZE,
-    ReceiveFlags as BrokerReceiveFlags, ReceiveFromFlags as BrokerReceiveFromFlags,
-    ReceiveFromSocketResponse, ReceiveSocketResponse, SendFlags as BrokerSendFlags, ShutdownMode,
-    SocketConnectionStatus, SocketError, SocketOptionName, SocketOptionValue, SocketOutcome,
-};
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::time::TimeProvider;
@@ -268,112 +261,6 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         output: &mut dyn ReadBuffer,
     ) -> core::result::Result<(), BrokerControlError>;
-
-    fn create_tcp_socket(
-        &self,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
-    fn create_udp_socket(
-        &self,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
-
-    fn connect_socket(
-        &self,
-        handle: ObjectHandle,
-        address: SocketAddrV4,
-    ) -> core::result::Result<SocketOutcome<SocketConnectionStatus>, BrokerControlError>;
-
-    fn bind_socket(
-        &self,
-        handle: ObjectHandle,
-        address: SocketAddrV4,
-    ) -> core::result::Result<SocketOutcome<SocketAddrV4>, BrokerControlError>;
-
-    fn listen_socket(
-        &self,
-        handle: ObjectHandle,
-        backlog: u32,
-    ) -> core::result::Result<SocketOutcome<SocketAddrV4>, BrokerControlError>;
-
-    fn accept_socket(
-        &self,
-        handle: ObjectHandle,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<SocketOutcome<AcceptSocketResponse>, BrokerControlError>;
-
-    fn check_connect_socket(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<SocketOutcome<SocketConnectionStatus>, BrokerControlError>;
-
-    fn get_socket_name(
-        &self,
-        handle: ObjectHandle,
-        peer: bool,
-    ) -> core::result::Result<Option<SocketAddrV4>, BrokerControlError>;
-
-    fn take_socket_error(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<Option<SocketError>, BrokerControlError>;
-
-    fn set_socket_error(
-        &self,
-        handle: ObjectHandle,
-        error: SocketError,
-    ) -> core::result::Result<(), BrokerControlError>;
-
-    fn send_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &dyn WriteBuffer,
-        flags: BrokerSendFlags,
-    ) -> core::result::Result<SocketOutcome<usize>, BrokerControlError>;
-
-    fn receive_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-        flags: BrokerReceiveFlags,
-        peek_offset: u32,
-        peek_length: u32,
-        discard: bool,
-    ) -> core::result::Result<SocketOutcome<ReceiveSocketResponse>, BrokerControlError>;
-
-    fn send_to_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &dyn WriteBuffer,
-        flags: BrokerSendFlags,
-        destination: Option<SocketAddrV4>,
-    ) -> core::result::Result<SocketOutcome<usize>, BrokerControlError>;
-
-    fn receive_from_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-        flags: BrokerReceiveFromFlags,
-    ) -> core::result::Result<SocketOutcome<ReceiveFromSocketResponse>, BrokerControlError>;
-
-    fn shutdown_socket(
-        &self,
-        handle: ObjectHandle,
-        mode: ShutdownMode,
-    ) -> core::result::Result<SocketOutcome<()>, BrokerControlError>;
-
-    fn set_socket_option(
-        &self,
-        handle: ObjectHandle,
-        value: SocketOptionValue,
-    ) -> core::result::Result<(), BrokerControlError>;
-
-    fn get_socket_option(
-        &self,
-        handle: ObjectHandle,
-        name: SocketOptionName,
-    ) -> core::result::Result<SocketOptionValue, BrokerControlError>;
 
     fn check_readiness(
         &self,
@@ -625,6 +512,14 @@ pub(crate) trait BrokerControl: SegmentControl {
         write: bool,
         more: bool,
         nonblocking: bool,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, BrokerControlError>;
+
+    fn fd_inet_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        socket: InetTarget,
+        transfer: InetTransfer,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError>;
 
@@ -1246,216 +1141,6 @@ where
         self.request(|local| local.fill_random(lease.sequence(), output))
     }
 
-    fn create_tcp_socket(
-        &self,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(|local| local.create_tcp_socket(flags))
-    }
-
-    fn create_udp_socket(
-        &self,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
-        self.request(|local| local.create_udp_socket(flags))
-    }
-
-    fn connect_socket(
-        &self,
-        handle: ObjectHandle,
-        address: SocketAddrV4,
-    ) -> core::result::Result<SocketOutcome<SocketConnectionStatus>, BrokerControlError> {
-        self.request(|local| local.connect_socket(handle, address))
-            .map(|result| match result {
-                Ok(status) => SocketOutcome::Completed(status),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn bind_socket(
-        &self,
-        handle: ObjectHandle,
-        address: SocketAddrV4,
-    ) -> core::result::Result<SocketOutcome<SocketAddrV4>, BrokerControlError> {
-        self.request(|local| local.bind_socket(handle, address))
-            .map(|result| match result {
-                Ok(address) => SocketOutcome::Completed(address),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn listen_socket(
-        &self,
-        handle: ObjectHandle,
-        backlog: u32,
-    ) -> core::result::Result<SocketOutcome<SocketAddrV4>, BrokerControlError> {
-        self.request(|local| local.listen_socket(handle, backlog))
-            .map(|result| match result {
-                Ok(address) => SocketOutcome::Completed(address),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn accept_socket(
-        &self,
-        handle: ObjectHandle,
-        flags: FileOpenFlags,
-    ) -> core::result::Result<SocketOutcome<AcceptSocketResponse>, BrokerControlError> {
-        self.request(|local| local.accept_socket(handle, flags))
-            .map(|result| match result {
-                Ok(accepted) => SocketOutcome::Completed(accepted),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn check_connect_socket(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<SocketOutcome<SocketConnectionStatus>, BrokerControlError> {
-        self.request(|local| local.check_connect_socket(handle))
-            .map(|result| match result {
-                Ok(status) => SocketOutcome::Completed(status),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn get_socket_name(
-        &self,
-        handle: ObjectHandle,
-        peer: bool,
-    ) -> core::result::Result<Option<SocketAddrV4>, BrokerControlError> {
-        self.request(|local| local.get_socket_name(handle, peer))
-    }
-
-    fn take_socket_error(
-        &self,
-        handle: ObjectHandle,
-    ) -> core::result::Result<Option<SocketError>, BrokerControlError> {
-        self.request(|local| local.take_socket_error(handle))
-    }
-
-    fn set_socket_error(
-        &self,
-        handle: ObjectHandle,
-        error: SocketError,
-    ) -> core::result::Result<(), BrokerControlError> {
-        self.request(|local| local.set_socket_error(handle, error))
-    }
-
-    fn send_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &dyn WriteBuffer,
-        flags: BrokerSendFlags,
-    ) -> core::result::Result<SocketOutcome<usize>, BrokerControlError> {
-        if data.len() > MAX_SOCKET_TRANSFER_SIZE as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let lease = self.acquire_shared_buffer(data.len())?;
-        self.request(|local| local.send_socket(handle, lease.sequence(), data, flags))
-            .map(|result| match result {
-                Ok(sent) => SocketOutcome::Completed(sent),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn receive_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-        flags: BrokerReceiveFlags,
-        peek_offset: u32,
-        peek_length: u32,
-        discard: bool,
-    ) -> core::result::Result<SocketOutcome<ReceiveSocketResponse>, BrokerControlError> {
-        if data.len() > MAX_SOCKET_TRANSFER_SIZE as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let lease = self.acquire_shared_buffer(data.len())?;
-        self.request(|local| {
-            local.receive_socket(
-                litebox_broker_protocol::socket::ReceiveSocketRequest {
-                    handle,
-                    buffer: lease.sequence(),
-                    flags,
-                    peek_offset,
-                    peek_length,
-                },
-                data,
-                !discard,
-            )
-        })
-        .map(|result| match result {
-            Ok(received) => SocketOutcome::Completed(received),
-            Err(error) => SocketOutcome::Failed(error),
-        })
-    }
-
-    fn send_to_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &dyn WriteBuffer,
-        flags: BrokerSendFlags,
-        destination: Option<SocketAddrV4>,
-    ) -> core::result::Result<SocketOutcome<usize>, BrokerControlError> {
-        if data.len() > MAX_UDP_DATAGRAM_SIZE as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let lease = self.acquire_shared_buffer(data.len())?;
-        self.request(|local| {
-            local.send_to_socket(handle, lease.sequence(), data, flags, destination)
-        })
-        .map(|result| match result {
-            Ok(sent) => SocketOutcome::Completed(sent),
-            Err(error) => SocketOutcome::Failed(error),
-        })
-    }
-
-    fn receive_from_socket(
-        &self,
-        handle: ObjectHandle,
-        data: &mut dyn ReadBuffer,
-        flags: BrokerReceiveFromFlags,
-    ) -> core::result::Result<SocketOutcome<ReceiveFromSocketResponse>, BrokerControlError> {
-        if data.len() > MAX_UDP_DATAGRAM_SIZE as usize {
-            return Err(BrokerControlError::Broker(ErrorCode::ResourceExhausted));
-        }
-        let lease = self.acquire_shared_buffer(data.len())?;
-        self.request(|local| local.receive_from_socket(handle, lease.sequence(), data, flags))
-            .map(|result| match result {
-                Ok(received) => SocketOutcome::Completed(received),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn shutdown_socket(
-        &self,
-        handle: ObjectHandle,
-        mode: ShutdownMode,
-    ) -> core::result::Result<SocketOutcome<()>, BrokerControlError> {
-        self.request(|local| local.shutdown_socket(handle, mode))
-            .map(|result| match result {
-                Ok(()) => SocketOutcome::Completed(()),
-                Err(error) => SocketOutcome::Failed(error),
-            })
-    }
-
-    fn set_socket_option(
-        &self,
-        handle: ObjectHandle,
-        value: SocketOptionValue,
-    ) -> core::result::Result<(), BrokerControlError> {
-        self.request(|local| local.set_socket_option(handle, value))
-    }
-
-    fn get_socket_option(
-        &self,
-        handle: ObjectHandle,
-        name: SocketOptionName,
-    ) -> core::result::Result<SocketOptionValue, BrokerControlError> {
-        self.request(|local| local.get_socket_option(handle, name))
-    }
-
     fn check_readiness(
         &self,
         handle: ObjectHandle,
@@ -1849,6 +1534,19 @@ where
                 nonblocking,
                 bytes,
             )
+        })
+    }
+
+    fn fd_inet_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        socket: InetTarget,
+        transfer: InetTransfer,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, BrokerControlError> {
+        let lease = self.acquire_shared_buffer(bytes.len())?;
+        self.request(|local| {
+            local.fd_inet_io(pending_child, socket, lease.sequence(), transfer, bytes)
         })
     }
 

@@ -5,14 +5,17 @@ use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
-    FdOperation, FdPeer, FdPollEvent, FdRequest, FdResponse, GuestFd, UnixOperation,
-    VsockOperation,
+    FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd, InetOperation, InetTransfer,
+    UnixOperation, VsockOperation,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
 };
 use litebox_broker_protocol::readiness_queue::{MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE};
-use litebox_broker_protocol::socket::{MAX_SOCKET_TRANSFER_SIZE, SocketType};
+use litebox_broker_protocol::socket::{
+    MAX_SOCKET_PEEK_SIZE, MAX_SOCKET_TRANSFER_SIZE, MAX_TCP_LISTEN_BACKLOG, MAX_UDP_DATAGRAM_SIZE,
+    ReceiveFlags,
+};
 use litebox_broker_protocol::unix_socket::{MAX_UNIX_SOCKET_TRANSFER_SIZE, UNIX_SOCKET_NAME_SLOT};
 use litebox_platform::buffer::ReadBuffer;
 use litebox_platform::buffer::WriteBuffer as _;
@@ -20,7 +23,7 @@ use litebox_platform::buffer::WriteBuffer as _;
 use super::{
     Arc, BrokerOperation, BrokerProcess, BrokerResult, FileError, FileRequest, FileResponse,
     ReadinessSink, RequestResult, SharedBufferPool, SharedBufferSequence, SharedMemory,
-    SocketRequest, SocketResponse, handle_request, write_shared_buffer,
+    handle_request, write_shared_buffer,
 };
 
 pub(super) fn handle<Memory: SharedMemory>(
@@ -44,6 +47,31 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Create { object, cloexec } => {
                 create(process, target, object, cloexec, buffers, readiness)?
             }
+            FdOperation::Inet { socket, operation } => match operation {
+                InetOperation::Io { buffer, transfer } => {
+                    let limit = match transfer {
+                        InetTransfer::Receive { flags, .. } if flags.has_unsupported_bits() => {
+                            return Err(super::RequestFailure::Abort(
+                                super::ErrorCode::MalformedRequest,
+                            ));
+                        }
+                        InetTransfer::Receive { flags, .. }
+                            if flags.contains(ReceiveFlags::PEEK) =>
+                        {
+                            MAX_SOCKET_PEEK_SIZE
+                        }
+                        _ => MAX_UDP_DATAGRAM_SIZE,
+                    };
+                    let mut buffer = super::shared_buffer(buffers, buffer, limit)?;
+                    target.fd_inet(socket, operation, Some(&mut buffer))?
+                }
+                InetOperation::Listen(backlog) if backlog > MAX_TCP_LISTEN_BACKLOG => {
+                    return Err(super::RequestFailure::Abort(
+                        super::ErrorCode::MalformedRequest,
+                    ));
+                }
+                _ => target.fd_inet(socket, operation, None::<&mut super::SharedBuffer<'_>>)?,
+            },
             FdOperation::Vsock { socket, operation } => match operation {
                 VsockOperation::Io { buffer, .. } => {
                     let mut buffer =
@@ -327,10 +355,22 @@ fn create<Memory: SharedMemory>(
                 peer: None,
             });
         }
-        FdCreate::Inet(request) => (
-            BrokerOperation::Socket(SocketRequest::Create(request)),
-            FdKind::Inet(request.socket_type),
-        ),
+        FdCreate::Inet(request) => {
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = litebox_broker_core::socket::create(process, request, readiness.clone())?;
+            let ([first], revision) = pending.install(
+                process,
+                target,
+                [(handle, FdKind::Inet(request.socket_type))],
+                readiness,
+            )?;
+            return Ok(FdResponse::Installed {
+                first,
+                revision,
+                second: None,
+                peer: None,
+            });
+        }
         FdCreate::Unix(request) => {
             let pending = target.reserve_fds::<1>(cloexec)?;
             let handle = litebox_broker_core::unix_socket::create(
@@ -362,10 +402,9 @@ fn create<Memory: SharedMemory>(
                 peer: None,
             });
         }
-        FdCreate::AcceptInet(request) => (
-            BrokerOperation::Socket(SocketRequest::Accept(request)),
-            FdKind::Inet(SocketType::Stream),
-        ),
+        FdCreate::AcceptInet { listener, flags } => {
+            return Ok(target.fd_accept_inet(process, listener, flags, cloexec, readiness)?);
+        }
         FdCreate::AcceptUnix {
             listener,
             flags,
@@ -471,15 +510,8 @@ fn create<Memory: SharedMemory>(
             }
             (response.handle, None)
         }
-        BrokerResult::Socket(SocketResponse::Create(response)) => (response.handle, None),
-        BrokerResult::Socket(SocketResponse::Accept(response)) => {
-            (response.handle, Some(FdPeer::Inet(response.remote_address)))
-        }
         BrokerResult::File(FileResponse::Failed(error)) => {
             return Ok(FdResponse::FileFailed(error));
-        }
-        BrokerResult::Socket(SocketResponse::Failed(error)) => {
-            return Ok(FdResponse::SocketFailed(error));
         }
         _ => unreachable!(),
     };

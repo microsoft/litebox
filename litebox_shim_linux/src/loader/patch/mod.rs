@@ -1491,13 +1491,11 @@ mod tests {
     use rangemap::RangeSet;
 
     use crate::UserPtrMut;
-    use crate::syscalls::fd_cache::Fd;
     use crate::syscalls::tests::{TestPlatform as Platform, create_file, init_platform};
 
     fn elf_patch_key(task: &Task<Platform>, fd: i32) -> ObjectHandle {
-        let Fd::Broker(info) = task.fd(fd).expect("file descriptor should resolve") else {
-            panic!("descriptor should refer to a file");
-        };
+        let info = task.fd(fd).expect("file descriptor should resolve");
+        assert_eq!(info.kind, litebox_broker_protocol::fd::FdKind::File);
         info.handle
     }
 

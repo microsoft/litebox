@@ -21,7 +21,10 @@ use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_POOL_SIZE, SharedBufferSequence, SharedBufferSlotIndex,
 };
 #[cfg(target_os = "linux")]
-use litebox_broker_protocol::socket::{ReceiveFromFlags, SendFlags, SocketConnectionStatus};
+use litebox_broker_protocol::{
+    fd::{InetOperation, InetTransfer},
+    socket::{AddressFamily, CreateSocketRequest, IpProtocol, ReceiveFlags, SocketType},
+};
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_broker_transport::control_ring::{ControlRing, ControlRingLayout};
 #[cfg(target_os = "linux")]
@@ -289,73 +292,105 @@ fn run_fake_runner(args: &[OsString]) {
         let tcp_port = args[4].to_str().unwrap().parse::<u16>().unwrap();
         let udp_port = args[5].to_str().unwrap().parse::<u16>().unwrap();
         let gateway = std::net::Ipv4Addr::new(10, 0, 2, 1);
-        let handle = local.create_tcp_socket(FileOpenFlags::NONE).unwrap();
-        let mut status = local
-            .connect_socket(handle, std::net::SocketAddrV4::new(gateway, tcp_port))
-            .unwrap()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while status == SocketConnectionStatus::Connecting && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            status = local.check_connect_socket(handle).unwrap().unwrap();
-        }
-        assert_eq!(status, SocketConnectionStatus::Connected);
-        local.close_object(handle).unwrap();
-
-        let handle = local.create_udp_socket(FileOpenFlags::NONE).unwrap();
-        let request = b"gateway request";
-        assert_eq!(
+        let fd_request = |operation| {
             local
-                .send_to_socket(
-                    handle,
-                    SharedBufferSequence::new(
-                        &[SharedBufferSlotIndex(0)],
-                        request.len().try_into().unwrap(),
-                    )
-                    .unwrap(),
-                    request,
-                    SendFlags::NONE,
-                    Some(std::net::SocketAddrV4::new(gateway, udp_port)),
-                )
-                .unwrap(),
-            Ok(request.len())
-        );
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !local
-            .check_readiness(handle)
-            .unwrap()
-            .contains(ReadinessFlags::READ)
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            local
-                .check_readiness(handle)
+                .fd_request(FdRequest {
+                    pending_child: None,
+                    operation,
+                })
                 .unwrap()
-                .contains(ReadinessFlags::READ),
-            "timed out waiting for gateway UDP reply"
-        );
-        let mut reply = [0; 16];
-        let received = local
-            .receive_from_socket(
-                handle,
-                SharedBufferSequence::new(
-                    &[SharedBufferSlotIndex(1)],
-                    reply.len().try_into().unwrap(),
-                )
-                .unwrap(),
-                &mut reply,
-                ReceiveFromFlags::NONE,
+        };
+        let create = |socket_type, protocol| {
+            let FdResponse::Installed { first, .. } = fd_request(FdOperation::Create {
+                object: FdCreate::Inet(CreateSocketRequest {
+                    address_family: AddressFamily::Ipv4,
+                    socket_type,
+                    protocol,
+                    flags: FileOpenFlags::NONE,
+                }),
+                cloexec: false,
+            }) else {
+                panic!("expected installed socket")
+            };
+            first
+        };
+        let tcp = create(SocketType::Stream, IpProtocol::Tcp);
+        let mut socket = tcp.into();
+        let operation = InetOperation::Connect {
+            address: std::net::SocketAddrV4::new(gateway, tcp_port),
+            restart: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match fd_request(FdOperation::Inet { socket, operation }) {
+                FdResponse::Done => break,
+                FdResponse::InetWouldBlock { retry, .. } if Instant::now() < deadline => {
+                    socket = litebox_broker_protocol::fd::InetTarget::Retry(retry);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                response => panic!("unexpected connect response: {response:?}"),
+            }
+        }
+        assert!(matches!(
+            fd_request(FdOperation::Close(tcp.number)),
+            FdResponse::Changed(_)
+        ));
+
+        let udp = create(SocketType::Datagram, IpProtocol::Udp);
+        let mut request = *b"gateway request";
+        let sequence = |slot, length: usize| {
+            SharedBufferSequence::new(&[SharedBufferSlotIndex(slot)], length.try_into().unwrap())
+                .unwrap()
+        };
+        let sent = local
+            .fd_inet_io(
+                None,
+                udp.into(),
+                sequence(0, request.len()),
+                InetTransfer::Send {
+                    destination: Some(std::net::SocketAddrV4::new(gateway, udp_port)),
+                    nonblocking: true,
+                },
+                &mut request,
             )
-            .unwrap()
             .unwrap();
+        assert_eq!(sent, FdResponse::Io(request.len().try_into().unwrap()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reply = [0; 16];
+        let mut socket = udp.into();
+        let received = loop {
+            match local
+                .fd_inet_io(
+                    None,
+                    socket,
+                    sequence(1, reply.len()),
+                    InetTransfer::Receive {
+                        flags: ReceiveFlags::NONE,
+                        more: false,
+                        nonblocking: false,
+                        preserve_error: false,
+                    },
+                    &mut reply,
+                )
+                .unwrap()
+            {
+                FdResponse::InetDatagram(received) => break received,
+                FdResponse::InetWouldBlock { retry, .. } if Instant::now() < deadline => {
+                    socket = litebox_broker_protocol::fd::InetTarget::Retry(retry);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                response => panic!("unexpected UDP receive response: {response:?}"),
+            }
+        };
         assert_eq!(&reply[..received.received as usize], b"gateway reply");
         assert_eq!(
             received.source_address,
             std::net::SocketAddrV4::new(gateway, udp_port)
         );
-        local.close_object(handle).unwrap();
+        assert!(matches!(
+            fd_request(FdOperation::Close(udp.number)),
+            FdResponse::Changed(_)
+        ));
         return;
     }
     if args.get(3).and_then(|argument| argument.to_str()) == Some(CHILD_START_RUNNER_ARGUMENT) {

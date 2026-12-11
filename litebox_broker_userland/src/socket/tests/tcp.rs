@@ -235,7 +235,7 @@ fn provider_drives_a_loopback_tcp_socket() {
     let mut first = [0_u8; 1];
     assert_eq!(
         receive_into(&process, handle, &mut first, ReceiveFlags::NONE, 0, 0,),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(1)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(1)))
     );
     assert_eq!(&first, b"p");
     assert!(
@@ -247,13 +247,13 @@ fn provider_drives_a_loopback_tcp_socket() {
     let mut peeked = [0_u8; 3];
     assert_eq!(
         receive_into(&process, handle, &mut peeked, ReceiveFlags::PEEK, 0, 3,),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(3)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(3)))
     );
     assert_eq!(&peeked, b"ong");
     let mut received = [0_u8; 3];
     assert_eq!(
         receive_into(&process, handle, &mut received, ReceiveFlags::NONE, 0, 0,),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(3)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(3)))
     );
     assert_eq!(&received, b"ong");
     assert!(
@@ -320,7 +320,7 @@ fn provider_drives_a_loopback_tcp_socket() {
             0,
             2,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(1)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(1)))
     );
     assert_eq!(read_shutdown_peek[0], b'x');
     let mut queued_after_shutdown = [0_u8; 1];
@@ -333,7 +333,7 @@ fn provider_drives_a_loopback_tcp_socket() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(1)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(1)))
     );
     assert_eq!(queued_after_shutdown, [b'x']);
     assert!(
@@ -351,7 +351,7 @@ fn provider_drives_a_loopback_tcp_socket() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     let read_shutdown_readiness = process.check_readiness(read_shutdown_handle).unwrap();
     assert!(read_shutdown_readiness.contains(ReadinessFlags::READ));
@@ -691,10 +691,12 @@ fn exhausted_tcp_peek_cache_refreshes_before_terminal_eof() {
             0,
             peek_length,
         ) {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(
-                MAX_SOCKET_TRANSFER_SIZE,
-            ))) => break,
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(_)))
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(n)))
+                if n == MAX_SOCKET_TRANSFER_SIZE as usize =>
+            {
+                break;
+            }
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(_)))
             | Err(BrokerError::WouldBlock) => {
                 deadline
                     .checked_duration_since(Instant::now())
@@ -723,8 +725,8 @@ fn exhausted_tcp_peek_cache_refreshes_before_terminal_eof() {
             MAX_SOCKET_TRANSFER_SIZE,
             peek_length,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(
-            MAX_SOCKET_TRANSFER_SIZE
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(
+            MAX_SOCKET_TRANSFER_SIZE as usize
         )))
     );
     assert!(second.iter().all(|byte| *byte == 0x42));
@@ -795,8 +797,8 @@ fn tcp_peek_continues_only_for_its_reader() {
             peek_length,
         )
     };
-    let received = Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(
-        MAX_SOCKET_TRANSFER_SIZE,
+    let received = Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(
+        MAX_SOCKET_TRANSFER_SIZE as usize,
     )));
     assert_eq!(peek(&process, handle, &mut data, 0), received);
     assert!(data.iter().all(|byte| *byte == 0x41));
@@ -992,7 +994,7 @@ fn guest_tcp_direct_receive_reports_reset_once_then_eof() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     assert_eq!(
         litebox_broker_core::socket::status(&pair.connector_process, pair.connector)
@@ -1050,7 +1052,7 @@ fn guest_tcp_polled_reset_is_queued_behind_buffered_data() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(8)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(8)))
     );
     assert_eq!(&buffered, b"buffered");
     assert_eq!(
@@ -1062,7 +1064,7 @@ fn guest_tcp_polled_reset_is_queued_behind_buffered_data() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     assert_eq!(
         litebox_broker_core::socket::take_error(&pair.connector_process, pair.connector),
@@ -1122,7 +1124,7 @@ fn guest_tcp_status_consumes_reset_before_buffered_data() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(8)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(8)))
     );
     assert_eq!(&buffered, b"buffered");
     assert_eq!(
@@ -1134,7 +1136,7 @@ fn guest_tcp_status_consumes_reset_before_buffered_data() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     assert_eq!(
         litebox_broker_core::socket::status(&pair.connector_process, pair.connector)
@@ -1174,7 +1176,7 @@ fn guest_tcp_buffered_data_precedes_direct_reset_and_eof() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(8)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(8)))
     );
     assert_eq!(&buffered, b"buffered");
     assert_eq!(
@@ -1197,7 +1199,7 @@ fn guest_tcp_buffered_data_precedes_direct_reset_and_eof() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
 }
 
@@ -1240,7 +1242,7 @@ fn guest_read_shutdown_buffer_precedes_reset_and_eof() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(6)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(6)))
     );
     assert_eq!(&data, b"queued");
     assert_eq!(
@@ -1263,7 +1265,7 @@ fn guest_read_shutdown_buffer_precedes_reset_and_eof() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
 }
 
@@ -1394,7 +1396,7 @@ fn guest_tcp_namespace_routes_across_processs_and_hides_private_backend() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(1)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(1)))
     );
     assert_eq!(byte, *b"x");
     assert_eq!(
@@ -1761,7 +1763,7 @@ fn graceful_connector_close_preserves_late_accept_and_eof() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(6)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(6)))
     );
     assert_eq!(&queued, b"queued");
     wait_for_end_of_stream(&listener_process, accepted.handle, &publications);
@@ -2178,7 +2180,7 @@ fn guest_tcp_stream_preserves_options_peek_waitall_and_half_close() {
             0,
             2,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(2)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(2)))
     );
     assert_eq!(&peeked, b"ab");
     let mut received = [0_u8; 2];
@@ -2191,7 +2193,7 @@ fn guest_tcp_stream_preserves_options_peek_waitall_and_half_close() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(2)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(2)))
     );
     assert_eq!(&received, b"ab");
     assert_eq!(
@@ -2218,7 +2220,7 @@ fn guest_tcp_stream_preserves_options_peek_waitall_and_half_close() {
             0,
             0,
         ) {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(8))) => break,
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(8))) => break,
             Err(BrokerError::WouldBlock) => wait_until_ready(
                 &connector_process,
                 &publications,
@@ -2282,7 +2284,7 @@ fn guest_tcp_read_shutdown_is_logical_and_unread_close_resets_peer() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(
             18
         )))
     );
@@ -2327,7 +2329,7 @@ fn guest_tcp_read_shutdown_is_logical_and_unread_close_resets_peer() {
             0,
             12,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(6)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(6)))
     );
     assert_eq!(&data[..6], b"queued");
     assert_eq!(
@@ -2339,7 +2341,7 @@ fn guest_tcp_read_shutdown_is_logical_and_unread_close_resets_peer() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(6)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(6)))
     );
     assert_eq!(&data[..6], b"queued");
     assert_eq!(
@@ -2351,7 +2353,7 @@ fn guest_tcp_read_shutdown_is_logical_and_unread_close_resets_peer() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
 
     pair.connector_process
@@ -2421,7 +2423,7 @@ fn guest_tcp_both_shutdown_keeps_peer_send_open_and_closes_write_half() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(6)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(6)))
     );
     assert_eq!(&data[..6], b"queued");
     assert_eq!(
@@ -2433,7 +2435,7 @@ fn guest_tcp_both_shutdown_keeps_peer_send_open_and_closes_write_half() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
 
     pair.connector_process
@@ -2493,7 +2495,7 @@ fn drained_guest_read_shutdown_close_delivers_end_of_stream() {
             0,
             0,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(7)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(7)))
     );
     assert_eq!(&data, b"drained");
 
@@ -2875,7 +2877,7 @@ fn provider_drives_a_loopback_tcp_listener() {
             0,
             0,
         ) {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(7))) => break,
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(7))) => break,
             Err(BrokerError::WouldBlock) => {
                 wait_until_ready(&process, &publications, first.handle, ReadinessFlags::READ);
             }
@@ -2897,7 +2899,7 @@ fn provider_drives_a_loopback_tcp_listener() {
             0,
             0,
         ) {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(8))) => break,
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(8))) => break,
             Err(BrokerError::WouldBlock) => {
                 wait_until_ready(&process, &publications, first_client, ReadinessFlags::READ);
             }
@@ -3105,8 +3107,8 @@ fn receive_exact(
             0,
             0,
         ) {
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(length))) => {
-                received += length as usize;
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(length))) => {
+                received += length;
             }
             Err(BrokerError::WouldBlock) => {
                 wait_until_ready(process, publications, handle, ReadinessFlags::READ);
@@ -3278,7 +3280,7 @@ fn assert_failed_connection_closed(process: &BrokerProcess, socket: ObjectHandle
     let mut data = [0_u8; 1];
     assert_eq!(
         receive_into(process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     assert_eq!(
         send_bytes(process, socket, b"x", SendFlags::NONE),
@@ -3403,13 +3405,13 @@ fn external_tcp_reset_before_connect_completion_is_a_failed_connection() {
     {
         assert_eq!(
             receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
         );
         assert_eq!(&data[..4], b"data");
     }
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     assert_eq!(
         litebox_broker_core::socket::take_error(&process, socket),
@@ -3506,7 +3508,7 @@ fn external_tcp_reset_after_peer_end_of_stream_is_reported_as_a_reset() {
     );
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
 }
 
@@ -3611,13 +3613,13 @@ fn assert_send_reset_before_connect_completion_keeps_the_data(end_of_stream: boo
     {
         assert_eq!(
             receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
         );
         assert_eq!(&data[..4], b"data");
     }
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
     drop(release);
     hook.wait_for_received_handled(0, |token| token == id);
@@ -3651,12 +3653,12 @@ fn external_tcp_data_queued_before_both_shutdown_stays_readable() {
     let mut data = [0_u8; 8];
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(6)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(6)))
     );
     assert_eq!(&data[..6], b"queued");
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
     );
 }
 
@@ -3860,7 +3862,7 @@ fn tcp_edge_during_eagain_is_applied_after_the_read_clear() {
     );
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
     );
     assert_eq!(&data, b"data");
     drop(host);
@@ -3909,7 +3911,7 @@ fn tcp_deferred_edge_for_data_a_receive_took_does_not_raise_read() {
     let mut data = [0; 4];
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
     );
     hook.stop();
     assert_eq!(&data, b"data");
@@ -3942,7 +3944,7 @@ fn tcp_applied_edge_for_data_a_receive_took_does_not_raise_read() {
                 let mut data = [0; 4];
                 assert_eq!(
                     receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-                    Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+                    Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
                 );
                 assert_eq!(&data, b"data");
             });
@@ -3988,7 +3990,7 @@ fn tcp_data_behind_urgent_data_raises_read() {
     let mut data = [0; 7];
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(7)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(7)))
     );
     assert_eq!(&data, b"payload");
     assert_nothing_to_read(&process, socket);
@@ -4023,13 +4025,13 @@ fn tcp_receive_up_to_urgent_data_keeps_read() {
     let mut data = [0; 4];
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(2)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(2)))
     );
     assert_eq!(&data[..2], b"ab");
     wait_until(readable, "data behind urgent data keeps READ");
     assert_eq!(
         receive_into(&process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(2)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(2)))
     );
     assert_eq!(&data[..2], b"cd");
     assert_nothing_to_read(&process, socket);
@@ -4355,7 +4357,7 @@ fn abandoned_waitall_peek_stops_waiting_for_its_data() {
     let start = hook.len();
     assert_eq!(
         receive_into(&process, socket, &mut peeked, ReceiveFlags::PEEK, 0, 4),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(1)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(1)))
     );
     // Readiness is unchanged, so only abandoning the peek republishes it,
     // before the plain peek returns.
@@ -4443,7 +4445,7 @@ fn nonblocking_waitall_peek_peeks_what_is_queued() {
             0,
             4,
         ),
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(1)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(1)))
     );
     assert_eq!(peeked[0], b'x');
 }

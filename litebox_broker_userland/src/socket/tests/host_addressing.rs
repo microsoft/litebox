@@ -242,7 +242,7 @@ impl Guest {
 
     /// Peeks at one window of `socket`'s data: the request at `offset` of a peek that spans two
     /// windows of [`MAX_SOCKET_TRANSFER_SIZE`] bytes.
-    fn peek_window(&self, socket: ObjectHandle, offset: u32) -> ReceiveSocketResponse {
+    fn peek_window(&self, socket: ObjectHandle, offset: u32) -> PlatformStreamReceive {
         let mut data = vec![0; MAX_SOCKET_TRANSFER_SIZE as usize];
         let (flags, length) = (ReceiveFlags::PEEK, 2 * MAX_SOCKET_TRANSFER_SIZE);
         match receive_into(&self.process, socket, &mut data, flags, offset, length) {
@@ -614,7 +614,7 @@ fn guest_connections_to_guest_listeners_stay_in_memory_and_hold_their_ports() {
     );
     assert_eq!(
         received,
-        Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+        Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
     );
     // The guest holds the connector's port until both ends of the connection close.
     let held = || !host_can_bind(source);
@@ -1121,7 +1121,7 @@ fn a_reset_host_addressed_connection_a_peek_finds_ended_frees_its_pair_of_addres
         let window = MAX_SOCKET_TRANSFER_SIZE;
         assert_eq!(
             guest.peek_window(accepted, window),
-            ReceiveSocketResponse::EndOfStream
+            PlatformStreamReceive::EndOfStream
         );
     });
 }
@@ -1165,7 +1165,7 @@ fn reset_a_host_addressed_connection_unseen(see: impl FnOnce(&Guest, ObjectHandl
     wait_for_readiness_publication(&guest.publications, accepted, hangup);
     assert_eq!(
         guest.peek_window(accepted, 0),
-        ReceiveSocketResponse::Received(window)
+        PlatformStreamReceive::Received(window as usize)
     );
     let events = HeldEventThread::hold(&guest);
     rustix::net::sockopt::set_socket_linger(&client, Some(Duration::ZERO)).unwrap();
@@ -1376,7 +1376,7 @@ fn close_a_host_addressed_connection_before_its_connect_is_seen(receive: bool) {
                 0,
                 0
             ),
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::EndOfStream))
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::EndOfStream))
         );
     } else {
         events.release();
@@ -2215,7 +2215,7 @@ fn a_permitted_host_addressed_connect_to_its_own_pair_of_addresses_connects_the_
         let mut data = [0; 4];
         assert_eq!(
             receive_into(process, socket, &mut data, ReceiveFlags::NONE, 0, 0),
-            Ok(SocketOutcome::Completed(ReceiveSocketResponse::Received(4)))
+            Ok(SocketOutcome::Completed(PlatformStreamReceive::Received(4)))
         );
         assert_eq!(&data, b"self");
         assert_eq!(guest.name(socket, false).unwrap(), destination);

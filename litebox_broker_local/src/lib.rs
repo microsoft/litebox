@@ -29,7 +29,6 @@ mod random;
 mod segment;
 mod shared_futex;
 mod signal;
-mod socket;
 mod thread;
 
 #[cfg(any(test, feature = "test-support"))]

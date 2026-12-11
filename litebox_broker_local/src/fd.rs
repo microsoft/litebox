@@ -7,7 +7,7 @@ use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdPeer;
 use litebox_broker_protocol::fd::{
     FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
-    GuestFd, ReceivedFd, UnixOperation, VsockOperation,
+    GuestFd, InetOperation, InetTarget, InetTransfer, ReceivedFd, UnixOperation, VsockOperation,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
@@ -162,6 +162,36 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         )
     }
 
+    /// Stages one IPv4 socket transfer, copying send data in or received data back out.
+    ///
+    /// The caller must retain exclusive ownership of the shared-buffer sequence's slots
+    /// until this method returns. The sequence must cover exactly `bytes.len()` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a response outside the fd response family, or if a
+    /// nonempty send's data does not match the sequence length.
+    pub fn fd_inet_io(
+        &self,
+        pending_child: Option<ProcessId>,
+        socket: InetTarget,
+        buffer: SharedBufferSequence,
+        transfer: InetTransfer,
+        bytes: &mut [u8],
+    ) -> Result<FdResponse, Channel::Error> {
+        self.transfer_fd(
+            pending_child,
+            buffer,
+            bytes,
+            matches!(transfer, InetTransfer::Send { .. }),
+            false,
+            FdOperation::Inet {
+                socket,
+                operation: InetOperation::Io { buffer, transfer },
+            },
+        )
+    }
+
     /// Stages Unix socket data and descriptor records for one I/O attempt.
     pub fn fd_unix_io(
         &self,
@@ -256,6 +286,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         if write && !bytes.is_empty() {
             self.write_shared_buffer(buffer, bytes);
         }
+        let inet = matches!(operation, FdOperation::Inet { .. });
         let response = self.fd_request(FdRequest {
             pending_child,
             operation,
@@ -263,13 +294,27 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         let count = match response {
             FdResponse::Io(count) => count as usize,
             FdResponse::WouldBlock { transferred, .. }
-                if (transferred as usize) < bytes.len().max(1) =>
+                if !inet && (transferred as usize) < bytes.len().max(1) =>
             {
                 transferred as usize
             }
+            FdResponse::InetDatagram(data)
+                if inet
+                    && !write
+                    && data.received as usize
+                        == (data.datagram_length as usize).min(bytes.len()) =>
+            {
+                data.received as usize
+            }
             FdResponse::FileFailed(_) | FdResponse::SocketFailed(_) => return Ok(response),
+            FdResponse::InetWouldBlock { .. } if inet => return Ok(response),
             FdResponse::Continue { transferred, .. }
-                if write && transferred != 0 && (more || (transferred as usize) < bytes.len()) =>
+                if transferred != 0
+                    && if write {
+                        more || (transferred as usize) < bytes.len()
+                    } else {
+                        inet
+                    } =>
             {
                 transferred as usize
             }
