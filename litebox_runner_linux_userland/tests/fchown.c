@@ -1,14 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Ownership changes through descriptors and of symbolic links themselves, as `cp -a` makes them:
-// `fchown` on file and directory descriptors (also after rename and unlink), `fchownat` with
-// `AT_EMPTY_PATH` (accepting `O_PATH` descriptors) and `AT_SYMLINK_NOFOLLOW`, and `lchown`. By
-// default the caller chowns to its own uid, or to -1 for unchanged, as an unprivileged user may.
-//
-// Usage: fchown [base-directory [no-symlinks]], like `enter_test_dir`.
-// LITEBOX_FCHOWN_SKIP_EXPLICIT_GID marks an unrepresentable actual host fixture GID.
-
 #include "helpers.h"
 
 #include <limits.h>
