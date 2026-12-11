@@ -773,7 +773,7 @@ impl Backend for Devices {
         &self,
         _h: ResolvedTarget<'_>,
         _mode: Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -782,7 +782,7 @@ impl Backend for Devices {
         &self,
         _h: HandleRef<'_>,
         _mode: Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }

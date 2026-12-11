@@ -367,13 +367,13 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<(), SetTimesError>;
 
     /// Apply an authorized permission change to a resolved target, failing with
-    /// [`ChmodError::Stale`] if it no longer has the `checked` owner and mode it was
-    /// authorized against.
+    /// [`ChmodError::Stale`] if it no longer has the `checked_owner` it was authorized against.
+    /// Only the owner decides who may change the mode, so a concurrent mode change does not.
     fn chmod(
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
@@ -384,7 +384,7 @@ pub trait Backend: Send + Sync + Any {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChmodError>;
 
     /// Apply an authorized ownership change to a resolved target, failing with
@@ -392,7 +392,7 @@ pub trait Backend: Send + Sync + Any {
     /// authorized against.
     ///
     /// `user` and `group` are the new IDs, `None` leaving one unchanged. `clear_mode` holds the
-    /// set-ID bits to clear with the change; the resolver decides these only for objects it
+    /// bits to clear with the change; the resolver decides these only for objects it
     /// checks ([`PermissionCheck::ByResolver`]), and self-enforcing backends get none and apply
     /// their own rules.
     fn chown(
@@ -429,12 +429,6 @@ pub trait Backend: Send + Sync + Any {
 }
 
 /// An object's owner and mode.
-///
-/// Passed as `checked` with a metadata change: the values the resolver authorized the change
-/// against. A backend applies the change only if the object still has them, compared under the
-/// same lock as the change, and otherwise fails with a `Stale` error so the resolver authorizes
-/// it again. The resolver passes them only for objects it checks
-/// ([`PermissionCheck::ByResolver`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerAndMode {
     /// The owning user and group.

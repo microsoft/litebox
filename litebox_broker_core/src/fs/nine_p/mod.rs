@@ -887,7 +887,7 @@ where
         &self,
         _h: HandleRef<'_>,
         _mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<bool, ChmodError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChmodError::NotSupported)
@@ -897,7 +897,7 @@ where
         &self,
         h: ResolvedTarget<'_>,
         mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChmodError> {
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
@@ -920,9 +920,7 @@ where
         _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        // Fails closed rather than walking by name, which could reach a different object; this
-        // drops descriptor chown that worked by name before. TODO: enable this only for servers
-        // guaranteeing object-bound Tsetattr; diod uses a path.
+        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
         Err(ChownError::NotSupported)
     }
 

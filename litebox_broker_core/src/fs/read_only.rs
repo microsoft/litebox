@@ -291,7 +291,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         &self,
         _h: ResolvedTarget<'_>,
         _mode: Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -300,7 +300,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         &self,
         _h: HandleRef<'_>,
         _mode: Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }

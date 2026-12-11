@@ -2198,7 +2198,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChmodError> {
         let HandleRef::File(handle) = h else {
             return Ok(false);
@@ -2207,7 +2207,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chmod_handle(HandleRef::File(handle), mode, checked)
+            backend.try_chmod_handle(HandleRef::File(handle), mode, checked_owner)
         })
     }
 
@@ -2215,14 +2215,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChmodError> {
         if let ResolvedTarget::File(file) = &h
             && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChmodError::IsSymlink);
         }
-        self.with_upper(h, |target| self.upper.chmod(target, mode, checked))
+        self.with_upper(h, |target| self.upper.chmod(target, mode, checked_owner))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChmodError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChmodError::ReadOnlyFileSystem,

@@ -1819,10 +1819,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChmodError> {
         self.with_metadata_handle(h, ChmodError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chmod_handle(handle, mode, checked)
+            backend.try_chmod_handle(handle, mode, checked_owner)
         })
     }
 
@@ -1830,10 +1830,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChmodError> {
         self.with_metadata_target(h, ChmodError::ReadOnlyFileSystem, |backend, target| {
-            backend.chmod(target, mode, checked)
+            backend.chmod(target, mode, checked_owner)
         })
     }
 
