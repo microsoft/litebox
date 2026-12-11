@@ -204,6 +204,17 @@
   },
   {
     "argv": [
+      "/hosted/udp_broker",
+      "9001",
+      "9002"
+    ],
+    "envp": [
+      "HOME=/"
+    ],
+    "host_servers": true
+  },
+  {
+    "argv": [
       "/hosted/tcp_broker",
       "9003"
     ],
