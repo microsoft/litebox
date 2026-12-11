@@ -2360,7 +2360,7 @@ impl SocketEntry<'_> {
     /// host leaves a socket whose connect finds no route. The provider then moves the socket in
     /// `topology` to the local address that the host fixed, and keeps what later sends to the peer
     /// need: whether the peer is one of the host's own addresses, and the source IP of its
-    /// in-memory datagrams.
+    /// in-memory datagrams. A socket that already has a source IP keeps it, as on Linux.
     fn connect_host_addressed_udp(
         &mut self,
         requested_destination: SocketAddrV4,
@@ -2393,7 +2393,14 @@ impl SocketEntry<'_> {
                 Err(error) => return Err(rejected_from_errno(error)),
             }
         }
-        let local_address = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        let fixed = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        // Like Linux, a socket keeps the first source address that a connect chose, though a host
+        // may send from another after the socket connects again.
+        let local_address = if bound.ip().is_unspecified() {
+            fixed
+        } else {
+            bound
+        };
         let read_shutdown = self.read_shutdown;
         // As the host connects the socket, it both moves it to the local address that the connect
         // fixed and lets in only the peer's datagrams. A lookup sees both changes or neither.

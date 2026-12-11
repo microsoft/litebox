@@ -158,23 +158,29 @@ struct CliArgs {
     allow_udp_destination: Vec<AllowedDestination>,
     /// How guest sockets reach the network. `isolated` gives the guest a private network
     /// (10.0.2.15, with the host at 10.0.2.1). `host` uses the addresses and TCP and UDP ports of
-    /// the broker's network namespace; it needs a Linux host.
+    /// the broker's network namespace, or on Windows, of the host.
     ///
     /// In host mode, each guest socket is a socket of the namespace, bound at the address and port
     /// the guest asks for. A guest can bind only addresses the namespace owns, whatever
-    /// `ip_nonlocal_bind` says. When a wildcard listener closes, its port stays bound on every
-    /// address until the sockets it accepted in memory close. --allow-tcp-source admits clients of
-    /// guest listeners by their own addresses, and --allow-udp-source admits senders to guest UDP
-    /// sockets the same way. Host mode rejects --publish and --publish-listener-ip.
+    /// `ip_nonlocal_bind` says. The broker's guest sockets share ports among themselves by Linux's
+    /// rules, except that on Windows, a socket accepted from a host client takes its listener's
+    /// SO_REUSEADDR as it is accepted, a socket that stops sharing its port keeps sharing sockets
+    /// off it, and a port that a connection holds after both sides closed it (TIME_WAIT) may be
+    /// bound again at once. Host programs share ports with guest sockets by the host's own rules;
+    /// on Windows, any that sets SO_REUSEADDR can, and so can another broker's guest sockets. When
+    /// a wildcard listener closes, its port stays bound on every address until the sockets it
+    /// accepted in memory close. --allow-tcp-source admits clients of guest listeners by their own
+    /// addresses, and --allow-udp-source admits senders to guest UDP sockets the same way. Host
+    /// mode rejects --publish and --publish-listener-ip.
     ///
     /// In host mode, a guest connection to one of this broker's guest listeners at one of the
     /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that
     /// one of this broker's guest UDP sockets would receive. Other traffic needs a rule from
-    /// --allow-tcp-destination, --allow-udp-destination, or --allow-host (for its proxy), though a
-    /// UDP socket may always reply to a sender it admitted. Without a rule, traffic to one of the
-    /// namespace's own addresses fails as if nothing were bound there: a connection is refused,
-    /// and a datagram is dropped, which a UDP socket connected there sees as a connection-refused
-    /// error. Traffic to any other address is denied.
+    /// --allow-tcp-destination, --allow-udp-destination, or, on Linux, --allow-host (for its
+    /// proxy), though a UDP socket may always reply to a sender it admitted. Without a rule,
+    /// traffic to one of the namespace's own addresses fails as if nothing were bound there: a
+    /// connection is refused, and a datagram is dropped, which a UDP socket connected there sees as
+    /// a connection-refused error. Traffic to any other address is denied.
     #[arg(long, value_name = "MODE", default_value = "isolated", value_parser = network_parser())]
     network: SocketAddressing,
     /// Publish guest GUEST_PORT, TCP unless `/udp`, at HOST_IP:HOST_PORT (HOST_IP 0.0.0.0 by

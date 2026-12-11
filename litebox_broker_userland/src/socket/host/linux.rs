@@ -206,6 +206,14 @@ impl HostSocket for Socket {
         Ok(())
     }
 
+    /// A new socket does not share its address.
+    fn prepare_guest_connect(&self, reuse_address: bool) -> Result<(), Errno> {
+        if reuse_address {
+            self.set_reuse_address(true)?;
+        }
+        Ok(())
+    }
+
     fn connect(&self, address: SocketAddrV4) -> Result<(), Errno> {
         connect(&self.0, &address).map_err(Errno)
     }
@@ -225,7 +233,7 @@ impl HostSocket for Socket {
     }
 
     /// A `connect` to `AF_UNSPEC` disconnects the socket in place.
-    fn disconnect(&self) -> Result<(), Errno> {
+    fn disconnect(&mut self) -> Result<(), Errno> {
         loop {
             match connect_unspec(&self.0) {
                 Err(RustixErrno::INTR) => {}
