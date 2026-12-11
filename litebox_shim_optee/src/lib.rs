@@ -52,6 +52,10 @@ pub use session::{OpenSessionTarget, SessionManager, SessionToken, TaInstance};
 pub use syscalls::pta::ClientPta;
 
 const MAX_KERNEL_BUF_SIZE: usize = 0x80_000;
+/// DER AlgorithmIdentifier for SHA-256
+pub(crate) const TA_DIGEST_ALGORITHM: &[u8; 13] = &[
+    0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+];
 pub(crate) const TA_DIGEST_LEN: usize = 32;
 pub(crate) type TaDigest = [u8; TA_DIGEST_LEN];
 
