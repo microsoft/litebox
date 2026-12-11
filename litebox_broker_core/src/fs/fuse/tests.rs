@@ -2384,11 +2384,9 @@ fn test_fuse_chown() {
         .unwrap();
     fs.chown(USER, None, "/file", true, None, Some(42)).unwrap();
     fs.chown(USER, None, "/file", true, Some(41), None).unwrap();
-    // FUSE cannot ask the server to only clear set-ID bits and update the change time.
-    assert!(matches!(
-        fs.chown(USER, None, "/file", true, None, None),
-        Err(crate::fs::errors::ChownError::NotSupported)
-    ));
+    // FUSE cannot ask the server to only clear set-ID bits and update the change time, so
+    // changing neither ID succeeds without a request.
+    fs.chown(USER, None, "/file", true, None, None).unwrap();
     assert_eq!(
         h.server.lock().unwrap().owner_changes,
         [(Some(41), Some(42)), (None, Some(42)), (Some(41), None)]
