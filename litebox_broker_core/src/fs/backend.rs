@@ -388,8 +388,14 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<bool, ChmodError>;
 
     /// Apply an authorized ownership change to a resolved target, failing with
-    /// [`ChownError::Stale`] if its `expected` permissions no longer hold.
-    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError>;
+    /// [`ChownError::Stale`] if it no longer has the `expected` permissions it was authorized
+    /// against.
+    fn chown(
+        &self,
+        h: ResolvedTarget<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
     /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
@@ -404,7 +410,12 @@ pub trait Backend: Send + Sync + Any {
     /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
     /// walks to the object, verifying its identity, and changes it through [`Self::chown`].
     #[must_use = "`false` means the owner was not changed and the object must be walked to"]
-    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError>;
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChownError>;
 }
 
 /// The owner and mode the resolver authorized a metadata change against. A backend applies the
@@ -439,8 +450,6 @@ pub struct OwnerChange {
     /// it checks ([`PermissionCheck::ByResolver`]); self-enforcing backends get none and apply
     /// their own rules.
     pub clear_mode: Mode,
-    /// What the object must still have for the change to apply.
-    pub expected: Option<ExpectedPermissions>,
 }
 
 /// Concrete handle types used by a backend.

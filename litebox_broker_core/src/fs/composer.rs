@@ -1837,15 +1837,25 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         })
     }
 
-    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChownError> {
         self.with_metadata_handle(h, ChownError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chown_handle(handle, change)
+            backend.try_chown_handle(handle, change, expected)
         })
     }
 
-    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+    fn chown(
+        &self,
+        h: ResolvedTarget<'_>,
+        change: OwnerChange,
+        expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         self.with_metadata_target(h, ChownError::ReadOnlyFileSystem, |backend, target| {
-            backend.chown(target, change)
+            backend.chown(target, change, expected)
         })
     }
 }

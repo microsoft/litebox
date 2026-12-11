@@ -1639,7 +1639,12 @@ impl Backend for LocalFs {
     }
 
     /// The host applies its own set-ID rules.
-    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+    fn chown(
+        &self,
+        h: ResolvedTarget<'_>,
+        change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         let OwnerChange { user, group, .. } = change;
         guard_path_operations!(self, Err(ChownError::Io));
         let (location, file_type) = match &h {
@@ -1660,7 +1665,12 @@ impl Backend for LocalFs {
         chown_location(location, file_type, user, group)
     }
 
-    fn try_chown_handle(&self, h: HandleRef<'_>, change: OwnerChange) -> Result<bool, ChownError> {
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<bool, ChownError> {
         let OwnerChange { user, group, .. } = change;
         match h {
             HandleRef::File(h) => {

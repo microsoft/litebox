@@ -917,6 +917,7 @@ where
         &self,
         _h: HandleRef<'_>,
         _change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
     ) -> Result<bool, ChownError> {
         // Fails closed rather than walking by name, which could reach a different object; this
         // drops descriptor chown that worked by name before. TODO: enable this only for servers
@@ -924,7 +925,12 @@ where
         Err(ChownError::NotSupported)
     }
 
-    fn chown(&self, h: ResolvedTarget<'_>, change: OwnerChange) -> Result<(), ChownError> {
+    fn chown(
+        &self,
+        h: ResolvedTarget<'_>,
+        change: OwnerChange,
+        _expected: Option<ExpectedPermissions>,
+    ) -> Result<(), ChownError> {
         let OwnerChange { user, group, .. } = change;
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
