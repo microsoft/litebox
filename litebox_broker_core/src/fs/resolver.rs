@@ -30,8 +30,8 @@ use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
         Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
-        OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-        ResolvedTarget, SeekBehavior,
+        OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget,
+        SeekBehavior,
     },
 };
 use crate::readiness::ReadinessSource;
@@ -1574,7 +1574,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
-    /// the object's if the resolver checks them, deciding the set-ID bits the change clears.
+    /// the object's if the resolver checks them, returning the set-ID bits the change clears.
     // TODO: The acting identity comes from the request; derive it from broker-owned process
     // credentials instead.
     fn authorize_chown(
@@ -1583,14 +1583,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         is_dir: bool,
         user: Option<u32>,
         group: Option<u32>,
-    ) -> Result<OwnerChange, ChownError> {
-        let mut change = OwnerChange {
-            user,
-            group,
-            clear_mode: Mode::empty(),
-        };
+    ) -> Result<Mode, ChownError> {
         let Some(permissions) = permissions else {
-            return Ok(change);
+            return Ok(Mode::empty());
         };
         if permissions.on_read_only_fs {
             return Err(ChownError::ReadOnlyFileSystem);
@@ -1607,18 +1602,19 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             // Clearing them changes the mode, which needs ownership even when no ID changes.
             let acting = context.acting_user();
             let mode = permissions.mode;
-            change.clear_mode = mode & Mode::SUID;
+            let mut clear_mode = mode & Mode::SUID;
             if mode.contains(Mode::SGID)
                 && (mode.contains(Mode::XGRP)
                     || (acting.user != UserInfo::ROOT.user && acting.group != owner.group))
             {
-                change.clear_mode |= Mode::SGID;
+                clear_mode |= Mode::SGID;
             }
-            if !change.clear_mode.is_empty() && !Self::owns_or_root(context, owner) {
+            if !clear_mode.is_empty() && !Self::owns_or_root(context, owner) {
                 return Err(ChownError::NotTheOwner);
             }
+            return Ok(clear_mode);
         }
-        Ok(change)
+        Ok(Mode::empty())
     }
 
     /// Whether the caller may change an object owned by `owner` to `user` and `group`.
@@ -1807,13 +1803,16 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 ChownError::ReadOnlyFileSystem,
                 ChownError::Io,
             )?;
-            let change =
+            let clear_mode =
                 Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
             let checked = permissions.as_ref().map(OwnerAndMode::from);
-            if self
-                .backend
-                .try_chown_handle(entry.handle.as_ref(), change, checked)?
-            {
+            if self.backend.try_chown_handle(
+                entry.handle.as_ref(),
+                user,
+                group,
+                clear_mode,
+                checked,
+            )? {
                 return Ok(());
             }
             // The remembered name is already link-expanded, so a path-only handle on a symbolic
@@ -1837,9 +1836,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             PermissionCheck::ByBackend => None,
         };
         let is_dir = matches!(target, ResolvedTarget::Dir(_));
-        let change = Self::authorize_chown(context, permissions, is_dir, user, group)?;
+        let clear_mode = Self::authorize_chown(context, permissions, is_dir, user, group)?;
         let checked = permissions.map(OwnerAndMode::from);
-        self.backend.chown(target, change, checked)
+        self.backend.chown(target, user, group, clear_mode, checked)
     }
 
     /// Unlink a file.

@@ -27,7 +27,7 @@ use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution,
     ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
@@ -2235,7 +2235,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
     fn try_chown_handle(
         &self,
         h: HandleRef<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         match h {
@@ -2244,7 +2246,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::File(handle), change, checked)
+                    backend.try_chown_handle(
+                        HandleRef::File(handle),
+                        user,
+                        group,
+                        clear_mode,
+                        checked,
+                    )
                 })
             }
             HandleRef::Dir(handle) => self
@@ -2252,7 +2260,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::Dir(handle), change, checked)
+                    backend.try_chown_handle(
+                        HandleRef::Dir(handle),
+                        user,
+                        group,
+                        clear_mode,
+                        checked,
+                    )
                 })
                 .map_err(walk_error_or(ChownError::Io))?,
         }
@@ -2261,14 +2275,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.with_upper(h, |target| self.upper.chown(target, change, checked))
-            .map_err(|error| match error {
-                OpenError::PathError(error) => ChownError::PathError(error),
-                OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
-                _ => ChownError::Io,
-            })?
+        self.with_upper(h, |target| {
+            self.upper.chown(target, user, group, clear_mode, checked)
+        })
+        .map_err(|error| match error {
+            OpenError::PathError(error) => ChownError::PathError(error),
+            OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
+            _ => ChownError::Io,
+        })?
     }
 }

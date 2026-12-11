@@ -25,8 +25,8 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck,
-    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo,
+    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1180,10 +1180,12 @@ where
     fn chown(
         &self,
         target: ResolvedTarget<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.setattr(&Self::target_node(target), owner_attr(change)?)?;
+        self.setattr(&Self::target_node(target), owner_attr(user, group)?)?;
         Ok(())
     }
 
@@ -1203,18 +1205,19 @@ where
     fn try_chown_handle(
         &self,
         h: HandleRef<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        self.setattr_handle(h, owner_attr(change)?)?;
+        self.setattr_handle(h, owner_attr(user, group)?)?;
         Ok(true)
     }
 }
 
 /// The `SETATTR` for an ownership change. The server applies its own set-ID rules to an ID change,
 /// but no attribute expresses the change time and set-ID updates of one changing neither ID.
-fn owner_attr(change: OwnerChange) -> Result<client::SetAttr, ChownError> {
-    let OwnerChange { user, group, .. } = change;
+fn owner_attr(user: Option<u32>, group: Option<u32>) -> Result<client::SetAttr, ChownError> {
     if user.is_none() && group.is_none() {
         return Err(ChownError::NotSupported);
     }

@@ -39,8 +39,7 @@ use super::{
     Mode, NodeInfo, OFlags, UserInfo,
     backend::{
         Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode,
-        OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-        ResolvedTarget,
+        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
     },
     errors::{
         ChmodError, ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
@@ -506,7 +505,9 @@ impl super::backend::Backend for TarRo {
     fn try_chown_handle(
         &self,
         _h: HandleRef<'_>,
-        _change: OwnerChange,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
@@ -515,7 +516,9 @@ impl super::backend::Backend for TarRo {
     fn chown(
         &self,
         _h: ResolvedTarget<'_>,
-        _change: OwnerChange,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)

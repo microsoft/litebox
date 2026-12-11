@@ -390,10 +390,17 @@ pub trait Backend: Send + Sync + Any {
     /// Apply an authorized ownership change to a resolved target, failing with
     /// [`ChownError::Stale`] if it no longer has the `checked` owner and mode it was
     /// authorized against.
+    ///
+    /// `user` and `group` are the new IDs, `None` leaving one unchanged. `clear_mode` holds the
+    /// set-ID bits to clear with the change; the resolver decides these only for objects it
+    /// checks ([`PermissionCheck::ByResolver`]), and self-enforcing backends get none and apply
+    /// their own rules.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError>;
 
@@ -408,12 +415,15 @@ pub trait Backend: Send + Sync + Any {
 
     /// Change the owner/group of the open object, even after rename or unlink, returning whether
     /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
-    /// walks to the object, verifying its identity, and changes it through [`Self::chown`].
+    /// walks to the object, verifying its identity, and changes it through [`Self::chown`], whose
+    /// arguments these are.
     #[must_use = "`false` means the owner was not changed and the object must be walked to"]
     fn try_chown_handle(
         &self,
         h: HandleRef<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError>;
 }
@@ -440,19 +450,6 @@ impl From<&PermissionInfo> for OwnerAndMode {
             mode: permissions.mode,
         }
     }
-}
-
-/// An ownership change the resolver has authorized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OwnerChange {
-    /// The new owner, if it changes.
-    pub user: Option<u32>,
-    /// The new group, if it changes.
-    pub group: Option<u32>,
-    /// Mode bits to clear together with the change. The resolver decides these only for objects
-    /// it checks ([`PermissionCheck::ByResolver`]); self-enforcing backends get none and apply
-    /// their own rules.
-    pub clear_mode: Mode,
 }
 
 /// Concrete handle types used by a backend.
