@@ -19,6 +19,12 @@ use crate::{ShimPlatform, Task, UserPtrMut};
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `futex`
     pub(crate) fn sys_futex(&self, arg: FutexArgs) -> Result<usize, Errno> {
+        let timeout = arg.timeout().read::<Platform>()?;
+        if arg.flags().contains(FutexFlags::CLOCK_REALTIME)
+            && !matches!(arg, FutexArgs::WaitBitset { .. })
+        {
+            return Err(Errno::ENOSYS);
+        }
         let res = match arg {
             FutexArgs::Wake { addr, flags, count } => self.futex_wake(addr, flags, count, None)?,
             FutexArgs::WakeBitset {
@@ -32,15 +38,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 self.futex_wake(addr, flags, count, Some(bitmask))?
             }
             FutexArgs::Wait {
-                addr,
-                flags,
-                val,
-                timeout,
+                addr, flags, val, ..
             } => {
                 // Like Linux, a relative timeout ends at a deadline, which a resumed wait keeps.
-                let deadline = timeout
-                    .read::<Platform>()?
-                    .map(|timeout| self.relative_deadline(timeout));
+                let deadline = timeout.map(|timeout| self.relative_deadline(timeout));
                 self.futex_wait_for(addr, flags, val, None, deadline)?;
                 0
             }
@@ -48,11 +49,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 addr,
                 flags,
                 val,
-                timeout,
                 bitmask,
+                ..
             } => {
                 let deadline = timeout
-                    .read::<Platform>()?
                     .map(|timeout| {
                         let clock_id = if flags.contains(FutexFlags::CLOCK_REALTIME) {
                             ClockId::RealTime

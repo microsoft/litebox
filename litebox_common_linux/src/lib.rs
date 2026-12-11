@@ -2785,6 +2785,26 @@ pub enum FutexArgs {
     },
 }
 
+impl FutexArgs {
+    /// Returns the option flags of the operation, such as [`FutexFlags::PRIVATE`].
+    pub fn flags(&self) -> FutexFlags {
+        match *self {
+            FutexArgs::Wait { flags, .. }
+            | FutexArgs::WaitBitset { flags, .. }
+            | FutexArgs::Wake { flags, .. }
+            | FutexArgs::WakeBitset { flags, .. } => flags,
+        }
+    }
+
+    /// Returns the operation's timeout, or [`TimeParam::None`] if it takes none.
+    pub fn timeout(&self) -> TimeParam {
+        match *self {
+            FutexArgs::Wait { timeout, .. } | FutexArgs::WaitBitset { timeout, .. } => timeout,
+            FutexArgs::Wake { .. } | FutexArgs::WakeBitset { .. } => TimeParam::None,
+        }
+    }
+}
+
 #[repr(u32)]
 #[derive(Debug, IntEnum)]
 pub enum PrctlOption {
