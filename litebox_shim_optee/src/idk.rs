@@ -43,7 +43,7 @@ const KEY_ALGORITHM_VALUE_MASK: u64 = KEY_ALGORITHM_MASK | KEY_VARIANT_MASK;
 const MAX_KEYGEN_ATTEMPT: u32 = 256;
 const IDKS_ENDORSEMENT_DATA_MAX_SIZE: usize = 1024 * 1024;
 const IDKS_ENDORSEMENT_MAGIC: &[u8; 4] = b"IDKS";
-const IDKS_ENDORSEMENT_VERSION: u32 = 1;
+const IDKS_ENDORSEMENT_VERSION: u32 = 2;
 #[cfg(any(
     not(feature = "idks-production"),
     feature = "allow-unsigned-dynamic-ta"
@@ -536,7 +536,7 @@ mod tests {
                         expected.extend_from_slice(data);
                     }
                     expected.extend_from_slice(b"IDKS");
-                    expected.extend_from_slice(&1u32.to_le_bytes());
+                    expected.extend_from_slice(&IDKS_ENDORSEMENT_VERSION.to_le_bytes());
                     expected.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
                     if placement == TaDataPlacement::AfterLength {
                         expected.extend_from_slice(data);
