@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 use std::os::windows::io::AsRawSocket;
 use std::process::{Child, Command};
 use std::ptr::{self, NonNull};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use litebox_broker_core::BrokerError;
@@ -25,17 +25,19 @@ use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInfor
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, CMSGHDR, FIONREAD, IN_ADDR, IN_ADDR_0, IN_PKTINFO, IP_PKTINFO, IPPROTO_IP,
     LPFN_WSARECVMSG, MSG_BCAST, MSG_MCAST, MSG_PEEK, POLLERR, POLLRDNORM, POLLWRNORM,
-    SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_UDP_CONNRESET, SIO_UDP_NETRESET, SO_CONNECT_TIME,
-    SO_EXCLUSIVEADDRUSE, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSA_NOT_ENOUGH_MEMORY,
-    WSABUF, WSAEACCES, WSAEADDRINUSE, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT, WSAEALREADY,
-    WSAECONNABORTED, WSAECONNREFUSED, WSAECONNRESET, WSAEHOSTUNREACH, WSAEINPROGRESS, WSAEINTR,
-    WSAEINVAL, WSAEISCONN, WSAEMFILE, WSAEMSGSIZE, WSAENETRESET, WSAENETUNREACH, WSAENOBUFS,
-    WSAENOTCONN, WSAEOPNOTSUPP, WSAESHUTDOWN, WSAETIMEDOUT, WSAEWOULDBLOCK, WSAGetLastError,
-    WSAID_WSARECVMSG, WSAIoctl, WSAMSG, WSAPOLLFD, WSAPoll, WSARecv, WSARecvFrom, WSASend,
-    WSASendMsg, WSASendTo, getsockopt, ioctlsocket, setsockopt,
+    SIO_GET_EXTENSION_FUNCTION_POINTER, SIO_TCP_INFO, SIO_UDP_CONNRESET, SIO_UDP_NETRESET,
+    SO_CONNECT_TIME, SO_EXCLUSIVEADDRUSE, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOL_SOCKET,
+    TCP_INFO_v0, TCPSTATE_CLOSED, TCPSTATE_CLOSING, TCPSTATE_LAST_ACK, TCPSTATE_TIME_WAIT,
+    WSA_NOT_ENOUGH_MEMORY, WSABUF, WSAEACCES, WSAEADDRINUSE, WSAEADDRNOTAVAIL, WSAEAFNOSUPPORT,
+    WSAEALREADY, WSAECONNABORTED, WSAECONNREFUSED, WSAECONNRESET, WSAEHOSTUNREACH, WSAEINPROGRESS,
+    WSAEINTR, WSAEINVAL, WSAEISCONN, WSAEMFILE, WSAEMSGSIZE, WSAENETRESET, WSAENETUNREACH,
+    WSAENOBUFS, WSAENOTCONN, WSAEOPNOTSUPP, WSAESHUTDOWN, WSAETIMEDOUT, WSAEWOULDBLOCK,
+    WSAGetLastError, WSAID_WSARECVMSG, WSAIoctl, WSAMSG, WSAPOLLFD, WSAPoll, WSARecv, WSARecvFrom,
+    WSASend, WSASendMsg, WSASendTo, getsockopt, ioctlsocket, setsockopt,
 };
 use windows_sys::core::GUID;
 
+use super::guest_binds::{BindId, GuestBinds, Transport};
 use super::{
     Host, HostErrno, HostEventBuffer, HostPoller, HostSocket, HostWaiter, Interest, LISTEN_BACKLOG,
     ReceiveMode, SocketEvents, WAKE_TOKEN,
@@ -54,14 +56,35 @@ impl Host for Windows {
     type EventBuffer = EventBuffer;
 
     fn spawn(command: &mut Command) -> IoResult<Child> {
-        let _no_accept = INHERITABLE.write().unwrap_or_else(PoisonError::into_inner);
+        let _no_accept = SHARED
+            .inheritable
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         command.spawn()
     }
 }
 
-/// Held shared from an accept until the accepted socket is non-inheritable (`accept` cannot create
-/// it so), and exclusively to start a runner, which would inherit the socket meanwhile.
-static INHERITABLE: RwLock<()> = RwLock::new(());
+/// The state that all of the broker's sockets share.
+struct Shared {
+    /// Held shared from an accept until the accepted socket is non-inheritable (`accept` cannot
+    /// create it so), and exclusively to start a runner, which would inherit the socket meanwhile.
+    inheritable: RwLock<()>,
+    /// The binds of guest sockets, which Winsock alone would not hold to Linux's rules. A thread
+    /// that holds it must not drop a [`Socket`], whose drop takes it.
+    guest_binds: Mutex<GuestBinds>,
+}
+
+static SHARED: Shared = Shared {
+    inheritable: RwLock::new(()),
+    guest_binds: Mutex::new(GuestBinds::new()),
+};
+
+fn guest_binds() -> MutexGuard<'static, GuestBinds> {
+    SHARED
+        .guest_binds
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The length of the longest datagram a UDP socket receives.
 const MAX_DATAGRAM_LENGTH: usize = MAX_UDP_DATAGRAM_SIZE as usize;
@@ -157,6 +180,9 @@ impl fmt::Display for Errno {
 /// A nonblocking, non-inheritable IPv4 host socket.
 pub(crate) struct Socket {
     source: Source,
+    /// Dropped after `source`, so that a bind leaves [`Shared::guest_binds`] only once Winsock
+    /// has released its port.
+    guest: GuestState,
     /// Whether the poller watches the socket.
     registered: bool,
     /// The read side is shut down. Winsock is not told, because it resets a
@@ -171,6 +197,39 @@ pub(crate) struct Socket {
     udp_peer: Cell<Option<SocketAddrV4>>,
     /// Winsock's `WSARecvMsg`, once [`HostSocket::report_destinations`] looked it up.
     receive_message: Cell<LPFN_WSARECVMSG>,
+    /// The `SO_REUSEADDR` that [`HostSocket::set_reuse_address`] last set. [`GuestBinds`] holds a
+    /// guest socket to it, while Winsock's own stays on: see [`HostSocket::bind_as_guest`].
+    reuse_address: Cell<bool>,
+    /// The address of the socket's bind at an explicit port, which [`HostSocket::disconnect`]
+    /// makes again.
+    explicit_bind: Cell<Option<SocketAddrV4>>,
+    /// The guest socket's bind is at the port that the host chose as the socket connected, which
+    /// [`HostSocket::release_connect_port`] releases.
+    connect_chose_port: Cell<bool>,
+}
+
+/// A socket's place among the guest sockets, which [`Shared::guest_binds`] holds to Linux's rules.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Guest {
+    /// Not a guest socket.
+    #[default]
+    No,
+    /// A guest socket with no bind in [`Shared::guest_binds`].
+    Unbound,
+    /// A guest socket with the bind `BindId`.
+    Bound(BindId),
+}
+
+/// A socket's [`Guest`] place, whose bind leaves [`Shared::guest_binds`] as the socket drops.
+#[derive(Default)]
+struct GuestState(Cell<Guest>);
+
+impl Drop for GuestState {
+    fn drop(&mut self) {
+        if let Guest::Bound(id) = self.0.get() {
+            guest_binds().remove(id);
+        }
+    }
 }
 
 enum Source {
@@ -183,11 +242,63 @@ impl Socket {
     fn new(source: Source) -> Self {
         Self {
             source,
+            guest: GuestState::default(),
             registered: false,
             read_shutdown: Cell::new(false),
             connecting: Cell::new(false),
             udp_peer: Cell::new(None),
             receive_message: Cell::new(None),
+            reuse_address: Cell::new(false),
+            explicit_bind: Cell::new(None),
+            connect_chose_port: Cell::new(false),
+        }
+    }
+
+    /// Binds the socket at `address`, and records a bind at an explicit port.
+    fn bind_at(&self, address: SocketAddrV4) -> Result<(), Errno> {
+        self.socket().bind(&SockAddr::from(address))?;
+        if address.port() != 0 {
+            self.explicit_bind.set(Some(address));
+        }
+        Ok(())
+    }
+
+    /// Lets a guest socket bind wherever [`GuestBinds`] allows, with Winsock's `SO_REUSEADDR`
+    /// whether or not the guest shares its address: see [`HostSocket::bind_as_guest`].
+    fn share_with_guests(&self) -> Result<(), Errno> {
+        Ok(self.socket().set_reuse_address(true)?)
+    }
+
+    /// Records where the host bound a guest socket as it connected: at the port it chose for an
+    /// unbound socket, and at the source address for one bound at the wildcard address.
+    fn record_connect(&self, binds: &mut GuestBinds) {
+        // Best effort: if Winsock does not report the local address, other guest sockets may bind
+        // an unbound socket's port, and a bound socket stays at the wildcard address.
+        let Ok(local) = self.local_address() else {
+            return;
+        };
+        match self.guest.0.get() {
+            Guest::Unbound if local.port() != 0 => {
+                let id = binds.insert(self.transport(), local, self.reuse_address.get());
+                self.guest.0.set(Guest::Bound(id));
+                self.connect_chose_port.set(true);
+            }
+            // Like Linux, a bound socket keeps the first source address that a connect chose,
+            // though Winsock may send from another after a UDP socket connects again.
+            Guest::Bound(id) => {
+                let bind = binds.get_mut(id);
+                if bind.ip.is_unspecified() {
+                    bind.ip = *local.ip();
+                }
+            }
+            Guest::No | Guest::Unbound => {}
+        }
+    }
+
+    fn transport(&self) -> Transport {
+        match self.source {
+            Source::Tcp(_) | Source::Listener(_) => Transport::Tcp,
+            Source::Udp(_) => Transport::Udp,
         }
     }
 
@@ -350,9 +461,8 @@ impl HostSocket for Socket {
     /// until they end.
     fn tcp_listening(address: SocketAddrV4) -> Result<Self, Errno> {
         let socket = open(Type::STREAM, Protocol::TCP)?;
-        use_exclusively(raw_socket(&socket))?;
-        socket.bind(&SockAddr::from(address))?;
         let listener = Self::new(Source::Listener(TcpListener::from_std(socket.into())));
+        listener.bind_exclusively(address)?;
         listener.listen(LISTEN_BACKLOG)?;
         Ok(listener)
     }
@@ -362,17 +472,41 @@ impl HostSocket for Socket {
     /// A stream that listens stays a mio stream, because making it a mio listener would drop its
     /// watch. mio reports a connection to accept on a watched stream as readable, as it does on a
     /// listener, and [`Self::accept`] accepts on either.
+    ///
+    /// A guest socket listens only where [`GuestBinds`] allows.
     fn listen(&self, backlog: u32) -> Result<(), Errno> {
-        Ok(self
-            .socket()
-            .listen(i32::try_from(backlog).unwrap_or(i32::MAX))?)
+        let listen = || {
+            Ok(self
+                .socket()
+                .listen(i32::try_from(backlog).unwrap_or(i32::MAX))?)
+        };
+        let Guest::Bound(id) = self.guest.0.get() else {
+            return listen();
+        };
+        let mut binds = guest_binds();
+        if binds.get(id).listening {
+            return listen();
+        }
+        if !binds.admits_listen(id) {
+            return Err(Errno::ADDRINUSE);
+        }
+        listen()?;
+        binds.get_mut(id).listening = true;
+        Ok(())
     }
 
     /// mio's accept rearms the listener when it would block, and `try_io` does the same for a
     /// stream that listens. Unlike `socket`, `accept` cannot make a socket non-inheritable, so
     /// runners would get it if it stayed so.
+    ///
+    /// The accepted socket takes the listener's [`Self::reuse_address`] as it is accepted, rather
+    /// than as the host established the connection. A guest listener's accepted socket is a guest
+    /// socket too.
     fn accept(&self) -> Result<(Self, SocketAddrV4), Errno> {
-        let _accepting = INHERITABLE.read().unwrap_or_else(PoisonError::into_inner);
+        let accepting = SHARED
+            .inheritable
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let (stream, peer) = match &self.source {
             Source::Listener(listener) => listener.accept()?,
             Source::Tcp(stream) => {
@@ -392,16 +526,97 @@ impl HostSocket for Socket {
         if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
             return Err(Error::last_os_error().into());
         }
-        Ok((Self::new(Source::Tcp(stream)), peer))
+        drop(accepting);
+        let accepted = Self::new(Source::Tcp(stream));
+        accepted.reuse_address.set(self.reuse_address.get());
+        if self.guest.0.get() != Guest::No {
+            // Like a connect, an accepted socket's port is kept from other guest sockets as far
+            // as its local address is known.
+            let guest = match accepted.local_address() {
+                Ok(local) => Guest::Bound(guest_binds().insert(
+                    Transport::Tcp,
+                    local,
+                    accepted.reuse_address.get(),
+                )),
+                Err(_) => Guest::Unbound,
+            };
+            accepted.guest.0.set(guest);
+        }
+        Ok((accepted, peer))
     }
 
     fn bind(&self, address: SocketAddrV4) -> Result<(), Errno> {
-        Ok(self.socket().bind(&SockAddr::from(address))?)
+        self.bind_at(address)
     }
 
     fn bind_exclusively(&self, address: SocketAddrV4) -> Result<(), Errno> {
         use_exclusively(self.raw())?;
-        self.bind(address)
+        self.bind_at(address)
+    }
+
+    const SUPPORTS_HOST_ADDRESSING: bool = true;
+
+    /// Winsock alone would not hold guest sockets to Linux's rules: a socket with `SO_REUSEADDR`
+    /// may bind a port that another one listens at, and a bind at an exact address may share the
+    /// port of one at the wildcard address. So [`GuestBinds`] checks each guest socket's bind and
+    /// listen first. The socket then binds with Winsock's `SO_REUSEADDR`, whether or not it shares
+    /// its address, so that Winsock allows whatever the rules allow among guest sockets, whenever
+    /// they change `SO_REUSEADDR`. Host programs can then share the port only if they set
+    /// `SO_REUSEADDR` too.
+    ///
+    /// A bind at an address that the host does not own fails as such even where the rules refuse
+    /// it, as on Linux, which checks the address first. Winsock refuses some binds that conflict
+    /// with a host program's, and binds at ports the host excludes (e.g., for Hyper-V), as denied,
+    /// though no privilege would allow them, so those report [`HostErrno::ADDRINUSE`].
+    fn bind_as_guest(&self, address: SocketAddrV4, reuse_address: bool) -> Result<(), Errno> {
+        self.reuse_address.set(reuse_address);
+        let transport = self.transport();
+        let mut binds = guest_binds();
+        if address.port() != 0 && !binds.admits(transport, address, reuse_address, None) {
+            drop(binds);
+            let ip = *address.ip();
+            if !ip.is_unspecified() && !Self::owns_address(ip)? {
+                return Err(Errno::ADDRNOTAVAIL);
+            }
+            return Err(Errno::ADDRINUSE);
+        }
+        self.share_with_guests()?;
+        match self.bind_at(address) {
+            Err(error) if error.is_denial() => return Err(Errno::ADDRINUSE),
+            result => result?,
+        }
+        let bound = self.local_address()?;
+        if address.port() == 0 && !binds.admits(transport, bound, reuse_address, None) {
+            return Err(Errno::ADDRINUSE);
+        }
+        let id = binds.insert(transport, bound, reuse_address);
+        self.guest.0.set(Guest::Bound(id));
+        Ok(())
+    }
+
+    /// Sets Winsock's `SO_REUSEADDR` as [`Self::bind_as_guest`] does. The connect then records the
+    /// port it binds among the guest sockets.
+    fn prepare_guest_connect(&self, reuse_address: bool) -> Result<(), Errno> {
+        self.reuse_address.set(reuse_address);
+        self.share_with_guests()?;
+        self.guest.0.set(Guest::Unbound);
+        Ok(())
+    }
+
+    /// Winsock binds a socket only at one of the host's own addresses, which include all of
+    /// `127.0.0.0/8`.
+    fn owns_address(address: Ipv4Addr) -> Result<bool, Errno> {
+        if address.is_unspecified() || address.is_multicast() || address.is_broadcast() {
+            return Ok(false);
+        }
+        let probe = open(Type::DGRAM, Protocol::UDP)?;
+        match probe.bind(&SockAddr::from(SocketAddrV4::new(address, 0))) {
+            Ok(()) => Ok(true),
+            Err(error) => match Errno::from(error) {
+                Errno::ADDRNOTAVAIL => Ok(false),
+                error => Err(error),
+            },
+        }
     }
 
     /// Winsock retries a refused TCP connect for about 2 seconds before it
@@ -411,16 +626,24 @@ impl HostSocket for Socket {
         if !self.is_tcp() {
             report_icmp_errors(self.raw(), SIO_UDP_CONNRESET, true)?;
         }
+        // Held from the connect until the socket's bind is recorded.
+        let mut binds = (self.guest.0.get() != Guest::No).then(guest_binds);
         match self.socket().connect(&SockAddr::from(address)) {
             Ok(()) => {
                 if !self.is_tcp() {
                     self.udp_peer.set(Some(address));
+                }
+                if let Some(binds) = &mut binds {
+                    self.record_connect(binds);
                 }
                 Ok(())
             }
             Err(error) => match Errno::from(error) {
                 Errno::AGAIN if self.is_tcp() => {
                     self.connecting.set(true);
+                    if let Some(binds) = &mut binds {
+                        self.record_connect(binds);
+                    }
                     Err(Errno::INPROGRESS)
                 }
                 error => {
@@ -459,6 +682,51 @@ impl HostSocket for Socket {
             self.read_shutdown.set(true);
         }
         Ok(())
+    }
+
+    /// Winsock cannot disconnect a socket in place, so this closes the socket and binds a new one
+    /// where it was bound at an explicit port, as [`Self::bind_as_guest`] would. The old socket
+    /// closes abortively, which resets an established connection and the connections it did not
+    /// accept. The new socket keeps only the old one's [`Self::reuse_address`]; the provider sets
+    /// the other options again as it connects or accepts. A guest socket keeps its place among the
+    /// guest sockets meanwhile.
+    ///
+    /// A host program may take the port before the new socket binds it.
+    fn disconnect(&mut self) -> Result<(), Errno> {
+        if self.registered || matches!(self.source, Source::Udp(_)) {
+            return Err(Errno::INVAL);
+        }
+        let socket = open(Type::STREAM, Protocol::TCP)?;
+        self.set_linger_zero()?;
+        let guest = self.guest.0.get();
+        let mut binds = (guest != Guest::No).then(guest_binds);
+        // Dropping the old socket closes it, which frees its port for the new one.
+        self.source = Source::Tcp(TcpStream::from_std(socket.into()));
+        self.read_shutdown.set(false);
+        self.connecting.set(false);
+        self.connect_chose_port.set(false);
+        let Some(address) = self.explicit_bind.take() else {
+            if let (Guest::Bound(id), Some(binds)) = (guest, &mut binds) {
+                binds.remove(id);
+                self.guest.0.set(Guest::Unbound);
+            }
+            return Ok(());
+        };
+        if let (Guest::Bound(id), Some(binds)) = (guest, &mut binds) {
+            let bind = binds.get_mut(id);
+            bind.ip = *address.ip();
+            bind.listening = false;
+        }
+        let rebound = self
+            .share_with_guests()
+            .and_then(|()| self.bind_at(address));
+        if rebound.is_err()
+            && let (Guest::Bound(id), Some(binds)) = (guest, &mut binds)
+        {
+            binds.remove(id);
+            self.guest.0.set(Guest::Unbound);
+        }
+        rebound
     }
 
     /// A UDP send reports an ICMP error only once the event thread has taken
@@ -727,6 +995,51 @@ impl HostSocket for Socket {
         Ok(seconds == u32::MAX)
     }
 
+    /// Winsock reports the connection's state to `SIO_TCP_INFO`, from Windows 10 version 1703 on.
+    /// It may instead fail the query on a connection that ended.
+    ///
+    /// The connection ends once both sides have closed it, without waiting for the last
+    /// acknowledgment: Winsock reports no event as that arrives.
+    fn connection_ended(&self) -> Result<bool, Errno> {
+        let version = 0_u32;
+        let mut info = TCP_INFO_v0::default();
+        let mut returned = 0_u32;
+        // SAFETY: `version`, `info`, and `returned` outlive the call, which reads only `version`
+        // and writes only `info` and `returned`, and the call is not overlapped.
+        let result = unsafe {
+            WSAIoctl(
+                self.raw(),
+                SIO_TCP_INFO,
+                ptr::from_ref(&version).cast(),
+                VERSION_LENGTH,
+                ptr::from_mut(&mut info).cast(),
+                TCP_INFO_LENGTH,
+                &raw mut returned,
+                ptr::null_mut(),
+                None,
+            )
+        };
+        if result == SOCKET_ERROR {
+            return match Errno::last() {
+                Errno::NOTCONN | Errno::CONNRESET | Errno::CONNABORTED => Ok(true),
+                error => Err(error),
+            };
+        }
+        Ok(matches!(
+            info.State,
+            TCPSTATE_CLOSING | TCPSTATE_LAST_ACK | TCPSTATE_TIME_WAIT | TCPSTATE_CLOSED
+        ))
+    }
+
+    fn release_connect_port(&self) {
+        if self.connect_chose_port.take()
+            && let Guest::Bound(id) = self.guest.0.get()
+        {
+            guest_binds().remove(id);
+            self.guest.0.set(Guest::Unbound);
+        }
+    }
+
     fn set_no_delay(&self, value: bool) -> Result<(), Errno> {
         Ok(self.socket().set_tcp_nodelay(value)?)
     }
@@ -747,6 +1060,20 @@ impl HostSocket for Socket {
 
     fn set_linger_zero(&self) -> Result<(), Errno> {
         Ok(self.socket().set_linger(Some(Duration::ZERO))?)
+    }
+
+    /// Winsock's own `SO_REUSEADDR` stays on for a guest socket, and [`GuestBinds`] applies a
+    /// change at once among the guest sockets.
+    fn set_reuse_address(&self, value: bool) -> Result<(), Errno> {
+        self.reuse_address.set(value);
+        if let Guest::Bound(id) = self.guest.0.get() {
+            guest_binds().get_mut(id).reuse_address = value;
+        }
+        Ok(())
+    }
+
+    fn reuse_address(&self) -> Result<bool, Errno> {
+        Ok(self.reuse_address.get())
     }
 
     fn set_receive_buffer_size(&self, size: usize) -> Result<(), Errno> {
@@ -1195,6 +1522,13 @@ const I32_LENGTH: u32 = size_of::<i32>() as u32;
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const U32_LENGTH: i32 = size_of::<u32>() as i32;
 
+/// The length of the version that `SIO_TCP_INFO` takes.
+#[allow(clippy::cast_possible_truncation)]
+const VERSION_LENGTH: u32 = size_of::<u32>() as u32;
+
+#[allow(clippy::cast_possible_truncation)]
+const TCP_INFO_LENGTH: u32 = size_of::<TCP_INFO_v0>() as u32;
+
 #[allow(clippy::cast_possible_truncation)]
 const PACKET_INFO_LENGTH: u32 = size_of::<PacketInfo>() as u32;
 
@@ -1219,13 +1553,15 @@ fn sockaddr_in(address: SocketAddrV4) -> SOCKADDR_IN {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-    use std::net::Ipv4Addr;
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::net::{Ipv4Addr, Shutdown, SocketAddrV4};
     use std::time::{Duration, Instant};
+
+    use socket2::SockRef;
 
     use super::{
         Errno, EventBuffer, HostErrno as _, HostEventBuffer as _, HostPoller as _, HostSocket as _,
-        HostWaiter as _, Poller, ReceiveMode, Socket,
+        HostWaiter as _, Interest, Poller, ReceiveMode, Socket,
     };
     use crate::fine_timer::DEFAULT_TIMER_PERIOD;
     use crate::socket::direct::RawParts;
@@ -1375,5 +1711,308 @@ mod tests {
         assert!(waiter.fine_timer.is_raised());
         waiter.wait(&mut events, DEFAULT_TIMER_PERIOD).unwrap();
         assert!(!waiter.fine_timer.is_raised());
+    }
+
+    fn v4(address: std::net::SocketAddr) -> SocketAddrV4 {
+        let std::net::SocketAddr::V4(address) = address else {
+            unreachable!()
+        };
+        address
+    }
+
+    /// Returns a port that no socket uses at `ip` now.
+    fn unused_port(ip: Ipv4Addr) -> u16 {
+        let probe = Socket::tcp().unwrap();
+        probe.bind(SocketAddrV4::new(ip, 0)).unwrap();
+        probe.local_address().unwrap().port()
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Returns a socket connected to a peer, and the peer.
+    fn connected_pair() -> (Socket, std::net::TcpStream) {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = Socket::tcp().unwrap();
+        assert_eq!(
+            socket.connect(v4(server.local_addr().unwrap())),
+            Err(Errno::INPROGRESS)
+        );
+        let peer = server.accept().unwrap().0;
+        wait_until(|| socket.connect_pending() == Ok(false));
+        (socket, peer)
+    }
+
+    fn assert_reset(peer: &mut std::net::TcpStream) {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let error = peer.read(&mut [0_u8; 1]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}");
+    }
+
+    /// Whether a host program's TCP socket, with `SO_REUSEADDR` set to `reuse_address`, can bind at
+    /// `address`.
+    fn a_host_program_can_bind(address: SocketAddrV4, reuse_address: bool) -> bool {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+        let socket = socket.unwrap();
+        socket.set_reuse_address(reuse_address).unwrap();
+        socket.bind(&address.into()).is_ok()
+    }
+
+    /// Accepts a connection, waiting for one.
+    fn accept(listener: &Socket) -> Socket {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Err(Errno::AGAIN) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                accepted => break accepted.unwrap().0,
+            }
+        }
+    }
+
+    /// A disconnect resets the connection and binds the socket again where it was bound, keeping
+    /// its place among the guest sockets, once the poller stops watching it.
+    #[test]
+    fn a_disconnect_resets_the_connection_and_keeps_the_bind() {
+        let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, unused_port(Ipv4Addr::UNSPECIFIED));
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut socket = Socket::tcp().unwrap();
+        socket.bind_as_guest(address, true).unwrap();
+        assert_eq!(
+            socket.connect(v4(server.local_addr().unwrap())),
+            Err(Errno::INPROGRESS)
+        );
+        let mut peer = server.accept().unwrap().0;
+        let (poller, mut waiter) = Poller::new().unwrap();
+        let interest = Interest::Oneshot {
+            read: true,
+            write: false,
+        };
+        poller.add(&mut socket, 1, interest).unwrap();
+        let mut events = EventBuffer::with_capacity(1).unwrap();
+        waiter.wait(&mut events, Duration::from_millis(1)).unwrap();
+        assert_eq!(socket.disconnect(), Err(Errno::INVAL));
+        poller.delete(&mut socket);
+
+        socket.disconnect().unwrap();
+        assert_reset(&mut peer);
+        assert_eq!(socket.local_address(), Ok(address));
+        assert_eq!(socket.reuse_address(), Ok(true));
+        assert_eq!(socket.take_error(), Ok(None));
+        let other = Socket::tcp().unwrap();
+        let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, address.port());
+        assert_eq!(other.bind_as_guest(loopback, false), Err(Errno::ADDRINUSE));
+    }
+
+    /// A disconnect stops a connect in progress, leaving no error, and releases the port the host
+    /// chose for it.
+    #[test]
+    fn a_disconnect_stops_a_connect_and_releases_the_port_the_host_chose() {
+        // A bound socket that does not listen refuses connections, which Winsock retries for
+        // about 2 seconds.
+        let refusing = Socket::tcp().unwrap();
+        refusing
+            .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .unwrap();
+        let mut socket = Socket::tcp().unwrap();
+        socket.prepare_guest_connect(false).unwrap();
+        assert_eq!(
+            socket.connect(refusing.local_address().unwrap()),
+            Err(Errno::INPROGRESS)
+        );
+        let chosen = socket.local_address().unwrap();
+        let bind = || Socket::tcp().unwrap().bind_as_guest(chosen, false);
+        assert_eq!(bind(), Err(Errno::ADDRINUSE));
+        socket.disconnect().unwrap();
+        assert_eq!(
+            socket.local_address(),
+            Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+        );
+        assert_eq!(socket.connect_pending(), Ok(false));
+        assert_eq!(socket.take_error(), Ok(None));
+        bind().unwrap();
+    }
+
+    /// A disconnect stops a listener, resetting the clients it did not accept, and binds its port
+    /// again, keeping its place among the guest sockets, even while connections it accepted stay
+    /// open.
+    #[test]
+    fn a_disconnect_resets_a_listeners_unaccepted_clients() {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port(Ipv4Addr::LOCALHOST));
+        let mut socket = Socket::tcp().unwrap();
+        socket.bind_as_guest(address, false).unwrap();
+        socket.listen(1).unwrap();
+        let _accepted_client = std::net::TcpStream::connect(address).unwrap();
+        let accepted = accept(&socket);
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        socket.disconnect().unwrap();
+        assert_reset(&mut client);
+        assert_eq!(socket.local_address(), Ok(address));
+        drop(accepted);
+        let bind = || Socket::tcp().unwrap().bind_as_guest(address, true);
+        assert_eq!(bind(), Err(Errno::ADDRINUSE));
+        socket.set_reuse_address(true).unwrap();
+        bind().unwrap();
+    }
+
+    /// Guest sockets share a port as they would on Linux, where Winsock alone would let them share
+    /// it with a listener, or with a socket that stopped sharing it, and would keep them from
+    /// sharing it with a socket that started sharing it after it bound.
+    #[test]
+    fn guest_sockets_share_a_port_as_on_linux() {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port(Ipv4Addr::UNSPECIFIED));
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, address.port());
+        let first = Socket::tcp().unwrap();
+        first.bind_as_guest(wildcard, true).unwrap();
+        let second = Socket::tcp().unwrap();
+        second.bind_as_guest(address, true).unwrap();
+        let bind = |reuse_address| Socket::tcp().unwrap().bind_as_guest(address, reuse_address);
+        assert_eq!(bind(false), Err(Errno::ADDRINUSE));
+
+        first.listen(1).unwrap();
+        assert_eq!(second.listen(1), Err(Errno::ADDRINUSE));
+        assert_eq!(bind(true), Err(Errno::ADDRINUSE));
+        drop(first);
+
+        second.set_reuse_address(false).unwrap();
+        assert_eq!(bind(true), Err(Errno::ADDRINUSE));
+        second.set_reuse_address(true).unwrap();
+        bind(true).unwrap();
+        drop(second);
+
+        let first = Socket::tcp().unwrap();
+        first.bind_as_guest(address, false).unwrap();
+        assert_eq!(bind(true), Err(Errno::ADDRINUSE));
+        first.set_reuse_address(true).unwrap();
+        bind(true).unwrap();
+    }
+
+    /// Host programs share a guest socket's port only if they set `SO_REUSEADDR`, whether or not
+    /// the guest socket shares its address.
+    #[test]
+    fn host_programs_share_a_guest_socket_s_port_only_with_so_reuseaddr() {
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port(Ipv4Addr::UNSPECIFIED));
+        let socket = Socket::tcp().unwrap();
+        socket.bind_as_guest(address, false).unwrap();
+        assert!(!a_host_program_can_bind(address, false));
+        assert!(a_host_program_can_bind(address, true));
+    }
+
+    /// As on Linux, a bind at an address that the host does not own fails as such, even if it
+    /// conflicts with another guest socket's bind too.
+    #[test]
+    fn a_bind_at_an_address_the_host_does_not_own_fails_as_such() {
+        let port = unused_port(Ipv4Addr::UNSPECIFIED);
+        let socket = Socket::tcp().unwrap();
+        socket
+            .bind_as_guest(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), false)
+            .unwrap();
+        let other = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), port);
+        assert_eq!(
+            Socket::tcp().unwrap().bind_as_guest(other, false),
+            Err(Errno::ADDRNOTAVAIL)
+        );
+    }
+
+    /// An accepted socket takes its listener's `SO_REUSEADDR`, and keeps the port from guest
+    /// sockets that do not share it after the listener closes.
+    #[test]
+    fn an_accepted_socket_is_a_guest_socket_like_its_listener() {
+        let listener = Socket::tcp().unwrap();
+        listener
+            .bind_as_guest(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), true)
+            .unwrap();
+        let address = listener.local_address().unwrap();
+        listener.listen(1).unwrap();
+        let _client = std::net::TcpStream::connect(address).unwrap();
+        let accepted = accept(&listener);
+        assert_eq!(accepted.reuse_address(), Ok(true));
+        drop(listener);
+        let other = Socket::tcp().unwrap();
+        assert_eq!(other.bind_as_guest(address, false), Err(Errno::ADDRINUSE));
+    }
+
+    /// As on Linux, a guest socket keeps the port that the host chose for its connect from guest
+    /// sockets until the connection ends, but keeps a port it was bound at until it closes.
+    #[test]
+    fn a_connect_keeps_the_port_the_host_chose_until_the_connection_ends() {
+        let server = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let chosen = Socket::tcp().unwrap();
+        chosen.prepare_guest_connect(false).unwrap();
+        let named = Socket::tcp().unwrap();
+        let port = unused_port(Ipv4Addr::UNSPECIFIED);
+        named
+            .bind_as_guest(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), false)
+            .unwrap();
+        let mut peers = Vec::new();
+        for socket in [&chosen, &named] {
+            assert_eq!(
+                socket.connect(v4(server.local_addr().unwrap())),
+                Err(Errno::INPROGRESS)
+            );
+            peers.push(server.accept().unwrap().0);
+            wait_until(|| socket.connect_pending() == Ok(false));
+        }
+        let locals = [
+            chosen.local_address().unwrap(),
+            named.local_address().unwrap(),
+        ];
+        let bind = |address| Socket::tcp().unwrap().bind_as_guest(address, false);
+        for local in locals {
+            assert_eq!(bind(local), Err(Errno::ADDRINUSE));
+        }
+
+        for peer in peers {
+            SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+        }
+        for socket in [&chosen, &named] {
+            wait_until(|| socket.connection_ended() == Ok(true));
+            socket.release_connect_port();
+        }
+        bind(locals[0]).unwrap();
+        assert_eq!(bind(locals[1]), Err(Errno::ADDRINUSE));
+    }
+
+    #[test]
+    fn the_host_owns_its_unicast_addresses() {
+        let cases = [
+            (Ipv4Addr::LOCALHOST, true),
+            (Ipv4Addr::new(127, 0, 0, 2), true),
+            (Ipv4Addr::new(192, 0, 2, 1), false),
+            (Ipv4Addr::UNSPECIFIED, false),
+            (Ipv4Addr::BROADCAST, false),
+            (Ipv4Addr::new(224, 0, 0, 1), false),
+        ];
+        for (address, owned) in cases {
+            assert_eq!(Socket::owns_address(address), Ok(owned), "{address}");
+        }
+    }
+
+    #[test]
+    fn a_connection_ends_once_it_closes_both_ways_or_resets() {
+        let (socket, peer) = connected_pair();
+        assert_eq!(socket.connection_ended(), Ok(false));
+        peer.shutdown(Shutdown::Write).unwrap();
+        let mut byte = [0_u8; 1];
+        let byte = [RawBytes::from(&mut byte[..])];
+        wait_until(|| socket.receive(RawParts::from(&byte), ReceiveMode::Peek) == Ok(0));
+        assert_eq!(socket.connection_ended(), Ok(false));
+        socket.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(socket.connection_ended(), Ok(true));
+
+        let (socket, peer) = connected_pair();
+        SockRef::from(&peer)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(peer);
+        wait_until(|| socket.connection_ended() == Ok(true));
     }
 }
