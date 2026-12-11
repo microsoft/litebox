@@ -16,7 +16,7 @@ use super::Error;
 use super::buffers::Buffers;
 use super::pci::PciTransport;
 use super::queue::VirtQueue;
-use crate::dma::Hal;
+use crate::dma::{Hal, Mmio};
 use crate::interrupt::MsiMessage;
 
 const DEVICE_TYPE: u16 = 1;
@@ -42,6 +42,9 @@ const TRANSMIT_BUFFERS: u16 = 64;
 
 /// For a device without `VIRTIO_NET_F_MAC`: a locally administered address.
 const DEFAULT_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+/// Tries at reading the MAC address within one configuration generation.
+const CONFIG_READS: usize = 8;
 
 /// A live network device. Not internally synchronized.
 pub struct VirtioNet {
@@ -76,7 +79,7 @@ impl VirtioNet {
         let features = transport.init(F_MAC)?;
         let mac = match transport.device_config() {
             Some(config) if features & F_MAC != 0 && config.len() >= 6 => {
-                core::array::from_fn(|i| config.read_u8(i))
+                read_mac(&transport, config).inspect_err(|_| transport.fail())?
             }
             _ => DEFAULT_MAC,
         };
@@ -174,5 +177,38 @@ impl VirtioNet {
             .post(&mut self.receive, buffer, size, true);
         self.transport.notify(&self.receive);
         Some(len)
+    }
+}
+
+/// The MAC address in `config` (at least 6 bytes), read within one
+/// configuration generation, as it is wider than 32 bits; an error if no
+/// read in [`CONFIG_READS`] is.
+fn read_mac(transport: &PciTransport, config: Mmio) -> Result<[u8; 6], Error> {
+    (0..CONFIG_READS)
+        .find_map(|_| {
+            let generation = transport.config_generation();
+            let mac = core::array::from_fn(|i| config.read_u8(i));
+            (transport.config_generation() == generation).then_some(mac)
+        })
+        .ok_or(Error::BadStructure("device"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::queue::testing::Registers;
+
+    #[test]
+    fn the_mac_is_read_from_the_device_configuration() {
+        let registers = Registers::new();
+        let config = registers.device_config();
+        for (i, byte) in [0x52, 0x54, 0, 0x12, 0x34, 0x56].into_iter().enumerate() {
+            config.write_u8(i, byte);
+        }
+        let transport = registers.transport();
+        assert_eq!(
+            read_mac(&transport, config),
+            Ok([0x52, 0x54, 0, 0x12, 0x34, 0x56])
+        );
     }
 }
