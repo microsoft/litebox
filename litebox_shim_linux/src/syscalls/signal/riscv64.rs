@@ -16,7 +16,7 @@ use litebox_common_linux::{
     MapFlags, ProtFlags, PtRegs,
     signal::{SigAction, Siginfo, Ucontext, riscv64::Sigcontext},
 };
-use litebox_trampoline::riscv64::gate::{self, GateKind};
+use litebox_trampoline::riscv64::gate;
 use zerocopy::{FromBytes, IntoBytes};
 
 /// Linux `rt_sigframe`.
@@ -87,22 +87,12 @@ const UNIMP: u32 = 0xc000_1073;
 /// `ecall` rewritten to enter LiteBox through a gate. An `unimp` follows the `ecall`, so if
 /// `rt_sigreturn` fails and the guest resumes after it, the guest traps.
 fn restorer_code(base: u64) -> litebox_trampoline::Result<Vec<u8>> {
-    let mut code: Vec<u8> = [LOAD_RT_SIGRETURN, ECALL, UNIMP]
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    let ecall = 4;
-    let gates_offset = code.len();
+    let mut ecall = ECALL.to_le_bytes();
     let mut gates = Vec::new();
-    gate::emit(
-        &mut code[ecall..ecall + 4],
-        base + ecall as u64,
-        GateKind::Ecall,
-        base + gates_offset as u64,
-        &mut gates,
-    )?;
-    code.extend_from_slice(&gates);
-    Ok(code)
+    // The `ecall` is the second of three words, and its gate follows them.
+    gate::emit(&mut ecall, base + 4, base + 12, &mut gates)?;
+    let code = [LOAD_RT_SIGRETURN.to_le_bytes(), ecall, UNIMP.to_le_bytes()];
+    Ok([code.as_flattened(), &gates].concat())
 }
 
 /// Returns a cached synthetic `rt_sigreturn` guest mapping.
@@ -184,13 +174,15 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
 
 /// Restores `ctx` and the guest FP state from `sigctx`, which `rt_sigreturn` read from the
 /// signal frame at `ctx.sp`, returning the restored `a0`. Returns `None` if Linux would refuse
-/// `sigctx`; like Linux, the registers and FP state are then still restored.
+/// `sigctx`; like Linux, the registers and FP state are then still restored. `gp` belongs to
+/// LiteBox, so it stays 0 as guest contexts report it.
 pub(super) fn restore_sigcontext<Platform: ShimPlatform>(
     platform: &Platform,
     ctx: &mut PtRegs,
     sigctx: &Sigcontext,
 ) -> Option<usize> {
     ctx.as_mut_bytes()[..size_of::<Registers>()].copy_from_slice(sigctx.regs.as_bytes());
+    ctx.gp = 0;
     platform.set_guest_vector_state(&sigctx.fp);
     sigctx.is_restorable().then_some(ctx.a0)
 }
@@ -257,6 +249,7 @@ mod tests {
                 let mcontext = unsafe { &mut (*(ctx.a2 as *mut Ucontext)).mcontext };
                 assert_eq!(mcontext.fp, fp);
                 mcontext.regs[0] = 0x3000;
+                mcontext.regs[3] = 0x6770;
                 let mut expected_fp = fp;
                 expected_fp.f[1] = u64::MAX;
                 mcontext.fp = expected_fp;
@@ -272,6 +265,7 @@ mod tests {
                 let result = task.sys_rt_sigreturn(&mut ctx);
                 assert_eq!(ctx.pc, 0x3000);
                 assert_eq!(ctx.sp, stack_top);
+                assert_eq!(ctx.gp, 0);
                 assert_eq!(platform.get_guest_vector_state(), expected_fp);
                 let segv = task
                     .signals

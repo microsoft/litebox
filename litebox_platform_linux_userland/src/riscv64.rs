@@ -7,16 +7,16 @@
 //!
 //! Guest code is rewritten as described in [`litebox_trampoline::riscv64`]:
 //! `tp` belongs to the guest, and while the guest runs physical `gp` points to
-//! this thread's [`TlsBlock`], whose prefix is the gates' [`GateTls`]. Host
-//! code needs `tp` for TLS and `gp` for linker-relaxed global accesses, so
-//! every transition swaps both. At every instruction, either `gp` is the
-//! host `gp` (`__global_pointer$`) and `tp` already holds the host `tp`, or
-//! `gp` points to the block, from which the host `tp` is derived (`gp` less
-//! the block's thread-pointer offset). Entering the guest sets `gp` to the
-//! block before installing the guest `tp`, leaving it installs the host `tp`
-//! before restoring the host `gp`, and the `rt_sigreturn` path installs both
-//! guest registers atomically. Signal entry relies on this; see
-//! [`exception_entry`].
+//! this thread's [`TlsBlock`], whose prefix is the gates' [`GateTls`]. Guests
+//! may not use `gp`, so a guest context reports it as 0, and resuming one
+//! ignores it. Host code needs `tp` for TLS and `gp` for linker-relaxed global
+//! accesses, so every transition swaps both. At every instruction, either
+//! `gp` is the host `gp` (`__global_pointer$`) and `tp` already holds the host
+//! `tp`, or `gp` points to the block, from which the host `tp` is derived
+//! (`gp` less the block's thread-pointer offset). Entering the guest sets `gp`
+//! to the block before installing the guest `tp`, leaving it installs the host
+//! `tp` before restoring the host `gp`, and the `rt_sigreturn` path installs
+//! both atomically. Signal entry relies on this; see [`exception_entry`].
 //!
 //! The block is addressed through local-exec TLS relocations, which are valid
 //! only in the main executable. Every `%tprel_*` sequence and every
@@ -121,8 +121,7 @@ mod tls_offset {
     use super::{GateTls, TlsBlock};
     use core::mem::offset_of;
 
-    const GATE: usize = offset_of!(TlsBlock, gate);
-    pub(super) const GUEST_GP: usize = GATE + offset_of!(GateTls, guest_gp);
+    pub(super) const GATE: usize = offset_of!(TlsBlock, gate);
     pub(super) const SPILL: usize = GATE + offset_of!(GateTls, spill);
     pub(super) const SYSCALL_ENTRY: usize = GATE + offset_of!(GateTls, syscall_entry);
     pub(super) const HOST_SP: usize = offset_of!(TlsBlock, host_sp);
@@ -141,7 +140,7 @@ mod tls_offset {
 
 // Gates address `GateTls` at `gp + 0`, and the assembly uses 12-bit offsets.
 const _: () = assert!(
-    tls_offset::GUEST_GP == 0
+    tls_offset::GATE == 0
         && tls_offset::GUEST_FP + FpState::FCSR_OFFSET < 2048
         && tls_offset::HOST_FCSR < 2048
 );
@@ -440,8 +439,7 @@ syscall_callback_in_guest_cleared:
     sd   a0, 80(t0)
     ld   a0, {SPILL}(gp)
     sd   a0, 40(t0)
-    ld   a0, {GUEST_GP}(gp)
-    sd   a0, 24(t0)
+    sd   zero, 24(t0)
     // Provisional pc, the continuation; `syscall_entry_handler` replaces it
     // if the gate is intact.
     ld   a0, {GATE_CONTINUATION}(gp)
@@ -570,7 +568,6 @@ interrupt_callback:
     SYSCALL_ENTRY = const tls_offset::SYSCALL_ENTRY,
     IN_GUEST = const tls_offset::IN_GUEST,
     SPILL = const tls_offset::SPILL,
-    GUEST_GP = const tls_offset::GUEST_GP,
     GUEST_FP = const tls_offset::GUEST_FP,
     FCSR = const FpState::FCSR_OFFSET,
     HOST_FCSR = const tls_offset::HOST_FCSR,
@@ -660,7 +657,6 @@ pub(super) unsafe extern "C" fn switch_stack(
 pub(super) unsafe extern "C" fn switch_to_guest(ctx: &PtRegs) -> ! {
     // SAFETY: this thread's own TLS slots.
     let continuation = unsafe {
-        slot::<usize>(tls_offset::GUEST_GP).write(ctx.gp);
         slot::<usize>(tls_offset::SPILL).write(ctx.t0);
         let continuation = slot::<usize>(tls_offset::GATE_CONTINUATION).replace(0);
         (continuation != 0 && ctx.pc == slot::<usize>(tls_offset::GATE_NEXT_PC).read())
@@ -676,8 +672,9 @@ pub(super) unsafe extern "C" fn switch_to_guest(ctx: &PtRegs) -> ! {
     }
 }
 
-/// Resumes the guest at `continuation` with every register but `t0` from
-/// `ctx`, and the guest floating-point state from the TLS block.
+/// Resumes the guest at `continuation` with every register but `t0` and `gp`
+/// from `ctx`, physical `gp` pointing to the TLS block, and the guest
+/// floating-point state from the block.
 ///
 /// One of the ranges [`in_switch_to_guest`] tests: once `in_guest` is set, a
 /// signal here returns to the host with `ctx` and the block's floating-point
@@ -1007,9 +1004,8 @@ fn interrupted_host_code(context: &libc::ucontext_t) -> bool {
 }
 
 /// Copies the guest integer context from a Linux signal context interrupted
-/// in the guest, substituting the guest `gp` for the physical one and mapping
-/// a pc inside a gate, or at the runtime's syscall entry, to the context it
-/// stands for.
+/// in the guest, reporting `gp` as 0 and mapping a pc inside a gate, or at the
+/// runtime's syscall entry, to the context it stands for.
 pub(super) fn copy_signal_context(
     regs: &mut PtRegs,
     context: &libc::ucontext_t,
@@ -1022,11 +1018,9 @@ pub(super) fn copy_signal_context(
     if interruption == GateInterruption::Synchronous && at_syscall_entry {
         fatal_runtime_state();
     }
-    // SAFETY: this thread's own TLS slots.
-    let spill = unsafe {
-        gregs[3] = slot::<usize>(tls_offset::GUEST_GP).read();
-        slot::<usize>(tls_offset::SPILL).read()
-    };
+    gregs[3] = 0;
+    // SAFETY: this thread's own TLS slot.
+    let spill = unsafe { slot::<usize>(tls_offset::SPILL).read() };
     if at_syscall_entry {
         recovery::canonicalize_syscall_entry(&mut gregs, spill, read_guest);
     } else {
@@ -1197,7 +1191,8 @@ impl litebox::platform::ArchSpecificProvider for LinuxUserland {
         &self,
         _reg: &litebox::platform::ArchSpecificRegister,
     ) -> Result<usize, litebox::platform::ArchSpecificError> {
-        // `gp` and `tp` are ordinary guest registers in `PtRegs`.
+        // `tp` is an ordinary guest register in `PtRegs`, and guests may not
+        // use `gp`.
         Err(litebox::platform::ArchSpecificError::RegisterUnsupported)
     }
 
@@ -1319,12 +1314,10 @@ mod tests {
     use litebox::platform::{GuestVectorStateProvider as _, ThreadProvider as _};
     use litebox::shim::{ContinueOperation, EnterShim, Exception, ExceptionInfo};
     use litebox_common_linux::signal::{SigSet, Signal};
-    use litebox_trampoline::riscv64::gate::{self, GateKind, RD, RS1, RS2};
+    use litebox_trampoline::riscv64::gate;
 
     const PAGE: usize = 4096;
-    const GP: u32 = 3;
     const T0: u32 = 5;
-    const T1: u32 = 6;
     const A0: u32 = 10;
     const A1: u32 = 11;
     const A2: u32 = 12;
@@ -1333,9 +1326,6 @@ mod tests {
 
     const fn i_type(opcode: u32, funct3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
         (imm.cast_unsigned() & 0xfff) << 20 | rs1 << 15 | funct3 << 12 | rd << 7 | opcode
-    }
-    const fn addi(rd: u32, rs1: u32, imm: i32) -> u32 {
-        i_type(0x13, 0, rd, rs1, imm)
     }
     const fn lb(rd: u32, rs1: u32, imm: i32) -> u32 {
         i_type(0x03, 0, rd, rs1, imm)
@@ -1349,9 +1339,6 @@ mod tests {
     const fn sd(rs2: u32, rs1: u32, imm: i32) -> u32 {
         let imm = imm.cast_unsigned();
         (imm >> 5 & 0x7f) << 25 | rs2 << 20 | rs1 << 15 | 3 << 12 | (imm & 31) << 7 | 0x23
-    }
-    const fn add(rd: u32, rs1: u32, rs2: u32) -> u32 {
-        rs2 << 20 | rs1 << 15 | rd << 7 | 0x33
     }
     /// `jal x0` by `offset` bytes.
     const fn j(offset: i32) -> u32 {
@@ -1378,13 +1365,13 @@ mod tests {
     /// `unimp`: `csrrw x0, cycle, x0`.
     const UNIMP: u32 = 0xc000_1073;
 
-    /// Guest code under construction, with the sites the rewriter would
-    /// rewrite in it. A site's original instruction is irrelevant: emission
-    /// overwrites it with a jump to its gate.
+    /// Guest code under construction, with the offsets of the `ecall` sites
+    /// the rewriter would rewrite in it. A site's original instruction is
+    /// irrelevant: emission overwrites it with a jump to its gate.
     #[derive(Default)]
     struct Program {
         code: Vec<u8>,
-        sites: Vec<(usize, usize, GateKind)>,
+        sites: Vec<usize>,
     }
 
     impl Program {
@@ -1397,21 +1384,11 @@ mod tests {
             at
         }
 
-        /// Appends a `len`-byte site for a `kind` gate and returns its offset.
-        fn site(&mut self, len: usize, kind: GateKind) -> usize {
-            let at = self.code.len();
-            self.code.resize(at + len, 0);
-            self.sites.push((at, len, kind));
-            at
-        }
-
+        /// Appends an `ecall` site and returns its offset.
         fn ecall(&mut self) -> usize {
-            self.site(4, GateKind::Ecall)
-        }
-
-        /// A four-byte site for `word`, whose register operands are at `fields`.
-        fn gp(&mut self, word: u32, fields: &'static [u32]) -> usize {
-            self.site(4, GateKind::Gp { word, fields })
+            let at = self.insns(&[0]);
+            self.sites.push(at);
+            at
         }
     }
 
@@ -1471,15 +1448,9 @@ mod tests {
             };
             let gates_base = base + code.len();
             let mut gates = Vec::new();
-            for (at, len, kind) in program.sites {
-                gate::emit(
-                    &mut code[at..at + len],
-                    (base + at) as u64,
-                    kind,
-                    gates_base as u64,
-                    &mut gates,
-                )
-                .unwrap();
+            for at in program.sites {
+                let site = (&mut code[at..at + 4]).try_into().unwrap();
+                gate::emit(site, (base + at) as u64, gates_base as u64, &mut gates).unwrap();
             }
             code.extend_from_slice(&gates);
             assert!(gates_base + gates.len() <= gate_page + PAGE);
@@ -1528,15 +1499,16 @@ mod tests {
         }
     }
 
-    /// A context entering `guest` at `entry` with its stack, `gp` at its
-    /// data page, and a distinctive value in every other register, which is
-    /// also how an interrupt or exception right at `entry` presents it.
+    /// A context entering `guest` at `entry` with its stack, `gp` 0 as guest
+    /// contexts report it, and a distinctive value in every other register,
+    /// which is also how an interrupt or exception right at `entry` presents
+    /// it.
     fn initial_context(guest: &Guest, entry: usize) -> PtRegs {
         let words: [usize; 33] = core::array::from_fn(|i| 0x6d05_7000_0000_0000 | i << 4);
         let mut regs = PtRegs::read_from_bytes(words.as_bytes()).unwrap();
         regs.pc = guest.at(entry);
         regs.sp = guest.stack_top();
-        regs.gp = guest.data().addr();
+        regs.gp = 0;
         regs.orig_a0 = regs.a0;
         regs
     }
@@ -1594,9 +1566,10 @@ mod tests {
         fcsr.trunc()
     }
 
-    /// Syscalls enter the shim with the architectural guest context, and
-    /// resume through the gate when the pc is unchanged, and otherwise,
-    /// including after `rewind_syscall`, through `rt_sigreturn`.
+    /// Syscalls enter the shim with the architectural guest context, with `gp`
+    /// 0, and resume through the gate when the pc is unchanged, and otherwise,
+    /// including after `rewind_syscall`, through `rt_sigreturn`; both ignore
+    /// the context's `gp`.
     #[test]
     fn gate_syscalls_resume_through_the_gate_or_sigreturn() {
         const POISON: u64 = 0x6d05_7000_dead_0000;
@@ -1666,68 +1639,10 @@ mod tests {
             }
             via_gate = syscalls <= 2;
             expected = ctx.clone();
+            ctx.gp = 0x6770;
             ContinueOperation::Resume
         });
         assert_eq!(syscalls, 5);
-    }
-
-    /// Gates present the guest's own gp whatever physical gp holds, and
-    /// restore the scratch registers they borrow.
-    #[test]
-    fn gp_gates_virtualize_gp() {
-        const NEW_GP: usize = 0x6d05_7000_0000_0300;
-        let mut program = Program::default();
-        // `c.mv a1, gp`.
-        program.site(
-            2,
-            GateKind::Gp {
-                word: add(A1, 0, GP),
-                fields: &[RD, RS1, RS2],
-            },
-        );
-        program.gp(ld(A2, GP, 0), &[RD, RS1]);
-        program.gp(sd(A3, GP, 8), &[RS1, RS2]);
-        program.gp(addi(GP, GP, 16), &[RD, RS1]);
-        // Borrows t2, as t0 and t1 are operands.
-        program.gp(add(T0, GP, T1), &[RD, RS1, RS2]);
-        let auipc = program.site(4, GateKind::AuipcGp(0x1000));
-        program.ecall();
-        program.gp(addi(A4, GP, 0), &[RD, RS1]);
-        program.ecall();
-        let guest = Guest::load(program);
-        let start = initial_context(&guest, 0);
-        let data = guest.data();
-        // SAFETY: the guest's data page.
-        unsafe { data.write(0x0123_4567_89ab_cdef) };
-
-        let mut syscalls = 0;
-        run(|entry, ctx| {
-            match entry {
-                Entry::Init => {
-                    *ctx = start.clone();
-                    return ContinueOperation::Resume;
-                }
-                Entry::Syscall => syscalls += 1,
-                _ => panic!("unexpected entry"),
-            }
-            if syscalls > 1 {
-                assert_eq!((ctx.gp, ctx.a4), (NEW_GP, NEW_GP));
-                return ContinueOperation::Terminate;
-            }
-            let mut expected = start.clone();
-            expected.pc = ctx.pc;
-            expected.a0 = ctx.a0;
-            expected.a1 = start.gp;
-            expected.a2 = 0x0123_4567_89ab_cdef;
-            expected.t0 = start.gp + 16 + start.t1;
-            expected.gp = guest.at(auipc) + 0x1000;
-            assert_regs_eq(ctx, &expected);
-            // SAFETY: the guest's data page.
-            assert_eq!(unsafe { data.add(1).read() }, start.a3 as u64);
-            ctx.gp = NEW_GP;
-            ContinueOperation::Resume
-        });
-        assert_eq!(syscalls, 2);
     }
 
     /// The guest's floating-point registers and `fcsr` are in the TLS block
@@ -1791,10 +1706,10 @@ mod tests {
         assert_eq!(read_fcsr(), host_fcsr);
     }
 
-    /// Interrupts preempt a guest spinning through gates, which the shim
-    /// sees at an instruction boundary of the original loop.
+    /// Interrupts preempt a running guest, which the shim sees at an
+    /// instruction boundary of its loop.
     #[test]
-    fn interrupts_preempt_a_guest_in_gates() {
+    fn interrupts_preempt_a_running_guest() {
         const INTERRUPTS: usize = 20;
         /// Stops the interrupt sender however the guest thread ends.
         struct Stop<'a>(&'a AtomicBool);
@@ -1805,30 +1720,20 @@ mod tests {
         }
 
         let mut program = Program::default();
-        // `c.mv a1, gp`.
-        let top = program.site(
-            2,
-            GateKind::Gp {
-                word: add(A1, 0, GP),
-                fields: &[RD, RS1, RS2],
-            },
-        );
-        // Borrows t1, as t0 is an operand.
-        let store = program.gp(sd(T0, GP, 0), &[RS1, RS2]);
-        let jump = program.insns(&[j(-6)]);
+        let top = program.insns(&[sd(T0, A2, 0)]);
+        let jump = program.insns(&[j(-4)]);
         let exit = program.ecall();
-        assert_eq!(jump - top, 6);
         let guest = Guest::load(program);
-        let start = initial_context(&guest, top);
+        let mut start = initial_context(&guest, top);
+        start.a2 = guest.data().addr();
         let mut expected = start.clone();
-        expected.a1 = start.gp;
-        let loop_pcs = [top, store, jump].map(|offset| guest.at(offset));
+        let loop_pcs = [top, jump].map(|offset| guest.at(offset));
 
         let platform = LinuxUserland::new();
         let stop = AtomicBool::new(false);
         let handled = AtomicUsize::new(0);
         // SAFETY: the guest's data page, which outlives the scope below and
-        // which only the guest's `sd t0, 0(gp)` and these atomics access.
+        // which only the guest's `sd t0, 0(a2)` and these atomics access.
         let stored = unsafe { AtomicU64::from_ptr(guest.data()) };
         let mut interrupts = 0;
         std::thread::scope(|scope| {
@@ -1878,8 +1783,7 @@ mod tests {
     }
 
     /// Guest faults reach the shim as RV64 exceptions at the faulting
-    /// instruction, inside a gate at its site, and resume where the shim
-    /// moves the pc.
+    /// instruction, and resume where the shim moves the pc.
     #[test]
     fn guest_exceptions_reach_the_shim() {
         const UNMAPPED: usize = 0x1000;
@@ -1888,13 +1792,11 @@ mod tests {
         let store = program.insns(&[sd(A1, A2, 0)]);
         let breakpoint = program.insns(&[EBREAK]);
         let illegal = program.insns(&[UNIMP]);
-        let gate_load = program.gp(ld(A3, GP, 0), &[RD, RS1]);
         let fetch = program.insns(&[jalr(0, A4, 0)]);
         let exit = program.ecall();
         let guest = Guest::load(program);
         let mut start = initial_context(&guest, load);
         start.a2 = 8;
-        start.gp = 16;
         start.a4 = UNMAPPED;
 
         // Each fault's exception, pc and address, and where it resumes.
@@ -1902,13 +1804,7 @@ mod tests {
             (Exception::LOAD_PAGE_FAULT, guest.at(load), 0, store),
             (Exception::STORE_PAGE_FAULT, guest.at(store), 8, breakpoint),
             (Exception::BREAKPOINT, guest.at(breakpoint), 0, illegal),
-            (
-                Exception::ILLEGAL_INSTRUCTION,
-                guest.at(illegal),
-                0,
-                gate_load,
-            ),
-            (Exception::LOAD_PAGE_FAULT, guest.at(gate_load), 16, fetch),
+            (Exception::ILLEGAL_INSTRUCTION, guest.at(illegal), 0, fetch),
             (Exception::INSTRUCTION_PAGE_FAULT, UNMAPPED, UNMAPPED, exit),
         ];
         let mut taken = 0;
@@ -1944,68 +1840,6 @@ mod tests {
             ContinueOperation::Resume
         });
         assert_eq!(taken, faults.len());
-    }
-
-    /// Gates recover without reading execute-only guest code: a gate faults
-    /// and restarts at its site if that is readable, and otherwise at its
-    /// start, and a syscall returns past, and rewinds to, its `ecall` site.
-    #[test]
-    fn gates_recover_with_execute_only_sites() {
-        const LOADED: u64 = 0x6d05_7000_10ad_0000;
-        let mut program = Program::default();
-        let load = program.gp(ld(A3, GP, 0), &[RD, RS1]);
-        let ecall = program.ecall();
-        let guest = Guest::load_execute_only(program);
-        let gate = guest.at(8);
-        // `read_guest` needs the platform's fault handlers.
-        LinuxUserland::new();
-        let restart = if read_guest(guest.at(load), &mut [0; 4]) {
-            guest.at(load)
-        } else {
-            gate
-        };
-        let mut start = initial_context(&guest, load);
-        start.gp = 16;
-        // SAFETY: the data page, which no guest uses yet.
-        unsafe { guest.data().write(LOADED) };
-
-        let mut expected = start.clone();
-        let mut entries = 0;
-        run(|entry, ctx| {
-            entries += 1;
-            match (entries, entry) {
-                (1, Entry::Init) => {
-                    *ctx = start.clone();
-                    return ContinueOperation::Resume;
-                }
-                (2, Entry::Exception(info)) => {
-                    assert_eq!(
-                        (info.exception, info.fault_address),
-                        (Exception::LOAD_PAGE_FAULT, 16)
-                    );
-                    expected.pc = restart;
-                    assert_regs_eq(ctx, &expected);
-                    ctx.gp = guest.data().addr();
-                }
-                (3 | 4, Entry::Syscall) => {
-                    expected.pc = guest.at(ecall) + 4;
-                    expected.a3 = LOADED.trunc();
-                    expected.orig_a0 = expected.a0;
-                    expected.a0 = (-(libc::ENOSYS as isize)).cast_unsigned();
-                    assert_regs_eq(ctx, &expected);
-                    if entries == 4 {
-                        return ContinueOperation::Terminate;
-                    }
-                    rewind_syscall(ctx);
-                    assert_eq!(ctx.pc, guest.at(ecall));
-                    ctx.a7 = 0xa7;
-                }
-                (n, _) => panic!("unexpected entry {n}"),
-            }
-            expected = ctx.clone();
-            ContinueOperation::Resume
-        });
-        assert_eq!(entries, 4);
     }
 
     /// Unwinds a panic out of each shim entry and through `run_thread_arch`,
@@ -2072,30 +1906,23 @@ mod tests {
         }
     }
 
-    /// Signal recovery presents the guest gp from the TLS block and maps a pc
-    /// inside a gate to the context the gate stands for.
+    /// Signal recovery reports `gp` as 0 and maps a pc inside a gate, or at
+    /// the runtime's syscall entry, to the context the gate stands for,
+    /// whether or not the guest code is readable.
     #[test]
     fn copy_signal_context_canonicalizes_interrupted_gates() {
-        const GUEST_GP: usize = 0x6d05_7000_0000_0300;
         const SPILL: usize = 0x6d05_7000_0000_0500;
-        // Recovery reads the guest code fallibly, through the fault handler.
+        // Recovery reads guest memory fallibly, through the fault handler.
         LinuxUserland::new();
-        let mut program = Program::default();
-        let site = program.gp(ld(A2, GP, 0), &[RD, RS1]);
-        let ecall = program.ecall();
-        let guest = Guest::load(program);
-        // The gates: `sd t0, SPILL(gp)`; `ld t0, GUEST_GP(gp)`; `ld a2, 0(t0)`;
-        // `ld t0, SPILL(gp)`; `jal x0, next`, and `sd t0, SPILL(gp)`;
-        // `ld t0, SYSCALL_ENTRY(gp)`; `jalr t0, 0(t0)`; `ld t0, SPILL(gp)`;
-        // `jal x0, next`.
-        let gate = guest.at(8);
-        let ecall_reload = gate + 20 + 12;
-
-        // SAFETY: this thread's own TLS slots, which no guest uses.
-        unsafe {
-            slot::<usize>(tls_offset::GUEST_GP).write(GUEST_GP);
-            slot::<usize>(tls_offset::SPILL).write(SPILL);
-        }
+        // The `nop` keeps the gate apart from `next`.
+        let program = || {
+            let mut program = Program::default();
+            program.ecall();
+            program.insns(&[0x13]);
+            program
+        };
+        // SAFETY: this thread's own TLS slot, which no guest uses.
+        unsafe { slot::<usize>(tls_offset::SPILL).write(SPILL) };
         // SAFETY: an all-zero context is valid.
         let mut context: libc::ucontext_t = unsafe { core::mem::zeroed() };
         for (i, reg) in context.uc_mcontext.__gregs.iter_mut().enumerate() {
@@ -2103,26 +1930,36 @@ mod tests {
         }
         let t0 = context.uc_mcontext.__gregs[5];
         let entry = syscall_callback as *const () as usize;
-        for (pc, continuation, resume, spilled) in [
-            (guest.at(site), None, guest.at(site), false),
-            (gate + 8, None, guest.at(site), true),
-            (gate + 12, None, guest.at(site) + 4, true),
-            // Interrupted at the runtime's syscall entry, before the syscall.
-            (entry, Some(ecall_reload), guest.at(ecall), true),
-        ] {
-            context.uc_mcontext.__gregs[0] = pc as u64;
-            context.uc_mcontext.__gregs[5] = continuation.map_or(t0, |c| c as u64);
-            let mut regs = PtRegs::default();
-            copy_signal_context(&mut regs, &context, GateInterruption::Asynchronous);
-            let mut expected = PtRegs::default();
-            expected.as_mut_bytes()[..256].copy_from_slice(context.uc_mcontext.__gregs.as_bytes());
-            expected.pc = resume;
-            expected.gp = GUEST_GP;
-            if spilled {
-                expected.t0 = SPILL;
+        for guest in [Guest::load(program()), Guest::load_execute_only(program())] {
+            // The gate follows the site: `sd t0, SPILL(gp)`;
+            // `ld t0, SYSCALL_ENTRY(gp)`; `jalr t0, 0(t0)`; `ld t0, SPILL(gp)`;
+            // `jal x0, next`.
+            let (site, next, gate) = (guest.at(0), guest.at(4), guest.at(8));
+            for (pc, continuation, resume, spilled) in [
+                (site, None, site, false),
+                (gate, None, site, false),
+                (gate + 4, None, site, true),
+                (gate + 8, None, site, true),
+                (gate + 12, None, next, true),
+                (gate + 16, None, next, false),
+                // Interrupted at the runtime's syscall entry, before the syscall.
+                (entry, Some(gate + 12), site, true),
+            ] {
+                context.uc_mcontext.__gregs[0] = pc as u64;
+                context.uc_mcontext.__gregs[5] = continuation.map_or(t0, |c| c as u64);
+                let mut regs = PtRegs::default();
+                copy_signal_context(&mut regs, &context, GateInterruption::Asynchronous);
+                let mut expected = PtRegs::default();
+                expected.as_mut_bytes()[..256]
+                    .copy_from_slice(context.uc_mcontext.__gregs.as_bytes());
+                expected.pc = resume;
+                expected.gp = 0;
+                if spilled {
+                    expected.t0 = SPILL;
+                }
+                expected.orig_a0 = expected.a0;
+                assert_regs_eq(&regs, &expected);
             }
-            expected.orig_a0 = expected.a0;
-            assert_regs_eq(&regs, &expected);
         }
     }
 
