@@ -19,8 +19,6 @@ use crate::{ShimPlatform, Task, UserPtrMut};
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `futex`
     pub(crate) fn sys_futex(&self, arg: FutexArgs) -> Result<usize, Errno> {
-        // Like Linux, which reads the timeout before it checks the operation's flags, and takes
-        // FUTEX_CLOCK_REALTIME only with FUTEX_WAIT_BITSET and the PI operations LiteBox lacks.
         let timeout = arg.timeout().read::<Platform>()?;
         if arg.flags().contains(FutexFlags::CLOCK_REALTIME)
             && !matches!(arg, FutexArgs::WaitBitset { .. })
