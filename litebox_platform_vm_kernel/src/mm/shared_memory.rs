@@ -22,6 +22,7 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::ops::Range;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use litebox::utils::TruncateExt as _;
 use litebox_common_linux::{
     PAGE_SIZE,
@@ -50,7 +51,7 @@ const PAGE: u64 = PAGE_SIZE as u64;
 const ZEROS: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
 /// Bound the work done per lock hold, which disables preemption.
-const RELEASE_BATCH: usize = 64;
+pub(crate) const RELEASE_BATCH: usize = 64;
 const VISIT_BATCH: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,27 +91,41 @@ unsafe fn release_frames<M: MemoryProvider>(frames: impl IntoIterator<Item = Phy
     }
 }
 
+/// Releases up to `batches` batches of `pages`' frames, from page `resume`,
+/// which it advances: a batch's budget may end on empty slots short of the
+/// next frame. Whether none is left.
+///
 /// # Safety
 ///
 /// As for [`release_frames`].
-unsafe fn release_pages<M: MemoryProvider>(mut pages: Pages) {
-    let mut next = Some(0);
-    while let Some(start) = next {
+unsafe fn release_pages<M: MemoryProvider>(
+    pages: &mut Pages,
+    resume: &mut u64,
+    batches: &mut usize,
+) -> bool {
+    while *batches > 0 {
+        *batches -= 1;
         let mut batch = ArrayVec::<PhysFrame, RELEASE_BATCH>::new();
-        next = pages.take_from(start, &mut batch, VISIT_BATCH);
+        let next = pages.take_from(*resume, &mut batch, VISIT_BATCH);
         // Safety: forwarded.
         unsafe { release_frames::<M>(batch) };
         if in_kthread() {
             kthread::safe_point();
         }
+        match next {
+            Some(at) => *resume = at,
+            None => return true,
+        }
     }
+    false
 }
 
 /// A dropped memory's frames, released when this drops. Each memory allocates
 /// its own, so that queueing it allocates nothing.
 struct Detached {
     pages: Pages,
-    release: unsafe fn(Pages),
+    resume: u64,
+    release: unsafe fn(&mut Pages, &mut u64, &mut usize) -> bool,
     next: Option<Box<Detached>>,
 }
 
@@ -118,6 +133,7 @@ impl Detached {
     fn new<M: MemoryProvider>() -> Self {
         Self {
             pages: Pages::new(),
+            resume: 0,
             release: release_pages::<M>,
             next: None,
         }
@@ -126,8 +142,9 @@ impl Detached {
 
 impl Drop for Detached {
     fn drop(&mut self) {
+        let mut all = usize::MAX;
         // Safety: their memory is gone (or never had them).
-        unsafe { (self.release)(core::mem::take(&mut self.pages)) };
+        unsafe { (self.release)(&mut self.pages, &mut self.resume, &mut all) };
     }
 }
 
@@ -137,6 +154,8 @@ impl Drop for Detached {
 /// a reaper dropped with work left frees it then and there.
 pub struct Reaper {
     detached: KernelMutex<Option<Box<Detached>>>,
+    /// The memories left to it whose frames are not all freed yet.
+    outstanding: AtomicUsize,
     wake: Arc<WaitQueue>,
 }
 
@@ -145,15 +164,35 @@ impl Reaper {
     pub fn new(wake: Arc<WaitQueue>) -> Self {
         Self {
             detached: KernelMutex::new(None),
+            outstanding: AtomicUsize::new(0),
             wake,
         }
     }
 
-    /// On a kernel thread, holding no lock.
-    pub fn reap(&self) {
-        while let Some(detached) = self.pop() {
+    /// Whether every frame left to it is freed.
+    pub fn is_idle(&self) -> bool {
+        self.outstanding.load(Ordering::Acquire) == 0
+    }
+
+    /// Frees up to `batches` batches of frames; whether any is left. On a
+    /// kernel thread, holding no lock.
+    pub fn reap(&self, mut batches: usize) -> bool {
+        while let Some(mut detached) = self.pop() {
+            let Detached {
+                pages,
+                resume,
+                release,
+                ..
+            } = &mut *detached;
+            // Safety: their memory is gone.
+            if !unsafe { release(pages, resume, &mut batches) } {
+                self.push(detached);
+                return true;
+            }
             drop(detached);
+            self.outstanding.fetch_sub(1, Ordering::Release);
         }
+        false
     }
 
     fn pop(&self) -> Option<Box<Detached>> {
@@ -163,25 +202,23 @@ impl Reaper {
         Some(detached)
     }
 
-    fn defer(&self, mut detached: Box<Detached>) {
-        let mut head = self.detached.lock();
-        detached.next = head.take();
-        *head = Some(detached);
-        drop(head);
+    fn defer(&self, detached: Box<Detached>) {
+        self.outstanding.fetch_add(1, Ordering::Relaxed);
+        self.push(detached);
         self.wake.wake(1);
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending(&self) -> usize {
-        let head = self.detached.lock();
-        core::iter::successors(head.as_deref(), |d| d.next.as_deref()).count()
+    fn push(&self, mut detached: Box<Detached>) {
+        let mut head = self.detached.lock();
+        detached.next = head.take();
+        *head = Some(detached);
     }
 }
 
 impl Drop for Reaper {
     fn drop(&mut self) {
         // One at a time: dropping the list would recurse down it.
-        self.reap();
+        while self.reap(usize::MAX) {}
     }
 }
 
@@ -740,18 +777,18 @@ impl<M: MemoryProvider> Shmem<M> {
 
 impl<M: MemoryProvider> Drop for Shmem<M> {
     fn drop(&mut self) {
-        let frames = core::mem::take(&mut self.state.lock().frames);
-        match self.reaper.take() {
-            Some((reaper, mut detached)) => {
-                detached.pages = frames;
-                if preemptible() {
-                    drop(detached);
-                } else {
-                    reaper.defer(detached);
-                }
+        let mut frames = core::mem::take(&mut self.state.lock().frames);
+        if let Some((reaper, mut detached)) = self.reaper.take() {
+            detached.pages = frames;
+            if preemptible() {
+                drop(detached);
+            } else {
+                reaper.defer(detached);
             }
+        } else {
+            let (mut resume, mut all) = (0, usize::MAX);
             // Safety: the memory is gone.
-            None => unsafe { release_pages::<M>(frames) },
+            unsafe { release_pages::<M>(&mut frames, &mut resume, &mut all) };
         }
     }
 }

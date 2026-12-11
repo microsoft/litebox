@@ -1,6 +1,4 @@
 {
-  "shared_file_mapping.c": "MAP_SHARED of a file in the root fails with ENODEV",
-  "shared_memory_segment.c": "no System V shared memory: shmget fails with ENOSYS",
   "tcp_broker.c": "needs a host server; with one, shutdown(SHUT_WR) of a reset socket returns 0",
   "tcp_broker_states.c": "needs host servers; with them, poll of a reset socket lacks POLLHUP",
   "udp_broker.c": "needs a host server; with one, UDP payloads over 1472 bytes fail (no fragmentation)"

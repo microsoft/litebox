@@ -694,6 +694,13 @@ impl Drop for Inner {
             !litebox_platform_vm_kernel::kthread::in_kthread(),
             "a broker thread drops a process"
         );
+        // What they hold is released (or left to the reaper) before the
+        // address space goes, which the debug leak check waits for.
+        drop(core::mem::replace(
+            &mut self.mappings,
+            Mappings::new(self.platform),
+        ));
+        self.broker.release_objects();
         // Safety: the kernel holds no references into user memory, and the
         // process never runs again.
         unsafe { release_address_space(self.platform, self.address_space) };

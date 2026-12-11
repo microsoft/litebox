@@ -85,6 +85,22 @@ pub fn run(
         hooks.check();
         drop(process);
         check_released(scheduler, platform);
+        // The broker's source thread frees the frames of shared memory freed
+        // in kernel context, maybe on another CPU, which the scheduler's
+        // idleness misses.
+        let deadline = platform
+            .now()
+            .checked_add(Duration::from_secs(5))
+            .expect("the clock is far from overflowing");
+        let done = || broker.reaped() || platform.now() >= deadline;
+        while !done() {
+            scheduler.run_until(done);
+            cpu::relax();
+        }
+        assert!(
+            broker.reaped(),
+            "ended processes left shared memory to free"
+        );
     }
     status
 }

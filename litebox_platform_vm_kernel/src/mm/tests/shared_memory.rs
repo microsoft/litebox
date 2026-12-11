@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::mm::pgtable::SHMEM;
-use crate::mm::shared_memory::{MAX_SIZE, Reaper, SharedMemoryError, SharedMemoryFault, Shmem};
+use crate::mm::shared_memory::{
+    MAX_SIZE, RELEASE_BATCH, Reaper, SharedMemoryError, SharedMemoryFault, Shmem,
+};
 use std::sync::Arc;
 
 type Memory = Shmem<HostMemory>;
@@ -225,10 +227,22 @@ fn drops_outside_kernel_threads_leave_frames_to_the_reaper() {
     let before = live_frames();
     let reaper = Arc::new(Reaper::new(Arc::new(crate::kthread::WaitQueue::new())));
     let memory = Memory::new(Some(Arc::clone(&reaper)));
-    write_bytes(&memory, 0, &[1; 3 * PAGE_SIZE]);
+    write_bytes(&memory, 0, &std::vec![1; 1024 * PAGE_SIZE]);
+    // Sparse past the end of a batch's walk, so that batches may free none.
+    for i in 0..40 {
+        write_bytes(&memory, (2000 + i * 700) * P, &[1]);
+    }
     let held = live_frames();
     drop(memory);
-    assert_eq!((reaper.pending(), live_frames()), (1, held));
-    reaper.reap();
+    assert_eq!((reaper.is_idle(), live_frames()), (false, held));
+    assert!(reaper.reap(1));
+    assert!(held - live_frames() <= RELEASE_BATCH);
+    // Each call resumes where the last stopped.
+    let mut calls = 1;
+    while reaper.reap(1) {
+        calls += 1;
+        assert!(calls < 1000, "no progress");
+    }
+    assert!(reaper.is_idle());
     assert_eq!(live_frames(), before);
 }

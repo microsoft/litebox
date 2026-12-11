@@ -10,8 +10,8 @@ use litebox_common_vm_abi::{
     CallSet, CloneKind, CloneRequest, DeriveKeyReply, DeriveKeyRequest, ExitRequest,
     ExitThreadRequest, FutexRequest, InterruptThreadRequest, KernelCall, LogLevel, LogRequest,
     MAIN_THREAD, MapRequest, Message, NewThread, Placement, Populate, Prot, ProtSet,
-    ProtectRequest, ReadyRequest, Resource, ResourceUsage, ResourceUsageRequest, RestrictRequest,
-    SetTimerRequest, Sharing, Status, UnmapRequest, UsageTarget, UserRange,
+    ProtectRequest, ReadyRequest, ReleaseRequest, Resource, ResourceUsage, ResourceUsageRequest,
+    RestrictRequest, SetTimerRequest, Sharing, Status, UnmapRequest, UsageTarget, UserRange,
 };
 use zerocopy::{FromZeros as _, IntoBytes as _};
 
@@ -201,6 +201,35 @@ pub fn map(
     .map(|reply| usize::try_from(reply.addr).unwrap_or(usize::MAX))
 }
 
+/// Maps the shared memory delivered as `object` (see `litebox_common_vm_abi`,
+/// Objects) from byte `offset` over exactly `addr..addr + len`, where nothing
+/// is mapped.
+///
+/// # Errors
+///
+/// See [`call`].
+pub fn map_shared_memory(
+    addr: usize,
+    len: usize,
+    prot: Prot,
+    object: u64,
+    offset: u64,
+) -> Result<usize, Status> {
+    call(&MapRequest {
+        sharing: Sharing::Memory,
+        object,
+        offset,
+        ..MapRequest::new(
+            range(addr, len),
+            prot,
+            Placement::NoReplace,
+            Populate::Lazy,
+            Sharing::Private,
+        )
+    })
+    .map(|reply| usize::try_from(reply.addr).unwrap_or(usize::MAX))
+}
+
 /// # Errors
 ///
 /// See [`call`].
@@ -215,6 +244,16 @@ pub fn unmap(addr: usize, len: usize) -> Result<(), Status> {
 /// See [`call`].
 pub fn protect(addr: usize, len: usize, prot: Prot) -> Result<(), Status> {
     call(&ProtectRequest::new(range(addr, len), prot))
+}
+
+/// Releases the handle of a delivered object (see `litebox_common_vm_abi`,
+/// Objects).
+///
+/// # Errors
+///
+/// See [`call`].
+pub fn release(handle: u64) -> Result<(), Status> {
+    call(&ReleaseRequest { handle })
 }
 
 /// Irrevocable.

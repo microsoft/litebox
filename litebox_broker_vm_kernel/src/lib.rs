@@ -87,6 +87,7 @@ mod providers;
 mod readiness;
 mod serving;
 pub mod share;
+pub mod shared_memory;
 pub mod stdio;
 mod timers;
 
@@ -191,6 +192,9 @@ pub struct Config {
     pub events: &'static dyn Events,
 }
 
+/// Batches of frames the source thread frees between polls.
+const REAP_BATCHES: usize = 16;
+
 pub struct Broker(Arc<BrokerState>);
 
 struct BrokerState {
@@ -208,6 +212,12 @@ struct BrokerState {
     /// With [`Config::vsock`].
     vsock: Option<Arc<VsockTransportProvider<Instant>>>,
     runtime: Arc<Runtime>,
+    /// The shared memory of the processes' files and segments.
+    registry: Arc<shared_memory::MemoryRegistry>,
+    handles: objects::Handles,
+    /// Frees, on the source thread, the frames of shared memory freed in
+    /// kernel context.
+    reaper: Arc<litebox_platform_vm_kernel::mm::shared_memory::Reaper>,
 }
 
 pub(crate) struct Runtime {
@@ -268,7 +278,13 @@ impl Broker {
                 providers::seed(),
             ))
         });
+        let registry = Arc::new(shared_memory::MemoryRegistry::default());
+        let reaper = Arc::new(litebox_platform_vm_kernel::mm::shared_memory::Reaper::new(
+            deadline.source_queue(),
+        ));
         let (core, pid_namespace, fs) = providers::core(
+            Arc::clone(&registry),
+            Arc::clone(&reaper),
             config.root,
             config.pod_archive,
             config.shares,
@@ -303,6 +319,9 @@ impl Broker {
                 stopping: AtomicBool::new(false),
                 run_queue: spin::Once::new(),
             }),
+            registry,
+            handles: objects::Handles::default(),
+            reaper,
         }))
     }
 
@@ -329,25 +348,42 @@ impl Broker {
             Box::new(move || {
                 debug_assert!(kthread::in_kthread(), "kernel code reached broker code");
                 state.run_source();
+                let reaper = Arc::clone(&state.reaper);
+                // The last reference (see `Broker::stop_source`): what the
+                // state's files kept is freed here, or left to the reaper.
+                drop(state);
+                while reaper.reap(REAP_BATCHES) {}
             }),
         )
     }
 
-    pub fn stop_source(&self) {
-        self.0.runtime.stopping.store(true, Ordering::SeqCst);
-        self.0.runtime.deadline.wake_source();
-    }
-
-    pub fn threads(&self) -> usize {
-        self.0.runtime.threads.load(Ordering::SeqCst)
-    }
-
-    pub fn is_unshared(&self) -> bool {
-        Arc::strong_count(&self.0) == 1
+    /// Leaves the source thread the last reference to the state, which it
+    /// drops on a kernel thread before it ends.
+    pub fn stop_source(self) {
+        let runtime = Arc::clone(&self.0.runtime);
+        drop(self);
+        runtime.stopping.store(true, Ordering::SeqCst);
+        runtime.deadline.wake_source();
     }
 }
 
 impl BrokerHandle {
+    pub fn threads(&self) -> usize {
+        self.runtime.threads.load(Ordering::SeqCst)
+    }
+
+    pub fn is_dropped(&self) -> bool {
+        self.state.strong_count() == 0
+    }
+
+    /// Whether the frames of shared memory freed in kernel context are all
+    /// freed (see `litebox_platform_vm_kernel::mm::shared_memory::Reaper`).
+    pub fn reaped(&self) -> bool {
+        self.state
+            .upgrade()
+            .is_none_or(|state| state.reaper.is_idle())
+    }
+
     /// # Panics
     ///
     /// If `control_ring_pages` cannot hold [`CONTROL_RING_SIZE`], or once the
@@ -687,6 +723,10 @@ impl Association {
     /// Returns the object for the caller to drop, holding no lock.
     pub fn release_object(&self, handle: u64) -> Option<objects::Object> {
         self.ring.objects().release(handle)
+    }
+
+    pub fn release_objects(&self) {
+        drop(self.ring.objects().release_all());
     }
 
     pub fn take_handshake_reply(&self) -> Option<Result<WireFrame, Status>> {
@@ -1062,7 +1102,7 @@ impl BrokerState {
             adoption_response,
             served: false,
         };
-        dispatch_requests(association, lane, &readiness, &launcher);
+        dispatch_requests(association, lane, &readiness, &launcher, self);
         Some(process)
     }
 
@@ -1071,10 +1111,14 @@ impl BrokerState {
         while !runtime.stopping.load(Ordering::SeqCst) {
             let prepared = runtime.deadline.prepare_source();
             self.poll_sources(false);
+            // A bounded share, so that timers and I/O wait no longer.
+            let reaping = self.reaper.reap(REAP_BATCHES);
             if runtime.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            prepared.sleep(runtime.deadline.get());
+            if !reaping {
+                prepared.sleep(runtime.deadline.get());
+            }
         }
     }
 
@@ -1158,9 +1202,16 @@ fn dispatch_requests(
     lane: KernelCallLane<'_>,
     readiness: &Arc<KernelReadiness>,
     launcher: &Arc<KernelProcessLauncher>,
+    broker: &BrokerState,
 ) {
     serving::serve(readiness, || {
-        serve(&association, &readiness.failure_coordinator, launcher, lane);
+        serve(
+            &association,
+            &readiness.failure_coordinator,
+            launcher,
+            broker,
+            lane,
+        );
     });
     association.request_cancellation();
     association.association_ending();
@@ -1171,8 +1222,11 @@ fn serve(
     association: &BrokerHostAssociation<UserSharedMemory>,
     failure_coordinator: &HostAssociationFailureCoordinator,
     launcher: &Arc<KernelProcessLauncher>,
+    broker: &BrokerState,
     mut lane: KernelCallLane<'_>,
 ) {
+    let ring = lane.words.clone();
+    let deliver = |object| ring.objects().deliver(&broker.handles, object);
     while !failure_coordinator.failed() {
         let request = match lane.recv_request() {
             Ok(HostReceive::Message(request)) => request,
@@ -1185,7 +1239,9 @@ fn serve(
         match association.execute_request_with(
             request,
             |process, operation, shared_buffers| {
-                handle_process_operation(launcher, process, operation, shared_buffers)
+                shared_memory::handle(&broker.registry, &deliver, process, operation).or_else(
+                    || handle_process_operation(launcher, process, operation, shared_buffers),
+                )
             },
             |response| lane.send_response(response),
         ) {
