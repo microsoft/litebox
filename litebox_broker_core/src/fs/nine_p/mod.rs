@@ -20,9 +20,8 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerAndMode, OwnerChange,
-    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
-    SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerAndMode, PermissionCheck,
+    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -916,7 +915,9 @@ where
     fn try_chown_handle(
         &self,
         _h: HandleRef<'_>,
-        _change: OwnerChange,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         // Fails closed rather than walking by name, which could reach a different object; this
@@ -928,10 +929,11 @@ where
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        let OwnerChange { user, group, .. } = change;
         let fid = match h {
             ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
             ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,

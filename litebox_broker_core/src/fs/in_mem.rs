@@ -14,8 +14,8 @@ use litebox_platform::sync;
 
 use super::backend::Caller;
 use super::backend::{
-    LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir, ResolvedFile, ResolvedTarget,
+    LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -1000,14 +1000,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     fn try_chown_handle(
         &self,
         h: super::backend::HandleRef<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_owner(change, checked)?;
+        .set_owner(user, group, clear_mode, checked)?;
         Ok(true)
     }
 
@@ -1015,14 +1017,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_owner(change, checked)
+        .set_owner(user, group, clear_mode, checked)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1139,7 +1143,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
 
     fn set_owner(
         &self,
-        change: OwnerChange,
+        user: Option<u32>,
+        group: Option<u32>,
+        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let mut perms = match self {
@@ -1149,11 +1155,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         if !perms.matches(checked) {
             return Err(ChownError::Stale);
         }
-        perms.mode.remove(change.clear_mode);
-        if let Some(user) = change.user {
+        perms.mode.remove(clear_mode);
+        if let Some(user) = user {
             perms.userinfo.user = user;
         }
-        if let Some(group) = change.group {
+        if let Some(group) = group {
             perms.userinfo.group = group;
         }
         Ok(())
@@ -1271,7 +1277,7 @@ mod tests {
 
     #[test]
     fn stale_permission_changes_are_refused() {
-        use crate::fs::backend::{OwnerAndMode, OwnerChange};
+        use crate::fs::backend::OwnerAndMode;
 
         let backend = InMem::<TestPlatform>::new_initialized(
             [(
@@ -1302,18 +1308,13 @@ mod tests {
                 ..current
             },
         ];
-        let owner_change = OwnerChange {
-            user: Some(1001),
-            group: None,
-            clear_mode: Mode::empty(),
-        };
         for checked in stale {
             assert!(matches!(
                 file.set_mode(Mode::empty(), Some(checked)),
                 Err(ChmodError::Stale)
             ));
             assert!(matches!(
-                file.set_owner(owner_change, Some(checked)),
+                file.set_owner(Some(1001), None, Mode::empty(), Some(checked)),
                 Err(ChownError::Stale)
             ));
         }
@@ -1325,7 +1326,8 @@ mod tests {
             Node::Dir(_) => unreachable!(),
         };
         assert_eq!(perms(&file), (ALL, OWNER));
-        file.set_owner(owner_change, Some(current)).unwrap();
+        file.set_owner(Some(1001), None, Mode::empty(), Some(current))
+            .unwrap();
         assert_eq!(perms(&file).1.user, 1001);
     }
 

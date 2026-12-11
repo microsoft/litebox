@@ -16,8 +16,8 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, FileTerminal,
-    HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -790,7 +790,9 @@ impl Backend for Devices {
     fn chown(
         &self,
         _h: ResolvedTarget<'_>,
-        _change: OwnerChange,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
@@ -799,7 +801,9 @@ impl Backend for Devices {
     fn try_chown_handle(
         &self,
         _h: HandleRef<'_>,
-        _change: OwnerChange,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
