@@ -7,19 +7,6 @@
 
 static uid_t uid;
 
-static int check_explicit_group(void) {
-    if (getenv("LITEBOX_FCHOWN_SKIP_EXPLICIT_GID") != NULL) {
-        static int reported;
-        if (!reported) {
-            fprintf(stderr, "skipping explicit host gid checks: actual fixture gid does not "
-                            "fit a guest gid\n");
-            reported = 1;
-        }
-        return 0;
-    }
-    return 1;
-}
-
 static struct stat lstat_of(const char *path) {
     struct stat status;
     TEST_ASSERT(lstat(path, &status) == 0, "lstat");
@@ -38,11 +25,8 @@ static void check_fd(int fd) {
     TEST_ASSERT(fstat(fd, &status) == 0, "fstat");
     TEST_ASSERT(fchown(fd, uid, -1) == 0, "fchown to own uid");
     TEST_ASSERT(fchown(fd, -1, -1) == 0, "fchown leaving ids unchanged");
-    gid_t group = check_explicit_group() ? status.st_gid : (gid_t)-1;
-    if (group != (gid_t)-1) {
-        TEST_ASSERT(fchown(fd, -1, group) == 0, "fchown to the current group");
-    }
-    TEST_ASSERT(fchownat(fd, "", uid, group, AT_EMPTY_PATH) == 0,
+    TEST_ASSERT(fchown(fd, -1, status.st_gid) == 0, "fchown to the current group");
+    TEST_ASSERT(fchownat(fd, "", uid, status.st_gid, AT_EMPTY_PATH) == 0,
                 "fchownat AT_EMPTY_PATH");
     check_owned(fd, status.st_gid);
 }
@@ -135,10 +119,7 @@ static void check_directories(void) {
 // Changes `link` itself, which need not resolve.
 static void check_link_itself(const char *link) {
     TEST_ASSERT(lchown(link, uid, -1) == 0, "lchown");
-    gid_t group = lstat_of(link).st_gid;
-    if (check_explicit_group()) {
-        TEST_ASSERT(lchown(link, -1, group) == 0, "lchown to the current group");
-    }
+    TEST_ASSERT(lchown(link, -1, lstat_of(link).st_gid) == 0, "lchown to the current group");
     TEST_ASSERT(fchownat(AT_FDCWD, link, uid, -1, AT_SYMLINK_NOFOLLOW) == 0,
                 "fchownat AT_SYMLINK_NOFOLLOW");
     TEST_ASSERT(S_ISLNK(lstat_of(link).st_mode) && lstat_of(link).st_uid == uid, "link owner");

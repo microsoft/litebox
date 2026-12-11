@@ -138,23 +138,18 @@ fn test_utimensat_through_broker_mount() {
 #[cfg(target_os = "linux")]
 #[test]
 fn fsync_through_host_mount() {
-    run_test_through_broker_mount(
-        "./tests/fsync.c",
-        "fsync_host_mount",
-        "fsync: OK",
-        |_, _| {},
-    );
+    run_test_through_broker_mount("./tests/fsync.c", "fsync_host_mount", "fsync: OK", |_| {});
 }
 
 /// Runs a test with its working directory on a host mount, so held directories and the cwd follow
 /// renames and removals of host directories. The host mount is the test's first argument, and
-/// `configure` sets up anything else the test needs, such as further arguments and host fixtures.
+/// `configure` sets up anything else the test needs, such as further arguments.
 #[cfg(target_os = "linux")]
 fn run_test_through_broker_mount(
     source: &str,
     name: &str,
     expected: &str,
-    configure: impl FnOnce(&mut Runner, &Path),
+    configure: impl FnOnce(&mut Runner),
 ) {
     let target = common::compile(source, name, true, false);
     // A fresh directory per run, so entries a failed run leaves behind (possibly without search
@@ -167,7 +162,7 @@ fn run_test_through_broker_mount(
         .guest_uid(host_uid)
         .mount(host.path(), "/work")
         .arg("/work");
-    configure(&mut runner, host.path());
+    configure(&mut runner);
     let output = runner.output();
     assert!(String::from_utf8_lossy(&output).contains(expected));
     assert!(
@@ -184,7 +179,7 @@ fn test_dirfd_rename_through_broker_mount() {
         "./tests/dirfd_rename.c",
         "dirfd_rename_broker_mount",
         "All directory fd rename tests passed.",
-        |runner, _| {
+        |runner| {
             runner.arg("no-symlinks");
         },
     );
@@ -198,7 +193,7 @@ fn test_cwd_rename_through_broker_mount() {
         "./tests/cwd_rename.c",
         "cwd_rename_broker_mount",
         "All cwd rename tests passed.",
-        |runner, _| {
+        |runner| {
             runner.arg("no-symlinks");
         },
     );
@@ -216,7 +211,7 @@ fn test_fchmod_through_broker_mounts() {
         "./tests/fchmod.c",
         "fchmod_broker_mount",
         "fchmod: OK",
-        |runner, _| {
+        |runner| {
             runner
                 .arg("/read-only/file")
                 .broker_arg("--mount-ro")
@@ -246,17 +241,7 @@ fn test_fchown_through_broker_mount() {
         "./tests/fchown.c",
         "fchown_broker_mount",
         "fchown: OK",
-        |runner, host| {
-            use std::os::unix::fs::MetadataExt as _;
-
-            let probe = host.join("ownership-probe");
-            std::fs::write(&probe, b"").unwrap();
-            let file_gid = std::fs::metadata(&probe).unwrap().gid();
-            std::fs::remove_file(probe).unwrap();
-            // Guest stat projects unrepresentable host IDs to the overflow ID.
-            if u16::try_from(file_gid).is_err() {
-                runner.env("LITEBOX_FCHOWN_SKIP_EXPLICIT_GID=1");
-            }
+        |runner| {
             // LocalFs does not support guest-created symlinks.
             runner.arg("no-symlinks");
         },
