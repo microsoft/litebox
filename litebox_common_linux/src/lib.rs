@@ -4846,7 +4846,8 @@ pub struct PtRegs {
     pub pc: usize,
     pub ra: usize,
     pub sp: usize,
-    /// Guest-visible `gp`, not physical `gp`, which points to runner TLS.
+    /// Reported as 0 and ignored on resume: physical `gp` points to runner
+    /// TLS, and guests may not use `gp`.
     pub gp: usize,
     /// Guest TLS pointer.
     pub tp: usize,
