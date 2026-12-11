@@ -27,9 +27,12 @@
 //! `_with_options` variants) rewrites code for the host and exists only on
 //! x86-64 and AArch64 hosts. On any host the rewriter can rewrite RV64GC Linux
 //! guests ahead of time, in static ET_EXEC files with ELF mapping symbols. It
-//! redirects ECALL and virtualizes gp using
-//! [`litebox_trampoline::riscv64::GateTls`]. The RV64 Linux userland platform
-//! and runner run such guests.
+//! redirects ECALL through gates that use
+//! [`litebox_trampoline::riscv64::GateTls`]. LiteBox reserves gp, so such
+//! guests must be linked without gp relaxation (`--no-relax-gp`); the
+//! rewriter replaces computations into gp, such as `_start`'s
+//! `lla gp, __global_pointer$`, with NOPs and refuses any other use of gp.
+//! The RV64 Linux userland platform and runner run such guests.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
@@ -375,7 +378,8 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 /// When there is nothing to patch in the identified code ranges, the rewriter appends only a 32-byte
 /// header carrying a `trampoline_size = 0` *sentinel* (no trampoline body), so a
 /// loader can distinguish "processed, nothing to patch" from "never processed";
-/// no instructions are rewritten in that case.
+/// no instructions are rewritten in that case, except that on RV64 computations
+/// into gp still become NOPs.
 ///
 /// For patch-site discovery, AArch64 also rewrites guest thread-pointer accesses
 /// (`MSR TPIDR_EL0` writes and `MRS TPIDR_EL0` reads) and, when requested,
@@ -491,7 +495,7 @@ fn hook_syscalls_in_elf_inner(
             }
             let code = riscv64::code(&file)?;
             let base = find_addr_for_trampoline_code(&file, options.target_host())?.addr();
-            return riscv64::rewrite_elf(input_binary, buf, &code, base);
+            return riscv64::rewrite_elf(buf, &code, base);
         }
 
         let arch = match file {

@@ -3,51 +3,35 @@
 
 //! RV64 Linux gate ABI shared by the rewriter and platform runtimes.
 //!
-//! During guest execution physical `gp` points to a runtime-owned per-thread
-//! block that starts with [`GateTls`]; physical `tp` belongs to the guest.
-//! Every guest instruction that would observe or change `gp`, and every
-//! `ecall`, is replaced by a `jal x0` (or `c.j`) to a gate that [`gate::emit`]
-//! appends to the trampoline. A gate borrows one temporary register `r`, which
-//! it saves in [`GateTls::spill`] first and reloads last. `r` is `t0` for
-//! `ecall` and `auipc gp` gates; otherwise it is the first of `t0`–`t2` that is
-//! not an operand of the instruction. `SPILL`, `ENTRY` and `GUEST_GP` are the
-//! offsets of the [`GateTls`] fields.
+//! `gp` belongs to the runtime: during guest execution physical `gp` points to
+//! a runtime-owned per-thread block that starts with [`GateTls`], while
+//! physical `tp` belongs to the guest. Guests may use `gp` only to set it up,
+//! so they must be linked without gp relaxation (GNU ld `--no-relax-gp`; LLD
+//! relaxes gp only with `--relax-gp`). The rewriter replaces guest
+//! computations into `gp`, such as those of `_start`'s
+//! `lla gp, __global_pointer$`, with NOPs of the same size, and refuses any
+//! other use of `gp`.
+//!
+//! It replaces every `ecall` with a `jal x0` to a gate that [`gate::emit`]
+//! appends to the trampoline. A gate borrows `t0`, which it saves in
+//! [`GateTls::spill`] first and reloads last. `SPILL` and `ENTRY` are the
+//! offsets of the [`GateTls`] fields:
 //!
 //! ```text
-//! sd   r, SPILL(gp)
-//! ...                  body: the form-specific instructions below
-//! ld   r, SPILL(gp)
-//! jal  x0, next        next = site + site length
+//! sd   t0, SPILL(gp)
+//! ld   t0, ENTRY(gp)
+//! jalr t0, 0(t0)
+//! ld   t0, SPILL(gp)
+//! jal  x0, next        next = site + 4
 //! ```
 //!
-//! The body depends on the replaced instruction:
-//!
-//! - `ecall`: `ld t0, ENTRY(gp)`; `jalr t0, 0(t0)`.
-//! - `auipc gp, imm`: `auipc t0, hi`; `addi t0, t0, lo`; `sd t0, GUEST_GP(gp)`.
-//! - Any other instruction with a gp operand: the instruction with `r` for gp,
-//!   preceded by `ld r, GUEST_GP(gp)` if it reads gp and followed by
-//!   `sd r, GUEST_GP(gp)` if it writes gp.
-//!
-//! A compressed site whose gate is out of `c.j` range is widened by
-//! [`gate::emit_widened`]: the site and a compressed instruction next to it
-//! are replaced together by one `jal x0` to the trampoline. The trampoline
-//! runs that neighbor, padded to 4 bytes with `c.nop`, before or after the
-//! gate, then jumps back to the instruction after the pair:
-//!
-//! ```text
-//! neighbor before the site:       neighbor after the site:
-//! neighbor; c.nop                 gate, with next = the neighbor below
-//! gate, with next = pair + 4      neighbor; c.nop
-//!                                 jal  x0, pair + 4
-//! ```
-//!
-//! `ecall` gates enter the runtime with `t0` holding the continuation, the
+//! The `jalr` enters the runtime with `t0` holding the continuation, the
 //! address of the reload. A runtime either returns there, with `t0` equal to
 //! the continuation and the guest `t0` in [`GateTls::spill`], or resumes the
 //! guest from a full register context.
 //!
-//! [`recovery`] maps a context interrupted inside a gate, or while an `ecall`
-//! gate enters the runtime, back to an architectural guest context, without
+//! [`recovery`] maps a context interrupted inside a gate, or while a gate
+//! enters the runtime, back to an architectural guest context, without
 //! allocating, using caller-supplied fallible reads.
 
 pub mod gate;
@@ -57,9 +41,7 @@ pub mod recovery;
 #[derive(Default)]
 #[repr(C)]
 pub struct GateTls {
-    /// Architectural x3 presented to the guest, including in its signal context.
-    pub guest_gp: u64,
-    /// Original value of a temporary register while a gate is active.
+    /// Original value of `t0` while a gate is active.
     /// A runtime must finish or canonicalize a gate before reentering guest code.
     pub spill: u64,
     /// Assembly entry address, not a C function. On entry t0 is the return

@@ -16,10 +16,9 @@ _start:
     jalr ra, t1
     li t1, 0x5678
     bne a0, t1, fail
+    # The guest's writes to gp were removed.
     la t1, block
     bne gp, t1, fail
-    ld t1, GUEST_GP(gp)
-    bne t1, a3, fail
     la t1, output
     # The guest's FP copy of the word below, plus 0x20 from its AMO and 1
     # from its LR/SC loop.

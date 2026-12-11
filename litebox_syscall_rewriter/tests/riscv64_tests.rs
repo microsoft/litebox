@@ -34,7 +34,7 @@ fn big_endian_riscv_rejects_only_rv64_executables() {
 
 #[test]
 #[ignore = "requires GNU RISC-V binutils and qemu-riscv64; run in RV64 CI"]
-fn executes_rewritten_gp_tls_and_ecall() {
+fn executes_a_rewritten_guest_without_its_gp_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let asm = "riscv64-linux-gnu-as";
@@ -45,20 +45,25 @@ fn executes_rewritten_gp_tls_and_ecall() {
     run(
         dir,
         link,
-        &["-Ttext=0x20000000", "guest.o", "-o", "guest.elf"],
+        &[
+            "-Ttext=0x20000000",
+            "--no-relax-gp",
+            "guest.o",
+            "-o",
+            "guest.elf",
+        ],
     );
     let original = fs::read(dir.join("guest.elf")).unwrap();
     let hooked = hook_syscalls_in_elf(&original, None).unwrap();
     assert_eq!(hook_syscalls_in_elf(&hooked, None).unwrap(), hooked);
-    // An absolute symbol at the first site, with bit 0 set as a `jalr` target
-    // may have, makes the site a jump target, so it cannot absorb the
-    // instruction before it. The instruction after it is another gp site, so
-    // rewriting fails.
+    // An absolute symbol inside the first, four-byte instruction, with bit 0
+    // set as a `jalr` target may have, is a jump into the instruction.
     run(
         dir,
         link,
         &[
             "-Ttext=0x20000000",
+            "--no-relax-gp",
             "--defsym=inside=0x20000003",
             "guest.o",
             "-o",
@@ -67,7 +72,8 @@ fn executes_rewritten_gp_tls_and_ecall() {
     );
     assert!(matches!(
         hook_syscalls_in_elf(&fs::read(dir.join("inside.elf")).unwrap(), None),
-        Err(Error::UnsupportedExecutable(reason)) if reason.contains("RV64 at 0x20000002")
+        Err(Error::UnsupportedExecutable(reason))
+            if reason == "RV64 at 0x20000000: jump target inside an instruction"
     ));
     let footer_start = hooked.len() - TRAMPOLINE_HEADER_SIZE;
     let footer = decode_trampoline_header(&hooked[footer_start..])
@@ -90,8 +96,6 @@ fn executes_rewritten_gp_tls_and_ecall() {
             "-march=rv64gc",
             "--defsym",
             &format!("ENTRY={}", offset_of!(GateTls, syscall_entry)),
-            "--defsym",
-            &format!("GUEST_GP={}", offset_of!(GateTls, guest_gp)),
             "--defsym",
             &format!("BLOCK_SIZE={}", size_of::<GateTls>()),
             "harness.s",
@@ -154,16 +158,19 @@ fn rewrites_a_static_glibc_program() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("glibc.c"), include_bytes!("riscv64/glibc.c")).unwrap();
-    run(
-        dir,
-        "riscv64-linux-gnu-gcc",
-        &[
-            "-static", "-O2", "-pthread", "glibc.c", "-o", "glibc", "-lm",
-        ],
-    );
-    let hooked = hook_syscalls_in_elf(&fs::read(dir.join("glibc")).unwrap(), None).unwrap();
+    let gcc = |output, flags: &[&str]| {
+        let args = ["-static", "-O2", "-pthread", "glibc.c", "-o", output, "-lm"];
+        run(dir, "riscv64-linux-gnu-gcc", &[&args[..], flags].concat());
+        fs::read(dir.join(output)).unwrap()
+    };
+    let hooked = hook_syscalls_in_elf(&gcc("glibc", &["-Wl,--no-relax-gp"]), None).unwrap();
     let footer = decode_trampoline_header(&hooked[hooked.len() - TRAMPOLINE_HEADER_SIZE..])
         .unwrap()
         .unwrap();
     assert_ne!(footer.trampoline_size.get(), 0);
+    // With gp relaxation, global accesses use gp.
+    assert!(matches!(
+        hook_syscalls_in_elf(&gcc("relaxed", &["-Wl,--relax-gp"]), None),
+        Err(Error::UnsupportedExecutable(reason)) if reason.contains("--no-relax-gp")
+    ));
 }
