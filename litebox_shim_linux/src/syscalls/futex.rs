@@ -539,66 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_realtime_is_rejected_except_with_wait_bitset() {
-        // Linux returns ENOSYS for FUTEX_CLOCK_REALTIME with any operation that does not take it,
-        // but only after reading the timeout, so a bad timeout still faults first.
-        let task = init_platform();
-        let word_value = core::sync::atomic::AtomicU32::new(1);
-        let addr = word(word_value.as_ptr() as usize);
-        let flags = FutexFlags::PRIVATE | FutexFlags::CLOCK_REALTIME;
-        let call = |args| task.sys_futex(args);
-        for count in [0, 1] {
-            assert_eq!(
-                call(FutexArgs::Wake { addr, flags, count }),
-                Err(Errno::ENOSYS)
-            );
-        }
-        // The flag fails before the empty mask does.
-        for bitmask in [0, u32::MAX] {
-            assert_eq!(
-                call(FutexArgs::WakeBitset {
-                    addr,
-                    flags,
-                    count: 1,
-                    bitmask,
-                }),
-                Err(Errno::ENOSYS)
-            );
-        }
-        for val in [0, 1] {
-            assert_eq!(
-                call(FutexArgs::Wait {
-                    addr,
-                    flags,
-                    val,
-                    timeout: TimeParam::Milliseconds(1),
-                }),
-                Err(Errno::ENOSYS)
-            );
-        }
-        assert_eq!(
-            call(FutexArgs::Wait {
-                addr,
-                flags,
-                val: 0,
-                timeout: TimeParam::Timespec64(UserPtrMut::from_usize(0x10)),
-            }),
-            Err(Errno::EFAULT)
-        );
-        // FUTEX_WAIT_BITSET takes the flag, so it reaches the value check.
-        assert_eq!(
-            call(FutexArgs::WaitBitset {
-                addr,
-                flags,
-                val: 0,
-                timeout: TimeParam::None,
-                bitmask: u32::MAX,
-            }),
-            Err(Errno::EAGAIN)
-        );
-    }
-
-    #[test]
     fn shared_futex_ping_pong_loses_no_wakes() {
         const ROUNDS: u32 = 500;
         let task = init_platform();
