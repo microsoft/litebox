@@ -9,6 +9,7 @@ mod guardian;
 mod mount;
 mod vm;
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, Read as _};
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use litebox_broker_core::socket::SocketAddressing;
+use litebox_guest_service_protocol::VOLUMES;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 use self::guardian::{GUARDIAN_MODE, LIFELINE_FD, VM_GUARDIAN_MODE};
@@ -281,25 +283,51 @@ pub fn open_images(state: &StateDir, images: &Path) -> io::Result<Images> {
     Ok(Images { directory, group })
 }
 
-/// A pod's volumes (see [`StateDir::volumes`]): each application container's directory binds,
-/// staged as mounts there through the directory as opened when made, never by its path, which a
-/// broker that owns the state directory could redirect.
+/// A pod's volumes (see [`StateDir::volumes`]): links at `<id>/<index>` to the application
+/// containers' directory binds, whose sources are mounted once each, as the host has them, in
+/// `staged`: through `virtiofsd`, each mount's files have node IDs of their own, which key the
+/// guest's `flock`s. The broker serves `staged` both writable and read-only, and the links, which
+/// only the guest resolves, to the view each bind needs. All is made through the directories as
+/// opened, never by their paths, which a broker that owns the state directory could redirect.
 pub struct Volumes {
     path: PathBuf,
     directory: OwnedFd,
+    staged: OwnedFd,
+    /// The containers that bind each staged mount, by its name.
+    bound: Mutex<HashMap<String, HashSet<String>>>,
 }
 
+const STAGED: &str = "staged";
+/// Beside `VOLUMES`, the guest's views of [`STAGED`].
+const WRITABLE: &str = "volumes-rw";
+const READ_ONLY: &str = "volumes-ro";
+
 impl Volumes {
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn binds(&self) -> Vec<Bind> {
+        let view = |name: &str, read_only| Bind {
+            source: self.path.with_file_name(STAGED),
+            destination: Path::new(VOLUMES)
+                .with_file_name(name)
+                .display()
+                .to_string(),
+            read_only,
+        };
+        vec![
+            Bind {
+                source: self.path.clone(),
+                destination: VOLUMES.to_owned(),
+                read_only: true,
+            },
+            view(WRITABLE, false),
+            view(READ_ONLY, true),
+        ]
     }
 
-    /// Stages `binds`' sources, read-only, at `<id>/<index>` (see
-    /// `litebox_guest_service_protocol::container_volume`), parents first. Mounts made before a
-    /// failure stay until [`Self::remove`].
+    /// Stages `binds`' sources and links them at `<id>/<index>`, read-only unless writable (see
+    /// `litebox_guest_service_protocol::container_volume`), parents first. What is staged before
+    /// a failure stays until [`Self::remove`].
     pub fn stage(&self, id: &str, binds: &[&Bind]) -> Result<()> {
         use rustix::fs::Mode;
-        use rustix::mount::MoveMountFlags;
         let mode = Mode::from_raw_mode(0o755);
         let failed = |what: &str, error: rustix::io::Errno| {
             internal(format!(
@@ -310,24 +338,26 @@ impl Volumes {
         let container =
             open_directory(&self.directory, id).map_err(|error| failed("stage", error))?;
         rustix::fs::fchmod(&container, mode).map_err(|error| failed("stage", error))?;
+        let mut staged = Vec::with_capacity(binds.len());
         for (index, bind) in binds.iter().enumerate() {
-            let name = index.to_string();
-            let staged = rustix::fs::mkdirat(&container, &name, mode)
-                .and_then(|()| clone_mounts(&bind.source, true))
-                .and_then(|tree| {
-                    rustix::mount::move_mount(
-                        tree,
-                        c"",
-                        &container,
-                        name.as_str(),
-                        MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-                    )
-                });
-            staged.map_err(|error| failed("stage", error))?;
+            let view = if bind.read_only { READ_ONLY } else { WRITABLE };
+            let linked = self.share(id, &bind.source).and_then(|name| {
+                let link = format!("../../{view}/{name}");
+                rustix::fs::symlinkat(link, &container, index.to_string().as_str())?;
+                Ok(name)
+            });
+            staged.push(linked.map_err(|error| failed("stage", error))?);
         }
-        // As the guest finds them, without the sources' unbindable mounts: a mount point in an
-        // enclosing bind, read-only, is not made (nor is it by runc).
-        let at = |index: usize| format!("/proc/self/fd/{}/{index}", container.as_raw_fd());
+        // As the guest finds them, without the sources' unbindable mounts. A mount point missing
+        // from an enclosing bind is not made: in a read-only one, runc cannot either, and in a
+        // writable one, which other containers may change meanwhile, it could follow a symlink.
+        let at = |index: usize| {
+            format!(
+                "/proc/self/fd/{}/{}",
+                self.staged.as_raw_fd(),
+                staged[index]
+            )
+        };
         for bind in binds {
             let enclosing = (binds.iter().enumerate())
                 .filter(|(_, other)| {
@@ -351,7 +381,36 @@ impl Volumes {
         Ok(())
     }
 
-    /// Unmounts and removes what [`Self::stage`] staged for `id`, if anything.
+    /// Stages `source` unless already staged, adds `id` to the containers that bind it, and
+    /// returns its name in [`STAGED`].
+    fn share(&self, id: &str, source: &Path) -> rustix::io::Result<String> {
+        use rustix::mount::MoveMountFlags;
+        let mounts = clone_mounts(source, false)?;
+        // Unique while staged: the mount holds the directory.
+        let status = rustix::fs::fstat(&mounts)?;
+        let name = format!("{}-{}", status.st_dev, status.st_ino);
+        let mut bound = self.bound.lock().expect("the volumes' lock is poisoned");
+        if !bound.contains_key(&name) {
+            let mode = rustix::fs::Mode::from_raw_mode(0o755);
+            match rustix::fs::mkdirat(&self.staged, &name, mode) {
+                // Left by a failure.
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(error),
+            }
+            rustix::mount::move_mount(
+                mounts,
+                c"",
+                &self.staged,
+                name.as_str(),
+                MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+            )?;
+        }
+        bound.entry(name.clone()).or_default().insert(id.to_owned());
+        Ok(name)
+    }
+
+    /// Removes what [`Self::stage`] linked for `id`, if anything, and unmounts what no other
+    /// container binds.
     pub fn remove(&self, id: &str) {
         let removed = (|| {
             let container = match open_directory(&self.directory, id) {
@@ -366,14 +425,7 @@ impl Volumes {
                 }
             }
             for name in names {
-                // Never descended into: the volume is the host's.
-                let path = format!(
-                    "/proc/self/fd/{}/{}",
-                    container.as_raw_fd(),
-                    name.to_string_lossy()
-                );
-                unmount_rootfs(Path::new(&path)).map_err(io::Error::other)?;
-                rustix::fs::unlinkat(&container, &name, rustix::fs::AtFlags::REMOVEDIR)?;
+                rustix::fs::unlinkat(&container, &name, rustix::fs::AtFlags::empty())?;
             }
             rustix::fs::unlinkat(&self.directory, id, rustix::fs::AtFlags::REMOVEDIR)?;
             Ok::<_, io::Error>(())
@@ -381,6 +433,22 @@ impl Volumes {
         if let Err(error) = removed {
             log::warn!("cannot remove the volumes of {id}: {error}");
         }
+        let mut bound = self.bound.lock().expect("the volumes' lock is poisoned");
+        bound.retain(|name, ids| {
+            if !ids.remove(id) || !ids.is_empty() {
+                return true;
+            }
+            // Never descended into: the volume is the host's.
+            let path = format!("/proc/self/fd/{}/{name}", self.staged.as_raw_fd());
+            if let Err(error) = unmount_rootfs(Path::new(&path)) {
+                // Still staged, for a later container.
+                log::warn!("cannot remove the staged volume {name}: {error}");
+                return true;
+            }
+            let _ =
+                rustix::fs::unlinkat(&self.staged, name.as_str(), rustix::fs::AtFlags::REMOVEDIR);
+            false
+        });
     }
 }
 
@@ -424,14 +492,21 @@ pub fn create_volumes(state: &StateDir, backend: Backend) -> Result<Option<Volum
         share => share.map_err(|error| failed(error.into()))?,
     };
     let mode = rustix::fs::Mode::from_raw_mode(0o755);
-    let created = rustix::fs::mkdirat(share, "volumes", mode)
-        .and_then(|()| open_directory(share, "volumes"))
-        .and_then(|directory| {
-            rustix::fs::fchmod(&directory, mode)?;
-            Ok(directory)
-        });
-    let directory = created.map_err(|error| failed(error.into()))?;
-    Ok(Some(Volumes { path, directory }))
+    let create = |name: &str| {
+        let created = rustix::fs::mkdirat(share, name, mode)
+            .and_then(|()| open_directory(share, name))
+            .and_then(|directory| {
+                rustix::fs::fchmod(&directory, mode)?;
+                Ok(directory)
+            });
+        created.map_err(|error| failed(error.into()))
+    };
+    Ok(Some(Volumes {
+        directory: create("volumes")?,
+        staged: create(STAGED)?,
+        path,
+        bound: Mutex::default(),
+    }))
 }
 
 fn open_directory(

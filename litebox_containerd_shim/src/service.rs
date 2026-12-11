@@ -42,7 +42,7 @@ use litebox_guest_service_protocol::guest_service::{
     TtyWinResizeRequest, WaitProcessRequest,
 };
 use litebox_guest_service_protocol::guest_service_ttrpc::GuestServiceClient;
-use litebox_guest_service_protocol::{ContainerId, IMAGES, VOLUMES, container_root};
+use litebox_guest_service_protocol::{ContainerId, IMAGES, container_root};
 use oci_spec::runtime::Spec;
 
 use crate::Backend;
@@ -802,7 +802,8 @@ impl Inner {
             // The broker's host files are path-based on Windows: a guest that renames entries could
             // make them follow a host link.
             #[cfg(windows)]
-            let writable = WritableBinds::Refused("is not supported on Windows yet");
+            let writable =
+                WritableBinds::Refused("is not supported on Windows yet: bind it read-only");
             #[cfg(target_os = "linux")]
             let writable = WritableBinds::Taken(state_dir.broker_user());
             let (fs, archive) = build_root(
@@ -831,11 +832,7 @@ impl Inner {
             let volumes = pod.then(|| state_dir.create_volumes(self.backend));
             let volumes = volumes.transpose()?.flatten();
             if let Some(volumes) = &volumes {
-                binds.push(Bind {
-                    source: volumes.path().to_owned(),
-                    destination: VOLUMES.to_owned(),
-                    read_only: true,
-                });
+                binds.extend(volumes.binds());
             }
             let inner = Arc::clone(self);
             let exited = move || inner.broker_exited();
@@ -941,9 +938,15 @@ impl Inner {
                 .map_err(|error| internal(format!("cannot create the image {name}: {error}")))?;
             fs.write_image(file, &name)
         };
-        // Its volumes are the sandbox's broker's, which serves them read-only.
-        let writable =
-            WritableBinds::Refused("is not supported in a pod's application container yet");
+        #[cfg(windows)]
+        let writable = WritableBinds::Refused("is not supported on Windows yet");
+        // Refused before the host changes where the volumes cannot be staged.
+        #[cfg(target_os = "linux")]
+        let writable = if volumes.is_some() {
+            WritableBinds::Taken(state_dir.broker_user())
+        } else {
+            WritableBinds::Refused("needs mount privilege in a pod's application container")
+        };
         // On the sandbox's network.
         let built = build_root(
             request,

@@ -224,6 +224,8 @@ on_both_backends! {
         with_mount_privilege_a_pod_outlives_its_sandbox,
         with_mount_privilege_a_pod_s_application_container_runs_from_its_image,
         with_mount_privilege_a_pod_s_application_container_has_its_directory_binds,
+        with_mount_privilege_a_pod_s_application_containers_share_a_writable_volume,
+        with_mount_privilege_a_pod_s_application_containers_lock_a_volume_s_files,
         with_mount_privilege_binds_copy_files_and_serve_directories,
         with_mount_privilege_nested_binds_are_checked_as_served,
         with_mount_privilege_a_writable_directory_bind_takes_the_guest_s_writes,
@@ -1245,25 +1247,22 @@ fn with_mount_privilege_a_pod_s_application_container_has_its_directory_binds(ba
         std::fs::write(&config, spec.to_string()).unwrap();
         bundle
     };
-    // The read-only volume has no mount point for the nested one, nor can it get one; nor are
-    // volumes writable.
-    for (id, at, access, why) in [
-        ("e", "/etc/volume/missing", "ro", "needs its mount point"),
-        ("w", "/etc/volume/nested", "rw", "writable directory bind"),
-    ] {
-        let bundle = with_binds(id, at, access);
-        let create = CreateTaskRequest {
-            id: id.to_owned(),
-            bundle: bundle.to_str().unwrap().to_owned(),
-            ..Default::default()
-        };
-        let ttrpc::Error::RpcStatus(status) = shim.client.create(deadline(), &create).unwrap_err()
-        else {
-            unreachable!()
-        };
-        assert!(status.message.contains(why), "{status:?}");
-        assert!(!shim.state_dir().join("share/volumes").join(id).exists());
-    }
+    // The read-only volume has no mount point for the nested one, nor can it get one.
+    let bundle = with_binds("e", "/etc/volume/missing", "ro");
+    let create = CreateTaskRequest {
+        id: "e".to_owned(),
+        bundle: bundle.to_str().unwrap().to_owned(),
+        ..Default::default()
+    };
+    let ttrpc::Error::RpcStatus(status) = shim.client.create(deadline(), &create).unwrap_err()
+    else {
+        unreachable!()
+    };
+    assert!(
+        status.message.contains("needs its mount point"),
+        "{status:?}"
+    );
+    assert!(!shim.state_dir().join("share/volumes/e").exists());
     let bundle = with_binds("d", "/etc/volume/nested", "ro");
     let create = CreateTaskRequest {
         id: "d".to_owned(),
@@ -1307,6 +1306,112 @@ fn with_mount_privilege_a_pod_s_application_container_has_its_directory_binds(ba
     shim.finish(pid);
 }
 
+/// A CRI pod's application containers share a writable volume, as `emptyDir`'s, which one of them
+/// binds read-only.
+fn with_mount_privilege_a_pod_s_application_containers_share_a_writable_volume(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let shared = PathBuf::from(shim.path("shared"));
+    std::fs::create_dir(&shared).unwrap();
+    // As the kubelet makes an `emptyDir`, which the broker's user writes.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let run = |id: &str, args: &[&str], read_only: bool| {
+        let access = if read_only { "ro" } else { "rw" };
+        start_with_bind(&shim, id, args, &shared, "/data", access);
+        let wait = WaitRequest {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        let status = shim.client.wait(deadline(), &wait).unwrap().exit_status;
+        let delete = DeleteRequest {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        shim.client.delete(deadline(), &delete).unwrap();
+        (status, shim.output(&format!("{id}.out")))
+    };
+    assert_eq!(
+        run("d", &["guest", "write", "/data/hello", "from d\n"], false).0,
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("hello")).unwrap(),
+        "from d\n"
+    );
+    let (status, output) = run("f", &["guest", "write", "/data/hello", "from f\n"], true);
+    assert_eq!(status, 51);
+    assert!(
+        output.ends_with("write: Read-only file system\n"),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("hello")).unwrap(),
+        "from d\n"
+    );
+    // Refused before the entry is looked up, as Linux refuses it.
+    let (status, output) = run("g", &["guest", "unlink", "/data/missing"], true);
+    assert_eq!(status, 55);
+    assert!(
+        output.ends_with("unlink: Read-only file system\n"),
+        "{output}"
+    );
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
+}
+
+/// A CRI pod's application containers that bind a volume, each at a path of its own, writable or
+/// read-only, contend for its files' `flock`s.
+fn with_mount_privilege_a_pod_s_application_containers_lock_a_volume_s_files(backend: Backend) {
+    let mut shim = Shim::launch(backend, &process(&["guest", "root", "wait"]));
+    shim.configure(|spec| spec["annotations"] = serde_json::json!({SANDBOX_ID: "c"}));
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    let shared = PathBuf::from(shim.path("shared"));
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let wait = |id: &str| {
+        let wait = WaitRequest {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        shim.client.wait(deadline(), &wait).unwrap().exit_status
+    };
+    let hold = ["guest", "lock", "/data/lock", "hold"];
+    start_with_bind(&shim, "d", &hold, &shared, "/data", "rw");
+    shim.wait_output("d.out", "locked\n");
+    let try_lock = ["guest", "lock", "/other/lock", "try"];
+    start_with_bind(&shim, "e", &try_lock, &shared, "/other", "ro");
+    assert_eq!(wait("e"), 0);
+    assert!(
+        shim.output("e.out").ends_with("busy\n"),
+        "{}",
+        shim.output("e.out")
+    );
+    let kill = KillRequest {
+        id: "d".to_owned(),
+        signal: 9,
+        ..Default::default()
+    };
+    shim.client.kill(deadline(), &kill).unwrap();
+    assert_eq!(wait("d"), 137);
+    for id in ["d", "e"] {
+        let delete = DeleteRequest {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        shim.client.delete(deadline(), &delete).unwrap();
+    }
+    // Unmounted with the last container that binds it.
+    let staged = shim.state_dir().join("share/staged");
+    assert_eq!(std::fs::read_dir(staged).unwrap().count(), 0);
+    shim.kill("", 9, false).unwrap();
+    assert_eq!(shim.wait(""), 137);
+    shim.finish(pid);
+}
+
 const SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
 
 /// The bundle of the application container `id` of the pod whose sandbox is `shim`'s container:
@@ -1326,6 +1431,31 @@ fn application(shim: &Shim, id: &str, args: &[&str]) -> PathBuf {
     spec["process"] = process(args);
     std::fs::write(bundle.join("config.json"), spec.to_string()).unwrap();
     bundle
+}
+
+/// Creates and starts the application container `id` (see [`application`]), its output in
+/// `<id>.out`, with `source` bound at `at`, `access` (`rw` or `ro`).
+fn start_with_bind(shim: &Shim, id: &str, args: &[&str], source: &Path, at: &str, access: &str) {
+    let bundle = application(shim, id, args);
+    let config = bundle.join("config.json");
+    let mut spec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    spec["mounts"].as_array_mut().unwrap().push(
+        serde_json::json!({"destination": at, "type": "bind", "source": source, "options": ["rbind", access]}),
+    );
+    std::fs::write(&config, spec.to_string()).unwrap();
+    let create = CreateTaskRequest {
+        id: id.to_owned(),
+        bundle: bundle.to_str().unwrap().to_owned(),
+        stdout: format!("file://{}", shim.path(&format!("{id}.out"))),
+        ..Default::default()
+    };
+    shim.client.create(deadline(), &create).unwrap();
+    let start = StartRequest {
+        id: id.to_owned(),
+        ..Default::default()
+    };
+    shim.client.start(deadline(), &start).unwrap();
 }
 
 /// A CRI pod goes on once containerd deletes its sandbox, whose pause exited, and its daemon ends

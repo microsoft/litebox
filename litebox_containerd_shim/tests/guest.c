@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -181,6 +182,26 @@ int main(int argc, char **argv) {
             fclose(file);
         }
         return 0;
+    }
+    // Locks the file argv[2] exclusively and prints "locked": holding the lock if argv[3] is
+    // "hold", else trying once through a read-only descriptor, printing "busy" if another holds it.
+    if (strcmp(mode, "lock") == 0 && argc > 3) {
+        int hold = strcmp(argv[3], "hold") == 0;
+        int file = hold ? open(argv[2], O_RDWR | O_CREAT, 0666) : open(argv[2], O_RDONLY);
+        if (file >= 0 && flock(file, hold ? LOCK_EX : LOCK_EX | LOCK_NB) == 0) {
+            printf("locked\n");
+            fflush(stdout);
+            while (hold) pause();
+            return 0;
+        }
+        printf("%s\n", errno == EWOULDBLOCK ? "busy" : strerror(errno));
+        return 0;
+    }
+    // Removes the file argv[2]; on failure, prints why and exits 55.
+    if (strcmp(mode, "unlink") == 0 && argc > 2) {
+        if (unlink(argv[2]) == 0) return 0;
+        printf("unlink: %s\n", strerror(errno));
+        return 55;
     }
     // Writes argv[3] to the file argv[2]; on failure, prints why and exits 51.
     if (strcmp(mode, "write") == 0 && argc > 3) {

@@ -55,7 +55,8 @@ impl fmt::Display for BindsError {
             f,
             "bind {} is not a tag, a directory, a path and `ro` or `rw`, each ended by a NUL, \
              the paths absolute and normalized, the latter neither `/`, in `/dev` or `/proc`, nor \
-             another bind's, the directory nested in another of its share's only as on the host",
+             another bind's, the directory nested in another of its share's only as on the host, \
+             if not the same",
             self.bind
         )
     }
@@ -96,7 +97,8 @@ pub fn parse(binds: &[u8]) -> Result<Vec<Bind>, BindsError> {
                     .strip_prefix(served)
                     .is_some_and(|rest| rest.starts_with('/'))
         });
-        // No directory is two backends': one below another's is mounted at its place there.
+        // A directory is two backends' only if bound twice, as Linux can bind one: one below
+        // another's is mounted at its place there.
         let overlapping = (parsed.iter().filter(|bind| bind.tag == tag)).any(|bind| {
             let nested = |outer: (&str, &str), inner: (&str, &str)| {
                 below(inner.0, outer.0).is_some_and(|rest| inner.1 == [outer.1, rest].join("/"))
@@ -105,8 +107,7 @@ pub fn parse(binds: &[u8]) -> Result<Vec<Bind>, BindsError> {
                 (directory, path),
                 (bind.directory.as_str(), bind.path.as_str()),
             );
-            let overlaps = directory == bind.directory
-                || below(directory, &bind.directory).is_some()
+            let overlaps = below(directory, &bind.directory).is_some()
                 || below(&bind.directory, directory).is_some();
             overlaps && !nested(other, this) && !nested(this, other)
         });
@@ -199,7 +200,8 @@ mod tests {
                 bind("b", "/x", "/procs", false),
             ]
         );
-        // Nested as on the host.
+        // The same directory twice, and nested as on the host.
+        assert_eq!(parse(b"a\0/0\0/a\0ro\0a\0/0\0/b\0rw\0").unwrap().len(), 2);
         assert_eq!(
             parse(b"a\0/0/m\0/data/m\0rw\0a\0/0\0/data\0ro\0a\0/1\0/one\0ro\0b\0/0\0/b\0ro\0")
                 .unwrap()
@@ -228,8 +230,7 @@ mod tests {
             (b"a\0/0\0/a\0ro\0b\0/1\0/a\0rw\0", 2),
             (b"a\0/0\0/a\0ro\0\xff\0/0\0/b\0ro\0", 2),
             (b"a\0/0\0/a\0ro\0b\0/1\0/b\0", 2),
-            // One directory in two backends.
-            (b"a\0/0\0/a\0ro\0a\0/0\0/b\0rw\0", 2),
+            // One directory in two backends, below where the other is bound.
             (b"a\0/0\0/a\0ro\0a\0/0/sub\0/b\0ro\0", 2),
             (b"a\0/0/sub\0/b\0ro\0a\0/0\0/a\0ro\0", 2),
             (b"a\0/\0/a\0ro\0a\0/0\0/b\0ro\0", 2),
