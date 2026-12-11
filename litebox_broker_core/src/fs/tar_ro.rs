@@ -38,9 +38,9 @@ use super::{DirEntry, FileType};
 use super::{
     Mode, NodeInfo, OFlags, UserInfo,
     backend::{
-        Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileHandle, HandleRef,
-        LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-        ResolvedFile, ResolvedTarget,
+        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode,
+        OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+        ResolvedTarget,
     },
     errors::{
         ChmodError, ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
@@ -489,7 +489,7 @@ impl super::backend::Backend for TarRo {
         &self,
         _h: ResolvedTarget<'_>,
         _mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -498,7 +498,7 @@ impl super::backend::Backend for TarRo {
         &self,
         _h: HandleRef<'_>,
         _mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -507,7 +507,7 @@ impl super::backend::Backend for TarRo {
         &self,
         _h: HandleRef<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
@@ -516,7 +516,7 @@ impl super::backend::Backend for TarRo {
         &self,
         _h: ResolvedTarget<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

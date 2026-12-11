@@ -14,9 +14,9 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, ExpectedPermissions, FileHandle,
-    HandleRef, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
+    LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -708,7 +708,7 @@ impl Backend for ProcFs {
         &self,
         _h: ResolvedTarget<'_>,
         _mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -717,7 +717,7 @@ impl Backend for ProcFs {
         &self,
         _h: HandleRef<'_>,
         _mode: Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
@@ -726,7 +726,7 @@ impl Backend for ProcFs {
         &self,
         _h: ResolvedTarget<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
@@ -735,7 +735,7 @@ impl Backend for ProcFs {
         &self,
         _h: HandleRef<'_>,
         _change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

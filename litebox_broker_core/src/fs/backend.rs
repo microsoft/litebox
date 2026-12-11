@@ -367,13 +367,13 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<(), SetTimesError>;
 
     /// Apply an authorized permission change to a resolved target, failing with
-    /// [`ChmodError::Stale`] if it no longer has the `expected` permissions it was authorized
-    /// against.
+    /// [`ChmodError::Stale`] if it no longer has the `checked` owner and mode it was
+    /// authorized against.
     fn chmod(
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
@@ -384,17 +384,17 @@ pub trait Backend: Send + Sync + Any {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError>;
 
     /// Apply an authorized ownership change to a resolved target, failing with
-    /// [`ChownError::Stale`] if it no longer has the `expected` permissions it was authorized
-    /// against.
+    /// [`ChownError::Stale`] if it no longer has the `checked` owner and mode it was
+    /// authorized against.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
@@ -414,23 +414,26 @@ pub trait Backend: Send + Sync + Any {
         &self,
         h: HandleRef<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError>;
 }
 
-/// The owner and mode the resolver authorized a metadata change against. A backend applies the
-/// change only if the object still has them, checked under the same lock as the change, and
-/// otherwise fails with a `Stale` error so the resolver authorizes it again. The resolver sets
-/// this only for objects it checks ([`PermissionCheck::ByResolver`]).
+/// An object's owner and mode.
+///
+/// Passed as `checked` with a metadata change: the values the resolver authorized the change
+/// against. A backend applies the change only if the object still has them, compared under the
+/// same lock as the change, and otherwise fails with a `Stale` error so the resolver authorizes
+/// it again. The resolver passes them only for objects it checks
+/// ([`PermissionCheck::ByResolver`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExpectedPermissions {
-    /// The owner the change was authorized against.
+pub struct OwnerAndMode {
+    /// The owning user and group.
     pub owner: UserInfo,
-    /// The mode the change was authorized against.
+    /// The mode.
     pub mode: Mode,
 }
 
-impl From<&PermissionInfo> for ExpectedPermissions {
+impl From<&PermissionInfo> for OwnerAndMode {
     fn from(permissions: &PermissionInfo) -> Self {
         Self {
             owner: permissions.owner,

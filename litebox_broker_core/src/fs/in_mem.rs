@@ -14,7 +14,7 @@ use litebox_platform::sync;
 
 use super::backend::Caller;
 use super::backend::{
-    ExpectedPermissions, LinkTarget, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
     ResolvedDir, ResolvedFile, ResolvedTarget,
 };
 use super::errors::{
@@ -974,13 +974,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: super::backend::HandleRef<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_mode(mode, expected)?;
+        .set_mode(mode, checked)?;
         Ok(true)
     }
 
@@ -988,26 +988,26 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_mode(mode, expected)
+        .set_mode(mode, checked)
     }
 
     fn try_chown_handle(
         &self,
         h: super::backend::HandleRef<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_owner(change, expected)?;
+        .set_owner(change, checked)?;
         Ok(true)
     }
 
@@ -1016,13 +1016,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: ResolvedTarget<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_owner(change, expected)
+        .set_owner(change, checked)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1119,11 +1119,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         }
     }
 
-    fn set_mode(
-        &self,
-        mode: Mode,
-        expected: Option<ExpectedPermissions>,
-    ) -> Result<(), ChmodError> {
+    fn set_mode(&self, mode: Mode, checked: Option<OwnerAndMode>) -> Result<(), ChmodError> {
         let mut perms = match self {
             Node::File(file) => {
                 let file = file.write();
@@ -1134,7 +1130,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             }
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if !perms.matches(expected) {
+        if !perms.matches(checked) {
             return Err(ChmodError::Stale);
         }
         perms.mode = mode;
@@ -1144,13 +1140,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
     fn set_owner(
         &self,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let mut perms = match self {
             Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.perms),
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if !perms.matches(expected) {
+        if !perms.matches(checked) {
             return Err(ChownError::Stale);
         }
         perms.mode.remove(change.clear_mode);
@@ -1241,10 +1237,9 @@ struct Permissions {
 }
 
 impl Permissions {
-    /// Whether these are the permissions a change was authorized against, if any.
-    fn matches(&self, expected: Option<ExpectedPermissions>) -> bool {
-        expected
-            .is_none_or(|expected| expected.owner == self.userinfo && expected.mode == self.mode)
+    /// Whether these still have the owner and mode a change was authorized against, if any.
+    fn matches(&self, checked: Option<OwnerAndMode>) -> bool {
+        checked.is_none_or(|checked| checked.owner == self.userinfo && checked.mode == self.mode)
     }
 
     fn permission_check(&self) -> PermissionCheck {
@@ -1276,7 +1271,7 @@ mod tests {
 
     #[test]
     fn stale_permission_changes_are_refused() {
-        use crate::fs::backend::{ExpectedPermissions, OwnerChange};
+        use crate::fs::backend::{OwnerAndMode, OwnerChange};
 
         let backend = InMem::<TestPlatform>::new_initialized(
             [(
@@ -1293,16 +1288,16 @@ mod tests {
             Node::File(file) => Node::File(file.clone()),
             Node::Dir(_) => panic!("expected a file"),
         };
-        let current = ExpectedPermissions {
+        let current = OwnerAndMode {
             owner: OWNER,
             mode: ALL,
         };
         let stale = [
-            ExpectedPermissions {
+            OwnerAndMode {
                 mode: Mode::RWXU,
                 ..current
             },
-            ExpectedPermissions {
+            OwnerAndMode {
                 owner: UserInfo { user: 0, ..OWNER },
                 ..current
             },
@@ -1312,13 +1307,13 @@ mod tests {
             group: None,
             clear_mode: Mode::empty(),
         };
-        for expected in stale {
+        for checked in stale {
             assert!(matches!(
-                file.set_mode(Mode::empty(), Some(expected)),
+                file.set_mode(Mode::empty(), Some(checked)),
                 Err(ChmodError::Stale)
             ));
             assert!(matches!(
-                file.set_owner(owner_change, Some(expected)),
+                file.set_owner(owner_change, Some(checked)),
                 Err(ChownError::Stale)
             ));
         }

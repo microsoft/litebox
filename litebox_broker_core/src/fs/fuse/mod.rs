@@ -25,9 +25,8 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, ExpectedPermissions, FileHandle, HandleRef, LinkTarget, OwnerChange,
-    PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
-    SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck,
+    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1147,7 +1146,7 @@ where
         &self,
         h: HandleRef<'_>,
         mode: super::Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         self.setattr_handle(
             h,
@@ -1164,7 +1163,7 @@ where
         &self,
         target: ResolvedTarget<'_>,
         mode: super::Mode,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         let node = Self::target_node(target);
         self.setattr(
@@ -1182,7 +1181,7 @@ where
         &self,
         target: ResolvedTarget<'_>,
         change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         self.setattr(&Self::target_node(target), owner_attr(change)?)?;
         Ok(())
@@ -1205,7 +1204,7 @@ where
         &self,
         h: HandleRef<'_>,
         change: OwnerChange,
-        _expected: Option<ExpectedPermissions>,
+        _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         self.setattr_handle(h, owner_attr(change)?)?;
         Ok(true)

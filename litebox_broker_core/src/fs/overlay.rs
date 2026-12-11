@@ -26,10 +26,9 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult,
-    ExpectedPermissions, FileHandle, HandleRef, LinkTarget, OwnerChange, PermissionCheck,
-    PermissionInfo, Resolution, ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget,
-    SeekBehavior,
+    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
+    HandleRef, LinkTarget, OwnerAndMode, OwnerChange, PermissionCheck, PermissionInfo, Resolution,
+    ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -2199,7 +2198,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChmodError> {
         let HandleRef::File(handle) = h else {
             return Ok(false);
@@ -2208,7 +2207,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chmod_handle(HandleRef::File(handle), mode, expected)
+            backend.try_chmod_handle(HandleRef::File(handle), mode, checked)
         })
     }
 
@@ -2216,14 +2215,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChmodError> {
         if let ResolvedTarget::File(file) = &h
             && file.file_type() == FileType::SymbolicLink
         {
             return Err(ChmodError::IsSymlink);
         }
-        self.with_upper(h, |target| self.upper.chmod(target, mode, expected))
+        self.with_upper(h, |target| self.upper.chmod(target, mode, checked))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChmodError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChmodError::ReadOnlyFileSystem,
@@ -2237,7 +2236,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: HandleRef<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         match h {
             HandleRef::File(handle) => {
@@ -2245,7 +2244,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::File(handle), change, expected)
+                    backend.try_chown_handle(HandleRef::File(handle), change, checked)
                 })
             }
             HandleRef::Dir(handle) => self
@@ -2253,7 +2252,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                     if layer.is_some() {
                         return Ok(false);
                     }
-                    backend.try_chown_handle(HandleRef::Dir(handle), change, expected)
+                    backend.try_chown_handle(HandleRef::Dir(handle), change, checked)
                 })
                 .map_err(walk_error_or(ChownError::Io))?,
         }
@@ -2263,9 +2262,9 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         h: ResolvedTarget<'_>,
         change: OwnerChange,
-        expected: Option<ExpectedPermissions>,
+        checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.with_upper(h, |target| self.upper.chown(target, change, expected))
+        self.with_upper(h, |target| self.upper.chown(target, change, checked))
             .map_err(|error| match error {
                 OpenError::PathError(error) => ChownError::PathError(error),
                 OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
