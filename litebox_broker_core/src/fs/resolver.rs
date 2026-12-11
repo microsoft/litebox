@@ -1503,10 +1503,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             {
                 return Err(ChmodError::NotTheOwner);
             }
-            let checked = permissions.as_ref().map(OwnerAndMode::from);
+            let checked_owner = permissions.as_ref().map(|permissions| permissions.owner);
             if self
                 .backend
-                .try_chmod_handle(entry.handle.as_ref(), mode, checked)?
+                .try_chmod_handle(entry.handle.as_ref(), mode, checked_owner)?
             {
                 Ok(())
             } else {
@@ -1537,11 +1537,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
-        let checked = match target.permissions() {
-            PermissionCheck::ByResolver(permissions) => Some(permissions.into()),
+        let checked_owner = match target.permissions() {
+            PermissionCheck::ByResolver(permissions) => Some(permissions.owner),
             PermissionCheck::ByBackend => None,
         };
-        self.backend.chmod(target, mode, checked)
+        self.backend.chmod(target, mode, checked_owner)
     }
 
     /// The permissions the resolver checks for a metadata change of the object an open entry

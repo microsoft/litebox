@@ -1146,7 +1146,7 @@ where
         &self,
         h: HandleRef<'_>,
         mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<bool, ChmodError> {
         self.setattr_handle(
             h,
@@ -1163,7 +1163,7 @@ where
         &self,
         target: ResolvedTarget<'_>,
         mode: super::Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChmodError> {
         let node = Self::target_node(target);
         self.setattr(

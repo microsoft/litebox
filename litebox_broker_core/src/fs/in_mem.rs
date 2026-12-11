@@ -974,13 +974,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: super::backend::HandleRef<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChmodError> {
         match h {
             super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
             super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
         }
-        .set_mode(mode, checked)?;
+        .set_mode(mode, checked_owner)?;
         Ok(true)
     }
 
@@ -988,13 +988,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChmodError> {
         match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
             ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
         }
-        .set_mode(mode, checked)
+        .set_mode(mode, checked_owner)
     }
 
     fn try_chown_handle(
@@ -1123,7 +1123,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         }
     }
 
-    fn set_mode(&self, mode: Mode, checked: Option<OwnerAndMode>) -> Result<(), ChmodError> {
+    fn set_mode(&self, mode: Mode, checked_owner: Option<UserInfo>) -> Result<(), ChmodError> {
         let mut perms = match self {
             Node::File(file) => {
                 let file = file.write();
@@ -1134,7 +1134,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             }
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if !perms.matches(checked) {
+        if checked_owner.is_some_and(|owner| owner != perms.userinfo) {
             return Err(ChmodError::Stale);
         }
         perms.mode = mode;
@@ -1310,10 +1310,6 @@ mod tests {
         ];
         for checked in stale {
             assert!(matches!(
-                file.set_mode(Mode::empty(), Some(checked)),
-                Err(ChmodError::Stale)
-            ));
-            assert!(matches!(
                 file.set_owner(Some(1001), None, Mode::empty(), Some(checked)),
                 Err(ChownError::Stale)
             ));
@@ -1326,6 +1322,15 @@ mod tests {
             Node::Dir(_) => unreachable!(),
         };
         assert_eq!(perms(&file), (ALL, OWNER));
+        // A mode change depends only on the owner.
+        assert!(matches!(
+            file.set_mode(Mode::empty(), Some(stale[1].owner)),
+            Err(ChmodError::Stale)
+        ));
+        assert_eq!(perms(&file), (ALL, OWNER));
+        file.set_mode(Mode::RWXU, Some(OWNER)).unwrap();
+        assert_eq!(perms(&file).0, Mode::RWXU);
+        file.set_mode(ALL, None).unwrap();
         file.set_owner(Some(1001), None, Mode::empty(), Some(current))
             .unwrap();
         assert_eq!(perms(&file).1.user, 1001);

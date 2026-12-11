@@ -1571,7 +1571,7 @@ impl Backend for LocalFs {
         &self,
         h: HandleRef<'_>,
         mode: Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChmodError> {
         let HandleRef::File(file) = h else {
             return Ok(false);
@@ -1599,7 +1599,7 @@ impl Backend for LocalFs {
         &self,
         h: ResolvedTarget<'_>,
         mode: Mode,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<(), ChmodError> {
         guard_path_operations!(self, Err(ChmodError::Io));
         #[cfg(windows)]
