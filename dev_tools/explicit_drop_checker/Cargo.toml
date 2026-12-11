@@ -1,0 +1,13 @@
+[package]
+name = "explicit_drop_checker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "Checks that verified code releases every MutexGuard via explicit_drop"
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
