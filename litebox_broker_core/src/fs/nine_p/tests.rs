@@ -227,8 +227,8 @@ fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
     std::fs::write(dir.join("hidden"), b"hidden").unwrap();
     let metadata = std::fs::metadata(&file).unwrap();
     let user = UserInfo {
-        user: u16::try_from(metadata.uid()).unwrap().wrapping_add(1),
-        group: u16::try_from(metadata.gid()).unwrap().wrapping_add(1),
+        user: metadata.uid().wrapping_add(1),
+        group: metadata.gid().wrapping_add(1),
     };
     let direct = connect_9p(&server);
     drop(
@@ -616,10 +616,7 @@ fn overlay_sync_reaches_only_upper_copies() {
     let upper_server = DiodServer::start();
     let lower_server = DiodServer::start();
     let owner = upper_server.export_path().metadata().unwrap();
-    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
-        std::eprintln!("skipping overlay sync: host uid or gid does not fit a guest id");
-        return;
-    };
+    let (uid, gid) = (owner.uid(), owner.gid());
     let user = UserInfo {
         user: uid,
         group: gid,
@@ -1586,10 +1583,7 @@ fn overlay_fresh_directory_open_after_rename_uses_fresh_backing() {
     std::fs::create_dir_all(server.export_path().join("old/sub")).unwrap();
     std::fs::write(server.export_path().join("old/sub/file"), b"data").unwrap();
     let owner = server.export_path().metadata().unwrap();
-    let (Ok(uid), Ok(gid)) = (owner.uid().try_into(), owner.gid().try_into()) else {
-        std::eprintln!("skipping overlay rename: host uid or gid does not fit a guest id");
-        return;
-    };
+    let (uid, gid) = (owner.uid(), owner.gid());
     let user = UserInfo {
         user: uid,
         group: gid,

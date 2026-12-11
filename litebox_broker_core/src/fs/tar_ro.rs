@@ -495,8 +495,8 @@ impl super::backend::Backend for TarRo {
     fn chown(
         &self,
         _h: ResolvedTarget<'_>,
-        _user: Option<u16>,
-        _group: Option<u16>,
+        _user: Option<u32>,
+        _group: Option<u32>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
@@ -606,8 +606,8 @@ impl TarIndex {
         };
         let mode = Mode::from_bits_truncate(u16::try_from(entry.mode & 0o777).unwrap());
         let owner = UserInfo {
-            user: u16::try_from(entry.uid).unwrap_or(OVERFLOW_ID),
-            group: u16::try_from(entry.gid).unwrap_or(OVERFLOW_ID),
+            user: u32::try_from(entry.uid).unwrap_or(OVERFLOW_ID),
+            group: u32::try_from(entry.gid).unwrap_or(OVERFLOW_ID),
         };
         // tar only records mtime; report it for all three.
         let times = i64::try_from(entry.mtime).ok().map(|seconds| {
@@ -905,5 +905,5 @@ const DEFAULT_DIRECTORY_OWNER: UserInfo = UserInfo {
     group: 1000,
 };
 
-/// The id that user and group ids beyond `u16` map to: Linux's default overflow id.
-pub(super) const OVERFLOW_ID: u16 = 65534;
+/// The id that user and group ids beyond `u32` map to: Linux's default overflow id.
+const OVERFLOW_ID: u32 = 65534;

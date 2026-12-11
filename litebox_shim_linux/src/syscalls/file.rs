@@ -52,21 +52,6 @@ use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-#[derive(Clone, Copy)]
-struct AccessUserInfo {
-    user: u32,
-    group: u32,
-}
-
-impl From<FileUser> for AccessUserInfo {
-    fn from(value: FileUser) -> Self {
-        Self {
-            user: u32::from(value.user),
-            group: u32::from(value.group),
-        }
-    }
-}
-
 /// Task state shared by `CLONE_FS`.
 pub(crate) struct FsState<Platform: ShimPlatform> {
     umask: core::sync::atomic::AtomicU32,
@@ -96,12 +81,8 @@ impl<Platform: ShimPlatform> FsState<Platform> {
     /// The filesystem context of a task running as `credentials`.
     pub(crate) fn context_for(credentials: &super::process::Credentials) -> litebox::fs::Context {
         let user_info = FileUser {
-            // XXX: Linux ids are 32-bit, but the core litebox file system uses 16-bit ones, so we
-            // may need to widen `UserInfo`.
-            user: u16::try_from(credentials.euid)
-                .unwrap_or_else(|_| unimplemented!("{}", credentials.euid)),
-            group: u16::try_from(credentials.egid)
-                .unwrap_or_else(|_| unimplemented!("{}", credentials.egid)),
+            user: credentials.euid,
+            group: credentials.egid,
         };
         let mut context = litebox::fs::Context::new();
         context.set_acting_user(user_info);
@@ -724,14 +705,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn sys_fchown(&self, fd: i32, owner: u32, group: u32) -> Result<(), Errno> {
-        self.chown_fd(fd, chown_id(owner)?, chown_id(group)?, false)
+        self.chown_fd(fd, chown_id(owner), chown_id(group), false)
     }
 
     fn chown_fd(
         &self,
         fd: i32,
-        owner: Option<u16>,
-        group: Option<u16>,
+        owner: Option<u32>,
+        group: Option<u32>,
         allow_path: bool,
     ) -> Result<(), Errno> {
         self.file_attribute_done(
@@ -768,8 +749,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             log_unsupported!("fchownat flags: {flags:?}");
             return Err(Errno::ENOSYS);
         }
-        let owner = chown_id(owner)?;
-        let group = chown_id(group)?;
+        let owner = chown_id(owner);
+        let group = chown_id(group);
         if pathname.is_empty()
             && flags.contains(AtFlags::AT_EMPTY_PATH)
             && dirfd != litebox_common_linux::AT_FDCWD
@@ -1265,12 +1246,9 @@ fn file_target(fd: i32) -> Result<FileTarget, Errno> {
         .map_err(|_| Errno::EBADF)
 }
 
-fn chown_id(id: u32) -> Result<Option<u16>, Errno> {
-    if id == u32::MAX {
-        Ok(None)
-    } else {
-        u16::try_from(id).map(Some).map_err(|_| Errno::EINVAL)
-    }
+/// A `chown` id argument, where `-1` leaves the id unchanged.
+fn chown_id(id: u32) -> Option<u32> {
+    (id != u32::MAX).then_some(id)
 }
 
 fn fd_io_errno(error: FdIoError) -> Errno {
@@ -1708,8 +1686,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn do_access_mode(
         mode: Mode,
-        owner: AccessUserInfo,
-        caller: AccessUserInfo,
+        owner: FileUser,
+        caller: FileUser,
         access_mode: &AccessFlags,
     ) -> Result<(), Errno> {
         if access_mode.is_empty() {
@@ -1724,7 +1702,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Ok(());
         }
         // TODO: Linux also uses group bits when `owner.group` is in the caller's supplementary
-        // group list. `AccessUserInfo` only carries the real/effective primary group today.
+        // group list. `FileUser` only carries the real/effective primary group today.
         let (read, write, execute) = if caller.user == owner.user {
             (Mode::RUSR, Mode::WUSR, Mode::XUSR)
         } else if caller.group == owner.group {
@@ -1744,14 +1722,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(())
     }
 
-    fn access_user(&self, flags: &AtFlags) -> AccessUserInfo {
+    fn access_user(&self, flags: &AtFlags) -> FileUser {
         if flags.contains(AtFlags::AT_EACCESS) {
-            AccessUserInfo {
+            FileUser {
                 user: self.credentials.euid,
                 group: self.credentials.egid,
             }
         } else {
-            AccessUserInfo {
+            FileUser {
                 user: self.credentials.uid,
                 group: self.credentials.gid,
             }
@@ -1763,7 +1741,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         dir: DirectoryAnchor<'_, Platform>,
         pathname: &str,
         mode: AccessFlags,
-        caller: AccessUserInfo,
+        caller: FileUser,
         follow_symlink: bool,
     ) -> Result<(), Errno> {
         let status = self.global.litebox.path_file_status(
@@ -1772,7 +1750,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             pathname,
             follow_symlink,
         )?;
-        let owner = status.owner.into();
+        let owner = status.owner;
         Self::do_access_mode(status.mode, owner, caller, &mode)
     }
 
@@ -1800,11 +1778,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
                 let status = self.broker_stat(FileTarget::Cwd)?;
-                Self::do_access_mode(status.mode, status.owner.into(), caller, &mode)
+                Self::do_access_mode(status.mode, status.owner, caller, &mode)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
                 let status = self.fd_stat(fd)?;
-                Self::do_access_mode(status.mode, status.owner.into(), caller, &mode)
+                Self::do_access_mode(status.mode, status.owner, caller, &mode)
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
@@ -3593,24 +3571,18 @@ mod tests {
         use crate::syscalls::tests::{create_directory, init_platform};
         use litebox_common_linux::{AT_FDCWD, AtFlags};
 
-        const USER: u16 = 1000;
+        const USER: u32 = 1000;
         let mut task = init_platform();
         create_directory(&task, "/fchdir_perm");
         create_directory(&task, "/fchdir_perm/child");
-        task.sys_fchownat(
-            AT_FDCWD,
-            "/fchdir_perm",
-            USER.into(),
-            USER.into(),
-            AtFlags::empty(),
-        )
-        .unwrap();
+        task.sys_fchownat(AT_FDCWD, "/fchdir_perm", USER, USER, AtFlags::empty())
+            .unwrap();
         // Test tasks run as root, which can search any directory, so act as the owner instead.
         task.credentials = Arc::new(crate::syscalls::process::Credentials {
-            uid: USER.into(),
-            euid: USER.into(),
-            gid: USER.into(),
-            egid: USER.into(),
+            uid: USER,
+            euid: USER,
+            gid: USER,
+            egid: USER,
         });
         task.fs.borrow().context.write().set_acting_user(FileUser {
             user: USER,

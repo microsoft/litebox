@@ -271,7 +271,7 @@ wire_enum! {
         SetTimes { user: FileUser, times: SetFileTimes },
         Chmod { user: FileUser, mode: FileMode },
         /// `allow_path` permits a path-only (`O_PATH`) target.
-        Chown { user: FileUser, owner: Option<u16>, group: Option<u16>, allow_path: bool },
+        Chown { user: FileUser, owner: Option<u32>, group: Option<u32>, allow_path: bool },
     }
 }
 

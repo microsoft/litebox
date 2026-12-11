@@ -460,8 +460,8 @@ fn status_from_metadata(
         {
             use std::os::unix::fs::MetadataExt as _;
             let owner = UserInfo {
-                user: u16::try_from(metadata.uid()).unwrap_or(65534),
-                group: u16::try_from(metadata.gid()).unwrap_or(65534),
+                user: metadata.uid(),
+                group: metadata.gid(),
             };
             (
                 Mode::from_u32_bits_truncate(metadata.mode()),
@@ -1631,8 +1631,8 @@ impl Backend for LocalFs {
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         guard_path_operations!(self, Err(ChownError::Io));
         let (path, file_type) = match &h {
@@ -1662,20 +1662,11 @@ impl Backend for LocalFs {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            if user.is_some_and(|user| u32::from(user) != metadata.uid())
-                || group.is_some_and(|group| u32::from(group) != metadata.gid())
+            if user.is_some_and(|user| user != metadata.uid())
+                || group.is_some_and(|group| group != metadata.gid())
             {
-                if u16::try_from(metadata.uid()).is_err() || u16::try_from(metadata.gid()).is_err()
-                {
-                    litebox_util_log::debug!(
-                        uid = metadata.uid(), gid = metadata.gid();
-                        "rejecting chown of a host owner that stat reports as 65534"
-                    );
-                }
                 return Err(ChownError::NotTheOwner);
             }
-            let user = user.map(u32::from);
-            let group = group.map(u32::from);
             // The ids are unchanged, but the host call still applies its own permission check.
             std::os::unix::fs::chown(path, user, group).map_err(chown_error)
         }

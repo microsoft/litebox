@@ -903,8 +903,8 @@ mod timestamps {
         for user in [
             ROOT,
             UserInfo {
-                user: u16::MAX,
-                group: u16::MAX,
+                user: u32::MAX,
+                group: u32::MAX,
             },
         ] {
             assert!(matches!(
@@ -2727,7 +2727,7 @@ mod tar_ro {
                 ArchiveEntry::dir("./after/", 0o750, root),
                 ArchiveEntry::dir("/before", 0o700, 1234),
                 ArchiveEntry::file("/before/file", 0o644, b""),
-                ArchiveEntry::dir("overflow", 0o555, 70000),
+                ArchiveEntry::dir("wide", 0o555, 70000),
                 ArchiveEntry::file("implicit/file", 0o644, b""),
             ],
         ));
@@ -2739,7 +2739,7 @@ mod tar_ro {
         assert_eq!(status("/"), (0o755, 0, 0));
         assert_eq!(status("/after"), (0o750, 0, 0));
         assert_eq!(status("/before"), (0o700, 1234, 1234));
-        assert_eq!(status("/overflow"), (0o555, 65534, 65534));
+        assert_eq!(status("/wide"), (0o555, 70000, 70000));
         assert_eq!(status("/implicit"), (0o777, USER.user, USER.group));
 
         assert!(matches!(

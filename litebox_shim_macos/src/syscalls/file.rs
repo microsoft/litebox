@@ -317,7 +317,7 @@ impl<P: ShimPlatform> Task<P> {
         if flags.contains(OpenFlags::NOFOLLOW) && !path.ends_with('/') {
             open_flags = open_flags.union(FileOpenFlags::NO_FOLLOW);
         }
-        let context = Self::fs_context(self.params.euid, self.params.egid)?;
+        let context = Self::fs_context(self.params.euid, self.params.egid);
         let resolved;
         let path = if flags.contains(OpenFlags::NOFOLLOW_ANY) {
             resolved = self.path_without_links(&context, path)?;
@@ -507,13 +507,10 @@ impl<P: ShimPlatform> Task<P> {
     }
 
     /// The filesystem context of guest path lookups, acting as `user`/`group`.
-    pub(crate) fn fs_context(user: u32, group: u32) -> Result<litebox::fs::Context, Errno> {
+    pub(crate) fn fs_context(user: u32, group: u32) -> litebox::fs::Context {
         let mut context = litebox::fs::Context::new();
-        context.set_acting_user(FileUser {
-            user: u16::try_from(user).map_err(|_| Errno::EINVAL)?,
-            group: u16::try_from(group).map_err(|_| Errno::EINVAL)?,
-        });
-        Ok(context)
+        context.set_acting_user(FileUser { user, group });
+        context
     }
 
     /// `stat64` (`follow`) and `lstat64`. A trailing slash makes namei
@@ -528,7 +525,7 @@ impl<P: ShimPlatform> Task<P> {
             return Err(Errno::ENOENT);
         }
         let path = rooted_at_cwd(path);
-        let context = Self::fs_context(self.params.euid, self.params.egid)?;
+        let context = Self::fs_context(self.params.euid, self.params.egid);
         let status = self
             .global
             .litebox
@@ -863,7 +860,7 @@ impl<P: ShimPlatform> Task<P> {
         // NAMEI_NOFOLLOW_ANY fails on any link, even one named with a trailing slash.
         let follow = options & FSOPT_NOFOLLOW_ANY == 0
             && (options & FSOPT_NOFOLLOW == 0 || path.ends_with('/'));
-        let context = Self::fs_context(self.params.euid, self.params.egid)?;
+        let context = Self::fs_context(self.params.euid, self.params.egid);
         let resolved;
         let path = if options & FSOPT_NOFOLLOW_ANY != 0 {
             resolved = self.path_without_links(&context, path)?;

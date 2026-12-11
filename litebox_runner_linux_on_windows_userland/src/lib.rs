@@ -24,8 +24,8 @@ use litebox_broker_transport_windows_userland::existing_runner::{
 type Platform = WindowsUserland<{ litebox_common_linux::PAGE_SIZE }>;
 
 /// As other LiteBox Linux runners: a stable, non-root guest identity.
-const DEFAULT_GUEST_UID: u16 = 1000;
-const DEFAULT_GUEST_GID: u16 = 1000;
+const DEFAULT_GUEST_UID: u32 = 1000;
+const DEFAULT_GUEST_GID: u32 = 1000;
 
 #[derive(Clone)]
 struct NativeForkRunner {
@@ -174,20 +174,22 @@ pub struct CliArgs {
         long = "guest-uid",
         value_name = "UID",
         default_value_t = DEFAULT_GUEST_UID,
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX)),
         requires = "unstable",
         help_heading = "Unstable Options"
     )]
-    pub guest_uid: u16,
+    pub guest_uid: u32,
     /// The guest group ID the program runs as, both real and effective. Provisional until the
     /// guest credential model is designed.
     #[arg(
         long = "guest-gid",
         value_name = "GID",
         default_value_t = DEFAULT_GUEST_GID,
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX)),
         requires = "unstable",
         help_heading = "Unstable Options"
     )]
-    pub guest_gid: u16,
+    pub guest_gid: u32,
     /// Allow using unstable options
     #[arg(short = 'Z', long = "unstable")]
     pub unstable: bool,
@@ -342,10 +344,10 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
             (
                 litebox_common_linux::TaskParams {
                     pid: process_id,
-                    uid: cli_args.guest_uid.into(),
-                    gid: cli_args.guest_gid.into(),
-                    euid: cli_args.guest_uid.into(),
-                    egid: cli_args.guest_gid.into(),
+                    uid: cli_args.guest_uid,
+                    gid: cli_args.guest_gid,
+                    euid: cli_args.guest_uid,
+                    egid: cli_args.guest_gid,
                     blocked_signals: litebox_common_linux::signal::SigSet::empty(),
                     ignored_signals: litebox_common_linux::signal::SigSet::empty(),
                     pending_signals:

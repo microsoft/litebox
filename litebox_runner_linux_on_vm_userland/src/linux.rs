@@ -382,7 +382,7 @@ impl litebox_shim_linux::syscalls::process::ForkRunner<Platform> for VmForkRunne
 ///
 /// # Panics
 ///
-/// On any other argument, or an ID that is not a 16-bit number.
+/// On any other argument, or an ID that is not a number below `u32::MAX`.
 fn guest_ids(runner_args: &[CString]) -> [u32; 2] {
     let mut ids = [GUEST_UID, GUEST_GID];
     let mut args = runner_args.iter().map(|arg| arg.to_string_lossy());
@@ -395,10 +395,11 @@ fn guest_ids(runner_args: &[CString]) -> [u32; 2] {
         let value = args
             .next()
             .unwrap_or_else(|| panic!("{option} needs a value"));
-        let id: u16 = value
+        ids[index] = value
             .parse()
-            .unwrap_or_else(|_| panic!("{option} {value}: not a 16-bit ID"));
-        ids[index] = id.into();
+            .ok()
+            .filter(|&id| id != u32::MAX)
+            .unwrap_or_else(|| panic!("{option} {value}: not a valid ID"));
     }
     ids
 }

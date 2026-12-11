@@ -323,8 +323,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         context: &Context,
         dir: impl Into<DirectoryAnchor<'a, Platform>>,
         path: &str,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         let broker = self.broker_control().ok_or(ChownError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;

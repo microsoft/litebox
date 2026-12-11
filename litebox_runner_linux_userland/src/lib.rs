@@ -20,9 +20,9 @@ use litebox_common_linux::program_startup::{
 use litebox_common_linux::signal::{SigSet, Signal};
 
 // Use a stable non-root guest identity instead of mirroring the host user. This keeps shim
-// credentials aligned with packaged guest files and avoids truncating high host IDs.
-const DEFAULT_GUEST_UID: u16 = 1000;
-const DEFAULT_GUEST_GID: u16 = 1000;
+// credentials aligned with packaged guest files.
+const DEFAULT_GUEST_UID: u32 = 1000;
+const DEFAULT_GUEST_GID: u32 = 1000;
 const MANAGED_PROXY_ENV_KEYS: [&str; 5] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -260,20 +260,22 @@ pub struct CliArgs {
         long = "guest-uid",
         value_name = "UID",
         default_value_t = DEFAULT_GUEST_UID,
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX)),
         requires = "unstable",
         help_heading = "Unstable Options"
     )]
-    pub guest_uid: u16,
+    pub guest_uid: u32,
     /// The guest group ID the program runs as, both real and effective. Provisional until the
     /// guest credential model is designed.
     #[arg(
         long = "guest-gid",
         value_name = "GID",
         default_value_t = DEFAULT_GUEST_GID,
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX)),
         requires = "unstable",
         help_heading = "Unstable Options"
     )]
-    pub guest_gid: u16,
+    pub guest_gid: u32,
     /// Allow using unstable options
     #[arg(short = 'Z', long = "unstable")]
     pub unstable: bool,
@@ -544,10 +546,10 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
             (
                 litebox_common_linux::TaskParams {
                     pid: process_id,
-                    uid: u32::from(cli_args.guest_uid),
-                    euid: u32::from(cli_args.guest_uid),
-                    gid: u32::from(cli_args.guest_gid),
-                    egid: u32::from(cli_args.guest_gid),
+                    uid: cli_args.guest_uid,
+                    euid: cli_args.guest_uid,
+                    gid: cli_args.guest_gid,
+                    egid: cli_args.guest_gid,
                     blocked_signals: SigSet::empty(),
                     ignored_signals: inherited_ignored_signals,
                     pending_signals: PendingSignalQueues::default(),

@@ -515,8 +515,8 @@ pub(crate) trait BrokerControl: SegmentControl {
         dir: PathAnchor,
         path: &str,
         acting_user: FileUser,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn symlink_file(
@@ -1753,8 +1753,8 @@ where
         dir: PathAnchor,
         path: &str,
         acting_user: FileUser,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| {

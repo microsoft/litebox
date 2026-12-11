@@ -994,8 +994,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         let node = match h {
             ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),

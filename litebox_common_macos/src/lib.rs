@@ -184,8 +184,8 @@ impl TryFrom<&litebox_broker_protocol::fs::FileStatus> for Stat64 {
             mode: kind | (status.mode.bits() & 0o7777),
             nlink: 1,
             ino: status.node_info.ino,
-            uid: u32::from(status.owner.user),
-            gid: u32::from(status.owner.group),
+            uid: status.owner.user,
+            gid: status.owner.group,
             rdev: status.node_info.rdev.map_or(0, |rdev| {
                 litebox::utils::TruncateExt::<u32>::trunc(rdev.get()).cast_signed()
             }),

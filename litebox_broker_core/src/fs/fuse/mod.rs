@@ -327,8 +327,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
             mode: super::Mode::from_u32_bits_truncate(attr.mode),
             size: attr.size,
             owner: super::UserInfo {
-                user: guest_id(attr.uid),
-                group: guest_id(attr.gid),
+                user: attr.uid,
+                group: attr.gid,
             },
             node_info: self.node_info(attr.ino),
             blksize: attr.blksize.into(),
@@ -1170,18 +1170,18 @@ where
     fn chown(
         &self,
         target: ResolvedTarget<'_>,
-        user: Option<u16>,
-        group: Option<u16>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> Result<(), ChownError> {
         let node = Self::target_node(target);
         let mut attr = client::SetAttr::default();
         if let Some(user) = user {
             attr.valid |= abi::fattr::UID;
-            attr.uid = user.into();
+            attr.uid = user;
         }
         if let Some(group) = group {
             attr.valid |= abi::fattr::GID;
-            attr.gid = group.into();
+            attr.gid = group;
         }
         if attr.valid == 0 {
             return Ok(());
@@ -1250,11 +1250,6 @@ fn offset_after(offset: usize, done: usize) -> Result<u64, Error> {
         .checked_add(done)
         .and_then(|offset| u64::try_from(offset).ok())
         .ok_or(Error::Remote(EINVAL))
-}
-
-/// Ids beyond `u16` are the overflow id, as for the userland broker's host files.
-fn guest_id(id: u32) -> u16 {
-    u16::try_from(id).unwrap_or(super::tar_ro::OVERFLOW_ID)
 }
 
 /// As the userland broker's `host_mode`: no setuid or setgid bits.

@@ -156,12 +156,7 @@ fn run_test_through_broker_mount(
     // permission) cannot fail later runs.
     let host = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // LocalFs reports host owners, so the guest runs as the mount's owner to own what it creates.
-    let Ok(host_uid) = u16::try_from(std::os::unix::fs::MetadataExt::uid(
-        &std::fs::metadata(host.path()).unwrap(),
-    )) else {
-        eprintln!("skipping {name}: the host uid does not fit a guest uid");
-        return;
-    };
+    let host_uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(host.path()).unwrap());
     let mut runner = Runner::new(&target, name);
     runner
         .guest_uid(host_uid)
@@ -244,12 +239,9 @@ fn test_fchmod_through_broker_mounts() {
 fn test_held_lower_directory_removal() {
     let target = common::compile("./tests/held_lower_dir.c", "held_lower_dir", true, false);
     // The rootfs tar records host owners, so the guest runs as the host user to own `/held`.
-    let Ok(host_uid) = u16::try_from(std::os::unix::fs::MetadataExt::uid(
+    let host_uid = std::os::unix::fs::MetadataExt::uid(
         &std::fs::metadata(env!("CARGO_TARGET_TMPDIR")).unwrap(),
-    )) else {
-        eprintln!("skipping held_lower_dir: the host uid does not fit a guest uid");
-        return;
-    };
+    );
     let output = Runner::new(&target, "held_lower_dir")
         .guest_uid(host_uid)
         .arg("/held/lower")

@@ -1604,26 +1604,22 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         0o400
     );
     let host_metadata = fs::metadata(a.path().join("f")).unwrap();
-    if let (Ok(uid), Ok(gid)) = (
-        u16::try_from(host_metadata.uid()),
-        u16::try_from(host_metadata.gid()),
-    ) {
-        first
-            .chown(
-                ResolvedTarget::File(resolved_file(&first, "f")),
-                Some(uid),
-                Some(gid),
-            )
-            .unwrap();
-        assert!(matches!(
-            first.chown(
-                ResolvedTarget::File(resolved_file(&first, "f")),
-                Some(uid.wrapping_add(1)),
-                None
-            ),
-            Err(ChownError::NotTheOwner)
-        ));
-    }
+    let (uid, gid) = (host_metadata.uid(), host_metadata.gid());
+    first
+        .chown(
+            ResolvedTarget::File(resolved_file(&first, "f")),
+            Some(uid),
+            Some(gid),
+        )
+        .unwrap();
+    assert!(matches!(
+        first.chown(
+            ResolvedTarget::File(resolved_file(&first, "f")),
+            Some(uid.wrapping_add(1)),
+            None
+        ),
+        Err(ChownError::NotTheOwner)
+    ));
 }
 
 #[cfg(windows)]

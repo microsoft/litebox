@@ -245,13 +245,23 @@ struct CliArgs {
     /// guest root, with the privileges LiteBox grants root, such as creating PID namespaces, and
     /// none on the host (see `--runner-user`). Provisional until the guest credential model is
     /// designed.
-    #[arg(long, value_name = "UID", requires_all = ["unstable", "guest_gid"])]
-    guest_uid: Option<u16>,
+    #[arg(
+        long,
+        value_name = "UID",
+        requires_all = ["unstable", "guest_gid"],
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX))
+    )]
+    guest_uid: Option<u32>,
     /// The POSIX group ID a POSIX guest's root process runs as, both real and effective, which
     /// the broker passes to its runner as `--guest-gid`. Provisional until the guest credential
     /// model is designed.
-    #[arg(long, value_name = "GID", requires_all = ["unstable", "guest_uid"])]
-    guest_gid: Option<u16>,
+    #[arg(
+        long,
+        value_name = "GID",
+        requires_all = ["unstable", "guest_uid"],
+        value_parser = clap::value_parser!(u32).range(..i64::from(u32::MAX))
+    )]
+    guest_gid: Option<u32>,
     /// Tar archive to mount as the broker-owned initial file system.
     ///
     /// The archive is mapped into memory rather than copied, so it must not be modified while the
