@@ -4472,21 +4472,21 @@ mod tests {
     use std::sync::{Mutex as StdMutex, mpsc};
     use std::time::Duration;
 
-    use litebox_broker_host::test_support::InProcessBrokerChannel;
+    use litebox_broker_host::in_process::InProcessBrokerChannel;
     use litebox_broker_protocol::message::{
         BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult, ThreadRequest,
     };
-    use litebox_broker_transport::channel::LocalCallChannel;
+    use litebox_broker_transport::{channel::LocalCallChannel, shared_memory::HeapSharedMemory};
 
     struct ForkRecordingChannel {
-        inner: InProcessBrokerChannel,
+        inner: InProcessBrokerChannel<HeapSharedMemory>,
         requests: alloc::sync::Arc<
             StdMutex<alloc::vec::Vec<litebox_broker_protocol::message::ProcessRequest>>,
         >,
     }
 
     impl LocalCallChannel for ForkRecordingChannel {
-        type Error = <InProcessBrokerChannel as LocalCallChannel>::Error;
+        type Error = <InProcessBrokerChannel<HeapSharedMemory> as LocalCallChannel>::Error;
 
         fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, Self::Error> {
             use litebox_broker_protocol::message::{ProcessRequest, ProcessResponse};
@@ -4679,7 +4679,7 @@ mod tests {
     /// A broker channel that holds each call `blocks` selects until the test releases it, and
     /// shows `observe` each broker response's result.
     struct BlockingCallChannel {
-        inner: InProcessBrokerChannel,
+        inner: InProcessBrokerChannel<HeapSharedMemory>,
         blocks: alloc::boxed::Box<dyn Fn(&BrokerOperation) -> bool + Send + Sync>,
         observe: alloc::boxed::Box<dyn Fn(&BrokerResult) + Send + Sync>,
         call_started: mpsc::SyncSender<()>,
@@ -4687,7 +4687,7 @@ mod tests {
     }
 
     impl LocalCallChannel for BlockingCallChannel {
-        type Error = <InProcessBrokerChannel as LocalCallChannel>::Error;
+        type Error = <InProcessBrokerChannel<HeapSharedMemory> as LocalCallChannel>::Error;
 
         fn call(
             &self,
@@ -6504,12 +6504,12 @@ mod fork_tests {
     use super::*;
     use alloc::vec;
     use litebox_broker_core::BrokerCoreLimits;
-    use litebox_broker_host::test_support::InProcessBrokerChannel;
+    use litebox_broker_host::in_process::InProcessBrokerChannel;
     use litebox_broker_protocol::message::{
         BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult, ProcessRequest,
         ProcessResponse,
     };
-    use litebox_broker_transport::channel::LocalCallChannel;
+    use litebox_broker_transport::{channel::LocalCallChannel, shared_memory::HeapSharedMemory};
 
     #[test]
     fn native_fork_retains_memory_manager() {
@@ -6724,10 +6724,10 @@ mod fork_tests {
         }
     }
 
-    struct StartChannel(InProcessBrokerChannel);
+    struct StartChannel(InProcessBrokerChannel<HeapSharedMemory>);
 
     impl LocalCallChannel for StartChannel {
-        type Error = <InProcessBrokerChannel as LocalCallChannel>::Error;
+        type Error = <InProcessBrokerChannel<HeapSharedMemory> as LocalCallChannel>::Error;
 
         fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, Self::Error> {
             if matches!(

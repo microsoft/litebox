@@ -69,9 +69,8 @@ use spin::mutex::SpinMutex;
 
 mod error;
 mod fd;
+pub mod in_process;
 pub mod readiness;
-#[cfg(feature = "test-support")]
-pub mod test_support;
 
 pub use error::{BrokerHostError, Result};
 

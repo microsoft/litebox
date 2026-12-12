@@ -17,9 +17,13 @@ use litebox_broker_core::{
     stdio::StdioOutputStream,
     test_support::{TestBrokerBuilder, TestStdioProvider},
 };
-use litebox_broker_host::test_support::InProcessBrokerSetup;
+use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
-use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags, FileUser};
+use litebox_broker_protocol::{
+    fs::{FileAccessMode, FileMode, FileOpenFlags, FileUser},
+    shared_buffer::SHARED_BUFFER_POOL_SIZE,
+};
+use litebox_broker_transport::shared_memory::HeapSharedMemory;
 use litebox_platform_macos_userland::MacosUserland;
 use litebox_shim_macos::MacosShimBuilder;
 use std::{
@@ -98,11 +102,14 @@ pub(crate) fn setup(
     let root = broker
         .create_process(CallerCredential::Unauthenticated)
         .map_err(|error| anyhow!("test broker root process: {error:?}"))?;
-    let setup = InProcessBrokerSetup::new(root);
+    let setup = InProcessBrokerSetup::with_shared_memory(
+        root,
+        Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE)),
+    );
     let readiness = setup.readiness_sink();
     let (local, _startup, ()) = BrokerLocal::negotiate(setup, |setup| {
         let memory = setup.shared_memory();
-        Ok((setup.activate(), memory, ()))
+        Ok((setup.activate()?, memory, ()))
     })
     .map_err(|error| anyhow!("test broker negotiation: {error:?}"))?;
     let litebox = LiteBox::new_with_broker_local(platform, local);
