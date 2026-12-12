@@ -1,0 +1,96 @@
+#! /bin/bash
+
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+# Packages litebox_runner_magnetar with its sample program. It builds
+# litebox_runner_magnetar/app/hello.c as a freestanding RV64IM Linux program,
+# linked by app/hello.ld with its code at the start of the guest code window
+# and its data in task RAM, rewrites its system calls ahead of time with
+# litebox_syscall_rewriter, packs the result as /bin/hello in a root file
+# system tar, and builds the runner image around the tar. The runner's build
+# script lays the program's code and trampoline out for execution in place.
+#
+# Usage: build_magnetar_hello.sh [--run [MAGNETAR_RUN_ARGS...]]
+#
+# The root file system goes to $CARGO_TARGET_DIR/magnetar/rootfs.tar
+# ($CARGO_TARGET_DIR is by default target in the repository, and if relative,
+# relative to the current directory), and the image to
+# $CARGO_TARGET_DIR/riscv64im-magnetar/release/litebox_runner_magnetar.
+#
+# With --run, it then runs the image on Magnetar's executor with
+# dev_tools/magnetar_run, printing the console, and passes any further
+# arguments to it. That tool needs access to the private microsoft/magnetar
+# repository (see dev_tools/magnetar_run/README.md).
+#
+# Needs clang with the RISC-V target, GNU tar, mv and realpath, and rustup,
+# which installs the runner's pinned nightly toolchain; the link uses the host
+# toolchain's rust-lld.
+
+set -euo pipefail
+
+run=false
+if [[ ${1:-} == --run ]]; then
+    run=true
+    shift
+elif [[ $# -gt 0 ]]; then
+    echo "usage: $0 [--run [MAGNETAR_RUN_ARGS...]]" >&2
+    exit 2
+fi
+
+# The checkout holding the script, even if reached through symbolic links,
+# taken from the path by parameter expansion, as a command substitution would
+# drop trailing newlines of its name.
+script=$(realpath -- "${BASH_SOURCE[0]}")
+repo=${script%/*/*}
+[[ -n $repo ]] || repo=/
+runner=$repo/litebox_runner_magnetar
+target_dir=${CARGO_TARGET_DIR:-$repo/target}
+# The script changes directories, so resolve a relative target directory
+# against the one it was run from.
+[[ $target_dir == /* ]] || target_dir=$PWD/$target_dir
+export CARGO_TARGET_DIR=$target_dir
+# The script picks each build's target: the host for its tools and the
+# runner's configured Magnetar target, which CARGO_BUILD_TARGET would override.
+unset CARGO_BUILD_TARGET
+out=$CARGO_TARGET_DIR/magnetar
+mkdir -p "$out"
+# Each run stages its files apart, so that runs sharing the outputs do not mix
+# them, and files from earlier runs stay out of the root file system.
+stage=$(mktemp -d "$out/stage.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p "$stage/rootfs/bin"
+
+cd "$repo"
+host=$(rustc -vV | sed -n 's/^host: //p')
+lld=$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld
+
+"${CC:-clang}" --target=riscv64-unknown-elf -march=rv64im -mabi=lp64 -O2 \
+    -ffreestanding -fno-pic -mno-relax -c "$runner/app/hello.c" \
+    -o "$stage/hello.o"
+"$lld" -flavor gnu -static -nostdlib -T "$runner/app/hello.ld" \
+    "$stage/hello.o" -o "$stage/hello"
+cargo run --quiet --release -p litebox_syscall_rewriter -- "$stage/hello" \
+    -o "$stage/rootfs/bin/hello"
+# Fix the archive's metadata so that the image depends only on the sources,
+# not on the umask, inherited set-group-ID bits, the user or the build time.
+tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 \
+    --mode=u=rwX,go=rX,ug-s --sort=name -C "$stage/rootfs" -cf "$stage/rootfs.tar" bin
+# Other runs may be reading the archive, so replace it in one step, and
+# replace whatever is at its path, even a symbolic link to a directory.
+mv -fT -- "$stage/rootfs.tar" "$out/rootfs.tar"
+
+# The runner's own rust-toolchain.toml and .cargo/config.toml select the
+# nightly toolchain and the Magnetar target.
+cd "$runner"
+LITEBOX_MAGNETAR_ROOTFS=$out/rootfs.tar LITEBOX_MAGNETAR_PROGRAM=/bin/hello \
+    cargo build --release
+image=$CARGO_TARGET_DIR/riscv64im-magnetar/release/litebox_runner_magnetar
+echo "image: $image"
+
+if $run; then
+    # The arguments name the symbols of the console buffer and its length.
+    cd "$repo"
+    cargo run --quiet --release --manifest-path dev_tools/magnetar_run/Cargo.toml -- \
+        "$image" --console LITEBOX_CONSOLE_BYTES LITEBOX_CONSOLE_LEN "$@"
+fi

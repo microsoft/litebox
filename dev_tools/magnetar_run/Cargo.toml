@@ -1,0 +1,22 @@
+[package]
+name = "magnetar_run"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "Runs a Magnetar zkVM guest image on Magnetar's executor, for developing LiteBox's Magnetar runner"
+publish = false
+
+# A workspace of its own, so that Magnetar's dependencies stay out of LiteBox's
+# lockfile and builds (see README.md).
+[workspace]
+
+[dependencies]
+anyhow = "1.0.99"
+clap = { version = "4.5.33", features = ["derive"] }
+# Magnetar v0.1.0-alpha.
+magnetar-prover = { git = "https://github.com/microsoft/magnetar", rev = "a3df18d70e1d586500489776b92542880de73116" }
+# For key generation's checks of the image, which the prover's do not cover.
+magnetar-verifier = { git = "https://github.com/microsoft/magnetar", rev = "a3df18d70e1d586500489776b92542880de73116" }
+object = { version = "0.37", default-features = false, features = ["read", "elf", "std"] }
+rustc-demangle = { version = "0.1", default-features = false }
