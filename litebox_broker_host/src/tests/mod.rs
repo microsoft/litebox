@@ -27,6 +27,7 @@ mod association;
 mod channel;
 mod fd;
 mod file;
+mod in_process;
 mod process;
 mod random;
 mod readiness;

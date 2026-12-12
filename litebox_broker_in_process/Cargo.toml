@@ -1,0 +1,23 @@
+[package]
+name = "litebox_broker_in_process"
+version = "0.1.0"
+edition = "2024"
+description = "A broker that runs in the same image as LiteBox, for single-image platforms without a host"
+
+[dependencies]
+litebox = { path = "../litebox/", version = "0.1.0" }
+litebox_broker_core = { path = "../litebox_broker_core", version = "0.1.0" }
+litebox_broker_host = { path = "../litebox_broker_host", version = "0.1.0" }
+litebox_broker_local = { path = "../litebox_broker_local", version = "0.1.0" }
+litebox_broker_protocol = { path = "../litebox_broker_protocol", version = "0.1.0" }
+litebox_broker_transport = { path = "../litebox_broker_transport", version = "0.1.0" }
+litebox_platform = { path = "../litebox_platform", version = "0.1.0" }
+spin = { version = "0.9.8", default-features = false, features = ["once"] }
+thiserror = { version = "2.0.6", default-features = false }
+
+[dev-dependencies]
+litebox_broker_core = { path = "../litebox_broker_core", version = "0.1.0", features = ["test-std-platform"] }
+tar-core = { version = "0.1", default-features = false }
+
+[lints]
+workspace = true

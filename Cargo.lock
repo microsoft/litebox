@@ -1820,6 +1820,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "litebox_broker_in_process"
+version = "0.1.0"
+dependencies = [
+ "litebox",
+ "litebox_broker_core",
+ "litebox_broker_host",
+ "litebox_broker_local",
+ "litebox_broker_protocol",
+ "litebox_broker_transport",
+ "litebox_platform",
+ "spin 0.9.8",
+ "tar-core",
+ "thiserror 2.0.17",
+]
+
+[[package]]
 name = "litebox_broker_local"
 version = "0.1.0"
 dependencies = [
