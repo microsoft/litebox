@@ -163,15 +163,16 @@ struct CliArgs {
     /// In host mode, each guest socket is a socket of the namespace, bound at the address and port
     /// the guest asks for. A guest can bind only addresses the namespace owns, whatever
     /// `ip_nonlocal_bind` says. The broker's guest sockets share ports among themselves by Linux's
-    /// rules, except that on Windows, a socket accepted from a host client takes its listener's
-    /// SO_REUSEADDR as it is accepted, a socket that stops sharing its port keeps sharing sockets
-    /// off it, and a port that a connection holds after both sides closed it (TIME_WAIT) may be
-    /// bound again at once. Host programs share ports with guest sockets by the host's own rules;
-    /// on Windows, any that sets SO_REUSEADDR can, and so can another broker's guest sockets. When
-    /// a wildcard listener closes, its port stays bound on every address until the sockets it
-    /// accepted in memory close. --allow-tcp-source admits clients of guest listeners by their own
-    /// addresses, and --allow-udp-source admits senders to guest UDP sockets the same way. Host
-    /// mode rejects --publish and --publish-listener-ip.
+    /// rules, with three differences on Windows: a socket accepted from a host client takes its
+    /// listener's SO_REUSEADDR when it is accepted, not when the client connects; once a socket
+    /// stops sharing its port, later binds cannot share it, though Linux may still allow them; and
+    /// a port that a connection holds after both sides closed it (TIME_WAIT) may be bound again at
+    /// once. Host programs share ports with guest sockets by the host's own rules; on Windows, any
+    /// that sets SO_REUSEADDR can share a guest socket's port, and so can another broker's guest
+    /// sockets. When a wildcard listener closes, its port stays bound on every address until the
+    /// sockets it accepted in memory close. --allow-tcp-source admits clients of guest listeners by
+    /// their own addresses, and --allow-udp-source admits senders to guest UDP sockets the same
+    /// way. Host mode rejects --publish and --publish-listener-ip.
     ///
     /// In host mode, a guest connection to one of this broker's guest listeners at one of the
     /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that

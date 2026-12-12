@@ -1,8 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The rules that a host-addressed guest's sockets follow among themselves when they bind and
-//! listen, for a host whose sockets do not follow them natively.
+//! A table of a host-addressed guest's socket binds, which holds the guest's sockets to Linux's
+//! rules among themselves when they bind and listen, on a host whose sockets do not follow those
+//! rules natively.
 //!
 //! Two binds overlap if their ports are equal and their IP addresses are equal or either is the
 //! wildcard address. A bind, or a listen, conflicts with another socket's overlapping bind unless
@@ -10,10 +11,10 @@
 //! rules are Linux's for sockets without `SO_REUSEPORT` or a bound device. A UDP socket never
 //! listens.
 //!
-//! A port that the host chooses, for a bind at port 0 or for a connect, conflicts with no bind.
-//! A connect and an accepted connection take their addresses without a check, as a connect moves
-//! a socket bound at the wildcard address to its exact source address. As on Linux, a port that
-//! the host chose for a connect is released once the connection ends.
+//! For a bind at port 0, or for a connect, the host chooses a port that conflicts with no bind. A
+//! connect and an accepted connection take their addresses without a check, including a connect
+//! that moves a socket bound at the wildcard address to its exact source address. As on Linux, a
+//! port that the host chose for a connect is released once the connection ends.
 //!
 //! The rules leave out connections that linger after they end (`TIME_WAIT`), whose ports Linux
 //! keeps from overlapping binds as if their sockets were still bound there.
@@ -28,7 +29,7 @@ pub(super) enum Transport {
     Udp,
 }
 
-/// Identifies a bind in [`GuestBinds`].
+/// Identifies a bind in [`GuestBindTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BindId {
     transport: Transport,
@@ -46,13 +47,13 @@ pub(super) struct Bind {
 }
 
 /// The binds of a host's guest sockets, by transport and port.
-pub(super) struct GuestBinds {
+pub(super) struct GuestBindTable {
     next_serial: u64,
     tcp: BTreeMap<u16, Vec<Bind>>,
     udp: BTreeMap<u16, Vec<Bind>>,
 }
 
-impl GuestBinds {
+impl GuestBindTable {
     pub(super) const fn new() -> Self {
         Self {
             next_serial: 0,
@@ -61,8 +62,8 @@ impl GuestBinds {
         }
     }
 
-    /// Whether a socket that shares its address if `reuse_address` may bind, or listen, at
-    /// `address`, whose port is nonzero, among every bind but `except`.
+    /// Whether a socket may bind or listen at `address`, whose port is nonzero, given every bind
+    /// but `except`. `reuse_address` says whether the socket shares its address.
     pub(super) fn admits(
         &self,
         transport: Transport,
@@ -169,7 +170,7 @@ fn overlap(a: Ipv4Addr, b: Ipv4Addr) -> bool {
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    use super::{GuestBinds, Transport};
+    use super::{GuestBindTable, Transport};
 
     const PORT: u16 = 5000;
     const WILDCARD: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT);
@@ -184,7 +185,7 @@ mod tests {
             (LOOPBACK, WILDCARD),
             (LOOPBACK, LOOPBACK),
         ] {
-            let mut binds = GuestBinds::new();
+            let mut binds = GuestBindTable::new();
             let id = binds.insert(Transport::Tcp, first, true);
             assert!(!binds.admits(Transport::Tcp, second, false, None));
             assert!(binds.admits(Transport::Tcp, second, true, None));
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn binds_at_other_exact_addresses_ports_or_transports_do_not_conflict() {
-        let mut binds = GuestBinds::new();
+        let mut binds = GuestBindTable::new();
         let id = binds.insert(Transport::Tcp, LOOPBACK, false);
         binds.get_mut(id).listening = true;
         assert!(binds.admits(Transport::Tcp, OTHER_LOOPBACK, false, None));
@@ -211,7 +212,7 @@ mod tests {
     /// socket that listens or does not share.
     #[test]
     fn a_listen_conflicts_with_other_binds_only() {
-        let mut binds = GuestBinds::new();
+        let mut binds = GuestBindTable::new();
         let listener = binds.insert(Transport::Tcp, WILDCARD, true);
         let sharing = binds.insert(Transport::Tcp, LOOPBACK, true);
         assert!(binds.admits_listen(listener));
@@ -228,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_removed_bind_conflicts_with_nothing() {
-        let mut binds = GuestBinds::new();
+        let mut binds = GuestBindTable::new();
         let first = binds.insert(Transport::Udp, WILDCARD, false);
         let second = binds.insert(Transport::Udp, LOOPBACK, false);
         binds.remove(first);
@@ -250,7 +251,7 @@ mod tests {
         use crate::socket::tests::{in_network_namespace_at, ip};
 
         in_network_namespace_at(
-            "socket::host::guest_binds::tests::the_rules_admit_what_linux_does",
+            "socket::host::guest_bind_table::tests::the_rules_admit_what_linux_does",
             || {
                 ip("link set lo up");
                 check_the_rules_against_linux();
@@ -290,7 +291,7 @@ mod tests {
                 .unwrap();
             let port = probe.local_address().unwrap().port();
             drop(probe);
-            let mut binds = GuestBinds::new();
+            let mut binds = GuestBindTable::new();
             let mut sockets = Vec::new();
             for step in 0..STEPS {
                 let context = format!("{transport:?} step {step}");
