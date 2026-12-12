@@ -37,7 +37,7 @@ use litebox_broker_core::BrokerError;
 use super::direct::RawParts;
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
-mod guest_binds;
+mod guest_bind_table;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -180,9 +180,9 @@ pub(crate) trait HostSocket: Sized + Send {
     ///
     /// With `reuse_address`, the socket shares the address with other sockets that share theirs.
     /// Among guest sockets, every host applies Linux's rules, natively or not: two binds at the
-    /// same port conflict if their addresses are equal or either is the wildcard address, unless
-    /// both sockets share their addresses and the earlier one does not listen. A listen conflicts
-    /// with other sockets' binds in the same way. Guest sockets are the sockets bound here or
+    /// same port overlap if their addresses are equal or either is the wildcard address. A bind or
+    /// a listen conflicts with another socket's overlapping bind unless both sockets share their
+    /// addresses and the other one does not listen. Guest sockets are the sockets bound here or
     /// [prepared to connect](Self::prepare_guest_connect), and the connections their listeners
     /// accept. Against other sockets, the host's own rules apply.
     ///
@@ -371,8 +371,8 @@ pub(crate) trait HostSocket: Sized + Send {
     fn connect_pending(&self) -> Result<bool, Self::Errno>;
 
     /// Reports whether a TCP socket's established connection is known to have ended, by closing
-    /// both ways or by a reset. An ended connection no longer holds its pair of addresses among
-    /// the guest's connections, though the host may hold the pair until the last acknowledgment
+    /// both ways or by a reset. An ended connection no longer keeps the guest's other connections
+    /// off its pair of addresses, though the host may hold the pair until the last acknowledgment
     /// arrives or `TIME_WAIT` ends. A host may also report a connect still in progress as ended. A
     /// host that cannot tell reports `false`.
     fn connection_ended(&self) -> Result<bool, Self::Errno> {
@@ -380,9 +380,9 @@ pub(crate) trait HostSocket: Sized + Send {
     }
 
     /// Tells the host that a TCP socket's connection ended, by closing both ways, by a reset, or
-    /// by another error, while the socket stays open. As on Linux once the connection ends, a port
-    /// that the host chose for the socket's connect is then free for guest sockets to bind. A host
-    /// that frees the port by itself does nothing.
+    /// by another error, while the socket stays open. A port that the host chose for the socket's
+    /// connect is then free for guest sockets to bind, as on Linux. A host that frees the port by
+    /// itself does nothing.
     fn release_connect_port(&self) {}
 
     /// Sets whether a TCP socket sends small segments without delay.

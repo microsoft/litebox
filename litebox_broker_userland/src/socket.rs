@@ -23,12 +23,12 @@
 //! never takes a `state` while holding `topology` or a leaf, and never holds
 //! two leaves at once. On Windows, the host takes two locks of its own under
 //! any of these: an accept takes `inheritable`, and a guest socket's host
-//! socket takes `guest_binds` to bind, listen, connect, accept, disconnect,
-//! close, release the port a connect took, or change `SO_REUSEADDR`. Both are
-//! innermost: nothing is taken while holding either. Every
-//! readiness publication goes through the socket's `inbox`, so the published
-//! value always combines the socket's own readiness with what other sockets
-//! posted.
+//! socket takes `guest_bind_table` to bind, listen, connect, accept,
+//! disconnect, close, release the port a connect took, or change
+//! `SO_REUSEADDR`. Both are innermost: nothing is taken while holding
+//! either. Every readiness publication goes through the socket's `inbox`,
+//! so the published value always combines the socket's own readiness with
+//! what other sockets posted.
 //!
 //! An internal connection between guest sockets is an in-memory
 //! [`stream`](litebox_broker_core::socket::stream) rather than a host
@@ -181,13 +181,18 @@ impl UserlandSocketProvider {
     ///
     /// The broker's guest sockets bind, listen at, and share ports among themselves by Linux's
     /// rules on every host; on Windows, the broker holds them to these rules itself. A few
-    /// differences remain there: a socket accepted from a host client takes its listener's
-    /// `SO_REUSEADDR` as it is accepted, rather than as the client connects; a port that a
-    /// connection holds after both sides closed it (`TIME_WAIT`) may be bound again at once; and a
-    /// socket that stops sharing its port keeps sockets that share it off the port, where Linux may
-    /// still let them in. Host programs follow the host's own rules: on Windows, one that sets
-    /// `SO_REUSEADDR` can share any guest socket's port, even a listener's, and so can another
-    /// broker's guest sockets.
+    /// differences remain there:
+    ///
+    /// - A socket accepted from a host client takes its listener's `SO_REUSEADDR` when it is
+    ///   accepted, not when the client connects.
+    /// - Once a socket stops sharing its port, later binds cannot share it, though Linux may still
+    ///   allow them.
+    /// - A port that a connection holds after both sides closed it (`TIME_WAIT`) may be bound
+    ///   again at once.
+    ///
+    /// Host programs follow the host's own rules: on Windows, one that sets `SO_REUSEADDR` can
+    /// share any guest socket's port, even a listener's, and so can another broker's guest
+    /// sockets.
     ///
     /// In this mode, `publishing` may set only `tcp_sources` and `udp_sources`: the networks whose
     /// host clients the guest's TCP listeners admit, and whose host datagrams the guest's UDP
@@ -207,8 +212,8 @@ impl UserlandSocketProvider {
     /// host while they are open, more conservatively than native connections' ports. A listener
     /// that stops listening keeps its host socket bound, but not listening, at least until the last
     /// socket it accepted in memory closes. A wildcard listener thus holds its port on every host
-    /// address while its accepted sockets drain. Meanwhile, another socket can bind the port only
-    /// if it and every socket still sharing the port set `SO_REUSEADDR`, where the host lets them.
+    /// address while its accepted sockets drain. Meanwhile, another guest socket can bind the port
+    /// only if it and every socket still sharing the port set `SO_REUSEADDR`.
     pub fn with_addressing(
         max_sockets: usize,
         max_sockets_per_process: usize,

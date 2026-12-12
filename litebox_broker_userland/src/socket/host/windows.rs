@@ -37,7 +37,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::core::GUID;
 
-use super::guest_binds::{BindId, GuestBinds, Transport};
+use super::guest_bind_table::{BindId, GuestBindTable, Transport};
 use super::{
     Host, HostErrno, HostEventBuffer, HostPoller, HostSocket, HostWaiter, Interest, LISTEN_BACKLOG,
     ReceiveMode, SocketEvents, WAKE_TOKEN,
@@ -71,17 +71,17 @@ struct Shared {
     inheritable: RwLock<()>,
     /// The binds of guest sockets, which Winsock alone would not hold to Linux's rules. A thread
     /// that holds it must not drop a [`Socket`], whose drop takes it.
-    guest_binds: Mutex<GuestBinds>,
+    guest_bind_table: Mutex<GuestBindTable>,
 }
 
 static SHARED: Shared = Shared {
     inheritable: RwLock::new(()),
-    guest_binds: Mutex::new(GuestBinds::new()),
+    guest_bind_table: Mutex::new(GuestBindTable::new()),
 };
 
-fn guest_binds() -> MutexGuard<'static, GuestBinds> {
+fn guest_bind_table() -> MutexGuard<'static, GuestBindTable> {
     SHARED
-        .guest_binds
+        .guest_bind_table
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -180,8 +180,8 @@ impl fmt::Display for Errno {
 /// A nonblocking, non-inheritable IPv4 host socket.
 pub(crate) struct Socket {
     source: Source,
-    /// Dropped after `source`, so that a bind leaves [`Shared::guest_binds`] only once Winsock
-    /// has released its port.
+    /// The socket's place among the guest sockets. Dropped after `source`, so that a bind leaves
+    /// [`Shared::guest_bind_table`] only once Winsock has released its port.
     guest: GuestState,
     /// Whether the poller watches the socket.
     registered: bool,
@@ -197,37 +197,38 @@ pub(crate) struct Socket {
     udp_peer: Cell<Option<SocketAddrV4>>,
     /// Winsock's `WSARecvMsg`, once [`HostSocket::report_destinations`] looked it up.
     receive_message: Cell<LPFN_WSARECVMSG>,
-    /// The `SO_REUSEADDR` that [`HostSocket::set_reuse_address`] last set. [`GuestBinds`] holds a
-    /// guest socket to it, while Winsock's own stays on: see [`HostSocket::bind_as_guest`].
+    /// The `SO_REUSEADDR` that [`HostSocket::set_reuse_address`] last set. [`GuestBindTable`] holds
+    /// a guest socket to it, while Winsock's own stays on: see [`HostSocket::bind_as_guest`].
     reuse_address: Cell<bool>,
     /// The address of the socket's bind at an explicit port, which [`HostSocket::disconnect`]
     /// makes again.
     explicit_bind: Cell<Option<SocketAddrV4>>,
-    /// The guest socket's bind is at the port that the host chose as the socket connected, which
-    /// [`HostSocket::release_connect_port`] releases.
+    /// Whether the guest socket's bind is at the port that the host chose as the socket connected,
+    /// which [`HostSocket::release_connect_port`] releases.
     connect_chose_port: Cell<bool>,
 }
 
-/// A socket's place among the guest sockets, which [`Shared::guest_binds`] holds to Linux's rules.
+/// A socket's place among the guest sockets, which [`Shared::guest_bind_table`] holds to Linux's
+/// rules.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Guest {
     /// Not a guest socket.
     #[default]
     No,
-    /// A guest socket with no bind in [`Shared::guest_binds`].
+    /// A guest socket with no bind in [`Shared::guest_bind_table`].
     Unbound,
     /// A guest socket with the bind `BindId`.
     Bound(BindId),
 }
 
-/// A socket's [`Guest`] place, whose bind leaves [`Shared::guest_binds`] as the socket drops.
+/// A socket's [`Guest`] place, whose bind leaves [`Shared::guest_bind_table`] as the socket drops.
 #[derive(Default)]
 struct GuestState(Cell<Guest>);
 
 impl Drop for GuestState {
     fn drop(&mut self) {
         if let Guest::Bound(id) = self.0.get() {
-            guest_binds().remove(id);
+            guest_bind_table().remove(id);
         }
     }
 }
@@ -263,7 +264,7 @@ impl Socket {
         Ok(())
     }
 
-    /// Lets a guest socket bind wherever [`GuestBinds`] allows, with Winsock's `SO_REUSEADDR`
+    /// Lets a guest socket bind wherever [`GuestBindTable`] allows, with Winsock's `SO_REUSEADDR`
     /// whether or not the guest shares its address: see [`HostSocket::bind_as_guest`].
     fn share_with_guests(&self) -> Result<(), Errno> {
         Ok(self.socket().set_reuse_address(true)?)
@@ -271,7 +272,7 @@ impl Socket {
 
     /// Records where the host bound a guest socket as it connected: at the port it chose for an
     /// unbound socket, and at the source address for one bound at the wildcard address.
-    fn record_connect(&self, binds: &mut GuestBinds) {
+    fn record_connect(&self, binds: &mut GuestBindTable) {
         // Best effort: if Winsock does not report the local address, other guest sockets may bind
         // an unbound socket's port, and a bound socket stays at the wildcard address.
         let Ok(local) = self.local_address() else {
@@ -473,7 +474,7 @@ impl HostSocket for Socket {
     /// watch. mio reports a connection to accept on a watched stream as readable, as it does on a
     /// listener, and [`Self::accept`] accepts on either.
     ///
-    /// A guest socket listens only where [`GuestBinds`] allows.
+    /// A guest socket listens only where [`GuestBindTable`] allows.
     fn listen(&self, backlog: u32) -> Result<(), Errno> {
         let listen = || {
             Ok(self
@@ -483,7 +484,7 @@ impl HostSocket for Socket {
         let Guest::Bound(id) = self.guest.0.get() else {
             return listen();
         };
-        let mut binds = guest_binds();
+        let mut binds = guest_bind_table();
         if binds.get(id).listening {
             return listen();
         }
@@ -530,10 +531,10 @@ impl HostSocket for Socket {
         let accepted = Self::new(Source::Tcp(stream));
         accepted.reuse_address.set(self.reuse_address.get());
         if self.guest.0.get() != Guest::No {
-            // Like a connect, an accepted socket's port is kept from other guest sockets as far
-            // as its local address is known.
+            // Like a connect, an accepted socket keeps its port from other guest sockets, if
+            // Winsock reports its local address.
             let guest = match accepted.local_address() {
-                Ok(local) => Guest::Bound(guest_binds().insert(
+                Ok(local) => Guest::Bound(guest_bind_table().insert(
                     Transport::Tcp,
                     local,
                     accepted.reuse_address.get(),
@@ -558,20 +559,21 @@ impl HostSocket for Socket {
 
     /// Winsock alone would not hold guest sockets to Linux's rules: a socket with `SO_REUSEADDR`
     /// may bind a port that another one listens at, and a bind at an exact address may share the
-    /// port of one at the wildcard address. So [`GuestBinds`] checks each guest socket's bind and
-    /// listen first. The socket then binds with Winsock's `SO_REUSEADDR`, whether or not it shares
-    /// its address, so that Winsock allows whatever the rules allow among guest sockets, whenever
-    /// they change `SO_REUSEADDR`. Host programs can then share the port only if they set
-    /// `SO_REUSEADDR` too.
+    /// port of one at the wildcard address. So [`GuestBindTable`] checks each guest socket's bind
+    /// and listen first. The socket then binds with Winsock's `SO_REUSEADDR`, whether or not it
+    /// shares its address, so that Winsock allows whatever the rules allow among guest sockets,
+    /// even after they change `SO_REUSEADDR`. Host programs can then share the port only if they
+    /// set `SO_REUSEADDR` too.
     ///
-    /// A bind at an address that the host does not own fails as such even where the rules refuse
-    /// it, as on Linux, which checks the address first. Winsock refuses some binds that conflict
-    /// with a host program's, and binds at ports the host excludes (e.g., for Hyper-V), as denied,
-    /// though no privilege would allow them, so those report [`HostErrno::ADDRINUSE`].
+    /// As on Linux, which checks the address first, a bind at an address that the host does not
+    /// own fails with [`HostErrno::ADDRNOTAVAIL`] even where the rules refuse it too. Winsock
+    /// reports some binds as access denied, though no privilege would allow them: binds that
+    /// conflict with a host program's, and binds at ports the host reserves (e.g., for Hyper-V).
+    /// Those report [`HostErrno::ADDRINUSE`].
     fn bind_as_guest(&self, address: SocketAddrV4, reuse_address: bool) -> Result<(), Errno> {
         self.reuse_address.set(reuse_address);
         let transport = self.transport();
-        let mut binds = guest_binds();
+        let mut binds = guest_bind_table();
         if address.port() != 0 && !binds.admits(transport, address, reuse_address, None) {
             drop(binds);
             let ip = *address.ip();
@@ -627,7 +629,7 @@ impl HostSocket for Socket {
             report_icmp_errors(self.raw(), SIO_UDP_CONNRESET, true)?;
         }
         // Held from the connect until the socket's bind is recorded.
-        let mut binds = (self.guest.0.get() != Guest::No).then(guest_binds);
+        let mut binds = (self.guest.0.get() != Guest::No).then(guest_bind_table);
         match self.socket().connect(&SockAddr::from(address)) {
             Ok(()) => {
                 if !self.is_tcp() {
@@ -686,10 +688,10 @@ impl HostSocket for Socket {
 
     /// Winsock cannot disconnect a socket in place, so this closes the socket and binds a new one
     /// where it was bound at an explicit port, as [`Self::bind_as_guest`] would. The old socket
-    /// closes abortively, which resets an established connection and the connections it did not
-    /// accept. The new socket keeps only the old one's [`Self::reuse_address`]; the provider sets
-    /// the other options again as it connects or accepts. A guest socket keeps its place among the
-    /// guest sockets meanwhile.
+    /// closes abortively: a connected socket resets its connection, and a listener resets the
+    /// connections it did not accept. The new socket keeps only the old one's
+    /// [`Self::reuse_address`]; the provider sets the other options again as it connects or
+    /// accepts. A guest socket keeps its place among the guest sockets meanwhile.
     ///
     /// A host program may take the port before the new socket binds it.
     fn disconnect(&mut self) -> Result<(), Errno> {
@@ -699,7 +701,7 @@ impl HostSocket for Socket {
         let socket = open(Type::STREAM, Protocol::TCP)?;
         self.set_linger_zero()?;
         let guest = self.guest.0.get();
-        let mut binds = (guest != Guest::No).then(guest_binds);
+        let mut binds = (guest != Guest::No).then(guest_bind_table);
         // Dropping the old socket closes it, which frees its port for the new one.
         self.source = Source::Tcp(TcpStream::from_std(socket.into()));
         self.read_shutdown.set(false);
@@ -995,11 +997,11 @@ impl HostSocket for Socket {
         Ok(seconds == u32::MAX)
     }
 
-    /// Winsock reports the connection's state to `SIO_TCP_INFO`, from Windows 10 version 1703 on.
-    /// It may instead fail the query on a connection that ended.
+    /// Winsock reports the connection's state through `SIO_TCP_INFO`, from Windows 10 version 1703
+    /// on. It may instead fail the query on a connection that ended.
     ///
     /// The connection ends once both sides have closed it, without waiting for the last
-    /// acknowledgment: Winsock reports no event as that arrives.
+    /// acknowledgment: Winsock raises no event when that arrives.
     fn connection_ended(&self) -> Result<bool, Errno> {
         let version = 0_u32;
         let mut info = TCP_INFO_v0::default();
@@ -1035,7 +1037,7 @@ impl HostSocket for Socket {
         if self.connect_chose_port.take()
             && let Guest::Bound(id) = self.guest.0.get()
         {
-            guest_binds().remove(id);
+            guest_bind_table().remove(id);
             self.guest.0.set(Guest::Unbound);
         }
     }
@@ -1062,12 +1064,12 @@ impl HostSocket for Socket {
         Ok(self.socket().set_linger(Some(Duration::ZERO))?)
     }
 
-    /// Winsock's own `SO_REUSEADDR` stays on for a guest socket, and [`GuestBinds`] applies a
+    /// Winsock's own `SO_REUSEADDR` stays on for a guest socket, and [`GuestBindTable`] applies a
     /// change at once among the guest sockets.
     fn set_reuse_address(&self, value: bool) -> Result<(), Errno> {
         self.reuse_address.set(value);
         if let Guest::Bound(id) = self.guest.0.get() {
-            guest_binds().get_mut(id).reuse_address = value;
+            guest_bind_table().get_mut(id).reuse_address = value;
         }
         Ok(())
     }
@@ -1904,8 +1906,8 @@ mod tests {
         assert!(a_host_program_can_bind(address, true));
     }
 
-    /// As on Linux, a bind at an address that the host does not own fails as such, even if it
-    /// conflicts with another guest socket's bind too.
+    /// As on Linux, a bind at an address that the host does not own fails with `ADDRNOTAVAIL`,
+    /// even if it conflicts with another guest socket's bind too.
     #[test]
     fn a_bind_at_an_address_the_host_does_not_own_fails_as_such() {
         let port = unused_port(Ipv4Addr::UNSPECIFIED);
