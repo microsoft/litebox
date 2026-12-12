@@ -1,0 +1,4 @@
+[toolchain]
+# Nightly is required for `-Z build-std`, as Magnetar is a custom target.
+channel = "nightly-2026-08-15"
+components = ["rust-src"]
