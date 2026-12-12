@@ -67,7 +67,10 @@
 # The hosted tests, only with -t, run litebox_runner_linux_userland/tests/*.c,
 # built static as /hosted/<name> (in litebox_runner_vm_kernel/tests below):
 #   hosted: each program of hosted_gating.txt must exit 0.
-#   hosted_dedicated: the runs in hosted_dedicated.json.
+#   hosted_dedicated: the runs in hosted_dedicated.json, with the socket policy
+#     hosted_dedicated.policy.txt. Runs with `"host_servers": true` (their
+#     consecutive ports as arguments) get servers at the gateway from
+#     broker_test_servers, which must pass too: under Cloud Hypervisor only.
 #   hosted_init: a boot each of hosted_init.json's programs, as litebox.init:
 #     an ordinary process 1 (debug kernels only) unless `as_init`, with
 #     `kernel_args`, if any; its console must contain
@@ -93,7 +96,8 @@
 #
 # Under Cloud Hypervisor, the VMs run in a network namespace of the run's own,
 # made with (passwordless) sudo, where a TAP device has the guest's gateway
-# (10.0.2.1) and the echo server (10.0.2.100:7).
+# (10.0.2.1) and the echo server (10.0.2.100:7), and ICMP errors are not
+# rate-limited, as on loopback.
 #
 # With VM_CPUS above 4, the preempt test is skipped: it checks preemption
 # with 8 CPU-bound programs. With fewer than 2, the smp test is skipped: it
@@ -145,6 +149,7 @@ USERLAND_DIR="$REPO_DIR/litebox_runner_linux_on_vm_userland"
 TESTS_DIR="$KERNEL_DIR/tests/linux"
 HOSTED_TESTS_DIR="$REPO_DIR/litebox_runner_linux_userland/tests"
 HOSTED_DEDICATED="$KERNEL_DIR/tests/hosted_dedicated.json"
+HOSTED_DEDICATED_POLICY="$KERNEL_DIR/tests/hosted_dedicated.policy.txt"
 HOSTED_INIT="$KERNEL_DIR/tests/hosted_init.json"
 HOSTED_SKIPPED="$KERNEL_DIR/tests/hosted_skipped.json"
 HOSTED_GATING="$KERNEL_DIR/tests/hosted_gating.txt"
@@ -266,10 +271,11 @@ if [[ $hosted -ne 0 ]]; then
     # STATUS|...`), and prints the programs to build.
     mkdir -p "$WORK/rootfs/hosted/init" "$WORK/hosted_init"
     hosted_programs=$(python3 - "$HOSTED_TESTS_DIR" "$HOSTED_GATING" "$HOSTED_SKIPPED" \
-        "$HOSTED_DEDICATED" "$HOSTED_INIT" "$WORK" <<'EOF'
+        "$HOSTED_DEDICATED" "$HOSTED_INIT" "$WORK" "$VMM" <<'EOF'
 import json, pathlib, re, sys
 
-tests, gating_path, skipped_path, dedicated_path, init_path, work = map(pathlib.Path, sys.argv[1:])
+tests, gating_path, skipped_path, dedicated_path, init_path, work = map(pathlib.Path, sys.argv[1:7])
+vmm = sys.argv[7]
 
 
 def warn(message):
@@ -303,8 +309,30 @@ dedicated = [run for run in json.loads(dedicated_path.read_text())
              if runnable(json.dumps(run), dedicated_path.name)]
 init = [entry for entry in json.loads(init_path.read_text())
         if runnable(json.dumps(entry), init_path.name)]
-(work / "hosted_dedicated.json").write_text(json.dumps(dedicated, indent=1))
 elsewhere = set(re.findall(r"/hosted/(\w+)", json.dumps(dedicated) + json.dumps(init)))
+# broker_test_servers' arguments: each kept `host_servers` run's program and first port.
+served = [run for run in dedicated if run.get("host_servers")]
+for run in served:
+    if run.get("min_reflected_syscalls") or run.get("replay"):
+        sys.exit(f"error: {dedicated_path}: a run with host servers cannot be counted (it would "
+                 f"boot apart from them): {run['argv']}")
+if served and vmm != "cloud-hypervisor":
+    warn(f"{dedicated_path.name}: {len(served)} runs need host servers, which only Cloud "
+         "Hypervisor's network has: skipped")
+    dedicated = [run for run in dedicated if not run.get("host_servers")]
+    served = []
+servers = []
+for run in served:
+    program, *ports = run["argv"]
+    if not (ports and all(port.isdigit() for port in ports)
+            and [int(port) for port in ports] == list(range(int(ports[0]), int(ports[0]) + len(ports)))):
+        sys.exit(f"error: {dedicated_path}: host servers' ports must be consecutive: {run['argv']}")
+    servers += [pathlib.PurePosixPath(program).name, ports[0]]
+(work / "hosted_dedicated.servers").write_text("".join(f"{arg}\n" for arg in servers))
+for run in dedicated:
+    run.pop("host_servers", None)
+(work / "hosted_dedicated.json").write_text(json.dumps(dedicated, indent=1))
+built = set(re.findall(r"/hosted/(\w+)", json.dumps(dedicated) + json.dumps(init)))
 
 # The sweep's programs: gating, unlisted, or skipped as known bad.
 sweep = exists - set(lists["DEDICATED_C_TESTS"] + lists["HELPER_C_PROGRAMS"])
@@ -354,7 +382,7 @@ for entry in init:
         (work / "hosted_init" / f"{name}.console").write_text(entry["expect_console"])
 (work / "hosted_init.boots").write_text("".join(boots))
 
-print("\n".join(sorted({"vfork_exec_child"} | elsewhere | {name[:-2] for name in sweep & gating})))
+print("\n".join(sorted({"vfork_exec_child"} | built | {name[:-2] for name in sweep & gating})))
 EOF
     )
     if is_selected hosted_unlisted && ! compgen -G "$WORK/hosted_unlisted/*.json" >/dev/null
@@ -389,6 +417,7 @@ if [[ $VMM == cloud-hypervisor ]]; then
     sudo -n ip -n "$ns" addr add 10.0.2.100/32 dev tap0
     sudo -n ip -n "$ns" link set tap0 up
     sudo -n ip netns exec "$ns" sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+    sudo -n ip netns exec "$ns" sysctl -qw net.ipv4.icmp_ratelimit=0
     # shellcheck disable=SC2034 # run_vm runs Cloud Hypervisor through it
     netns=(sudo -n ip netns exec "$ns" setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups --
         env "PATH=$PATH")
@@ -420,10 +449,12 @@ build_guest_service_and_client "$profile" "${cargo_flags[@]}"
 BROKER="$(target_dir "$REPO_DIR")/$profile/litebox-broker-userland"
 HOST_RUNNER="$(target_dir "$REPO_DIR")/$profile/litebox_runner_linux_userland"
 REWRITER="$(target_dir "$REPO_DIR")/$profile/litebox_syscall_rewriter"
+HOST_SERVERS="$(target_dir "$REPO_DIR")/$profile/broker_test_servers"
 # shellcheck disable=SC2086 # CARGO_BUILD is a command line
 (cd "$REPO_DIR" && $CARGO_BUILD "${cargo_flags[@]}" -p litebox_broker_userland \
-    -p litebox_runner_linux_userland -p litebox_syscall_rewriter)
-for f in "$KERNEL" "$USERLAND" "$GUEST_SERVICE" "$CLIENT" "$BROKER" "$HOST_RUNNER" "$REWRITER"; do
+    -p litebox_runner_linux_userland -p litebox_syscall_rewriter -p dev_test_support)
+for f in "$KERNEL" "$USERLAND" "$GUEST_SERVICE" "$CLIENT" "$BROKER" "$HOST_RUNNER" "$REWRITER" \
+    "$HOST_SERVERS"; do
     [[ -x $f ]] || { echo "error: the build did not produce $f" >&2; exit 2; }
 done
 echo "[*] kernel: $KERNEL"
@@ -580,8 +611,10 @@ pack_payload() {
     cp "$USERLAND" "$WORK/$1/linux-runner.elf"
     [[ $2 == "$WORK/$1/rootfs.tar" ]] || cp "$2" "$WORK/$1/rootfs.tar"
     local payload=(linux-runner.elf rootfs.tar)
-    if [[ -f "$TESTS_DIR/$1.policy.txt" ]]; then
-        cp "$TESTS_DIR/$1.policy.txt" "$WORK/$1/policy"
+    local policy="$TESTS_DIR/$1.policy.txt"
+    [[ $1 != hosted_dedicated ]] || policy=$HOSTED_DEDICATED_POLICY
+    if [[ -f $policy ]]; then
+        cp "$policy" "$WORK/$1/policy"
         payload+=(policy)
     fi
     if [[ $1 == virtiofs || $1 == *.virtiofs ]]; then
@@ -714,11 +747,42 @@ share_args() {
     esac
 }
 
+# Starts boot $1's host servers (see the header) as $servers, their standard
+# input on descriptor $servers_in, and waits until they are ready.
+start_host_servers() {
+    local programs
+    mapfile -t programs <"$WORK/hosted_dedicated.servers"
+    mkfifo "$WORK/$1.servers.in"
+    "${netns[@]}" "$HOST_SERVERS" 10.0.2.1 "${programs[@]}" \
+        <"$WORK/$1.servers.in" >"$WORK/$1.servers.out" 2>&1 &
+    servers=$!
+    exec {servers_in}>"$WORK/$1.servers.in"
+    local i status=0
+    # Not `kill -0`, which sudo may refuse as it starts.
+    for ((i = 0; i < 300; i++)); do
+        ! grep -qx ready "$WORK/$1.servers.out" || return 0
+        jobs -rp | grep -qx "$servers" || break
+        sleep 0.1
+    done
+    if jobs -rp | grep -qx "$servers"; then
+        echo "host servers did not start in 30s:"
+    else
+        wait "$servers" || status=$?
+        echo "host servers exited with status $status:"
+    fi
+    cat "$WORK/$1.servers.out"
+    return 1
+}
+
 # Boot $1's clients (see the header): the test client, with $client_args,
-# and the test's host client, if any, which the test client's failure stops.
+# and the test's host client, if any, which the test client's failure stops;
+# and hosted_dedicated's host servers, if any.
 run_clients() {
-    local host=
+    local host='' servers='' servers_in
     wait_vsock_started "$1" || return 1
+    if [[ $1 == hosted_dedicated && -s "$WORK/hosted_dedicated.servers" ]]; then
+        start_host_servers "$1" || return 1
+    fi
     if [[ -f "$TESTS_DIR/$test.host.py" ]]; then
         TIMEOUT=$TIMEOUT VSOCK_HALF_CLOSE=$half_close \
             python3 "$TESTS_DIR/$test.host.py" "$WORK/$1.vsock" "$WORK/$1.stdout" \
@@ -734,6 +798,14 @@ run_clients() {
             [[ $status -ne 0 ]] || status=1
             echo "host client $test.host.py:"
             cat "$WORK/$1.host"
+        }
+    fi
+    if [[ -n $servers ]]; then
+        exec {servers_in}>&-
+        wait "$servers" || {
+            [[ $status -ne 0 ]] || status=1
+            echo "host servers:"
+            cat "$WORK/$1.servers.out"
         }
     fi
     return "$status"

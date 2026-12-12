@@ -20,10 +20,17 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 ///
 /// Panics if the socket cannot be made.
 pub fn refusing_tcp_address() -> (impl Sized, SocketAddrV4) {
+    refusing_tcp_address_at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+}
+
+/// As [`refusing_tcp_address`], at `address` (port 0: any free one).
+///
+/// # Panics
+///
+/// Panics if the socket cannot be made.
+pub fn refusing_tcp_address_at(address: SocketAddrV4) -> (impl Send + 'static, SocketAddrV4) {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-    socket
-        .bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
-        .unwrap();
+    socket.bind(&address.into()).unwrap();
     let address = socket.local_addr().unwrap().as_socket_ipv4().unwrap();
     (socket, address)
 }
@@ -48,12 +55,7 @@ pub fn refusing_tcp_address() -> (impl Sized, SocketAddrV4) {
 pub fn refusing_udp_address() -> (impl Sized, SocketAddrV4) {
     #[cfg(target_os = "linux")]
     {
-        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let std::net::SocketAddr::V4(address) = socket.local_addr().unwrap() else {
-            unreachable!()
-        };
-        socket.connect(address).unwrap();
-        (socket, address)
+        refusing_udp_address_at(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
     }
     #[cfg(windows)]
     {
@@ -65,4 +67,19 @@ pub fn refusing_udp_address() -> (impl Sized, SocketAddrV4) {
             })
             .expect("no free TCP and UDP port below the dynamic port range")
     }
+}
+
+/// As [`refusing_udp_address`], at `address` (port 0: any free one).
+///
+/// # Panics
+///
+/// Panics if the port cannot be reserved.
+#[cfg(target_os = "linux")]
+pub fn refusing_udp_address_at(address: SocketAddrV4) -> (impl Send + 'static, SocketAddrV4) {
+    let socket = std::net::UdpSocket::bind(address).unwrap();
+    let std::net::SocketAddr::V4(address) = socket.local_addr().unwrap() else {
+        unreachable!()
+    };
+    socket.connect(address).unwrap();
+    (socket, address)
 }
