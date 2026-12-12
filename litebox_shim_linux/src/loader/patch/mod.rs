@@ -978,6 +978,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// address, writes the syscall entry point into its callback slot if it has
     /// one, finalizes it, and protects it RX.
     ///
+    /// If the platform pre-placed code at the trampoline's pages, maps those
+    /// without writing them instead, provided that they hold the trampoline as
+    /// it would be written.
+    ///
     /// Does nothing if the trampoline is already mapped or empty. On failure,
     /// the partially set-up trampoline is unmapped and `ENOMEM` is returned.
     fn map_pre_patched_trampoline(
@@ -997,6 +1001,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // object-span reservation, so validate ownership before MAP_FIXED.
         if !self.trampoline_range_is_safe_to_map(state, tramp_addr, tramp_len) {
             return Err(Errno::ENOMEM);
+        }
+        if let Some(mirror) = self
+            .global
+            .platform
+            .preplaced_code(tramp_addr..tramp_addr + tramp_len)
+        {
+            return self.map_preplaced_trampoline(state, syscall_entry, tramp_data, mirror, ended);
         }
         let alloc_result = self.do_mmap_trampoline(
             Some(tramp_addr),
@@ -1019,14 +1030,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         let tramp_ptr = UserPtrMut::<u8>::from_usize(tramp_addr);
 
-        // Write syscall entry point to the callback slot in the first 8 bytes.
-        if arch::PRE_PATCHED_CALLBACK_SLOT && tramp_data.len() >= 8 {
-            tramp_data[..8].copy_from_slice(&syscall_entry.to_le_bytes());
-        }
-
-        // Finalize in staging so an unfinalized trampoline is never published.
-        if let Err(e) = arch::finalize_trampoline(self.global.platform, &mut tramp_data) {
-            litebox_util_log::error!(err:% = e; "refusing to map a trampoline that could not be finalized");
+        if self
+            .stage_pre_patched_trampoline(syscall_entry, &mut tramp_data)
+            .is_err()
+        {
             self.unmap_trampoline(tramp_ptr, tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
@@ -1053,6 +1060,78 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::ENOMEM);
         }
 
+        state.trampoline_mapped = true;
+        state.trampoline_mapped_len = tramp_len;
+        Ok(())
+    }
+
+    /// Writes the syscall entry point into the staged trampoline's callback
+    /// slot, if it has one, and finalizes it, so that an unfinalized
+    /// trampoline is never published.
+    fn stage_pre_patched_trampoline(
+        &self,
+        syscall_entry: usize,
+        tramp_data: &mut [u8],
+    ) -> Result<(), Errno> {
+        // Write syscall entry point to the callback slot in the first 8 bytes.
+        if arch::PRE_PATCHED_CALLBACK_SLOT && tramp_data.len() >= 8 {
+            tramp_data[..8].copy_from_slice(&syscall_entry.to_le_bytes());
+        }
+        arch::finalize_trampoline(self.global.platform, tramp_data).map_err(|e| {
+            litebox_util_log::error!(err:% = e; "refusing to map a trampoline that could not be finalized");
+            Errno::ENOMEM
+        })
+    }
+
+    /// Maps a pre-patched binary's trampoline that the platform pre-placed at
+    /// its required address, whose readable copy is `mirror`, without writing
+    /// it, and protects it RX.
+    ///
+    /// Fails with `ENOMEM` unless the pre-placed code is the trampoline as
+    /// [`Self::map_pre_patched_trampoline`] would write it.
+    fn map_preplaced_trampoline(
+        &self,
+        state: &mut ElfPatchState,
+        syscall_entry: usize,
+        mut tramp_data: Vec<u8>,
+        mirror: &[u8],
+        ended: &mut Vec<SegmentId>,
+    ) -> Result<(), Errno> {
+        let tramp_addr = state.trampoline_addr;
+        let tramp_len = state.trampoline_file_size.next_multiple_of(PAGE_SIZE);
+        self.stage_pre_patched_trampoline(syscall_entry, &mut tramp_data)?;
+        // Bytes past the trampoline are the platform's and are not compared.
+        if mirror.get(..tramp_data.len()) != Some(tramp_data.as_slice()) {
+            litebox_util_log::error!("pre-placed code differs from the file's trampoline");
+            return Err(Errno::ENOMEM);
+        }
+        let Ok(tramp_ptr) = self.do_mmap_trampoline(
+            Some(tramp_addr),
+            tramp_len,
+            ProtFlags::PROT_NONE,
+            MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+            None,
+            ended,
+        ) else {
+            return Err(Errno::ENOMEM);
+        };
+        if tramp_ptr.as_usize() != tramp_addr {
+            self.unmap_trampoline(tramp_ptr, tramp_len, ended);
+            return Err(Errno::ENOMEM);
+        }
+        // The trampoline replaced any reservation, and failures below unmap it.
+        state.pre_patched_trampoline_reservation = None;
+        if self
+            .sys_mprotect_raw(
+                tramp_ptr,
+                tramp_len,
+                ProtFlags::PROT_READ | ProtFlags::PROT_EXEC,
+            )
+            .is_err()
+        {
+            self.unmap_trampoline(tramp_ptr, tramp_len, ended);
+            return Err(Errno::ENOMEM);
+        }
         state.trampoline_mapped = true;
         state.trampoline_mapped_len = tramp_len;
         Ok(())

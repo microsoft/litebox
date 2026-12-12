@@ -684,6 +684,8 @@ impl litebox::platform::SystemInfoProvider for VmUserland {
     }
 }
 
+impl litebox::platform::ExecuteInPlaceProvider for VmUserland {}
+
 /// Guest threads are runner threads (see [`thread`]), which the kernel
 /// schedules.
 impl litebox::platform::ThreadProvider for VmUserland {
