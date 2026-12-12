@@ -133,17 +133,17 @@ fn file_service(
 /// The broker core's limits, which the network stack also applies.
 pub(crate) const LIMITS: BrokerCoreLimits = BrokerCoreLimits::DEFAULT;
 
-/// A seed for the network stack.
+/// A random value, from the hardware CSPRNG.
 ///
 /// # Panics
 ///
 /// Without a hardware CSPRNG.
-pub(crate) fn seed() -> u64 {
-    let mut seed = [0; 8];
+pub(crate) fn random() -> u64 {
+    let mut random = [0; 8];
     litebox_hal::rng::hardware()
-        .fill(&mut seed)
+        .fill(&mut random)
         .unwrap_or_else(|_| panic!("hardware CSPRNG failed"));
-    u64::from_ne_bytes(seed)
+    u64::from_ne_bytes(random)
 }
 
 /// Creates the broker core, along with the PID namespace and file service of

@@ -7,33 +7,132 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::net::SocketAddrV4;
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
-use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
+use smoltcp::time::{Duration, Instant};
+use smoltcp::wire::{
+    ETHERNET_HEADER_LEN, EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpProtocol,
+    Ipv4Packet, TcpPacket,
+};
 
 use super::Network;
+use super::reassembly::{Added, Reassembler, is_fragment};
 
+/// The largest IP packet a frame carries.
+const IP_MTU: usize = super::ETHERNET_MTU - ETHERNET_HEADER_LEN;
+
+/// The largest TCP segment a frame carries.
+#[expect(clippy::cast_possible_truncation, reason = "a frame's MTU fits")]
+const TCP_MSS: u16 = (IP_MTU - 40) as u16;
+
+/// How long a held packet may make no progress before it is dropped.
+const HELD_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The longest frame smoltcp sends: the largest IPv4 packet.
+const MAX_SENT_FRAME: usize = ETHERNET_HEADER_LEN + u16::MAX as usize;
+
+// XXX: smoltcp's own fragmentation is broken (still in 0.14): its one
+// fragmenter is shared by every packet, so a packet sent while another's
+// fragments wait for the device overwrites them; it checksums an ICMP reply
+// over the fragmenter's whole buffer, not the reply; and its reassembly
+// allocates infallibly. Once fixed, let smoltcp fragment and reassemble, and
+// drop this workaround.
 /// Frames to and from the [`Network`] device. smoltcp computes and checks
 /// every checksum: the device offloads none.
 ///
 /// Frames it drops (see [`admits`]) still reach smoltcp, empty,
 /// which counts them as processed and ignores them: a run's frame budget
 /// covers every frame taken off the device.
+///
+/// smoltcp sees an MTU of any IPv4 packet, so it never fragments; the device
+/// fragments and reassembles instead, and clamps TCP's MSS option to a frame's.
+/// What of a packet the [`Network`] device has no room for is held until
+/// there is; meanwhile smoltcp's packets wait in smoltcp, and replies that
+/// need fragmenting are dropped.
 pub(super) struct Ethernet {
     network: &'static dyn Network,
     receive: Vec<u8>,
-    transmit: Vec<u8>,
+    reassembler: Reassembler,
+    /// A packet's frame, reassembled.
+    reassembled: Vec<u8>,
     /// The connections TCP segments came for (see [`Heard`]).
     pub(super) heard: Heard,
+    /// See [`Self::take_datagram`].
+    datagram: bool,
+    output: Output,
+}
+
+/// The device's sending side.
+struct Output {
+    network: &'static dyn Network,
+    /// smoltcp's frame.
+    frame: Vec<u8>,
+    /// A fragment being made.
+    fragment: Vec<u8>,
+    /// A packet part sent: its frame, identification, and next fragment's
+    /// payload offset, if one is held.
+    held: Vec<u8>,
+    held_len: usize,
+    held_ident: u16,
+    held_next: Option<usize>,
+    /// When the held packet last made progress.
+    held_progress: Instant,
+    /// Gives fragmented packets their identifications (smoltcp gives 0).
+    random: fn() -> u64,
+    /// The last fragmented packet's identification.
+    last_ident: u16,
+    /// The time smoltcp last gave.
+    now: Instant,
 }
 
 impl Ethernet {
-    pub(super) fn new(network: &'static dyn Network) -> Self {
+    /// `random` gives fragmented packets their identifications.
+    pub(super) fn new(network: &'static dyn Network, random: fn() -> u64) -> Self {
         Self {
             network,
             receive: vec![0; super::MAX_FRAME_SIZE],
-            transmit: vec![0; super::ETHERNET_MTU],
+            reassembler: Reassembler::default(),
+            reassembled: Vec::new(),
             heard: Vec::new(),
+            datagram: false,
+            output: Output {
+                network,
+                frame: vec![0; MAX_SENT_FRAME],
+                fragment: vec![0; super::ETHERNET_MTU],
+                held: vec![0; MAX_SENT_FRAME],
+                held_len: 0,
+                held_ident: 0,
+                held_next: None,
+                held_progress: Instant::ZERO,
+                now: Instant::ZERO,
+                random,
+                last_ident: 0,
+            },
         }
+    }
+
+    /// Sends what it can of the held packet.
+    pub(super) fn flush(&mut self, now: Instant) {
+        self.output.now = now;
+        self.output.flush();
+    }
+
+    /// Whether a UDP or ICMP packet reached smoltcp since last asked.
+    pub(super) fn take_datagram(&mut self) -> bool {
+        core::mem::take(&mut self.datagram)
+    }
+
+    /// Whether part of a packet is held.
+    pub(super) fn holds_packet(&self) -> bool {
+        self.output.held_next.is_some()
+    }
+
+    /// Drops expired partial packets.
+    pub(super) fn expire(&mut self, now: Instant) {
+        self.reassembler.expire(now);
+    }
+
+    /// When a partial packet next expires.
+    pub(super) fn next_expiry(&self) -> Option<Instant> {
+        self.reassembler.next_expiry()
     }
 }
 
@@ -41,55 +140,232 @@ impl phy::Device for Ethernet {
     type RxToken<'a> = RxToken<'a>;
     type TxToken<'a> = EthernetTxToken<'a>;
 
-    fn receive(&mut self, _now: Instant) -> Option<(RxToken<'_>, EthernetTxToken<'_>)> {
+    fn receive(&mut self, now: Instant) -> Option<(RxToken<'_>, EthernetTxToken<'_>)> {
+        self.output.now = now;
         let len = self.network.receive(&mut self.receive)?;
-        // Truncated (longer than any the stack sends), or martian.
-        let len = if len <= self.receive.len() && admits(&self.receive[..len]) {
+        // Truncated (longer than any the stack sends), or not admitted.
+        let mac = EthernetAddress(self.network.mac());
+        let len = if len <= self.receive.len() && admits(&self.receive[..len], mac) {
             len
         } else {
             0
         };
-        if let Ok(frame) = EthernetFrame::new_checked(&self.receive[..len])
-            && frame.ethertype() == EthernetProtocol::Ipv4
-            && let Some(connection) = tcp_connection(frame.payload())
+        let fragment = EthernetFrame::new_checked(&self.receive[..len])
+            .ok()
+            .filter(|frame| frame.ethertype() == EthernetProtocol::Ipv4)
+            .and_then(|frame| {
+                Ipv4Packet::new_checked(frame.payload())
+                    .ok()
+                    .map(|ip| is_fragment(&ip))
+            })
+            == Some(true);
+        let frame = if !fragment {
+            &mut self.receive[..len]
+        } else if self
+            .reassembler
+            .add(&self.receive[..len], now, &mut self.reassembled)
+            == Added::Complete
         {
-            self.heard.push(connection);
+            &mut self.reassembled[..]
+        } else {
+            // Kept, or dropped: smoltcp sees nothing.
+            &mut self.receive[..0]
+        };
+        if let Ok(mut ethernet) = EthernetFrame::new_checked(&mut *frame)
+            && ethernet.ethertype() == EthernetProtocol::Ipv4
+        {
+            clamp_mss(ethernet.payload_mut(), true);
+            if let Some(connection) = tcp_connection(ethernet.payload_mut()) {
+                self.heard.push(connection);
+            }
+            if let Ok(ip) = Ipv4Packet::new_checked(ethernet.payload_mut()) {
+                self.datagram |= matches!(ip.next_header(), IpProtocol::Udp | IpProtocol::Icmp);
+            }
         }
-        Some((
-            RxToken(&self.receive[..len]),
-            EthernetTxToken {
-                network: self.network,
-                buffer: &mut self.transmit,
-            },
-        ))
+        Some((RxToken(frame), EthernetTxToken(&mut self.output)))
     }
 
-    fn transmit(&mut self, _now: Instant) -> Option<EthernetTxToken<'_>> {
-        self.network.can_transmit().then_some(EthernetTxToken {
-            network: self.network,
-            buffer: &mut self.transmit,
-        })
+    fn transmit(&mut self, now: Instant) -> Option<EthernetTxToken<'_>> {
+        self.output.now = now;
+        self.output.flush();
+        (self.output.held_next.is_none() && self.network.can_transmit())
+            .then_some(EthernetTxToken(&mut self.output))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ethernet;
-        capabilities.max_transmission_unit = super::ETHERNET_MTU;
+        capabilities.max_transmission_unit = MAX_SENT_FRAME;
         capabilities
     }
 }
 
-/// Whether `frame` from the device may reach the stack: not an IPv4 packet
-/// with a martian address, which Linux drops by default (as with
+impl Output {
+    /// Sends what it can of the held packet; drops it after [`HELD_TIMEOUT`]
+    /// without progress.
+    fn flush(&mut self) {
+        let Some(next) = self.held_next else {
+            return;
+        };
+        let held = core::mem::take(&mut self.held);
+        let left = self.send_fragments(&held[..self.held_len], self.held_ident, next);
+        self.held = held;
+        if left != Some(next) {
+            self.held_next = left;
+            self.held_progress = self.now;
+        } else if self.now >= self.held_progress + HELD_TIMEOUT {
+            log::debug!("network device dropped the rest of a held packet");
+            self.held_next = None;
+        }
+    }
+
+    /// Sends smoltcp's frame of `len` bytes, fragmenting it if needed.
+    fn send_frame(&mut self, len: usize) {
+        self.flush();
+        let mut frame = core::mem::take(&mut self.frame);
+        let mut fragmented = false;
+        if let Ok(mut ethernet) = EthernetFrame::new_checked(&mut frame[..len])
+            && ethernet.ethertype() == EthernetProtocol::Ipv4
+        {
+            clamp_mss(ethernet.payload_mut(), false);
+            fragmented = len - ETHERNET_HEADER_LEN > IP_MTU;
+        }
+        if !fragmented {
+            // Only a reply can find no room.
+            if !(self.network.can_transmit() && self.network.transmit(&frame[..len])) {
+                log::debug!("network device dropped a {len}-byte frame");
+            }
+        } else if self.held_next.is_some() {
+            // A reply.
+            log::debug!("network device dropped a {len}-byte packet");
+        } else {
+            // Random, but never the last packet's, which its receiver may
+            // still be reassembling.
+            let [low, high, ..] = (self.random)().to_le_bytes();
+            let mut ident = u16::from_le_bytes([low, high]);
+            if ident == self.last_ident {
+                ident = ident.wrapping_add(1);
+            }
+            self.last_ident = ident;
+            if let Some(next) = self.send_fragments(&frame[..len], ident, 0) {
+                self.held_len = len;
+                self.held_ident = ident;
+                self.held_next = Some(next);
+                self.held_progress = self.now;
+                core::mem::swap(&mut frame, &mut self.held);
+            }
+        }
+        self.frame = frame;
+    }
+
+    /// Sends the IPv4 packet in `frame` as fragments from payload offset
+    /// `start`, as Linux's `ip_fragment` does, while the [`Network`] device
+    /// has room; returns where it stopped, if it did.
+    fn send_fragments(&mut self, frame: &[u8], ident: u16, start: usize) -> Option<usize> {
+        let (ethernet, packet) = frame.split_at(ETHERNET_HEADER_LEN);
+        let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+            return None;
+        };
+        let header_len = usize::from(ip.header_len());
+        let payload = ip.payload();
+        let chunk = (IP_MTU - header_len) & !7;
+        let mut fragment = core::mem::take(&mut self.fragment);
+        let mut offset = start;
+        let mut next = None;
+        while offset < payload.len() {
+            let data = &payload[offset..payload.len().min(offset + chunk)];
+            let len = ETHERNET_HEADER_LEN + header_len + data.len();
+            let (fragment_ethernet, rest) = fragment[..len].split_at_mut(ETHERNET_HEADER_LEN);
+            fragment_ethernet.copy_from_slice(ethernet);
+            rest[..header_len].copy_from_slice(&packet[..header_len]);
+            rest[header_len..].copy_from_slice(data);
+            let mut fragment_ip = Ipv4Packet::new_unchecked(rest);
+            fragment_ip.set_total_len(u16::try_from(header_len + data.len()).unwrap());
+            fragment_ip.set_ident(ident);
+            fragment_ip.set_dont_frag(false);
+            fragment_ip.set_more_frags(offset + data.len() < payload.len());
+            fragment_ip.set_frag_offset(u16::try_from(offset).unwrap());
+            fragment_ip.fill_checksum();
+            if !(self.network.can_transmit() && self.network.transmit(&fragment[..len])) {
+                next = Some(offset);
+                break;
+            }
+            offset += data.len();
+        }
+        self.fragment = fragment;
+        next
+    }
+}
+
+/// Clamps the MSS option of a TCP SYN in IPv4 `packet` to [`TCP_MSS`]. A
+/// `received` one with a bad checksum is left for smoltcp to drop.
+pub(super) fn clamp_mss(packet: &mut [u8], received: bool) {
+    const END: u8 = 0;
+    const NOP: u8 = 1;
+    const MSS: u8 = 2;
+    let Ok(mut ip) = Ipv4Packet::new_checked(packet) else {
+        return;
+    };
+    if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
+        return;
+    }
+    let (source, destination) = (
+        IpAddress::from(ip.src_addr()),
+        IpAddress::from(ip.dst_addr()),
+    );
+    let Ok(mut tcp) = TcpPacket::new_checked(ip.payload_mut()) else {
+        return;
+    };
+    if !tcp.syn() || (received && !tcp.verify_checksum(&source, &destination)) {
+        return;
+    }
+    let options = tcp.options_mut();
+    let mut at = 0;
+    let mut clamped = false;
+    while let Some(&kind) = options.get(at) {
+        match kind {
+            END => break,
+            NOP => at += 1,
+            _ => {
+                let Some(&len) = options.get(at + 1) else {
+                    break;
+                };
+                let len = usize::from(len);
+                if len < 2 || at + len > options.len() {
+                    break;
+                }
+                if kind == MSS && len == 4 {
+                    let mss = u16::from_be_bytes([options[at + 2], options[at + 3]]);
+                    if mss > TCP_MSS {
+                        options[at + 2..at + 4].copy_from_slice(&TCP_MSS.to_be_bytes());
+                        clamped = true;
+                    }
+                }
+                at += len;
+            }
+        }
+    }
+    if clamped {
+        tcp.fill_checksum(&source, &destination);
+    }
+}
+
+/// Whether `frame` from the device may reach the stack: not one to another
+/// unicast MAC address (checked before reassembly), nor an IPv4 packet with
+/// a martian address, which Linux drops by default (as with
 /// `route_localnet` and `accept_local` off): a source on loopback, in
 /// `0.0.0.0/8`, or the guest's own (the device cannot carry the guest's own
 /// traffic); a destination on loopback or in `0.0.0.0/8`. smoltcp drops
 /// broadcast and multicast sources itself. Without this, e.g., a datagram
 /// "from 127.0.0.1" would reach a socket connected to a loopback peer.
-pub(super) fn admits(frame: &[u8]) -> bool {
+pub(super) fn admits(frame: &[u8], mac: EthernetAddress) -> bool {
     let Ok(ethernet) = EthernetFrame::new_checked(frame) else {
         return true;
     };
+    let destination = ethernet.dst_addr();
+    if destination != mac && !destination.is_broadcast() && !destination.is_multicast() {
+        return false;
+    }
     if ethernet.ethertype() != EthernetProtocol::Ipv4 {
         return true;
     }
@@ -127,20 +403,12 @@ impl phy::RxToken for RxToken<'_> {
     }
 }
 
-pub(super) struct EthernetTxToken<'a> {
-    network: &'static dyn Network,
-    buffer: &'a mut [u8],
-}
+pub(super) struct EthernetTxToken<'a>(&'a mut Output);
 
 impl phy::TxToken for EthernetTxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let frame = &mut self.buffer[..len];
-        let result = f(frame);
-        // The device had room when the token was made; if it no longer does,
-        // the frame is lost, as on a congested wire.
-        if !self.network.transmit(frame) {
-            log::debug!("network device dropped a {len}-byte frame");
-        }
+        let result = f(&mut self.0.frame[..len]);
+        self.0.send_frame(len);
         result
     }
 }
