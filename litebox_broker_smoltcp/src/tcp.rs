@@ -36,8 +36,9 @@ use smoltcp::storage::RingBuffer;
 
 use super::{CONNECT_TIMEOUT, Entry, Kind, Run, Sockets, Stack, socket_address, zeroed};
 
-/// Each direction's buffer.
-const BUFFER_SIZE: usize = 64 * 1024;
+/// The receive buffer, as Linux's default (`tcp_rmem`).
+const RECEIVE_BUFFER_SIZE: usize = 128 * 1024;
+const SEND_BUFFER_SIZE: usize = 64 * 1024;
 
 const KEEP_ALIVE_INTERVAL: smoltcp::time::Duration = smoltcp::time::Duration::from_secs(75);
 
@@ -138,12 +139,12 @@ fn new_socket(
     no_delay: bool,
     keep_alive: bool,
 ) -> BrokerResult<tcp::Socket<'static>> {
-    if sockets.room() < 2 * BUFFER_SIZE {
+    if sockets.room() < RECEIVE_BUFFER_SIZE + SEND_BUFFER_SIZE {
         return Err(BrokerError::OutOfMemory);
     }
     let mut socket = tcp::Socket::new(
-        RingBuffer::new(zeroed(BUFFER_SIZE)?),
-        RingBuffer::new(zeroed(BUFFER_SIZE)?),
+        RingBuffer::new(zeroed(RECEIVE_BUFFER_SIZE)?),
+        RingBuffer::new(zeroed(SEND_BUFFER_SIZE)?),
     );
     apply_options(&mut socket, no_delay, keep_alive, false);
     Ok(socket)

@@ -1828,20 +1828,28 @@ fn sockets_beyond_the_memory_budget_fail_instead_of_panicking() {
     };
     assert_eq!(failure, Err(BrokerError::OutOfMemory));
     assert!(test.provider.0.stack.lock().sockets.room() < MAX_BUFFER_BYTES / 100);
-    // A UDP socket reaching beyond the guest needs buffers too.
+    // A UDP socket reaching beyond the guest needs buffers too: what room
+    // is left fits a few at most.
     let process = test.process();
-    let udp = test.socket(&process, SocketType::Datagram);
-    assert_eq!(
-        core_socket::bind(&process, udp, address([0, 0, 0, 0], 5000)),
-        Err(BrokerError::OutOfMemory)
-    );
+    let mut port = 5000;
+    let udp = loop {
+        assert!(port < 5004);
+        let udp = test.socket(&process, SocketType::Datagram);
+        match core_socket::bind(&process, udp, address([0, 0, 0, 0], port)) {
+            Ok(_) => port += 1,
+            failure => {
+                assert_eq!(failure, Err(BrokerError::OutOfMemory));
+                break udp;
+            }
+        }
+    };
     // Closing sockets frees room, once their connections end.
     for (process, socket) in sockets.drain(..8) {
         process.close_object_reference(socket).unwrap();
     }
     test.clock.advance(CLOSE_TIMEOUT + Duration::from_secs(1));
     test.provider.poll();
-    let bound = address([0, 0, 0, 0], 5000);
+    let bound = address([0, 0, 0, 0], port);
     assert_eq!(
         core_socket::bind(&process, udp, bound),
         Ok(SocketOutcome::Completed(bound))
