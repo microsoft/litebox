@@ -103,6 +103,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if !addr.as_usize().is_multiple_of(align_of::<u32>()) {
             return Err(Errno::EINVAL);
         }
+        // Like Linux, which faults a word outside the address space even when the operation, such
+        // as a wake, would not touch it.
+        if addr
+            .as_usize()
+            .checked_add(size_of::<u32>())
+            .is_none_or(|end| end > Platform::TASK_ADDR_MAX)
+        {
+            return Err(Errno::EFAULT);
+        }
         if flags.contains(FutexFlags::PRIVATE) {
             Ok(None)
         } else {
