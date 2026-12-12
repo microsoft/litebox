@@ -462,6 +462,31 @@ pub trait PageManagementProvider<const ALIGN: usize>: RawPointerProvider {
     /// The default implementation does nothing.
     #[expect(unused_variables, reason = "default body")]
     fn advise_fill(&self, range: Range<usize>) {}
+
+    /// Returns a readable copy of the code that the platform placed in `range` before the guest
+    /// started, for the guest to execute in place, if all of `range` lies within such pre-placed
+    /// code; otherwise `None`.
+    ///
+    /// Some platforms fix the guest's code in advance, for example in ROM, or in a code window
+    /// that loads and stores cannot access. A loader on such a platform cannot write the code into
+    /// memory; instead, it checks the code already in place against the code it loads, using this
+    /// mirror, and maps it without writing it.
+    ///
+    /// `range` is aligned to `ALIGN`. The returned mirror holds exactly `range.len()` bytes, which
+    /// are what executes in `range`: its byte `i` is the byte at address `range.start + i`.
+    ///
+    /// Pre-placed pages are not ordinary memory: the other methods of this trait must never write
+    /// to or zero them. Committing them does not zero them, as it does ordinary pages, and
+    /// decommitting or releasing them does not discard their contents, so mapping them again
+    /// yields the same code. The platform should fail requests that it cannot satisfy without
+    /// changing them, such as making them writable.
+    ///
+    /// The default returns `None`, which suits platforms that write guest code into ordinary
+    /// memory.
+    #[expect(unused_variables, reason = "default body")]
+    fn preplaced_code(&self, range: Range<usize>) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// A provider for mapping host shared objects that the broker delivers to this process out of

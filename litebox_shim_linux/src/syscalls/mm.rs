@@ -6,13 +6,14 @@
 //!
 //! Runtime ELF syscall patching of file mappings lives in [`crate::loader::patch`].
 
+use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
 use litebox::platform::page_mgmt::MemoryRegionPermissions;
 use litebox_common_linux::PAGE_SIZE;
 use litebox_common_linux::{
     IoReadVec, MRemapFlags, MapFlags, ProtFlags,
     errno::Errno,
     mm::MmapPlacement,
-    vmem::{MappingError, SharedObjectMapping, VmemProtectError},
+    vmem::{CreatePagesFlags, MappingError, SharedObjectMapping, VmemProtectError},
 };
 use litebox_platform::buffer::{Buffer as _, ReadBuffer as _};
 
@@ -97,9 +98,60 @@ impl<Platform: ShimPlatform> Task<Platform> {
         file: &MappedFile<'_, Platform>,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
+        self.do_mmap_patched_file(
+            suggested_addr,
+            len,
+            prot,
+            flags,
+            file,
+            offset,
+            |addr, flags| self.do_mmap_file_memcpy(addr, len, prot, flags, file, offset),
+        )
+    }
+
+    /// Maps the `len` bytes of code that the platform pre-placed at `addr` as a private mapping
+    /// of `file` at `offset`, without writing them.
+    ///
+    /// Fails if anything is mapped there, since replacing a mapping zeroes its pages. The caller
+    /// must have checked that the pre-placed code is the file's.
+    pub(crate) fn do_mmap_preplaced_file(
+        &self,
+        addr: usize,
+        len: usize,
+        prot: ProtFlags,
+        file: &MappedFile<'_, Platform>,
+        offset: usize,
+    ) -> Result<UserPtrMut<u8>, Errno> {
+        self.do_mmap_patched_file(
+            Some(addr),
+            len,
+            prot,
+            MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED_NOREPLACE,
+            file,
+            offset,
+            |addr, flags| self.map_preplaced_pages(addr, len, prot, flags),
+        )
+    }
+
+    /// Maps `len` bytes of `file` at `offset` with `map`, which receives the placement, applying
+    /// runtime ELF syscall patching to the new mapping.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the mmap arguments and the mapping step"
+    )]
+    fn do_mmap_patched_file(
+        &self,
+        suggested_addr: Option<usize>,
+        len: usize,
+        prot: ProtFlags,
+        flags: MapFlags,
+        file: &MappedFile<'_, Platform>,
+        offset: usize,
+        map: impl FnOnce(Option<usize>, MapFlags) -> Result<UserPtrMut<u8>, Errno>,
+    ) -> Result<UserPtrMut<u8>, Errno> {
         let patch = self.begin_file_patch(file, suggested_addr, len, prot, flags, offset)?;
         let (addr, flags) = patch.placement(suggested_addr, flags);
-        let mapped = match self.do_mmap_file_memcpy(addr, len, prot, flags, file, offset) {
+        let mapped = match map(addr, flags) {
             Ok(mapped) => mapped,
             Err(error) => {
                 self.abort_file_patch(patch);
@@ -108,6 +160,39 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         self.complete_file_patch(patch, file, mapped)?;
         Ok(mapped)
+    }
+
+    /// Maps the `len` bytes of pre-placed code at `addr` with `prot` and the sharing in `flags`,
+    /// which must include `MAP_FIXED_NOREPLACE`, without writing them.
+    fn map_preplaced_pages(
+        &self,
+        addr: Option<usize>,
+        len: usize,
+        prot: ProtFlags,
+        flags: MapFlags,
+    ) -> Result<UserPtrMut<u8>, Errno> {
+        let addr = addr
+            .filter(|_| flags.contains(MapFlags::MAP_FIXED_NOREPLACE))
+            .ok_or(Errno::EINVAL)?;
+        let start = NonZeroAddress::new(addr).ok_or(Errno::EINVAL)?;
+        let length = NonZeroPageSize::new(len).ok_or(Errno::EINVAL)?;
+        // Unlike `do_mmap`, which initializes file mappings through a writable window, create
+        // the pages inaccessible and never write them.
+        // SAFETY: `MAP_FIXED_NOREPLACE` replaces no mapping that could be in use.
+        let created = unsafe {
+            self.global.mm.create_inaccessible_pages(
+                Some(start),
+                length,
+                CreatePagesFlags::from(flags),
+                |_| Ok(0),
+            )
+        }?;
+        let ptr = UserPtrMut::from_platform_ptr::<Platform>(created);
+        if let Err(error) = self.sys_mprotect_raw(ptr, len, prot) {
+            let _ = self.sys_munmap_raw(ptr, len);
+            return Err(error);
+        }
+        Ok(ptr)
     }
 
     /// Map a file by reading its contents through the filesystem API into allocated pages.

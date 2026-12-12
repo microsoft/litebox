@@ -3,14 +3,15 @@
 
 //! ELF loader for LiteBox
 
-use alloc::{ffi::CString, vec::Vec};
+use alloc::{ffi::CString, vec, vec::Vec};
 use core::ffi::CStr;
+use core::ops::Range;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
 use litebox::platform::RawConstPointer;
 use litebox_common_linux::{
     MapFlags, PAGE_SIZE,
     errno::Errno,
-    loader::ElfParsedFile,
+    loader::{ElfParsedFile, Protection, ReadAt},
     vmem::{CreatePagesFlags, MappingError},
 };
 use thiserror::Error;
@@ -40,6 +41,123 @@ impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
             reserve_runtime_trampoline: false,
         })
     }
+
+    /// Implements [`MapMemory::map_file`], executing in place the code that `preplaced_code`
+    /// reports at the pages, if it holds what mapping the file would place there. Production
+    /// passes the platform's [`preplaced_code`]; tests supply their own.
+    ///
+    /// [`MapMemory::map_file`]: litebox_common_linux::loader::MapMemory::map_file
+    /// [`preplaced_code`]: litebox::platform::PageManagementProvider::preplaced_code
+    fn map_file_with<'m>(
+        &self,
+        preplaced_code: impl Fn(Range<usize>) -> Option<&'m [u8]>,
+        address: usize,
+        len: usize,
+        offset: u64,
+        prot: Protection,
+    ) -> Result<(), Errno> {
+        let file = super::patch::MappedFile::Private(&self.file_fd);
+        let len = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::ENOMEM)?;
+        let offset = usize::try_from(offset).map_err(|_| Errno::EOVERFLOW)?;
+        if !offset.is_multiple_of(PAGE_SIZE) || !address.is_multiple_of(PAGE_SIZE) || len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
+        let pages = address..address.checked_add(len).ok_or(Errno::ENOMEM)?;
+        if let Some(mirror) = preplaced_code(pages.clone()) {
+            self.check_preplaced(mirror, offset, prot)?;
+            self.task
+                .do_mmap_preplaced_file(address, len, prot.flags(), &file, offset)?;
+        } else {
+            refuse_partly_preplaced(preplaced_code, pages)?;
+            self.task.do_mmap_resolved_file(
+                Some(address),
+                len,
+                prot.flags(),
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+                &file,
+                offset,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Checks that `mirror`, a readable copy of pre-placed code, holds what mapping the file at
+    /// `offset` with `prot` would place there: the file's bytes, then zeros past its end. Writable
+    /// code is refused.
+    fn check_preplaced(&self, mirror: &[u8], offset: usize, prot: Protection) -> Result<(), Errno> {
+        // Large chunks take few reads; the bound limits the buffer.
+        const MAX_CHUNK_SIZE: usize = 0x1_0000;
+        if prot.write {
+            litebox_util_log::error!("refusing to map pre-placed code writable");
+            return Err(Errno::ENOEXEC);
+        }
+        let mut file = self;
+        let size = file.size()?;
+        let mut buf = vec![0u8; mirror.len().min(MAX_CHUNK_SIZE)];
+        let mut position = offset as u64;
+        for expected in mirror.chunks(MAX_CHUNK_SIZE) {
+            let actual = &mut buf[..expected.len()];
+            let (in_file, past_end) = actual.split_at_mut(
+                usize::try_from(size.saturating_sub(position))
+                    .map_or(expected.len(), |left| left.min(expected.len())),
+            );
+            file.read_at(position, in_file)?;
+            past_end.fill(0);
+            if actual != expected {
+                litebox_util_log::error!(
+                    "refusing to execute pre-placed code that differs from the file"
+                );
+                return Err(Errno::ENOEXEC);
+            }
+            position += expected.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Implements [`MapMemory::map_zero`], refusing pages where `preplaced_code` reports
+    /// pre-placed code, which cannot be zeroed.
+    ///
+    /// [`MapMemory::map_zero`]: litebox_common_linux::loader::MapMemory::map_zero
+    fn map_zero_with<'m>(
+        &self,
+        preplaced_code: impl Fn(Range<usize>) -> Option<&'m [u8]>,
+        address: usize,
+        len: usize,
+        prot: Protection,
+    ) -> Result<(), Errno> {
+        refuse_partly_preplaced(
+            preplaced_code,
+            address..address.checked_add(len).ok_or(Errno::ENOMEM)?,
+        )?;
+        self.task.sys_mmap(
+            address,
+            len,
+            prot.flags(),
+            MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+            -1,
+            0,
+        )?;
+        Ok(())
+    }
+}
+
+/// Refuses to map `pages` other than in place if `preplaced_code` reports pre-placed code at any
+/// of them, since mapping them would write that code.
+fn refuse_partly_preplaced<'m>(
+    preplaced_code: impl Fn(Range<usize>) -> Option<&'m [u8]>,
+    pages: Range<usize>,
+) -> Result<(), Errno> {
+    if pages
+        .step_by(PAGE_SIZE)
+        .any(|page| preplaced_code(page..page.saturating_add(PAGE_SIZE)).is_some())
+    {
+        litebox_util_log::error!("refusing to overwrite pre-placed code");
+        return Err(Errno::ENOEXEC);
+    }
+    Ok(())
 }
 
 impl<Platform: ShimPlatform> Drop for ElfFile<'_, Platform> {
@@ -150,24 +268,14 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
         offset: u64,
         prot: &litebox_common_linux::loader::Protection,
     ) -> Result<(), Self::Error> {
-        let file = super::patch::MappedFile::Private(&self.file_fd);
-        let len = len
-            .checked_next_multiple_of(PAGE_SIZE)
-            .ok_or(Errno::ENOMEM)?;
-        let offset = usize::try_from(offset).map_err(|_| Errno::EOVERFLOW)?;
-        if !offset.is_multiple_of(PAGE_SIZE) || !address.is_multiple_of(PAGE_SIZE) || len == 0 {
-            return Err(Errno::EINVAL);
-        }
-        offset.checked_add(len).ok_or(Errno::EOVERFLOW)?;
-        self.task.do_mmap_resolved_file(
-            Some(address),
+        let platform = self.task.global.platform;
+        self.map_file_with(
+            |range| platform.preplaced_code(range),
+            address,
             len,
-            prot.flags(),
-            MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
-            &file,
             offset,
-        )?;
-        Ok(())
+            *prot,
+        )
     }
 
     fn map_zero(
@@ -176,15 +284,8 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
         len: usize,
         prot: &litebox_common_linux::loader::Protection,
     ) -> Result<(), Self::Error> {
-        self.task.sys_mmap(
-            address,
-            len,
-            prot.flags(),
-            MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
-            -1,
-            0,
-        )?;
-        Ok(())
+        let platform = self.task.global.platform;
+        self.map_zero_with(|range| platform.preplaced_code(range), address, len, *prot)
     }
 
     fn protect(
@@ -562,15 +663,21 @@ mod tests {
         // RISC-V currently loads only ELFs rewritten ahead of time: mark this
         // one as rewritten, with no syscalls.
         #[cfg(target_arch = "riscv64")]
+        append_trampoline_header(&mut buf, 0, 0, 0);
+        buf
+    }
+
+    /// Appends a header marking the file as rewritten ahead of time, with a
+    /// trampoline of `size` bytes at `file_offset` loaded at `vaddr`.
+    fn append_trampoline_header(buf: &mut Vec<u8>, file_offset: u64, vaddr: u64, size: u64) {
         buf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
             &litebox_trampoline::TrampolineHeader64 {
                 magic: *litebox_trampoline::TRAMPOLINE_MAGIC,
-                file_offset: 0.into(),
-                vaddr: 0.into(),
-                trampoline_size: 0.into(),
+                file_offset: file_offset.into(),
+                vaddr: vaddr.into(),
+                trampoline_size: size.into(),
             },
         ));
-        buf
     }
 
     fn minimal_elf(elf_type: u16, interp: Option<&[u8]>) -> Vec<u8> {
@@ -830,5 +937,238 @@ mod tests {
             info.brk - info.base_addr
                 < litebox_common_linux::loader::RUNTIME_TRAMPOLINE_RESERVATION_SIZE
         );
+    }
+
+    /// Code that the test pre-placed at `start`, whose readable copy is `bytes`.
+    struct Preplaced {
+        start: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl Preplaced {
+        /// Like [`litebox::platform::PageManagementProvider::preplaced_code`].
+        fn preplaced_code(&self, range: Range<usize>) -> Option<&[u8]> {
+            let start = range.start.checked_sub(self.start)?;
+            self.bytes.get(start..start.checked_add(range.len())?)
+        }
+    }
+
+    /// Maps like `file`, but executes the code in `preplaced` in place.
+    struct PreplacedMapper<'a, 'b> {
+        file: &'b mut ElfFile<'a, TestPlatform>,
+        preplaced: &'b Preplaced,
+    }
+
+    impl litebox_common_linux::loader::MapMemory for PreplacedMapper<'_, '_> {
+        type Error = Errno;
+
+        const POPULATES_TRAMPOLINE: bool =
+            <ElfFile<'_, TestPlatform> as litebox_common_linux::loader::MapMemory>::POPULATES_TRAMPOLINE;
+
+        fn reserve(&mut self, len: usize, align: usize) -> Result<usize, Errno> {
+            self.file.reserve(len, align)
+        }
+
+        fn map_file(
+            &mut self,
+            address: usize,
+            len: usize,
+            offset: u64,
+            prot: &Protection,
+        ) -> Result<(), Errno> {
+            let preplaced = self.preplaced;
+            self.file.map_file_with(
+                |range| preplaced.preplaced_code(range),
+                address,
+                len,
+                offset,
+                *prot,
+            )
+        }
+
+        fn map_zero(&mut self, address: usize, len: usize, prot: &Protection) -> Result<(), Errno> {
+            let preplaced = self.preplaced;
+            self.file
+                .map_zero_with(|range| preplaced.preplaced_code(range), address, len, *prot)
+        }
+
+        fn protect(&mut self, address: usize, len: usize, prot: &Protection) -> Result<(), Errno> {
+            self.file.protect(address, len, prot)
+        }
+    }
+
+    const PREPLACED_CODE_LEN: usize = 0x200;
+    /// The size of the header that [`append_trampoline_header`] appends.
+    const TRAMPOLINE_HEADER_LEN: usize =
+        core::mem::size_of::<litebox_trampoline::TrampolineHeader64>();
+
+    /// An ET_EXEC rewritten ahead of time, with no syscalls, whose single
+    /// executable segment is the first `len` bytes of the file. The file is a
+    /// page and the trampoline header.
+    fn preplaced_elf(len: usize) -> Vec<u8> {
+        let mut elf = elf_with_load_sizes(ET_EXEC, None, len as u64, len as u64);
+        elf.truncate(PAGE_SIZE);
+        append_trampoline_header(&mut elf, 0, 0, 0);
+        elf
+    }
+
+    /// Pre-places `pages` pages at the executable's load address, holding
+    /// `elf`, then zeros.
+    fn preplace(elf: &[u8], pages: usize) -> Preplaced {
+        let mut bytes = elf.to_vec();
+        bytes.resize(pages * PAGE_SIZE, 0);
+        Preplaced {
+            start: usize::try_from(EXEC_LOAD_ADDR).unwrap(),
+            bytes,
+        }
+    }
+
+    /// Loads `elf` like the shim into `task`, executing the code in
+    /// `preplaced` in place.
+    fn load_preplaced_into(
+        task: &Task<TestPlatform>,
+        elf: &[u8],
+        preplaced: &Preplaced,
+    ) -> Result<
+        litebox_common_linux::loader::MappingInfo,
+        litebox_common_linux::loader::ElfLoadError<Errno>,
+    > {
+        crate::syscalls::tests::create_file(task, "/xip", elf);
+        let FileAndParsed { mut file, parsed } =
+            FileAndParsed::new(task, "/xip").expect("test ELF should parse");
+        parsed.load(
+            &mut PreplacedMapper {
+                file: &mut file,
+                preplaced,
+            },
+            &mut &*task.global.platform,
+            false,
+        )
+    }
+
+    /// Loads `elf` like the shim, in a fresh process, executing the code in
+    /// `preplaced` in place.
+    fn load_preplaced(
+        elf: &[u8],
+        preplaced: &Preplaced,
+    ) -> Result<
+        (
+            Task<TestPlatform>,
+            litebox_common_linux::loader::MappingInfo,
+        ),
+        litebox_common_linux::loader::ElfLoadError<Errno>,
+    > {
+        let task = crate::syscalls::tests::init_platform();
+        let info = load_preplaced_into(&task, elf, preplaced)?;
+        Ok((task, info))
+    }
+
+    /// Asserts that loading `elf` with `preplaced` is refused.
+    fn assert_preplaced_refused(elf: &[u8], preplaced: &Preplaced) {
+        assert!(matches!(
+            load_preplaced(elf, preplaced),
+            Err(litebox_common_linux::loader::ElfLoadError::Map(
+                Errno::ENOEXEC
+            ))
+        ));
+    }
+
+    /// Asserts that `pages` are mapped read-execute and hold nothing the
+    /// loader wrote: the test platform's fresh pages are zeroed.
+    fn assert_mapped_unwritten(task: &Task<TestPlatform>, pages: Range<usize>) {
+        assert_eq!(
+            task.global.mm.get_memory_permissions(
+                NonZeroAddress::new(pages.start).unwrap(),
+                NonZeroPageSize::new(pages.len()).unwrap(),
+            ),
+            Some(
+                litebox::platform::page_mgmt::MemoryRegionPermissions::READ
+                    | litebox::platform::page_mgmt::MemoryRegionPermissions::EXEC
+            ),
+        );
+        let contents = crate::UserPtr::<u8>::from_usize(pages.start)
+            .to_owned_slice::<TestPlatform>(pages.len())
+            .expect("pre-placed pages should be readable");
+        assert!(
+            contents.iter().all(|&byte| byte == 0),
+            "the loader wrote pre-placed pages at {pages:#x?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_executes_in_place() {
+        let elf = preplaced_elf(PREPLACED_CODE_LEN);
+        let (task, info) = load_preplaced(&elf, &preplace(&elf[..PAGE_SIZE], 1))
+            .expect("matching pre-placed code should load");
+        let start = usize::try_from(EXEC_LOAD_ADDR).unwrap();
+        assert_mapped_unwritten(&task, start..start + PAGE_SIZE);
+        assert_eq!(info.phdrs_addr, start + ELF_HEADER_SIZE);
+    }
+
+    /// Mapping the code in place would zero a mapping that it replaced.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_over_a_mapping_is_refused() {
+        let elf = preplaced_elf(PREPLACED_CODE_LEN);
+        let task = crate::syscalls::tests::init_platform();
+        task.sys_mmap(
+            usize::try_from(EXEC_LOAD_ADDR).unwrap(),
+            PAGE_SIZE,
+            litebox_common_linux::ProtFlags::PROT_READ,
+            MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+            -1,
+            0,
+        )
+        .expect("the load address should be free");
+        assert!(matches!(
+            load_preplaced_into(&task, &elf, &preplace(&elf[..PAGE_SIZE], 1)),
+            Err(litebox_common_linux::loader::ElfLoadError::Map(
+                Errno::EEXIST
+            ))
+        ));
+    }
+
+    /// An ELF whose segment ends with the file, a page in, with its two pages
+    /// pre-placed: the file, then zeros.
+    fn preplaced_past_the_end_of_the_file() -> (Vec<u8>, Preplaced) {
+        let len = PAGE_SIZE + TRAMPOLINE_HEADER_LEN;
+        let elf = preplaced_elf(len);
+        let preplaced = preplace(&elf, 2);
+        (elf, preplaced)
+    }
+
+    /// Pre-placed pages extending past the end of the file must be zero
+    /// there, as a mapping of the file would be.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_is_zero_past_the_end_of_the_file() {
+        let (elf, preplaced) = preplaced_past_the_end_of_the_file();
+        load_preplaced(&elf, &preplaced).expect("matching pre-placed code should load");
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_nonzero_past_the_end_of_the_file_is_refused() {
+        let (elf, mut preplaced) = preplaced_past_the_end_of_the_file();
+        *preplaced.bytes.last_mut().unwrap() = 1;
+        assert_preplaced_refused(&elf, &preplaced);
+    }
+
+    /// The whole page is compared, past the end of the segment too.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_differing_from_the_file_is_refused() {
+        let elf = preplaced_elf(PREPLACED_CODE_LEN);
+        let mut preplaced = preplace(&elf[..PAGE_SIZE], 1);
+        preplaced.bytes[PREPLACED_CODE_LEN] ^= 1;
+        assert_preplaced_refused(&elf, &preplaced);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn partly_preplaced_code_is_refused() {
+        let (elf, _) = preplaced_past_the_end_of_the_file();
+        assert_preplaced_refused(&elf, &preplace(&elf[..PAGE_SIZE], 1));
     }
 }
