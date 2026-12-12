@@ -34,13 +34,14 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::socket::udp::{self, PacketBuffer, PacketMetadata, UdpMetadata};
 use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
 
-use super::{Kind, MAX_EXTERNAL_DATAGRAM, Sockets, Stack, is_broadcast, socket_address, zeroed};
+use super::{Kind, Sockets, Stack, is_broadcast, socket_address, zeroed};
 
 pub(super) const PACKETS: usize = 32;
 
-/// The smoltcp socket's payload buffers, per direction: unfragmented
-/// datagrams.
-const EXTERNAL_PAYLOAD: usize = 32 * 1024;
+/// The smoltcp socket's payload buffers, per direction: room for the
+/// largest datagram.
+pub(super) const EXTERNAL_PAYLOAD: usize = 64 * 1024;
+const _: () = assert!(EXTERNAL_PAYLOAD >= MAX_UDP_DATAGRAM_SIZE as usize);
 
 /// How long datagrams may wait in smoltcp's queue without one going out
 /// (e.g., to a neighbor that does not answer ARP) before they are dropped,
@@ -243,7 +244,8 @@ impl Udp {
                 break;
             };
             let source = socket_address(meta.endpoint);
-            let wanted = !self.read_shutdown
+            let wanted = payload.len() <= MAX_UDP_DATAGRAM_SIZE as usize
+                && !self.read_shutdown
                 && normalize_socket_destination(source) == Ok(source)
                 && self
                     .peer
@@ -316,9 +318,6 @@ impl Udp {
         destination: SocketAddrV4,
     ) -> BrokerResult<SocketOutcome<usize>> {
         let handle = self.external.ok_or(BrokerError::Internal)?;
-        if data.len() > MAX_EXTERNAL_DATAGRAM {
-            return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
-        }
         // smoltcp cannot take back a datagram it has queued, so the payload is
         // staged first: one whose copy faults is not sent.
         let mut payload = zeroed(data.len())?;

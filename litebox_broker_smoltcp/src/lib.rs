@@ -16,6 +16,7 @@
 //!   through [`HOST_GATEWAY_IPV4_ADDRESS`]. Without a device, such
 //!   destinations are unreachable. (E.g., with QEMU's user networking, the
 //!   gateway is the host: `-netdev user,id=n0,net=10.0.2.0/24,host=10.0.2.1`.)
+//!   Packets larger than a frame are fragmented (see `device::Ethernet`).
 //! - Between guest sockets (at `127.0.0.1` or [`GUEST_IPV4_ADDRESS`]):
 //!   within this provider, as the userland one does. A TCP connection is a
 //!   socket pair (see `socket_pair`), queued at its listener until
@@ -35,6 +36,7 @@
 extern crate alloc;
 
 mod device;
+mod reassembly;
 mod socket;
 mod socket_pair;
 mod tcp;
@@ -60,8 +62,8 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::AnySocket as _;
 use smoltcp::socket::raw;
 use smoltcp::wire::{
-    ETHERNET_HEADER_LEN, EthernetAddress, HardwareAddress, IPV4_HEADER_LEN, IPV4_MIN_MTU,
-    IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion, Ipv4Cidr, UDP_HEADER_LEN,
+    EthernetAddress, HardwareAddress, IPV4_MIN_MTU, IpAddress, IpCidr, IpEndpoint, IpProtocol,
+    IpVersion, Ipv4Cidr,
 };
 use spin::Mutex;
 
@@ -109,11 +111,6 @@ fn is_broadcast(address: Ipv4Addr) -> bool {
     Ipv4Cidr::new(GUEST_IPV4_ADDRESS, PREFIX_LENGTH).broadcast() == Some(address)
 }
 
-/// The largest UDP payload sent externally: one unfragmented datagram (the
-/// stack does not fragment).
-const MAX_EXTERNAL_DATAGRAM: usize =
-    ETHERNET_MTU - ETHERNET_HEADER_LEN - IPV4_HEADER_LEN - UDP_HEADER_LEN;
-
 /// How long a TCP connection attempt may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(75);
 
@@ -137,13 +134,11 @@ const MIN_POLL_DELAY: Duration = Duration::from_millis(1);
 /// [`MIN_POLL_DELAY`] later. One receive ring's worth.
 const MAX_FRAMES_PER_RUN: usize = 64;
 
-/// Received datagrams are sifted out of smoltcp's queues (see `Udp::sift`)
-/// after at most this many packets, fewer than a UDP socket's queue holds.
-const SIFT_BATCH: usize = 16;
-
 /// The raw ICMP socket's receive queue: packets, of at most the minimum
 /// MTU, which ICMP errors fit.
 const ICMP_PACKETS: usize = 8;
+/// Its payload room, also for one reassembled error of any length.
+const ICMP_PAYLOAD: usize = ICMP_PACKETS * IPV4_MIN_MTU + u16::MAX as usize;
 
 /// The broker's sockets (see the crate's docs).
 pub struct SmoltcpSocketProvider(Arc<Shared>);
@@ -160,16 +155,23 @@ impl SmoltcpSocketProvider {
     /// against their connecting processes'; unlike there, one whose process
     /// ended stays queued, as on Linux, counting only toward `max_sockets`
     /// (see `Tcp::release_queued`). Time is `timers`' clock. Sockets reach
-    /// beyond the guest through `network`, if any. `seed` (e.g., from a
-    /// CSPRNG) randomizes, e.g., TCP initial sequence numbers.
+    /// beyond the guest through `network`, if any. `random` (e.g., a
+    /// CSPRNG) seeds the stack (e.g., for TCP initial sequence numbers), and
+    /// gives fragmented packets their identifications.
     pub fn new(
         max_sockets: usize,
         max_sockets_per_process: usize,
         timers: Arc<dyn TimerProvider>,
         network: Option<&'static dyn Network>,
-        seed: u64,
+        random: fn() -> u64,
     ) -> Self {
-        let stack = Stack::new(timers, network, seed, max_sockets, max_sockets_per_process);
+        let stack = Stack::new(
+            timers,
+            network,
+            random,
+            max_sockets,
+            max_sockets_per_process,
+        );
         Self(Arc::new(Shared {
             stack: Mutex::new(stack.with_icmp()),
             polled: network.is_some_and(|network| !network.interrupts()),
@@ -379,15 +381,15 @@ impl Stack {
     fn new(
         clock: Arc<dyn TimerProvider>,
         network: Option<&'static dyn Network>,
-        seed: u64,
+        random: fn() -> u64,
         max_sockets: usize,
         max_sockets_per_process: usize,
     ) -> Self {
         let now = clock.now();
         let ethernet = network.map(|network| {
-            let mut device = Ethernet::new(network);
+            let mut device = Ethernet::new(network, random);
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(network.mac())));
-            config.random_seed = seed;
+            config.random_seed = random();
             let mut interface = Interface::new(config, &mut device, timestamp(now));
             interface.update_ip_addrs(|addresses| {
                 addresses
@@ -434,7 +436,7 @@ impl Stack {
             raw::Socket::new(
                 IpVersion::Ipv4,
                 IpProtocol::Icmp,
-                buffer(ICMP_PACKETS, ICMP_PACKETS * IPV4_MIN_MTU),
+                buffer(ICMP_PACKETS, ICMP_PAYLOAD),
                 buffer(1, 0),
             )
         };
@@ -468,6 +470,9 @@ impl Stack {
         let at = timestamp(now);
         self.timed_out.clear();
         self.ingress_pending = false;
+        if let Some((_, device)) = &mut self.ethernet {
+            device.expire(at);
+        }
         if self.has_network() {
             self.ingress_pending = self.receive(at) == MAX_FRAMES_PER_RUN;
             self.egress(at);
@@ -516,6 +521,7 @@ impl Stack {
         // smoltcp sends at most one packet per socket per egress pass (e.g.,
         // one TCP segment): pass until none goes out, as far as the device
         // takes them, within the run's bound.
+        device.flush(at);
         for _ in 0..MAX_FRAMES_PER_RUN {
             if matches!(
                 interface.poll_egress(at, device, sockets),
@@ -531,9 +537,9 @@ impl Stack {
         }
     }
 
-    /// How many frames it took, at most [`MAX_FRAMES_PER_RUN`]. Sifting every
-    /// [`SIFT_BATCH`] keeps smoltcp's small UDP queues from overflowing
-    /// within a run.
+    /// How many frames it took, at most [`MAX_FRAMES_PER_RUN`]. Datagrams are
+    /// sifted out as they come: a UDP socket's smoltcp queue holds only one
+    /// of the largest.
     fn receive(&mut self, at: smoltcp::time::Instant) -> usize {
         use smoltcp::iface::PollIngressSingleResult;
         let mut received = 0;
@@ -546,7 +552,7 @@ impl Stack {
                 break;
             }
             received += 1;
-            if received % SIFT_BATCH == 0 {
+            if device.take_datagram() {
                 self.sift();
             }
         }
@@ -584,11 +590,21 @@ impl Stack {
     fn next_deadline(&mut self, now: Duration) -> Option<Duration> {
         let at = timestamp(now);
         let external = match &mut self.ethernet {
-            Some((interface, _)) => interface.poll_at(at, &self.sockets.set),
+            Some((interface, device)) => [
+                interface.poll_at(at, &self.sockets.set),
+                device.next_expiry(),
+            ]
+            .into_iter()
+            .flatten()
+            .min(),
             None => None,
         };
         let closing = self.closing.iter().map(|closing| closing.deadline).min();
-        let pending = self.ingress_pending.then_some(Duration::ZERO);
+        let held = self
+            .ethernet
+            .as_ref()
+            .is_some_and(|(_, device)| device.holds_packet());
+        let pending = (self.ingress_pending || held).then_some(Duration::ZERO);
         earliest(external.map(instant), earliest(closing, pending))
     }
 
@@ -717,8 +733,8 @@ impl Stack {
 /// applies it. Soft ones (e.g., network or host unreachable, codes 0 and 1)
 /// are ignored. Errnos the broker protocol lacks map to the nearest it has
 /// (`EHOSTDOWN`, `ENONET`: host unreachable; `ENOPROTOOPT`: other).
-/// "Fragmentation needed" is not reported: the stack sends no datagram
-/// larger than its MTU, and has no `EMSGSIZE`.
+/// "Fragmentation needed" is not reported: the broker protocol has no
+/// `EMSGSIZE`.
 ///
 /// Parsed here, not by smoltcp, which rejects the usual quote: the
 /// datagram's headers and only the start of its payload (e.g., eight bytes,

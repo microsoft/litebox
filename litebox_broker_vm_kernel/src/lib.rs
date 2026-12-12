@@ -268,14 +268,14 @@ impl Broker {
             providers::LIMITS.max_sockets_per_process,
             timers.clone(),
             config.network,
-            providers::seed(),
+            providers::random,
         ));
         let platform = config.platform;
         let vsock = config.vsock.map(|transport| {
             Arc::new(VsockTransportProvider::new(
                 transport,
                 Box::new(move || platform.now()),
-                providers::seed(),
+                providers::random(),
             ))
         });
         let registry = Arc::new(shared_memory::MemoryRegistry::default());

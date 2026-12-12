@@ -30,16 +30,18 @@ use litebox_broker_core::{
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::socket::{
-    AddressFamily, CreateSocketRequest, IpProtocol, Ipv4Address, Port, ReceiveFlags,
-    ReceiveFromFlags, SendFlags, ShutdownMode, SocketConnectionStatus, SocketError, SocketOutcome,
-    SocketType,
+    AddressFamily, CreateSocketRequest, IpProtocol, Ipv4Address, MAX_UDP_DATAGRAM_SIZE, Port,
+    ReceiveFlags, ReceiveFromFlags, SendFlags, ShutdownMode, SocketConnectionStatus, SocketError,
+    SocketOutcome, SocketType,
 };
 use litebox_platform::buffer::Fault;
 use smoltcp::iface::{Config, Interface, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
 use smoltcp::storage::RingBuffer;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr};
+use smoltcp::wire::{
+    ETHERNET_HEADER_LEN, EthernetAddress, HardwareAddress, IPV4_HEADER_LEN, IpCidr, UDP_HEADER_LEN,
+};
 use spin::Mutex;
 use std::sync::mpsc;
 use std::thread;
@@ -106,6 +108,8 @@ struct Wire {
     polled: bool,
     /// How many more frames the device takes, if limited.
     budget: Mutex<Option<usize>>,
+    /// The identification of the host's next fragmented packet.
+    host_ident: core::sync::atomic::AtomicU16,
 }
 
 impl Network for Wire {
@@ -140,25 +144,75 @@ impl Network for Wire {
     }
 }
 
-struct HostDevice(&'static Wire);
+/// The host's device, which takes and sends whole IPv4 packets: it
+/// reassembles the guest's fragments and fragments packets to the guest
+/// itself, so that the tests build smoltcp without fragmentation, as the
+/// code under test.
+struct HostDevice {
+    wire: &'static Wire,
+    /// Packets from the guest being reassembled, by identification: the
+    /// first fragment's frame, and the payload so far.
+    partial: alloc::collections::BTreeMap<u16, (Vec<u8>, Vec<u8>)>,
+}
+
+impl HostDevice {
+    fn new(wire: &'static Wire) -> Self {
+        Self {
+            wire,
+            partial: alloc::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The next frame from the guest with a whole packet.
+    fn next_frame(&mut self) -> Option<Vec<u8>> {
+        use smoltcp::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet};
+        loop {
+            let frame = self.wire.to_host.lock().pop_front()?;
+            let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+            if ethernet.ethertype() != EthernetProtocol::Ipv4 {
+                return Some(frame);
+            }
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+            if !ip.more_frags() && ip.frag_offset() == 0 {
+                return Some(frame);
+            }
+            let (head, payload) = self.partial.entry(ip.ident()).or_default();
+            assert_eq!(payload.len(), usize::from(ip.frag_offset()));
+            if head.is_empty() {
+                head.extend_from_slice(&frame[..ETHERNET_HEADER_LEN + IPV4_HEADER_LEN]);
+            }
+            payload.extend_from_slice(ip.payload());
+            if !ip.more_frags() {
+                let (mut whole, payload) = self.partial.remove(&ip.ident()).unwrap();
+                whole.extend_from_slice(&payload);
+                let mut ip = Ipv4Packet::new_unchecked(&mut whole[ETHERNET_HEADER_LEN..]);
+                ip.set_total_len(u16::try_from(IPV4_HEADER_LEN + payload.len()).unwrap());
+                ip.set_more_frags(false);
+                ip.set_frag_offset(0);
+                ip.fill_checksum();
+                return Some(whole);
+            }
+        }
+    }
+}
 
 impl phy::Device for HostDevice {
     type RxToken<'a> = HostRx;
     type TxToken<'a> = HostTx;
 
     fn receive(&mut self, _now: smoltcp::time::Instant) -> Option<(HostRx, HostTx)> {
-        let frame = self.0.to_host.lock().pop_front()?;
-        Some((HostRx(frame), HostTx(self.0)))
+        let frame = self.next_frame()?;
+        Some((HostRx(frame), HostTx(self.wire)))
     }
 
     fn transmit(&mut self, _now: smoltcp::time::Instant) -> Option<HostTx> {
-        Some(HostTx(self.0))
+        Some(HostTx(self.wire))
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ethernet;
-        capabilities.max_transmission_unit = ETHERNET_MTU;
+        capabilities.max_transmission_unit = ETHERNET_HEADER_LEN + usize::from(u16::MAX);
         capabilities
     }
 }
@@ -175,9 +229,18 @@ struct HostTx(&'static Wire);
 
 impl phy::TxToken for HostTx {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        use smoltcp::wire::{EthernetFrame, Ipv4Packet};
         let mut frame = vec![0; len];
         let result = f(&mut frame);
-        self.0.to_guest.lock().push_back(frame);
+        let mut to_guest = self.0.to_guest.lock();
+        if len <= ETHERNET_MTU {
+            to_guest.push_back(frame);
+        } else {
+            let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+            let ident = self.0.host_ident.fetch_add(1, Ordering::Relaxed);
+            to_guest.extend(fragments_to_guest(ip.next_header(), ident, ip.payload()));
+        }
         result
     }
 }
@@ -196,7 +259,7 @@ const ECHO_PORT: u16 = 7;
 
 impl Host {
     fn new(wire: &'static Wire, clock: &ManualTimerProvider) -> Self {
-        let mut device = HostDevice(wire);
+        let mut device = HostDevice::new(wire);
         let config = Config::new(HardwareAddress::Ethernet(EthernetAddress([
             0x02, 0, 0, 0, 0, 0x01,
         ])));
@@ -252,6 +315,12 @@ struct Test {
     sink: Arc<Sink>,
 }
 
+/// Std's hasher keys are random.
+fn random() -> u64 {
+    use core::hash::BuildHasher as _;
+    std::collections::hash_map::RandomState::new().hash_one(0)
+}
+
 impl Test {
     fn new(link: Option<&'static dyn Network>) -> Self {
         Self::with_limits(link, &BrokerCoreLimits::DEFAULT)
@@ -267,7 +336,7 @@ impl Test {
             limits.max_sockets_per_process,
             clock.clone(),
             link,
-            0x1234_5678,
+            random,
         ));
         let anywhere = [DestinationRule::new(
             CallerCredential::Unauthenticated,
@@ -800,27 +869,17 @@ fn external_udp_goes_through_the_gateway() {
     };
     assert_eq!(datagram.data, b"answer");
     assert_eq!(datagram.source_address, host_address);
-
-    // Externally, datagrams must fit a frame.
-    assert_eq!(
-        core_socket::send_to(
-            &process,
-            socket,
-            &vec![0; MAX_EXTERNAL_DATAGRAM + 1],
-            SendFlags::NONE,
-            Some(host_address)
-        ),
-        Ok(SocketOutcome::Failed(SocketError::InvalidArgument))
-    );
 }
 
 #[test]
 fn a_datagram_that_cannot_wrap_around_the_send_queue_leaves_nothing_behind() {
     use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket};
+    // A slot's worth fits, leaving too little room at the end for another.
+    const SIZE: usize = udp::EXTERNAL_PAYLOAD / (udp::PACKETS + 1) + 1;
     let wire: &'static Wire = Box::leak(Box::default());
     let test = Test::new(Some(wire));
     let mut host = Host::new(wire, &test.clock);
-    let buffer = || PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0; 64 * 1024]);
+    let buffer = || PacketBuffer::new(vec![PacketMetadata::EMPTY; 64], vec![0; 256 * 1024]);
     let mut udp = Socket::new(buffer(), buffer());
     udp.bind(53).unwrap();
     let host_udp = host.sockets.add(udp);
@@ -840,18 +899,18 @@ fn a_datagram_that_cannot_wrap_around_the_send_queue_leaves_nothing_behind() {
         core_socket::send_to(
             &process,
             socket,
-            &[byte; 1000],
+            &[byte; SIZE],
             SendFlags::NONE,
             Some(gateway),
         )
     };
-    assert_eq!(send(0), Ok(SocketOutcome::Completed(1000)));
+    assert_eq!(send(0), Ok(SocketOutcome::Completed(SIZE)));
     pump(&test, &mut host, |host| receive(host) == 1);
     let mut accepted = vec![0];
     // The device takes none: the queue fills, its packet slots first.
     *wire.budget.lock() = Some(0);
     let mut byte = 1;
-    while send(byte) == Ok(SocketOutcome::Completed(1000)) {
+    while send(byte) == Ok(SocketOutcome::Completed(SIZE)) {
         accepted.push(byte);
         byte += 1;
     }
@@ -867,11 +926,706 @@ fn a_datagram_that_cannot_wrap_around_the_send_queue_leaves_nothing_behind() {
     *wire.budget.lock() = None;
     pump(&test, &mut host, |host| receive(host) == accepted.len());
     byte += 1;
-    assert_eq!(send(byte), Ok(SocketOutcome::Completed(1000)));
+    assert_eq!(send(byte), Ok(SocketOutcome::Completed(SIZE)));
     accepted.push(byte);
     pump(&test, &mut host, |host| receive(host) == accepted.len());
-    let accepted: Vec<Vec<u8>> = accepted.into_iter().map(|byte| vec![byte; 1000]).collect();
+    let accepted: Vec<Vec<u8>> = accepted.into_iter().map(|byte| vec![byte; SIZE]).collect();
     assert_eq!(received, accepted);
+}
+
+/// A UDP socket on the host at `port`.
+fn host_udp(host: &mut Host, port: u16) -> smoltcp::iface::SocketHandle {
+    use smoltcp::socket::udp::{PacketBuffer, PacketMetadata, Socket};
+    let buffer = || PacketBuffer::new(vec![PacketMetadata::EMPTY; 16], vec![0; 1024 * 1024]);
+    let mut udp = Socket::new(buffer(), buffer());
+    udp.bind(port).unwrap();
+    host.sockets.add(udp)
+}
+
+/// What the host's `socket` received, with the source ports.
+fn host_received(host: &mut Host, socket: smoltcp::iface::SocketHandle) -> Vec<(u16, Vec<u8>)> {
+    let udp = host.sockets.get_mut::<smoltcp::socket::udp::Socket>(socket);
+    let mut received = Vec::new();
+    while let Ok((data, meta)) = udp.recv() {
+        received.push((meta.endpoint.port, data.to_vec()));
+    }
+    received
+}
+
+/// Sends `data` from the guest's `socket` to the host's `port`.
+fn send_to_host(process: &BrokerProcess, socket: ObjectHandle, port: u16, data: &[u8]) {
+    let host = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, port);
+    assert_eq!(
+        core_socket::send_to(process, socket, &data, SendFlags::NONE, Some(host)),
+        Ok(SocketOutcome::Completed(data.len()))
+    );
+}
+
+/// (identification, offset, more fragments) of each IPv4 packet to the host.
+fn ipv4_to_host(wire: &Wire) -> Vec<(u16, u16, bool)> {
+    use smoltcp::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet};
+    wire.to_host
+        .lock()
+        .iter()
+        .filter_map(|frame| {
+            let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
+            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+            Some((ip.ident(), ip.frag_offset(), ip.more_frags()))
+        })
+        .collect()
+}
+
+/// The IPv4 packets to the host, reassembled: protocol and payload.
+fn packets_to_host(wire: &Wire) -> Vec<(smoltcp::wire::IpProtocol, Vec<u8>)> {
+    use smoltcp::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet};
+    let mut partial = alloc::collections::BTreeMap::<u16, Vec<u8>>::new();
+    let mut packets = Vec::new();
+    for frame in wire.to_host.lock().iter() {
+        let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+        if ethernet.ethertype() != EthernetProtocol::Ipv4 {
+            continue;
+        }
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+        assert!(ip.verify_checksum());
+        let offset = usize::from(ip.frag_offset());
+        let payload = partial.entry(ip.ident()).or_default();
+        assert_eq!(
+            payload.len(),
+            offset,
+            "fragments of {} out of order",
+            ip.ident()
+        );
+        payload.extend_from_slice(ip.payload());
+        if !ip.more_frags() {
+            packets.push((ip.next_header(), partial.remove(&ip.ident()).unwrap()));
+        }
+    }
+    assert!(
+        partial.is_empty(),
+        "packets part sent: {:?}",
+        partial.keys()
+    );
+    packets
+}
+
+/// Checks that `packets` are one valid reply to [`echo_request`]`(len)`.
+fn assert_echo_reply(packets: &[(smoltcp::wire::IpProtocol, Vec<u8>)], len: usize) {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol as Protocol};
+    let [(Protocol::Icmp, message)] = packets else {
+        panic!("not one ICMP packet: {packets:?}");
+    };
+    let packet = Icmpv4Packet::new_checked(&message[..]).unwrap();
+    assert!(packet.verify_checksum(), "echo reply with a bad checksum");
+    let data = vec![0x42; len];
+    assert_eq!(
+        Icmpv4Repr::parse(&packet, &ChecksumCapabilities::default()).unwrap(),
+        Icmpv4Repr::EchoReply {
+            ident: 1,
+            seq_no: 1,
+            data: &data,
+        }
+    );
+}
+
+#[test]
+fn oversized_datagrams_go_out_in_whole_runs_of_fragments() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let first = test.socket(&process, SocketType::Datagram);
+    let second = test.socket(&process, SocketType::Datagram);
+    send_to_host(&process, first, 53, b"hello");
+    send_to_host(&process, second, 53, b"hello");
+    let mut hellos = 0;
+    pump(&test, &mut host, |host| {
+        hellos += host_received(host, host_socket).len();
+        hellos == 2
+    });
+    *wire.budget.lock() = Some(0);
+    let datagrams = [
+        (first, vec![1; 4000]),
+        (first, vec![2; 100]),
+        (second, vec![3; 4000]),
+        (first, vec![4; 4000]),
+    ];
+    for (socket, data) in &datagrams {
+        send_to_host(&process, *socket, 53, data);
+    }
+    *wire.budget.lock() = None;
+    test.provider.poll();
+    // No packet's fragments are interleaved with another's.
+    let packets = ipv4_to_host(wire);
+    assert_eq!(packets.len(), 3 + 1 + 3 + 3);
+    let mut idents: Vec<u16> = packets
+        .iter()
+        .filter(|(_, offset, more)| *offset == 0 && *more)
+        .map(|(ident, ..)| *ident)
+        .collect();
+    idents.dedup();
+    assert_eq!(
+        idents.len(),
+        3,
+        "fragmented packets sharing an identification"
+    );
+    let mut open = None;
+    for (ident, offset, more) in packets {
+        if offset == 0 {
+            assert_eq!(open, None, "packet {ident} started inside another");
+            open = more.then_some(ident);
+        } else {
+            assert_eq!(open, Some(ident), "fragment of packet {ident} out of place");
+            if !more {
+                open = None;
+            }
+        }
+    }
+    assert_eq!(open, None);
+    let mut received = Vec::new();
+    pump(&test, &mut host, |host| {
+        received.extend(host_received(host, host_socket));
+        received.len() == datagrams.len()
+    });
+    let mut by_socket = alloc::collections::BTreeMap::<u16, Vec<u8>>::new();
+    for (port, data) in &received {
+        by_socket.entry(*port).or_default().push(data[0]);
+    }
+    let mut by_socket: Vec<Vec<u8>> = by_socket.into_values().collect();
+    by_socket.sort();
+    assert_eq!(by_socket, [vec![1, 2, 4], vec![3]]);
+    for (_, data) in &received {
+        let (_, sent) = datagrams
+            .iter()
+            .find(|(_, sent)| sent[0] == data[0])
+            .unwrap();
+        assert_eq!(data, sent);
+    }
+}
+
+#[test]
+fn the_largest_datagram_goes_out_and_comes_back_whole() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let largest = MAX_UDP_DATAGRAM_SIZE as usize;
+    let datagram: Vec<u8> = (0..largest)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    send_to_host(&process, socket, 53, &datagram);
+    let mut received = Vec::new();
+    pump(&test, &mut host, |host| {
+        received.extend(host_received(host, host_socket));
+        !received.is_empty()
+    });
+    let [(port, data)] = &received[..] else {
+        panic!("received {} datagrams", received.len());
+    };
+    assert!(*data == datagram);
+    let reply: Vec<u8> = datagram.iter().rev().copied().collect();
+    host.sockets
+        .get_mut::<smoltcp::socket::udp::Socket>(host_socket)
+        .send_slice(&reply, IpEndpoint::new(GUEST_IPV4_ADDRESS.into(), *port))
+        .unwrap();
+    pump(&test, &mut host, |_| {
+        test.published(socket)
+            .is_some_and(|flags| flags.contains(ReadinessFlags::READ))
+    });
+    let SocketOutcome::Completed(received) =
+        receive_data_from(&process, socket, largest, ReceiveFromFlags::NONE).unwrap()
+    else {
+        panic!("receive failed");
+    };
+    assert!(received.data == reply);
+}
+
+/// Frames of fragments of an IPv4 packet from the host to the guest.
+fn fragments_to_guest(
+    protocol: smoltcp::wire::IpProtocol,
+    ident: u16,
+    payload: &[u8],
+) -> Vec<Vec<u8>> {
+    frames_to_guest(protocol, ident, payload, 1480)
+}
+
+/// As [`fragments_to_guest`], `fragment` payload bytes each.
+fn frames_to_guest(
+    protocol: smoltcp::wire::IpProtocol,
+    ident: u16,
+    payload: &[u8],
+    fragment: usize,
+) -> Vec<Vec<u8>> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{EthernetFrame, EthernetProtocol, EthernetRepr, Ipv4Packet, Ipv4Repr};
+    let count = payload.len().div_ceil(fragment);
+    payload
+        .chunks(fragment)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let mut frame = vec![0; ETHERNET_HEADER_LEN + IPV4_HEADER_LEN + chunk.len()];
+            let mut ethernet = EthernetFrame::new_unchecked(&mut frame[..]);
+            EthernetRepr {
+                src_addr: EthernetAddress([0x02, 0, 0, 0, 0, 0x01]),
+                dst_addr: EthernetAddress(Wire::default().mac()),
+                ethertype: EthernetProtocol::Ipv4,
+            }
+            .emit(&mut ethernet);
+            let mut ip = Ipv4Packet::new_unchecked(ethernet.payload_mut());
+            Ipv4Repr {
+                src_addr: HOST_GATEWAY_IPV4_ADDRESS,
+                dst_addr: GUEST_IPV4_ADDRESS,
+                next_header: protocol,
+                payload_len: chunk.len(),
+                hop_limit: 64,
+            }
+            .emit(&mut ip, &ChecksumCapabilities::default());
+            ip.set_ident(ident);
+            ip.set_dont_frag(false);
+            ip.set_more_frags(index + 1 < count);
+            ip.set_frag_offset(u16::try_from(index * fragment).unwrap());
+            ip.fill_checksum();
+            ip.payload_mut().copy_from_slice(chunk);
+            frame
+        })
+        .collect()
+}
+
+/// An ICMP echo request of `len` bytes of data.
+fn echo_request(len: usize) -> Vec<u8> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr};
+    let data = vec![0x42; len];
+    let request = Icmpv4Repr::EchoRequest {
+        ident: 1,
+        seq_no: 1,
+        data: &data,
+    };
+    let mut message = vec![0; request.buffer_len()];
+    request.emit(
+        &mut Icmpv4Packet::new_unchecked(&mut message[..]),
+        &ChecksumCapabilities::default(),
+    );
+    message
+}
+
+/// A UDP datagram, with its header, from the host to the guest.
+fn udp_to_guest(port: u16, guest_port: u16, len: usize) -> Vec<u8> {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{UdpPacket, UdpRepr};
+    let mut message = vec![0; UDP_HEADER_LEN + len];
+    UdpRepr {
+        src_port: port,
+        dst_port: guest_port,
+    }
+    .emit(
+        &mut UdpPacket::new_unchecked(&mut message[..]),
+        &HOST_GATEWAY_IPV4_ADDRESS.into(),
+        &GUEST_IPV4_ADDRESS.into(),
+        len,
+        |payload| payload.fill(0x24),
+        &ChecksumCapabilities::default(),
+    );
+    message
+}
+
+/// Has the guest's `socket` contact the host's `port`; returns its port.
+fn udp_socket_known_to_host(
+    test: &Test,
+    host: &mut Host,
+    host_socket: smoltcp::iface::SocketHandle,
+    process: &BrokerProcess,
+    socket: ObjectHandle,
+) -> u16 {
+    send_to_host(process, socket, 53, b"hello");
+    let mut received = Vec::new();
+    pump(test, host, |host| {
+        received.extend(host_received(host, host_socket));
+        !received.is_empty()
+    });
+    received[0].0
+}
+
+#[test]
+fn oversized_echo_requests_are_answered_whole() {
+    use smoltcp::wire::IpProtocol as Protocol;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    // After a longer packet, which must not affect the reply's checksum.
+    send_to_host(&process, socket, 53, &[7; 8000]);
+    wire.to_host.lock().clear();
+    wire.to_guest.lock().extend(fragments_to_guest(
+        Protocol::Icmp,
+        0x77,
+        &echo_request(4000),
+    ));
+    test.provider.poll();
+    assert_echo_reply(&packets_to_host(wire), 4000);
+    wire.to_host.lock().clear();
+    // Unfragmented, but longer than a frame sent.
+    let len = MAX_FRAME_SIZE - ETHERNET_HEADER_LEN - IPV4_HEADER_LEN - 8;
+    let frames = frames_to_guest(Protocol::Icmp, 0x78, &echo_request(len), usize::MAX);
+    assert_eq!(frames[0].len(), MAX_FRAME_SIZE);
+    wire.to_guest.lock().extend(frames);
+    test.provider.poll();
+    assert_echo_reply(&packets_to_host(wire), len);
+}
+
+#[test]
+fn a_fragmented_icmp_error_reaches_its_socket() {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{Icmpv4Packet, IpProtocol as Protocol, Ipv4Packet, Ipv4Repr};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let host_address = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 53);
+    assert!(matches!(
+        core_socket::connect(&process, socket, host_address),
+        Ok(SocketOutcome::Completed(_))
+    ));
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    // Port unreachable, quoting more than the raw socket held before, with
+    // nonzero padding so that truncation breaks the checksum.
+    let quote = ICMP_PACKETS * IPV4_MIN_MTU + 1000;
+    let mut error = vec![0x5a; 8 + IPV4_HEADER_LEN + UDP_HEADER_LEN + quote];
+    error[2..8].fill(0);
+    error[0] = 3;
+    error[1] = 3;
+    Ipv4Repr {
+        src_addr: GUEST_IPV4_ADDRESS,
+        dst_addr: HOST_GATEWAY_IPV4_ADDRESS,
+        next_header: Protocol::Udp,
+        payload_len: UDP_HEADER_LEN + 5,
+        hop_limit: 64,
+    }
+    .emit(
+        &mut Ipv4Packet::new_unchecked(&mut error[8..8 + IPV4_HEADER_LEN]),
+        &ChecksumCapabilities::default(),
+    );
+    let udp = &mut error[8 + IPV4_HEADER_LEN..];
+    udp[..2].copy_from_slice(&port.to_be_bytes());
+    udp[2..4].copy_from_slice(&53_u16.to_be_bytes());
+    udp[4..6].copy_from_slice(&13_u16.to_be_bytes());
+    Icmpv4Packet::new_unchecked(&mut error[..]).fill_checksum();
+    wire.to_guest
+        .lock()
+        .extend(fragments_to_guest(Protocol::Icmp, 0x79, &error));
+    pump(&test, &mut host, |_| {
+        test.published(socket)
+            .is_some_and(|flags| flags.contains(ReadinessFlags::ERROR))
+    });
+    assert_eq!(
+        core_socket::take_error(&process, socket),
+        Ok(Some(SocketError::ConnectionRefused))
+    );
+}
+
+#[test]
+fn syns_offer_no_segments_longer_than_a_frame_carries() {
+    use smoltcp::wire::{EthernetFrame, EthernetProtocol, Ipv4Packet, TcpPacket, TcpRepr};
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    echo_connection(&test, &mut host);
+    wire.to_host.lock().clear();
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Stream);
+    assert_eq!(
+        core_socket::connect(
+            &process,
+            socket,
+            SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, ECHO_PORT),
+        ),
+        Ok(SocketOutcome::Completed(SocketConnectionStatus::Connecting))
+    );
+    let frames = wire.to_host.lock().clone();
+    let syn = frames
+        .iter()
+        .find_map(|frame| {
+            let ethernet = EthernetFrame::new_checked(&frame[..]).ok()?;
+            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
+            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
+            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+            let repr = TcpRepr::parse(
+                &tcp,
+                &ip.src_addr().into(),
+                &ip.dst_addr().into(),
+                &smoltcp::phy::ChecksumCapabilities::default(),
+            )
+            .ok()?;
+            tcp.syn().then_some(repr.max_seg_size)
+        })
+        .expect("a SYN");
+    assert_eq!(syn, Some(1460));
+}
+
+#[test]
+fn received_syns_offer_no_segments_longer_than_a_frame_carries() {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{
+        IpProtocol as Protocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
+    };
+    let syn = |mss: u16, corrupt: bool| {
+        let tcp = TcpRepr {
+            src_port: 80,
+            dst_port: 49152,
+            control: TcpControl::Syn,
+            seq_number: TcpSeqNumber(1),
+            ack_number: None,
+            window_len: 1024,
+            window_scale: None,
+            max_seg_size: Some(mss),
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &[],
+        };
+        let ip = Ipv4Repr {
+            src_addr: HOST_GATEWAY_IPV4_ADDRESS,
+            dst_addr: GUEST_IPV4_ADDRESS,
+            next_header: Protocol::Tcp,
+            payload_len: tcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let mut packet = vec![0; IPV4_HEADER_LEN + tcp.buffer_len()];
+        let caps = ChecksumCapabilities::default();
+        ip.emit(&mut Ipv4Packet::new_unchecked(&mut packet[..]), &caps);
+        tcp.emit(
+            &mut TcpPacket::new_unchecked(&mut packet[IPV4_HEADER_LEN..]),
+            &HOST_GATEWAY_IPV4_ADDRESS.into(),
+            &GUEST_IPV4_ADDRESS.into(),
+            &caps,
+        );
+        if corrupt {
+            packet[IPV4_HEADER_LEN + 16] ^= 1;
+        }
+        packet
+    };
+    let offered = |packet: &[u8]| {
+        let tcp = TcpPacket::new_checked(&packet[IPV4_HEADER_LEN..]).unwrap();
+        TcpRepr::parse(
+            &tcp,
+            &HOST_GATEWAY_IPV4_ADDRESS.into(),
+            &GUEST_IPV4_ADDRESS.into(),
+            &ChecksumCapabilities::default(),
+        )
+        .ok()
+        .and_then(|repr| repr.max_seg_size)
+    };
+    for (mss, clamped) in [(8960, 1460), (1460, 1460), (536, 536)] {
+        let mut packet = syn(mss, false);
+        device::clamp_mss(&mut packet, true);
+        assert_eq!(offered(&packet), Some(clamped));
+    }
+    let mut packet = syn(8960, true);
+    let before = packet.clone();
+    device::clamp_mss(&mut packet, true);
+    assert_eq!(packet, before);
+}
+
+#[test]
+fn a_packet_held_is_dropped_once_none_of_it_goes_out_for_a_while() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    *wire.budget.lock() = Some(1);
+    send_to_host(&process, socket, 53, &[7; 4000]);
+    let holds = || {
+        test.provider
+            .0
+            .stack
+            .lock()
+            .ethernet
+            .as_ref()
+            .unwrap()
+            .1
+            .holds_packet()
+    };
+    assert!(holds());
+    let step = Duration::from_millis(500);
+    for _ in 0..5 {
+        test.clock.advance(step);
+        test.provider.poll();
+        assert!(holds());
+    }
+    test.clock.advance(step);
+    test.provider.poll();
+    assert!(!holds());
+    let ran = test.clock.now();
+    assert!(
+        test.provider
+            .next_deadline()
+            .is_none_or(|deadline| deadline > ran + MIN_POLL_DELAY)
+    );
+}
+
+#[test]
+fn a_reply_to_fragment_while_a_packet_is_held_is_dropped_whole() {
+    use smoltcp::wire::IpProtocol as Protocol;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    *wire.budget.lock() = Some(1);
+    send_to_host(&process, socket, 53, &[7; 4000]);
+    assert_eq!(wire.to_host.lock().len(), 1);
+    wire.to_guest.lock().extend(fragments_to_guest(
+        Protocol::Icmp,
+        0x77,
+        &echo_request(4000),
+    ));
+    test.provider.poll();
+    assert!(wire.to_guest.lock().is_empty());
+    assert_eq!(wire.to_host.lock().len(), 1);
+    *wire.budget.lock() = None;
+    test.provider.poll();
+    let packets = packets_to_host(wire);
+    let [(Protocol::Udp, datagram)] = &packets[..] else {
+        panic!("not the datagram alone: {packets:?}");
+    };
+    assert_eq!(datagram.len(), UDP_HEADER_LEN + 4000);
+    let mut received = Vec::new();
+    pump(&test, &mut host, |host| {
+        received.extend(host_received(host, host_socket));
+        !received.is_empty()
+    });
+    assert_eq!(received, [(port, vec![7; 4000])]);
+}
+
+#[test]
+fn datagrams_after_the_largest_in_one_run_arrive() {
+    use smoltcp::wire::IpProtocol as Protocol;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    // The largest leaves 29 bytes in smoltcp's queue.
+    let largest = MAX_UDP_DATAGRAM_SIZE as usize;
+    let mut frames = fragments_to_guest(Protocol::Udp, 1, &udp_to_guest(53, port, largest));
+    frames.extend(frames_to_guest(
+        Protocol::Udp,
+        2,
+        &udp_to_guest(53, port, 100),
+        usize::MAX,
+    ));
+    assert!(frames.len() <= MAX_FRAMES_PER_RUN);
+    wire.to_guest.lock().extend(frames);
+    test.provider.poll();
+    assert!(wire.to_guest.lock().is_empty());
+    for len in [largest, 100] {
+        let SocketOutcome::Completed(datagram) =
+            receive_data_from(&process, socket, largest, ReceiveFromFlags::NONE).unwrap()
+        else {
+            panic!("receive failed");
+        };
+        assert_eq!(datagram.data.len(), len);
+    }
+}
+
+#[test]
+fn fragments_to_other_hosts_are_not_reassembled() {
+    use smoltcp::wire::IpProtocol as Protocol;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    let elsewhere = |mut frame: Vec<u8>| {
+        frame[..6].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
+        frame
+    };
+    let datagram = udp_to_guest(53, port, 4000);
+    let mut frames = Vec::new();
+    for ident in 0..u16::try_from(reassembly::MAX_PACKETS).unwrap() {
+        frames.push(elsewhere(
+            fragments_to_guest(Protocol::Udp, 100 + ident, &datagram).swap_remove(0),
+        ));
+    }
+    let mut garbled = datagram.clone();
+    garbled[1480..2960].fill(0xee);
+    frames.push(elsewhere(
+        fragments_to_guest(Protocol::Udp, 1, &garbled).swap_remove(1),
+    ));
+    frames.extend(fragments_to_guest(Protocol::Udp, 1, &datagram));
+    wire.to_guest.lock().extend(frames);
+    test.provider.poll();
+    let SocketOutcome::Completed(received) =
+        receive_data_from(&process, socket, 8000, ReceiveFromFlags::NONE).unwrap()
+    else {
+        panic!("receive failed");
+    };
+    assert!(received.data == datagram[UDP_HEADER_LEN..]);
+}
+
+#[test]
+fn incomplete_packets_beyond_the_limit_do_not_stop_reassembly() {
+    use smoltcp::wire::IpProtocol as Protocol;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    let port = udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    let datagram = udp_to_guest(53, port, 4000);
+    for ident in 0..u16::try_from(reassembly::MAX_PACKETS).unwrap() {
+        wire.to_guest
+            .lock()
+            .push_back(fragments_to_guest(Protocol::Udp, 100 + ident, &datagram).swap_remove(0));
+        test.provider.poll();
+    }
+    wire.to_guest
+        .lock()
+        .extend(fragments_to_guest(Protocol::Udp, 1, &datagram));
+    test.provider.poll();
+    let SocketOutcome::Completed(received) =
+        receive_data_from(&process, socket, 8000, ReceiveFromFlags::NONE).unwrap()
+    else {
+        panic!("receive failed");
+    };
+    assert!(received.data == datagram[UDP_HEADER_LEN..]);
+}
+
+#[test]
+fn a_packet_part_reassembled_is_dropped_on_time_though_no_more_comes() {
+    use smoltcp::wire::IpProtocol as Protocol;
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    test.provider.poll();
+    assert_eq!(test.provider.next_deadline(), None);
+    let fragments = fragments_to_guest(Protocol::Udp, 1, &udp_to_guest(53, 9, 4000));
+    wire.to_guest.lock().push_back(fragments[0].clone());
+    test.provider.poll();
+    let arrived = test.clock.now();
+    let timeout = Duration::from_micros(reassembly::TIMEOUT.total_micros());
+    assert_eq!(test.provider.next_deadline(), Some(arrived + timeout));
+    test.clock.advance(timeout);
+    test.provider.poll();
+    assert_eq!(test.provider.next_deadline(), None);
 }
 
 #[test]
@@ -1169,7 +1923,7 @@ fn udp_waits_for_payload_room_and_is_woken_when_it_frees() {
     let process = test.process();
     let socket = test.socket(&process, SocketType::Datagram);
     let destination = SocketAddrV4::new(HOST_GATEWAY_IPV4_ADDRESS, 9);
-    let datagram = vec![0; MAX_EXTERNAL_DATAGRAM];
+    let datagram = vec![0; 8 * 1024];
     let mut sent = 0;
     loop {
         match core_socket::send_to(
@@ -1206,7 +1960,7 @@ fn udp_waits_for_payload_room_and_is_woken_when_it_frees() {
             SendFlags::NONE,
             Some(destination)
         ),
-        Ok(SocketOutcome::Completed(MAX_EXTERNAL_DATAGRAM))
+        Ok(SocketOutcome::Completed(datagram.len()))
     );
 }
 
@@ -1294,6 +2048,25 @@ fn a_run_takes_a_bounded_number_of_frames() {
     test.clock.advance(MIN_POLL_DELAY);
     test.provider.poll();
     assert_eq!(wire.to_guest.lock().len(), flood - 2 * MAX_FRAMES_PER_RUN);
+}
+
+#[test]
+fn what_the_link_has_no_room_for_is_due_at_the_next_run() {
+    let wire: &'static Wire = Box::leak(Box::default());
+    let test = Test::new(Some(wire));
+    let mut host = Host::new(wire, &test.clock);
+    let host_socket = host_udp(&mut host, 53);
+    let process = test.process();
+    let socket = test.socket(&process, SocketType::Datagram);
+    udp_socket_known_to_host(&test, &mut host, host_socket, &process, socket);
+    *wire.budget.lock() = Some(1);
+    send_to_host(&process, socket, 53, &[7; 4000]);
+    assert!(!wire.to_host.lock().is_empty());
+    let ran = test.clock.now();
+    for _ in 0..3 {
+        assert_eq!(test.provider.next_deadline(), Some(ran + MIN_POLL_DELAY));
+        test.clock.advance(MIN_POLL_DELAY);
+    }
 }
 
 #[test]
