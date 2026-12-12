@@ -73,9 +73,10 @@ use litebox_broker_protocol::timer::ReadClocksResponse;
 use litebox_broker_protocol::unix_socket::{
     AcceptUnixSocketResponse, CreateUnixSocketPairResponse, CreateUnixSocketResponse,
     ENCODED_TRANSFERRED_OBJECT_SIZE, GetUnixSocketNameResponse, GetUnixSocketOptionResponse,
-    MAX_ENCODED_UNIX_SOCKET_ADDRESS_SIZE, MAX_ENCODED_UNIX_SOCKET_NAME_SIZE,
-    MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE, ReceiveOptions,
-    ReceiveUnixSocketResponse, SendUnixSocketResponse, UnixSocketAddress, UnixSocketError,
+    GetUnixSocketPeerCredentialResponse, MAX_ENCODED_UNIX_SOCKET_ADDRESS_SIZE,
+    MAX_ENCODED_UNIX_SOCKET_NAME_SIZE, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
+    ReceiveOptions, ReceiveUnixSocketResponse, SendUnixSocketResponse, UnixSocketAddress,
+    UnixSocketError,
 };
 use litebox_broker_protocol::{
     BROKER_PROTOCOL_VERSION, ObjectHandle, ProcessId, RequestId, SharedObjectToken,
@@ -1721,6 +1722,7 @@ fn handle_unix_socket_request<Memory: SharedMemory>(
                 process,
                 request.socket_type,
                 request.flags,
+                request.user,
                 readiness_sink,
             )?;
             Ok(UnixSocketResponse::CreatePair(
@@ -1743,7 +1745,7 @@ fn handle_unix_socket_request<Memory: SharedMemory>(
         }
         UnixSocketRequest::Listen(request) => {
             Ok(
-                unix_socket::listen(process, request.handle, request.backlog)?
+                unix_socket::listen(process, request.handle, request.backlog, request.user)?
                     .map_or_else(UnixSocketResponse::Failed, |()| UnixSocketResponse::Listen),
             )
         }
@@ -1948,6 +1950,12 @@ fn handle_unix_socket_request<Memory: SharedMemory>(
             Ok(UnixSocketResponse::GetOption(GetUnixSocketOptionResponse {
                 value,
             }))
+        }
+        UnixSocketRequest::GetPeerCredential(request) => {
+            let credential = unix_socket::peer_credential(process, request.handle)?;
+            Ok(UnixSocketResponse::GetPeerCredential(
+                GetUnixSocketPeerCredentialResponse { credential },
+            ))
         }
     }
 }

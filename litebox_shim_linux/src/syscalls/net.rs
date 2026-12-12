@@ -507,9 +507,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<(GuestFd, GuestFd), Errno> {
         match domain {
             AddressFamily::UNIX => {
-                let request = litebox_broker_protocol::unix_socket::CreateUnixSocketRequest {
+                let request = litebox_broker_protocol::unix_socket::CreateUnixSocketPairRequest {
                     socket_type: unix::socket_type(ty, protocol)?,
                     flags: open_flags(flags),
+                    user: unix::acting_user(self),
                 };
                 self.create_fd_pair(
                     FdCreate::UnixPair(request),
@@ -889,7 +890,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(super) fn do_listen(&self, socket: &SocketFd<Platform>, backlog: u16) -> Result<(), Errno> {
         socket.dispatch(
             |socket| socket.listen(backlog),
-            |file| file.listen(backlog),
+            |file| file.listen(self, backlog),
             |fd| {
                 self.vsock_control(
                     fd,

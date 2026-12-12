@@ -34,6 +34,10 @@ use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessSource};
 use crate::terminal::TerminalEndpoint;
 use crate::{BrokerError, BrokerProcess, Result};
 
+#[path = "memfd.rs"]
+mod memfd;
+pub use memfd::create_memory_file;
+
 /// Guest-visible result of a broker file operation.
 pub type FileResult<T> = core::result::Result<T, FileError>;
 type ServiceResult<T> = Result<FileResult<T>>;
@@ -1481,6 +1485,10 @@ pub fn fd_operation(
                 .chown_handle(Context::new(user, Caller::new(process)), owner, group)?
                 .map(|()| FdResponse::Done)
         }
+        FdFileOperation::AddSeals(seals) => {
+            memfd::add_seals(&file, rights, seals).map(|()| FdResponse::Done)
+        }
+        FdFileOperation::GetSeals => memfd::seals(&file).map(FdResponse::Seals),
         FdFileOperation::Chdir(_) | FdFileOperation::MapShared { .. } => {
             return Err(BrokerError::InvalidArgument);
         }
@@ -1523,6 +1531,9 @@ pub fn fd_map_shared(
         status.access == FileAccessMode::ReadWrite && rights.contains(ObjectRights::WRITE);
     if !readable(status.access) || !rights.contains(ObjectRights::WAIT) || (write && !writable) {
         return Ok(Err(FileError::AccessNotAllowed));
+    }
+    if write && let Err(error) = memfd::check_writable_mapping(&file) {
+        return Ok(Err(error));
     }
     let SharedMapping {
         file: shared,

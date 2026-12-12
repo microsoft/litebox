@@ -344,6 +344,7 @@ impl From<litebox::fs::errors::WriteError> for Errno {
             litebox::fs::errors::WriteError::Fault => Errno::EFAULT,
             litebox::fs::errors::WriteError::NoSpace => Errno::ENOSPC,
             litebox::fs::errors::WriteError::InvalidOffset => Errno::EINVAL,
+            litebox::fs::errors::WriteError::Sealed => Errno::EPERM,
             _ => unimplemented!(),
         }
     }
@@ -891,6 +892,7 @@ impl From<litebox::fs::errors::SharedObjectError> for Errno {
             | litebox::fs::errors::SharedObjectError::Unsupported => Errno::ENODEV,
             litebox::fs::errors::SharedObjectError::NotForReading => Errno::EACCES,
             litebox::fs::errors::SharedObjectError::Overflow => Errno::EOVERFLOW,
+            litebox::fs::errors::SharedObjectError::Sealed => Errno::EPERM,
             // `mmap` has no `EIO`; it reports a failure to set the mapping up as `ENOMEM`.
             litebox::fs::errors::SharedObjectError::NoMemory
             | litebox::fs::errors::SharedObjectError::Io => Errno::ENOMEM,
@@ -911,6 +913,7 @@ impl From<litebox::fs::errors::TruncateError> for Errno {
             // keeps in use, whereas `EBUSY` is not among their documented errors.
             litebox::fs::errors::TruncateError::Busy => Errno::ETXTBSY,
             litebox::fs::errors::TruncateError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::TruncateError::Sealed => Errno::EPERM,
             litebox::fs::errors::TruncateError::Io => Errno::EIO,
         }
     }

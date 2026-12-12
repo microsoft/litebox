@@ -7,7 +7,7 @@ use litebox_broker_protocol::fd::{
     FdRequest, FdResponse, GuestFd, VsockOperation,
 };
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
+    FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE, MAX_MEMORY_FILE_NAME_SIZE,
 };
 use litebox_broker_protocol::socket::{MAX_SOCKET_TRANSFER_SIZE, SocketType};
 use litebox_broker_protocol::unix_socket::MAX_ENCODED_UNIX_SOCKET_NAME_SIZE;
@@ -330,6 +330,33 @@ fn create<Memory: SharedMemory>(
             )?;
             let ([first], revision) =
                 pending.install(process, target, [(handle, FdKind::Timer)], readiness)?;
+            return Ok(FdResponse::Installed {
+                revision,
+                first,
+                second: None,
+                peer: None,
+            });
+        }
+        FdCreate::MemoryFile(request) => {
+            let name = super::read_file_path(buffers, request.name)?;
+            if name.len() > MAX_MEMORY_FILE_NAME_SIZE as usize {
+                return Err(super::RequestFailure::Abort(
+                    super::ErrorCode::MalformedRequest,
+                ));
+            }
+            let pending = target.reserve_fds::<1>(cloexec)?;
+            let handle = match litebox_broker_core::fs::create_memory_file(
+                process,
+                &name,
+                request.user,
+                request.seals,
+                request.executable,
+            )? {
+                Ok(handle) => handle,
+                Err(error) => return Ok(FdResponse::FileFailed(error)),
+            };
+            let ([first], revision) =
+                pending.install(process, target, [(handle, FdKind::File)], readiness)?;
             return Ok(FdResponse::Installed {
                 revision,
                 first,

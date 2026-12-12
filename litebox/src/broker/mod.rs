@@ -16,9 +16,9 @@ use litebox_broker_protocol::fd::{
     GuestFd,
 };
 use litebox_broker_protocol::fs::{
-    DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE, OpenFileRequest,
-    PathAnchor, ReadDirectoryResponse, SetFileTimes,
+    CreateMemoryFileRequest, DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError,
+    FileMode, FileOpenFlags, FileSeals, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
+    MAX_FILE_TRANSFER_SIZE, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -52,6 +52,7 @@ use litebox_broker_protocol::unix_socket::{
     CreateUnixSocketPairResponse, ENCODED_TRANSFERRED_OBJECT_SIZE,
     MAX_ENCODED_UNIX_SOCKET_NAME_SIZE, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
     ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UnixSocketAddress, UnixSocketError, UnixSocketName,
+    UnixSocketPeerCredential,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -629,6 +630,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         socket_type: SocketType,
         flags: FileOpenFlags,
+        user: FileUser,
     ) -> core::result::Result<CreateUnixSocketPairResponse, BrokerControlError>;
 
     fn bind_unix_socket(
@@ -643,6 +645,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         handle: ObjectHandle,
         backlog: u32,
+        user: FileUser,
     ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError>;
 
     fn connect_unix_socket(
@@ -718,6 +721,13 @@ pub(crate) trait BrokerControl: SegmentControl {
         name: SocketOptionName,
     ) -> core::result::Result<SocketOptionValue, BrokerControlError>;
 
+    /// Returns the credentials of a Unix socket's peer, or `None` if it never
+    /// had one.
+    fn unix_socket_peer_credential(
+        &self,
+        handle: ObjectHandle,
+    ) -> core::result::Result<Option<UnixSocketPeerCredential>, BrokerControlError>;
+
     fn issue_shared_memory_id(&self) -> core::result::Result<SharedMemoryId, BrokerControlError>;
 
     fn create_futex_waiter(&self) -> core::result::Result<ObjectHandle, BrokerControlError>;
@@ -790,6 +800,19 @@ pub(crate) trait BrokerControl: SegmentControl {
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
+        cloexec: bool,
+    ) -> Result<FdResponse, BrokerControlError>;
+
+    /// Creates a memory file named `name` (see [`CreateMemoryFileRequest`]) and
+    /// installs it in the selected descriptor table.
+    #[allow(clippy::too_many_arguments)]
+    fn create_memory_file_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        name: &str,
+        user: FileUser,
+        seals: FileSeals,
+        executable: bool,
         cloexec: bool,
     ) -> Result<FdResponse, BrokerControlError>;
 
@@ -1932,8 +1955,9 @@ where
         &self,
         socket_type: SocketType,
         flags: FileOpenFlags,
+        user: FileUser,
     ) -> core::result::Result<CreateUnixSocketPairResponse, BrokerControlError> {
-        self.request(|local| local.create_unix_socket_pair(socket_type, flags))
+        self.request(|local| local.create_unix_socket_pair(socket_type, flags, user))
     }
 
     fn bind_unix_socket(
@@ -1954,8 +1978,9 @@ where
         &self,
         handle: ObjectHandle,
         backlog: u32,
+        user: FileUser,
     ) -> core::result::Result<core::result::Result<(), UnixSocketError>, BrokerControlError> {
-        self.request(|local| local.listen_unix_socket(handle, backlog))
+        self.request(|local| local.listen_unix_socket(handle, backlog, user))
     }
 
     fn connect_unix_socket(
@@ -2066,6 +2091,13 @@ where
         name: SocketOptionName,
     ) -> core::result::Result<SocketOptionValue, BrokerControlError> {
         self.request(|local| local.get_unix_socket_option(handle, name))
+    }
+
+    fn unix_socket_peer_credential(
+        &self,
+        handle: ObjectHandle,
+    ) -> core::result::Result<Option<UnixSocketPeerCredential>, BrokerControlError> {
+        self.request(|local| local.unix_socket_peer_credential(handle))
     }
 
     fn issue_shared_memory_id(&self) -> core::result::Result<SharedMemoryId, BrokerControlError> {
@@ -2213,6 +2245,25 @@ where
             mode,
         };
         self.request(|local| local.open_fd(pending_child, request, path, cloexec))
+    }
+
+    fn create_memory_file_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        name: &str,
+        user: FileUser,
+        seals: FileSeals,
+        executable: bool,
+        cloexec: bool,
+    ) -> Result<FdResponse, BrokerControlError> {
+        let lease = self.acquire_file_path_buffer(name)?;
+        let request = CreateMemoryFileRequest {
+            name: lease.sequence(),
+            user,
+            seals,
+            executable,
+        };
+        self.request(|local| local.create_memory_file_fd(pending_child, request, name, cloexec))
     }
 
     fn close_object(&self, handle: ObjectHandle) -> core::result::Result<(), BrokerControlError> {

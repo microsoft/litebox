@@ -44,7 +44,7 @@ use litebox_broker_protocol::socket::{
 use litebox_broker_protocol::unix_socket::{
     MAX_UNIX_SOCKET_BACKLOG, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
     ReceiveOptions, TransferredObject, UNIX_SOCKET_BUFFER_SIZE, UnixSocketAddress, UnixSocketError,
-    UnixSocketName,
+    UnixSocketName, UnixSocketPeerCredential,
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::{Mutex, MutexGuard, rwlock::RwLock};
@@ -52,6 +52,7 @@ use spin::{Mutex, MutexGuard, rwlock::RwLock};
 use crate::channel::{Channel, ChannelState, Waiter, Wakeups};
 use crate::fs::File;
 use crate::object::{ObjectEntry, ObjectRights, StatusFlags};
+use crate::pid_namespace::PerNamespaceIds;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::socket::SocketOptions;
 use crate::transfer::{append_to_queue, copy_from_queue, take_from_queue};
@@ -96,12 +97,14 @@ pub fn create(
 /// Creates a pair of Unix sockets connected to each other.
 ///
 /// Both sockets start with the status flags `flags`, which must be within
-/// [`FileOpenFlags::STATUS`]. Their references publish readiness through
+/// [`FileOpenFlags::STATUS`], and report `process` acting as `user` as their
+/// peer's credentials. Their references publish readiness through
 /// `readiness_sink`.
 pub fn create_pair(
     process: &BrokerProcess,
     socket_type: SocketType,
     flags: FileOpenFlags,
+    user: FileUser,
     readiness_sink: &Arc<dyn ReadinessSink>,
 ) -> Result<(ObjectHandle, ObjectHandle)> {
     let (rights, status) = creation_rights(process, flags)?;
@@ -117,10 +120,12 @@ pub fn create_pair(
         (&first.socket, &second.socket),
         (&second.socket, &first.socket),
     ] {
-        socket.state.lock().connection = Connection::Connected {
+        let mut state = socket.state.lock();
+        state.connection = Connection::Connected {
             peer: Arc::downgrade(peer),
             peer_name: UnixSocketName::Unnamed,
         };
+        state.peer_credential = Some(PeerCredential::of(process, user));
     }
     first.watch(&first_registration)?;
     second.watch(&second_registration)?;
@@ -206,10 +211,14 @@ pub fn bind(
 
 /// Starts accepting connections on a bound stream or sequenced-packet socket,
 /// or changes the backlog limit of a listening one.
+///
+/// Like Linux, each call records `process` acting as `user` as the
+/// credentials that sockets connecting from then on report for their peer.
 pub fn listen(
     process: &BrokerProcess,
     handle: ObjectHandle,
     backlog: u32,
+    user: FileUser,
 ) -> Result<UnixSocketResult<()>> {
     let lease = Lease::new(process.authorized_object(handle, ObjectRights::WRITE)?)?;
     let socket = &lease.socket;
@@ -232,6 +241,7 @@ pub fn listen(
             Connection::Listening { limit: current, .. } => *current = limit,
             Connection::Connected { .. } => return Ok(Err(UnixSocketError::InvalidArgument)),
         }
+        state.peer_credential = Some(PeerCredential::of(process, user));
         // Sockets waiting for room in the backlog retry.
         socket.incoming.lock().wake()
     };
@@ -264,9 +274,11 @@ pub fn connect(
         Err(error) => return Ok(Err(error)),
     };
     match socket.kind {
-        SocketType::Stream | SocketType::SeqPacket => {
-            socket.connect_to_listener(&target, lease.nonblocking)
-        }
+        SocketType::Stream | SocketType::SeqPacket => socket.connect_to_listener(
+            &target,
+            PeerCredential::of(process, user),
+            lease.nonblocking,
+        ),
         SocketType::Datagram => Ok(socket.connect_datagram(&target)),
         _ => Err(BrokerError::Internal),
     }
@@ -502,6 +514,32 @@ pub fn name(
         Connection::Connected { peer_name, .. } => Ok(Ok(peer_name.clone())),
         Connection::None | Connection::Listening { .. } => Ok(Err(UnixSocketError::NotConnected)),
     }
+}
+
+/// Returns the credentials of a Unix socket's peer, with its process ID in
+/// the PID namespace of `process`, or `None` if the socket never had a peer.
+///
+/// Like Linux, a listening socket reports its own credentials, and a socket
+/// keeps reporting its peer's after the connection ends.
+pub fn peer_credential(
+    process: &BrokerProcess,
+    handle: ObjectHandle,
+) -> Result<Option<UnixSocketPeerCredential>> {
+    let lease = Lease::new(
+        process
+            .authorized_object_with_any_rights(handle, ObjectRights::WAIT | ObjectRights::WRITE)?,
+    )?;
+    let state = lease.socket.state.lock();
+    Ok(state
+        .peer_credential
+        .as_ref()
+        .map(|credential| UnixSocketPeerCredential {
+            process_id: credential
+                .ids
+                .id_in_namespace(process.pid_namespace())
+                .unwrap_or(0),
+            user: credential.user,
+        }))
 }
 
 /// Stores one option of a Unix socket.
@@ -1075,6 +1113,28 @@ struct State {
     /// Whether the socket was torn down.
     closed: bool,
     connection: Connection,
+    /// Credentials the socket reports for its peer.
+    peer_credential: Option<PeerCredential>,
+}
+
+/// Credentials of a process, recorded for a Unix socket's peer like Linux
+/// `SO_PEERCRED`.
+#[derive(Clone)]
+struct PeerCredential {
+    /// The process's IDs. Holding them keeps them from being reused, like a
+    /// Linux `struct pid`.
+    ids: Arc<PerNamespaceIds>,
+    /// Identity the process acted as.
+    user: FileUser,
+}
+
+impl PeerCredential {
+    fn of(process: &BrokerProcess, user: FileUser) -> Self {
+        Self {
+            ids: Arc::clone(&process.ids),
+            user,
+        }
+    }
 }
 
 enum Connection {
@@ -1214,6 +1274,7 @@ impl Socket {
                 write_shut: false,
                 closed: false,
                 connection,
+                peer_credential: None,
             }),
             incoming: Channel::new(Queue::default(), CAPACITY),
             watchers: Mutex::new(ReadinessWatchers::default()),
@@ -1305,9 +1366,12 @@ impl Socket {
 
     /// Queues a connection to `listener`, which accepts it as a new socket of
     /// this socket's type.
+    /// Queues a connection from this socket, whose process acts with
+    /// `credential`, on `listener`.
     fn connect_to_listener(
         self: &Arc<Self>,
         listener: &Arc<Socket>,
+        credential: PeerCredential,
         nonblocking: bool,
     ) -> Result<UnixSocketResult<()>> {
         if Arc::ptr_eq(self, listener) {
@@ -1330,6 +1394,7 @@ impl Socket {
                 Connection::Listening { .. } => return Ok(Err(UnixSocketError::InvalidArgument)),
             }
             let listener_name = listening.name.clone();
+            let listener_credential = listening.peer_credential.clone();
             let Connection::Listening { backlog, limit } = &mut listening.connection else {
                 return Ok(Err(UnixSocketError::ConnectionRefused));
             };
@@ -1357,10 +1422,15 @@ impl Socket {
                     peer_name: state.name.clone(),
                 },
             ));
+            // Like Linux, the accepted socket reports the connecting process,
+            // and the connecting socket the process that made the listener
+            // listen.
+            server.state.lock().peer_credential = Some(credential);
             state.connection = Connection::Connected {
                 peer: Arc::downgrade(&server),
                 peer_name: listener_name,
             };
+            state.peer_credential = listener_credential;
             backlog.push_back(server);
         }
         listener.publish();

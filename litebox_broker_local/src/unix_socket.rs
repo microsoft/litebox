@@ -15,12 +15,14 @@ use litebox_broker_protocol::socket::{
 };
 use litebox_broker_protocol::unix_socket::{
     AcceptUnixSocketRequest, BindUnixSocketRequest, ConnectUnixSocketRequest,
-    CreateUnixSocketPairResponse, CreateUnixSocketRequest, ENCODED_TRANSFERRED_OBJECT_SIZE,
-    GetUnixSocketNameRequest, GetUnixSocketOptionRequest, ListenUnixSocketRequest,
+    CreateUnixSocketPairRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
+    ENCODED_TRANSFERRED_OBJECT_SIZE, GetUnixSocketNameRequest, GetUnixSocketOptionRequest,
+    GetUnixSocketPeerCredentialRequest, ListenUnixSocketRequest,
     MAX_ENCODED_UNIX_SOCKET_ADDRESS_SIZE, MAX_ENCODED_UNIX_SOCKET_NAME_SIZE,
     MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE, ReceiveOptions,
     ReceiveUnixSocketRequest, SendUnixSocketRequest, SetUnixSocketOptionRequest,
     ShutdownUnixSocketRequest, TransferredObject, UnixSocketError, UnixSocketName,
+    UnixSocketPeerCredential,
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -49,7 +51,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Creates a pair of connected broker-owned Unix sockets.
+    /// Creates a pair of connected broker-owned Unix sockets, each reporting
+    /// the caller acting as `user` as its peer.
     ///
     /// # Panics
     ///
@@ -58,11 +61,15 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         &self,
         socket_type: SocketType,
         flags: FileOpenFlags,
+        user: FileUser,
     ) -> Result<CreateUnixSocketPairResponse, Channel::Error> {
-        match self.request_unix_socket(UnixSocketRequest::CreatePair(CreateUnixSocketRequest {
-            socket_type,
-            flags,
-        }))? {
+        match self.request_unix_socket(UnixSocketRequest::CreatePair(
+            CreateUnixSocketPairRequest {
+                socket_type,
+                flags,
+                user,
+            },
+        ))? {
             UnixSocketResponse::CreatePair(response) => Ok(response),
             response => panic!("broker returned unexpected Unix socket response: {response:?}"),
         }
@@ -95,7 +102,8 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Makes a bound stream or sequenced-packet socket accept connections.
+    /// Makes a bound stream or sequenced-packet socket accept connections,
+    /// which report the caller acting as `user` as their peer.
     ///
     /// # Panics
     ///
@@ -104,10 +112,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         &self,
         handle: ObjectHandle,
         backlog: u32,
+        user: FileUser,
     ) -> Result<UnixSocketResult<()>, Channel::Error> {
         match self.request_unix_socket(UnixSocketRequest::Listen(ListenUnixSocketRequest {
             handle,
             backlog,
+            user,
         }))? {
             UnixSocketResponse::Listen => Ok(Ok(())),
             UnixSocketResponse::Failed(error) => Ok(Err(error)),
@@ -418,6 +428,24 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             "broker returned a mismatched Unix socket option value"
         );
         Ok(response.value)
+    }
+
+    /// Reads the credentials of a Unix socket's peer, or `None` if it never
+    /// had one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a response for a different operation.
+    pub fn unix_socket_peer_credential(
+        &self,
+        handle: ObjectHandle,
+    ) -> Result<Option<UnixSocketPeerCredential>, Channel::Error> {
+        match self.request_unix_socket(UnixSocketRequest::GetPeerCredential(
+            GetUnixSocketPeerCredentialRequest { handle },
+        ))? {
+            UnixSocketResponse::GetPeerCredential(response) => Ok(response.credential),
+            response => panic!("broker returned unexpected Unix socket response: {response:?}"),
+        }
     }
 
     fn stage_unix_socket_buffer(

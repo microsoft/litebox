@@ -32,8 +32,8 @@ use litebox_broker_protocol::terminal::{
 };
 use litebox_common_linux::{
     AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, FcntlArg,
-    FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, OFlags, PAGE_SIZE,
-    Statx, StatxMask, TimeParam, errno::Errno,
+    FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, MfdFlags, OFlags,
+    PAGE_SIZE, Statx, StatxMask, TimeParam, errno::Errno,
 };
 use litebox_platform::buffer::{Buffer as _, ReadBuffer, WriteBuffer};
 use litebox_platform::time::{Instant as _, TimeProvider};
@@ -2051,7 +2051,33 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         .map_err(|_| Errno::EINVAL)?;
                     Ok(0)
                 }
+                FcntlArg::ADD_SEALS(seals) if info.kind == FdKind::File => {
+                    let seals = litebox_broker_protocol::fs::FileSeals::from_bits(seals.bits())
+                        .ok_or(Errno::EINVAL)?;
+                    let operation = FdOperation::File {
+                        fd: number,
+                        operation: FdFileOperation::AddSeals(seals),
+                    };
+                    match self.fd_request(operation)? {
+                        FdResponse::Done => Ok(0),
+                        FdResponse::FileFailed(error) => Err(seal_errno(error)),
+                        _ => Err(Errno::EIO),
+                    }
+                }
+                FcntlArg::GET_SEALS if info.kind == FdKind::File => {
+                    let operation = FdOperation::File {
+                        fd: number,
+                        operation: FdFileOperation::GetSeals,
+                    };
+                    match self.fd_request(operation)? {
+                        FdResponse::Seals(seals) => Ok(seals.bits()),
+                        FdResponse::FileFailed(error) => Err(seal_errno(error)),
+                        _ => Err(Errno::EIO),
+                    }
+                }
+                // Only memory files have seals.
                 _ if info.kind == FdKind::File => Err(Errno::EINVAL),
+                FcntlArg::ADD_SEALS(_) | FcntlArg::GET_SEALS => Err(Errno::EINVAL),
                 _ => Err(Errno::EBADF),
             };
         };
@@ -2109,6 +2135,69 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
+    /// Handle syscall `memfd_create`
+    pub(crate) fn sys_memfd_create(
+        &self,
+        name: UserPtr<core::ffi::c_char>,
+        flags: MfdFlags,
+    ) -> Result<u32, Errno> {
+        use litebox_broker_protocol::fs::{FileSeals, MAX_MEMORY_FILE_NAME_SIZE};
+
+        let known = MfdFlags::CLOEXEC
+            | MfdFlags::ALLOW_SEALING
+            | MfdFlags::HUGETLB
+            | MfdFlags::NOEXEC_SEAL
+            | MfdFlags::EXEC;
+        if flags.intersects(known.complement())
+            || flags.contains(MfdFlags::EXEC | MfdFlags::NOEXEC_SEAL)
+        {
+            return Err(Errno::EINVAL);
+        }
+        if flags.contains(MfdFlags::HUGETLB) {
+            log_unsupported!("memfd_create(MFD_HUGETLB)");
+            return Err(Errno::EINVAL);
+        }
+        let name = name.to_cstring::<Platform>().ok_or(Errno::EFAULT)?;
+        if name.as_bytes().len() > MAX_MEMORY_FILE_NAME_SIZE as usize {
+            return Err(Errno::EINVAL);
+        }
+        let name = String::from_utf8_lossy(name.as_bytes());
+        // Like Linux, a file starts sealed against seals unless sealing is
+        // allowed, which `MFD_NOEXEC_SEAL` implies along with its own seal.
+        let noexec = flags.contains(MfdFlags::NOEXEC_SEAL);
+        let mut seals = if noexec || flags.contains(MfdFlags::ALLOW_SEALING) {
+            FileSeals::empty()
+        } else {
+            FileSeals::SEAL
+        };
+        if noexec {
+            seals |= FileSeals::EXEC;
+        }
+        let files = self.files.borrow().clone();
+        let mutation = files.mutation();
+        let response = self
+            .global
+            .litebox
+            .create_memory_file_fd(
+                self.pending_fd_child(),
+                &self.fs_context(),
+                &name,
+                seals,
+                !noexec,
+                flags.contains(MfdFlags::CLOEXEC),
+            )
+            .map_err(|error| super::fd_cache::fd_errno(error, Errno::ENOMEM))?;
+        let response = match response {
+            FdResponse::FileFailed(FileError::NoSpace) => return Err(Errno::ENOMEM),
+            FdResponse::FileFailed(FileError::NotSupported) => {
+                log_unsupported!("memfd_create without host shared memory");
+                return Err(Errno::ENOSYS);
+            }
+            response => response,
+        };
+        Ok(self.cache_installed(&mutation, response)?.0.number.0)
+    }
+
     fn set_broker_status(&self, fd: GuestFd, mask: OFlags, flags: OFlags) -> Result<u32, Errno> {
         let (mask, flags) = status_flags_change(mask, flags);
         match self.fd_request(FdOperation::SetStatus { fd, mask, flags })? {
@@ -2154,6 +2243,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 error => OpenError::from(error).into(),
             },
         )
+    }
+}
+
+/// The errno for a failed `F_ADD_SEALS` or `F_GET_SEALS`.
+fn seal_errno(error: litebox_broker_protocol::fs::FileError) -> Errno {
+    use litebox_broker_protocol::fs::FileError;
+    match error {
+        // Not a memory file.
+        FileError::InvalidArgument => Errno::EINVAL,
+        FileError::Sealed => Errno::EPERM,
+        FileError::Busy => Errno::EBUSY,
+        _ => Errno::EIO,
     }
 }
 

@@ -9,7 +9,7 @@ use litebox_broker_protocol::fd::{
     FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
     VsockOperation,
 };
-use litebox_broker_protocol::fs::OpenFileRequest;
+use litebox_broker_protocol::fs::{CreateMemoryFileRequest, OpenFileRequest};
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -136,6 +136,25 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             pending_child,
             operation: FdOperation::Create {
                 object: FdCreate::Open(request),
+                cloexec,
+            },
+        })
+    }
+
+    /// Creates a memory file and installs it in the selected descriptor table,
+    /// staging its `name` in `request.name`.
+    pub fn create_memory_file_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        request: CreateMemoryFileRequest,
+        name: &str,
+        cloexec: bool,
+    ) -> Result<FdResponse, Channel::Error> {
+        self.write_file_buffer(request.name, name.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
+        self.fd_request(FdRequest {
+            pending_child,
+            operation: FdOperation::Create {
+                object: FdCreate::MemoryFile(request),
                 cloexec,
             },
         })

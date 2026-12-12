@@ -17,7 +17,7 @@ use litebox_broker_protocol::{
     socket::{ShutdownMode, SocketOptionName, SocketOptionValue, SocketType},
     unix_socket::{
         ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UnixSocketAddress,
-        UnixSocketError as ProtocolError, UnixSocketName,
+        UnixSocketError as ProtocolError, UnixSocketName, UnixSocketPeerCredential,
     },
 };
 use litebox_platform::time::TimeProvider;
@@ -134,17 +134,19 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
         Ok(UnixSocket::new(self, broker, handle, socket_type))
     }
 
-    /// Creates a pair of unnamed Unix sockets connected to each other.
+    /// Creates a pair of unnamed Unix sockets connected to each other, each
+    /// reporting this process acting as `user` as its peer.
     ///
-    /// The arguments are as for [`Self::create_unix_socket`].
+    /// The other arguments are as for [`Self::create_unix_socket`].
     pub fn create_unix_socket_pair(
         &self,
         socket_type: SocketType,
         flags: FileOpenFlags,
+        user: FileUser,
     ) -> Result<(UnixSocket<Platform>, UnixSocket<Platform>), UnixSocketError> {
         let broker = self.broker_control().ok_or(UnixSocketError::Io)?;
         let response = broker
-            .create_unix_socket_pair(socket_type, flags)
+            .create_unix_socket_pair(socket_type, flags, user)
             .map_err(UnixSocketError::from)?;
         Ok((
             UnixSocket::new(self, Arc::clone(&broker), response.first, socket_type),
@@ -213,8 +215,11 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> UnixSocket<Platform> {
 
     /// Makes a bound stream or sequenced-packet socket accept connections,
     /// with up to `backlog` connections waiting beyond the first.
-    pub fn listen(&self, backlog: u32) -> Result<(), UnixSocketError> {
-        flatten(self.broker.listen_unix_socket(self.handle, backlog))
+    ///
+    /// Sockets that connect report this process acting as `user` as their
+    /// peer.
+    pub fn listen(&self, backlog: u32, user: FileUser) -> Result<(), UnixSocketError> {
+        flatten(self.broker.listen_unix_socket(self.handle, backlog, user))
     }
 
     /// Connects a stream or sequenced-packet socket to the listener at
@@ -374,6 +379,12 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> UnixSocket<Platform> {
     /// Returns the socket's name, or its peer's name if `peer` is set.
     pub fn name(&self, peer: bool) -> Result<UnixSocketName, UnixSocketError> {
         flatten(self.broker.unix_socket_name(self.handle, peer))
+    }
+
+    /// Returns the credentials of the socket's peer, recorded when the
+    /// connection formed, or `None` if it never had a peer.
+    pub fn peer_credential(&self) -> Result<Option<UnixSocketPeerCredential>, UnixSocketError> {
+        Ok(self.broker.unix_socket_peer_credential(self.handle)?)
     }
 
     /// Stores one option, which every reference to the socket shares.

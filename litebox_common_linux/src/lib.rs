@@ -852,6 +852,10 @@ pub enum FcntlArg {
     SETLKW(UserPtr<Flock>),
     /// Duplicate file descriptor
     DUPFD { cloexec: bool, min_fd: u32 },
+    /// Add seals to a memory file
+    ADD_SEALS(SealFlags),
+    /// Get the seals of a memory file
+    GET_SEALS,
 }
 
 #[repr(i16)]
@@ -895,6 +899,37 @@ const F_SETFL: i32 = 4;
 const F_GETLK: i32 = 5;
 const F_SETLK: i32 = 6;
 const F_SETLKW: i32 = 7;
+const F_ADD_SEALS: i32 = 1033;
+const F_GET_SEALS: i32 = 1034;
+
+bitflags::bitflags! {
+    /// `F_SEAL_*` seals of a memory file.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SealFlags: u32 {
+        const SEAL = 0x1;
+        const SHRINK = 0x2;
+        const GROW = 0x4;
+        const WRITE = 0x8;
+        const FUTURE_WRITE = 0x10;
+        const EXEC = 0x20;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
+
+bitflags::bitflags! {
+    /// `memfd_create` flags.
+    #[derive(Debug, Clone, Copy)]
+    pub struct MfdFlags: core::ffi::c_uint {
+        const CLOEXEC = 0x1;
+        const ALLOW_SEALING = 0x2;
+        const HUGETLB = 0x4;
+        const NOEXEC_SEAL = 0x8;
+        const EXEC = 0x10;
+        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
+        const _ = !0;
+    }
+}
 
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy)]
@@ -924,6 +959,8 @@ impl FcntlArg {
                 cloexec: true,
                 min_fd: arg.trunc(),
             },
+            F_ADD_SEALS => Self::ADD_SEALS(SealFlags::from_bits_retain(arg.trunc())),
+            F_GET_SEALS => Self::GET_SEALS,
             _ => return None,
         })
     }
@@ -3670,6 +3707,10 @@ pub enum SyscallRequest {
         initval: u32,
         flags: EfdFlags,
     },
+    MemfdCreate {
+        name: UserPtr<c_char>,
+        flags: MfdFlags,
+    },
     Pipe2 {
         pipefd: UserPtrMut<u32>,
         flags: OFlags,
@@ -4548,6 +4589,7 @@ impl SyscallRequest {
                 flags: EfdFlags::empty(),
             },
             Sysno::eventfd2 => sys_req!(Eventfd2 { initval, flags }),
+            Sysno::memfd_create => sys_req!(MemfdCreate { name:*, flags }),
             Sysno::timerfd_create => sys_req!(TimerfdCreate { clockid, flags }),
             Sysno::timerfd_settime => {
                 sys_req!(TimerfdSettime { fd, flags, new_value:*, old_value:* })
@@ -5195,6 +5237,7 @@ reinterpret_truncated_from_usize_for! {
         ReceiveFlags,
         EpollCreateFlags,
         EfdFlags,
+        MfdFlags,
         TfdFlags,
         TfdTimerFlags,
         PidfdFlags,

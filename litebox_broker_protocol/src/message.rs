@@ -54,11 +54,13 @@ use crate::socket::{
 use crate::timer::ReadClocksResponse;
 use crate::unix_socket::{
     AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
-    ConnectUnixSocketRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
-    CreateUnixSocketResponse, GetUnixSocketNameRequest, GetUnixSocketNameResponse,
-    GetUnixSocketOptionRequest, GetUnixSocketOptionResponse, ListenUnixSocketRequest,
-    ReceiveUnixSocketRequest, ReceiveUnixSocketResponse, SendUnixSocketRequest,
-    SendUnixSocketResponse, SetUnixSocketOptionRequest, ShutdownUnixSocketRequest, UnixSocketError,
+    ConnectUnixSocketRequest, CreateUnixSocketPairRequest, CreateUnixSocketPairResponse,
+    CreateUnixSocketRequest, CreateUnixSocketResponse, GetUnixSocketNameRequest,
+    GetUnixSocketNameResponse, GetUnixSocketOptionRequest, GetUnixSocketOptionResponse,
+    GetUnixSocketPeerCredentialRequest, GetUnixSocketPeerCredentialResponse,
+    ListenUnixSocketRequest, ReceiveUnixSocketRequest, ReceiveUnixSocketResponse,
+    SendUnixSocketRequest, SendUnixSocketResponse, SetUnixSocketOptionRequest,
+    ShutdownUnixSocketRequest, UnixSocketError,
 };
 use crate::{ObjectHandle, ProcessId, ProtocolVersion, RequestId, SharedObjectToken, ThreadId};
 
@@ -259,7 +261,8 @@ impl BrokerOperation {
                 | UnixSocketRequest::Accept(_)
                 | UnixSocketRequest::Shutdown(_)
                 | UnixSocketRequest::SetOption(_)
-                | UnixSocketRequest::GetOption(_),
+                | UnixSocketRequest::GetOption(_)
+                | UnixSocketRequest::GetPeerCredential(_),
             )
             | Self::ReadinessQueue(
                 ReadinessQueueRequest::Create
@@ -554,7 +557,7 @@ wire_enum! {
         /// Create an unbound, unconnected socket.
         Create(CreateUnixSocketRequest),
         /// Create a pair of connected unnamed sockets.
-        CreatePair(CreateUnixSocketRequest),
+        CreatePair(CreateUnixSocketPairRequest),
         /// Bind a socket to a name.
         Bind(BindUnixSocketRequest),
         /// Make a bound stream or sequenced-packet socket accept connections.
@@ -575,6 +578,8 @@ wire_enum! {
         SetOption(SetUnixSocketOptionRequest),
         /// Read one socket option.
         GetOption(GetUnixSocketOptionRequest),
+        /// Read the credentials of a socket's peer.
+        GetPeerCredential(GetUnixSocketPeerCredentialRequest),
     }
 }
 
@@ -905,6 +910,8 @@ wire_enum! {
         SetOption,
         /// Option read response.
         GetOption(GetUnixSocketOptionResponse),
+        /// Peer credential read response.
+        GetPeerCredential(GetUnixSocketPeerCredentialResponse),
         /// The operation failed in a way the guest ABI reports.
         ///
         /// Waiting, resource, and request-validation failures use

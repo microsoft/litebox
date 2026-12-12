@@ -298,13 +298,27 @@ wire_enum! {
 }
 
 wire_struct! {
-    /// Request to create one Unix socket or a connected pair.
+    /// Request to create one Unix socket.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct CreateUnixSocketRequest {
         /// Socket type.
         pub socket_type: SocketType,
         /// Initial status flags, within [`FileOpenFlags::STATUS`].
         pub flags: FileOpenFlags,
+    }
+}
+
+wire_struct! {
+    /// Request to create a pair of connected Unix sockets.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CreateUnixSocketPairRequest {
+        /// Socket type.
+        pub socket_type: SocketType,
+        /// Initial status flags, within [`FileOpenFlags::STATUS`].
+        pub flags: FileOpenFlags,
+        /// Caller identity, which each socket reports as its peer's
+        /// credentials, like Linux `SO_PEERCRED`.
+        pub user: FileUser,
     }
 }
 
@@ -355,6 +369,9 @@ wire_struct! {
         pub handle: ObjectHandle,
         /// Connections that may wait to be accepted beyond the first.
         pub backlog: u32,
+        /// Caller identity, which sockets that connect to this one report as
+        /// their peer's credentials, like Linux `SO_PEERCRED`.
+        pub user: FileUser,
     }
 }
 
@@ -550,6 +567,43 @@ wire_struct! {
     pub struct GetUnixSocketOptionResponse {
         /// Stored option value.
         pub value: SocketOptionValue,
+    }
+}
+
+wire_struct! {
+    /// Request to read the credentials of a socket's peer, like Linux
+    /// `SO_PEERCRED`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct GetUnixSocketPeerCredentialRequest {
+        /// Socket handle.
+        pub handle: ObjectHandle,
+    }
+}
+
+wire_struct! {
+    /// Credentials of a Unix socket's peer, recorded when the connection
+    /// formed.
+    ///
+    /// A connecting socket gets those of the process that made the listener
+    /// listen, and the accepted socket those of the connecting process. Each
+    /// socket of a pair gets those of the process that created the pair, and
+    /// a listening socket its own.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct UnixSocketPeerCredential {
+        /// Process ID in the caller's PID namespace, or 0 if the process has
+        /// none there.
+        pub process_id: u32,
+        /// Identity the process acted as.
+        pub user: FileUser,
+    }
+}
+
+wire_struct! {
+    /// Response to a peer credential request.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct GetUnixSocketPeerCredentialResponse {
+        /// The peer's credentials, or `None` if the socket never had a peer.
+        pub credential: Option<UnixSocketPeerCredential>,
     }
 }
 

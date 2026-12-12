@@ -965,6 +965,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ctx: &mut litebox_common_linux::PtRegs,
     ) -> Option<SyscallRestart> {
         let result = self.do_syscall(ctx);
+        // TEMP-STRACE: log failing guest syscalls while diagnosing nested LiteBox.
+        if let Err(err) = &result {
+            litebox_util_log::warn!(
+                sysno:% = ctx.syscall_number(), err:? = err;
+                "TEMP-STRACE guest syscall failed"
+            );
+        }
         let restart = result.err().and_then(SyscallRestart::from_errno);
         let return_value = match result {
             Ok(v) => v,
@@ -1685,6 +1692,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             .map(|()| 0)
                     })
                 })
+            }
+            SyscallRequest::MemfdCreate { name, flags } => {
+                syscall!(sys_memfd_create(name, flags))
             }
             SyscallRequest::Eventfd2 { initval, flags } => {
                 syscall!(sys_eventfd2(initval, flags))

@@ -77,11 +77,13 @@ use crate::socket::{
 use crate::timer::{CreateTimerRequest, ReadClocksResponse, TimerClock, TimerSetting, TimerSpec};
 use crate::unix_socket::{
     AcceptUnixSocketRequest, AcceptUnixSocketResponse, BindUnixSocketRequest,
-    ConnectUnixSocketRequest, CreateUnixSocketPairResponse, CreateUnixSocketRequest,
-    CreateUnixSocketResponse, GetUnixSocketNameRequest, GetUnixSocketNameResponse,
-    GetUnixSocketOptionRequest, GetUnixSocketOptionResponse, ListenUnixSocketRequest,
-    ReceiveUnixSocketRequest, ReceiveUnixSocketResponse, SendUnixSocketRequest,
-    SendUnixSocketResponse, SetUnixSocketOptionRequest, ShutdownUnixSocketRequest, UnixSocketError,
+    ConnectUnixSocketRequest, CreateUnixSocketPairRequest, CreateUnixSocketPairResponse,
+    CreateUnixSocketRequest, CreateUnixSocketResponse, GetUnixSocketNameRequest,
+    GetUnixSocketNameResponse, GetUnixSocketOptionRequest, GetUnixSocketOptionResponse,
+    GetUnixSocketPeerCredentialRequest, GetUnixSocketPeerCredentialResponse,
+    ListenUnixSocketRequest, ReceiveUnixSocketRequest, ReceiveUnixSocketResponse,
+    SendUnixSocketRequest, SendUnixSocketResponse, SetUnixSocketOptionRequest,
+    ShutdownUnixSocketRequest, UnixSocketError, UnixSocketPeerCredential,
 };
 use crate::{
     ObjectHandle, ProcessGroupId, ProcessId, ProtocolVersion, RequestId, SessionId, ThreadId,
@@ -845,13 +847,18 @@ fn request_codec_round_trips_all_variants() {
             socket_type: SocketType::Stream,
             flags: FileOpenFlags::NONBLOCKING,
         })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::CreatePair(CreateUnixSocketRequest {
+        BrokerOperation::UnixSocket(UnixSocketRequest::CreatePair(CreateUnixSocketPairRequest {
             socket_type: SocketType::Datagram,
             flags: FileOpenFlags::NONE,
+            user: FileUser { user: 0, group: 0 },
         })),
-        BrokerOperation::UnixSocket(UnixSocketRequest::CreatePair(CreateUnixSocketRequest {
+        BrokerOperation::UnixSocket(UnixSocketRequest::CreatePair(CreateUnixSocketPairRequest {
             socket_type: SocketType::SeqPacket,
             flags: FileOpenFlags::NONE,
+            user: FileUser {
+                user: u16::MAX,
+                group: 1000
+            },
         })),
         BrokerOperation::UnixSocket(UnixSocketRequest::Bind(BindUnixSocketRequest {
             handle,
@@ -864,7 +871,11 @@ fn request_codec_round_trips_all_variants() {
         })),
         BrokerOperation::UnixSocket(UnixSocketRequest::Listen(ListenUnixSocketRequest {
             handle,
-            backlog: u32::MAX
+            backlog: u32::MAX,
+            user: FileUser {
+                user: 1000,
+                group: 1000
+            },
         })),
         BrokerOperation::UnixSocket(UnixSocketRequest::Connect(ConnectUnixSocketRequest {
             handle,
@@ -919,6 +930,9 @@ fn request_codec_round_trips_all_variants() {
             handle,
             name: SocketOptionName::SendTimeout,
         })),
+        BrokerOperation::UnixSocket(UnixSocketRequest::GetPeerCredential(
+            GetUnixSocketPeerCredentialRequest { handle }
+        )),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(process_id(u32::MAX)),
             operation: FdOperation::Create {
@@ -1378,6 +1392,20 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::UnixSocket(UnixSocketResponse::GetOption(GetUnixSocketOptionResponse {
             value: SocketOptionValue::KeepAlive(false)
         })),
+        BrokerResult::UnixSocket(UnixSocketResponse::GetPeerCredential(
+            GetUnixSocketPeerCredentialResponse { credential: None }
+        )),
+        BrokerResult::UnixSocket(UnixSocketResponse::GetPeerCredential(
+            GetUnixSocketPeerCredentialResponse {
+                credential: Some(UnixSocketPeerCredential {
+                    process_id: u32::MAX,
+                    user: FileUser {
+                        user: 1000,
+                        group: u16::MAX
+                    },
+                }),
+            }
+        )),
         BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::AddressInUse)),
         BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::NotPermitted)),
         BrokerResult::UnixSocket(UnixSocketResponse::Failed(UnixSocketError::ConnectionReset)),

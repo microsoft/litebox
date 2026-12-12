@@ -210,8 +210,8 @@ impl<Platform: ShimPlatform> UnixSocket<Platform> {
         Ok(())
     }
 
-    pub(super) fn listen(&self, backlog: u16) -> Result<(), Errno> {
-        self.socket.listen(u32::from(backlog))?;
+    pub(super) fn listen(&self, task: &Task<Platform>, backlog: u16) -> Result<(), Errno> {
+        self.socket.listen(u32::from(backlog), acting_user(task))?;
         Ok(())
     }
 
@@ -383,18 +383,19 @@ impl<Platform: ShimPlatform> UnixSocket<Platform> {
                 },
                 SocketOption::RCVBUF | SocketOption::SNDBUF => UNIX_SOCKET_BUFFER_SIZE,
                 SocketOption::PEERCRED => {
-                    if self.socket.socket_type() == SocketType::Datagram {
-                        log_unsupported!("get PEERCRED for unix datagram socket");
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    if self.socket.name(true).is_ok() {
-                        log_unsupported!("get PEERCRED for unix socket");
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    let ucred = litebox_common_linux::Ucred {
-                        pid: 0,
-                        uid: u32::MAX,
-                        gid: u32::MAX,
+                    // Like Linux, a socket that never had a peer reports no
+                    // process and the IDs -1.
+                    let ucred = match self.socket.peer_credential()? {
+                        Some(credential) => litebox_common_linux::Ucred {
+                            pid: credential.process_id,
+                            uid: u32::from(credential.user.user),
+                            gid: u32::from(credential.user.group),
+                        },
+                        None => litebox_common_linux::Ucred {
+                            pid: 0,
+                            uid: u32::MAX,
+                            gid: u32::MAX,
+                        },
                     };
                     return super::write_to_user::<_, Platform>(ucred, optval, len);
                 }
@@ -590,7 +591,7 @@ pub(super) fn socket_type(sock_type: SockType, protocol: u8) -> Result<SocketTyp
     }
 }
 
-fn acting_user<Platform: ShimPlatform>(task: &Task<Platform>) -> FileUser {
+pub(super) fn acting_user<Platform: ShimPlatform>(task: &Task<Platform>) -> FileUser {
     task.fs.borrow().context.read().acting_user()
 }
 
@@ -806,6 +807,72 @@ mod tests {
             close_socket(&task, raw_server_fd);
             close_socket(&task, raw_client_fd);
             close_socket(&task, raw_server_conn);
+        }
+    }
+
+    #[test]
+    fn test_unix_socket_peer_credentials() {
+        let task = init_platform();
+        let peer_credential = |fd: GuestFd| {
+            let mut ucred = litebox_common_linux::Ucred {
+                pid: 0xDEAD,
+                uid: 0xDEAD,
+                gid: 0xDEAD,
+            };
+            let len = task
+                .do_getsockopt(
+                    &typed_socket(&task, fd),
+                    SocketOptionName::Socket(SocketOption::PEERCRED),
+                    UserPtrMut::from_usize((&raw mut ucred).cast::<u8>() as usize),
+                    u32::try_from(core::mem::size_of_val(&ucred)).unwrap(),
+                )
+                .expect("getsockopt SO_PEERCRED failed");
+            assert_eq!(len, core::mem::size_of_val(&ucred));
+            (ucred.pid, ucred.uid, ucred.gid)
+        };
+        let own = (
+            u32::try_from(task.sys_getpid()).unwrap(),
+            task.sys_geteuid(),
+            task.sys_getegid(),
+        );
+
+        // A socket that never had a peer reports no process and the IDs -1.
+        let unconnected = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
+        assert_eq!(peer_credential(unconnected), (0, u32::MAX, u32::MAX));
+
+        // Both sockets of a pair, of any type, report their creator.
+        for ty in [SockType::Stream, SockType::Datagram] {
+            let (first, second) = task
+                .do_socketpair(
+                    AddressFamily::UNIX,
+                    ty,
+                    SockFlags::empty(),
+                    0,
+                    |_, _| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(peer_credential(first), own);
+            assert_eq!(peer_credential(second), own);
+            close_socket(&task, first);
+            close_socket(&task, second);
+        }
+
+        // A listener, the socket connected to it, and the one it accepted
+        // all report the process, which is on both ends here.
+        let addr = UnixSocketAddr::Abstract(b"peer-credentials".to_vec());
+        let listener = create_unix_server_socket(&task, addr.clone(), SockFlags::empty()).unwrap();
+        let client = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
+        task.do_connect(&typed_socket(&task, client), SocketAddress::Unix(addr))
+            .unwrap();
+        let accepted = task
+            .do_accept(&typed_socket(&task, listener), None, SockFlags::empty())
+            .unwrap();
+        for fd in [listener, client, accepted] {
+            assert_eq!(peer_credential(fd), own);
+        }
+
+        for fd in [unconnected, listener, client, accepted] {
+            close_socket(&task, fd);
         }
     }
 

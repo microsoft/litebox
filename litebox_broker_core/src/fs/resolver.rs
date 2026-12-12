@@ -155,7 +155,7 @@ impl<'a> Context<'a> {
         self.caller
     }
 
-    fn acting_user(&self) -> UserInfo {
+    pub(super) fn acting_user(&self) -> UserInfo {
         self.user_info
     }
 

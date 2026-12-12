@@ -13,7 +13,9 @@ use spin::{Mutex, MutexGuard};
 
 use crate::{
     BrokerCoreLimits, BrokerError, BrokerProcess,
-    fs::shared_storage::{CreateSharedMemoryError, SharedFileMemoryProvider, SharedFileObject},
+    fs::shared_storage::{
+        CreateSharedMemoryError, SharedFileLimit, SharedFileMemoryProvider, SharedFileObject,
+    },
     id::{IdAllocator, MAX_ALLOCATED_ID},
     object::ObjectRights,
     pid_namespace::PerNamespaceIds,
@@ -46,6 +48,8 @@ pub(crate) struct SegmentService {
     bytes: Arc<AtomicU64>,
     /// Creates segment storage, if the deployment has any.
     provider: Option<Arc<dyn SharedFileMemoryProvider>>,
+    /// Bounds how many memory files hold host shared memory at once.
+    memory_files: Arc<SharedFileLimit>,
 }
 
 impl SegmentService {
@@ -57,7 +61,75 @@ impl SegmentService {
             ids: Arc::new(SegmentIds::new(limits.max_segments)?),
             bytes: Arc::new(AtomicU64::new(0)),
             provider,
+            memory_files: Arc::new(SharedFileLimit::new(limits.max_shared_files)),
         })
+    }
+
+    /// Returns the provider of host shared memory for memory files, and the
+    /// limit on how many exist at once, if the deployment has one.
+    pub(crate) fn memory_file_backing(
+        &self,
+    ) -> Option<(&Arc<dyn SharedFileMemoryProvider>, &Arc<SharedFileLimit>)> {
+        self.provider
+            .as_ref()
+            .map(|provider| (provider, &self.memory_files))
+    }
+}
+
+/// A memory file's share of its creator's job's and the broker's budgets for
+/// keyed shared segment bytes, which memory files draw on too. It follows
+/// the file's page-rounded length and is refunded when dropped.
+// Like `SegmentCharge`, it bounds the memory the broker keeps for the file,
+// not what runners hold after it is freed.
+pub(crate) struct MemoryFileCharge {
+    job_bytes: Arc<AtomicU64>,
+    broker_bytes: Arc<AtomicU64>,
+    job_limit: u64,
+    broker_limit: u64,
+    bytes: u64,
+}
+
+impl MemoryFileCharge {
+    /// Starts an empty charge to `process`'s job and the broker.
+    pub(crate) fn new(process: &BrokerProcess) -> Self {
+        let limits = process.core.limits;
+        Self {
+            job_bytes: Arc::clone(&process.job.segment_bytes),
+            broker_bytes: Arc::clone(&process.core.segments.bytes),
+            job_limit: limits.max_segment_bytes_per_job,
+            broker_limit: limits.max_total_segment_bytes,
+            bytes: 0,
+        }
+    }
+
+    /// Charges for `length` bytes instead, returning `false` and changing
+    /// nothing if that does not fit.
+    pub(crate) fn resize(&mut self, length: u64) -> bool {
+        let Some(bytes) = length.checked_next_multiple_of(PAGE_SIZE) else {
+            return false;
+        };
+        if bytes > self.bytes {
+            let more = bytes - self.bytes;
+            if !quota::try_add(&self.job_bytes, more, self.job_limit) {
+                return false;
+            }
+            if !quota::try_add(&self.broker_bytes, more, self.broker_limit) {
+                self.job_bytes.fetch_sub(more, Ordering::Relaxed);
+                return false;
+            }
+        } else {
+            let less = self.bytes - bytes;
+            self.broker_bytes.fetch_sub(less, Ordering::Relaxed);
+            self.job_bytes.fetch_sub(less, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+impl Drop for MemoryFileCharge {
+    fn drop(&mut self) {
+        self.resize(0);
     }
 }
 

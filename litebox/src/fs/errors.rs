@@ -81,6 +81,8 @@ pub enum WriteError {
     NoSpace,
     #[error("invalid file offset")]
     InvalidOffset,
+    #[error("a seal on the file prohibits writing")]
+    Sealed,
 }
 
 /// Possible errors from whole-file advisory locking.
@@ -158,6 +160,8 @@ pub enum TruncateError {
     Busy,
     #[error("no space is left for the file's contents")]
     NoSpace,
+    #[error("a seal on the file prohibits the change")]
+    Sealed,
     #[error("I/O error")]
     Io,
 }
@@ -180,6 +184,8 @@ pub enum SharedObjectError {
     Unsupported,
     #[error("out of host shared memory")]
     NoMemory,
+    #[error("a seal on the file prohibits mapping it writable")]
+    Sealed,
     #[error("I/O error")]
     Io,
 }

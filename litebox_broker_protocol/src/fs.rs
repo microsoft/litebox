@@ -255,6 +255,8 @@ wire_enum! {
         Interrupted,
         #[error("the object does not support synchronization to storage")]
         NotSyncable,
+        #[error("a seal on the file prohibits the operation")]
+        Sealed,
     }
 }
 
@@ -282,6 +284,29 @@ wire_enum! {
         WriteOnly,
         /// Open for reading and writing.
         ReadWrite,
+    }
+}
+
+bitflags! {
+    /// Seals on an anonymous memory file, which each prohibit a kind of change
+    /// to it for good. The bits are Linux's `F_SEAL_*` values.
+    #[repr(transparent)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct FileSeals: u32 {
+        /// No more seals may be added.
+        const SEAL = 0x1;
+        /// The file may not shrink.
+        const SHRINK = 0x2;
+        /// The file may not grow.
+        const GROW = 0x4;
+        /// The contents may not change; adding it fails while the file was
+        /// ever mapped writable.
+        const WRITE = 0x8;
+        /// The contents may not change except through existing writable
+        /// mappings.
+        const FUTURE_WRITE = 0x10;
+        /// The execute permission bits may not change.
+        const EXEC = 0x20;
     }
 }
 
@@ -492,6 +517,30 @@ wire_struct! {
         pub flags: FileOpenFlags,
         /// Creation mode.
         pub mode: FileMode,
+    }
+}
+
+/// Longest memory file name in bytes, like Linux's `memfd_create`.
+pub const MAX_MEMORY_FILE_NAME_SIZE: u32 = 249;
+
+wire_struct! {
+    /// Request to create an anonymous memory file, like Linux's `memfd_create`.
+    ///
+    /// The file is an unnamed, initially empty regular file held in host
+    /// shared memory, opened for reading and writing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CreateMemoryFileRequest {
+        /// Shared-buffer region holding the UTF-8 name, at most
+        /// [`MAX_MEMORY_FILE_NAME_SIZE`] bytes, which only names the file in
+        /// descriptor listings.
+        pub name: SharedBufferSequence,
+        /// Owner of the file.
+        pub user: FileUser,
+        /// Seals the file starts with. Without [`FileSeals::SEAL`], more may
+        /// be added.
+        pub seals: FileSeals,
+        /// Whether the file is executable, which only changes its mode bits.
+        pub executable: bool,
     }
 }
 

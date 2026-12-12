@@ -7,9 +7,9 @@ use core::net::SocketAddrV4;
 use core::num::TryFromIntError;
 
 use crate::fs::{
-    DirectoryRecordBudget, FileError, FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence,
-    FileStatus, FileStatusFlags, FileUser, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
-    SetFileTimes,
+    CreateMemoryFileRequest, DirectoryRecordBudget, FileError, FileLockOperation, FileMode,
+    FileOpenFlags, FileSeals, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
+    MapFileResponse, OpenFileRequest, ReadDirectoryResponse, SetFileTimes,
 };
 use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest};
 use crate::readiness::ReadinessFlags;
@@ -21,7 +21,9 @@ use crate::socket::{
 };
 use crate::terminal::{TerminalOperation, TerminalResponse};
 use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
-use crate::unix_socket::{AcceptUnixSocketRequest, CreateUnixSocketRequest, UnixSocketError};
+use crate::unix_socket::{
+    AcceptUnixSocketRequest, CreateUnixSocketPairRequest, CreateUnixSocketRequest, UnixSocketError,
+};
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
@@ -124,7 +126,7 @@ wire_enum! {
         Pipe { capacity: u64, atomic_write_size: u64, flags: FileOpenFlags },
         Inet(CreateSocketRequest),
         Unix(CreateUnixSocketRequest),
-        UnixPair(CreateUnixSocketRequest),
+        UnixPair(CreateUnixSocketPairRequest),
         Vsock(CreateVsockSocketRequest),
         AcceptInet(AcceptSocketRequest),
         AcceptUnix { request: AcceptUnixSocketRequest, kind: SocketType, name: Option<SharedBufferSequence> },
@@ -132,6 +134,7 @@ wire_enum! {
         /// An eventfd; semaphore mode consumes one credit per read instead of the full count.
         Event { initial_count: u64, flags: FileOpenFlags, semaphore: bool },
         Timer(CreateTimerRequest),
+        MemoryFile(CreateMemoryFileRequest),
         Epoll,
         Pidfd(OpenProcessHandleRequest),
         Import(ObjectHandle),
@@ -202,6 +205,10 @@ wire_enum! {
         Chown { user: FileUser, owner: Option<u16>, group: Option<u16>, allow_path: bool },
         Chdir(FileUser),
         Sync { data_only: bool },
+        /// Adds seals to a memory file.
+        AddSeals(FileSeals),
+        /// Reads a memory file's seals.
+        GetSeals,
     }
 }
 
@@ -301,5 +308,7 @@ wire_enum! {
         Connecting,
         /// A blocking connect was canceled before it completed.
         ConnectInterrupted,
+        /// A memory file's seals.
+        Seals(FileSeals),
     }
 }

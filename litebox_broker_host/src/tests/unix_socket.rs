@@ -5,14 +5,14 @@ use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::ObjectKind;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdResponse;
-use litebox_broker_protocol::fs::FileOpenFlags;
+use litebox_broker_protocol::fs::{FileOpenFlags, FileUser};
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, UnixSocketRequest, UnixSocketResponse,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 use litebox_broker_protocol::socket::SocketType;
 use litebox_broker_protocol::unix_socket::{
-    ConnectUnixSocketRequest, CreateUnixSocketRequest, ENCODED_TRANSFERRED_OBJECT_SIZE,
+    ConnectUnixSocketRequest, CreateUnixSocketPairRequest, ENCODED_TRANSFERRED_OBJECT_SIZE,
     MAX_ENCODED_UNIX_SOCKET_NAME_SIZE, MAX_UNIX_SOCKET_OBJECTS, ReceiveUnixSocketRequest,
     ReceiveUnixSocketResponse, SendUnixSocketRequest, SendUnixSocketResponse, TransferredObject,
     UnixSocketError, UnixSocketName,
@@ -75,9 +75,10 @@ fn association_shared_buffer_sequences_stage_unix_socket_data() {
 
     // A stream pair moves staged bytes to its peer.
     let UnixSocketResponse::CreatePair(pair) = request(BrokerOperation::UnixSocket(
-        UnixSocketRequest::CreatePair(CreateUnixSocketRequest {
+        UnixSocketRequest::CreatePair(CreateUnixSocketPairRequest {
             socket_type: SocketType::Stream,
             flags: FileOpenFlags::NONE,
+            user: FileUser::ROOT,
         }),
     )) else {
         panic!("expected Unix socket pair creation");

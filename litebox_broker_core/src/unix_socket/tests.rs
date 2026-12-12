@@ -5,6 +5,7 @@ use super::*;
 use crate::fs::in_mem::InMem;
 use crate::fs::inode_allocator::InodeAllocators;
 use crate::fs::resolver::Resolver;
+use crate::pid_namespace::PidNamespace;
 use crate::readiness::tests::TestReadinessSink;
 use crate::test_platform::TestPlatform;
 use crate::test_support::TestBrokerBuilder;
@@ -109,6 +110,7 @@ impl Fixture {
             &self.process,
             socket_type,
             FileOpenFlags::NONE,
+            USER,
             &self.readiness_sink,
         )
         .unwrap()
@@ -130,7 +132,9 @@ impl Fixture {
     ) -> ObjectHandle {
         let listener = self.create(socket_type);
         self.bind(listener, address).unwrap();
-        listen(&self.process, listener, backlog).unwrap().unwrap();
+        listen(&self.process, listener, backlog, USER)
+            .unwrap()
+            .unwrap();
         listener
     }
 
@@ -522,17 +526,17 @@ fn unconnected_streams_reject_data_operations() {
     let fixture = Fixture::new();
     let unnamed = fixture.create(SocketType::Stream);
     assert_eq!(
-        listen(&fixture.process, unnamed, 1).unwrap(),
+        listen(&fixture.process, unnamed, 1, USER).unwrap(),
         Err(UnixSocketError::InvalidArgument)
     );
     let datagram = fixture.create(SocketType::Datagram);
     assert_eq!(
-        listen(&fixture.process, datagram, 1).unwrap(),
+        listen(&fixture.process, datagram, 1, USER).unwrap(),
         Err(UnixSocketError::Unsupported)
     );
     let (connected, _) = fixture.pair(SocketType::Stream);
     assert_eq!(
-        listen(&fixture.process, connected, 1).unwrap(),
+        listen(&fixture.process, connected, 1, USER).unwrap(),
         Err(UnixSocketError::InvalidArgument)
     );
     assert_eq!(
@@ -626,7 +630,9 @@ fn closed_listeners_refuse_connections_first() {
     // A connect that found the listener before it closed is refused, even if
     // the client connected elsewhere meanwhile.
     assert_eq!(
-        client.connect_to_listener(&closed, false).unwrap(),
+        client
+            .connect_to_listener(&closed, PeerCredential::of(&fixture.process, USER), false)
+            .unwrap(),
         Err(UnixSocketError::ConnectionRefused)
     );
 }
@@ -1520,6 +1526,7 @@ fn passed_references_keep_the_senders_rights() {
         other,
         SocketType::Datagram,
         FileOpenFlags::NONE,
+        USER,
         &fixture.readiness_sink,
     )
     .unwrap();
@@ -1726,4 +1733,108 @@ fn peeking_past_the_object_limit_keeps_the_objects_queued() {
     fixture.close(reader);
     assert_eq!(fixture.in_flight(), 0);
     assert!(fixture.released(carried_reader));
+}
+
+#[test]
+fn sockets_report_peer_credentials_like_linux() {
+    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
+        ObjectRights::all(),
+    ))
+    .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(InMem::<
+        TestPlatform,
+    >::new(
+        InodeAllocators::new().next(),
+    ))))
+    .build()
+    .unwrap();
+    let server = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    // The client lives in a namespace nested in the server's, so it sees no
+    // ID for the server while the server sees one for it.
+    let nested = PidNamespace::new_child(
+        server.pid_namespace(),
+        &server,
+        litebox_broker_protocol::process::PidNamespaceOptions::default(),
+    )
+    .unwrap();
+    let client = broker
+        .with_pid_namespace(nested)
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+    let new_socket = |process: &BrokerProcess, socket_type| {
+        create(process, socket_type, FileOpenFlags::NONE, &sink).unwrap()
+    };
+    let credential = |reader: &BrokerProcess, handle| peer_credential(reader, handle).unwrap();
+    let of = |process_id: u32, user| Some(UnixSocketPeerCredential { process_id, user });
+    let server_id = server.id().0;
+    let client_id_seen_by_server = client
+        .process_id_in_namespace(server.pid_namespace())
+        .unwrap()
+        .0;
+    assert_ne!(client_id_seen_by_server, 0);
+    let server_user = FileUser { user: 1, group: 2 };
+    let client_user = FileUser { user: 3, group: 4 };
+
+    // A socket that never had a peer reports none.
+    let unconnected = new_socket(&server, SocketType::Stream);
+    assert_eq!(credential(&server, unconnected), None);
+
+    // Each socket of a pair, of any type, reports the process that created
+    // the pair.
+    for socket_type in [SocketType::Stream, SocketType::Datagram] {
+        let (first, second) = create_pair(
+            &server,
+            socket_type,
+            FileOpenFlags::NONE,
+            server_user,
+            &sink,
+        )
+        .unwrap();
+        assert_eq!(credential(&server, first), of(server_id, server_user));
+        assert_eq!(credential(&server, second), of(server_id, server_user));
+    }
+
+    // A listener reports its own credentials as of its latest listen.
+    let address = abstract_name(b"credentials");
+    let listener = new_socket(&server, SocketType::Stream);
+    bind(&server, listener, &address, USER, FileMode::RWXU)
+        .unwrap()
+        .unwrap();
+    listen(&server, listener, 1, USER).unwrap().unwrap();
+    listen(&server, listener, 1, server_user).unwrap().unwrap();
+    assert_eq!(credential(&server, listener), of(server_id, server_user));
+
+    // A connecting socket reports the listener's credentials, and the
+    // accepted socket the connecting process's, each with its process ID in
+    // the reader's namespace.
+    let connecting = new_socket(&client, SocketType::Stream);
+    connect(&client, connecting, &address, client_user)
+        .unwrap()
+        .unwrap();
+    let accepted = accept(&server, listener, FileOpenFlags::NONE, &sink)
+        .unwrap()
+        .unwrap();
+    assert_eq!(credential(&client, connecting), of(0, server_user));
+    assert_eq!(
+        credential(&server, accepted),
+        of(client_id_seen_by_server, client_user)
+    );
+
+    // Connecting a datagram socket records no credentials, like Linux.
+    let datagram_address = abstract_name(b"datagram credentials");
+    let datagram = new_socket(&server, SocketType::Datagram);
+    bind(&server, datagram, &datagram_address, USER, FileMode::RWXU)
+        .unwrap()
+        .unwrap();
+    let datagram_client = new_socket(&client, SocketType::Datagram);
+    connect(&client, datagram_client, &datagram_address, client_user)
+        .unwrap()
+        .unwrap();
+    assert_eq!(credential(&client, datagram_client), None);
+
+    // A socket keeps reporting its peer once the connection ends.
+    server.close_object_reference(accepted).unwrap();
+    assert_eq!(credential(&client, connecting), of(0, server_user));
 }

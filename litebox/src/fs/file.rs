@@ -256,6 +256,34 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         }
     }
 
+    /// Creates an anonymous memory file named `name`, owned by the acting user
+    /// of `context`, and installs it in the selected process's descriptor
+    /// table. See [`litebox_broker_protocol::fs::CreateMemoryFileRequest`].
+    pub fn create_memory_file_fd(
+        &self,
+        pending_child: Option<ProcessId>,
+        context: &Context,
+        name: &str,
+        seals: litebox_broker_protocol::fs::FileSeals,
+        executable: bool,
+        cloexec: bool,
+    ) -> Result<FdResponse, ErrorCode> {
+        let broker = self.broker_control().ok_or(ErrorCode::PeerClosed)?;
+        broker
+            .create_memory_file_fd(
+                pending_child,
+                name,
+                context.acting_user(),
+                seals,
+                executable,
+                cloexec,
+            )
+            .map_err(|error| match error {
+                BrokerControlError::Broker(code) => code,
+                _ => ErrorCode::PeerClosed,
+            })
+    }
+
     /// Reads one batch at the descriptor's shared directory cursor.
     pub fn fd_directory(
         &self,
@@ -874,6 +902,7 @@ impl From<FileError> for SharedObjectError {
             FileError::NotForReading | FileError::AccessNotAllowed => Self::NotForReading,
             FileError::NoSuchDevice => Self::Unsupported,
             FileError::NoSpace => Self::NoMemory,
+            FileError::Sealed => Self::Sealed,
             _ => Self::Io,
         }
     }
@@ -953,6 +982,7 @@ impl From<FileError> for OpenError {
             FileError::NotForWriting => Self::TruncateError(TruncateError::NotForWriting),
             FileError::IsTerminalDevice => Self::TruncateError(TruncateError::IsTerminalDevice),
             FileError::Busy => Self::TruncateError(TruncateError::Busy),
+            FileError::Sealed => Self::TruncateError(TruncateError::Sealed),
             FileError::NoSuchDevice => Self::NoSuchDevice,
             FileError::NoSpace => Self::NoSpace,
             _ => Self::Io,
@@ -978,6 +1008,7 @@ impl From<FileError> for WriteError {
             FileError::AccessNotAllowed | FileError::NotForWriting => Self::NotForWriting,
             FileError::NoSpace => Self::NoSpace,
             FileError::InvalidOffset => Self::InvalidOffset,
+            FileError::Sealed => Self::Sealed,
             _ => Self::Io,
         }
     }
@@ -1005,6 +1036,7 @@ impl From<FileError> for TruncateError {
             FileError::IsTerminalDevice => Self::IsTerminalDevice,
             FileError::Busy => Self::Busy,
             FileError::NoSpace => Self::NoSpace,
+            FileError::Sealed => Self::Sealed,
             _ => Self::Io,
         }
     }
