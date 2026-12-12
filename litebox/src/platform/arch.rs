@@ -41,6 +41,14 @@ pub trait ArchSpecificProvider {
     fn get_guest_cpu_features(&self) -> crate::arch::aarch64::CpuFeatures {
         crate::arch::aarch64::CpuFeatures::empty()
     }
+
+    /// RISC-V extensions beyond RV64I that guests may use: only those the host supports and whose
+    /// architectural state (such as the F and D registers and `fcsr`) the platform preserves
+    /// across syscalls, exceptions and signals, interrupts, and native fork.
+    #[cfg(target_arch = "riscv64")]
+    fn get_guest_cpu_features(&self) -> crate::arch::riscv64::CpuFeatures {
+        crate::arch::riscv64::CpuFeatures::empty()
+    }
 }
 
 /// Architecture-specific registers.

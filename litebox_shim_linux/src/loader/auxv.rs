@@ -123,7 +123,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             if crate::syscalls::process::COPY_BASED_FORK {
                 supported.remove(CpuFeatures::PAUTH | CpuFeatures::PAUTH_GENERIC);
             }
-            let hwcaps = litebox_common_linux::hwcap::LinuxHwcaps::from_cpu_features(
+            let hwcaps = litebox_common_linux::hwcap::aarch64::LinuxHwcaps::from_cpu_features(
                 self.global.platform.get_guest_cpu_features() & supported,
             );
             // Linux always provides both, even when zero.
@@ -131,15 +131,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
             aux.insert(AuxKey::AT_HWCAP2, hwcaps.hwcap2.trunc());
         }
 
-        // One bit per single-letter extension of RV64GC, which LiteBox itself requires. V stays
-        // hidden: LiteBox saves only the F and D registers across context switches and signals.
         #[cfg(target_arch = "riscv64")]
-        aux.insert(
-            AuxKey::AT_HWCAP,
-            b"imafdc"
-                .iter()
-                .fold(0, |hwcap, letter| hwcap | 1 << (letter - b'a')),
-        );
+        {
+            use litebox::utils::TruncateExt as _;
+
+            let hwcaps = litebox_common_linux::hwcap::riscv64::LinuxHwcaps::from_cpu_features(
+                self.global.platform.get_guest_cpu_features(),
+            );
+            aux.insert(AuxKey::AT_HWCAP, hwcaps.hwcap.trunc());
+        }
 
         aux
     }

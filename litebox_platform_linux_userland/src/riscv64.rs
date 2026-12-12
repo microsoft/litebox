@@ -1208,6 +1208,15 @@ impl litebox::platform::ArchSpecificProvider for LinuxUserland {
     ) -> Result<(), litebox::platform::ArchSpecificError> {
         Err(litebox::platform::ArchSpecificError::RegisterUnsupported)
     }
+
+    fn get_guest_cpu_features(&self) -> litebox::arch::riscv64::CpuFeatures {
+        // SAFETY: getauxval only reads this process's auxiliary vector. It makes no syscall, so
+        // it also works under the seccomp filter.
+        let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
+        // Every `CpuFeatures` extension's state is preserved: the transitions and signal frames
+        // save the F and D registers and `fcsr`. V, whose state is not saved, has no flag.
+        litebox_common_linux::hwcap::riscv64::LinuxHwcaps { hwcap }.to_cpu_features()
+    }
 }
 
 impl litebox::platform::GuestVectorStateProvider for LinuxUserland {
