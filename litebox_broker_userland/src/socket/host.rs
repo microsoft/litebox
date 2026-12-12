@@ -36,6 +36,8 @@ use litebox_broker_core::BrokerError;
 
 use super::direct::RawParts;
 
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+mod guest_bind_table;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -165,21 +167,24 @@ pub(crate) trait HostSocket: Sized + Send {
     /// address ([`Self::set_reuse_address`]).
     fn bind_exclusively(&self, address: SocketAddrV4) -> Result<(), Self::Errno>;
 
-    /// Whether this host supports host addressing. Host addressing needs [`Self::disconnect`] to
-    /// disconnect a socket in place.
+    /// Whether this host supports host addressing.
     ///
     /// A host without it keeps the default implementations of the methods that only host
-    /// addressing calls: [`Self::bind_as_guest`], [`Self::owns_address`], [`Self::disconnect`],
-    /// [`Self::set_reuse_address`], and [`Self::reuse_address`] fail with
-    /// [`HostErrno::OPNOTSUPP`], and [`Self::connection_ended`] reports `false`.
+    /// addressing calls: [`Self::bind_as_guest`], [`Self::prepare_guest_connect`],
+    /// [`Self::owns_address`], [`Self::disconnect`], [`Self::set_reuse_address`], and
+    /// [`Self::reuse_address`] fail with [`HostErrno::OPNOTSUPP`], [`Self::connection_ended`]
+    /// reports `false`, and [`Self::release_connect_port`] does nothing.
     const SUPPORTS_HOST_ADDRESSING: bool = false;
 
     /// Binds a TCP or UDP socket at `address` for a host-addressed guest socket.
     ///
-    /// With `reuse_address`, the socket shares the address with other sockets that share theirs,
-    /// as far as the host's `SO_REUSEADDR` allows for sockets that do not listen. On a host whose
-    /// `SO_REUSEADDR` would let other sockets take the port, the socket binds exclusively, whatever
-    /// `reuse_address` says.
+    /// With `reuse_address`, the socket shares the address with other sockets that share theirs.
+    /// Among guest sockets, every host applies Linux's rules, natively or not: two binds at the
+    /// same port overlap if their addresses are equal or either is the wildcard address. A bind or
+    /// a listen conflicts with another socket's overlapping bind unless both sockets share their
+    /// addresses and the other one does not listen. Guest sockets are the sockets bound here or
+    /// [prepared to connect](Self::prepare_guest_connect), and the connections their listeners
+    /// accept. Against other sockets, the host's own rules apply.
     ///
     /// The bind fails with [`HostErrno::ADDRINUSE`] if it conflicts with another socket's bind. It
     /// fails with [`HostErrno::ADDRNOTAVAIL`] at an exact address that is not the host's own
@@ -193,6 +198,13 @@ pub(crate) trait HostSocket: Sized + Send {
         _address: SocketAddrV4,
         _reuse_address: bool,
     ) -> Result<(), Self::Errno> {
+        Err(<Self::Errno as HostErrno>::OPNOTSUPP)
+    }
+
+    /// Prepares an unbound TCP socket to connect for a host-addressed guest socket. The port that
+    /// the connect binds is shared as `reuse_address` in [`Self::bind_as_guest`] says, though the
+    /// host may also share it with connections to other destinations either way.
+    fn prepare_guest_connect(&self, _reuse_address: bool) -> Result<(), Self::Errno> {
         Err(<Self::Errno as HostErrno>::OPNOTSUPP)
     }
 
@@ -250,7 +262,8 @@ pub(crate) trait HostSocket: Sized + Send {
     /// the stream.
     fn shutdown(&self, how: Shutdown) -> Result<(), Self::Errno>;
 
-    /// Disconnects a TCP socket in place, keeping it open, whatever its state.
+    /// Disconnects a TCP socket, keeping it open, whatever its state. The poller must not watch
+    /// the socket.
     ///
     /// A listener stops listening and resets the connections it has not accepted. A connect in
     /// progress stops, without a reset if nothing has come from the peer yet. No error stays
@@ -260,7 +273,11 @@ pub(crate) trait HostSocket: Sized + Send {
     /// keeps a port it was bound at explicitly. Its address returns to the one it was bound at: a
     /// socket bound at the wildcard address is at the wildcard again, even if a connect chose an
     /// exact address.
-    fn disconnect(&self) -> Result<(), Self::Errno> {
+    ///
+    /// A host that cannot disconnect a socket in place may close it and bind a new one at the
+    /// same address instead. If the host then refuses the bind, e.g. because another socket took
+    /// the port meanwhile, the disconnect fails and leaves the socket unbound.
+    fn disconnect(&mut self) -> Result<(), Self::Errno> {
         Err(<Self::Errno as HostErrno>::OPNOTSUPP)
     }
 
@@ -354,12 +371,19 @@ pub(crate) trait HostSocket: Sized + Send {
     fn connect_pending(&self) -> Result<bool, Self::Errno>;
 
     /// Reports whether a TCP socket's established connection is known to have ended, by closing
-    /// both ways or by a reset. An ended connection no longer holds its pair of addresses. A host
-    /// may also report a connect still in progress as ended. A host that cannot tell reports
-    /// `false`.
+    /// both ways or by a reset. An ended connection no longer keeps the guest's other connections
+    /// off its pair of addresses, though the host may hold the pair until the last acknowledgment
+    /// arrives or `TIME_WAIT` ends. A host may also report a connect still in progress as ended. A
+    /// host that cannot tell reports `false`.
     fn connection_ended(&self) -> Result<bool, Self::Errno> {
         Ok(false)
     }
+
+    /// Tells the host that a TCP socket's connection ended, by closing both ways, by a reset, or
+    /// by another error, while the socket stays open. A port that the host chose for the socket's
+    /// connect is then free for guest sockets to bind, as on Linux. A host that frees the port by
+    /// itself does nothing.
+    fn release_connect_port(&self) {}
 
     /// Sets whether a TCP socket sends small segments without delay.
     ///
@@ -388,21 +412,16 @@ pub(crate) trait HostSocket: Sized + Send {
     /// Sets whether a TCP or UDP socket shares its address with other sockets that share theirs,
     /// with the same meaning as `reuse_address` in [`Self::bind_as_guest`].
     ///
-    /// The change applies to the socket's own next bind or listen, including the bind that a
-    /// connect makes for an unbound socket; a TCP connect, though, shares the port it binds across
-    /// destinations either way. Whether a change to a bound socket also applies to other sockets'
-    /// later binds and listens is up to the host. For example, a host may still let a sharing bind
-    /// take the port if every socket there shared it when it bound, even after one of them stopped
-    /// sharing it.
-    ///
-    /// A host that binds a guest's socket exclusively, whatever it asks, ignores the change.
+    /// The change applies to the socket's own next bind or listen, and to other guest sockets'
+    /// later binds and listens. A host may still let a sharing bind take the port if every socket
+    /// there shared it when it bound, even after one of them stopped sharing it.
     fn set_reuse_address(&self, _value: bool) -> Result<(), Self::Errno> {
         Err(<Self::Errno as HostErrno>::OPNOTSUPP)
     }
 
     /// Reports whether a TCP or UDP socket shares its address, as [`Self::set_reuse_address`] last
     /// set it. A connection that a listener accepted starts with the setting that the listener had
-    /// when the host established the connection.
+    /// when the host established the connection, or, on some hosts, when the listener accepted it.
     fn reuse_address(&self) -> Result<bool, Self::Errno> {
         Err(<Self::Errno as HostErrno>::OPNOTSUPP)
     }

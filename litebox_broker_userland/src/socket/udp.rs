@@ -2357,10 +2357,11 @@ impl SocketEntry<'_> {
     /// The socket's host socket connects too, so the host fixes its local address, as for a native
     /// socket, and lets in only the peer's datagrams. The socket likewise keeps only the peer's
     /// datagrams queued in memory. If the host connect fails, the socket stays as it was, as the
-    /// host leaves a socket whose connect finds no route. The provider then moves the socket in
-    /// `topology` to the local address that the host fixed, and keeps what later sends to the peer
-    /// need: whether the peer is one of the host's own addresses, and the source IP of its
-    /// in-memory datagrams.
+    /// host leaves a socket whose connect finds no route. Otherwise, a socket without a source IP
+    /// moves in `topology` to the local address that the host fixed, while one that has a source
+    /// IP keeps it, as on Linux. The provider also keeps what later sends to the peer need:
+    /// whether the peer is one of the host's own addresses, and the source IP of its in-memory
+    /// datagrams.
     fn connect_host_addressed_udp(
         &mut self,
         requested_destination: SocketAddrV4,
@@ -2393,7 +2394,14 @@ impl SocketEntry<'_> {
                 Err(error) => return Err(rejected_from_errno(error)),
             }
         }
-        let local_address = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        let fixed = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        // Like Linux, a socket keeps a source IP that its bind or an earlier connect fixed, though
+        // the host may send from another after the socket connects again.
+        let local_address = if bound.ip().is_unspecified() {
+            fixed
+        } else {
+            bound
+        };
         let read_shutdown = self.read_shutdown;
         // As the host connects the socket, it both moves it to the local address that the connect
         // fixed and lets in only the peer's datagrams. A lookup sees both changes or neither.

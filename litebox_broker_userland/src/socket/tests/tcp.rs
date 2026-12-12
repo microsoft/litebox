@@ -3453,7 +3453,7 @@ fn host_reports_a_connect_pending_only_while_it_is() {
 #[test]
 fn a_host_disconnect_that_stops_a_connect_leaves_no_error() {
     let (_listener, address) = unresponsive_listener();
-    let socket = Socket::tcp().unwrap();
+    let mut socket = Socket::tcp().unwrap();
     socket
         .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
         .unwrap();
