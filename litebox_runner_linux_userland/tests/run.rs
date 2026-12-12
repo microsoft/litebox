@@ -1766,12 +1766,8 @@ fn brokered_getrandom() {
     ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
 )]
 fn test_runner_broker_tcp_client_with_rewriter() {
-    use std::io::{Read as _, Write as _};
-    use std::net::{Ipv4Addr, TcpListener};
-
-    const REQUEST_SIZE: usize = 65_536;
-    const RESPONSE_SIZE: usize = 600_000;
-    const BACKPRESSURE_SIZE: usize = 8 * 1024 * 1024;
+    use dev_test_support::broker_servers::{self, Binding};
+    use std::net::Ipv4Addr;
 
     let target = common::compile(
         "./tests/tcp_broker.c",
@@ -1779,83 +1775,7 @@ fn test_runner_broker_tcp_client_with_rewriter() {
         false,
         false,
     );
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = vec![0; REQUEST_SIZE];
-        stream.read_exact(&mut request).unwrap();
-        assert!(request.iter().all(|byte| *byte == 0x5a));
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        stream.write_all(&[0x11; 16]).unwrap();
-        stream.write_all(&vec![0xa5; 20_000]).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        stream
-            .write_all(&vec![0xa5; RESPONSE_SIZE - 20_000])
-            .unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let mut backpressure = vec![0; BACKPRESSURE_SIZE];
-        stream.read_exact(&mut backpressure).unwrap();
-        assert!(backpressure.iter().all(|byte| *byte == 0x3c));
-        let mut eof = [0; 1];
-        assert_eq!(stream.read(&mut eof).unwrap(), 0);
-
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        for _ in 0..3 {
-            let (reset_stream, _) = listener.accept().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            // SAFETY: `reset_stream` owns a live socket and `linger` is valid for the supplied length.
-            assert_eq!(
-                unsafe {
-                    libc::setsockopt(
-                        std::os::fd::AsRawFd::as_raw_fd(&reset_stream),
-                        libc::SOL_SOCKET,
-                        libc::SO_LINGER,
-                        std::ptr::from_ref(&linger).cast(),
-                        libc::socklen_t::try_from(std::mem::size_of_val(&linger)).unwrap(),
-                    )
-                },
-                0
-            );
-            drop(reset_stream);
-        }
-        let (mut partial_reset_stream, _) = listener.accept().unwrap();
-        let mut connected = [0; 1];
-        partial_reset_stream.read_exact(&mut connected).unwrap();
-        assert_eq!(connected, [0x4c]);
-        partial_reset_stream.write_all(&[0x7e]).unwrap();
-        // SAFETY: `partial_reset_stream` owns a live socket and `linger` is valid for the supplied length.
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    std::os::fd::AsRawFd::as_raw_fd(&partial_reset_stream),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    std::ptr::from_ref(&linger).cast(),
-                    libc::socklen_t::try_from(std::mem::size_of_val(&linger)).unwrap(),
-                )
-            },
-            0
-        );
-        drop(partial_reset_stream);
-
-        let (mut fault_stream, _) = listener.accept().unwrap();
-        match fault_stream.write_all(&vec![0x6d; 512 * 1024 + 4096]) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::NotConnected
-                ) => {}
-            Err(error) => panic!("failed to write fault response: {error}"),
-        }
-    });
+    let servers = broker_servers::tcp_broker(&mut Binding::any_port(Ipv4Addr::LOCALHOST));
 
     let mut runner = Runner::new(&target, "broker_tcp_client_rewriter");
     let control_socket_path = unique_test_socket_path("runner-broker-tcp-control");
@@ -1869,13 +1789,13 @@ fn test_runner_broker_tcp_client_with_rewriter() {
         1,
     );
     runner
-        .arg(port.to_string())
+        .args(servers.args())
         .broker_socket(&control_socket_path)
         .run();
     // Eight sockets and two epoll instances.
     assert_eq!(broker.next_close_object_count(), 10);
     broker.join();
-    server.join().unwrap();
+    servers.join();
 }
 
 #[cfg(target_os = "linux")]
@@ -1885,10 +1805,8 @@ fn test_runner_broker_tcp_client_with_rewriter() {
     ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
 )]
 fn test_runner_broker_tcp_connection_states_with_rewriter() {
-    use std::io::{Read as _, Write as _};
-    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-    use std::os::fd::AsRawFd as _;
-    use std::time::Duration;
+    use dev_test_support::broker_servers::{self, Binding};
+    use std::net::Ipv4Addr;
 
     let target = common::compile(
         "./tests/tcp_broker_states.c",
@@ -1896,79 +1814,7 @@ fn test_runner_broker_tcp_connection_states_with_rewriter() {
         false,
         false,
     );
-
-    let reset_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let reset_port = reset_listener.local_addr().unwrap().port();
-    let reset_server = std::thread::spawn(move || {
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        for _ in 0..3 {
-            let (mut stream, _) = reset_listener.accept().unwrap();
-            stream.read_exact(&mut [0; 1]).unwrap();
-            // SAFETY: `stream` owns a live socket and `linger` is valid for the supplied length.
-            assert_eq!(
-                unsafe {
-                    libc::setsockopt(
-                        stream.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_LINGER,
-                        std::ptr::from_ref(&linger).cast(),
-                        libc::socklen_t::try_from(std::mem::size_of_val(&linger)).unwrap(),
-                    )
-                },
-                0
-            );
-        }
-    });
-
-    // Once its accept queue is full, this listener drops connection requests,
-    // so connects to it stay pending.
-    let unresponsive_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    // SAFETY: `unresponsive_listener` owns a live listening socket.
-    assert_eq!(
-        unsafe { libc::listen(unresponsive_listener.as_raw_fd(), 0) },
-        0
-    );
-    let unresponsive_address = unresponsive_listener.local_addr().unwrap();
-    let mut queued = Vec::new();
-    while let Ok(stream) =
-        TcpStream::connect_timeout(&unresponsive_address, Duration::from_millis(200))
-    {
-        queued.push(stream);
-        assert!(queued.len() < 8, "listener accept queue did not fill");
-    }
-
-    let half_closed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let half_closed_port = half_closed_listener.local_addr().unwrap().port();
-    let half_closed_server = std::thread::spawn(move || {
-        (0..2)
-            .map(|_| {
-                let (stream, _) = half_closed_listener.accept().unwrap();
-                stream.shutdown(Shutdown::Write).unwrap();
-                stream
-            })
-            .collect::<Vec<_>>()
-    });
-
-    let greeting_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let greeting_port = greeting_listener.local_addr().unwrap().port();
-    let greeting_server = std::thread::spawn(move || {
-        let (mut stream, _) = greeting_listener.accept().unwrap();
-        stream.write_all(b"hi").unwrap();
-        stream
-    });
-
-    let open_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let open_port = open_listener.local_addr().unwrap().port();
-    let open_server = std::thread::spawn(move || {
-        (0..8)
-            .map(|_| open_listener.accept().unwrap().0)
-            .collect::<Vec<_>>()
-    });
-
-    let (_refusing, refused_address) = dev_test_support::net::refusing_tcp_address();
+    let servers = broker_servers::tcp_broker_states(&mut Binding::any_port(Ipv4Addr::LOCALHOST));
 
     let mut runner = Runner::new(&target, "broker_tcp_states_rewriter");
     let control_socket_path = unique_test_socket_path("runner-broker-tcp-states-control");
@@ -1982,20 +1828,12 @@ fn test_runner_broker_tcp_connection_states_with_rewriter() {
         1,
     );
     runner
-        .arg(reset_port.to_string())
-        .arg(unresponsive_address.port().to_string())
-        .arg(refused_address.port().to_string())
-        .arg(half_closed_port.to_string())
-        .arg(open_port.to_string())
-        .arg(greeting_port.to_string())
+        .args(servers.args())
         .broker_socket(&control_socket_path)
         .run();
     assert_eq!(broker.next_close_object_count(), 25);
     broker.join();
-    reset_server.join().unwrap();
-    half_closed_server.join().unwrap();
-    open_server.join().unwrap();
-    greeting_server.join().unwrap();
+    servers.join();
 }
 
 #[cfg(target_os = "linux")]
@@ -2005,70 +1843,12 @@ fn test_runner_broker_tcp_connection_states_with_rewriter() {
     ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
 )]
 fn test_runner_broker_udp_with_rewriter() {
-    use std::net::{Ipv4Addr, UdpSocket};
+    use dev_test_support::broker_servers::{self, Binding};
+    use std::net::Ipv4Addr;
 
     let target = common::compile("./tests/udp_broker.c", "broker_udp_rewriter", false, false);
-    let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = server.local_addr().unwrap().port();
-    let (_refusing, refused_address) = dev_test_support::net::refusing_udp_address();
+    let servers = broker_servers::udp_broker(&mut Binding::any_port(Ipv4Addr::LOCALHOST));
     let mut runner = Runner::new(&target, "broker_udp_rewriter");
-    let server = std::thread::spawn(move || {
-        let mut packet = [0_u8; 64];
-
-        let (received, client) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"unconnected");
-        server.send_to(b"0123456789", client).unwrap();
-        server
-            .set_read_timeout(Some(BROKER_HELPER_TIMEOUT))
-            .unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"read");
-        assert_eq!(source, client);
-        server.send_to(b"abcdefghij", client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"readv");
-        assert_eq!(source, client);
-        server.send_to(b"abcdefghij", client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"readv-fault");
-        assert_eq!(source, client);
-        server.send_to(b"abcdefghij", client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(received, 0);
-        assert_eq!(source, client);
-        server.send_to(&[], client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"connected");
-        assert_eq!(source, client);
-        server.send_to(b"connected-reply", client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"writev");
-        assert_eq!(source, client);
-        server.send_to(b"writev-reply", client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"explicit");
-        assert_eq!(source, client);
-        server.send_to(b"explicit-reply", client).unwrap();
-
-        let mut maximum = vec![0_u8; 65_507];
-        let (received, source) = server.recv_from(&mut maximum).unwrap();
-        assert_eq!(received, maximum.len());
-        assert!(maximum.iter().all(|byte| *byte == 0x5a));
-        assert_eq!(source, client);
-        server.send_to(b"maximum-reply", client).unwrap();
-
-        let (received, source) = server.recv_from(&mut packet).unwrap();
-        assert_eq!(&packet[..received], b"preserved");
-        assert_eq!(source, client);
-        server.send_to(b"preserved-reply", client).unwrap();
-    });
 
     let control_socket_path = unique_test_socket_path("runner-broker-udp-control");
     let broker = spawn_test_broker(
@@ -2081,13 +1861,12 @@ fn test_runner_broker_udp_with_rewriter() {
         1,
     );
     runner
-        .arg(port.to_string())
-        .arg(refused_address.port().to_string())
+        .args(servers.args())
         .broker_socket(&control_socket_path)
         .run();
     assert_eq!(broker.next_close_object_count(), 4);
     broker.join();
-    server.join().unwrap();
+    servers.join();
 }
 
 #[cfg(target_os = "linux")]

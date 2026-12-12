@@ -119,11 +119,13 @@ int main(int argc, char **argv) {
     assert(recv(fd, unwritable, 1, 0) == -1);
     assert(errno == EAGAIN);
 
+    // All but the last byte, which the server waits for to reply: so no
+    // reply comes before the checks below.
     unsigned char request[REQUEST_SIZE];
     memset(request, 0x5a, sizeof(request));
     size_t sent = 0;
-    while (sent != sizeof(request)) {
-        ssize_t count = send(fd, request + sent, sizeof(request) - sent, MSG_NOSIGNAL);
+    while (sent != sizeof(request) - 1) {
+        ssize_t count = send(fd, request + sent, sizeof(request) - 1 - sent, MSG_NOSIGNAL);
         if (count == -1) {
             assert(errno == EAGAIN);
             struct pollfd poll_fd = {.fd = fd, .events = POLLOUT};
@@ -148,6 +150,7 @@ int main(int argc, char **argv) {
     assert(errno == EAGAIN);
     timeout.tv_usec = 0;
     assert(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    assert(send(fd, request + sent, 1, MSG_NOSIGNAL) == 1);
 
     unsigned char discarded[16];
     memset(discarded, 0xff, sizeof(discarded));

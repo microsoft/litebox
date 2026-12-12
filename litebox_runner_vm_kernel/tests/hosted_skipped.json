@@ -1,5 +1,3 @@
 {
-  "tcp_broker.c": "needs a host server; with one, shutdown(SHUT_WR) of a reset socket returns 0",
-  "tcp_broker_states.c": "needs host servers; with them, poll of a reset socket lacks POLLHUP",
-  "udp_broker.c": "needs a host server; with one, UDP payloads over 1472 bytes fail (no fragmentation)"
+  "udp_broker.c": "UDP payloads over 1472 bytes fail (no fragmentation)"
 }
