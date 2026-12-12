@@ -11,7 +11,6 @@
 
 use alloc::alloc::Layout;
 use alloc::sync::Arc;
-use core::convert::Infallible;
 use core::ops::Range;
 use core::ptr::NonNull;
 
@@ -85,6 +84,22 @@ pub trait SharedMemory: Send + Sync + 'static {
     fn raw_bytes(&self) -> Option<RawBytes<'_>> {
         None
     }
+
+    /// Returns the bytes at the start of `range` as raw bytes, if they are
+    /// mapped for as long as the resource is borrowed, so callers can transfer
+    /// them directly as [`Self::raw_bytes`] allows.
+    ///
+    /// A resource mapped in pieces, such as one populated on demand, returns
+    /// the nonempty prefix of `range` that one of its pieces holds, though it
+    /// has no [`Self::raw_bytes`]. The default returns all of `range` within
+    /// [`Self::raw_bytes`]. Returns `None` if `range` is empty or exceeds the
+    /// resource.
+    fn raw_bytes_at(&self, range: Range<usize>) -> Option<RawBytes<'_>> {
+        if range.is_empty() || range.end > self.len() {
+            return None;
+        }
+        Some(self.raw_bytes()?.subrange(range))
+    }
 }
 
 /// Ordered access to shared control-ring synchronization values.
@@ -154,14 +169,17 @@ impl<Memory: SharedMemory + ?Sized> SharedMemory for Arc<Memory> {
     fn raw_bytes(&self) -> Option<RawBytes<'_>> {
         (**self).raw_bytes()
     }
+
+    fn raw_bytes_at(&self, range: Range<usize>) -> Option<RawBytes<'_>> {
+        (**self).raw_bytes_at(range)
+    }
 }
 
 /// Shared memory in a private heap allocation, for endpoints in one address
 /// space, such as an in-process broker and its tests.
 ///
-/// It is intended only for tests and development. Production transports map
-/// shared memory that the broker and LiteBox, in separate processes, both
-/// access.
+/// Transports between separate processes instead map shared memory that the
+/// broker and LiteBox both access.
 ///
 /// Its bytes are zeroed and, like a mapping's, page-aligned.
 pub struct HeapSharedMemory {
@@ -440,8 +458,9 @@ impl<Memory: SharedMemory> SharedBufferPool<Memory> {
 /// into and write from.
 ///
 /// [`SharedBufferPool::buffer`] returns one. Its bytes are transferred
-/// directly if the memory has [`SharedMemory::raw_bytes`], and its copies
-/// fault only if the memory cannot be accessed.
+/// directly if the memory maps them as raw bytes
+/// ([`SharedMemory::raw_bytes_at`]), and its copies fault only if the memory
+/// cannot be accessed.
 pub struct SharedBuffer<'a> {
     memory: &'a dyn SharedMemory,
     /// The memory ranges holding the bytes, in order; `ranges[..parts]` are
@@ -498,14 +517,26 @@ impl SharedBuffer<'_> {
         transfer: &mut dyn FnMut(&[RawBytes<'_>]) -> usize,
     ) -> Option<usize> {
         self.assert_within(offset, length);
-        let memory = self.memory.raw_bytes()?;
-        let mut parts = [memory.subrange(0..0); MAX_SHARED_BUFFER_SEQUENCE_SLOTS];
+        let mut parts = [RawBytes::from(<&mut [u8]>::default()); MAX_SHARED_BUFFER_SEQUENCE_SLOTS];
         let mut count = 0;
-        let Ok(()) = self.for_each_part(offset, length, |at, range| {
-            parts[count] = memory.subrange(at..at + range.len());
-            count += 1;
-            Ok::<_, Infallible>(())
-        });
+        // Splits each range into the pieces the memory maps it in, giving up
+        // if they are unmapped or more than `parts` holds.
+        self.for_each_part(offset, length, |at, range| {
+            let end = at + range.len();
+            let mut start = at;
+            while start < end {
+                let piece = self
+                    .memory
+                    .raw_bytes_at(start..end)
+                    .filter(|piece| !piece.is_empty() && piece.len() <= end - start)
+                    .ok_or(())?;
+                *parts.get_mut(count).ok_or(())? = piece;
+                count += 1;
+                start += piece.len();
+            }
+            Ok::<_, ()>(())
+        })
+        .ok()?;
         Some(transfer(&parts[..count]))
     }
 
@@ -844,6 +875,41 @@ mod tests {
             .copy_to_raw_at(0, RawBytes::from(&mut copied[..]))
             .unwrap();
         assert_eq!(copied, source);
+    }
+
+    /// Shared memory mapped only in four-byte pieces.
+    struct PiecewiseSharedMemory(HeapSharedMemory);
+
+    impl SharedMemory for PiecewiseSharedMemory {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        fn read(&self, offset: usize, destination: &mut [u8]) -> Result<(), SharedMemoryError> {
+            self.0.read(offset, destination)
+        }
+
+        fn write(&self, offset: usize, source: &[u8]) -> Result<(), SharedMemoryError> {
+            self.0.write(offset, source)
+        }
+
+        fn raw_bytes_at(&self, range: Range<usize>) -> Option<RawBytes<'_>> {
+            let end = range.end.min((range.start / 4 + 1) * 4);
+            self.0.raw_bytes_at(range.start..end)
+        }
+    }
+
+    #[test]
+    fn shared_buffers_transfer_directly_in_mapped_pieces() {
+        let (pool, sequence) = pool_with_sequence(PiecewiseSharedMemory(HeapSharedMemory::new(16)));
+        let buffer = pool.buffer(sequence, 11).unwrap();
+        let mut lengths = Vec::new();
+        let written = buffer.write_direct_at(1, 9, &mut |parts| {
+            lengths.extend(parts.iter().map(RawBytes::len));
+            9
+        });
+        assert_eq!(written, Some(9));
+        assert_eq!(lengths, [3, 4, 2]);
     }
 
     #[test]
