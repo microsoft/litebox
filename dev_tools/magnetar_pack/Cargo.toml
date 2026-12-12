@@ -1,0 +1,23 @@
+[package]
+name = "magnetar_pack"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "Links litebox_runner_magnetar with a Linux program and its root file system into a Magnetar zkVM guest image"
+publish = false
+
+[dependencies]
+anyhow = "1.0.97"
+clap = { version = "4.5.33", features = ["derive"] }
+elf = { version = "0.8.0", default-features = false }
+litebox_broker_core = { version = "0.1.0", path = "../../litebox_broker_core" }
+litebox_common_linux = { version = "0.1.0", path = "../../litebox_common_linux" }
+litebox_platform_magnetar = { version = "0.1.0", path = "../../litebox_platform_magnetar" }
+litebox_trampoline = { version = "0.1.0", path = "../../litebox_trampoline" }
+object = { version = "0.36.7", default-features = false, features = ["elf", "write_std"] }
+tar-core = { version = "0.1", default-features = false }
+tempfile = "3.19.1"
+
+[lints]
+workspace = true

@@ -1,0 +1,26 @@
+{
+  "arch": "riscv64",
+  "code-model": "medium",
+  "cpu": "generic-rv64",
+  "data-layout": "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+  "eh-frame-header": false,
+  "emit-debug-gdb-scripts": false,
+  "features": "+m",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "lp64",
+  "llvm-target": "riscv64",
+  "max-atomic-width": 64,
+  "os": "none",
+  "panic-strategy": "abort",
+  "pre-link-args": {
+    "gnu-lld": [
+      "--no-relax",
+      "--orphan-handling=error"
+    ]
+  },
+  "relocation-model": "static",
+  "target-pointer-width": 64,
+  "trap-unreachable": false,
+  "vendor": "magnetar"
+}

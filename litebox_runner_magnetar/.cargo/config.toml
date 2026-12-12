@@ -1,0 +1,16 @@
+[unstable]
+json-target-spec = true
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+
+[build]
+target = "riscv64im-magnetar.json"
+
+# The whole image must fit Magnetar's 2^19-instruction limit on text, and
+# every instruction costs proving time.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
