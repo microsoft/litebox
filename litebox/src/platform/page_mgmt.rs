@@ -537,6 +537,39 @@ pub trait SharedObjectProvider<const ALIGN: usize>: PageManagementProvider<ALIGN
 pub type SharedObjectOf<Platform, const ALIGN: usize> =
     <Platform as SharedObjectProvider<ALIGN>>::SharedObject;
 
+/// A provider of code that the platform placed in the guest address space before boot, for the
+/// guest to execute in place.
+///
+/// Some platforms fix the guest's code before it starts, for example in ROM, or in a code window
+/// that loads and stores cannot access. A loader on such a platform cannot write the code into
+/// memory; it must check that the code already in place is the code it loads, and then map it
+/// without writing it. Each pre-placed range therefore has a readable mirror of the bytes that
+/// execute there, which also lets the platform itself decode the guest's code.
+///
+/// The default reports no pre-placed code, which suits platforms where guest code is written into
+/// ordinary memory.
+///
+/// # Contract
+///
+/// Pre-placed pages are not ordinary memory: the platform's [`PageManagementProvider`] hooks must
+/// never write to or zero them. Committing them does not zero them, as it does ordinary pages,
+/// and decommitting or releasing them does not discard their contents, so mapping them again
+/// yields the same code. The platform should fail requests that it cannot satisfy without
+/// changing them, such as making them writable.
+pub trait ExecuteInPlaceProvider {
+    /// Returns a readable copy of the code pre-placed in `range`, if all of `range` lies within
+    /// pre-placed code; otherwise `None`.
+    ///
+    /// `range` is page-aligned. The returned mirror holds exactly `range.len()` bytes, which are
+    /// what executes in `range`: its byte `i` is the byte at address `range.start + i`.
+    ///
+    /// The default implementation returns `None`.
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    fn preplaced_code(&self, range: Range<usize>) -> Option<&[u8]> {
+        None
+    }
+}
+
 /// Possible errors when taking a broker-delivered host shared object.
 #[derive(Error, Debug)]
 #[non_exhaustive]

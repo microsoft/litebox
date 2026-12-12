@@ -5,12 +5,13 @@
 
 use alloc::{ffi::CString, vec::Vec};
 use core::ffi::CStr;
+use core::ops::Range;
 use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
-use litebox::platform::RawConstPointer;
+use litebox::platform::{ExecuteInPlaceProvider, RawConstPointer};
 use litebox_common_linux::{
     MapFlags, PAGE_SIZE,
     errno::Errno,
-    loader::ElfParsedFile,
+    loader::{ElfParsedFile, PreplacedCodeError, PreplacedSegment, Protection},
     vmem::{CreatePagesFlags, MappingError},
 };
 use thiserror::Error;
@@ -29,6 +30,9 @@ struct ElfFile<'a, Platform: ShimPlatform> {
     file_fd: litebox::fs::File<Platform>,
     load_high: bool,
     reserve_runtime_trampoline: bool,
+    /// Whether the file's code is rewritten as it is mapped, since it was not rewritten ahead of
+    /// time.
+    rewritten_at_runtime: bool,
 }
 
 impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
@@ -38,7 +42,55 @@ impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
             file_fd: task.open_program_file(path)?,
             load_high: false,
             reserve_runtime_trampoline: false,
+            rewritten_at_runtime: false,
         })
+    }
+
+    /// [`MapMemory::map_preplaced`] for the code that `xip` reports pre-placed.
+    ///
+    /// [`MapMemory::map_preplaced`]: litebox_common_linux::loader::MapMemory::map_preplaced
+    fn map_preplaced_from(
+        &self,
+        xip: &impl ExecuteInPlaceProvider,
+        pages: Range<usize>,
+        segment: &PreplacedSegment<'_>,
+        prot: Protection,
+    ) -> Result<bool, Errno> {
+        let Some(mirror) = xip.preplaced_code(pages.clone()) else {
+            return Ok(false);
+        };
+        if self.rewritten_at_runtime {
+            litebox_util_log::error!("refusing to rewrite pre-placed code");
+            return Err(Errno::ENOEXEC);
+        }
+        // The file offset of the first page.
+        let offset = segment
+            .address
+            .checked_add(segment.written.len())
+            .and_then(|start| start.checked_sub(pages.start))
+            .and_then(|skipped| segment.file_offset.checked_sub(skipped as u64))
+            .ok_or(Errno::ENOEXEC)?;
+        let offset = usize::try_from(offset).map_err(|_| Errno::EOVERFLOW)?;
+        if !offset.is_multiple_of(PAGE_SIZE) {
+            return Err(Errno::EINVAL);
+        }
+        segment
+            .verify(&mut &*self, pages.start, mirror)
+            .map_err(|error| match error {
+                PreplacedCodeError::Io(error) => error,
+                error => {
+                    litebox_util_log::error!(error:% = error; "refusing to execute pre-placed code");
+                    Errno::ENOEXEC
+                }
+            })?;
+        self.task.do_mmap_preplaced_file(
+            pages.start,
+            pages.len(),
+            prot.flags(),
+            &super::patch::MappedFile::Private(&self.file_fd),
+            offset,
+        )?;
+        Ok(true)
     }
 }
 
@@ -196,6 +248,19 @@ impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile
         let addr = UserPtrMut::<u8>::from_usize(address);
         self.task.sys_mprotect(addr, len, prot.flags())
     }
+
+    fn map_preplaced(
+        &mut self,
+        pages: Range<usize>,
+        segment: &PreplacedSegment<'_>,
+        prot: &Protection,
+    ) -> Result<bool, Self::Error> {
+        self.map_preplaced_from(self.task.global.platform, pages, segment, *prot)
+    }
+
+    fn is_preplaced(&self, pages: Range<usize>) -> bool {
+        self.task.global.platform.preplaced_code(pages).is_some()
+    }
 }
 
 /// Struct to hold the information needed to start the program
@@ -221,7 +286,7 @@ struct FileAndParsed<'a, Platform: ShimPlatform> {
 
 impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
     fn new(task: &'a Task<Platform>, path: &str) -> Result<Self, ElfLoaderError> {
-        let file = ElfFile::new(task, path).map_err(ElfLoaderError::OpenError)?;
+        let mut file = ElfFile::new(task, path).map_err(ElfLoaderError::OpenError)?;
         let mut parsed = litebox_common_linux::loader::ElfParsedFile::parse(&mut &file)
             .map_err(ElfLoaderError::ParseError)?;
 
@@ -242,14 +307,15 @@ impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
         // during mmap will patch code segments as they are mapped; RISC-V does
         // not support runtime patching yet, so its unpatched binaries are
         // refused.
-        if parse_entry_point != 0 {
-            match parsed.parse_trampoline(&mut &file, parse_entry_point) {
-                Ok(()) => {}
+        file.rewritten_at_runtime = parse_entry_point != 0
+            && match parsed.parse_trampoline(&mut &file, parse_entry_point) {
+                Ok(()) => false,
                 #[cfg(not(target_arch = "riscv64"))]
-                Err(litebox_common_linux::loader::ElfParseError::UnpatchedBinary) => {}
+                Err(litebox_common_linux::loader::ElfParseError::UnpatchedBinary) => {
+                    syscall_entry_point != 0
+                }
                 Err(e) => return Err(ElfLoaderError::ParseError(e)),
-            }
-        }
+            };
 
         Ok(Self { file, parsed })
     }
@@ -561,15 +627,21 @@ mod tests {
         // RISC-V currently loads only ELFs rewritten ahead of time: mark this
         // one as rewritten, with no syscalls.
         #[cfg(target_arch = "riscv64")]
+        append_trampoline_header(&mut buf, 0, 0, 0);
+        buf
+    }
+
+    /// Appends a header marking the file as rewritten ahead of time, with a
+    /// trampoline of `size` bytes at `file_offset` loaded at `vaddr`.
+    fn append_trampoline_header(buf: &mut Vec<u8>, file_offset: u64, vaddr: u64, size: u64) {
         buf.extend_from_slice(zerocopy::IntoBytes::as_bytes(
             &litebox_trampoline::TrampolineHeader64 {
                 magic: *litebox_trampoline::TRAMPOLINE_MAGIC,
-                file_offset: 0.into(),
-                vaddr: 0.into(),
-                trampoline_size: 0.into(),
+                file_offset: file_offset.into(),
+                vaddr: vaddr.into(),
+                trampoline_size: size.into(),
             },
         ));
-        buf
     }
 
     fn minimal_elf(elf_type: u16, interp: Option<&[u8]>) -> Vec<u8> {
@@ -811,6 +883,63 @@ mod tests {
         );
     }
 
+    /// An empty top `PT_LOAD` still ends the image, as on Linux, so the brk heap
+    /// starts past the runtime trampoline reserved after it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn empty_top_segment_keeps_runtime_trampoline_below_brk() {
+        let task = crate::syscalls::tests::init_platform();
+        assert_ne!(
+            litebox::platform::SystemInfoProvider::get_syscall_entry_point(task.global.platform),
+            0
+        );
+        let mut elf = Vec::new();
+        append_elf_header(&mut elf, ET_DYN, 0, 2);
+        append_program_header(
+            &mut elf,
+            ProgramHeader {
+                typ: PT_LOAD,
+                flags: PF_R | PF_X,
+                offset: 0,
+                vaddr: 0,
+                filesz: PAGE_SIZE as u64,
+                memsz: PAGE_SIZE as u64,
+                align: PAGE_SIZE as u64,
+            },
+        );
+        let empty_start = 3 * PAGE_SIZE;
+        append_program_header(
+            &mut elf,
+            ProgramHeader {
+                typ: PT_LOAD,
+                flags: PF_R,
+                offset: 0,
+                vaddr: empty_start as u64,
+                filesz: 0,
+                memsz: 0,
+                align: PAGE_SIZE as u64,
+            },
+        );
+        elf.resize(PAGE_SIZE, 0);
+        crate::syscalls::tests::create_file(&task, "/empty-top", &elf);
+
+        let mut loader = ElfLoader::new(&task, "/empty-top", c"/empty-top")
+            .expect("loader should parse test ELF");
+        let info = loader
+            .main
+            .load_mapped(task.global.platform)
+            .expect("main should load");
+        let reservation = litebox_common_linux::loader::runtime_trampoline_reservation(
+            info.base_addr + empty_start,
+        )
+        .unwrap();
+        assert!(
+            reservation.end <= info.brk,
+            "trampoline reservation {reservation:#x?} caps the brk heap starting at {:#x}",
+            info.brk,
+        );
+    }
+
     /// RISC-V does not support runtime rewriting yet, so an ELF rewritten with
     /// no syscalls gets no runtime trampoline reservation below its brk heap.
     #[cfg(target_arch = "riscv64")]
@@ -829,5 +958,295 @@ mod tests {
             info.brk - info.base_addr
                 < litebox_common_linux::loader::RUNTIME_TRAMPOLINE_RESERVATION_SIZE
         );
+    }
+
+    /// Code that the test pre-placed at `start`, whose readable copy is `bytes`.
+    struct Preplaced {
+        start: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl ExecuteInPlaceProvider for Preplaced {
+        fn preplaced_code(&self, range: Range<usize>) -> Option<&[u8]> {
+            let start = range.start.checked_sub(self.start)?;
+            self.bytes.get(start..start.checked_add(range.len())?)
+        }
+    }
+
+    /// Maps like `file`, but executes the code in `preplaced` in place.
+    struct PreplacedMapper<'a, 'b> {
+        file: &'b mut ElfFile<'a, TestPlatform>,
+        preplaced: &'b Preplaced,
+    }
+
+    impl litebox_common_linux::loader::MapMemory for PreplacedMapper<'_, '_> {
+        type Error = Errno;
+
+        const POPULATES_TRAMPOLINE: bool =
+            <ElfFile<'_, TestPlatform> as litebox_common_linux::loader::MapMemory>::POPULATES_TRAMPOLINE;
+
+        fn reserve(&mut self, len: usize, align: usize) -> Result<usize, Errno> {
+            self.file.reserve(len, align)
+        }
+
+        fn map_file(
+            &mut self,
+            address: usize,
+            len: usize,
+            offset: u64,
+            prot: &Protection,
+        ) -> Result<(), Errno> {
+            self.file.map_file(address, len, offset, prot)
+        }
+
+        fn map_zero(&mut self, address: usize, len: usize, prot: &Protection) -> Result<(), Errno> {
+            self.file.map_zero(address, len, prot)
+        }
+
+        fn protect(&mut self, address: usize, len: usize, prot: &Protection) -> Result<(), Errno> {
+            self.file.protect(address, len, prot)
+        }
+
+        fn map_preplaced(
+            &mut self,
+            pages: Range<usize>,
+            segment: &PreplacedSegment<'_>,
+            prot: &Protection,
+        ) -> Result<bool, Errno> {
+            self.file
+                .map_preplaced_from(self.preplaced, pages, segment, *prot)
+        }
+
+        fn is_preplaced(&self, pages: Range<usize>) -> bool {
+            self.preplaced.preplaced_code(pages).is_some()
+        }
+    }
+
+    const PREPLACED_FILL: u8 = 0xcc;
+    const PREPLACED_CODE_LEN: usize = 0x200;
+
+    /// An ET_EXEC rewritten ahead of time, with no syscalls, whose single
+    /// executable segment holds the first `filesz` bytes of the file.
+    fn preplaced_elf(filesz: usize, memsz: usize) -> Vec<u8> {
+        let mut elf = elf_with_load_sizes(ET_EXEC, None, filesz as u64, memsz as u64);
+        elf.truncate(PAGE_SIZE);
+        append_trampoline_header(&mut elf, 0, 0, 0);
+        elf
+    }
+
+    /// Pre-places the first `len` bytes of `code` in its page at `start`,
+    /// filling the rest of the page.
+    fn preplace(start: usize, code: &[u8], len: usize) -> Preplaced {
+        let mut bytes = code[..len].to_vec();
+        bytes.resize(PAGE_SIZE, PREPLACED_FILL);
+        Preplaced { start, bytes }
+    }
+
+    /// Loads `path` like the shim, executing the code in `preplaced` in place.
+    fn load_preplaced(
+        task: &Task<TestPlatform>,
+        path: &str,
+        preplaced: &Preplaced,
+    ) -> Result<
+        litebox_common_linux::loader::MappingInfo,
+        litebox_common_linux::loader::ElfLoadError<Errno>,
+    > {
+        let FileAndParsed { mut file, parsed } =
+            FileAndParsed::new(task, path).expect("test ELF should parse");
+        parsed.load(
+            &mut PreplacedMapper {
+                file: &mut file,
+                preplaced,
+            },
+            &mut &*task.global.platform,
+            false,
+        )
+    }
+
+    /// Asserts that `pages` are mapped read-execute and hold nothing the
+    /// loader wrote: the test platform's fresh pages are zeroed.
+    fn assert_mapped_unwritten(task: &Task<TestPlatform>, pages: Range<usize>) {
+        assert_eq!(
+            task.global.mm.get_memory_permissions(
+                NonZeroAddress::new(pages.start).unwrap(),
+                NonZeroPageSize::new(pages.len()).unwrap(),
+            ),
+            Some(
+                litebox::platform::page_mgmt::MemoryRegionPermissions::READ
+                    | litebox::platform::page_mgmt::MemoryRegionPermissions::EXEC
+            ),
+        );
+        let contents = crate::UserPtr::<u8>::from_usize(pages.start)
+            .to_owned_slice::<TestPlatform>(pages.len())
+            .expect("pre-placed pages should be readable");
+        assert!(
+            contents.iter().all(|&byte| byte == 0),
+            "the loader wrote pre-placed pages at {pages:#x?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_executes_in_place() {
+        let task = crate::syscalls::tests::init_platform();
+        let elf = preplaced_elf(PREPLACED_CODE_LEN, PREPLACED_CODE_LEN);
+        crate::syscalls::tests::create_file(&task, "/xip", &elf);
+        let start = usize::try_from(EXEC_LOAD_ADDR).unwrap();
+
+        let info = load_preplaced(&task, "/xip", &preplace(start, &elf, PREPLACED_CODE_LEN))
+            .expect("matching pre-placed code should load");
+        assert_mapped_unwritten(&task, start..start + PAGE_SIZE);
+        // Only the pre-placed segment holds the program headers.
+        assert_eq!(info.phdrs_addr, start + ELF_HEADER_SIZE);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_differing_from_the_file_is_refused() {
+        let task = crate::syscalls::tests::init_platform();
+        let elf = preplaced_elf(PREPLACED_CODE_LEN, PREPLACED_CODE_LEN);
+        crate::syscalls::tests::create_file(&task, "/xip", &elf);
+        let mut preplaced = preplace(
+            usize::try_from(EXEC_LOAD_ADDR).unwrap(),
+            &elf,
+            PREPLACED_CODE_LEN,
+        );
+        preplaced.bytes[PREPLACED_CODE_LEN - 1] ^= 1;
+
+        assert!(matches!(
+            load_preplaced(&task, "/xip", &preplaced),
+            Err(litebox_common_linux::loader::ElfLoadError::Map(
+                Errno::ENOEXEC
+            ))
+        ));
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_needing_zero_fill_is_refused() {
+        let task = crate::syscalls::tests::init_platform();
+        let elf = preplaced_elf(PREPLACED_CODE_LEN, 2 * PREPLACED_CODE_LEN);
+        crate::syscalls::tests::create_file(&task, "/xip", &elf);
+        let preplaced = preplace(
+            usize::try_from(EXEC_LOAD_ADDR).unwrap(),
+            &elf,
+            PREPLACED_CODE_LEN,
+        );
+
+        assert!(matches!(
+            load_preplaced(&task, "/xip", &preplaced),
+            Err(litebox_common_linux::loader::ElfLoadError::Map(
+                Errno::ENOEXEC
+            ))
+        ));
+    }
+
+    /// The start of the data segment of [`data_and_code_elf`], and the end of
+    /// its zero-filled tail, a page past its file bytes.
+    const DATA_START: usize = 0x40_0000;
+    const DATA_END: usize = DATA_START + 2 * PAGE_SIZE;
+    /// The start of the pre-placed code of [`data_and_code_elf`].
+    const CODE_START: usize = DATA_START + 0x10_0000;
+
+    /// An ET_EXEC rewritten ahead of time, with no syscalls, with a writable
+    /// data segment at [`DATA_START`], then code at [`CODE_START`]. Both
+    /// segments hold the first [`PREPLACED_CODE_LEN`] bytes of the file, the
+    /// program headers included.
+    fn data_and_code_elf() -> Vec<u8> {
+        const PF_W: u32 = 2;
+        let segment = |flags, vaddr: usize, memsz: usize| ProgramHeader {
+            typ: PT_LOAD,
+            flags,
+            offset: 0,
+            vaddr: vaddr as u64,
+            filesz: PREPLACED_CODE_LEN as u64,
+            memsz: memsz as u64,
+            align: PAGE_SIZE as u64,
+        };
+        let mut elf = Vec::new();
+        append_elf_header(&mut elf, ET_EXEC, CODE_START as u64, 2);
+        append_program_header(
+            &mut elf,
+            segment(PF_R | PF_W, DATA_START, PAGE_SIZE + PREPLACED_CODE_LEN),
+        );
+        append_program_header(
+            &mut elf,
+            segment(PF_R | PF_X, CODE_START, PREPLACED_CODE_LEN),
+        );
+        elf.resize(PAGE_SIZE, 0);
+        append_trampoline_header(&mut elf, 0, 0, 0);
+        elf
+    }
+
+    /// Loads `elf`, from [`data_and_code_elf`], with its code pre-placed.
+    fn load_data_and_code(elf: &[u8]) -> litebox_common_linux::loader::MappingInfo {
+        let task = crate::syscalls::tests::init_platform();
+        crate::syscalls::tests::create_file(&task, "/xip", elf);
+        let info = load_preplaced(
+            &task,
+            "/xip",
+            &preplace(CODE_START, elf, PREPLACED_CODE_LEN),
+        )
+        .expect("matching pre-placed code should load");
+        assert_mapped_unwritten(&task, CODE_START..CODE_START + PAGE_SIZE);
+        info
+    }
+
+    /// The heap grows from the end of the segments in ordinary memory, not
+    /// from the end of pre-placed code above them.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn preplaced_code_does_not_raise_brk() {
+        let info = load_data_and_code(&data_and_code_elf());
+        assert_eq!(
+            info.brk,
+            DATA_END.next_multiple_of(litebox_common_linux::HOST_PAGE_SIZE)
+        );
+    }
+
+    /// `AT_PHDR` names the program headers in ordinary memory, where they are
+    /// readable, although the pre-placed code, which comes later, holds them
+    /// too.
+    #[test]
+    #[cfg_attr(target_os = "macos", ignore = "macOS runner supports PIE guests only")]
+    fn program_headers_are_found_in_ordinary_memory() {
+        let info = load_data_and_code(&data_and_code_elf());
+        assert_eq!(info.phdrs_addr, DATA_START + ELF_HEADER_SIZE);
+    }
+
+    /// Only the x86-64 loader maps the trampoline itself, rather than leaving
+    /// it to the patch module, which consults the platform's pre-placed code.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn preplaced_trampoline_executes_in_place() {
+        const TRAMPOLINE_LEN: usize = 0x100;
+        let task = crate::syscalls::tests::init_platform();
+        let start = usize::try_from(EXEC_LOAD_ADDR).unwrap();
+        let trampoline_start = start + PAGE_SIZE;
+        let mut elf = preplaced_elf(PREPLACED_CODE_LEN, PREPLACED_CODE_LEN);
+        elf.truncate(PAGE_SIZE);
+        elf.resize(PAGE_SIZE + TRAMPOLINE_LEN, 0x90);
+        append_trampoline_header(
+            &mut elf,
+            PAGE_SIZE as u64,
+            trampoline_start as u64,
+            TRAMPOLINE_LEN as u64,
+        );
+        crate::syscalls::tests::create_file(&task, "/xip", &elf);
+
+        let mut preplaced = preplace(start, &elf, PREPLACED_CODE_LEN);
+        let mut trampoline = elf[PAGE_SIZE..PAGE_SIZE + TRAMPOLINE_LEN].to_vec();
+        // The loader writes the syscall entry point into the trampoline.
+        trampoline[..8].copy_from_slice(
+            &litebox::platform::SystemInfoProvider::get_syscall_entry_point(task.global.platform)
+                .to_ne_bytes(),
+        );
+        preplaced
+            .bytes
+            .extend_from_slice(&preplace(trampoline_start, &trampoline, TRAMPOLINE_LEN).bytes);
+
+        load_preplaced(&task, "/xip", &preplaced)
+            .expect("matching pre-placed code and trampoline should load");
+        assert_mapped_unwritten(&task, start..trampoline_start + PAGE_SIZE);
     }
 }

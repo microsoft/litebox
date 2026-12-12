@@ -1617,6 +1617,8 @@ impl litebox::platform::SystemInfoProvider for LinuxUserland {
     }
 }
 
+impl litebox::platform::ExecuteInPlaceProvider for LinuxUserland {}
+
 thread_local! {
     // Use `ManuallyDrop` for more efficient TLS accesses, since this is always
     // dropped manually before the thread exits.

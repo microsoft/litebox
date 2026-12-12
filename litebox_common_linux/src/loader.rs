@@ -36,11 +36,18 @@ pub struct ElfParsedFile {
 pub struct MappingInfo {
     /// The base address where the ELF file is mapped.
     pub base_addr: usize,
-    /// The program break (end of all mapped segments).
+    /// The program break: the end of the segments mapped into ordinary memory,
+    /// past which the heap grows.
+    ///
+    /// Code that the platform pre-placed (see [`MapMemory::map_preplaced`])
+    /// lives outside ordinary memory, so it does not raise the break, unless
+    /// every segment is pre-placed, in which case the break follows the whole
+    /// image, the pre-placed trampoline included.
     pub brk: usize,
     /// The entry point, where execution begins.
     pub entry_point: usize,
-    /// The mapped address of the program headers.
+    /// The mapped address of the program headers, in ordinary memory if a
+    /// segment there holds them, and otherwise in pre-placed code.
     pub phdrs_addr: usize,
     /// The number of program headers.
     pub num_phdrs: usize,
@@ -73,9 +80,10 @@ pub const RUNTIME_TRAMPOLINE_RESERVATION_SIZE: usize = 0x100_0000; // 16 MiB
 
 /// Address range kept free past an unpatched ELF image for its runtime trampoline.
 ///
-/// `load_end` is the relocated end of the image's highest `PT_LOAD`. The loader starts `brk`
-/// past this range and the runtime rewriter prefers its start for the trampoline, so the
-/// trampoline does not cap upward heap growth. Returns `None` on overflow.
+/// `load_end` is the relocated end of the image's highest `PT_LOAD`. The runtime rewriter prefers
+/// the range's start for the trampoline, and the loader starts `brk` past the range if `brk`
+/// would otherwise start at the image's end, so the trampoline does not cap upward heap growth.
+/// Returns `None` on overflow.
 pub fn runtime_trampoline_reservation(load_end: usize) -> Option<core::ops::Range<usize>> {
     let start = load_end.checked_next_multiple_of(HOST_PAGE_SIZE)?;
     Some(start..start.checked_add(RUNTIME_TRAMPOLINE_RESERVATION_SIZE)?)
@@ -474,8 +482,13 @@ impl ElfParsedFile {
 
         let checked_add =
             |a: usize, b: usize| a.checked_add(b).ok_or(ElfLoadError::InvalidProgramHeader);
-        let mut brk = 0;
-        let mut phdrs_addr = 0;
+        // The end of the segments in ordinary memory, if any, and of the whole image.
+        let mut ram_end = None;
+        let mut image_end = 0;
+        // Where the program headers are in ordinary memory, and in pre-placed
+        // code, if a segment there holds them.
+        let mut ram_phdrs = None;
+        let mut preplaced_phdrs = None;
         for ph in self.pt_loads() {
             let p_vaddr: usize = ph.p_vaddr.trunc();
             let p_memsz: usize = ph.p_memsz.trunc();
@@ -497,7 +510,22 @@ impl ElfParsedFile {
                 .ok_or(ElfLoadError::InvalidProgramHeader)?;
             let load_end = page_align_up(checked_add(adjusted_vaddr, p_memsz)?)
                 .ok_or(ElfLoadError::InvalidProgramHeader)?;
-            if file_end > load_start {
+            let preplaced = prot.execute
+                && load_end > load_start
+                && mapper
+                    .map_preplaced(
+                        load_start..load_end,
+                        &PreplacedSegment {
+                            address: adjusted_vaddr,
+                            written: &[],
+                            file_offset: ph.p_offset,
+                            file_len: p_filesz,
+                            mem_len: p_memsz,
+                        },
+                        &prot,
+                    )
+                    .map_err(ElfLoadError::Map)?;
+            if !preplaced && file_end > load_start {
                 // Map the file-backed portion.
                 // `p_offset` should be co-aligned with `p_vaddr`. If it is not,
                 // then `map_file` is expected to fail.
@@ -522,44 +550,71 @@ impl ElfParsedFile {
                     }
                 }
             }
-            if load_end > file_end {
+            if !preplaced && load_end > file_end {
                 // Map the zero-filled portion.
                 mapper
                     .map_zero(file_end, load_end - file_end, &prot)
                     .map_err(ElfLoadError::Map)?;
             }
 
-            // Update the end address of the last PT_LOAD segment.
-            brk = brk.max(load_end);
+            image_end = image_end.max(load_end);
+            if !preplaced {
+                ram_end = Some(ram_end.map_or(load_end, |end: usize| end.max(load_end)));
+            }
 
             // Track the location of the program headers in memory; this is used
             // for `AT_PHDR`.
             if ph.p_offset <= self.header.e_phoff && self.header.e_phoff < ph.p_offset + ph.p_filesz
             {
                 let offset_in_segment: usize = (self.header.e_phoff - ph.p_offset).trunc();
-                phdrs_addr = adjusted_vaddr + offset_in_segment;
+                let address = Some(adjusted_vaddr + offset_in_segment);
+                if preplaced {
+                    preplaced_phdrs = address;
+                } else {
+                    ram_phdrs = address;
+                }
             }
         }
 
+        // The heap grows from the end of the segments in ordinary memory. Code
+        // that the platform pre-placed lives elsewhere, such as in read-only
+        // memory, so a break past it could not grow at all. An image that is
+        // pre-placed whole has no ordinary memory to follow, so its break
+        // follows the whole image.
+        //
+        // Likewise, `AT_PHDR` names the program headers in ordinary memory if a
+        // segment there holds them, as pre-placed code may not be readable as
+        // data.
         let mut info = MappingInfo {
             base_addr,
-            brk,
+            brk: ram_end.unwrap_or(image_end),
             entry_point: base_addr.wrapping_add(self.header.e_entry.trunc()),
-            phdrs_addr,
+            phdrs_addr: ram_phdrs.or(preplaced_phdrs).unwrap_or(0),
             num_phdrs: self.header.e_phnum.into(),
         };
 
         if self.trampoline.is_some() {
-            self.load_trampoline(mapper, mem, &mut info)?;
+            let trampoline_end = self
+                .trampoline_page_range(base_addr)
+                .ok_or(ElfLoadError::InvalidProgramHeader)?
+                .end;
+            let preplaced = self.load_trampoline(mapper, mem, base_addr)?;
+            if !preplaced || ram_end.is_none() {
+                info.brk = info.brk.max(trampoline_end);
+            }
         } else if reserve_runtime_trampoline {
             // Reserve space for a runtime trampoline so brk starts past it.
             // The runtime patching path (do_mmap_file → maybe_patch_exec_segment)
             // prefers the start of this region for the trampoline, falling back
             // to a search within branch reach if it is unavailable.
             // Match the runtime rewriter's native-page-aligned placement.
-            info.brk = runtime_trampoline_reservation(info.brk)
-                .ok_or(ElfLoadError::InvalidProgramHeader)?
-                .end;
+            let reservation = runtime_trampoline_reservation(image_end)
+                .ok_or(ElfLoadError::InvalidProgramHeader)?;
+            // A break that ends below pre-placed code cannot grow into the
+            // reservation anyway.
+            if info.brk == image_end {
+                info.brk = reservation.end;
+            }
         }
 
         // The initial writable brk heap must not share native backing with an
@@ -568,27 +623,54 @@ impl ElfParsedFile {
         Ok(info)
     }
 
-    /// Load the LiteBox trampoline into memory.
+    /// Load the LiteBox trampoline into memory, for an image loaded at `base_addr`.
+    ///
+    /// Returns whether the platform pre-placed the trampoline, rather than it
+    /// being mapped into ordinary memory.
     fn load_trampoline<M: MapMemory>(
         &self,
         mapper: &mut M,
         mem: &mut impl AccessMemory,
-        info: &mut MappingInfo,
-    ) -> Result<(), ElfLoadError<M::Error>> {
+        base_addr: usize,
+    ) -> Result<bool, ElfLoadError<M::Error>> {
         let trampoline = self.trampoline.as_ref().unwrap();
         let range = self
-            .trampoline_page_range(info.base_addr)
+            .trampoline_page_range(base_addr)
             .ok_or(ElfLoadError::InvalidProgramHeader)?;
         let trampoline_start = range.start;
         let trampoline_end = range.end;
         if M::POPULATES_TRAMPOLINE {
-            info.brk = info.brk.max(trampoline_end);
-            return Ok(());
+            return Ok(mapper.is_preplaced(range));
         }
         debug_assert!(
             trampoline.file_offset.is_multiple_of(PAGE_SIZE as u64),
             "non-populating loaders map the trampoline directly from its file offset"
         );
+        // The first 8 bytes (64-bit) or 4 bytes (32-bit) are reserved for the entry point.
+        let entry_point = trampoline.syscall_entry_point.to_ne_bytes();
+        let preplaced = mapper
+            .map_preplaced(
+                trampoline_start..trampoline_end,
+                &PreplacedSegment {
+                    address: trampoline_start,
+                    written: &entry_point,
+                    file_offset: trampoline
+                        .file_offset
+                        .checked_add(entry_point.len() as u64)
+                        .ok_or(ElfLoadError::InvalidProgramHeader)?,
+                    file_len: trampoline.size.saturating_sub(entry_point.len()),
+                    mem_len: trampoline.size,
+                },
+                &Protection {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            )
+            .map_err(ElfLoadError::Map)?;
+        if preplaced {
+            return Ok(true);
+        }
         mapper
             .map_file(
                 trampoline_start,
@@ -603,11 +685,7 @@ impl ElfParsedFile {
             .map_err(ElfLoadError::Map)?;
 
         // Write the trampoline entry point at the start of the trampoline code.
-        // The first 8 bytes (64-bit) or 4 bytes (32-bit) are reserved for the entry point.
-        mem.write(
-            trampoline_start,
-            &trampoline.syscall_entry_point.to_ne_bytes(),
-        )?;
+        mem.write(trampoline_start, &entry_point)?;
 
         // Now that the write is done, protect the trampoline code as
         // read+execute only.
@@ -623,8 +701,7 @@ impl ElfParsedFile {
             )
             .map_err(ElfLoadError::Map)?;
 
-        info.brk = info.brk.max(trampoline_end);
-        Ok(())
+        Ok(false)
     }
 
     /// Load the secondary LiteBox trampoline into memory whose location is relative to
@@ -643,14 +720,8 @@ impl ElfParsedFile {
         let base_addr = loaded_entry_point
             .checked_sub(self.header.e_entry.trunc())
             .ok_or(ElfLoadError::InvalidProgramHeader)?;
-        let mut info = MappingInfo {
-            base_addr,
-            brk: 0,
-            entry_point: 0,
-            phdrs_addr: 0,
-            num_phdrs: 0,
-        };
-        self.load_trampoline(mapper, mem, &mut info)
+        self.load_trampoline(mapper, mem, base_addr)?;
+        Ok(())
     }
 }
 
@@ -670,7 +741,8 @@ pub trait MapMemory {
     type Error;
 
     /// When true, trampoline setup occurs outside [`ElfParsedFile::load`]; the
-    /// loader only advances `brk` past the declared range.
+    /// loader only asks [`Self::is_preplaced`] whether the platform pre-placed
+    /// the trampoline, and if not, advances `brk` past the declared range.
     const POPULATES_TRAMPOLINE: bool = false;
 
     /// Reserve a region of memory with the given length and alignment,
@@ -706,6 +778,128 @@ pub trait MapMemory {
     /// Fails if any of the parameters are not page-aligned.
     fn protect(&mut self, address: usize, len: usize, prot: &Protection)
     -> Result<(), Self::Error>;
+
+    /// Maps `pages` with `prot`, replacing any existing mappings, to execute the code that the
+    /// platform placed there before boot, if it did.
+    ///
+    /// The loader calls this for each executable segment and for the trampoline, before mapping
+    /// them itself. `pages` is page-aligned and covers `segment`, the bytes that the loader would
+    /// otherwise place in it.
+    ///
+    /// If `pages` holds no pre-placed code, does nothing and returns `false`; the loader then maps
+    /// and fills the pages itself. Otherwise, fails unless [`PreplacedSegment::verify`] finds
+    /// that the pre-placed code holds `segment`, and if it does, maps `pages` without writing them
+    /// and returns `true`.
+    ///
+    /// The default returns `false`.
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    fn map_preplaced(
+        &mut self,
+        pages: core::ops::Range<usize>,
+        segment: &PreplacedSegment<'_>,
+        prot: &Protection,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    /// Returns whether the platform pre-placed code at `pages`, which is then mapped in place
+    /// (see [`Self::map_preplaced`]) rather than into ordinary memory.
+    ///
+    /// The loader asks this about the trampoline when [`Self::POPULATES_TRAMPOLINE`], since it
+    /// does not map the trampoline itself then. `pages` is page-aligned.
+    ///
+    /// The default returns `false`.
+    #[expect(unused_variables, reason = "default body, non-underscored param names")]
+    fn is_preplaced(&self, pages: core::ops::Range<usize>) -> bool {
+        false
+    }
+}
+
+/// The bytes that the loader places for an executable segment or the trampoline, which code
+/// pre-placed by the platform must hold for the loader to execute it in place instead (see
+/// [`MapMemory::map_preplaced`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PreplacedSegment<'a> {
+    /// The address of the segment's first byte.
+    pub address: usize,
+    /// The bytes that the loader itself writes at `address`, before the bytes from the file.
+    pub written: &'a [u8],
+    /// The file offset of the bytes from the file.
+    pub file_offset: u64,
+    /// The number of bytes from the file.
+    pub file_len: usize,
+    /// The number of bytes the segment occupies in memory; the loader zero-fills those past
+    /// `written` and the bytes from the file.
+    pub mem_len: usize,
+}
+
+/// Why code pre-placed by the platform cannot be executed in place of a segment.
+#[derive(Debug, Error)]
+pub enum PreplacedCodeError<E> {
+    /// The segment needs zero-filled memory, which cannot be made in place.
+    #[error("executable segment needs zero-fill")]
+    ZeroFill,
+    /// The pre-placed code is not the segment's.
+    #[error("pre-placed code differs from the executable segment")]
+    Mismatch,
+    /// Reading the file failed.
+    #[error("I/O error")]
+    Io(#[source] E),
+}
+
+impl PreplacedSegment<'_> {
+    /// Checks that `mirror`, a readable copy of the code pre-placed at `mirror_start`, holds the
+    /// segment's bytes, reading those from `file`.
+    ///
+    /// Bytes of `mirror` outside the segment's `written` and file bytes are not checked. The file
+    /// is read in bounded chunks, whatever the segment's size.
+    ///
+    /// Fails with [`PreplacedCodeError::ZeroFill`] if the segment needs bytes past its `written`
+    /// and file bytes, and with [`PreplacedCodeError::Mismatch`] if those extend past `mem_len`
+    /// or the mirror does not hold them.
+    pub fn verify<F: ReadAt>(
+        &self,
+        file: &mut F,
+        mirror_start: usize,
+        mirror: &[u8],
+    ) -> Result<(), PreplacedCodeError<F::Error>> {
+        const CHUNK_SIZE: usize = 256;
+        let placed_len = self
+            .written
+            .len()
+            .checked_add(self.file_len)
+            .ok_or(PreplacedCodeError::Mismatch)?;
+        if self.mem_len > placed_len {
+            return Err(PreplacedCodeError::ZeroFill);
+        }
+        // The placed bytes must lie within the segment.
+        if placed_len > self.mem_len {
+            return Err(PreplacedCodeError::Mismatch);
+        }
+        let expected = self
+            .address
+            .checked_sub(mirror_start)
+            .and_then(|start| mirror.get(start..start.checked_add(placed_len)?))
+            .ok_or(PreplacedCodeError::Mismatch)?;
+        let (expected_written, expected_file) = expected.split_at(self.written.len());
+        if expected_written != self.written {
+            return Err(PreplacedCodeError::Mismatch);
+        }
+        let mut buf = [0u8; CHUNK_SIZE];
+        let mut offset = self.file_offset;
+        for expected in expected_file.chunks(CHUNK_SIZE) {
+            let actual = &mut buf[..expected.len()];
+            file.read_at(offset, actual)
+                .map_err(PreplacedCodeError::Io)?;
+            if actual != expected {
+                return Err(PreplacedCodeError::Mismatch);
+            }
+            offset = offset
+                .checked_add(expected.len() as u64)
+                .ok_or(PreplacedCodeError::Mismatch)?;
+        }
+        Ok(())
+    }
 }
 
 /// The result of computing the head/tail trim regions for an over-sized
@@ -956,5 +1150,72 @@ mod reserve_regions_tests {
             assert_eq!(head + tail, align - PAGE_SIZE);
             assert_page_aligned(&r);
         }
+    }
+}
+
+#[cfg(test)]
+mod preplaced_segment_tests {
+    use super::{PreplacedCodeError, PreplacedSegment, ReadAt};
+
+    struct Bytes<'a>(&'a [u8]);
+
+    impl ReadAt for Bytes<'_> {
+        type Error = ();
+
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ()> {
+            let start = usize::try_from(offset).map_err(|_| ())?;
+            buf.copy_from_slice(self.0.get(start..start + buf.len()).ok_or(())?);
+            Ok(())
+        }
+
+        fn size(&mut self) -> Result<u64, ()> {
+            Ok(self.0.len() as u64)
+        }
+    }
+
+    const FILE: &[u8] = b"0123456789abcdef";
+    const WRITTEN: &[u8] = b"WXYZ";
+
+    fn segment(mem_len: usize) -> PreplacedSegment<'static> {
+        PreplacedSegment {
+            address: 0x1000,
+            written: WRITTEN,
+            file_offset: 0,
+            file_len: FILE.len(),
+            mem_len,
+        }
+    }
+
+    fn mirror() -> [u8; 20] {
+        let mut mirror = [0; 20];
+        mirror[..WRITTEN.len()].copy_from_slice(WRITTEN);
+        mirror[WRITTEN.len()..].copy_from_slice(FILE);
+        mirror
+    }
+
+    #[test]
+    fn verify_accepts_placed_bytes_filling_the_segment() {
+        assert!(
+            segment(WRITTEN.len() + FILE.len())
+                .verify(&mut Bytes(FILE), 0x1000, &mirror())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn verify_rejects_placed_bytes_past_the_segment() {
+        // The mirror holds the placed bytes, but the segment ends before them.
+        assert!(matches!(
+            segment(WRITTEN.len() + FILE.len() - 1).verify(&mut Bytes(FILE), 0x1000, &mirror()),
+            Err(PreplacedCodeError::Mismatch)
+        ));
+    }
+
+    #[test]
+    fn verify_rejects_segment_needing_zero_fill() {
+        assert!(matches!(
+            segment(WRITTEN.len() + FILE.len() + 1).verify(&mut Bytes(FILE), 0x1000, &mirror()),
+            Err(PreplacedCodeError::ZeroFill)
+        ));
     }
 }

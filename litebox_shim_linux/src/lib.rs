@@ -92,6 +92,7 @@ pub trait ShimPlatform:
         Reservations = <Self as ShimPlatform>::VmemReservations,
     >
     + litebox::platform::SharedObjectProvider<{ PAGE_SIZE }>
+    + litebox::platform::ExecuteInPlaceProvider
     + litebox_common_linux::vmem::VmemPageFaultHandler
     + litebox_platform::sync::RawMutexProvider
     + litebox::sync::RawSyncPrimitivesProvider
@@ -115,6 +116,7 @@ where
         + TimeProvider
         + litebox::platform::PageManagementProvider<{ PAGE_SIZE }>
         + litebox::platform::SharedObjectProvider<{ PAGE_SIZE }>
+        + litebox::platform::ExecuteInPlaceProvider
         + litebox_common_linux::vmem::VmemPageFaultHandler
         + litebox_platform::sync::RawMutexProvider
         + litebox::sync::RawSyncPrimitivesProvider

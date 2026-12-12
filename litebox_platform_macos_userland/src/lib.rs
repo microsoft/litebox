@@ -1735,6 +1735,11 @@ impl<const PAGE_SIZE: usize> litebox::platform::SystemInfoProvider
     }
 }
 
+impl<const PAGE_SIZE: usize> litebox::platform::ExecuteInPlaceProvider
+    for MacosUserlandWithPageSize<PAGE_SIZE>
+{
+}
+
 // Linux and Darwin gates share a 32-byte control-frame prefix. The fourth
 // word is unused by the rewriter; Darwin adds 128 bytes to preserve its red zone.
 const MACOS_SVC_FRAME_OFF_SCRATCH: u16 = 24;
