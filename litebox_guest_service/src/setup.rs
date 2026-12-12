@@ -235,7 +235,7 @@ fn unpack(image: &Path, root: &Path) -> io::Result<()> {
         }
     }
     if !targets.is_empty() {
-        copy_links(open()?, root, &targets)?;
+        copy_links(&File::open(image)?, root, &targets)?;
     }
     directories.sort_by_key(|directory| {
         let path = directory.path_bytes();
@@ -263,37 +263,88 @@ fn unpack(image: &Path, root: &Path) -> io::Result<()> {
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode))
 }
 
+/// The largest entry that hard links name whose data `copy_links` reads once, for all of them.
+const MAX_HELD_LINK_DATA: u64 = 8 << 20;
+
 /// Unpacks each entry of `archive` that hard links name, by `targets`, at their paths: from its
-/// own header and data, so that neither its mode nor its kind matters.
-fn copy_links(
-    mut archive: tar::Archive<File>,
-    root: &Path,
-    targets: &HashMap<PathBuf, PathBuf>,
-) -> io::Result<()> {
+/// own header, so that neither their modes nor their kinds matter, with its times as `tar`'s
+/// unpacking sets them, and its data read from the archive `data` at its offsets, once if small (see
+/// [`MAX_HELD_LINK_DATA`]), else as each copy is written. As `unpack`, skips other kinds than files
+/// and symlinks.
+fn copy_links(data: &File, root: &Path, targets: &HashMap<PathBuf, PathBuf>) -> io::Result<()> {
+    use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+
     let mut links = HashMap::<&Path, Vec<&Path>>::new();
     for (link, target) in targets {
         links.entry(target).or_default().push(link);
     }
-    for entry in archive.entries()? {
-        let mut entry = entry?;
+    let root = root.canonicalize()?;
+    // Positional reads leave the scan's offset where it is.
+    let mut archive = tar::Archive::new(data);
+    // Over the payloads it does not need.
+    for entry in archive.entries_with_seek()? {
+        let entry = entry?;
         let Some(paths) = links.remove(normal(&entry.path()?).as_path()) else {
             continue;
         };
-        let mut header = entry.header().clone();
+        let header = entry.header();
+        let kind = header.entry_type();
+        // As `tar`'s unpacking, a file without one has the default, as the umask leaves it.
+        let mode = header.mode().ok();
+        let time = modified_time(header);
         let target = entry.link_name()?.map(Cow::into_owned);
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
+        let (start, size) = (entry.raw_file_position(), entry.size());
+        let held = if size <= MAX_HELD_LINK_DATA
+            && matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous)
+        {
+            let mut held = vec![0; usize::try_from(size).map_err(io::Error::other)?];
+            data.read_exact_at(&mut held, start)?;
+            Some(held)
+        } else {
+            None
+        };
         for path in paths {
-            let mut copy = tar::Builder::new(Vec::new());
-            match &target {
-                Some(target) => copy.append_link(&mut header, path, target)?,
-                None => copy.append_data(&mut header, path, data.as_slice())?,
-            }
-            let copy = copy.into_inner()?;
-            let mut copy = tar::Archive::new(copy.as_slice());
-            copy.set_preserve_permissions(true);
-            for entry in copy.entries()? {
-                entry?.unpack_in(root)?;
+            let Some(at) = inside(&root, path)? else {
+                continue;
+            };
+            match kind {
+                tar::EntryType::Regular | tar::EntryType::Continuous => {
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(if mode.is_some() { 0o600 } else { 0o666 })
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&at)?;
+                    if let Some(held) = &held {
+                        file.write_all(held)?;
+                    } else {
+                        let mut buffer = vec![0; 1 << 16];
+                        let mut offset = 0;
+                        while offset < size {
+                            let length = usize::try_from((size - offset).min(1 << 16))
+                                .map_err(io::Error::other)?;
+                            data.read_exact_at(&mut buffer[..length], start + offset)?;
+                            file.write_all(&buffer[..length])?;
+                            offset += length as u64;
+                        }
+                    }
+                    if let Some(time) = time {
+                        filetime::set_file_handle_times(&file, Some(time), Some(time))?;
+                    }
+                    if let Some(mode) = mode {
+                        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                    }
+                }
+                tar::EntryType::Symlink => {
+                    let target = target
+                        .as_deref()
+                        .ok_or_else(|| invalid("a symlink without a target"))?;
+                    std::os::unix::fs::symlink(target, &at)?;
+                    if let Some(time) = time {
+                        filetime::set_symlink_file_times(&at, time, time)?;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -304,6 +355,51 @@ fn copy_links(
         ))),
         None => Ok(()),
     }
+}
+
+/// As `tar`'s unpacking reads it: none if unreadable (the containerd shim writes none), 1 for 0,
+/// and signed, as a GNU header holds one before the epoch.
+fn modified_time(header: &tar::Header) -> Option<filetime::FileTime> {
+    let seconds = header.mtime().ok()?;
+    let seconds = if seconds == 0 { 1 } else { seconds }.cast_signed();
+    Some(filetime::FileTime::from_unix_time(seconds, 0))
+}
+
+/// Where the relative `path` goes in `root`, canonical, as `tar::Entry::unpack_in` places an
+/// entry: `None` if `path` leaves `root`. Each missing parent directory is made once its own
+/// parent resolves inside `root`; fails if one does not.
+fn inside(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Ok(None);
+    }
+    let at = root.join(path);
+    let parent = at.parent().unwrap_or(root);
+    let check = |directory: &Path| {
+        if directory.canonicalize()?.starts_with(root) {
+            Ok(())
+        } else {
+            Err(invalid(&format!(
+                "{} is outside the root",
+                directory.display()
+            )))
+        }
+    };
+    let missing: Vec<&Path> = (parent.ancestors())
+        .take_while(|directory| directory.symlink_metadata().is_err())
+        .collect();
+    for directory in missing.into_iter().rev() {
+        check(directory.parent().unwrap_or(root))?;
+        match std::fs::create_dir(directory) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            created => created?,
+        }
+    }
+    check(parent)?;
+    Ok(Some(at))
 }
 
 /// `path` without `.`: an archive's entries may spell it `./`.
@@ -388,5 +484,94 @@ mod tests {
             std::path::Path::new("tool")
         );
         std::fs::set_permissions(root.join("bin"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// No directory is made where a link's parent resolves outside the root.
+    #[test]
+    fn a_link_below_a_symlink_out_of_the_root_makes_nothing_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let image = dir.path().join("image.tar");
+        let mut builder = Builder::new(std::fs::File::create(&image).unwrap());
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(4);
+        builder
+            .append_data(&mut header, "tool", b"tool".as_slice())
+            .unwrap();
+        let mut symlink = Header::new_gnu();
+        symlink.set_entry_type(EntryType::Symlink);
+        symlink.set_size(0);
+        builder.append_link(&mut symlink, "out", &outside).unwrap();
+        let mut link = Header::new_gnu();
+        link.set_entry_type(EntryType::Link);
+        link.set_size(0);
+        builder
+            .append_link(&mut link, "out/sub/alias", "tool")
+            .unwrap();
+        builder.into_inner().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        assert!(unpack(&image, &root).is_err());
+        assert!(!outside.join("sub").exists());
+    }
+
+    /// A link to an entry too large to hold is copied from the archive as it is written.
+    #[test]
+    fn a_link_to_a_large_file_is_copied_from_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        let mut builder = Builder::new(std::fs::File::create(&image).unwrap());
+        let size = usize::try_from(super::MAX_HELD_LINK_DATA).unwrap() + 1;
+        let data: Vec<u8> = (0..size)
+            .map(|at| u8::try_from(at % 251).unwrap())
+            .collect();
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        builder
+            .append_data(&mut header, "big", data.as_slice())
+            .unwrap();
+        let mut link = Header::new_gnu();
+        link.set_entry_type(EntryType::Link);
+        link.set_size(0);
+        builder.append_link(&mut link, "alias", "big").unwrap();
+        builder.into_inner().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        unpack(&image, &root).unwrap();
+        assert!(std::fs::read(root.join("alias")).unwrap() == data);
+    }
+
+    /// A short link to an entry whose long path needs ustar's prefix lands at its own path.
+    #[test]
+    fn a_short_link_to_a_long_path_unpacks_at_its_own_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        let mut builder = Builder::new(std::fs::File::create(&image).unwrap());
+        let long = format!("{}/tool", "d".repeat(120));
+        let mut header = Header::new_ustar();
+        header.set_path(&long).unwrap();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(0o755);
+        header.set_size(4);
+        // As the containerd shim writes it, without a modification time.
+        header.as_old_mut().mtime = [0; 12];
+        header.set_cksum();
+        builder.append(&header, b"tool".as_slice()).unwrap();
+        let mut link = Header::new_gnu();
+        link.set_entry_type(EntryType::Link);
+        link.set_mode(0o644);
+        link.set_size(0);
+        builder.append_link(&mut link, "ztool", &long).unwrap();
+        builder.into_inner().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        unpack(&image, &root).unwrap();
+        assert_eq!(std::fs::read(root.join("ztool")).unwrap(), b"tool");
+        assert!(!root.join("d".repeat(120)).join("ztool").exists());
     }
 }
