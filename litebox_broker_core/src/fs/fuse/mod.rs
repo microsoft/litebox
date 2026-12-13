@@ -564,8 +564,18 @@ where
     }
 
     /// [`Self::setattr`] on the open object, through its open file handle if it has one.
-    fn setattr_handle(&self, h: HandleRef<'_>, mut attr: client::SetAttr) -> Result<(), Error> {
+    fn setattr_handle(&self, h: HandleRef<'_>, attr: client::SetAttr) -> Result<(), Error> {
         let (node, fh) = Self::handle_parts(h);
+        self.setattr_fh(node, fh, attr)
+    }
+
+    /// [`Self::setattr`], through the open file handle `fh` if there is one.
+    fn setattr_fh(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        mut attr: client::SetAttr,
+    ) -> Result<(), Error> {
         if let Some(fh) = fh {
             attr.valid |= abi::fattr::FH;
             attr.fh = fh;
@@ -573,21 +583,24 @@ where
         self.setattr(node, attr)
     }
 
+    /// Applies the `SETATTR` that `change` derives from the current attributes, read only if
+    /// `read_current`, serialized with every other metadata change.
     fn change_metadata<E: From<Error>>(
         &self,
         node: &Node<Platform, T>,
         fh: Option<u64>,
-        change: impl FnOnce(&abi::Attr) -> Result<Option<client::SetAttr>, E>,
+        read_current: bool,
+        change: impl FnOnce(Option<&abi::Attr>) -> Result<Option<client::SetAttr>, E>,
     ) -> Result<(), E> {
         let _metadata = self.client.lock_metadata();
-        // As in `status`, only a file's handle goes with `FUSE_GETATTR_FH`.
-        let current = self.getattr(node, fh.filter(|_| node.file_type != abi::S_IFDIR))?;
-        if let Some(mut attr) = change(&current)? {
-            if let Some(fh) = fh {
-                attr.valid |= abi::fattr::FH;
-                attr.fh = fh;
-            }
-            self.setattr(node, attr)?;
+        let current = if read_current {
+            // As in `status`, only a file's handle goes with `FUSE_GETATTR_FH`.
+            Some(self.getattr(node, fh.filter(|_| node.file_type != abi::S_IFDIR))?)
+        } else {
+            None
+        };
+        if let Some(attr) = change(current.as_ref())? {
+            self.setattr_fh(node, fh, attr)?;
         }
         Ok(())
     }
@@ -599,8 +612,10 @@ where
         mode: super::Mode,
         checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
-        self.change_metadata(node, fh, |current| {
-            if checked_user.is_some_and(|user| user != current.uid) {
+        self.change_metadata(node, fh, checked_user.is_some(), |current| {
+            if let (Some(user), Some(current)) = (checked_user, current)
+                && user != current.uid
+            {
                 return Err(ChmodError::Stale);
             }
             Ok(Some(client::SetAttr {
@@ -614,22 +629,27 @@ where
     // TODO: Linux updates the change time even for a chown that changes neither ID. Here such a
     // chown sends no `SETATTR`, so the change time stays as it was: this ABI has no attribute
     // that updates only the change time.
+    // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
+    // only the server's own rules apply.
     fn chown_node(
         &self,
         node: &Node<Platform, T>,
         fh: Option<u64>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: super::Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.change_metadata(node, fh, |current| {
-            let mode = super::Mode::from_u32_bits_truncate(current.mode);
-            let owner = super::UserInfo {
-                user: current.uid,
-                group: current.gid,
-            };
-            if checked.is_some_and(|checked| checked != OwnerAndMode { owner, mode }) {
+        self.change_metadata(node, fh, checked.is_some(), |current| {
+            if let (Some(checked), Some(current)) = (checked, current)
+                && checked
+                    != (OwnerAndMode {
+                        owner: super::UserInfo {
+                            user: current.uid,
+                            group: current.gid,
+                        },
+                        mode: super::Mode::from_u32_bits_truncate(current.mode),
+                    })
+            {
                 return Err(ChownError::Stale);
             }
             let mut attr = client::SetAttr::default();
@@ -640,16 +660,6 @@ where
             if let Some(group) = group {
                 attr.valid |= abi::fattr::GID;
                 attr.gid = group;
-            }
-            if !clear_mode.is_empty() {
-                attr.valid |= abi::fattr::MODE;
-                attr.mode = host_mode(mode - clear_mode);
-            } else if checked.is_none()
-                && attr.valid == 0
-                && mode_to_file_type(current.mode) != Some(super::FileType::Directory)
-                && mode.intersects(super::Mode::SUID | super::Mode::SGID)
-            {
-                return Err(ChownError::NotSupported);
             }
             Ok((attr.valid != 0).then_some(attr))
         })
@@ -1249,11 +1259,10 @@ where
         target: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: super::Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let node = Self::target_node(target);
-        self.chown_node(&node, None, user, group, clear_mode, checked)
+        self.chown_node(&node, None, user, group, checked)
     }
 
     fn subtree(
@@ -1274,11 +1283,10 @@ where
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: super::Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         let (node, fh) = Self::handle_parts(h);
-        self.chown_node(node, fh, user, group, clear_mode, checked)?;
+        self.chown_node(node, fh, user, group, checked)?;
         Ok(true)
     }
 }

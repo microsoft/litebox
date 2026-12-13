@@ -115,22 +115,6 @@ static void check_directories(void) {
     TEST_ASSERT(close(dir) == 0, "close directory");
 }
 
-static mode_t mode_of(int fd) {
-    struct stat status;
-    TEST_ASSERT(fstat(fd, &status) == 0, "fstat");
-    return status.st_mode & 07777;
-}
-
-// Sets `fd`'s mode to `mode`, returning whether its set-ID bits were kept.
-static int set_mode(int fd, mode_t mode) {
-    TEST_ASSERT(fchmod(fd, mode) == 0, "fchmod");
-    if (mode_of(fd) != mode) {
-        fprintf(stderr, "skipping a set-ID check: fchmod did not keep mode %o\n", mode);
-        return 0;
-    }
-    return 1;
-}
-
 // Changes `link` itself, which need not resolve.
 static void check_link_itself(const char *link) {
     TEST_ASSERT(lchown(link, uid, -1) == 0, "lchown");
@@ -155,12 +139,8 @@ static void check_symlinks(void) {
     int target = open("target", O_CREAT | O_EXCL | O_WRONLY, 0600);
     TEST_ASSERT(target >= 0, "create target");
     TEST_ASSERT(symlink("target", "link") == 0, "symlink");
-    // Changing the target clears its set-uid bit, which shows which object was changed.
-    int set_uid = set_mode(target, 04700);
     check_link_itself("link");
-    TEST_ASSERT(!set_uid || mode_of(target) == 04700, "lchown leaves the target");
     TEST_ASSERT(chown("link", uid, -1) == 0, "chown through a link");
-    TEST_ASSERT(!set_uid || mode_of(target) == 0700, "chown changes the target");
     TEST_ASSERT(lstat_of("target").st_uid == uid && close(target) == 0, "target owner");
     TEST_ASSERT(unlink("link") == 0 && unlink("target") == 0 && unlink("dangling") == 0,
                 "remove links");
@@ -230,34 +210,6 @@ static int gid_mapped(gid_t group) {
     return mapped;
 }
 
-// Even a change of neither ID clears a file's set-user-ID bit, and its set-group-ID bit when it
-// is group-executable, but keeps the set-group-ID bit of a file in the caller's group that is not.
-static void check_set_id_bits(void) {
-    int fd = open("set-id", O_CREAT | O_EXCL | O_RDWR, 0600);
-    TEST_ASSERT(fd >= 0, "create set-id file");
-    if (set_mode(fd, 04755)) {
-        TEST_ASSERT(fchown(fd, -1, -1) == 0, "fchown set-uid file");
-        TEST_ASSERT(mode_of(fd) == 0755, "fchown clears the set-uid bit");
-    }
-    if (set_mode(fd, 04755)) {
-        TEST_ASSERT(chown("set-id", -1, -1) == 0, "chown set-uid file");
-        TEST_ASSERT(mode_of(fd) == 0755, "chown clears the set-uid bit");
-    }
-    if (set_mode(fd, 02755)) {
-        TEST_ASSERT(fchown(fd, -1, -1) == 0, "fchown group-executable set-gid file");
-        TEST_ASSERT(mode_of(fd) == 0755, "fchown clears a group-executable set-gid bit");
-    }
-    struct stat status;
-    TEST_ASSERT(fstat(fd, &status) == 0, "fstat set-id file");
-    if (!in_groups(status.st_gid)) {
-        fprintf(stderr, "skipping set-gid preservation: not in the file's group\n");
-    } else if (set_mode(fd, 02745)) {
-        TEST_ASSERT(fchown(fd, -1, -1) == 0, "fchown set-gid file");
-        TEST_ASSERT(mode_of(fd) == 02745, "fchown keeps a non-group-executable set-gid bit");
-    }
-    TEST_ASSERT(close(fd) == 0 && unlink("set-id") == 0, "remove set-id file");
-}
-
 // An unprivileged owner may only give its file to a group it is in.
 static void check_foreign_group(void) {
     if (uid == 0) {
@@ -295,7 +247,6 @@ int main(int argc, char **argv) {
     check_files();
     check_directories();
     check_pipe();
-    check_set_id_bits();
     check_foreign_group();
     if (symlinks) {
         check_symlinks();

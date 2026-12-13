@@ -376,20 +376,28 @@ where
         }
     }
 
+    /// Applies the `Tsetattr` that `change` derives from the current attributes, read only if
+    /// `needed` is nonempty and required to include it, serialized with every other metadata
+    /// change.
     fn change_metadata<E: From<Error>>(
         &self,
         fid: &client::Fid<Platform>,
-        change: impl FnOnce(&fcall::Rgetattr) -> Result<Option<(fcall::SetattrMask, fcall::SetAttr)>, E>,
+        needed: fcall::GetattrMask,
+        change: impl FnOnce(
+            Option<&fcall::Rgetattr>,
+        ) -> Result<Option<(fcall::SetattrMask, fcall::SetAttr)>, E>,
     ) -> Result<(), E> {
-        const OWNER_AND_MODE: fcall::GetattrMask = fcall::GetattrMask::MODE
-            .union(fcall::GetattrMask::UID)
-            .union(fcall::GetattrMask::GID);
         let _metadata = self.client.lock_metadata();
-        let current = self.client.getattr(fid, OWNER_AND_MODE)?;
-        if !current.valid.contains(OWNER_AND_MODE) {
-            return Err(Error::InvalidResponse.into());
-        }
-        if let Some((valid, stat)) = change(&current)? {
+        let current = if needed.is_empty() {
+            None
+        } else {
+            let current = self.client.getattr(fid, needed)?;
+            if !current.valid.contains(needed) {
+                return Err(Error::InvalidResponse.into());
+            }
+            Some(current)
+        };
+        if let Some((valid, stat)) = change(current.as_ref())? {
             self.client.setattr(fid, valid, stat)?;
         }
         Ok(())
@@ -401,8 +409,15 @@ where
         mode: super::Mode,
         checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
-        self.change_metadata(fid, |current| {
-            if checked_user.is_some_and(|user| user != current.stat.uid) {
+        let needed = if checked_user.is_some() {
+            fcall::GetattrMask::UID
+        } else {
+            fcall::GetattrMask::empty()
+        };
+        self.change_metadata(fid, needed, |current| {
+            if let (Some(user), Some(current)) = (checked_user, current)
+                && user != current.stat.uid
+            {
                 return Err(ChmodError::Stale);
             }
             let stat = fcall::SetAttr {
@@ -413,21 +428,31 @@ where
         })
     }
 
+    // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
+    // only the server's own rules apply.
     fn chown_fid(
         &self,
         fid: &client::Fid<Platform>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: super::Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.change_metadata(fid, |current| {
-            let mode = super::Mode::from_u32_bits_truncate(current.stat.mode);
-            let owner = super::UserInfo {
-                user: current.stat.uid,
-                group: current.stat.gid,
-            };
-            if checked.is_some_and(|checked| checked != OwnerAndMode { owner, mode }) {
+        let needed = if checked.is_some() {
+            fcall::GetattrMask::MODE | fcall::GetattrMask::UID | fcall::GetattrMask::GID
+        } else {
+            fcall::GetattrMask::empty()
+        };
+        self.change_metadata(fid, needed, |current| {
+            if let (Some(checked), Some(current)) = (checked, current)
+                && checked
+                    != (OwnerAndMode {
+                        owner: super::UserInfo {
+                            user: current.stat.uid,
+                            group: current.stat.gid,
+                        },
+                        mode: super::Mode::from_u32_bits_truncate(current.stat.mode),
+                    })
+            {
                 return Err(ChownError::Stale);
             }
             // Only the fields actually supplied are marked valid, so the rest are left alone.
@@ -440,16 +465,6 @@ where
             if let Some(group) = group {
                 valid |= fcall::SetattrMask::GID;
                 stat.gid = group;
-            }
-            if !clear_mode.is_empty() {
-                valid |= fcall::SetattrMask::MODE;
-                stat.mode = (mode - clear_mode).bits().into();
-            } else if checked.is_none()
-                && valid.is_empty()
-                && qid_type_to_file_type(current.qid.typ) != super::FileType::Directory
-                && mode.intersects(super::Mode::SUID | super::Mode::SGID)
-            {
-                return Err(ChownError::NotSupported);
             }
             if valid.is_empty() {
                 valid = fcall::SetattrMask::CTIME;
@@ -863,7 +878,7 @@ where
         // The 9P server follows symlinks itself, so on a writable export a guest-created link
         // (e.g., to `/` or `../..`) could make later lookups escape the share onto the host.
         // Supporting this requires the server to confine path resolution to the export.
-        unimplemented!()
+        Err(SymlinkError::NotSupported)
     }
 
     fn mkdir_at(
@@ -993,7 +1008,6 @@ where
         _h: HandleRef<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
-        _clear_mode: super::Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
@@ -1005,10 +1019,9 @@ where
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: super::Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.chown_fid(&Self::target_fid(h).fid, user, group, clear_mode, checked)
+        self.chown_fid(&Self::target_fid(h).fid, user, group, checked)
     }
 }
 
@@ -1476,6 +1489,8 @@ impl From<Error> for ChownError {
                 ENOENT => ChownError::PathError(PathError::NoSuchFileOrDirectory),
                 ENOTDIR => ChownError::PathError(PathError::ComponentNotADirectory),
                 EPERM | EACCES => ChownError::NotTheOwner,
+                EROFS => ChownError::ReadOnlyFileSystem,
+                ENOSYS | EOPNOTSUPP => ChownError::NotSupported,
                 _ => ChownError::Io,
             },
             Error::Io | Error::InvalidResponse | Error::Broker(_) => ChownError::Io,

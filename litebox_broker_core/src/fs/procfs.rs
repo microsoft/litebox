@@ -727,7 +727,6 @@ impl Backend for ProcFs {
         _h: ResolvedTarget<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
-        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
@@ -738,7 +737,6 @@ impl Backend for ProcFs {
         _h: HandleRef<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
-        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)

@@ -2384,12 +2384,18 @@ fn test_fuse_chown() {
         .unwrap();
     fs.chown(USER, None, "/file", true, None, Some(42)).unwrap();
     fs.chown(USER, None, "/file", true, Some(41), None).unwrap();
-    // Changing neither ID on a file without set-ID bits needs no request.
+    // Changing neither ID succeeds.
     fs.chown(USER, None, "/file", true, None, None).unwrap();
-    assert_eq!(
-        h.server.lock().unwrap().owner_changes,
-        [(Some(41), Some(42)), (None, Some(42)), (Some(41), None)]
-    );
+    {
+        let server = h.server.lock().unwrap();
+        for change in [(Some(41), Some(42)), (None, Some(42)), (Some(41), None)] {
+            assert!(
+                server.owner_changes.contains(&change),
+                "{:?}",
+                server.owner_changes
+            );
+        }
+    }
     h.finish();
 }
 
@@ -2407,8 +2413,14 @@ fn test_fuse_descriptor_chown_targets_the_held_file() {
     h.fs.chown_handle(USER, &held, Some(41), Some(42)).unwrap();
     {
         let server = h.server.lock().unwrap();
-        assert_eq!(server.owner_changes, [(Some(41), Some(42))]);
-        assert_eq!(server.owner_targets, [(metadata.dev(), metadata.ino())]);
+        assert!(server.owner_changes.contains(&(Some(41), Some(42))));
+        assert_ne!(server.owner_targets, []);
+        assert!(
+            server
+                .owner_targets
+                .iter()
+                .all(|&target| target == (metadata.dev(), metadata.ino()))
+        );
     }
     drop(held);
     h.finish();

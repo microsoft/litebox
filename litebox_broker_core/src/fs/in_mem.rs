@@ -1005,10 +1005,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         h: super::backend::HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
-        Self::handle_node(h).set_owner(user, group, clear_mode, checked)?;
+        Self::handle_node(h).set_owner(user, group, checked)?;
         Ok(true)
     }
 
@@ -1018,10 +1017,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        Self::target_node(h).set_owner(user, group, clear_mode, checked)
+        Self::target_node(h).set_owner(user, group, checked)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1140,7 +1138,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         &self,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         let mut perms = match self {
@@ -1150,7 +1147,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         if !perms.matches(checked) {
             return Err(ChownError::Stale);
         }
-        perms.mode.remove(clear_mode);
         if let Some(user) = user {
             perms.userinfo.user = user;
         }

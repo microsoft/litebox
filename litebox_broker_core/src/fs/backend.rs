@@ -391,27 +391,14 @@ pub trait Backend: Send + Sync + Any {
     /// [`ChownError::Stale`] if it no longer has the `checked` owner and mode it was
     /// authorized against.
     ///
-    /// `user` and `group` are the new IDs, `None` leaving one unchanged. `clear_mode` holds the
-    /// bits to clear with the change; the resolver decides these only for objects it
-    /// checks ([`PermissionCheck::ByResolver`]), and self-enforcing backends get none and apply
-    /// their own rules.
+    /// `user` and `group` are the new IDs, `None` leaving one unchanged.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError>;
-
-    /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
-    /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
-    /// device and inode numbers. Only for backends that serve host directories; others fail with
-    /// [`OpenError::NotSupported`].
-    fn subtree(&self, dir: &DirHandle, read_only: bool) -> Result<Box<dyn Backend>, OpenError> {
-        let _ = (dir, read_only);
-        Err(OpenError::NotSupported)
-    }
 
     /// Change the owner/group of the open object, even after rename or unlink, returning whether
     /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
@@ -423,9 +410,17 @@ pub trait Backend: Send + Sync + Any {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError>;
+
+    /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
+    /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
+    /// device and inode numbers. Only for backends that serve host directories; others fail with
+    /// [`OpenError::NotSupported`].
+    fn subtree(&self, dir: &DirHandle, read_only: bool) -> Result<Box<dyn Backend>, OpenError> {
+        let _ = (dir, read_only);
+        Err(OpenError::NotSupported)
+    }
 }
 
 /// An object's owner and mode.
@@ -494,12 +489,16 @@ pub enum ResolvedTarget<'a> {
 }
 
 impl ResolvedTarget<'_> {
-    /// How permissions on the target are checked.
+    /// The permissions the resolver checks on the target, or `None` if the backend checks them.
     #[must_use]
-    pub fn permissions(&self) -> &PermissionCheck {
-        match self {
+    pub(super) fn resolver_permissions(&self) -> Option<&PermissionInfo> {
+        let permissions = match self {
             ResolvedTarget::Dir(dir) => &dir.permissions,
             ResolvedTarget::File(file) => &file.permissions,
+        };
+        match permissions {
+            PermissionCheck::ByResolver(permissions) => Some(permissions),
+            PermissionCheck::ByBackend => None,
         }
     }
 }

@@ -42,8 +42,7 @@ use crate::terminal::TerminalEndpoint;
 const MAX_SYMLINKS: usize = 40;
 
 /// How many times an owner or mode change is authorized and attempted before failing with `Io`
-/// when its object's owner or mode keeps changing under it. Each retry means that another change
-/// to the object succeeded.
+/// when its object's owner or mode keeps changing under it.
 const METADATA_CHANGE_ATTEMPTS: usize = 8;
 
 /// Runs `attempt`, an authorized metadata change, until it does not fail `is_stale`, at most
@@ -1539,10 +1538,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !Self::may_change_metadata(context, &target) {
             return Err(ChmodError::NotTheOwner);
         }
-        let checked_user = match target.permissions() {
-            PermissionCheck::ByResolver(permissions) => Some(permissions.owner.user),
-            PermissionCheck::ByBackend => None,
-        };
+        let checked_user = target
+            .resolver_permissions()
+            .map(|permissions| permissions.owner.user);
         self.backend.chmod(target, mode, checked_user)
     }
 
@@ -1576,19 +1574,20 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
-    /// the object's if the resolver checks them, returning the set-ID bits the change clears and
-    /// the owner and mode it was authorized against.
+    /// the object's if the resolver checks them, returning the owner and mode it was authorized
+    /// against.
     // TODO: The acting identity comes from the request; derive it from broker-owned process
     // credentials instead.
+    // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
+    // they are left as they are.
     fn authorize_chown(
         context: &Context,
         permissions: Option<&PermissionInfo>,
-        is_dir: bool,
         user: Option<u32>,
         group: Option<u32>,
-    ) -> Result<(Mode, Option<OwnerAndMode>), ChownError> {
+    ) -> Result<Option<OwnerAndMode>, ChownError> {
         let Some(permissions) = permissions else {
-            return Ok((Mode::empty(), None));
+            return Ok(None);
         };
         if permissions.on_read_only_fs {
             return Err(ChownError::ReadOnlyFileSystem);
@@ -1599,23 +1598,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         {
             return Err(ChownError::NotTheOwner);
         }
-        let mut clear_mode = Mode::empty();
-        if !is_dir {
-            // TODO: this is Linux policy; have the shim send the bits to clear instead.
-            let acting = context.acting_user();
-            let mode = permissions.mode;
-            clear_mode = mode & Mode::SUID;
-            if mode.contains(Mode::SGID)
-                && (mode.contains(Mode::XGRP)
-                    || (acting.user != UserInfo::ROOT.user && acting.group != owner.group))
-            {
-                clear_mode |= Mode::SGID;
-            }
-            if !clear_mode.is_empty() && !Self::owns_or_root(context, owner) {
-                return Err(ChownError::NotTheOwner);
-            }
-        }
-        Ok((clear_mode, Some(OwnerAndMode::from(permissions))))
+        Ok(Some(OwnerAndMode::from(permissions)))
     }
 
     /// Whether the caller may change an object owned by `owner` to `user` and `group`.
@@ -1638,7 +1621,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     fn may_change_metadata(context: &Context, target: &ResolvedTarget<'_>) -> bool {
-        let PermissionCheck::ByResolver(permissions) = target.permissions() else {
+        let Some(permissions) = target.resolver_permissions() else {
             return true;
         };
         Self::owns_or_root(context, permissions.owner)
@@ -1655,7 +1638,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         ) {
             return Ok(());
         }
-        let PermissionCheck::ByResolver(permissions) = target.permissions() else {
+        let Some(permissions) = target.resolver_permissions() else {
             return Ok(());
         };
         if permissions.on_read_only_fs {
@@ -1796,7 +1779,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         group: Option<u32>,
     ) -> Result<(), ChownError> {
         let context = context.into();
-        let is_dir = matches!(entry.handle, Handle::Dir(_));
         retry_stale(chown_stale, ChownError::Io, || {
             let permissions = self.handle_permissions(
                 &context,
@@ -1804,15 +1786,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 ChownError::ReadOnlyFileSystem,
                 ChownError::Io,
             )?;
-            let (clear_mode, checked) =
-                Self::authorize_chown(&context, permissions.as_ref(), is_dir, user, group)?;
-            if self.backend.try_chown_handle(
-                entry.handle.as_ref(),
-                user,
-                group,
-                clear_mode,
-                checked,
-            )? {
+            let checked = Self::authorize_chown(&context, permissions.as_ref(), user, group)?;
+            if self
+                .backend
+                .try_chown_handle(entry.handle.as_ref(), user, group, checked)?
+            {
                 return Ok(());
             }
             // The remembered name is already link-expanded, so a path-only handle on a symbolic
@@ -1831,14 +1809,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let permissions = match target.permissions() {
-            PermissionCheck::ByResolver(permissions) => Some(permissions),
-            PermissionCheck::ByBackend => None,
-        };
-        let is_dir = matches!(target, ResolvedTarget::Dir(_));
-        let (clear_mode, checked) =
-            Self::authorize_chown(context, permissions, is_dir, user, group)?;
-        self.backend.chown(target, user, group, clear_mode, checked)
+        let checked = Self::authorize_chown(context, target.resolver_permissions(), user, group)?;
+        self.backend.chown(target, user, group, checked)
     }
 
     /// Unlink a file.

@@ -1647,7 +1647,6 @@ impl Backend for LocalFs {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         guard_path_operations!(self, Err(ChownError::Io));
@@ -1674,7 +1673,6 @@ impl Backend for LocalFs {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _clear_mode: Mode,
         _checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         match h {

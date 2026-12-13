@@ -1831,11 +1831,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         self.with_metadata_handle(h, ChownError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chown_handle(handle, user, group, clear_mode, checked)
+            backend.try_chown_handle(handle, user, group, checked)
         })
     }
 
@@ -1844,11 +1843,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
         self.with_metadata_target(h, ChownError::ReadOnlyFileSystem, |backend, target| {
-            backend.chown(target, user, group, clear_mode, checked)
+            backend.chown(target, user, group, checked)
         })
     }
 }

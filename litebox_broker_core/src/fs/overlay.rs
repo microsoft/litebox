@@ -597,7 +597,8 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 SymlinkError::AlreadyExists => OpenError::AlreadyExists,
                 SymlinkError::ReadOnlyFileSystem => OpenError::ReadOnlyFileSystem,
                 SymlinkError::NoWritePerms => OpenError::NoWritePerms,
-                _ => OpenError::Io,
+                SymlinkError::NotSupported => OpenError::NotSupported,
+                SymlinkError::Io => OpenError::Io,
             })?;
         // Open an O_PATH handle so existing symlink handles migrate to the upper node.
         let opened = (|| {
@@ -665,6 +666,8 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
     }
 
     /// Materialise the authorized target and retain the namespace lock through its mutation.
+    // TODO: only the in-memory upper honors the lower owner and mode on copy-up. FUSE or 9P uppers
+    // create the copy as their server's user, so they would need the owner restored first.
     fn with_upper<R>(
         &self,
         h: ResolvedTarget<'_>,
@@ -2235,14 +2238,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<bool, ChownError> {
         let in_upper = |layer: Option<usize>, backend: &dyn Backend, handle: HandleRef<'_>| {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chown_handle(handle, user, group, clear_mode, checked)
+            backend.try_chown_handle(handle, user, group, checked)
         };
         match h {
             HandleRef::File(handle) => self
@@ -2262,16 +2264,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        clear_mode: Mode,
         checked: Option<OwnerAndMode>,
     ) -> Result<(), ChownError> {
-        self.with_upper(h, |target| {
-            self.upper.chown(target, user, group, clear_mode, checked)
-        })
-        .map_err(|error| match error {
-            OpenError::PathError(error) => ChownError::PathError(error),
-            OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
-            _ => ChownError::Io,
-        })?
+        self.with_upper(h, |target| self.upper.chown(target, user, group, checked))
+            .map_err(|error| match error {
+                OpenError::PathError(error) => ChownError::PathError(error),
+                OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
+                OpenError::NotSupported => ChownError::NotSupported,
+                _ => ChownError::Io,
+            })?
     }
 }

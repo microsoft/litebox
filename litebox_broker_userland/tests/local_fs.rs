@@ -1561,7 +1561,6 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
                 ResolvedTarget::File(resolved_file(&first, "f")),
                 None,
                 None,
-                Mode::empty(),
                 None
             )
             .is_err()
@@ -1619,7 +1618,6 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
             ResolvedTarget::File(resolved_file(&first, "f")),
             Some(uid),
             Some(gid),
-            Mode::empty(),
             None,
         )
         .unwrap();
@@ -1628,7 +1626,6 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
             ResolvedTarget::File(resolved_file(&first, "f")),
             Some(uid.wrapping_add(1)),
             None,
-            Mode::empty(),
             None,
         ),
         Err(ChownError::NotTheOwner)

@@ -698,13 +698,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
         let owner = chown_id(owner);
         let group = chown_id(group);
-        // An empty `pathname` reaches here only with `AT_EMPTY_PATH`.
-        let path = match FsPath::new(dirfd, pathname)? {
-            FsPath::Fd(fd) => return self.chown_target(file_target(fd)?, owner, group, true),
-            FsPath::Cwd => return self.chown_target(FileTarget::Cwd, owner, group, true),
-            FsPath::Absolute { path } => LookupPath { dir: None, path },
-            FsPath::FdRelative { fd, path } => Self::lookup_relative(fd, path),
-        };
+        if pathname.is_empty() {
+            let target = if dirfd == litebox_common_linux::AT_FDCWD {
+                FileTarget::Cwd
+            } else {
+                file_target(dirfd)?
+            };
+            return self.chown_target(target, owner, group, true);
+        }
+        let path = self.lookup_path_at(dirfd, pathname)?;
         let context = self.fs_context();
         let follow_symlinks = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         self.global
