@@ -24,9 +24,14 @@ use litebox_broker_userland::stdio::UserlandStdioProvider;
 use super::{SETUP_TIMEOUT, configured_socket_policy};
 
 pub(super) fn run(
-    args: super::CliArgs,
+    mut args: super::CliArgs,
     stdio: Arc<UserlandStdioProvider>,
 ) -> Result<(), Box<dyn Error>> {
+    let proxy = super::egress_proxy::ManagedEgressProxy::start(&mut args)?;
+    let proxy_url = proxy
+        .as_ref()
+        .map(super::egress_proxy::ManagedEgressProxy::url);
+
     let policy = PolicyEngine::with_host_guaranteed_rights(ObjectRights::all())
         .with_socket_policy(configured_socket_policy(
             &args.allow_tcp_destination,
@@ -52,22 +57,30 @@ pub(super) fn run(
         let control_pipe = unique_control_pipe_name();
         let control_listener = WindowsNamedPipeListener::bind(&control_pipe)?;
         crate::with_in_process_root(&core, pid_namespace, fs, None, |root| {
-            run_runner_in_process(&args, &control_pipe, root, control_listener)
+            run_runner_in_process(
+                &args,
+                &control_pipe,
+                proxy_url.as_deref(),
+                root,
+                control_listener,
+            )
         })
     } else {
-        crate::run_runner_instance(&args, None, &core, pid_namespace, fs, None)
+        crate::run_runner_instance(&args, proxy_url.as_deref(), &core, pid_namespace, fs, None)
     }
 }
 
 fn run_runner_in_process(
     args: &super::CliArgs,
     control_pipe: &std::ffi::OsStr,
+    proxy_url: Option<&str>,
     root: &Arc<BrokerProcess>,
     control_listener: WindowsNamedPipeListener,
 ) -> Result<(), Box<dyn Error>> {
     let runner_args = litebox_runner_windows_userland::CliArgs::try_parse_from(
-        std::iter::once(OsString::from("litebox-runner-windows-userland"))
-            .chain(crate::runner_command_arguments(args, control_pipe, None)),
+        std::iter::once(OsString::from("litebox-runner-windows-userland")).chain(
+            crate::runner_command_arguments(args, control_pipe, proxy_url),
+        ),
     )?;
     let runner = std::thread::Builder::new()
         .name("litebox-runner".to_owned())

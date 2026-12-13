@@ -42,10 +42,23 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_control_channel: Option<std::ffi::OsString>,
+    /// Broker-supplied proxy URL for managed HTTP and HTTPS egress.
+    #[arg(
+        long = "broker-proxy-url",
+        value_name = "URL",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_proxy_url: Option<String>,
 }
 
 /// Run Windows PE programs with LiteBox on unmodified Windows.
 pub fn run(cli_args: CliArgs) -> Result<i32> {
+    if cli_args.broker_proxy_url.is_some() {
+        anyhow::bail!("managed broker proxy is not supported by this runner");
+    }
+
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_timer(tracing_subscriber::fmt::time::uptime())

@@ -202,6 +202,15 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_control_channel: Option<std::ffi::OsString>,
+    /// Broker-supplied proxy URL for managed HTTP and HTTPS egress.
+    #[arg(
+        long = "broker-proxy-url",
+        value_name = "URL",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_proxy_url: Option<String>,
 }
 
 /// Run Linux programs with LiteBox on unmodified Windows
@@ -324,23 +333,20 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
                 .iter()
                 .map(|x| std::ffi::CString::new(x.bytes().collect::<Vec<u8>>()).unwrap())
                 .collect();
-            let envp: Vec<_> = cli_args
-                .environment_variables
+            let mut environment = cli_args.environment_variables;
+            if cli_args.forward_environment_variables {
+                environment.extend(std::env::vars().map(|(key, value)| format!("{key}={value}")));
+            }
+            if let Some(proxy_url) = &cli_args.broker_proxy_url {
+                litebox_common_linux::broker_proxy::apply_broker_proxy_environment(
+                    &mut environment,
+                    proxy_url,
+                );
+            }
+            let envp = environment
                 .iter()
                 .map(|x| std::ffi::CString::new(x.bytes().collect::<Vec<u8>>()).unwrap())
                 .collect();
-            let envp = if cli_args.forward_environment_variables {
-                envp.into_iter()
-                    .chain(std::env::vars().map(|(k, v)| {
-                        std::ffi::CString::new(
-                            k.bytes().chain(*b"=").chain(v.bytes()).collect::<Vec<u8>>(),
-                        )
-                        .unwrap()
-                    }))
-                    .collect()
-            } else {
-                envp
-            };
             (
                 litebox_common_linux::TaskParams {
                     pid: process_id,

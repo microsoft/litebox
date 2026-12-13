@@ -20,6 +20,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::signal::SigSet;
 
+pub mod broker_proxy;
 pub mod errno;
 #[cfg(target_arch = "aarch64")]
 pub mod hwcap;
