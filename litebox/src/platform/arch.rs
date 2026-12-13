@@ -69,7 +69,7 @@ pub enum ArchSpecificRegister {
 #[cfg(target_arch = "riscv64")]
 #[non_exhaustive]
 pub enum ArchSpecificRegister {
-    /// Global pointer (x3), not the runner's per-thread anchor.
+    /// Global pointer (x3), not LiteBox's per-thread block.
     Gp,
     /// Thread pointer (x4).
     Tp,

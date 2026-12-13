@@ -27,9 +27,11 @@
 //! `_with_options` variants) rewrites code for the host and exists only on
 //! x86-64 and AArch64 hosts. On any host the rewriter can rewrite RV64GC Linux
 //! guests ahead of time, in static ET_EXEC files with ELF mapping symbols. It
-//! redirects ECALL and virtualizes gp using
-//! [`litebox_trampoline::riscv64::GateTls`]. The RV64 Linux userland platform
-//! and runner run such guests.
+//! redirects ECALL through gates that use
+//! [`litebox_trampoline::riscv64::GateTls`]. LiteBox reserves gp, so such
+//! guests must be linked without gp relaxation; see
+//! [`litebox_trampoline::riscv64`] for the contract.
+//! The RV64 Linux userland platform and runner run such guests.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 extern crate alloc;
@@ -372,10 +374,11 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 ///
 /// This layout allows loaders to read just the last 32 bytes to get the metadata.
 ///
-/// When there is nothing to patch in the identified code ranges, the rewriter appends only a 32-byte
+/// When the identified code ranges need no trampoline, the rewriter appends only a 32-byte
 /// header carrying a `trampoline_size = 0` *sentinel* (no trampoline body), so a
-/// loader can distinguish "processed, nothing to patch" from "never processed";
-/// no instructions are rewritten in that case.
+/// loader can distinguish "processed, no trampoline" from "never processed";
+/// no instructions are rewritten in that case, except that on RV64 gp writes
+/// may have become NOPs.
 ///
 /// For patch-site discovery, AArch64 also rewrites guest thread-pointer accesses
 /// (`MSR TPIDR_EL0` writes and `MRS TPIDR_EL0` reads) and, when requested,
@@ -491,7 +494,7 @@ fn hook_syscalls_in_elf_inner(
             }
             let code = riscv64::code(&file)?;
             let base = find_addr_for_trampoline_code(&file, options.target_host())?.addr();
-            return riscv64::rewrite_elf(input_binary, buf, &code, base);
+            return riscv64::rewrite_elf(buf, &code, base);
         }
 
         let arch = match file {
@@ -1093,7 +1096,7 @@ fn patch_dense_windows_syscall_stubs_in_sections(
     Ok(patched_any)
 }
 
-/// A processed ELF without patch sites retains its original bytes.
+/// Appends a footer without a trampoline, marking `input_binary` as processed.
 fn elf_with_empty_footer(input_binary: &[u8]) -> Vec<u8> {
     let mut out = input_binary.to_vec();
     let header = TrampolineHeader64 {
@@ -1304,8 +1307,8 @@ fn is_already_hooked(input_binary: &[u8]) -> bool {
     );
 
     if trampoline_size == 0 {
-        // Size=0 sentinel: the rewriter found no patch sites for the selected
-        // options. It is already hooked (nothing to do).
+        // Size=0 sentinel: a previous rewrite emitted no trampoline, so the
+        // binary is already hooked (nothing to do).
         return true;
     }
 
