@@ -16,7 +16,6 @@ _start:
     jalr ra, t1
     li t1, 0x5678
     bne a0, t1, fail
-    # The guest's writes to gp were removed.
     la t1, block
     bne gp, t1, fail
     la t1, output
