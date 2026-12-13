@@ -85,9 +85,13 @@ impl GuestBindTable {
 
     /// Whether the bind `id`, which must not have been removed, may listen.
     pub(super) fn admits_listen(&self, id: BindId) -> bool {
-        let bind = self.get(id);
-        let address = SocketAddrV4::new(bind.ip, id.port);
-        self.admits(id.transport, address, bind.reuse_address, Some(id))
+        let reuse_address = self.get(id).reuse_address;
+        self.admits(id.transport, self.address(id), reuse_address, Some(id))
+    }
+
+    /// Returns the address of the bind `id`, which must not have been removed.
+    pub(super) fn address(&self, id: BindId) -> SocketAddrV4 {
+        SocketAddrV4::new(self.get(id).ip, id.port)
     }
 
     /// Records a bind at `address`, whose port is nonzero, that does not listen, without checking
@@ -162,7 +166,7 @@ impl GuestBindTable {
 }
 
 /// Whether binds at the same port at `a` and `b` overlap.
-fn overlap(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+pub(super) fn overlap(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     a == b || a.is_unspecified() || b.is_unspecified()
 }
 

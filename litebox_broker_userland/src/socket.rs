@@ -190,9 +190,13 @@ impl UserlandSocketProvider {
     /// - A port that a connection holds after both sides closed it (`TIME_WAIT`) may be bound
     ///   again at once.
     ///
-    /// Host programs follow the host's own rules: on Windows, one that sets `SO_REUSEADDR` can
-    /// share any guest socket's port, even a listener's, and so can another broker's guest
-    /// sockets.
+    /// A guest socket also binds and listens by Linux's rules against other programs' sockets
+    /// already there, including another broker's guest sockets. On Windows, only their IPv4
+    /// sockets count, other than TCP sockets that are bound but neither listen nor connect, which
+    /// go unseen; they count as not sharing their addresses, since Windows does not say whether
+    /// they do. Programs that bind later follow the host's own rules: on Windows, one that sets
+    /// `SO_REUSEADDR` can share any guest socket's port, even a listener's, and so can one that
+    /// binds at an exact address where a guest socket is bound at the wildcard address.
     ///
     /// In this mode, `publishing` may set only `tcp_sources` and `udp_sources`: the networks whose
     /// host clients the guest's TCP listeners admit, and whose host datagrams the guest's UDP

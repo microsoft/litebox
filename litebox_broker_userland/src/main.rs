@@ -167,12 +167,15 @@ struct CliArgs {
     /// listener's SO_REUSEADDR when it is accepted, not when the client connects; once a socket
     /// stops sharing its port, later binds cannot share it, though Linux may still allow them; and
     /// a port that a connection holds after both sides closed it (TIME_WAIT) may be bound again at
-    /// once. Host programs share ports with guest sockets by the host's own rules; on Windows, any
-    /// that sets SO_REUSEADDR can share a guest socket's port, and so can another broker's guest
-    /// sockets. When a wildcard listener closes, its port stays bound on every address until the
-    /// sockets it accepted in memory close. --allow-tcp-source admits clients of guest listeners by
-    /// their own addresses, and --allow-udp-source admits senders to guest UDP sockets the same
-    /// way. Host mode rejects --publish and --publish-listener-ip.
+    /// once. A guest socket also cannot bind or listen where Linux's rules would refuse it because
+    /// of another program's socket already there. On Windows, only IPv4 sockets count, other than
+    /// TCP sockets that neither listen nor connect, and they count as not sharing their ports.
+    /// Programs that bind later follow the host's own rules; on Windows, any that sets
+    /// SO_REUSEADDR, or binds an exact address where a guest socket is bound at 0.0.0.0, can share
+    /// a guest socket's port. When a wildcard listener closes, its port stays bound on every
+    /// address until the sockets it accepted in memory close. --allow-tcp-source admits clients of
+    /// guest listeners by their own addresses, and --allow-udp-source admits senders to guest UDP
+    /// sockets the same way. Host mode rejects --publish and --publish-listener-ip.
     ///
     /// In host mode, a guest connection to one of this broker's guest listeners at one of the
     /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that

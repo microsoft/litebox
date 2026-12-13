@@ -184,7 +184,9 @@ pub(crate) trait HostSocket: Sized + Send {
     /// a listen conflicts with another socket's overlapping bind unless both sockets share their
     /// addresses and the other one does not listen. Guest sockets are the sockets bound here or
     /// [prepared to connect](Self::prepare_guest_connect), and the connections their listeners
-    /// accept. Against other sockets, the host's own rules apply.
+    /// accept. Against other programs' sockets, the host's own rules apply, though a guest
+    /// socket's bind or listen also conflicts by Linux's rules with one already there that the host
+    /// lists, which counts as not sharing its address if the host does not say whether it does.
     ///
     /// The bind fails with [`HostErrno::ADDRINUSE`] if it conflicts with another socket's bind. It
     /// fails with [`HostErrno::ADDRNOTAVAIL`] at an exact address that is not the host's own

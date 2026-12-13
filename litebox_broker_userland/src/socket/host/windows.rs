@@ -7,8 +7,10 @@
 //! up the difference says how.
 
 use std::cell::Cell;
+use std::ffi::c_void;
 use std::fmt;
 use std::io::{Error, ErrorKind, Result as IoResult};
+use std::mem::offset_of;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4};
 use std::os::windows::io::AsRawSocket;
 use std::process::{Child, Command};
@@ -21,7 +23,14 @@ use litebox_broker_protocol::socket::MAX_UDP_DATAGRAM_SIZE;
 use mio::net::{TcpListener, TcpStream, UdpSocket};
 use mio::{Poll, Registry, Token, Waker};
 use socket2::{Domain, Protocol, SockAddr, SockRef, Type};
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, HANDLE, HANDLE_FLAG_INHERIT, NO_ERROR, SetHandleInformation,
+};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP_STATE_DELETE_TCB, MIB_TCP_STATE_TIME_WAIT,
+    MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+};
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, CMSGHDR, FIONREAD, IN_ADDR, IN_ADDR_0, IN_PKTINFO, IP_PKTINFO, IPPROTO_IP,
     LPFN_WSARECVMSG, MSG_BCAST, MSG_MCAST, MSG_PEEK, POLLERR, POLLRDNORM, POLLWRNORM,
@@ -37,7 +46,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 use windows_sys::core::GUID;
 
-use super::guest_bind_table::{BindId, GuestBindTable, Transport};
+use super::guest_bind_table::{BindId, GuestBindTable, Transport, overlap};
 use super::{
     Host, HostErrno, HostEventBuffer, HostPoller, HostSocket, HostWaiter, Interest, LISTEN_BACKLOG,
     ReceiveMode, SocketEvents, WAKE_TOKEN,
@@ -474,7 +483,9 @@ impl HostSocket for Socket {
     /// watch. mio reports a connection to accept on a watched stream as readable, as it does on a
     /// listener, and [`Self::accept`] accepts on either.
     ///
-    /// A guest socket listens only where [`GuestBindTable`] allows.
+    /// A guest socket starts to listen only where [`GuestBindTable`] allows, and where no other
+    /// program holds its port ([`another_program_holds`]), not even one that bound the port after
+    /// the guest socket. Listening again only sets the backlog, as on Linux.
     fn listen(&self, backlog: u32) -> Result<(), Errno> {
         let listen = || {
             Ok(self
@@ -488,7 +499,7 @@ impl HostSocket for Socket {
         if binds.get(id).listening {
             return listen();
         }
-        if !binds.admits_listen(id) {
+        if !binds.admits_listen(id) || another_program_holds(Transport::Tcp, binds.address(id))? {
             return Err(Errno::ADDRINUSE);
         }
         listen()?;
@@ -559,11 +570,14 @@ impl HostSocket for Socket {
 
     /// Winsock alone would not hold guest sockets to Linux's rules: a socket with `SO_REUSEADDR`
     /// may bind a port that another one listens at, and a bind at an exact address may share the
-    /// port of one at the wildcard address. So [`GuestBindTable`] checks each guest socket's bind
-    /// and listen first. The socket then binds with Winsock's `SO_REUSEADDR`, whether or not it
-    /// shares its address, so that Winsock allows whatever the rules allow among guest sockets,
-    /// even after they change `SO_REUSEADDR`. Host programs can then share the port only if they
-    /// set `SO_REUSEADDR` too.
+    /// port of one at the wildcard address. So before a guest socket binds or listens,
+    /// [`GuestBindTable`] checks it against the other guest sockets, and [`another_program_holds`]
+    /// against other programs' sockets. The socket then binds with Winsock's `SO_REUSEADDR`,
+    /// whether or not it shares its address, so that Winsock allows whatever the rules allow among
+    /// guest sockets, even after they change `SO_REUSEADDR`. Other programs that bind later follow
+    /// Winsock's rules alone: one that sets `SO_REUSEADDR` can share a guest socket's port, and so
+    /// can one that binds at an exact address where a guest socket is bound at the wildcard
+    /// address.
     ///
     /// As on Linux, which checks the address first, a bind at an address that the host does not
     /// own fails with [`HostErrno::ADDRNOTAVAIL`] even where the rules refuse it too. Winsock
@@ -573,8 +587,14 @@ impl HostSocket for Socket {
     fn bind_as_guest(&self, address: SocketAddrV4, reuse_address: bool) -> Result<(), Errno> {
         self.reuse_address.set(reuse_address);
         let transport = self.transport();
+        let admits = |binds: &GuestBindTable, address| {
+            Ok::<_, Errno>(
+                binds.admits(transport, address, reuse_address, None)
+                    && !another_program_holds(transport, address)?,
+            )
+        };
         let mut binds = guest_bind_table();
-        if address.port() != 0 && !binds.admits(transport, address, reuse_address, None) {
+        if address.port() != 0 && !admits(&binds, address)? {
             drop(binds);
             let ip = *address.ip();
             if !ip.is_unspecified() && !Self::owns_address(ip)? {
@@ -588,7 +608,7 @@ impl HostSocket for Socket {
             result => result?,
         }
         let bound = self.local_address()?;
-        if address.port() == 0 && !binds.admits(transport, bound, reuse_address, None) {
+        if address.port() == 0 && !admits(&binds, bound)? {
             return Err(Errno::ADDRINUSE);
         }
         let id = binds.insert(transport, bound, reuse_address);
@@ -1119,6 +1139,120 @@ fn use_exclusively(socket: SOCKET) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Whether another program holds an IPv4 socket of `transport` at `address`'s port, at an address
+/// that overlaps `address`'s: an equal one, or the wildcard address if either is. By Linux's rules,
+/// a guest socket's bind or listen at `address` conflicts with that socket, which counts as not
+/// sharing its address, since the host does not say whether it does. As among guest sockets, a TCP
+/// connection that lingers after it ended (`TIME_WAIT`) does not hold its port.
+///
+/// The broker's own sockets are left out: they are guest sockets, which [`GuestBindTable`] covers,
+/// and short-lived probes. So are other programs' IPv6 sockets, even dual-stack ones that also take
+/// IPv4 traffic, their TCP sockets that are bound but neither listen nor connect, which the host's
+/// tables do not list, and sockets that other programs bind or close while the check runs.
+fn another_program_holds(transport: Transport, address: SocketAddrV4) -> Result<bool, Errno> {
+    let broker = std::process::id();
+    // A table gives each address in network byte order, and each port in network byte order in
+    // the low 16 bits.
+    let holds = |ip: u32, port: u32, pid: u32| {
+        let [port_high, port_low, ..] = port.to_le_bytes();
+        pid != broker
+            && u16::from_be_bytes([port_high, port_low]) == address.port()
+            && overlap(Ipv4Addr::from(ip.to_ne_bytes()), *address.ip())
+    };
+    match transport {
+        Transport::Tcp => {
+            let get = |table, size| {
+                // SAFETY: `table` is null or points to `*size` writable bytes, and `size` points to
+                // a live `u32`.
+                unsafe {
+                    GetExtendedTcpTable(table, size, 0, AF_INET.into(), TCP_TABLE_OWNER_PID_ALL, 0)
+                }
+            };
+            let holds_row = |row: &MIB_TCPROW_OWNER_PID| {
+                let ended = matches!(
+                    i32::try_from(row.dwState),
+                    Ok(MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB)
+                );
+                !ended && holds(row.dwLocalAddr, row.dwLocalPort, row.dwOwningPid)
+            };
+            // SAFETY: `get` copies a `MIB_TCPTABLE_OWNER_PID`, whose rows, which hold only `u32`s,
+            // start at its `table` field.
+            unsafe { any_table_row(offset_of!(MIB_TCPTABLE_OWNER_PID, table), get, holds_row) }
+        }
+        Transport::Udp => {
+            let get = |table, size| {
+                // SAFETY: As for the TCP table.
+                unsafe {
+                    GetExtendedUdpTable(table, size, 0, AF_INET.into(), UDP_TABLE_OWNER_PID, 0)
+                }
+            };
+            let holds_row = |row: &MIB_UDPROW_OWNER_PID| {
+                holds(row.dwLocalAddr, row.dwLocalPort, row.dwOwningPid)
+            };
+            // SAFETY: As for the TCP table, with `MIB_UDPTABLE_OWNER_PID`.
+            unsafe { any_table_row(offset_of!(MIB_UDPTABLE_OWNER_PID, table), get, holds_row) }
+        }
+    }
+}
+
+/// Whether any row of one of the host's socket tables `matches`. `get` copies the table, through a
+/// function such as `GetExtendedTcpTable`, into a buffer of the given size or null, as that
+/// function does.
+///
+/// # Safety
+///
+/// The table `get` copies must count its rows in its first `u32`, and hold them from `rows_offset`,
+/// a multiple of 4. `Row` must hold only `u32`s.
+unsafe fn any_table_row<Row>(
+    rows_offset: usize,
+    get: impl Fn(*mut c_void, *mut u32) -> u32,
+    matches: impl FnMut(&Row) -> bool,
+) -> Result<bool, Errno> {
+    const { assert!(align_of::<Row>() == align_of::<u32>()) };
+    let mut buffer = Vec::<u32>::new();
+    loop {
+        let mut size = u32::try_from(size_of_val(buffer.as_slice())).unwrap_or(u32::MAX);
+        let table = if buffer.is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        match get(table, &raw mut size) {
+            NO_ERROR => break,
+            ERROR_INSUFFICIENT_BUFFER => {
+                // Leaves room for the table to grow before the next call, which would otherwise
+                // ask for more again.
+                let size = size as usize;
+                let len = size.saturating_add(size / 4).div_ceil(size_of::<u32>());
+                buffer.clear();
+                buffer.try_reserve_exact(len).map_err(|_| Errno::NOMEM)?;
+                buffer.resize(len, 0);
+            }
+            error => return Err(Errno(i32::try_from(error).unwrap_or(i32::MAX))),
+        }
+    }
+    let Some(&count) = buffer.first() else {
+        return Ok(false);
+    };
+    let count = count as usize;
+    let fits = count
+        .checked_mul(size_of::<Row>())
+        .and_then(|rows| rows.checked_add(rows_offset))
+        .is_some_and(|end| end <= size_of_val(buffer.as_slice()));
+    if !fits {
+        return Err(Errno::INVAL);
+    }
+    // SAFETY: The table holds `count` initialized rows from `rows_offset`, all within `buffer`,
+    // which aligns them as `u32`s, as each row's fields are.
+    let rows = unsafe {
+        std::slice::from_raw_parts(
+            buffer.as_ptr().cast::<u8>().add(rows_offset).cast::<Row>(),
+            count,
+        )
+    };
+    Ok(rows.iter().any(matches))
+}
+
 /// Sets whether a UDP socket reports the ICMP errors its datagrams cause
 /// that `control` covers: [`SIO_UDP_CONNRESET`] covers port unreachable
 /// messages, and [`SIO_UDP_NETRESET`] time exceeded messages.
@@ -1562,8 +1696,8 @@ mod tests {
     use socket2::SockRef;
 
     use super::{
-        Errno, EventBuffer, HostErrno as _, HostEventBuffer as _, HostPoller as _, HostSocket as _,
-        HostWaiter as _, Interest, Poller, ReceiveMode, Socket,
+        Errno, EventBuffer, Host as _, HostErrno as _, HostEventBuffer as _, HostPoller as _,
+        HostSocket as _, HostWaiter as _, Interest, Poller, ReceiveMode, Socket, Windows,
     };
     use crate::fine_timer::DEFAULT_TIMER_PERIOD;
     use crate::socket::direct::RawParts;
@@ -1765,6 +1899,119 @@ mod tests {
         socket.bind(&address.into()).is_ok()
     }
 
+    /// Another program, which holds a TCP listener or a UDP socket at each of its addresses until
+    /// it drops. Each socket sets `SO_REUSEADDR`, so that Winsock alone would let guest sockets
+    /// share its port. The broker leaves its own sockets out of its check of other programs'
+    /// sockets, so the program runs in another process: its test runs again there, and
+    /// [`Self::serve`]s.
+    struct OtherProgram {
+        child: std::process::Child,
+        /// Where its sockets are bound, TCP listeners first.
+        holds: Vec<SocketAddrV4>,
+        /// Kept open so that the program can still report its outcome.
+        _output: std::process::ChildStdout,
+    }
+
+    impl OtherProgram {
+        const SOCKETS_ENV: &str = "LITEBOX_TEST_OTHER_PROGRAM_SOCKETS";
+        /// Precedes the addresses the program holds in its output, which may follow the test
+        /// harness's own output on the same line.
+        const HOLDS: &str = "other program holds:";
+
+        /// Runs the test at the full `path` again as another program, which binds a TCP listener
+        /// at each of `tcp` and a UDP socket at each of `udp`, and returns once it holds them.
+        fn start(path: &str, tcp: &[SocketAddrV4], udp: &[SocketAddrV4]) -> Self {
+            use std::io::BufRead as _;
+            use std::process::{Command, Stdio};
+
+            let sockets = tcp
+                .iter()
+                .map(|address| format!("tcp={address}"))
+                .chain(udp.iter().map(|address| format!("udp={address}")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", path, "--nocapture"])
+                .env(Self::SOCKETS_ENV, sockets)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut child = Windows::spawn(&mut command).unwrap();
+            let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+            let holds = output.by_ref().lines().find_map(|line| {
+                let line = line.unwrap();
+                let (_, holds) = line.split_once(Self::HOLDS)?;
+                let holds = holds
+                    .split_whitespace()
+                    .map(|address| address.parse().unwrap());
+                Some(holds.collect::<Vec<_>>())
+            });
+            let mut program = Self {
+                child,
+                holds: Vec::new(),
+                _output: output.into_inner(),
+            };
+            program.holds =
+                holds.unwrap_or_else(|| panic!("{path} ended before it held its sockets"));
+            program
+        }
+
+        /// Whether the test runs as another program. If so, holds the sockets that
+        /// [`Self::start`] asked for until its input closes.
+        fn serve() -> bool {
+            let Some(sockets) = std::env::var_os(Self::SOCKETS_ENV) else {
+                return false;
+            };
+            let sockets = sockets
+                .to_str()
+                .unwrap()
+                .split_whitespace()
+                .map(|socket| {
+                    let (transport, address) = socket.split_once('=').unwrap();
+                    let address = address.parse::<SocketAddrV4>().unwrap();
+                    let socket_type = match transport {
+                        "tcp" => socket2::Type::STREAM,
+                        "udp" => socket2::Type::DGRAM,
+                        _ => unreachable!(),
+                    };
+                    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket_type, None);
+                    let socket = socket.unwrap();
+                    socket.set_reuse_address(true).unwrap();
+                    socket.bind(&address.into()).unwrap();
+                    if socket_type == socket2::Type::STREAM {
+                        socket.listen(1).unwrap();
+                    }
+                    socket
+                })
+                .collect::<Vec<_>>();
+            let holds = sockets
+                .iter()
+                .map(|socket| {
+                    socket
+                        .local_addr()
+                        .unwrap()
+                        .as_socket_ipv4()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect::<Vec<_>>();
+            println!("\n{} {}", Self::HOLDS, holds.join(" "));
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            drop(sockets);
+            true
+        }
+    }
+
+    impl Drop for OtherProgram {
+        fn drop(&mut self) {
+            drop(self.child.stdin.take());
+            let status = self.child.wait();
+            if !std::thread::panicking() {
+                assert!(status.unwrap().success(), "the other program failed");
+            }
+        }
+    }
+
     /// Accepts a connection, waiting for one.
     fn accept(listener: &Socket) -> Socket {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1895,8 +2142,8 @@ mod tests {
         bind(true).unwrap();
     }
 
-    /// Host programs share a guest socket's port only if they set `SO_REUSEADDR`, whether or not
-    /// the guest socket shares its address.
+    /// Host programs share a guest socket's port at the same address only if they set
+    /// `SO_REUSEADDR`, whether or not the guest socket shares its address.
     #[test]
     fn host_programs_share_a_guest_socket_s_port_only_with_so_reuseaddr() {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port(Ipv4Addr::UNSPECIFIED));
@@ -1904,6 +2151,68 @@ mod tests {
         socket.bind_as_guest(address, false).unwrap();
         assert!(!a_host_program_can_bind(address, false));
         assert!(a_host_program_can_bind(address, true));
+    }
+
+    /// As on Linux, a guest socket cannot bind where another program's listener holds the port at
+    /// an overlapping address, even if both set `SO_REUSEADDR`, though Winsock alone would let it.
+    /// Nor can it bind where another program's UDP socket does, which counts as not sharing its
+    /// address even though it sets `SO_REUSEADDR`, since Windows does not say whether it does. It
+    /// can bind the port at another exact address.
+    #[test]
+    fn a_guest_socket_cannot_bind_over_another_program_s_socket() {
+        if OtherProgram::serve() {
+            return;
+        }
+        let program = OtherProgram::start(
+            "socket::host::windows::tests::a_guest_socket_cannot_bind_over_another_program_s_socket",
+            &[
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
+            ],
+            &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)],
+        );
+        let [exact, wildcard, udp] = program.holds[..] else {
+            unreachable!()
+        };
+        let tcp = |ip, port| {
+            Socket::tcp()
+                .unwrap()
+                .bind_as_guest(SocketAddrV4::new(ip, port), true)
+        };
+        assert_eq!(
+            tcp(Ipv4Addr::UNSPECIFIED, exact.port()),
+            Err(Errno::ADDRINUSE)
+        );
+        assert_eq!(
+            tcp(Ipv4Addr::LOCALHOST, wildcard.port()),
+            Err(Errno::ADDRINUSE)
+        );
+        tcp(Ipv4Addr::new(127, 0, 0, 2), exact.port()).unwrap();
+        let socket = Socket::udp().unwrap();
+        let address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, udp.port());
+        assert_eq!(socket.bind_as_guest(address, true), Err(Errno::ADDRINUSE));
+    }
+
+    /// As on Linux, a guest socket cannot listen where another program's socket holds the port at
+    /// an overlapping address, even one that bound it after the guest socket, as Winsock allows.
+    #[test]
+    fn a_guest_socket_cannot_listen_over_another_program_s_socket() {
+        if OtherProgram::serve() {
+            return;
+        }
+        let socket = Socket::tcp().unwrap();
+        socket
+            .bind_as_guest(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), true)
+            .unwrap();
+        let port = socket.local_address().unwrap().port();
+        let program = OtherProgram::start(
+            "socket::host::windows::tests::a_guest_socket_cannot_listen_over_another_program_s_socket",
+            &[SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)],
+            &[],
+        );
+        assert_eq!(socket.listen(1), Err(Errno::ADDRINUSE));
+        drop(program);
+        socket.listen(1).unwrap();
     }
 
     /// As on Linux, a bind at an address that the host does not own fails with `ADDRNOTAVAIL`,
