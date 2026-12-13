@@ -206,7 +206,7 @@ impl HostSocket for Socket {
         Ok(())
     }
 
-    /// A new socket does not share its address.
+    /// A new socket starts without `SO_REUSEADDR`, so only sharing needs setting.
     fn prepare_guest_connect(&self, reuse_address: bool) -> Result<(), Errno> {
         if reuse_address {
             self.set_reuse_address(true)?;

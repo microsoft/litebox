@@ -484,8 +484,9 @@ impl HostSocket for Socket {
     /// listener, and [`Self::accept`] accepts on either.
     ///
     /// A guest socket starts to listen only where [`GuestBindTable`] allows, and where no other
-    /// program holds its port ([`another_program_holds`]), not even one that bound the port after
-    /// the guest socket. Listening again only sets the backlog, as on Linux.
+    /// program holds its port at an overlapping address ([`another_program_holds`]), not even one
+    /// that bound the port after the guest socket did. A socket that already listens is not
+    /// checked again, as on Linux, where listening again only sets the backlog.
     fn listen(&self, backlog: u32) -> Result<(), Errno> {
         let listen = || {
             Ok(self
@@ -1146,9 +1147,9 @@ fn use_exclusively(socket: SOCKET) -> Result<(), Errno> {
 /// connection that lingers after it ended (`TIME_WAIT`) does not hold its port.
 ///
 /// The broker's own sockets are left out: they are guest sockets, which [`GuestBindTable`] covers,
-/// and short-lived probes. So are other programs' IPv6 sockets, even dual-stack ones that also take
-/// IPv4 traffic, their TCP sockets that are bound but neither listen nor connect, which the host's
-/// tables do not list, and sockets that other programs bind or close while the check runs.
+/// and short-lived probes. So are other programs' IPv6 sockets, even dual-stack ones that take IPv4
+/// traffic too; their TCP sockets that are bound but neither listen nor connect, which the host's
+/// tables do not list; and sockets that they bind or close while the check runs.
 fn another_program_holds(transport: Transport, address: SocketAddrV4) -> Result<bool, Errno> {
     let broker = std::process::id();
     // A table gives each address in network byte order, and each port in network byte order in
@@ -1899,11 +1900,11 @@ mod tests {
         socket.bind(&address.into()).is_ok()
     }
 
-    /// Another program, which holds a TCP listener or a UDP socket at each of its addresses until
-    /// it drops. Each socket sets `SO_REUSEADDR`, so that Winsock alone would let guest sockets
-    /// share its port. The broker leaves its own sockets out of its check of other programs'
-    /// sockets, so the program runs in another process: its test runs again there, and
-    /// [`Self::serve`]s.
+    /// Another program, which holds a TCP listener or a UDP socket at each address it is given
+    /// until it drops. Each socket sets `SO_REUSEADDR`, so that Winsock alone would let guest
+    /// sockets share its port. The broker leaves its own sockets out of its check of other
+    /// programs' sockets, so the program is the test itself, run again in another process, where
+    /// [`Self::serve`] holds the sockets.
     struct OtherProgram {
         child: std::process::Child,
         /// Where its sockets are bound, TCP listeners first.
@@ -2194,7 +2195,8 @@ mod tests {
     }
 
     /// As on Linux, a guest socket cannot listen where another program's socket holds the port at
-    /// an overlapping address, even one that bound it after the guest socket, as Winsock allows.
+    /// an overlapping address, even one that bound it after the guest socket did, which Winsock
+    /// allows.
     #[test]
     fn a_guest_socket_cannot_listen_over_another_program_s_socket() {
         if OtherProgram::serve() {

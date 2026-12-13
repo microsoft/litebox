@@ -191,9 +191,9 @@ impl UserlandSocketProvider {
     ///   again at once.
     ///
     /// A guest socket also binds and listens by Linux's rules against other programs' sockets
-    /// already there, including another broker's guest sockets. On Windows, only their IPv4
-    /// sockets count, other than TCP sockets that are bound but neither listen nor connect, which
-    /// go unseen; they count as not sharing their addresses, since Windows does not say whether
+    /// already there, including another broker's guest sockets. On Windows, the broker sees only
+    /// their IPv4 sockets, and not TCP sockets that are bound but neither listen nor connect; it
+    /// counts those it sees as not sharing their addresses, since Windows does not say whether
     /// they do. Programs that bind later follow the host's own rules: on Windows, one that sets
     /// `SO_REUSEADDR` can share any guest socket's port, even a listener's, and so can one that
     /// binds at an exact address where a guest socket is bound at the wildcard address.
