@@ -175,7 +175,7 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
 /// Restores `ctx` and the guest FP state from `sigctx`, which `rt_sigreturn` read from the
 /// signal frame at `ctx.sp`, returning the restored `a0`. Returns `None` if Linux would refuse
 /// `sigctx`; like Linux, the registers and FP state are then still restored. `gp` belongs to
-/// LiteBox, so it stays 0 as guest contexts report it.
+/// LiteBox, so it stays 0, as guest contexts report it.
 pub(super) fn restore_sigcontext<Platform: ShimPlatform>(
     platform: &Platform,
     ctx: &mut PtRegs,

@@ -29,9 +29,8 @@
 //! guests ahead of time, in static ET_EXEC files with ELF mapping symbols. It
 //! redirects ECALL through gates that use
 //! [`litebox_trampoline::riscv64::GateTls`]. LiteBox reserves gp, so such
-//! guests must be linked without gp relaxation (`--no-relax-gp`); the
-//! rewriter replaces computations into gp, such as `_start`'s
-//! `lla gp, __global_pointer$`, with NOPs and refuses any other use of gp.
+//! guests must be linked without gp relaxation; see
+//! [`litebox_trampoline::riscv64`] for the contract.
 //! The RV64 Linux userland platform and runner run such guests.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -375,11 +374,11 @@ const NT_SYSNO_REWRITE_LOOKBACK: usize = 16;
 ///
 /// This layout allows loaders to read just the last 32 bytes to get the metadata.
 ///
-/// When there is nothing to patch in the identified code ranges, the rewriter appends only a 32-byte
+/// When the identified code ranges need no trampoline, the rewriter appends only a 32-byte
 /// header carrying a `trampoline_size = 0` *sentinel* (no trampoline body), so a
-/// loader can distinguish "processed, nothing to patch" from "never processed";
-/// no instructions are rewritten in that case, except that on RV64 computations
-/// into gp still become NOPs.
+/// loader can distinguish "processed, no trampoline" from "never processed";
+/// no instructions are rewritten in that case, except that on RV64 gp writes
+/// may have become NOPs.
 ///
 /// For patch-site discovery, AArch64 also rewrites guest thread-pointer accesses
 /// (`MSR TPIDR_EL0` writes and `MRS TPIDR_EL0` reads) and, when requested,
@@ -1097,7 +1096,7 @@ fn patch_dense_windows_syscall_stubs_in_sections(
     Ok(patched_any)
 }
 
-/// A processed ELF without patch sites retains its original bytes.
+/// Appends a footer without a trampoline, marking `input_binary` as processed.
 fn elf_with_empty_footer(input_binary: &[u8]) -> Vec<u8> {
     let mut out = input_binary.to_vec();
     let header = TrampolineHeader64 {
@@ -1308,8 +1307,8 @@ fn is_already_hooked(input_binary: &[u8]) -> bool {
     );
 
     if trampoline_size == 0 {
-        // Size=0 sentinel: the rewriter found no patch sites for the selected
-        // options. It is already hooked (nothing to do).
+        // Size=0 sentinel: a previous rewrite emitted no trampoline, so the
+        // binary is already hooked (nothing to do).
         return true;
     }
 

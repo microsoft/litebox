@@ -96,8 +96,8 @@ pub(super) const fn jal_x0_offset(word: u32) -> Option<i32> {
 /// `site`, the `ecall` at `pc`, with a jump to it.
 ///
 /// # Errors
-/// Fails, before changing anything, if the gate would not be 4-byte aligned,
-/// as recovery requires, if a jump is out of range or if an address
+/// Fails without changing anything if the gate would not be 4-byte aligned
+/// (recovery requires it), if a jump is out of range or if an address
 /// overflows.
 pub fn emit(site: &mut [u8; 4], pc: u64, base: u64, gates: &mut Vec<u8>) -> Result<()> {
     let start = checked_add(base, gates.len() as u64, "RV64 gate")?;
@@ -116,9 +116,11 @@ pub fn emit(site: &mut [u8; 4], pc: u64, base: u64, gates: &mut Vec<u8>) -> Resu
     Ok(())
 }
 
-/// Recognizes a gate at `start`, returning the pc its return `jal` jumps to.
-/// `read(addr)` fetches the word at `addr`. Reads stop at the first word that
-/// differs from the gate, so they never extend past one.
+/// Recognizes a gate at `start`, returning the pc its return `jal` jumps to,
+/// or `None` if the words there are not a gate or cannot be read.
+/// `read(addr)` fetches the word at `addr`, or returns `None` if it cannot.
+/// Reading stops at the first word that differs from the gate, so it never
+/// reads more words than a gate has.
 pub(super) fn decode(start: usize, mut read: impl FnMut(usize) -> Option<u32>) -> Option<usize> {
     let mut addr = start;
     for word in BODY {

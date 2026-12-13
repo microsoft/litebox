@@ -170,7 +170,8 @@ pub fn compile(src_path: &str, unique_name: &str, exec_or_lib: bool, nolibc: boo
         "x86_64" => flags.push("-m64"),
         "x86" => flags.push("-m32"),
         "aarch64" => (),
-        // LiteBox reserves gp, which RISC-V guests may not use.
+        // LiteBox reserves gp, so RISC-V guests are linked without gp
+        // relaxation.
         "riscv64" => flags.push("-Wl,--no-relax-gp"),
         arch => unimplemented!("no gcc ABI flag known for {arch}"),
     }

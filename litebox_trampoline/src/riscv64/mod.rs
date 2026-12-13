@@ -5,17 +5,21 @@
 //!
 //! `gp` belongs to the runtime: during guest execution physical `gp` points to
 //! a runtime-owned per-thread block that starts with [`GateTls`], while
-//! physical `tp` belongs to the guest. Guests may use `gp` only to set it up,
-//! so they must be linked without gp relaxation (GNU ld `--no-relax-gp`; LLD
-//! relaxes gp only with `--relax-gp`). The rewriter replaces guest
-//! computations into `gp`, such as those of `_start`'s
-//! `lla gp, __global_pointer$`, with NOPs of the same size, and refuses any
-//! other use of `gp`.
+//! physical `tp` belongs to the guest. Rewritten guests never use `gp`. The
+//! rewriter replaces with a NOP of the same size each instruction that writes
+//! `gp` and is an integer computation, `lui`, `auipc`, `fmv.x.{w,d}` or
+//! `fclass.{s,d}`, such as the `auipc` and `addi` of the startup code's
+//! `lla gp, __global_pointer$`. Hints and integer computations into x0 have
+//! no architectural effect, so they stay native whatever registers they name.
+//! The rewriter refuses any other use of `gp`. Linker gp relaxation turns
+//! global accesses into uses of `gp`, so guests must be linked without it:
+//! GNU ld relaxes gp unless given `--no-relax-gp` or `--no-relax`, and LLD
+//! only with `--relax-gp`.
 //!
-//! It replaces every `ecall` with a `jal x0` to a gate that [`gate::emit`]
-//! appends to the trampoline. A gate borrows `t0`, which it saves in
-//! [`GateTls::spill`] first and reloads last. `SPILL` and `ENTRY` are the
-//! offsets of the [`GateTls`] fields:
+//! The rewriter also replaces every `ecall` with a `jal x0` to a gate that
+//! [`gate::emit`] appends to the trampoline. A gate borrows `t0`, which it
+//! saves in [`GateTls::spill`] first and reloads last. `SPILL` and `ENTRY` are
+//! the offsets of the [`GateTls`] fields:
 //!
 //! ```text
 //! sd   t0, SPILL(gp)

@@ -56,8 +56,8 @@ fn executes_a_rewritten_guest_without_its_gp_writes() {
     let original = fs::read(dir.join("guest.elf")).unwrap();
     let hooked = hook_syscalls_in_elf(&original, None).unwrap();
     assert_eq!(hook_syscalls_in_elf(&hooked, None).unwrap(), hooked);
-    // An absolute symbol inside the first, four-byte instruction, with bit 0
-    // set as a `jalr` target may have, is a jump into the instruction.
+    // An absolute symbol at 0x20000003 makes 0x20000002, inside the first,
+    // four-byte instruction, a possible `jalr` target.
     run(
         dir,
         link,

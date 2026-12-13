@@ -7,16 +7,17 @@
 //!
 //! Guest code is rewritten as described in [`litebox_trampoline::riscv64`]:
 //! `tp` belongs to the guest, and while the guest runs physical `gp` points to
-//! this thread's [`TlsBlock`], whose prefix is the gates' [`GateTls`]. Guests
-//! may not use `gp`, so a guest context reports it as 0, and resuming one
-//! ignores it. Host code needs `tp` for TLS and `gp` for linker-relaxed global
-//! accesses, so every transition swaps both. At every instruction, either
-//! `gp` is the host `gp` (`__global_pointer$`) and `tp` already holds the host
-//! `tp`, or `gp` points to the block, from which the host `tp` is derived
-//! (`gp` less the block's thread-pointer offset). Entering the guest sets `gp`
-//! to the block before installing the guest `tp`, leaving it installs the host
-//! `tp` before restoring the host `gp`, and the `rt_sigreturn` path installs
-//! both atomically. Signal entry relies on this; see [`exception_entry`].
+//! this thread's [`TlsBlock`], whose prefix is the gates' [`GateTls`].
+//! Rewritten guests never use `gp`, so a guest context reports it as 0, and
+//! resuming one ignores it. Host code needs `tp` for TLS and `gp` for
+//! linker-relaxed global accesses, so every transition swaps both. At every
+//! instruction, either `gp` is the host `gp` (`__global_pointer$`) and `tp`
+//! already holds the host `tp`, or `gp` points to the block, from which the
+//! host `tp` is derived (`gp` less the block's thread-pointer offset).
+//! Entering the guest sets `gp` to the block before installing the guest `tp`,
+//! leaving it installs the host `tp` before restoring the host `gp`, and the
+//! `rt_sigreturn` path installs both atomically. Signal entry relies on this;
+//! see [`exception_entry`].
 //!
 //! The block is addressed through local-exec TLS relocations, which are valid
 //! only in the main executable. Every `%tprel_*` sequence and every
@@ -1191,8 +1192,8 @@ impl litebox::platform::ArchSpecificProvider for LinuxUserland {
         &self,
         _reg: &litebox::platform::ArchSpecificRegister,
     ) -> Result<usize, litebox::platform::ArchSpecificError> {
-        // `tp` is an ordinary guest register in `PtRegs`, and guests may not
-        // use `gp`.
+        // `tp` is an ordinary guest register in `PtRegs`, and rewritten guests
+        // never use `gp`.
         Err(litebox::platform::ArchSpecificError::RegisterUnsupported)
     }
 
@@ -1499,10 +1500,10 @@ mod tests {
         }
     }
 
-    /// A context entering `guest` at `entry` with its stack, `gp` 0 as guest
-    /// contexts report it, and a distinctive value in every other register,
-    /// which is also how an interrupt or exception right at `entry` presents
-    /// it.
+    /// A context entering `guest` at offset `entry` with its stack, `gp` 0 (as
+    /// guest contexts report it) and a distinctive value in every other
+    /// register. An interrupt or exception right there presents the same
+    /// context.
     fn initial_context(guest: &Guest, entry: usize) -> PtRegs {
         let words: [usize; 33] = core::array::from_fn(|i| 0x6d05_7000_0000_0000 | i << 4);
         let mut regs = PtRegs::read_from_bytes(words.as_bytes()).unwrap();
@@ -1566,10 +1567,11 @@ mod tests {
         fcsr.trunc()
     }
 
-    /// Syscalls enter the shim with the architectural guest context, with `gp`
-    /// 0, and resume through the gate when the pc is unchanged, and otherwise,
-    /// including after `rewind_syscall`, through `rt_sigreturn`; both ignore
-    /// the context's `gp`.
+    /// Gate syscalls enter the shim with the guest registers as Linux reports
+    /// them at syscall entry (`a0` -ENOSYS, the first argument in `orig_a0`)
+    /// and `gp` 0. If the shim leaves the pc unchanged, the guest resumes
+    /// through the gate; otherwise, including after `rewind_syscall`, it
+    /// resumes through `rt_sigreturn`. Both paths ignore the context's `gp`.
     #[test]
     fn gate_syscalls_resume_through_the_gate_or_sigreturn() {
         const POISON: u64 = 0x6d05_7000_dead_0000;
@@ -1914,7 +1916,7 @@ mod tests {
         const SPILL: usize = 0x6d05_7000_0000_0500;
         // Recovery reads guest memory fallibly, through the fault handler.
         LinuxUserland::new();
-        // The `nop` keeps the gate apart from `next`.
+        // The `nop` at `next` keeps `next` distinct from the gate's start.
         let program = || {
             let mut program = Program::default();
             program.ecall();

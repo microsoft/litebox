@@ -12,12 +12,16 @@
 //! completing the syscall. So a context interrupted before the reload
 //! restarts the `ecall`, and one at or after the reload completes it:
 //!
-//! | Interrupted at          | `t0`      | pc         |
-//! | ----------------------- | --------- | ---------- |
-//! | the spill               | unchanged | `next - 4` |
-//! | the entry load or `jalr`| `spill`   | `next - 4` |
-//! | the reload              | `spill`   | `next`     |
-//! | the return `jal`        | unchanged | `next`     |
+//! | Interrupted at     | `t0`      | pc         |
+//! | ------------------ | --------- | ---------- |
+//! | `sd t0, SPILL(gp)` | unchanged | `next - 4` |
+//! | `ld t0, ENTRY(gp)` | `spill`   | `next - 4` |
+//! | `jalr t0, 0(t0)`   | `spill`   | `next - 4` |
+//! | `ld t0, SPILL(gp)` | `spill`   | `next`     |
+//! | `jal x0, next`     | unchanged | `next`     |
+//!
+//! A fault of a gate's own [`GateTls`](super::GateTls) access is not mapped
+//! this way; [`canonicalize`] reports it instead.
 //!
 //! The `ecall` site is always the four bytes before `next`, so recovery reads
 //! only the gate, which is in the readable trampoline; guest code may be
@@ -69,10 +73,10 @@ fn locate(pc: usize, read: &mut impl FnMut(usize, &mut [u8]) -> bool) -> Option<
     if !pc.is_multiple_of(4) {
         return None;
     }
-    // A gate's spill is the only one of its words that starts a gate, so a
-    // candidate that starts after the containing gate's start fails at its
-    // first word, and reading never passes the end of the containing gate:
-    // the words after it may be unmapped.
+    // Try `pc` as each word of a gate in turn, from the first. Only a gate's
+    // first word is `sd t0, SPILL(gp)`, so a try with too small an index
+    // fails after reading one word of the gate, and no read goes past the
+    // gate's end, after which memory may be unmapped.
     (0..gate::WORDS).find_map(|index| {
         let start = pc.checked_sub(index * 4)?;
         let next = gate::decode(start, |addr| {

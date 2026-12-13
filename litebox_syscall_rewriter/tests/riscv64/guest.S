@@ -13,7 +13,8 @@ _start:
     lla t0, data
     ld t1, 0(t0)
     sd t1, 0(a4)
-    # Floating-point accesses and moves.
+    # Floating-point accesses run natively, and the move into gp becomes a
+    # NOP.
     fld ft0, 0(t0)
     fsd ft0, 8(a4)
     fmv.x.d gp, ft0

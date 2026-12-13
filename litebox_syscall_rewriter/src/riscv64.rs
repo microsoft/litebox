@@ -7,20 +7,21 @@
 //! mapping symbol, which binutils takes as code too. It decodes the integer
 //! register operands of RV64GC exactly, as well as of extensions such as Zba
 //! and Zbb that share its integer opcodes and operand layouts, and replaces
-//! every `ecall` with a jump to a gate (see [`litebox_trampoline::riscv64`]).
+//! every `ecall` with a jump to a gate.
 //!
-//! LiteBox reserves gp, so guests may only set it, as `_start` does with
-//! `lla gp, __global_pointer$`, and must be linked without gp relaxation (GNU
-//! ld `--no-relax-gp`; LLD relaxes gp only with `--relax-gp`). The rewriter
-//! replaces with a NOP of the same size each instruction that writes gp and is
-//! an integer computation, `lui` or `auipc`, or a move or classification from
-//! an FP register; none of these has another effect, as the last two set no FP
-//! exception flags. It does not check the function fields of integer
-//! computations, so a reserved encoding that writes gp, whose behavior the ISA
-//! leaves unspecified, becomes a NOP too. Rather than leave a native syscall
-//! or another use of gp behind, it refuses any other instruction that names
-//! gp, any instruction it does not know, a jump into the middle of an
-//! instruction and a site that cannot reach its gate.
+//! LiteBox reserves gp, so the rewriter replaces some gp writes with NOPs, as
+//! [`litebox_trampoline::riscv64`] describes. None of these writes has another
+//! effect; `fmv.x.{w,d}` and `fclass.{s,d}` set no FP exception flags.
+//! Function fields of integer computations are not checked, so a reserved
+//! encoding that writes gp, whose behavior the ISA leaves unspecified, becomes
+//! a NOP too.
+//!
+//! Rather than leave a native syscall or another use of gp behind, the
+//! rewriter refuses any instruction it does not know, a known jump target
+//! inside an instruction, a site too far from its gate, and any other
+//! instruction that names gp, unless it is a hint or an integer computation
+//! into x0 (see below).
+//!
 //! Neither replacement voids the forward-progress guarantee of a constrained
 //! LR/SC loop: a NOP is allowed in one, and an `ecall` already voided it, as
 //! the ISA excludes `ecall` from such loops and Linux clears the reservation
@@ -29,12 +30,12 @@
 //! Only integer register fields can name gp; `f3` is not gp. Single- and
 //! double-precision floating-point arithmetic, such as fused multiply-add,
 //! sign injection or conversion between FP formats, has no integer operands
-//! and stays native whatever its other fields hold. Hints have no
-//! architectural effect, so they stay native whatever registers they name:
-//! integer computations into x0, such as `ntl.pall` (`add x0, x0, gp`) or a
-//! Zicbop prefetch (`ori x0, rs1, imm`), and their compressed forms;
-//! `c.addi rd, 0` and `c.slli rd, 0`; and fences with `fm` 0 and an empty
-//! predecessor or successor set.
+//! and stays native whatever its other fields hold. Integer computations into
+//! x0 and their compressed forms discard their results, so they stay native;
+//! many are hints, such as `ntl.pall` (`add x0, x0, gp`) or a Zicbop prefetch
+//! (`ori x0, rs1, imm`). The other hints that can name gp are `c.addi rd, 0`,
+//! `c.slli rd, 0` and fences with `fm` 0 and an empty predecessor or
+//! successor set.
 
 use super::{Error, Result, TextSectionInfo, append_trampoline_footer, checked_add_u64};
 use alloc::{collections::BTreeSet, format, vec::Vec};
@@ -468,7 +469,8 @@ pub(super) fn code(file: &object::File<'_>) -> Result<Code> {
             }
         }
     }
-    // Gates follow in address order, so the farthest sites get the nearest.
+    // Ranges are rewritten in address order, so the lowest sites, the farthest
+    // from the trampoline, get its first and nearest gates.
     ranges.sort_unstable_by_key(|range| range.vaddr);
     if ranges.is_empty() {
         return Err(Error::UnsupportedExecutable(
@@ -496,7 +498,7 @@ pub(super) fn rewrite_elf(buf: &mut [u8], code: &Code, base: u64) -> Result<Vec<
         )?;
     }
     if gates.is_empty() {
-        // `buf` may still have NOPs for gp writes.
+        // Even without gates, `buf` may hold gp NOPs.
         return Ok(super::elf_with_empty_footer(buf));
     }
     let mut out = buf.to_vec();

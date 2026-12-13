@@ -4866,8 +4866,8 @@ pub struct PtRegs {
     pub pc: usize,
     pub ra: usize,
     pub sp: usize,
-    /// Reported as 0 and ignored on resume: physical `gp` points to runner
-    /// TLS, and guests may not use `gp`.
+    /// Reported as 0 and ignored on resume: physical `gp` points to LiteBox's
+    /// per-thread block, and rewritten guests never use `gp`.
     pub gp: usize,
     /// Guest TLS pointer.
     pub tp: usize,
