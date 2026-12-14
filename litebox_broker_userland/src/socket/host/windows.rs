@@ -65,32 +65,21 @@ impl Host for Windows {
     type EventBuffer = EventBuffer;
 
     fn spawn(command: &mut Command) -> IoResult<Child> {
-        let _no_accept = SHARED
-            .inheritable
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _no_accept = INHERITABLE.write().unwrap_or_else(PoisonError::into_inner);
         command.spawn()
     }
 }
 
-/// The state that all of the broker's sockets share.
-struct Shared {
-    /// Held shared from an accept until the accepted socket is non-inheritable (`accept` cannot
-    /// create it so), and exclusively to start a runner, which would inherit the socket meanwhile.
-    inheritable: RwLock<()>,
-    /// The binds of guest sockets, which Winsock alone would not hold to Linux's rules. A thread
-    /// that holds it must not drop a [`Socket`], whose drop takes it.
-    guest_bind_table: Mutex<GuestBindTable>,
-}
+/// Held shared from an accept until the accepted socket is non-inheritable (`accept` cannot create
+/// it so), and exclusively to start a runner, which would inherit the socket meanwhile.
+static INHERITABLE: RwLock<()> = RwLock::new(());
 
-static SHARED: Shared = Shared {
-    inheritable: RwLock::new(()),
-    guest_bind_table: Mutex::new(GuestBindTable::new()),
-};
+/// The binds of guest sockets, which Winsock alone would not hold to Linux's rules. A thread that
+/// holds it must not drop a [`Socket`], whose drop takes it.
+static GUEST_BIND_TABLE: Mutex<GuestBindTable> = Mutex::new(GuestBindTable::new());
 
 fn guest_bind_table() -> MutexGuard<'static, GuestBindTable> {
-    SHARED
-        .guest_bind_table
+    GUEST_BIND_TABLE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
@@ -190,7 +179,7 @@ impl fmt::Display for Errno {
 pub(crate) struct Socket {
     source: Source,
     /// The socket's place among the guest sockets. Dropped after `source`, so that a bind leaves
-    /// [`Shared::guest_bind_table`] only once Winsock has released its port.
+    /// [`GUEST_BIND_TABLE`] only once Winsock has released its port.
     guest: GuestState,
     /// Whether the poller watches the socket.
     registered: bool,
@@ -212,25 +201,26 @@ pub(crate) struct Socket {
     /// The address of the socket's bind at an explicit port, which [`HostSocket::disconnect`]
     /// makes again.
     explicit_bind: Cell<Option<SocketAddrV4>>,
-    /// Whether the guest socket's bind is at the port that the host chose as the socket connected,
-    /// which [`HostSocket::release_connect_port`] releases.
-    connect_chose_port: Cell<bool>,
+    /// Whether the guest socket's bind is only its connection's: one that a connect made at a port
+    /// the host chose, or an accepted connection's. [`HostSocket::release_connection_port`]
+    /// releases it as the connection ends.
+    connection_holds_port: Cell<bool>,
 }
 
-/// A socket's place among the guest sockets, which [`Shared::guest_bind_table`] holds to Linux's
+/// A socket's place among the guest sockets, which [`GUEST_BIND_TABLE`] holds to Linux's
 /// rules.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Guest {
     /// Not a guest socket.
     #[default]
     No,
-    /// A guest socket with no bind in [`Shared::guest_bind_table`].
+    /// A guest socket with no bind in [`GUEST_BIND_TABLE`].
     Unbound,
     /// A guest socket with the bind `BindId`.
     Bound(BindId),
 }
 
-/// A socket's [`Guest`] place, whose bind leaves [`Shared::guest_bind_table`] as the socket drops.
+/// A socket's [`Guest`] place, whose bind leaves [`GUEST_BIND_TABLE`] as the socket drops.
 #[derive(Default)]
 struct GuestState(Cell<Guest>);
 
@@ -260,7 +250,7 @@ impl Socket {
             receive_message: Cell::new(None),
             reuse_address: Cell::new(false),
             explicit_bind: Cell::new(None),
-            connect_chose_port: Cell::new(false),
+            connection_holds_port: Cell::new(false),
         }
     }
 
@@ -291,7 +281,7 @@ impl Socket {
             Guest::Unbound if local.port() != 0 => {
                 let id = binds.insert(self.transport(), local, self.reuse_address.get());
                 self.guest.0.set(Guest::Bound(id));
-                self.connect_chose_port.set(true);
+                self.connection_holds_port.set(true);
             }
             // Like Linux, a bound socket keeps the first source address that a connect chose,
             // though Winsock may send from another after a UDP socket connects again.
@@ -516,10 +506,7 @@ impl HostSocket for Socket {
     /// than as the host established the connection. A guest listener's accepted socket is a guest
     /// socket too.
     fn accept(&self) -> Result<(Self, SocketAddrV4), Errno> {
-        let accepting = SHARED
-            .inheritable
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let accepting = INHERITABLE.read().unwrap_or_else(PoisonError::into_inner);
         let (stream, peer) = match &self.source {
             Source::Listener(listener) => listener.accept()?,
             Source::Tcp(stream) => {
@@ -543,14 +530,18 @@ impl HostSocket for Socket {
         let accepted = Self::new(Source::Tcp(stream));
         accepted.reuse_address.set(self.reuse_address.get());
         if self.guest.0.get() != Guest::No {
-            // Like a connect, an accepted socket keeps its port from other guest sockets, if
-            // Winsock reports its local address.
+            // Like a connect, an accepted socket keeps its port from other guest sockets until its
+            // connection ends, if Winsock reports its local address. Linux does not keep it longer,
+            // even for a listener bound at an explicit port.
             let guest = match accepted.local_address() {
-                Ok(local) => Guest::Bound(guest_bind_table().insert(
-                    Transport::Tcp,
-                    local,
-                    accepted.reuse_address.get(),
-                )),
+                Ok(local) => {
+                    accepted.connection_holds_port.set(true);
+                    Guest::Bound(guest_bind_table().insert(
+                        Transport::Tcp,
+                        local,
+                        accepted.reuse_address.get(),
+                    ))
+                }
                 Err(_) => Guest::Unbound,
             };
             accepted.guest.0.set(guest);
@@ -727,7 +718,7 @@ impl HostSocket for Socket {
         self.source = Source::Tcp(TcpStream::from_std(socket.into()));
         self.read_shutdown.set(false);
         self.connecting.set(false);
-        self.connect_chose_port.set(false);
+        self.connection_holds_port.set(false);
         let Some(address) = self.explicit_bind.take() else {
             if let (Guest::Bound(id), Some(binds)) = (guest, &mut binds) {
                 binds.remove(id);
@@ -1054,8 +1045,8 @@ impl HostSocket for Socket {
         ))
     }
 
-    fn release_connect_port(&self) {
-        if self.connect_chose_port.take()
+    fn release_connection_port(&self) {
+        if self.connection_holds_port.take()
             && let Guest::Bound(id) = self.guest.0.get()
         {
             guest_bind_table().remove(id);
@@ -2233,8 +2224,8 @@ mod tests {
         );
     }
 
-    /// An accepted socket takes its listener's `SO_REUSEADDR`, and keeps the port from guest
-    /// sockets that do not share it after the listener closes.
+    /// An accepted socket takes its listener's `SO_REUSEADDR`. As on Linux, it keeps the port from
+    /// guest sockets that do not share it after the listener closes, until its connection ends.
     #[test]
     fn an_accepted_socket_is_a_guest_socket_like_its_listener() {
         let listener = Socket::tcp().unwrap();
@@ -2243,12 +2234,20 @@ mod tests {
             .unwrap();
         let address = listener.local_address().unwrap();
         listener.listen(1).unwrap();
-        let _client = std::net::TcpStream::connect(address).unwrap();
+        let client = std::net::TcpStream::connect(address).unwrap();
         let accepted = accept(&listener);
         assert_eq!(accepted.reuse_address(), Ok(true));
         drop(listener);
-        let other = Socket::tcp().unwrap();
-        assert_eq!(other.bind_as_guest(address, false), Err(Errno::ADDRINUSE));
+        let bind = || Socket::tcp().unwrap().bind_as_guest(address, false);
+        assert_eq!(bind(), Err(Errno::ADDRINUSE));
+
+        SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        wait_until(|| accepted.connection_ended() == Ok(true));
+        accepted.release_connection_port();
+        bind().unwrap();
     }
 
     /// As on Linux, a guest socket keeps the port that the host chose for its connect from guest
@@ -2288,7 +2287,7 @@ mod tests {
         }
         for socket in [&chosen, &named] {
             wait_until(|| socket.connection_ended() == Ok(true));
-            socket.release_connect_port();
+            socket.release_connection_port();
         }
         bind(locals[0]).unwrap();
         assert_eq!(bind(locals[1]), Err(Errno::ADDRINUSE));

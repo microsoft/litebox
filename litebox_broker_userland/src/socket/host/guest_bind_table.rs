@@ -14,7 +14,8 @@
 //! For a bind at port 0, or for a connect, the host chooses a port that conflicts with no bind. A
 //! connect and an accepted connection take their addresses without a check, including a connect
 //! that moves a socket bound at the wildcard address to its exact source address. As on Linux, a
-//! port that the host chose for a connect is released once the connection ends.
+//! connection's port is released once the connection ends, unless its socket was bound there
+//! before it connected.
 //!
 //! The rules leave out connections that linger after they end (`TIME_WAIT`), whose ports Linux
 //! keeps from overlapping binds as if their sockets were still bound there.

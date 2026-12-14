@@ -22,9 +22,9 @@
 //! one socket's `state`, except that accept also holds the new socket's. It
 //! never takes a `state` while holding `topology` or a leaf, and never holds
 //! two leaves at once. On Windows, the host takes two locks of its own under
-//! any of these: an accept takes `inheritable`, and a guest socket's host
-//! socket takes `guest_bind_table` to bind, listen, connect, accept,
-//! disconnect, close, release the port a connect took, or change
+//! any of these: an accept takes `INHERITABLE`, and a guest socket's host
+//! socket takes `GUEST_BIND_TABLE` to bind, listen, connect, accept,
+//! disconnect, close, release a connection's port, or change
 //! `SO_REUSEADDR`. Both are innermost: nothing is taken while holding
 //! either. Every readiness publication goes through the socket's `inbox`,
 //! so the published value always combines the socket's own readiness with

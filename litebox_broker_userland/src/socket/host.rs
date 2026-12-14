@@ -173,7 +173,7 @@ pub(crate) trait HostSocket: Sized + Send {
     /// addressing calls: [`Self::bind_as_guest`], [`Self::prepare_guest_connect`],
     /// [`Self::owns_address`], [`Self::disconnect`], [`Self::set_reuse_address`], and
     /// [`Self::reuse_address`] fail with [`HostErrno::OPNOTSUPP`], [`Self::connection_ended`]
-    /// reports `false`, and [`Self::release_connect_port`] does nothing.
+    /// reports `false`, and [`Self::release_connection_port`] does nothing.
     const SUPPORTS_HOST_ADDRESSING: bool = false;
 
     /// Binds a TCP or UDP socket at `address` for a host-addressed guest socket.
@@ -383,10 +383,10 @@ pub(crate) trait HostSocket: Sized + Send {
     }
 
     /// Tells the host that a TCP socket's connection ended, by closing both ways, by a reset, or
-    /// by another error, while the socket stays open. A port that the host chose for the socket's
-    /// connect is then free for guest sockets to bind, as on Linux. A host that frees the port by
-    /// itself does nothing.
-    fn release_connect_port(&self) {}
+    /// by another error, while the socket stays open. As on Linux, a port that only the connection
+    /// held is then free for guest sockets to bind: one that the host chose for the connect, or an
+    /// accepted connection's. A host that frees the port by itself does nothing.
+    fn release_connection_port(&self) {}
 
     /// Sets whether a TCP socket sends small segments without delay.
     ///

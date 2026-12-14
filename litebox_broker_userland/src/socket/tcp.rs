@@ -2095,12 +2095,12 @@ fn release_ended_host_connection(
 }
 
 /// Records that a TCP socket's connection through the host ended while the socket stays open. As
-/// on Linux, the connection no longer holds its pair of addresses, and a port that the host chose
-/// for the connect is free again.
+/// on Linux, the connection no longer holds its pair of addresses, and a port that only the
+/// connection held is free again.
 fn end_host_connection(tcp: &mut TcpSocketState) {
     tcp.host_connection = None;
     if let Ok(host) = tcp.descriptor.socket() {
-        host.release_connect_port();
+        host.release_connection_port();
     }
 }
 
@@ -3621,6 +3621,7 @@ impl SocketEntry<'_> {
                             }
                             let connection = if matches!(host.connection_ended(), Ok(true)) {
                                 pairs.end_accepted_host_pair(local_address, peer);
+                                host.release_connection_port();
                                 None
                             } else if let Err(error) = pairs.try_reserve_host_pair() {
                                 drop(topology);
