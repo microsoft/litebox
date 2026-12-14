@@ -209,8 +209,8 @@ pub(super) struct TcpSocketState {
 /// connected, until the last guest socket that uses the port closes. A connector's port is also
 /// kept until the connector's peer closes. The host instead keeps a connection's port until TCP
 /// finishes closing the connection, so the reservation can release the port sooner or later than
-/// the host would. As with a host connection's port, another host socket can take a reserved port
-/// only by sharing it, with `SO_REUSEADDR`.
+/// the host would. On Linux, as with a host connection's port, another host socket can take a
+/// reserved port only by sharing it, with `SO_REUSEADDR`.
 ///
 /// The reservation takes a connector's host socket when it connects in memory, and a listener's
 /// when it stops listening. As a result, a stopped listener at the wildcard address keeps its port
@@ -222,8 +222,8 @@ pub(super) struct TcpSocketState {
 /// without a share, and so does a listener's [`TcpListener`] entry while it listens. The
 /// reservation closes its host socket once its last holder drops it.
 ///
-/// `state` is a leaf lock. Dropping a [`HostPortReservation`] takes no lock, so its last holder
-/// may drop it under any lock.
+/// `state` is a leaf lock. Dropping a [`HostPortReservation`] takes only the host's innermost
+/// locks, so its last holder may drop it under any lock.
 struct HostPortReservation {
     state: Mutex<HostPortReservationState>,
 }
@@ -239,10 +239,10 @@ struct HostPortReservationState {
     socket: Option<Socket>,
     /// How many of the guest sockets that hold a [`PortShare`] have `SO_REUSEADDR` off.
     ///
-    /// On the host, each of these guest sockets would have its own host socket bound at the port,
-    /// and another socket could bind the port only if all of them had `SO_REUSEADDR` on. The
-    /// reservation's one host socket stands in for all of them, so it has `SO_REUSEADDR` on only
-    /// while this count is 0.
+    /// On Linux, each of these guest sockets would have its own host socket bound at the port,
+    /// and any of them with `SO_REUSEADDR` off could keep another socket from binding the port.
+    /// The reservation's one host socket stands in for all of them, so it has `SO_REUSEADDR` on
+    /// only while this count is 0.
     ///
     /// A guest socket stops counting when it closes, and a listener at a port the host chose stops
     /// once it stops listening. A connector counts until the reservation is released. On the host,
@@ -260,7 +260,7 @@ impl HostPortReservation {
     /// then stops listening, which resets the host clients it did not accept. If either step
     /// fails, the host socket is closed instead. That releases the port early, rather than leaving
     /// a listener that no guest serves.
-    fn hold_listener(&self, listener: Socket) {
+    fn hold_listener(&self, mut listener: Socket) {
         let mut state = lock(&self.state);
         let stopped = listener
             .set_reuse_address(state.exclusive == 0)
@@ -652,7 +652,7 @@ struct TcpListener {
 ///
 /// Each connection queued on the listener takes this `SO_REUSEADDR` when it is queued, and keeps
 /// it. A later change to the listener's option does not reach it, even before the guest accepts
-/// it. On the host, too, a connection takes its listener's `SO_REUSEADDR` when the host connects
+/// it. On Linux, too, a connection takes its listener's `SO_REUSEADDR` when the host connects
 /// it.
 struct ListenerPort {
     port: Arc<HostPortReservation>,
@@ -1487,7 +1487,7 @@ fn fail_connection(socket: &mut SocketEntry<'_>, error: SocketError) {
             }
             tcp.connection_failed = true;
             // As on the host, a connection that failed no longer holds its pair of addresses.
-            tcp.host_connection = None;
+            end_host_connection(tcp);
             let readiness = readiness_from_events(socket, SocketEvents::HANGUP);
             set_own_readiness(socket, readiness);
         }
@@ -2089,9 +2089,19 @@ fn release_ended_host_connection(
                 .socket()
                 .is_ok_and(|host| matches!(host.connection_ended(), Ok(true))))
     {
-        tcp.host_connection = None;
+        end_host_connection(tcp);
     }
     Ok(())
+}
+
+/// Records that a TCP socket's connection through the host ended while the socket stays open. As
+/// on Linux, the connection no longer holds its pair of addresses, and the socket stops holding a
+/// port that only the connection held.
+fn end_host_connection(tcp: &mut TcpSocketState) {
+    tcp.host_connection = None;
+    if let Ok(host) = tcp.descriptor.socket() {
+        host.release_connection_port();
+    }
 }
 
 fn complete_connect(socket: &mut SocketEntry<'_>, events: SocketEvents) -> BrokerResult<()> {
@@ -2851,7 +2861,7 @@ impl SocketEntry<'_> {
         let tcp = self
             .tcp_state_mut()
             .map_err(PlatformConnectError::PeerIndeterminate)?;
-        let TcpDescriptor::ExternalInet(host) =
+        let TcpDescriptor::ExternalInet(mut host) =
             core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
         else {
             return Err(PlatformConnectError::PeerIndeterminate(
@@ -2994,12 +3004,14 @@ impl SocketEntry<'_> {
                     PlatformConnectError::PeerUnchanged(broker_error_from_errno(error))
                 }
             })?;
-            // Set a host-addressed socket's `SO_REUSEADDR` on the new host socket, so that it
+            // Prepare a host-addressed socket's new host socket, so that its `SO_REUSEADDR`
             // applies to the port the host binds during the connect.
-            if options.reuse_address && self.core().host_addressed() {
-                socket.set_reuse_address(true).map_err(|error| {
-                    PlatformConnectError::PeerUnchanged(broker_error_from_errno(error))
-                })?;
+            if self.core().host_addressed() {
+                socket
+                    .prepare_guest_connect(options.reuse_address)
+                    .map_err(|error| {
+                        PlatformConnectError::PeerUnchanged(broker_error_from_errno(error))
+                    })?;
             }
             socket
         };
@@ -3537,9 +3549,9 @@ impl SocketEntry<'_> {
         let (core, process_key) = (self.core(), self.process_key());
         let port = self.guest_local_address.map_or(0, |address| address.port());
         // A host-addressed connection's local address and `SO_REUSEADDR` are its host socket's,
-        // which took `SO_REUSEADDR` from the listener when the host connected it. So later
-        // changes to the listener's option do not reach it. A published connection's local
-        // address is the guest's own.
+        // which took `SO_REUSEADDR` from the listener when the host connected it, or, on some
+        // hosts, when the listener accepted it. So later changes to the listener's option do not
+        // reach it. A published connection's local address is the guest's own.
         let local_address_of = |host: &Socket| {
             if core.host_addressed() {
                 host.local_address()
@@ -3609,6 +3621,7 @@ impl SocketEntry<'_> {
                             }
                             let connection = if matches!(host.connection_ended(), Ok(true)) {
                                 pairs.end_accepted_host_pair(local_address, peer);
+                                host.release_connection_port();
                                 None
                             } else if let Err(error) = pairs.try_reserve_host_pair() {
                                 drop(topology);

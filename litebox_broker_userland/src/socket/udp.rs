@@ -11,7 +11,7 @@
 //! With [`SocketAddressing::Host`], each guest socket's native endpoint is a
 //! host socket of its own, bound where the guest asks, and `topology` lists
 //! the socket at that host address. A datagram that one of these sockets
-//! would receive is queued in the inbox of the one that the host would pick
+//! would receive is queued in the inbox of the one that Linux would pick
 //! among them, and never reaches the host. Any other datagram goes out
 //! through the sender's host socket if destination policy permits it or the
 //! sender may reply to the destination. Otherwise, one to the host's own
@@ -206,7 +206,7 @@ impl UdpTopology {
         }
     }
 
-    /// Moves a host-addressed socket's listing from `from` to `to`, as the newest there. The host
+    /// Moves a host-addressed socket's listing from `from` to `to`, as the newest there. Linux
     /// does the same when a connect fixes a socket's local address.
     fn move_host_binding(
         &mut self,
@@ -234,9 +234,9 @@ impl UdpTopology {
     }
 
     /// Finds the host-addressed socket that receives a datagram from `source` to `destination`,
-    /// choosing as the host does among sockets without `SO_REUSEPORT`.
+    /// choosing as Linux does among sockets without `SO_REUSEPORT`.
     ///
-    /// The host first looks at the sockets bound at `destination`. If none of them takes the
+    /// Linux first looks at the sockets bound at `destination`. If none of them takes the
     /// datagram and `destination` is one of the host's own addresses, it then looks at those bound
     /// at the wildcard address with the same port. Within each group:
     ///
@@ -2357,10 +2357,11 @@ impl SocketEntry<'_> {
     /// The socket's host socket connects too, so the host fixes its local address, as for a native
     /// socket, and lets in only the peer's datagrams. The socket likewise keeps only the peer's
     /// datagrams queued in memory. If the host connect fails, the socket stays as it was, as the
-    /// host leaves a socket whose connect finds no route. The provider then moves the socket in
-    /// `topology` to the local address that the host fixed, and keeps what later sends to the peer
-    /// need: whether the peer is one of the host's own addresses, and the source IP of its
-    /// in-memory datagrams.
+    /// host leaves a socket whose connect finds no route. Otherwise, a socket without a source IP
+    /// moves in `topology` to the local address that the host fixed, while one that has a source
+    /// IP keeps it, as on Linux. The provider also keeps what later sends to the peer need:
+    /// whether the peer is one of the host's own addresses, and the source IP of its in-memory
+    /// datagrams.
     fn connect_host_addressed_udp(
         &mut self,
         requested_destination: SocketAddrV4,
@@ -2393,9 +2394,16 @@ impl SocketEntry<'_> {
                 Err(error) => return Err(rejected_from_errno(error)),
             }
         }
-        let local_address = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        let fixed = local_socket_address(&endpoint.socket).map_err(indeterminate)?;
+        // Like Linux, a socket keeps a source IP that its bind or an earlier connect fixed, though
+        // the host may send from another after the socket connects again.
+        let local_address = if bound.ip().is_unspecified() {
+            fixed
+        } else {
+            bound
+        };
         let read_shutdown = self.read_shutdown;
-        // As the host connects the socket, it both moves it to the local address that the connect
+        // As Linux connects the socket, it both moves it to the local address that the connect
         // fixed and lets in only the peer's datagrams. A lookup sees both changes or neither.
         let (dropped, head_kept) = {
             let mut topology = self.topology();
@@ -2459,7 +2467,7 @@ impl SocketEntry<'_> {
     /// `None`. The first case that applies decides:
     ///
     /// - If one of the provider's sockets would receive the datagram, it is delivered in memory to
-    ///   the one the host would pick (see [`Self::deliver_host_addressed_udp`]). Its source is the
+    ///   the one Linux would pick (see [`Self::deliver_host_addressed_udp`]). Its source is the
     ///   sender's local address; for a sender bound at the wildcard address, the IP is the source
     ///   IP of the host's route to `destination`.
     /// - If `egress` permits `destination`, or the socket may reply to it, the datagram goes out
@@ -2567,7 +2575,7 @@ impl SocketEntry<'_> {
     ///
     /// The send first reports an error that the socket's host socket holds, as a send through the
     /// host socket would. A receiver that closes, or connects elsewhere, before the datagram
-    /// reaches it leaves the datagram to the next socket that the host would pick. After a few
+    /// reaches it leaves the datagram to the next socket that Linux would pick. After a few
     /// such receivers, the datagram is lost, as on a network.
     fn deliver_host_addressed_udp(
         &mut self,

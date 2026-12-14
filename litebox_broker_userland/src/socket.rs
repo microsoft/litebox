@@ -21,11 +21,14 @@
 //! reservation's `state`, or any socket's `inbox`). A thread holds at most
 //! one socket's `state`, except that accept also holds the new socket's. It
 //! never takes a `state` while holding `topology` or a leaf, and never holds
-//! two leaves at once. On Windows, a host accept takes `INHERITABLE` under any
-//! of these, so it is innermost: nothing is taken while holding it. Every
-//! readiness publication goes through the socket's `inbox`, so the published
-//! value always combines the socket's own readiness with what other sockets
-//! posted.
+//! two leaves at once. On Windows, the host takes two locks of its own under
+//! any of these: an accept takes `INHERITABLE`, and a guest socket's host
+//! socket takes `GUEST_BIND_TABLE` to bind, listen, connect, accept,
+//! disconnect, close, release a connection's port, or change
+//! `SO_REUSEADDR`. Both are innermost: nothing is taken while holding
+//! either. Every readiness publication goes through the socket's `inbox`,
+//! so the published value always combines the socket's own readiness with
+//! what other sockets posted.
 //!
 //! An internal connection between guest sockets is an in-memory
 //! [`stream`](litebox_broker_core::socket::stream) rather than a host
@@ -58,7 +61,7 @@
 //! Each guest UDP socket, too, has a host socket of its own, bound where the
 //! guest asks. A guest datagram sent to an address where guest sockets would
 //! receive it stays in memory: it is queued in the inbox of the guest socket
-//! that the host would pick among them. Because it never reaches the host, a
+//! that Linux would pick among them. Because it never reaches the host, a
 //! host program's socket bound at the same address, as `SO_REUSEADDR`
 //! allows, never receives it, even where the host would pick that socket.
 //! Any other datagram goes out through the sender's host socket where policy
@@ -174,27 +177,51 @@ impl UserlandSocketProvider {
     /// With [`SocketAddressing::Host`], guest TCP and UDP sockets bind, listen, and connect through
     /// host sockets, at the host's own addresses and ports. The guest sees the network as if the
     /// broker ran in a network namespace of the guest's own: the host's addresses, loopback
-    /// included, are the guest's. This mode needs a host that can disconnect a socket in place, and
-    /// fails on any other. `publishing` may then set only `tcp_sources` and `udp_sources`: the
-    /// networks whose host clients the guest's TCP listeners admit, and whose host datagrams the
-    /// guest's UDP sockets accept, by the senders' own addresses. An unconnected UDP socket also
-    /// accepts datagrams from the destinations it sent to most recently through its host socket,
-    /// up to a fixed number. A connected one accepts only its peer's, as on the host. If policy
-    /// lets it send to the peer, it accepts them from the connect on, before it sends anything.
+    /// included, are the guest's. This mode needs a Linux or Windows host, and fails on any other.
+    ///
+    /// The broker's guest sockets bind, listen at, and share ports among themselves by Linux's
+    /// rules on every host; on Windows, the broker holds them to these rules itself. A few
+    /// differences remain there:
+    ///
+    /// - A socket accepted from a host client takes its listener's `SO_REUSEADDR` when it is
+    ///   accepted, not when the client connects.
+    /// - Once a socket stops sharing its port, later binds cannot share it, though Linux may still
+    ///   allow them.
+    /// - A TCP connection's port may be bound again once its socket closes, or once the connection
+    ///   ends if only the connection held the port. Linux may refuse that until the connection
+    ///   finishes closing, `TIME_WAIT` included.
+    /// - A UDP socket bound at the wildcard address keeps reporting the source address that its
+    ///   first connect chose, as on Linux, but may send from another after it connects again.
+    ///
+    /// A guest socket also binds and listens by Linux's rules against other programs' sockets
+    /// already there, including another broker's guest sockets. On Windows, the broker sees only
+    /// their IPv4 sockets, and not TCP sockets that are bound but neither listen nor connect. It
+    /// ignores their connections in `TIME_WAIT` or being deleted, and counts the other sockets it
+    /// sees as not sharing their addresses, since Windows does not say whether they do. Programs
+    /// that bind later follow the host's own rules: on Windows, one that sets `SO_REUSEADDR` can
+    /// share any guest socket's port, even a listener's, and so can one that binds at an exact
+    /// address where a guest socket is bound at the wildcard address.
+    ///
+    /// In this mode, `publishing` may set only `tcp_sources` and `udp_sources`: the networks whose
+    /// host clients the guest's TCP listeners admit, and whose host datagrams the guest's UDP
+    /// sockets accept, by the senders' own addresses. An unconnected UDP socket also accepts
+    /// datagrams from the destinations it sent to most recently through its host socket, up to a
+    /// fixed number. A connected one accepts only its peer's, as on the host. If policy lets it
+    /// send to the peer, it accepts them from the connect on, before it sends anything.
     ///
     /// Datagrams that one of the guest's UDP sockets would receive stay in memory. Several of these
-    /// sockets can share an address if each sets `SO_REUSEADDR`, as on the host. A datagram sent
-    /// in memory then goes to the one the host would pick among them: one connected to the sender,
-    /// or else the newest that is not connected to another peer. These datagrams never reach the
-    /// host, so a host program's socket at the same address never receives them.
+    /// sockets can share an address if each sets `SO_REUSEADDR`, as on Linux. A datagram sent
+    /// in memory then goes to the most recently bound of them that is connected to the sender, or
+    /// else to the most recently bound that is not connected to another peer. These datagrams
+    /// never reach the host, so a host program's socket at the same address never receives them.
     ///
     /// Connections to guest listeners at one of the host's own addresses stay in memory, even if
     /// the host's routing would send a native connection elsewhere. Their ports stay taken on the
     /// host while they are open, more conservatively than native connections' ports. A listener
     /// that stops listening keeps its host socket bound, but not listening, at least until the last
     /// socket it accepted in memory closes. A wildcard listener thus holds its port on every host
-    /// address while its accepted sockets drain. Meanwhile, another socket can bind the port only
-    /// if it and every socket still sharing the port set `SO_REUSEADDR`.
+    /// address while its accepted sockets drain. Meanwhile, another guest socket can bind the port
+    /// only if it and every socket still sharing the port set `SO_REUSEADDR`.
     pub fn with_addressing(
         max_sockets: usize,
         max_sockets_per_process: usize,

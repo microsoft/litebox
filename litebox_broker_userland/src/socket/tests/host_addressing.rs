@@ -785,7 +785,7 @@ fn host_addressed_connects_elsewhere_need_a_rule() {
 
 #[test]
 fn a_failed_host_addressed_connect_leaves_the_host_s_port_free() {
-    let path = "host_addressing::a_failed_host_addressed_connect_leaves_the_host_s_port_free";
+    let path = "socket::tests::host_addressing::a_failed_host_addressed_connect_leaves_the_host_s_port_free";
     in_network_namespace(path, || {
         ip("link set lo up");
         std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "48000 48000").unwrap();
@@ -868,8 +868,7 @@ fn a_refused_host_addressed_connect_releases_a_port_the_host_chose() {
 /// even though the guest released it.
 #[test]
 fn a_host_addressed_connect_that_fails_later_releases_a_port_the_host_chose() {
-    let path =
-        "host_addressing::a_host_addressed_connect_that_fails_later_releases_a_port_the_host_chose";
+    let path = "socket::tests::host_addressing::a_host_addressed_connect_that_fails_later_releases_a_port_the_host_chose";
     in_network_namespace(path, || {
         ip("link set lo up");
         let (_refusing, destination) = dev_test_support::net::refusing_tcp_address();
@@ -943,8 +942,7 @@ fn a_host_addressed_connect_that_fails_later_keeps_a_port_the_guest_named() {
 /// [`a_host_addressed_connect_that_fails_later_releases_a_port_the_host_chose`].
 #[test]
 fn a_host_addressed_connection_that_ends_releases_a_port_the_host_chose() {
-    let path =
-        "host_addressing::a_host_addressed_connection_that_ends_releases_a_port_the_host_chose";
+    let path = "socket::tests::host_addressing::a_host_addressed_connection_that_ends_releases_a_port_the_host_chose";
     in_network_namespace(path, || {
         ip("link set lo up");
         let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1410,7 +1408,7 @@ fn close_a_host_addressed_connection_before_its_connect_is_seen(receive: bool) {
 /// [`a_host_addressed_connect_that_fails_later_releases_a_port_the_host_chose`].
 #[test]
 fn an_unbound_host_addressed_connect_shares_its_port_as_so_reuseaddr_directs() {
-    let path = "host_addressing::an_unbound_host_addressed_connect_shares_its_port_as_so_reuseaddr_directs";
+    let path = "socket::tests::host_addressing::an_unbound_host_addressed_connect_shares_its_port_as_so_reuseaddr_directs";
     in_network_namespace(path, || {
         ip("link set lo up");
         let host = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1437,7 +1435,7 @@ fn an_unbound_host_addressed_connect_shares_its_port_as_so_reuseaddr_directs() {
 /// port range first.
 #[test]
 fn a_host_addressed_bind_at_port_0_takes_the_port_the_host_would_as_so_reuseaddr_directs() {
-    let path = "host_addressing::a_host_addressed_bind_at_port_0_takes_the_port_the_host_would_as_so_reuseaddr_directs";
+    let path = "socket::tests::host_addressing::a_host_addressed_bind_at_port_0_takes_the_port_the_host_would_as_so_reuseaddr_directs";
     in_network_namespace(path, || {
         ip("link set lo up");
         std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "40000 40003").unwrap();
@@ -1459,7 +1457,7 @@ fn a_host_addressed_bind_at_port_0_takes_the_port_the_host_would_as_so_reuseaddr
 
 #[test]
 fn unbound_host_addressed_connects_share_the_host_s_port_across_destinations() {
-    let path = "host_addressing::unbound_host_addressed_connects_share_the_host_s_port_across_destinations";
+    let path = "socket::tests::host_addressing::unbound_host_addressed_connects_share_the_host_s_port_across_destinations";
     in_network_namespace(path, || {
         ip("link set lo up");
         std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "48000 48000").unwrap();
@@ -1500,7 +1498,7 @@ fn unbound_host_addressed_connects_share_the_host_s_port_across_destinations() {
 /// reports its port. Its local address is the unspecified one.
 #[test]
 fn an_unbound_host_addressed_connect_without_a_host_source_address_names_its_port() {
-    let path = "host_addressing::an_unbound_host_addressed_connect_without_a_host_source_address_names_its_port";
+    let path = "socket::tests::host_addressing::an_unbound_host_addressed_connect_without_a_host_source_address_names_its_port";
     in_network_namespace(path, || {
         ip("link set lo up");
         ip("route add 192.0.2.1/32 dev lo scope link");
@@ -1523,8 +1521,7 @@ fn an_unbound_host_addressed_connect_without_a_host_source_address_names_its_por
 /// unspecified address, as a host connect does on Linux.
 #[test]
 fn an_in_memory_connect_without_a_route_source_address_comes_from_none() {
-    let path =
-        "host_addressing::an_in_memory_connect_without_a_route_source_address_comes_from_none";
+    let path = "socket::tests::host_addressing::an_in_memory_connect_without_a_route_source_address_comes_from_none";
     in_network_namespace(path, || {
         ip("link set lo up");
         // The host owns 10.9.9.9, but its route has no address to send from.
@@ -1550,8 +1547,7 @@ fn an_in_memory_connect_without_a_route_source_address_comes_from_none() {
 
 #[test]
 fn an_unbound_host_addressed_connect_without_a_free_port_can_try_again() {
-    let path =
-        "host_addressing::an_unbound_host_addressed_connect_without_a_free_port_can_try_again";
+    let path = "socket::tests::host_addressing::an_unbound_host_addressed_connect_without_a_free_port_can_try_again";
     in_network_namespace(path, || {
         ip("link set lo up");
         std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "48000 48000").unwrap();
@@ -1579,7 +1575,7 @@ fn an_unbound_host_addressed_connect_without_a_free_port_can_try_again() {
 
 #[test]
 fn an_unbound_in_memory_connect_without_a_free_port_can_try_again() {
-    let path = "host_addressing::an_unbound_in_memory_connect_without_a_free_port_can_try_again";
+    let path = "socket::tests::host_addressing::an_unbound_in_memory_connect_without_a_free_port_can_try_again";
     in_network_namespace(path, || {
         ip("link set lo up");
         std::fs::write("/proc/sys/net/ipv4/ip_local_port_range", "48000 48000").unwrap();
@@ -1611,7 +1607,7 @@ fn an_unbound_in_memory_connect_without_a_free_port_can_try_again() {
 
 #[test]
 fn address_ownership_not_policy_routing_selects_the_local_listener() {
-    let path = "host_addressing::address_ownership_not_policy_routing_selects_the_local_listener";
+    let path = "socket::tests::host_addressing::address_ownership_not_policy_routing_selects_the_local_listener";
     in_network_namespace(path, || {
         ip("link set lo up");
         let destination_ip = Ipv4Addr::new(127, 0, 0, 2);
@@ -1666,8 +1662,7 @@ fn listener_token(token: u64) -> bool {
 /// wildcard listener or a listener bound at the secondary address accepts the connection.
 #[test]
 fn host_addressed_connects_reach_guest_listeners_at_every_host_address() {
-    let path =
-        "host_addressing::host_addressed_connects_reach_guest_listeners_at_every_host_address";
+    let path = "socket::tests::host_addressing::host_addressed_connects_reach_guest_listeners_at_every_host_address";
     in_network_namespace(path, || {
         let (primary, secondary) = (
             Ipv4Addr::new(198, 51, 100, 1),
@@ -2263,7 +2258,8 @@ fn an_unpermitted_host_addressed_connect_to_its_own_pair_of_addresses_stays_in_m
 /// is treated as an ordinary connect to one of the provider's listeners.
 #[test]
 fn wildcard_connects_without_a_route_source_stay_in_memory() {
-    let path = "host_addressing::wildcard_connects_without_a_route_source_stay_in_memory";
+    let path =
+        "socket::tests::host_addressing::wildcard_connects_without_a_route_source_stay_in_memory";
     in_network_namespace(path, || {
         // TCP would send to 127.0.0.2 from 127.0.0.1. The broker's UDP probe of the route fails,
         // because a UDP socket holds the only ephemeral port.
@@ -2388,8 +2384,7 @@ fn host_addressed_connections_in_memory_and_through_the_host_take_distinct_pairs
 /// pair an in-memory connection holds, and would wrongly fail the connect.
 #[test]
 fn host_addressed_wildcard_connect_checks_the_source_tcp_actually_chooses() {
-    let path =
-        "host_addressing::host_addressed_wildcard_connect_checks_the_source_tcp_actually_chooses";
+    let path = "socket::tests::host_addressing::host_addressed_wildcard_connect_checks_the_source_tcp_actually_chooses";
     in_network_namespace(path, || {
         ip("link set lo up");
         ip("addr add 127.0.0.2/32 dev lo");
@@ -2497,7 +2492,7 @@ fn a_closed_host_addressed_listener_s_refusal_to_share_its_port_ends() {
 /// guest socket bound there cannot connect to a guest listener either.
 #[test]
 fn host_addressed_sockets_at_addresses_the_host_does_not_own_meet_no_listener() {
-    let path = "host_addressing::host_addressed_sockets_at_addresses_the_host_does_not_own_meet_no_listener";
+    let path = "socket::tests::host_addressing::host_addressed_sockets_at_addresses_the_host_does_not_own_meet_no_listener";
     in_network_namespace(path, || {
         ip("link set lo up");
         std::fs::write("/proc/sys/net/ipv4/ip_nonlocal_bind", "1").unwrap();

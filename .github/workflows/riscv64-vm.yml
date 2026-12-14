@@ -59,7 +59,7 @@ jobs:
           -p litebox_broker_userland -p litebox_broker_transport_linux_userland -p litebox_guest_service
           -- --profile ci -E '(package(litebox_platform_linux_userland) and test(/seccomp|filtered_process/))
           or package(litebox_runner_linux_userland)
-          or (package(litebox_broker_userland) and test(/^socket::tests::host_addressing::|^socket::tests::publish::a_reply_leaves_from_the_address_its_sender_sent_to$|^runner::linux::tests::adopted_runners_are_waited_for_and_killed_through_their_pidfd$/))
+          or (package(litebox_broker_userland) and test(/^socket::tests::host_addressing::|^socket::host::guest_bind_table::tests::the_rules_admit_what_linux_does$|^socket::tests::publish::a_reply_leaves_from_the_address_its_sender_sent_to$|^runner::linux::tests::adopted_runners_are_waited_for_and_killed_through_their_pidfd$/))
           or (package(litebox_broker_transport_linux_userland) and test(=memfd::tests::fork_children_do_not_inherit_association_mappings))
           or (package(litebox_guest_service) and test(=process::tests::a_process_that_its_helper_loses_never_runs))'
       # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
