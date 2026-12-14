@@ -30,8 +30,7 @@ use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
         Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
-        OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget,
-        SeekBehavior,
+        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
     },
 };
 use crate::readiness::ReadinessSource;
@@ -1574,8 +1573,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
-    /// the object's if the resolver checks them, returning the owner and mode it was authorized
-    /// against.
+    /// the object's if the resolver checks them, returning the owner the authorization depended
+    /// on, if any.
     // TODO: The acting identity comes from the request; derive it from broker-owned process
     // credentials instead.
     // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
@@ -1585,23 +1584,25 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         permissions: Option<&PermissionInfo>,
         user: Option<u32>,
         group: Option<u32>,
-    ) -> Result<Option<OwnerAndMode>, ChownError> {
+    ) -> Result<Option<UserInfo>, ChownError> {
         let Some(permissions) = permissions else {
             return Ok(None);
         };
         if permissions.on_read_only_fs {
             return Err(ChownError::ReadOnlyFileSystem);
         }
-        let owner = permissions.owner;
-        if (user.is_some() || group.is_some())
-            && !Self::may_change_owner(context, owner, user, group)
+        if (user.is_none() && group.is_none()) || context.acting_user().user == UserInfo::ROOT.user
         {
+            return Ok(None);
+        }
+        if !Self::may_change_owner(context, permissions.owner, user, group) {
             return Err(ChownError::NotTheOwner);
         }
-        Ok(Some(OwnerAndMode::from(permissions)))
+        Ok(Some(permissions.owner))
     }
 
-    /// Whether the caller may change an object owned by `owner` to `user` and `group`.
+    /// Whether the caller, other than root, may change an object owned by `owner` to `user` and
+    /// `group`.
     fn may_change_owner(
         context: &Context,
         owner: UserInfo,
@@ -1609,10 +1610,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         group: Option<u32>,
     ) -> bool {
         let acting = context.acting_user();
-        acting.user == UserInfo::ROOT.user
-            || (acting.user == owner.user
-                && user.is_none_or(|user| user == owner.user)
-                && group.is_none_or(|group| group == owner.group || group == acting.group))
+        acting.user == owner.user
+            && user.is_none_or(|user| user == owner.user)
+            && group.is_none_or(|group| group == owner.group || group == acting.group)
     }
 
     fn owns_or_root(context: &Context, owner: UserInfo) -> bool {
@@ -1786,10 +1786,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 ChownError::ReadOnlyFileSystem,
                 ChownError::Io,
             )?;
-            let checked = Self::authorize_chown(&context, permissions.as_ref(), user, group)?;
+            let checked_owner = Self::authorize_chown(&context, permissions.as_ref(), user, group)?;
             if self
                 .backend
-                .try_chown_handle(entry.handle.as_ref(), user, group, checked)?
+                .try_chown_handle(entry.handle.as_ref(), user, group, checked_owner)?
             {
                 return Ok(());
             }
@@ -1809,8 +1809,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let checked = Self::authorize_chown(context, target.resolver_permissions(), user, group)?;
-        self.backend.chown(target, user, group, checked)
+        let checked_owner =
+            Self::authorize_chown(context, target.resolver_permissions(), user, group)?;
+        self.backend.chown(target, user, group, checked_owner)
     }
 
     /// Unlink a file.

@@ -388,8 +388,8 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<bool, ChmodError>;
 
     /// Apply an authorized ownership change to a resolved target, failing with
-    /// [`ChownError::Stale`] if it no longer has the `checked` owner and mode it was
-    /// authorized against.
+    /// [`ChownError::Stale`] if it is no longer owned by the `checked_owner` it was authorized
+    /// against.
     ///
     /// `user` and `group` are the new IDs, `None` leaving one unchanged.
     fn chown(
@@ -397,20 +397,21 @@ pub trait Backend: Send + Sync + Any {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError>;
 
     /// Change the owner/group of the open object, even after rename or unlink, returning whether
     /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
     /// walks to the object, verifying its identity, and changes it through [`Self::chown`], whose
-    /// arguments these are.
+    /// arguments these are. One for which that walk would be unsafe fails with
+    /// [`ChownError::NotSupported`] instead.
     #[must_use = "`false` means the owner was not changed and the object must be walked to"]
     fn try_chown_handle(
         &self,
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
@@ -420,24 +421,6 @@ pub trait Backend: Send + Sync + Any {
     fn subtree(&self, dir: &DirHandle, read_only: bool) -> Result<Box<dyn Backend>, OpenError> {
         let _ = (dir, read_only);
         Err(OpenError::NotSupported)
-    }
-}
-
-/// An object's owner and mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OwnerAndMode {
-    /// The owning user and group.
-    pub owner: UserInfo,
-    /// The mode.
-    pub mode: Mode,
-}
-
-impl From<&PermissionInfo> for OwnerAndMode {
-    fn from(permissions: &PermissionInfo) -> Self {
-        Self {
-            owner: permissions.owner,
-            mode: permissions.mode,
-        }
     }
 }
 

@@ -27,8 +27,8 @@ use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir as ScopedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir as ScopedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -2238,13 +2238,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChownError> {
         let in_upper = |layer: Option<usize>, backend: &dyn Backend, handle: HandleRef<'_>| {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chown_handle(handle, user, group, checked)
+            backend.try_chown_handle(handle, user, group, checked_owner)
         };
         match h {
             HandleRef::File(handle) => self
@@ -2264,14 +2264,16 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
-        self.with_upper(h, |target| self.upper.chown(target, user, group, checked))
-            .map_err(|error| match error {
-                OpenError::PathError(error) => ChownError::PathError(error),
-                OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
-                OpenError::NotSupported => ChownError::NotSupported,
-                _ => ChownError::Io,
-            })?
+        self.with_upper(h, |target| {
+            self.upper.chown(target, user, group, checked_owner)
+        })
+        .map_err(|error| match error {
+            OpenError::PathError(error) => ChownError::PathError(error),
+            OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
+            OpenError::NotSupported => ChownError::NotSupported,
+            _ => ChownError::Io,
+        })?
     }
 }

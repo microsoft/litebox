@@ -223,9 +223,8 @@ pub enum ChownError {
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
-    /// The object's owner or mode changed after the change was authorized (see
-    /// [`super::backend::OwnerAndMode`]).
-    #[error("the file's permissions changed concurrently")]
+    /// The object's owner changed after the change was authorized.
+    #[error("the file's owner changed concurrently")]
     Stale,
     #[error("I/O error")]
     Io,

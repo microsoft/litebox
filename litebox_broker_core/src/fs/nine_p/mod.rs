@@ -20,8 +20,8 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, OwnerAndMode, PermissionCheck,
-    PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo,
+    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -376,30 +376,27 @@ where
         }
     }
 
-    /// Applies the `Tsetattr` that `change` derives from the current attributes, read only if
-    /// `needed` is nonempty and required to include it, serialized with every other metadata
-    /// change.
+    /// Applies `stat`'s `valid` fields unless `is_stale` holds for the `needed` current
+    /// attributes, failing with `stale` then, serialized with every other metadata change.
     fn change_metadata<E: From<Error>>(
         &self,
         fid: &client::Fid<Platform>,
-        needed: fcall::GetattrMask,
-        change: impl FnOnce(
-            Option<&fcall::Rgetattr>,
-        ) -> Result<Option<(fcall::SetattrMask, fcall::SetAttr)>, E>,
+        is_stale: Option<(fcall::GetattrMask, impl FnOnce(&fcall::Stat) -> bool)>,
+        stale: E,
+        valid: fcall::SetattrMask,
+        stat: fcall::SetAttr,
     ) -> Result<(), E> {
         let _metadata = self.client.lock_metadata();
-        let current = if needed.is_empty() {
-            None
-        } else {
+        if let Some((needed, is_stale)) = is_stale {
             let current = self.client.getattr(fid, needed)?;
             if !current.valid.contains(needed) {
                 return Err(Error::InvalidResponse.into());
             }
-            Some(current)
-        };
-        if let Some((valid, stat)) = change(current.as_ref())? {
-            self.client.setattr(fid, valid, stat)?;
+            if is_stale(&current.stat) {
+                return Err(stale);
+            }
         }
+        self.client.setattr(fid, valid, stat)?;
         Ok(())
     }
 
@@ -409,23 +406,20 @@ where
         mode: super::Mode,
         checked_user: Option<u32>,
     ) -> Result<(), ChmodError> {
-        let needed = if checked_user.is_some() {
-            fcall::GetattrMask::UID
-        } else {
-            fcall::GetattrMask::empty()
-        };
-        self.change_metadata(fid, needed, |current| {
-            if let (Some(user), Some(current)) = (checked_user, current)
-                && user != current.stat.uid
-            {
-                return Err(ChmodError::Stale);
-            }
-            let stat = fcall::SetAttr {
+        self.change_metadata(
+            fid,
+            checked_user.map(|user| {
+                (fcall::GetattrMask::UID, move |current: &fcall::Stat| {
+                    current.uid != user
+                })
+            }),
+            ChmodError::Stale,
+            fcall::SetattrMask::MODE,
+            fcall::SetAttr {
                 mode: mode.bits().into(),
                 ..Default::default()
-            };
-            Ok(Some((fcall::SetattrMask::MODE, stat)))
-        })
+            },
+        )
     }
 
     // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
@@ -435,42 +429,36 @@ where
         fid: &client::Fid<Platform>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChownError> {
-        let needed = if checked.is_some() {
-            fcall::GetattrMask::MODE | fcall::GetattrMask::UID | fcall::GetattrMask::GID
-        } else {
-            fcall::GetattrMask::empty()
-        };
-        self.change_metadata(fid, needed, |current| {
-            if let (Some(checked), Some(current)) = (checked, current)
-                && checked
-                    != (OwnerAndMode {
-                        owner: super::UserInfo {
-                            user: current.stat.uid,
-                            group: current.stat.gid,
-                        },
-                        mode: super::Mode::from_u32_bits_truncate(current.stat.mode),
-                    })
-            {
-                return Err(ChownError::Stale);
-            }
-            // Only the fields actually supplied are marked valid, so the rest are left alone.
-            let mut valid = fcall::SetattrMask::empty();
-            let mut stat = fcall::SetAttr::default();
-            if let Some(user) = user {
-                valid |= fcall::SetattrMask::UID;
-                stat.uid = user;
-            }
-            if let Some(group) = group {
-                valid |= fcall::SetattrMask::GID;
-                stat.gid = group;
-            }
-            if valid.is_empty() {
-                valid = fcall::SetattrMask::CTIME;
-            }
-            Ok(Some((valid, stat)))
-        })
+        // Only the fields actually supplied are marked valid, so the rest are left alone.
+        let mut valid = fcall::SetattrMask::empty();
+        let mut stat = fcall::SetAttr::default();
+        if let Some(user) = user {
+            valid |= fcall::SetattrMask::UID;
+            stat.uid = user;
+        }
+        if let Some(group) = group {
+            valid |= fcall::SetattrMask::GID;
+            stat.gid = group;
+        }
+        if valid.is_empty() {
+            valid = fcall::SetattrMask::CTIME;
+        }
+        self.change_metadata(
+            fid,
+            checked_owner.map(|owner| {
+                (
+                    fcall::GetattrMask::UID | fcall::GetattrMask::GID,
+                    move |current: &fcall::Stat| {
+                        (current.uid, current.gid) != (owner.user, owner.group)
+                    },
+                )
+            }),
+            ChownError::Stale,
+            valid,
+            stat,
+        )
     }
 }
 
@@ -990,7 +978,8 @@ where
         _mode: super::Mode,
         _checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
-        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+        // TODO: enable this for servers guaranteeing object-bound Tsetattr. diod applies it by path,
+        // so falling back to a walk could redirect the change to a replacement.
         Err(ChmodError::NotSupported)
     }
 
@@ -1008,9 +997,10 @@ where
         _h: HandleRef<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<super::UserInfo>,
     ) -> Result<bool, ChownError> {
-        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+        // TODO: enable this for servers guaranteeing object-bound Tsetattr. diod applies it by path,
+        // so falling back to a walk could redirect the change to a replacement.
         Err(ChownError::NotSupported)
     }
 
@@ -1019,9 +1009,9 @@ where
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChownError> {
-        self.chown_fid(&Self::target_fid(h).fid, user, group, checked)
+        self.chown_fid(&Self::target_fid(h).fid, user, group, checked_owner)
     }
 }
 

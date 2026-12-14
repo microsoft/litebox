@@ -1505,6 +1505,7 @@ pub fn file_attribute_operation(
                 return Ok(match operation {
                     FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
                     FileAttributeOperation::Chown { owner, group, .. } => {
+                        process.require_object_rights(ObjectRights::WRITE)?;
                         non_file_chown(owner, group)
                             .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done)
                     }
@@ -1547,7 +1548,7 @@ pub fn file_attribute_operation(
 }
 
 /// Changes the owner of an object other than a file, whose ownership is not tracked, so only a
-/// change of neither ID, which has no set-ID bits to clear, succeeds.
+/// change of neither ID succeeds.
 // TODO: Track the ownership of pipes, sockets, and other non-file objects.
 fn non_file_chown(user: Option<u32>, group: Option<u32>) -> FileResult<()> {
     if user.is_none() && group.is_none() {

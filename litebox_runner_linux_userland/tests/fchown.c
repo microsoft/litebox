@@ -146,27 +146,27 @@ static void check_symlinks(void) {
                 "remove links");
 }
 
-// Needs `test_dir()` to be owned by another user, as LiteBox's /tmp is but a native run's own
-// `TMPDIR` is not, so the host's directories are never changed.
+// Needs `NONOWNER_DIR` to name a disposable directory another user owns, as LiteBox runs' /tmp
+// is, and is skipped without one, so that no host directory is changed.
 static void check_not_owner(void) {
-    const char *directory = test_dir();
+    const char *directory = getenv("NONOWNER_DIR");
+    if (directory == NULL || uid == 0) {
+        fprintf(stderr, "skipping nonowner checks: no NONOWNER_DIR, or running as root\n");
+        return;
+    }
     int fd = open(directory, O_RDONLY | O_DIRECTORY);
     TEST_ASSERT(fd >= 0, "open nonowner directory");
     struct stat status;
     TEST_ASSERT(fstat(fd, &status) == 0, "stat nonowner directory");
-    if (uid != 0 && status.st_uid != uid) {
-        errno = 0;
-        TEST_ASSERT(fchown(fd, uid, -1) == -1 && errno == EPERM,
-                    "nonowner fchown is EPERM");
-        errno = 0;
-        TEST_ASSERT(fchownat(fd, "", uid, -1, AT_EMPTY_PATH) == -1 && errno == EPERM,
-                    "nonowner fchownat AT_EMPTY_PATH is EPERM");
-        // A directory has no set-ID bits to clear, so a nonowner may change neither ID.
-        TEST_ASSERT(fchown(fd, -1, -1) == 0, "nonowner fchown leaving ids unchanged");
-        TEST_ASSERT(chown(directory, -1, -1) == 0, "nonowner chown leaving ids unchanged");
-    } else {
-        fprintf(stderr, "skipping nonowner checks: %s is not a nonowner fixture\n", directory);
-    }
+    TEST_ASSERT(status.st_uid != uid, "NONOWNER_DIR is owned by another user");
+    errno = 0;
+    TEST_ASSERT(fchown(fd, uid, -1) == -1 && errno == EPERM, "nonowner fchown is EPERM");
+    errno = 0;
+    TEST_ASSERT(fchownat(fd, "", uid, -1, AT_EMPTY_PATH) == -1 && errno == EPERM,
+                "nonowner fchownat AT_EMPTY_PATH is EPERM");
+    // A nonowner may change neither ID.
+    TEST_ASSERT(fchown(fd, -1, -1) == 0, "nonowner fchown leaving ids unchanged");
+    TEST_ASSERT(chown(directory, -1, -1) == 0, "nonowner chown leaving ids unchanged");
     TEST_ASSERT(close(fd) == 0, "close nonowner directory");
 }
 
@@ -195,19 +195,30 @@ static int in_groups(gid_t group) {
     return found;
 }
 
-// Returns whether `group` is mapped into this user namespace, as it is when there is no map.
-static int gid_mapped(gid_t group) {
+// Returns a group other than `own` that this process is not in and that is mapped into its user
+// namespace, as every group is without a map, or -1 if there is none.
+static gid_t foreign_group(gid_t own) {
     FILE *map = fopen("/proc/self/gid_map", "r");
     if (map == NULL) {
-        return 1;
+        gid_t group = 54321;
+        while (group == own || in_groups(group)) {
+            group++;
+        }
+        return group;
     }
     unsigned long inside, outside, count;
-    int mapped = 0;
-    while (fscanf(map, "%lu %lu %lu", &inside, &outside, &count) == 3) {
-        mapped |= group >= inside && group - inside < count;
+    gid_t found = (gid_t)-1;
+    while (found == (gid_t)-1 && fscanf(map, "%lu %lu %lu", &inside, &outside, &count) == 3) {
+        for (unsigned long i = 0; i < count; i++) {
+            gid_t group = (gid_t)(inside + i);
+            if (group != (gid_t)-1 && group != own && !in_groups(group)) {
+                found = group;
+                break;
+            }
+        }
     }
     fclose(map);
-    return mapped;
+    return found;
 }
 
 // An unprivileged owner may only give its file to a group it is in.
@@ -220,11 +231,8 @@ static void check_foreign_group(void) {
     TEST_ASSERT(fd >= 0, "create group file");
     struct stat status;
     TEST_ASSERT(fstat(fd, &status) == 0, "fstat group file");
-    gid_t foreign = 54321;
-    while (foreign == status.st_gid || in_groups(foreign)) {
-        foreign++;
-    }
-    if (!gid_mapped(foreign)) {
+    gid_t foreign = foreign_group(status.st_gid);
+    if (foreign == (gid_t)-1) {
         // Linux refuses an unmapped group with EINVAL before checking permission.
         fprintf(stderr, "skipping foreign group check: no foreign group is mapped\n");
         TEST_ASSERT(close(fd) == 0 && unlink("group") == 0, "remove group file");

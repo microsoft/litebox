@@ -20,8 +20,8 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
     Backend, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle, FileTerminal,
-    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError,
@@ -29,7 +29,7 @@ use super::errors::{
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::shared_storage::SharedFile;
-use super::{DirEntry, FileStatus, FileType, Mode, OFlags};
+use super::{DirEntry, FileStatus, FileType, Mode, OFlags, UserInfo};
 use crate::readiness::ReadinessSource;
 
 /// A [`Backend`] that refuses changes to an inner backend.
@@ -310,7 +310,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         _h: HandleRef<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }
@@ -320,7 +320,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         _h: ResolvedTarget<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

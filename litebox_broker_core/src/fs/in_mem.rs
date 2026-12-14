@@ -14,8 +14,8 @@ use litebox_platform::sync;
 
 use super::backend::Caller;
 use super::backend::{
-    LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget,
+    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    ResolvedTarget,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
@@ -1005,9 +1005,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         h: super::backend::HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChownError> {
-        Self::handle_node(h).set_owner(user, group, checked)?;
+        Self::handle_node(h).set_owner(user, group, checked_owner)?;
         Ok(true)
     }
 
@@ -1017,9 +1017,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
-        Self::target_node(h).set_owner(user, group, checked)
+        Self::target_node(h).set_owner(user, group, checked_owner)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1138,13 +1138,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         &self,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
         let mut perms = match self {
             Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.perms),
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
-        if !perms.matches(checked) {
+        if checked_owner.is_some_and(|owner| owner != perms.userinfo) {
             return Err(ChownError::Stale);
         }
         if let Some(user) = user {
@@ -1234,11 +1234,6 @@ struct Permissions {
 }
 
 impl Permissions {
-    /// Whether these still have the owner and mode a change was authorized against, if any.
-    fn matches(&self, checked: Option<OwnerAndMode>) -> bool {
-        checked.is_none_or(|checked| checked.owner == self.userinfo && checked.mode == self.mode)
-    }
-
     fn permission_check(&self) -> PermissionCheck {
         PermissionCheck::ByResolver(PermissionInfo {
             mode: self.mode,

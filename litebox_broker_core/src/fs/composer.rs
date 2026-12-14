@@ -18,8 +18,8 @@ use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider, RwLock};
 
 use super::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    ResolvedTarget, SeekBehavior,
 };
 use super::errors::open_to_walk_error;
 use super::errors::{
@@ -1831,10 +1831,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChownError> {
         self.with_metadata_handle(h, ChownError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chown_handle(handle, user, group, checked)
+            backend.try_chown_handle(handle, user, group, checked_owner)
         })
     }
 
@@ -1843,10 +1843,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        checked: Option<OwnerAndMode>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
         self.with_metadata_target(h, ChownError::ReadOnlyFileSystem, |backend, target| {
-            backend.chown(target, user, group, checked)
+            backend.chown(target, user, group, checked_owner)
         })
     }
 }

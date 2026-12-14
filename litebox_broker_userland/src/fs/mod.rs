@@ -126,8 +126,8 @@ use io_errors::{
 
 use litebox_broker_core::fs::backend::{
     Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, OwnerAndMode, PermissionCheck, PermissionInfo, Resolution, ResolvedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
+    ResolvedTarget, SeekBehavior,
 };
 use litebox_broker_core::fs::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -1647,7 +1647,7 @@ impl Backend for LocalFs {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
         guard_path_operations!(self, Err(ChownError::Io));
         let (location, file_type) = match &h {
@@ -1673,7 +1673,7 @@ impl Backend for LocalFs {
         h: HandleRef<'_>,
         user: Option<u32>,
         group: Option<u32>,
-        _checked: Option<OwnerAndMode>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<bool, ChownError> {
         match h {
             HandleRef::File(h) => {

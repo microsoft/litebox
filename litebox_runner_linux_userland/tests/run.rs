@@ -243,7 +243,7 @@ fn test_fchown_through_broker_mount() {
         "fchown: OK",
         |runner| {
             // LocalFs does not support guest-created symlinks.
-            runner.arg("no-symlinks");
+            runner.arg("no-symlinks").env(NONOWNER_DIR);
         },
     );
 }
@@ -466,6 +466,10 @@ fn build_c_program(path: &str, exec_or_lib: bool) -> PathBuf {
     common::compile(path, &name, exec_or_lib, false)
 }
 
+/// The guest's /tmp, an in-memory directory that root owns, for tests needing a disposable
+/// directory they do not own.
+const NONOWNER_DIR: &str = "NONOWNER_DIR=/tmp";
+
 /// Runs a C test in LiteBox, letting it create processes if `allow_duplication`, and passing it
 /// the path of `vfork_exec_child.c`, built like it, if `with_exec_child`.
 fn run_c_test(
@@ -486,6 +490,7 @@ fn run_c_test(
     }
     #[cfg(not(target_os = "linux"))]
     assert!(!allow_duplication, "only Linux runners create processes");
+    runner.env(NONOWNER_DIR);
     if with_exec_child {
         let child = build_c_program(EXEC_CHILD, exec_or_lib);
         // The guest finds the child where the host keeps it.
