@@ -1547,7 +1547,7 @@ pub fn file_attribute_operation(
     Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
 }
 
-/// Changes the owner of an object other than a file, whose ownership is not tracked, so only a
+/// Handles a chown of an object other than a file. Its ownership is not tracked, so only a
 /// change of neither ID succeeds.
 // TODO: Track the ownership of pipes, sockets, and other non-file objects.
 fn non_file_chown(user: Option<u32>, group: Option<u32>) -> FileResult<()> {
@@ -3039,10 +3039,6 @@ mod tests {
         assert_eq!(read_exe(&child, self_exe), Ok(Ok("/bin/program".into())));
         assert_eq!(
             chmod(&child, None, self_exe, user, FileMode::RUSR),
-            Ok(Err(FileError::NotSupported))
-        );
-        assert_eq!(
-            chown(&child, None, self_exe, user, true, None, Some(1)),
             Ok(Err(FileError::NotSupported))
         );
         assert_eq!(

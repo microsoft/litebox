@@ -1640,7 +1640,7 @@ impl Backend for LocalFs {
         result.map_err(chmod_error)
     }
 
-    /// The host applies its own set-ID rules. `checked` is unenforced, as in `chmod`: changes
+    /// The host applies its own set-ID rules. `checked_owner` is unenforced, as in `chmod`: changes
     /// keep the host's ids, and the broker never sets set-ID bits.
     fn chown(
         &self,
@@ -1688,9 +1688,9 @@ impl Backend for LocalFs {
                 }
                 #[cfg(all(unix, not(target_os = "linux")))]
                 {
-                    // A path-only handle has no descriptor; the resolver walks to it instead.
+                    // A path-only handle has no descriptor to bind the change to its object.
                     let Some(open) = &file.file else {
-                        return Ok(false);
+                        return Err(ChownError::NotSupported);
                     };
                     let metadata = open.metadata().map_err(chown_error)?;
                     check_chown_ids(&metadata, user, group)?;

@@ -41,7 +41,7 @@ use crate::terminal::TerminalEndpoint;
 const MAX_SYMLINKS: usize = 40;
 
 /// How many times an owner or mode change is authorized and attempted before failing with `Io`
-/// when its object's owner or mode keeps changing under it.
+/// when its object's owner keeps changing under it.
 const METADATA_CHANGE_ATTEMPTS: usize = 8;
 
 /// Runs `attempt`, an authorized metadata change, until it does not fail `is_stale`, at most
@@ -1490,20 +1490,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             return Err(ChmodError::PathOnly);
         }
         retry_stale(chmod_stale, ChmodError::Io, || {
-            let permissions = self.handle_permissions(
+            let owner = self.handle_owner(
                 &context,
                 entry,
                 ChmodError::ReadOnlyFileSystem,
                 ChmodError::Io,
             )?;
-            if let Some(permissions) = &permissions
-                && !Self::owns_or_root(&context, permissions.owner)
-            {
-                return Err(ChmodError::NotTheOwner);
-            }
-            let checked_user = permissions
-                .as_ref()
-                .map(|permissions| permissions.owner.user);
+            let checked_user = Self::authorize_chmod(&context, owner)?;
             if self
                 .backend
                 .try_chmod_handle(entry.handle.as_ref(), mode, checked_user)?
@@ -1534,24 +1527,43 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         target: ResolvedTarget<'_>,
         mode: Mode,
     ) -> Result<(), ChmodError> {
-        if !Self::may_change_metadata(context, &target) {
-            return Err(ChmodError::NotTheOwner);
-        }
-        let checked_user = target
-            .resolver_permissions()
-            .map(|permissions| permissions.owner.user);
+        let checked_user = Self::authorize_chmod(
+            context,
+            target
+                .resolver_permissions()
+                .map(|permissions| permissions.owner),
+        )?;
         self.backend.chmod(target, mode, checked_user)
     }
 
-    /// The permissions the resolver checks for a metadata change of the object an open entry
-    /// holds, or `None` if the backend checks them.
-    fn handle_permissions<E: From<PathError>>(
+    /// Authorizes changing the mode of an object owned by `owner` if the resolver checks it,
+    /// returning the owner's UID if the authorization depended on it.
+    fn authorize_chmod(
+        context: &Context,
+        owner: Option<UserInfo>,
+    ) -> Result<Option<u32>, ChmodError> {
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let acting = context.acting_user();
+        if acting.user == UserInfo::ROOT.user {
+            return Ok(None);
+        }
+        if acting.user != owner.user {
+            return Err(ChmodError::NotTheOwner);
+        }
+        Ok(Some(owner.user))
+    }
+
+    /// The owner the resolver checks for a metadata change of the object an open entry holds, or
+    /// `None` if the backend checks it.
+    fn handle_owner<E: From<PathError>>(
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
         read_only: E,
         io: E,
-    ) -> Result<Option<PermissionInfo>, E> {
+    ) -> Result<Option<UserInfo>, E> {
         match entry.permission_check {
             OpenPermissionCheck::ReadOnlyFs => Err(read_only),
             OpenPermissionCheck::ByBackend => Ok(None),
@@ -1563,42 +1575,35 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         FileStatusError::PathError(error) => error.into(),
                         FileStatusError::ClosedFd | FileStatusError::Io => io,
                     })?;
-                Ok(Some(PermissionInfo {
-                    mode: status.mode,
-                    owner: status.owner,
-                    on_read_only_fs: false,
-                }))
+                Ok(Some(status.owner))
             }
         }
     }
 
-    /// Authorizes changing the owner of an object to `user` and `group`, where `permissions` are
-    /// the object's if the resolver checks them, returning the owner the authorization depended
-    /// on, if any.
+    /// Authorizes changing the owner of an object to `user` and `group`, where `owner` is the
+    /// object's if the resolver checks it, returning the owner the authorization depended on, if
+    /// any.
     // TODO: The acting identity comes from the request; derive it from broker-owned process
     // credentials instead.
     // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
     // they are left as they are.
     fn authorize_chown(
         context: &Context,
-        permissions: Option<&PermissionInfo>,
+        owner: Option<UserInfo>,
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<Option<UserInfo>, ChownError> {
-        let Some(permissions) = permissions else {
+        let Some(owner) = owner else {
             return Ok(None);
         };
-        if permissions.on_read_only_fs {
-            return Err(ChownError::ReadOnlyFileSystem);
-        }
         if (user.is_none() && group.is_none()) || context.acting_user().user == UserInfo::ROOT.user
         {
             return Ok(None);
         }
-        if !Self::may_change_owner(context, permissions.owner, user, group) {
+        if !Self::may_change_owner(context, owner, user, group) {
             return Err(ChownError::NotTheOwner);
         }
-        Ok(Some(permissions.owner))
+        Ok(Some(owner))
     }
 
     /// Whether the caller, other than root, may change an object owned by `owner` to `user` and
@@ -1780,13 +1785,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     ) -> Result<(), ChownError> {
         let context = context.into();
         retry_stale(chown_stale, ChownError::Io, || {
-            let permissions = self.handle_permissions(
+            let owner = self.handle_owner(
                 &context,
                 entry,
                 ChownError::ReadOnlyFileSystem,
                 ChownError::Io,
             )?;
-            let checked_owner = Self::authorize_chown(&context, permissions.as_ref(), user, group)?;
+            let checked_owner = Self::authorize_chown(&context, owner, user, group)?;
             if self
                 .backend
                 .try_chown_handle(entry.handle.as_ref(), user, group, checked_owner)?
@@ -1809,8 +1814,16 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         user: Option<u32>,
         group: Option<u32>,
     ) -> Result<(), ChownError> {
-        let checked_owner =
-            Self::authorize_chown(context, target.resolver_permissions(), user, group)?;
+        let permissions = target.resolver_permissions();
+        if permissions.is_some_and(|permissions| permissions.on_read_only_fs) {
+            return Err(ChownError::ReadOnlyFileSystem);
+        }
+        let checked_owner = Self::authorize_chown(
+            context,
+            permissions.map(|permissions| permissions.owner),
+            user,
+            group,
+        )?;
         self.backend.chown(target, user, group, checked_owner)
     }
 

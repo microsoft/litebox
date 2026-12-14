@@ -2380,18 +2380,23 @@ fn test_fuse_chown() {
     let h = Harness::new();
     std::fs::write(h.host_path("file"), "data").unwrap();
     let fs = &h.fs;
-    fs.chown(USER, None, "/file", true, Some(41), Some(42))
-        .unwrap();
-    fs.chown(USER, None, "/file", true, None, Some(42)).unwrap();
-    fs.chown(USER, None, "/file", true, Some(41), None).unwrap();
-    // Changing neither ID succeeds.
-    fs.chown(USER, None, "/file", true, None, None).unwrap();
-    {
+    for change in [
+        (Some(41), Some(42)),
+        (None, Some(42)),
+        (Some(41), None),
+        (None, None),
+    ] {
+        h.server.lock().unwrap().owner_changes.clear();
+        fs.chown(USER, None, "/file", true, change.0, change.1)
+            .unwrap();
         let server = h.server.lock().unwrap();
-        for change in [(Some(41), Some(42)), (None, Some(42)), (Some(41), None)] {
+        if change == (None, None) {
+            assert_eq!(server.owner_changes, []);
+        } else {
+            assert_ne!(server.owner_changes, []);
             assert!(
-                server.owner_changes.contains(&change),
-                "{:?}",
+                server.owner_changes.iter().all(|&sent| sent == change),
+                "{change:?}: {:?}",
                 server.owner_changes
             );
         }

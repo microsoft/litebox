@@ -585,8 +585,8 @@ where
         self.setattr(node, attr)
     }
 
-    /// Applies `attr`, if it sets anything, unless `is_stale` holds for the current attributes,
-    /// failing with `stale` then, serialized with every other metadata change.
+    /// Applies `attr` unless `is_stale` holds for the current attributes, failing with `stale`
+    /// then, serialized with the connection's other mode and ownership changes.
     fn change_metadata<E: From<Error>>(
         &self,
         node: &Node<Platform, T>,
@@ -603,9 +603,7 @@ where
                 return Err(stale);
             }
         }
-        if attr.valid != 0 {
-            self.setattr_fh(node, fh, attr)?;
-        }
+        self.setattr_fh(node, fh, attr)?;
         Ok(())
     }
 
@@ -630,7 +628,7 @@ where
     }
 
     // TODO: Linux updates the change time even for a chown that changes neither ID, but such a
-    // chown sends no `SETATTR` here. Send `FATTR_CTIME` (protocol 7.23 and later) once there is a
+    // chown sends a `SETATTR` that sets nothing here. Send `FATTR_CTIME` (protocol 7.23 and later) once there is a
     // clock to take the time from.
     // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
     // only the server's own rules apply.
@@ -1251,6 +1249,18 @@ where
         self.chmod_node(&Self::target_node(target), None, mode, checked_user)
     }
 
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<super::UserInfo>,
+    ) -> Result<bool, ChownError> {
+        let (node, fh) = Self::handle_parts(h);
+        self.chown_node(node, fh, user, group, checked_owner)?;
+        Ok(true)
+    }
+
     fn chown(
         &self,
         target: ResolvedTarget<'_>,
@@ -1273,18 +1283,6 @@ where
         } else {
             alloc::boxed::Box::new(fuse)
         })
-    }
-
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<super::UserInfo>,
-    ) -> Result<bool, ChownError> {
-        let (node, fh) = Self::handle_parts(h);
-        self.chown_node(node, fh, user, group, checked_owner)?;
-        Ok(true)
     }
 }
 

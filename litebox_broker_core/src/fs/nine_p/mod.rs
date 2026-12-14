@@ -377,7 +377,8 @@ where
     }
 
     /// Applies `stat`'s `valid` fields unless `is_stale` holds for the `needed` current
-    /// attributes, failing with `stale` then, serialized with every other metadata change.
+    /// attributes, failing with `stale` then, serialized with the connection's other mode and
+    /// ownership changes.
     fn change_metadata<E: From<Error>>(
         &self,
         fid: &client::Fid<Platform>,

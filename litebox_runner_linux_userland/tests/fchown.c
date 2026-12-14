@@ -170,7 +170,7 @@ static void check_not_owner(void) {
     TEST_ASSERT(close(fd) == 0, "close nonowner directory");
 }
 
-// A pipe has no set-ID bits, so changing neither ID succeeds. Linux also changes a pipe's IDs,
+// Changing neither ID of a pipe succeeds. Linux also changes a pipe's IDs,
 // whose ownership LiteBox does not track, so that is not checked.
 static void check_pipe(void) {
     int fds[2];

@@ -490,7 +490,9 @@ fn run_c_test(
     }
     #[cfg(not(target_os = "linux"))]
     assert!(!allow_duplication, "only Linux runners create processes");
-    runner.env(NONOWNER_DIR);
+    if c_test_stem(path) == "fchown" {
+        runner.env(NONOWNER_DIR);
+    }
     if with_exec_child {
         let child = build_c_program(EXEC_CHILD, exec_or_lib);
         // The guest finds the child where the host keeps it.
