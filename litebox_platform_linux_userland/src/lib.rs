@@ -1393,11 +1393,12 @@ fn futex_timeout(
     let timeout = timeout.map(|t| {
         const TEN_POWER_NINE: u128 = 1_000_000_000;
         let nanos: u128 = t.as_nanos();
+        // Linux saturates a relative timeout anyway, so a longer one waits as long as it can.
         let tv_sec = nanos
             .checked_div(TEN_POWER_NINE)
             .unwrap()
             .try_into()
-            .unwrap();
+            .unwrap_or(i64::MAX);
         let tv_nsec = nanos
             .checked_rem(TEN_POWER_NINE)
             .unwrap()
