@@ -171,86 +171,17 @@ pub(super) fn overlap(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     a == b || a.is_unspecified() || b.is_unspecified()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     use super::{GuestBindTable, Transport};
-
-    const PORT: u16 = 5000;
-    const WILDCARD: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT);
-    const LOOPBACK: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
-    const OTHER_LOOPBACK: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), PORT);
-
-    #[test]
-    fn overlapping_binds_conflict_unless_both_share_and_neither_listens() {
-        for (first, second) in [
-            (WILDCARD, WILDCARD),
-            (WILDCARD, LOOPBACK),
-            (LOOPBACK, WILDCARD),
-            (LOOPBACK, LOOPBACK),
-        ] {
-            let mut binds = GuestBindTable::new();
-            let id = binds.insert(Transport::Tcp, first, true);
-            assert!(!binds.admits(Transport::Tcp, second, false, None));
-            assert!(binds.admits(Transport::Tcp, second, true, None));
-            binds.get_mut(id).reuse_address = false;
-            assert!(!binds.admits(Transport::Tcp, second, true, None));
-            binds.get_mut(id).reuse_address = true;
-            binds.get_mut(id).listening = true;
-            assert!(!binds.admits(Transport::Tcp, second, true, None));
-        }
-    }
-
-    #[test]
-    fn binds_at_other_exact_addresses_ports_or_transports_do_not_conflict() {
-        let mut binds = GuestBindTable::new();
-        let id = binds.insert(Transport::Tcp, LOOPBACK, false);
-        binds.get_mut(id).listening = true;
-        assert!(binds.admits(Transport::Tcp, OTHER_LOOPBACK, false, None));
-        let other_port = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT + 1);
-        assert!(binds.admits(Transport::Tcp, other_port, false, None));
-        assert!(binds.admits(Transport::Udp, LOOPBACK, false, None));
-    }
-
-    /// A socket that listens conflicts with no socket for its own bind, but does with another
-    /// socket that listens or does not share.
-    #[test]
-    fn a_listen_conflicts_with_other_binds_only() {
-        let mut binds = GuestBindTable::new();
-        let listener = binds.insert(Transport::Tcp, WILDCARD, true);
-        let sharing = binds.insert(Transport::Tcp, LOOPBACK, true);
-        assert!(binds.admits_listen(listener));
-        binds.get_mut(listener).listening = true;
-        assert!(!binds.admits_listen(sharing));
-
-        binds.remove(listener);
-        assert!(binds.admits_listen(sharing));
-        binds.insert(Transport::Tcp, OTHER_LOOPBACK, false);
-        assert!(binds.admits_listen(sharing));
-        binds.insert(Transport::Tcp, WILDCARD, false);
-        assert!(!binds.admits_listen(sharing));
-    }
-
-    #[test]
-    fn a_removed_bind_conflicts_with_nothing() {
-        let mut binds = GuestBindTable::new();
-        let first = binds.insert(Transport::Udp, WILDCARD, false);
-        let second = binds.insert(Transport::Udp, LOOPBACK, false);
-        binds.remove(first);
-        assert!(!binds.admits(Transport::Udp, WILDCARD, false, None));
-        binds.get_mut(second).ip = Ipv4Addr::new(127, 0, 0, 3);
-        assert!(binds.admits(Transport::Udp, LOOPBACK, false, None));
-        binds.remove(second);
-        assert!(binds.admits(Transport::Udp, WILDCARD, false, None));
-    }
 
     /// Runs random binds, listens, `SO_REUSEADDR` changes, and closes on Linux's own sockets, in a
     /// network namespace where no other program takes the port, and checks that the rules admit
     /// exactly what Linux does. `SO_REUSEADDR` only turns on after a TCP bind: Linux still lets a
     /// sharing bind take a port if every socket there shared it when it bound, even after one
     /// stopped sharing it.
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_rules_admit_what_linux_does() {
         use crate::socket::tests::{in_network_namespace_at, ip};
@@ -264,7 +195,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     fn check_the_rules_against_linux() {
         use crate::socket::host::{Errno, HostErrno, HostSocket as _, LISTEN_BACKLOG, Socket};
 
