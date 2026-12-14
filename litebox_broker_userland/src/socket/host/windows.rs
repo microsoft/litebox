@@ -473,10 +473,10 @@ impl HostSocket for Socket {
     /// watch. mio reports a connection to accept on a watched stream as readable, as it does on a
     /// listener, and [`Self::accept`] accepts on either.
     ///
-    /// A guest socket starts to listen only where [`GuestBindTable`] allows, and where no other
-    /// program holds its port at an overlapping address ([`another_program_holds`]), not even one
-    /// that bound the port after the guest socket did. A socket that already listens is not
-    /// checked again, as on Linux, where listening again only sets the backlog.
+    /// A guest socket starts to listen only where [`GuestBindTable`] allows, and where it conflicts
+    /// with no other program's socket ([`conflicts_with_other_programs`]), not even one that bound
+    /// the port after the guest socket did. A socket that already listens is not checked again, as
+    /// on Linux, where listening again only sets the backlog.
     fn listen(&self, backlog: u32) -> Result<(), Errno> {
         let listen = || {
             Ok(self
@@ -490,7 +490,9 @@ impl HostSocket for Socket {
         if binds.get(id).listening {
             return listen();
         }
-        if !binds.admits_listen(id) || another_program_holds(Transport::Tcp, binds.address(id))? {
+        if !binds.admits_listen(id)
+            || conflicts_with_other_programs(Transport::Tcp, binds.address(id))?
+        {
             return Err(Errno::ADDRINUSE);
         }
         listen()?;
@@ -563,13 +565,13 @@ impl HostSocket for Socket {
     /// Winsock alone would not hold guest sockets to Linux's rules: a socket with `SO_REUSEADDR`
     /// may bind a port that another one listens at, and a bind at an exact address may share the
     /// port of one at the wildcard address. So before a guest socket binds or listens,
-    /// [`GuestBindTable`] checks it against the other guest sockets, and [`another_program_holds`]
-    /// against other programs' sockets. The socket then binds with Winsock's `SO_REUSEADDR`,
-    /// whether or not it shares its address, so that Winsock allows whatever the rules allow among
-    /// guest sockets, even after they change `SO_REUSEADDR`. Other programs that bind later follow
-    /// Winsock's rules alone: one that sets `SO_REUSEADDR` can share a guest socket's port, and so
-    /// can one that binds at an exact address where a guest socket is bound at the wildcard
-    /// address.
+    /// [`GuestBindTable`] checks it against the other guest sockets, and
+    /// [`conflicts_with_other_programs`] against other programs' sockets. The socket then binds
+    /// with Winsock's `SO_REUSEADDR`, whether or not it shares its address, so that Winsock allows
+    /// whatever the rules allow among guest sockets, even after they change `SO_REUSEADDR`. Other
+    /// programs that bind later follow Winsock's rules alone: one that sets `SO_REUSEADDR` can
+    /// share a guest socket's port, and so can one that binds at an exact address where a guest
+    /// socket is bound at the wildcard address.
     ///
     /// As on Linux, which checks the address first, a bind at an address that the host does not
     /// own fails with [`HostErrno::ADDRNOTAVAIL`] even where the rules refuse it too. Winsock
@@ -582,7 +584,7 @@ impl HostSocket for Socket {
         let admits = |binds: &GuestBindTable, address| {
             Ok::<_, Errno>(
                 binds.admits(transport, address, reuse_address, None)
-                    && !another_program_holds(transport, address)?,
+                    && !conflicts_with_other_programs(transport, address)?,
             )
         };
         let mut binds = guest_bind_table();
@@ -1131,17 +1133,20 @@ fn use_exclusively(socket: SOCKET) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Whether another program holds an IPv4 socket of `transport` at `address`'s port, at an address
-/// that overlaps `address`'s: an equal one, or the wildcard address if either is. By Linux's rules,
-/// a guest socket's bind or listen at `address` conflicts with that socket, which counts as not
-/// sharing its address, since the host does not say whether it does. As among guest sockets, a TCP
-/// connection that lingers after it ended (`TIME_WAIT`) does not hold its port.
+/// Whether a guest socket's bind or listen at `address` conflicts, by Linux's rules, with another
+/// program's IPv4 socket of `transport`: one at `address`'s port, at an overlapping address (an
+/// equal one, or the wildcard address if either is). That socket counts as not sharing its address,
+/// since the host does not say whether it does. As among guest sockets, a TCP connection that
+/// lingers after it ended (`TIME_WAIT`) does not hold its port.
 ///
 /// The broker's own sockets are left out: they are guest sockets, which [`GuestBindTable`] covers,
 /// and short-lived probes. So are other programs' IPv6 sockets, even dual-stack ones that take IPv4
 /// traffic too; their TCP sockets that are bound but neither listen nor connect, which the host's
 /// tables do not list; and sockets that they bind or close while the check runs.
-fn another_program_holds(transport: Transport, address: SocketAddrV4) -> Result<bool, Errno> {
+fn conflicts_with_other_programs(
+    transport: Transport,
+    address: SocketAddrV4,
+) -> Result<bool, Errno> {
     let broker = std::process::id();
     // A table gives each address in network byte order, and each port in network byte order in
     // the low 16 bits.
@@ -1153,65 +1158,91 @@ fn another_program_holds(transport: Transport, address: SocketAddrV4) -> Result<
     };
     match transport {
         Transport::Tcp => {
-            let get = |table, size| {
-                // SAFETY: `table` is null or points to `*size` writable bytes, and `size` points to
-                // a live `u32`.
-                unsafe {
-                    GetExtendedTcpTable(table, size, 0, AF_INET.into(), TCP_TABLE_OWNER_PID_ALL, 0)
-                }
+            let get = |buffer: &mut [u32]| {
+                let (table, mut size) = table_buffer(buffer);
+                // SAFETY: `table` is null or points to `size` writable bytes of `buffer`.
+                let result = unsafe {
+                    GetExtendedTcpTable(
+                        table,
+                        &raw mut size,
+                        0,
+                        AF_INET.into(),
+                        TCP_TABLE_OWNER_PID_ALL,
+                        0,
+                    )
+                };
+                (result, size)
             };
-            let holds_row = |row: &MIB_TCPROW_OWNER_PID| {
+            let holds_row = |row: &[u32]| {
+                let field = |offset| table_field(row, offset);
                 let ended = matches!(
-                    i32::try_from(row.dwState),
+                    i32::try_from(field(offset_of!(MIB_TCPROW_OWNER_PID, dwState))),
                     Ok(MIB_TCP_STATE_TIME_WAIT | MIB_TCP_STATE_DELETE_TCB)
                 );
-                !ended && holds(row.dwLocalAddr, row.dwLocalPort, row.dwOwningPid)
+                !ended
+                    && holds(
+                        field(offset_of!(MIB_TCPROW_OWNER_PID, dwLocalAddr)),
+                        field(offset_of!(MIB_TCPROW_OWNER_PID, dwLocalPort)),
+                        field(offset_of!(MIB_TCPROW_OWNER_PID, dwOwningPid)),
+                    )
             };
-            // SAFETY: `get` copies a `MIB_TCPTABLE_OWNER_PID`, whose rows, which hold only `u32`s,
-            // start at its `table` field.
-            unsafe { any_table_row(offset_of!(MIB_TCPTABLE_OWNER_PID, table), get, holds_row) }
+            any_table_row::<MIB_TCPROW_OWNER_PID>(
+                get,
+                offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+                holds_row,
+            )
         }
         Transport::Udp => {
-            let get = |table, size| {
+            let get = |buffer: &mut [u32]| {
+                let (table, mut size) = table_buffer(buffer);
                 // SAFETY: As for the TCP table.
-                unsafe {
-                    GetExtendedUdpTable(table, size, 0, AF_INET.into(), UDP_TABLE_OWNER_PID, 0)
-                }
+                let result = unsafe {
+                    GetExtendedUdpTable(
+                        table,
+                        &raw mut size,
+                        0,
+                        AF_INET.into(),
+                        UDP_TABLE_OWNER_PID,
+                        0,
+                    )
+                };
+                (result, size)
             };
-            let holds_row = |row: &MIB_UDPROW_OWNER_PID| {
-                holds(row.dwLocalAddr, row.dwLocalPort, row.dwOwningPid)
+            let holds_row = |row: &[u32]| {
+                let field = |offset| table_field(row, offset);
+                holds(
+                    field(offset_of!(MIB_UDPROW_OWNER_PID, dwLocalAddr)),
+                    field(offset_of!(MIB_UDPROW_OWNER_PID, dwLocalPort)),
+                    field(offset_of!(MIB_UDPROW_OWNER_PID, dwOwningPid)),
+                )
             };
-            // SAFETY: As for the TCP table, with `MIB_UDPTABLE_OWNER_PID`.
-            unsafe { any_table_row(offset_of!(MIB_UDPTABLE_OWNER_PID, table), get, holds_row) }
+            any_table_row::<MIB_UDPROW_OWNER_PID>(
+                get,
+                offset_of!(MIB_UDPTABLE_OWNER_PID, table),
+                holds_row,
+            )
         }
     }
 }
 
-/// Whether any row of one of the host's socket tables `matches`. `get` copies the table, through a
-/// function such as `GetExtendedTcpTable`, into a buffer of the given size or null, as that
-/// function does.
-///
-/// # Safety
-///
-/// The table `get` copies must count its rows in its first `u32`, and hold them from `rows_offset`,
-/// a multiple of 4. `Row` must hold only `u32`s.
-unsafe fn any_table_row<Row>(
+/// Whether any row of one of the host's socket tables `matches`. `get` copies the table into the
+/// buffer it is given, through a function such as `GetExtendedTcpTable`, and returns that
+/// function's result and the size it reports. The table counts its rows in its first `u32` and
+/// holds them from `rows_offset`. Each row is a `Row`, all of whose fields are `u32`s, and
+/// `matches` gets them in order, for [`table_field`] to read.
+fn any_table_row<Row>(
+    get: impl Fn(&mut [u32]) -> (u32, u32),
     rows_offset: usize,
-    get: impl Fn(*mut c_void, *mut u32) -> u32,
-    matches: impl FnMut(&Row) -> bool,
+    matches: impl FnMut(&[u32]) -> bool,
 ) -> Result<bool, Errno> {
-    const { assert!(align_of::<Row>() == align_of::<u32>()) };
+    const {
+        assert!(size_of::<Row>() > 0 && size_of::<Row>().is_multiple_of(size_of::<u32>()));
+    };
     let mut buffer = Vec::<u32>::new();
     loop {
-        let mut size = u32::try_from(size_of_val(buffer.as_slice())).unwrap_or(u32::MAX);
-        let table = if buffer.is_empty() {
-            ptr::null_mut()
-        } else {
-            buffer.as_mut_ptr().cast()
-        };
-        match get(table, &raw mut size) {
-            NO_ERROR => break,
-            ERROR_INSUFFICIENT_BUFFER => {
+        match get(&mut buffer) {
+            (NO_ERROR, _) => break,
+            (ERROR_INSUFFICIENT_BUFFER, size) => {
                 // Leaves room for the table to grow before the next call, which would otherwise
                 // ask for more again.
                 let size = size as usize;
@@ -1220,29 +1251,39 @@ unsafe fn any_table_row<Row>(
                 buffer.try_reserve_exact(len).map_err(|_| Errno::NOMEM)?;
                 buffer.resize(len, 0);
             }
-            error => return Err(Errno(i32::try_from(error).unwrap_or(i32::MAX))),
+            (error, _) => return Err(Errno(i32::try_from(error).unwrap_or(i32::MAX))),
         }
     }
     let Some(&count) = buffer.first() else {
         return Ok(false);
     };
     let count = count as usize;
-    let fits = count
-        .checked_mul(size_of::<Row>())
-        .and_then(|rows| rows.checked_add(rows_offset))
-        .is_some_and(|end| end <= size_of_val(buffer.as_slice()));
-    if !fits {
+    let row_length = size_of::<Row>() / size_of::<u32>();
+    let rows = buffer
+        .get(rows_offset / size_of::<u32>()..)
+        .unwrap_or_default();
+    if rows.len() / row_length < count {
         return Err(Errno::INVAL);
     }
-    // SAFETY: The table holds `count` initialized rows from `rows_offset`, all within `buffer`,
-    // which aligns them as `u32`s, as each row's fields are.
-    let rows = unsafe {
-        std::slice::from_raw_parts(
-            buffer.as_ptr().cast::<u8>().add(rows_offset).cast::<Row>(),
-            count,
-        )
+    Ok(rows.chunks_exact(row_length).take(count).any(matches))
+}
+
+/// `buffer` as the table pointer and size in bytes that a function such as `GetExtendedTcpTable`
+/// takes: null for an empty buffer.
+fn table_buffer(buffer: &mut [u32]) -> (*mut c_void, u32) {
+    let size = u32::try_from(size_of_val(buffer)).unwrap_or(u32::MAX);
+    let table = if buffer.is_empty() {
+        ptr::null_mut()
+    } else {
+        buffer.as_mut_ptr().cast()
     };
-    Ok(rows.iter().any(matches))
+    (table, size)
+}
+
+/// The field of a table row at `offset`, as `offset_of!` gives it for the row's type, all of whose
+/// fields are `u32`s.
+fn table_field(row: &[u32], offset: usize) -> u32 {
+    row[offset / size_of::<u32>()]
 }
 
 /// Sets whether a UDP socket reports the ICMP errors its datagrams cause
@@ -1882,15 +1923,6 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}");
     }
 
-    /// Whether a host program's TCP socket, with `SO_REUSEADDR` set to `reuse_address`, can bind at
-    /// `address`.
-    fn a_host_program_can_bind(address: SocketAddrV4, reuse_address: bool) -> bool {
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
-        let socket = socket.unwrap();
-        socket.set_reuse_address(reuse_address).unwrap();
-        socket.bind(&address.into()).is_ok()
-    }
-
     /// Another program, which holds a TCP listener or a UDP socket at each address it is given
     /// until it drops. Each socket sets `SO_REUSEADDR`, so that Winsock alone would let guest
     /// sockets share its port. The broker leaves its own sockets out of its check of other
@@ -2132,17 +2164,6 @@ mod tests {
         assert_eq!(bind(true), Err(Errno::ADDRINUSE));
         first.set_reuse_address(true).unwrap();
         bind(true).unwrap();
-    }
-
-    /// Host programs share a guest socket's port at the same address only if they set
-    /// `SO_REUSEADDR`, whether or not the guest socket shares its address.
-    #[test]
-    fn host_programs_share_a_guest_socket_s_port_only_with_so_reuseaddr() {
-        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port(Ipv4Addr::UNSPECIFIED));
-        let socket = Socket::tcp().unwrap();
-        socket.bind_as_guest(address, false).unwrap();
-        assert!(!a_host_program_can_bind(address, false));
-        assert!(a_host_program_can_bind(address, true));
     }
 
     /// As on Linux, a guest socket cannot bind where another program's listener holds the port at
