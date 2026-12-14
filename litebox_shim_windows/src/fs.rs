@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use litebox::LiteBox;
 #[cfg(test)]
-use litebox::fs::errors::ChmodError;
+use litebox::fs::errors::SetSecurityError;
 use litebox::fs::errors::{
     FileStatusError, MkdirError, OpenError, PathError, ReadDirError, RmdirError, UnlinkError,
 };
@@ -70,21 +70,29 @@ impl Namespace {
 pub(crate) struct Fs<Platform: crate::ShimPlatform> {
     litebox: Arc<LiteBox<Platform>>,
     namespace: Namespace,
+    context: litebox::fs::Context,
 }
 
 impl<Platform: crate::ShimPlatform> Fs<Platform> {
-    pub(crate) fn regular(litebox: Arc<LiteBox<Platform>>) -> Self {
+    pub(crate) fn regular(litebox: Arc<LiteBox<Platform>>, context: litebox::fs::Context) -> Self {
         Self {
             litebox,
             namespace: Namespace::Regular,
+            context,
         }
     }
 
-    pub(crate) fn registry(litebox: Arc<LiteBox<Platform>>) -> Self {
+    pub(crate) fn registry(litebox: Arc<LiteBox<Platform>>, context: litebox::fs::Context) -> Self {
         Self {
             litebox,
             namespace: Namespace::Registry,
+            context,
         }
+    }
+
+    /// The context of every request the shim makes, which acts as its configured subject.
+    pub(crate) fn context(&self) -> &litebox::fs::Context {
+        &self.context
     }
 
     fn resolve_path(&self, path: &str) -> Result<String, PathError> {
@@ -132,9 +140,10 @@ impl<Platform: crate::ShimPlatform> Fs<Platform> {
         context: &Context,
         path: &str,
         mode: FileMode,
-    ) -> Result<(), ChmodError> {
+    ) -> Result<(), SetSecurityError> {
         let path = self.resolve_path(path)?;
-        self.litebox.chmod_file(context, None, path.as_str(), mode)
+        self.litebox
+            .set_file_security(context, None, path.as_str(), true, None, None, Some(mode))
     }
 
     pub(crate) fn unlink_file(&self, context: &Context, path: &str) -> Result<(), UnlinkError> {

@@ -3,6 +3,7 @@
 
 //! Syscalls Handlers
 
+pub(crate) mod credentials;
 pub(crate) mod epoll;
 pub(crate) mod fd_cache;
 pub mod file;

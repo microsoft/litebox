@@ -254,7 +254,7 @@ mod tests {
 
     use crate::readiness::ReadinessSink;
     use crate::readiness::tests::TestReadinessSink;
-    use crate::test_support::{ManualTimerProvider, TestBrokerBuilder};
+    use crate::test_support::{ManualTimerProvider, TestBrokerBuilder, deployment_setting};
     use crate::{BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine};
 
     fn spec(value_ns: u64, interval_ns: u64) -> TimerSpec {
@@ -273,7 +273,10 @@ mod tests {
     }
 
     fn builder(rights: ObjectRights) -> TestBrokerBuilder {
-        TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
+        TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(rights),
+            deployment_setting(),
+        )
     }
 
     fn create(

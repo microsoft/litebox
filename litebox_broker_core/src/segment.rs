@@ -827,7 +827,7 @@ mod tests {
             storage::MemoryStorage,
         },
         random::TestRandomProvider,
-        test_support::{TestBroker, TestBrokerBuilder},
+        test_support::{TestBroker, TestBrokerBuilder, deployment_setting},
     };
     use alloc::boxed::Box;
     use litebox_broker_protocol::{
@@ -866,6 +866,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(limits)
         .with_random_provider(Arc::new(TestRandomProvider))
@@ -991,9 +992,10 @@ mod tests {
 
     #[test]
     fn a_read_only_association_changes_no_segments() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::WAIT,
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::WAIT),
+            deployment_setting(),
+        )
         .with_random_provider(Arc::new(TestRandomProvider))
         .with_segment_memory_provider(Arc::new(Provider))
         .build()

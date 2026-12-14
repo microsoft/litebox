@@ -12,8 +12,10 @@ use litebox_broker_core::{
     random::{RandomProvider, RandomProviderError},
     stdio::{StdioOutputStream, StdioProvider, StdioProviderError},
     test_platform::TestRawMutex,
+    test_support::{deployment_setting, subject},
 };
 use litebox_broker_in_process::InProcessBrokerBuilder;
+use litebox_broker_protocol::authority::Privileges;
 use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{RawMutexProvider, WaitWakerProvider};
@@ -124,6 +126,7 @@ fn litebox_reads_the_root_file_system_and_writes_standard_output() {
     let stdio = Arc::new(RecordingStdio::default());
     let broker = InProcessBrokerBuilder::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
+        deployment_setting(),
         tar_with_file("hello.txt", b"hello from the image\n"),
         stdio.clone(),
         Arc::new(FixedRandom),
@@ -131,7 +134,11 @@ fn litebox_reads_the_root_file_system_and_writes_standard_output() {
     .build(Box::leak(Box::new(TestPlatform)))
     .unwrap();
     let (litebox, _process_id, _thread) = broker.create_root_process().unwrap();
-    let context = Context::new();
+    let context = Context::new(Arc::new(
+        litebox
+            .register_subject(&subject(0, 0, Privileges::empty()))
+            .unwrap(),
+    ));
 
     let file = litebox
         .open_file(

@@ -8,8 +8,7 @@
 //! opens retain any backend-specific side effects, such as access-time updates or device I/O.
 //!
 //! As on a Linux read-only mount, removals and renames report a read-only error before looking up
-//! the name, and creations report an existing name first. Unlike Linux, the resolver may report
-//! permission denial before a read-only error for metadata changes, and writable opens are refused
+//! the name, and creations report an existing name first. Unlike Linux, writable opens are refused
 //! even for device nodes.
 
 use alloc::string::String;
@@ -19,17 +18,17 @@ use alloc::vec::Vec;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
-    Backend, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle, FileTerminal,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    Backend, Caller, DirHandle, DirPathResult, FileHandle, FileTerminal, HandleRef, LinkTarget,
+    PermissionCheck, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
+    FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SetSecurityError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::shared_storage::SharedFile;
-use super::{DirEntry, FileStatus, FileType, Mode, OFlags, UserInfo};
+use super::{DirEntry, FileStatus, FileType, OFlags};
+use crate::descriptor::{CheckedOwnership, SecurityChange, SecurityDescriptor};
 use crate::readiness::ReadinessSource;
 
 /// A [`Backend`] that refuses changes to an inner backend.
@@ -45,13 +44,9 @@ impl<B: Backend> ReadOnly<B> {
     }
 }
 
+// Backend-enforced operations are also covered by the open-flag and mutation checks below.
 fn mark_read_only(permissions: &mut PermissionCheck) {
-    match permissions {
-        PermissionCheck::ByResolver(permissions) => permissions.on_read_only_fs = true,
-        PermissionCheck::ByBackend => {
-            // ByBackend backends are covered by the open-flag and mutation checks below.
-        }
-    }
+    permissions.read_only = true;
 }
 
 // Strip APPEND so an Overlay inner backend doesn't copy up on a read-only open.
@@ -74,7 +69,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut resolution = self
             .inner
@@ -237,7 +232,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         &self,
         _parent: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         Err(OpenError::ReadOnlyFileSystem)
     }
@@ -247,7 +242,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         _dir: ResolvedDir<'_>,
         _name: &str,
         _target: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         Err(SymlinkError::ReadOnlyFileSystem)
     }
@@ -256,7 +251,7 @@ impl<B: Backend> Backend for ReadOnly<B> {
         &self,
         _parent: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
@@ -287,42 +282,22 @@ impl<B: Backend> Backend for ReadOnly<B> {
         Err(SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(
+    fn set_security(
         &self,
-        _h: ResolvedTarget<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
+        _target: ResolvedTarget<'_>,
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         _h: HandleRef<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
-    }
-
-    fn try_chown_handle(
-        &self,
-        _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
-    }
-
-    fn chown(
-        &self,
-        _h: ResolvedTarget<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 
     fn subtree(

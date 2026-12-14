@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use litebox_broker_core::test_support::TestBrokerBuilder;
+use litebox_broker_core::test_support::{TestBrokerBuilder, deployment_setting};
 use litebox_broker_core::{CallerCredential, ObjectRights, PolicyEngine};
 use litebox_broker_host::{BrokerHostAssociation, setup_connection};
 use litebox_broker_local::{BrokerLocal, BrokerNotifications};
@@ -74,9 +74,10 @@ fn spawn_host(
     + 'static,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let process = broker
@@ -158,9 +159,10 @@ fn readiness_of(notification: Option<BrokerNotification>) -> ReadinessNotificati
 
 #[test]
 fn host_serves_control_requests_and_notifications_over_shared_rings() {
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .build()
     .unwrap();
     let process = broker

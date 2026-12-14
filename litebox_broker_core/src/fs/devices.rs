@@ -15,17 +15,17 @@ use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, FileTerminal,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, DirHandle, FileHandle, FileTerminal, HandleRef, LinkTarget,
+    PermissionCheck, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError, TruncateError,
+    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SetSecurityError, SymlinkError, SyncError, TruncateError,
     UnlinkError, WalkError, WriteError,
 };
 use super::inode_allocator::InodeAllocator;
-use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
+use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags};
+use crate::descriptor::{CheckedOwnership, SecurityChange, SecurityDescriptor};
 use crate::pseudo_terminal::{ManagerFile, PseudoTerminal, PseudoTerminals, SubsidiaryFile};
 use crate::random::RandomProvider;
 use crate::readiness::{ReadinessRegistration, ReadinessSource};
@@ -109,12 +109,14 @@ impl Device {
     }
 
     fn file_status(self, devices: &Devices) -> FileStatus {
+        let system = devices.alloc.setting().system;
         match self {
             Device::Stdin | Device::Stdout | Device::Stderr => FileStatus {
                 file_type: FileType::CharacterDevice,
                 mode: Mode::RUSR | Mode::WUSR | Mode::WGRP,
                 size: 0,
-                owner: UserInfo::ROOT,
+                owner: system.owner,
+                group: system.group,
                 times: None,
                 node_info: devices.stdio_inode,
                 blksize: STDIO_BLOCK_SIZE,
@@ -123,7 +125,8 @@ impl Device {
                 file_type: FileType::CharacterDevice,
                 mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
                 size: 0,
-                owner: UserInfo::ROOT,
+                owner: system.owner,
+                group: system.group,
                 times: None,
                 node_info: devices.tty_inode,
                 blksize: STDIO_BLOCK_SIZE,
@@ -132,7 +135,8 @@ impl Device {
                 file_type: FileType::CharacterDevice,
                 mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
                 size: 0,
-                owner: UserInfo::ROOT,
+                owner: system.owner,
+                group: system.group,
                 times: None,
                 node_info: devices.null_inode,
                 blksize: NULL_BLOCK_SIZE,
@@ -141,7 +145,8 @@ impl Device {
                 file_type: FileType::CharacterDevice,
                 mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
                 size: 0,
-                owner: UserInfo::ROOT,
+                owner: system.owner,
+                group: system.group,
                 times: None,
                 node_info: devices.urandom_inode,
                 blksize: URANDOM_BLOCK_SIZE,
@@ -150,7 +155,8 @@ impl Device {
                 file_type: FileType::CharacterDevice,
                 mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
                 size: 0,
-                owner: UserInfo::ROOT,
+                owner: system.owner,
+                group: system.group,
                 times: None,
                 node_info: devices.ptmx_inode,
                 blksize: STDIO_BLOCK_SIZE,
@@ -185,7 +191,7 @@ pub struct Devices {
     pseudo_terminals: PseudoTerminals,
     /// Allocated the directories' and devices' inodes. It must allocate no more,
     /// since subsidiaries' inode numbers start at `first_pts_ino`.
-    _alloc: InodeAllocator,
+    alloc: InodeAllocator,
 }
 
 impl Devices {
@@ -231,7 +237,7 @@ impl Devices {
             stdio,
             random,
             pseudo_terminals: PseudoTerminals::new(),
-            _alloc: allocator,
+            alloc: allocator,
         }
     }
 
@@ -241,11 +247,13 @@ impl Devices {
     }
 
     fn subsidiary_status(&self, index: u32) -> FileStatus {
+        let system = self.alloc.setting().system;
         FileStatus {
             file_type: FileType::CharacterDevice,
             mode: Mode::RUSR | Mode::WUSR | Mode::WGRP,
             size: 0,
-            owner: UserInfo::ROOT,
+            owner: system.owner,
+            group: system.group,
             times: None,
             node_info: NodeInfo {
                 dev: self.pts_inode.dev,
@@ -351,7 +359,7 @@ impl Backend for Devices {
     fn root(&self, _caller: Caller<'_>) -> Result<ResolvedDir<'_>, WalkError> {
         Ok(ResolvedDir::from_typed::<Self>(
             DeviceDirHandle::Root,
-            PermissionCheck::ByBackend,
+            PermissionCheck::BY_BACKEND,
         ))
     }
 
@@ -360,7 +368,7 @@ impl Backend for Devices {
         _caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        _authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        _authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         if components.is_empty() {
             return Ok(Resolution::Found(ResolvedTarget::Dir(from)));
@@ -388,7 +396,7 @@ impl Backend for Devices {
                     return Ok(Resolution::Found(ResolvedTarget::File(
                         ResolvedFile::from_typed::<Self>(
                             DeviceResolvedFile(target),
-                            PermissionCheck::ByBackend,
+                            PermissionCheck::BY_BACKEND,
                             FileType::CharacterDevice,
                         ),
                     )));
@@ -401,7 +409,7 @@ impl Backend for Devices {
                 }
                 None if index + 1 == components.len() => {
                     return Ok(Resolution::MissingFinal {
-                        parent: ResolvedDir::from_typed::<Self>(dir, PermissionCheck::ByBackend),
+                        parent: ResolvedDir::from_typed::<Self>(dir, PermissionCheck::BY_BACKEND),
                     });
                 }
                 None => {
@@ -413,7 +421,7 @@ impl Backend for Devices {
             }
         }
         Ok(Resolution::Found(ResolvedTarget::Dir(
-            ResolvedDir::from_typed::<Self>(dir, PermissionCheck::ByBackend),
+            ResolvedDir::from_typed::<Self>(dir, PermissionCheck::BY_BACKEND),
         )))
     }
 
@@ -442,7 +450,7 @@ impl Backend for Devices {
     fn walking_dir_at<'a>(&'a self, dir: &DirHandle) -> Result<ResolvedDir<'a>, WalkError> {
         Ok(ResolvedDir::from_typed::<Self>(
             *dir.get_typed::<Self>(),
-            PermissionCheck::ByBackend,
+            PermissionCheck::BY_BACKEND,
         ))
     }
 
@@ -527,7 +535,7 @@ impl Backend for Devices {
         self.open_file(
             ResolvedFile::from_typed::<Self>(
                 DeviceResolvedFile(target),
-                PermissionCheck::ByBackend,
+                PermissionCheck::BY_BACKEND,
                 FileType::CharacterDevice,
             ),
             flags,
@@ -687,7 +695,8 @@ impl Backend for Devices {
                 file_type: FileType::Directory,
                 mode: Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
                 size: super::DEFAULT_DIRECTORY_SIZE,
-                owner: UserInfo::ROOT,
+                owner: self.alloc.setting().system.owner,
+                group: self.alloc.setting().system.group,
                 times: None,
                 node_info: match h.get_typed::<Self>() {
                     DeviceDirHandle::Root => self.root_inode,
@@ -719,7 +728,7 @@ impl Backend for Devices {
         &self,
         _dir: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         Err(OpenError::ReadOnlyFileSystem)
     }
@@ -729,7 +738,7 @@ impl Backend for Devices {
         _dir: ResolvedDir<'_>,
         _name: &str,
         _target: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         Err(SymlinkError::ReadOnlyFileSystem)
     }
@@ -738,7 +747,7 @@ impl Backend for Devices {
         &self,
         _dir: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
@@ -769,41 +778,21 @@ impl Backend for Devices {
         Ok(())
     }
 
-    fn chmod(
+    fn set_security(
         &self,
-        _h: ResolvedTarget<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
+        _target: ResolvedTarget<'_>,
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         _h: HandleRef<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
-    }
-
-    fn chown(
-        &self,
-        _h: ResolvedTarget<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
-    }
-
-    fn try_chown_handle(
-        &self,
-        _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 }

@@ -7,14 +7,15 @@ use alloc::{string::String, sync::Arc};
 use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
+use litebox_broker_protocol::authority::{Principal, Subject};
 use litebox_broker_protocol::fd::{
     FdFileOperation, FdIoTarget, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
-    DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
-    FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, FileUser,
-    MAX_FILE_TRANSFER_SIZE, PathAnchor, ReadDirectoryResponse, SetFileTimes,
-    encode_directory_entries_chunk,
+    AccessMasks, DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError,
+    FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags,
+    MAX_FILE_TRANSFER_SIZE, PathAnchor, ReadDirectoryResponse, Rights, SetFileSecurity,
+    SetFileTimes, encode_directory_entries_chunk,
 };
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::terminal::{TerminalOperation, TerminalResponse};
@@ -25,12 +26,13 @@ use litebox_platform::sync::{RawSyncPrimitivesProvider, RwLock};
 use super::OFlags;
 use super::backend::Caller;
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError, SymlinkError,
-    SyncError, TruncateError, UnlinkError, WalkError, WriteError,
+    FileStatusError, MapSharedError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
+    RenameError, RmdirError, SeekError, SetSecurityError, SetTimesError, SymlinkError, SyncError,
+    TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::resolver::{Context, DirAnchor, PathOutcome, Resolver, ResolverEntry};
 use super::shared_storage::{SharedFileMapping, SharedMapping};
+use crate::descriptor::{Access, AccessError, SecurityChange, SecurityDescriptor};
 use crate::object::{ObjectEntry, ObjectRights};
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessSource};
 use crate::terminal::TerminalEndpoint;
@@ -195,11 +197,16 @@ impl HeldObject {
         }
     }
 
-    fn status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus> {
+    /// The held object's status, with whether it is on a read-only filesystem.
+    fn access_status(&self, caller: Caller<'_>) -> ServiceResult<(FileStatus, bool)> {
         match &self.0 {
             Held::File(held) if held.rights.is_empty() => Ok(Err(FileError::AccessNotAllowed)),
-            Held::File(held) => held.file.state.handle_status(caller),
-            Held::Other { object, .. } => Ok(Ok(object.read().non_file_status()?)),
+            Held::File(held) => Ok(held
+                .file
+                .state
+                .handle_status(caller)?
+                .map(|status| (status, held.file.state.read_only()))),
+            Held::Other { object, .. } => Ok(Ok((non_file_status(&object.read(), caller)?, false))),
         }
     }
 
@@ -228,7 +235,7 @@ impl HeldObject {
                 }
                 let object = object.read();
                 let inode = PathOnlyObject {
-                    status: object.non_file_status()?,
+                    status: non_file_status(&object, context.caller())?,
                     path: object.non_file_path()?,
                 };
                 Ok(inode.open(flags).map(|file| HeldFile {
@@ -238,6 +245,11 @@ impl HeldObject {
             }
         }
     }
+}
+
+fn non_file_status(object: &ObjectEntry, caller: Caller<'_>) -> Result<FileStatus> {
+    let process = caller.process().ok_or(BrokerError::Internal)?;
+    object.non_file_status(&process.core().file_service)
 }
 
 impl ObjectEntry {
@@ -277,16 +289,16 @@ trait OpenFile: Send + Sync {
         mode: DirectoryReadMode,
     ) -> ServiceResult<ReadDirectoryResponse>;
     fn handle_status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus>;
+    /// Whether the open object is on a read-only filesystem.
+    fn read_only(&self) -> bool;
     fn handle_path(&self, caller: Caller<'_>) -> ServiceResult<String>;
     fn get_status_flags(&self) -> FileStatusFlags;
     fn set_status_flags(&self, mask: FileOpenFlags, flags: FileOpenFlags) -> Result<()>;
     fn set_times(&self, context: Context<'_>, times: &SetFileTimes) -> ServiceResult<()>;
-    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()>;
-    fn chown_handle(
+    fn set_security_handle(
         &self,
         context: Context<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
+        change: SecurityChange,
     ) -> ServiceResult<()>;
     fn as_any(&self) -> &dyn Any;
 }
@@ -372,6 +384,10 @@ impl OpenFile for PathOnlyObject {
         Ok(Ok(self.status))
     }
 
+    fn read_only(&self) -> bool {
+        false
+    }
+
     fn handle_path(&self, _caller: Caller<'_>) -> ServiceResult<String> {
         Ok(Ok(String::from(self.path)))
     }
@@ -391,17 +407,16 @@ impl OpenFile for PathOnlyObject {
         Ok(Err(FileError::NotSupported))
     }
 
-    fn chmod_handle(&self, _context: Context<'_>, _mode: FileMode) -> ServiceResult<()> {
-        Ok(Err(FileError::PathOnly))
-    }
-
-    fn chown_handle(
+    fn set_security_handle(
         &self,
         _context: Context<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
+        change: SecurityChange,
     ) -> ServiceResult<()> {
-        Ok(non_file_chown(user, group))
+        Ok(if change.access.is_some() {
+            Err(FileError::PathOnly)
+        } else {
+            non_file_chown(change.owner, change.group)
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -418,7 +433,8 @@ struct ResolverFile<Platform: RawSyncPrimitivesProvider, Backend: super::backend
 mod private {
     use super::{
         Any, Arc, AtomicUsize, BrokerError, Context, DirAnchor, File, FileAccessMode, FileMode,
-        FileOpenFlags, FileStatus, HeldFile, ServiceResult, String, TerminalEndpoint,
+        FileOpenFlags, FileStatus, HeldFile, SecurityChange, ServiceResult, String,
+        TerminalEndpoint,
     };
 
     // `Any` lets an open file find whether the service of the process using it is a view of its own.
@@ -451,13 +467,14 @@ mod private {
             Err(BrokerError::UnsupportedOperation)
         }
 
+        /// The status of the object `path` names, with whether it is on a read-only filesystem.
         fn path_status(
             &self,
             _directory: Option<&File>,
             _path: &str,
             _context: Context<'_>,
             _follow_symlinks: bool,
-        ) -> ServiceResult<FileStatus> {
+        ) -> ServiceResult<(FileStatus, bool)> {
             Err(BrokerError::UnsupportedOperation)
         }
 
@@ -470,24 +487,13 @@ mod private {
             Err(BrokerError::UnsupportedOperation)
         }
 
-        fn chmod(
-            &self,
-            _directory: Option<&File>,
-            _path: &str,
-            _context: Context<'_>,
-            _mode: FileMode,
-        ) -> ServiceResult<()> {
-            Err(BrokerError::UnsupportedOperation)
-        }
-
-        fn chown(
+        fn set_security(
             &self,
             _directory: Option<&File>,
             _path: &str,
             _context: Context<'_>,
             _follow_symlinks: bool,
-            _user: Option<u32>,
-            _group: Option<u32>,
+            _change: SecurityChange,
         ) -> ServiceResult<()> {
             Err(BrokerError::UnsupportedOperation)
         }
@@ -687,19 +693,19 @@ where
         path: &str,
         context: Context<'_>,
         follow_symlinks: bool,
-    ) -> ServiceResult<FileStatus> {
-        let mut status = match self.status_or_held(
+    ) -> ServiceResult<(FileStatus, bool)> {
+        let (mut status, read_only) = match self.status_or_held(
             context.with_service(self),
             self.directory_anchor(directory)?,
             path,
             follow_symlinks,
         ) {
-            Ok(PathOutcome::Value(status)) => status,
-            Ok(PathOutcome::Object(object)) => return object.status(context.caller()),
+            Ok(PathOutcome::Value(value)) => value,
+            Ok(PathOutcome::Object(object)) => return object.access_status(context.caller()),
             Err(error) => return Ok(Err(file_status_error(error))),
         };
         mask_status_mode(&mut status);
-        Ok(Ok(status))
+        Ok(Ok((status, read_only)))
     }
 
     fn read_link(
@@ -717,42 +723,23 @@ where
         .map_err(file_walk_error))
     }
 
-    fn chmod(
-        &self,
-        directory: Option<&File>,
-        path: &str,
-        context: Context<'_>,
-        mode: FileMode,
-    ) -> ServiceResult<()> {
-        Ok(Resolver::chmod(
-            self,
-            context.with_service(self),
-            self.directory_anchor(directory)?,
-            path,
-            mode & FileMode::SUPPORTED,
-        )
-        .map_err(file_chmod_error))
-    }
-
-    fn chown(
+    fn set_security(
         &self,
         directory: Option<&File>,
         path: &str,
         context: Context<'_>,
         follow_symlinks: bool,
-        user: Option<u32>,
-        group: Option<u32>,
+        change: SecurityChange,
     ) -> ServiceResult<()> {
-        Ok(Resolver::chown(
+        Ok(Resolver::set_security(
             self,
             context.with_service(self),
             self.directory_anchor(directory)?,
             path,
             follow_symlinks,
-            user,
-            group,
+            change,
         )
-        .map_err(file_chown_error))
+        .map_err(file_set_security_error))
     }
 
     fn unlink(
@@ -1190,6 +1177,10 @@ where
         Ok(Ok(status))
     }
 
+    fn read_only(&self) -> bool {
+        self.entry.read().read_only()
+    }
+
     fn handle_path(&self, caller: Caller<'_>) -> ServiceResult<String> {
         let view = caller_view(caller)?;
         let entry = self.entry.read();
@@ -1244,24 +1235,15 @@ where
         })
     }
 
-    fn chmod_handle(&self, context: Context<'_>, mode: FileMode) -> ServiceResult<()> {
-        self.change_metadata(context.caller(), |resolver, entry| {
-            resolver
-                .chmod_handle(context, entry, mode & FileMode::SUPPORTED)
-                .map_err(file_chmod_error)
-        })
-    }
-
-    fn chown_handle(
+    fn set_security_handle(
         &self,
         context: Context<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
+        change: SecurityChange,
     ) -> ServiceResult<()> {
         self.change_metadata(context.caller(), |resolver, entry| {
             resolver
-                .chown_handle(context, entry, user, group)
-                .map_err(file_chown_error)
+                .set_security_handle(context, entry, change)
+                .map_err(file_set_security_error)
         })
     }
 
@@ -1287,19 +1269,20 @@ pub fn open(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
     access: FileAccessMode,
     flags: FileOpenFlags,
     mode: FileMode,
     readiness_sink: &Arc<dyn ReadinessSink>,
 ) -> Result<FileResult<ObjectHandle>> {
     let rights = process.require_object_rights(open_required_rights(access, flags)?)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, directory, path, |directory| {
         let mut reference = process.reserve_object_reference(rights)?;
         let HeldFile { file, rights } = match process.file_service()?.open(
             directory,
             path,
-            Context::new(user, Caller::new(process)),
+            Context::new(&subject, Caller::new(process)),
             access,
             flags,
             mode,
@@ -1335,13 +1318,13 @@ pub(crate) fn open_without_reference(
     process: &BrokerProcess,
     anchor: PathAnchor,
     path: &str,
-    user: FileUser,
+    subject: &Subject,
     access: FileAccessMode,
     flags: FileOpenFlags,
     mode: FileMode,
 ) -> ServiceResult<(File, FileStatus)> {
     Ok(
-        open_held_without_reference(process, anchor, path, user, access, flags, mode)?
+        open_held_without_reference(process, anchor, path, subject, access, flags, mode)?
             .map(|(held, status)| (held.file, status)),
     )
 }
@@ -1350,7 +1333,7 @@ fn open_held_without_reference(
     process: &BrokerProcess,
     anchor: PathAnchor,
     path: &str,
-    user: FileUser,
+    subject: &Subject,
     access: FileAccessMode,
     flags: FileOpenFlags,
     mode: FileMode,
@@ -1361,7 +1344,7 @@ fn open_held_without_reference(
         let held = match process.file_service()?.open(
             dir,
             path,
-            Context::new(user, caller),
+            Context::new(subject, caller),
             access,
             flags,
             mode,
@@ -1492,30 +1475,42 @@ pub fn fd_operation(
     Ok(response.unwrap_or_else(FdResponse::FileFailed))
 }
 
-/// Changes the attributes of the filesystem object `target` names in `process`.
+/// Changes the attributes of the filesystem object `target` names in `process`, acting as a
+/// subject `caller` holds (`process` is `caller` or its pending child).
 pub fn file_attribute_operation(
     process: &BrokerProcess,
+    caller: &BrokerProcess,
     target: FileTarget,
     operation: FileAttributeOperation,
 ) -> Result<FdResponse> {
-    let rejects_path_only = matches!(
-        operation,
-        FileAttributeOperation::Chown {
-            allow_path: false,
+    // Whether a path-only target (an `O_PATH` fd or the working directory) is refused.
+    let (subject, rejects_path_only) = match operation {
+        FileAttributeOperation::SetTimes { subject, .. } => (subject, false),
+        FileAttributeOperation::SetSecurity {
+            subject,
+            access,
+            allow_path,
             ..
-        }
-    );
+        } => (subject, !allow_path || access.is_some()),
+    };
+    let subject = caller.subject(subject)?;
+    let context = Context::new(&subject, Caller::new(process));
     let file = match target {
         FileTarget::Fd(fd) => {
             let Some(file) = process.fd_file(fd)? else {
                 return Ok(match operation {
                     FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
-                    FileAttributeOperation::Chown { owner, group, .. } => {
+                    FileAttributeOperation::SetSecurity {
+                        owner,
+                        group,
+                        access: None,
+                        ..
+                    } => {
                         process.require_object_rights(ObjectRights::WRITE)?;
                         non_file_chown(owner, group)
                             .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done)
                     }
-                    FileAttributeOperation::Chmod { .. } => {
+                    FileAttributeOperation::SetSecurity { .. } => {
                         FdResponse::FileFailed(FileError::NotSupported)
                     }
                 });
@@ -1528,39 +1523,49 @@ pub fn file_attribute_operation(
         }
         FileTarget::Cwd => {
             process.require_object_rights(ObjectRights::WRITE)?;
-            if rejects_path_only || matches!(operation, FileAttributeOperation::Chmod { .. }) {
+            if rejects_path_only {
                 return Ok(FdResponse::FileFailed(FileError::PathOnly));
             }
-            match cwd_or_root(process)? {
+            match cwd_or_root(process, &subject)? {
                 Ok(held) => held.file,
                 Err(error) => return Ok(FdResponse::FileFailed(error)),
             }
         }
     };
     let response = match operation {
-        FileAttributeOperation::SetTimes { user, times } => file
-            .state
-            .set_times(Context::new(user, Caller::new(process)), &times)?,
-        FileAttributeOperation::Chmod { user, mode } => file
-            .state
-            .chmod_handle(Context::new(user, Caller::new(process)), mode)?,
-        FileAttributeOperation::Chown {
-            user, owner, group, ..
+        FileAttributeOperation::SetTimes { times, .. } => file.state.set_times(context, &times)?,
+        FileAttributeOperation::SetSecurity {
+            owner,
+            group,
+            access,
+            ..
         } => file
             .state
-            .chown_handle(Context::new(user, Caller::new(process)), owner, group)?,
+            .set_security_handle(context, security_change(owner, group, access))?,
     };
     Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
 }
 
-/// Handles a chown of an object other than a file. Its ownership is not tracked, so only a
-/// change of neither ID succeeds.
+/// Handles an ownership change of an object other than a file. Its ownership is not tracked, so
+/// only a change of neither the owner nor the group succeeds.
 // TODO: Track the ownership of pipes, sockets, and other non-file objects.
-fn non_file_chown(user: Option<u32>, group: Option<u32>) -> FileResult<()> {
-    if user.is_none() && group.is_none() {
+fn non_file_chown(owner: Option<Principal>, group: Option<Principal>) -> FileResult<()> {
+    if owner.is_none() && group.is_none() {
         Ok(())
     } else {
         Err(FileError::NotSupported)
+    }
+}
+
+fn security_change(
+    owner: Option<Principal>,
+    group: Option<Principal>,
+    access: Option<FileMode>,
+) -> SecurityChange {
+    SecurityChange {
+        owner,
+        group,
+        access: access.map(|mode| Access::Mode(mode & FileMode::SUPPORTED)),
     }
 }
 
@@ -1665,14 +1670,15 @@ pub fn chdir(
     pending_child: Option<ProcessId>,
     anchor: PathAnchor,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> ServiceResult<()> {
+    let subject = process.subject(subject)?;
     with_cwd_process(process, pending_child, |target| {
         let (dir, status) = match open_held_without_reference(
             process,
             anchor,
             path,
-            user,
+            &subject,
             FileAccessMode::ReadOnly,
             FileOpenFlags::PATH | FileOpenFlags::DIRECTORY,
             FileMode::empty(),
@@ -1680,7 +1686,7 @@ pub fn chdir(
             Ok(dir) => dir,
             Err(error) => return Ok(Err(error)),
         };
-        enter_directory(target, pending_child.is_some(), dir, status, user)
+        enter_directory(target, pending_child.is_some(), dir, status, &subject)
     })?
 }
 
@@ -1689,8 +1695,9 @@ pub fn fchdir(
     process: &BrokerProcess,
     pending_child: Option<ProcessId>,
     fd: GuestFd,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> ServiceResult<()> {
+    let subject = process.subject(subject)?;
     process.with_fd_target(pending_child, |target| {
         let (file, rights, _) = target.fd_file_with_rights(fd, None)?;
         let Some(file) = file else {
@@ -1702,7 +1709,7 @@ pub fn fchdir(
             Err(error) => return Ok(Err(error)),
         };
         let dir = HeldFile { file, rights };
-        enter_directory(target, pending_child.is_some(), dir, status, user)
+        enter_directory(target, pending_child.is_some(), dir, status, &subject)
     })
 }
 
@@ -1711,19 +1718,15 @@ fn enter_directory(
     pending: bool,
     dir: HeldFile,
     status: FileStatus,
-    user: FileUser,
+    subject: &Subject,
 ) -> ServiceResult<()> {
     if status.file_type != super::FileType::Directory {
         return Ok(Err(FileError::ComponentNotDirectory));
     }
-    let search = if user.user == status.owner.user {
-        FileMode::XUSR
-    } else if user.group == status.owner.group {
-        FileMode::XGRP
-    } else {
-        FileMode::XOTH
-    };
-    if user.user != 0 && !status.mode.contains(search) {
+    if SecurityDescriptor::from(&status)
+        .check(subject, Rights::TRAVERSE, false)
+        .is_err()
+    {
         return Ok(Err(FileError::NoSearchPermissions));
     }
     target.replace_cwd(dir, pending)?;
@@ -1775,21 +1778,34 @@ fn held_file_path(
 
 /// Reads the status of the object `target` names in `process`, including a removed working
 /// directory.
-pub fn stat(process: &BrokerProcess, target: FileTarget) -> Result<FdResponse> {
+///
+/// `subject`, which `caller` holds, looks up `/` for a process without a working directory
+/// (`process` is `caller` or its pending child).
+pub fn stat(
+    process: &BrokerProcess,
+    caller: &BrokerProcess,
+    target: FileTarget,
+    subject: ObjectHandle,
+) -> Result<FdResponse> {
     match target {
         FileTarget::Fd(fd) => process.fd_stat(fd),
         FileTarget::Cwd => {
             process.require_object_rights(ObjectRights::WAIT)?;
             let cwd = process.fs_state.cwd.lock().clone();
-            let status = match cwd {
-                Some(held) => held.file.status(process)?,
+            let status = if let Some(held) = cwd {
+                held.file.status(process)?
+            } else {
                 // Without a working directory, read `/` by path rather than opening it.
-                None => process.file_service()?.path_status(
-                    None,
-                    "/",
-                    Context::new(FileUser::ROOT, Caller::new(process)),
-                    true,
-                )?,
+                let subject = caller.subject(subject)?;
+                process
+                    .file_service()?
+                    .path_status(
+                        None,
+                        "/",
+                        Context::new(&subject, Caller::new(process)),
+                        true,
+                    )?
+                    .map(|(status, _)| status)
             };
             Ok(status.map_or_else(FdResponse::FileFailed, FdResponse::Stat))
         }
@@ -1797,7 +1813,7 @@ pub fn stat(process: &BrokerProcess, target: FileTarget) -> Result<FdResponse> {
 }
 
 /// Returns `process`'s working directory, or `/` if it has not set one.
-fn cwd_or_root(process: &BrokerProcess) -> ServiceResult<HeldFile> {
+fn cwd_or_root(process: &BrokerProcess, subject: &Subject) -> ServiceResult<HeldFile> {
     if let Some(held) = process.fs_state.cwd.lock().clone() {
         return Ok(Ok(held));
     }
@@ -1805,7 +1821,7 @@ fn cwd_or_root(process: &BrokerProcess) -> ServiceResult<HeldFile> {
         process,
         PathAnchor::None,
         "/",
-        FileUser::ROOT,
+        subject,
         FileAccessMode::ReadOnly,
         FileOpenFlags::PATH | FileOpenFlags::DIRECTORY,
         FileMode::empty(),
@@ -1868,10 +1884,11 @@ pub fn path_status(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
     follow_symlinks: bool,
 ) -> Result<FileResult<FileStatus>> {
     process.require_object_rights(ObjectRights::WAIT)?;
+    let subject = process.subject(subject)?;
     let directory = directory.into();
     with_path_anchor(process, directory, path, |dir| {
         if follow_symlinks
@@ -1885,13 +1902,128 @@ pub fn path_status(
         {
             return result;
         }
-        process.file_service()?.path_status(
-            dir,
-            path,
-            Context::new(user, Caller::new(process)),
-            follow_symlinks,
-        )
+        Ok(process
+            .file_service()?
+            .path_status(
+                dir,
+                path,
+                Context::new(&subject, Caller::new(process)),
+                follow_symlinks,
+            )?
+            .map(|(status, _)| status))
     })
+}
+
+/// Checks whether `subject` holds the rights `masks` selects on the object `path` names,
+/// resolving a relative `path` from `directory` with the same subject. An empty `path` names
+/// `directory` itself (the working directory, or `/` without one, for
+/// [`PathAnchor::Cwd`]), with no search check. An empty mask checks that the object exists;
+/// a failure to read its status is reported in every case.
+pub fn check_access(
+    process: &BrokerProcess,
+    directory: PathAnchor,
+    path: &str,
+    subject: ObjectHandle,
+    follow_symlinks: bool,
+    masks: AccessMasks,
+) -> Result<FileResult<()>> {
+    let subject = process.subject(subject)?;
+    let status = if path.is_empty() {
+        anchor_access_status(process, directory, &subject)?
+    } else {
+        process.require_object_rights(ObjectRights::WAIT)?;
+        let context = Context::new(&subject, Caller::new(process));
+        with_path_anchor(process, directory, path, |dir| {
+            if follow_symlinks
+                && let Some(result) = with_proc_fd(process, directory, dir, path, |target, fd| {
+                    let (object, rights) = target.fd_object(fd)?;
+                    HeldObject::from_object(object, rights).access_status(Caller::new(target))
+                })
+            {
+                return result;
+            }
+            process
+                .file_service()?
+                .path_status(dir, path, context, follow_symlinks)
+        })?
+    };
+    Ok(status.and_then(|(status, read_only)| {
+        let rights = match status.file_type {
+            super::FileType::RegularFile => masks.file,
+            super::FileType::Directory => masks.directory,
+            _ => masks.other,
+        };
+        // Like Linux, writing a device, FIFO or socket node's data does not write the filesystem,
+        // so a read-only mount leaves only that right of such a node writable.
+        let data = if matches!(
+            status.file_type,
+            super::FileType::RegularFile
+                | super::FileType::Directory
+                | super::FileType::SymbolicLink
+        ) {
+            Rights::empty()
+        } else {
+            rights & Rights::WRITE
+        };
+        let descriptor = SecurityDescriptor::from(&status);
+        descriptor
+            .check(&subject, rights - data, read_only)
+            .and_then(|()| descriptor.check(&subject, data, false))
+            .map_err(|error| match error {
+                AccessError::ReadOnly => FileError::ReadOnlyFs,
+                AccessError::Denied | AccessError::NotOwner => FileError::AccessNotAllowed,
+            })
+    }))
+}
+
+/// The status of the object `anchor` names itself, with whether it is on a read-only
+/// filesystem; `subject` reads `/` for a process without a working directory.
+fn anchor_access_status(
+    process: &BrokerProcess,
+    anchor: PathAnchor,
+    subject: &Subject,
+) -> ServiceResult<(FileStatus, bool)> {
+    match anchor {
+        PathAnchor::None | PathAnchor::PendingRoot(_) => Ok(Err(FileError::NoSuchFileOrDirectory)),
+        PathAnchor::Object(handle) => {
+            let (object, rights) = process.authorized_reference_with_any_rights(
+                handle,
+                ObjectRights::WAIT | ObjectRights::WRITE,
+            )?;
+            HeldObject::from_object(object, rights).access_status(Caller::new(process))
+        }
+        PathAnchor::Cwd { pending_child } => {
+            // As for `stat`, the working directory is not a held reference with its own rights,
+            // and it (or `/` without one) is read as the process whose working directory it is.
+            process.require_object_rights(ObjectRights::WAIT)?;
+            with_cwd_process(process, pending_child, |target| {
+                let cwd = target.fs_state.cwd.lock().clone();
+                match cwd {
+                    Some(held) => HeldObject::from_file(held).access_status(Caller::new(target)),
+                    None => target.file_service()?.path_status(
+                        None,
+                        "/",
+                        Context::new(subject, Caller::new(target)),
+                        true,
+                    ),
+                }
+            })?
+        }
+        PathAnchor::Fd(fd) | PathAnchor::PendingFd { fd, .. } => {
+            let pending_child = match anchor {
+                PathAnchor::PendingFd { child, .. } => Some(child),
+                _ => None,
+            };
+            // As for `stat`, a descriptor is read as the process whose table holds it.
+            match process.with_fd_target(pending_child, |target| {
+                let (object, rights) = target.fd_object(fd)?;
+                HeldObject::from_object(object, rights).access_status(Caller::new(target))
+            }) {
+                Err(BrokerError::UnknownObject) => Ok(Err(FileError::BadDescriptor)),
+                result => result,
+            }
+        }
+    }
 }
 
 /// Reads the target of a symbolic link, resolving a relative `path` from `directory`.
@@ -1900,9 +2032,10 @@ pub fn read_link(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<String>> {
     process.require_object_rights(ObjectRights::WAIT)?;
+    let subject = process.subject(subject)?;
     let directory = directory.into();
     with_path_anchor(process, directory, path, |dir| {
         if let Some(result) = with_proc_fd(process, directory, dir, path, BrokerProcess::fd_path) {
@@ -1910,12 +2043,13 @@ pub fn read_link(
         }
         process
             .file_service()?
-            .read_link(dir, path, Context::new(user, Caller::new(process)))
+            .read_link(dir, path, Context::new(&subject, Caller::new(process)))
     })
 }
 
 // Pending vfork children still resolve procfs as their parent. Use the child's descriptor
-// table for direct stat/readlink lookups until procfs can resolve these as the child.
+// table for direct stat, readlink and access-check lookups until procfs can resolve these as
+// the child.
 // XXX: Only exact `/proc/self/fd/<n>` names are redirected. `/proc/<child pid>/fd/<n>`, paths
 // through a descriptor (`/proc/self/fd/<n>/...`), and other procfs lookups still see the parent.
 fn with_proc_fd<T>(
@@ -1960,13 +2094,14 @@ fn with_proc_fd<T>(
 pub fn set_times(
     process: &BrokerProcess,
     handle: ObjectHandle,
-    user: FileUser,
+    subject: ObjectHandle,
     times: &SetFileTimes,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
     file.state
-        .set_times(Context::new(user, Caller::new(process)), times)
+        .set_times(Context::new(&subject, Caller::new(process)), times)
 }
 
 /// Updates timestamps through a path without installing an object reference.
@@ -1974,11 +2109,12 @@ pub fn set_path_times(
     process: &BrokerProcess,
     dir: PathAnchor,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
     times: &SetFileTimes,
     follow: bool,
 ) -> ServiceResult<()> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     let flags = if follow {
         FileOpenFlags::PATH
     } else {
@@ -1988,7 +2124,7 @@ pub fn set_path_times(
         process,
         dir,
         path,
-        user,
+        &subject,
         FileAccessMode::ReadOnly,
         flags,
         FileMode::empty(),
@@ -1997,47 +2133,34 @@ pub fn set_path_times(
         Err(error) => return Ok(Err(error)),
     };
     file.state
-        .set_times(Context::new(user, Caller::new(process)), times)
+        .set_times(Context::new(&subject, Caller::new(process)), times)
 }
 
-/// Changes mode bits, resolving a relative `path` from `directory`.
-/// `directory` must be given exactly when `path` is relative.
-pub fn chmod(
+/// Changes the owner, group and/or mode bits `change` gives, resolving a relative `path` from
+/// `directory`. Unless `follow_symlinks`, a final symbolic link is changed itself. `directory`
+/// must be given exactly when `path` is relative.
+pub fn set_security(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
-    mode: FileMode,
-) -> Result<FileResult<()>> {
-    process.require_object_rights(ObjectRights::WRITE)?;
-    with_path_anchor(process, directory, path, |dir| {
-        process
-            .file_service()?
-            .chmod(dir, path, Context::new(user, Caller::new(process)), mode)
-    })
-}
-
-/// Changes ownership, resolving a relative `path` from `directory`. Unless `follow_symlinks`, a
-/// final symbolic link is changed itself. `directory` must be given exactly when `path` is
-/// relative.
-pub fn chown(
-    process: &BrokerProcess,
-    directory: impl Into<PathAnchor>,
-    path: &str,
-    acting_user: FileUser,
+    subject: ObjectHandle,
     follow_symlinks: bool,
-    user: Option<u32>,
-    group: Option<u32>,
+    change: SetFileSecurity,
 ) -> Result<FileResult<()>> {
+    let SetFileSecurity {
+        owner,
+        group,
+        access,
+    } = change;
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, directory, path, |dir| {
-        process.file_service()?.chown(
+        process.file_service()?.set_security(
             dir,
             path,
-            Context::new(acting_user, Caller::new(process)),
+            Context::new(&subject, Caller::new(process)),
             follow_symlinks,
-            user,
-            group,
+            security_change(owner, group, access),
         )
     })
 }
@@ -2048,13 +2171,14 @@ pub fn unlink(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, directory, path, |dir| {
         process
             .file_service()?
-            .unlink(dir, path, Context::new(user, Caller::new(process)))
+            .unlink(dir, path, Context::new(&subject, Caller::new(process)))
     })
 }
 
@@ -2066,9 +2190,10 @@ pub fn rename(
     old_path: &str,
     new_directory: impl Into<PathAnchor>,
     new_path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, old_directory, old_path, |old_dir| {
         with_path_anchor(process, new_directory, new_path, |new_dir| {
             process.file_service()?.rename(
@@ -2076,7 +2201,7 @@ pub fn rename(
                 old_path,
                 new_dir,
                 new_path,
-                Context::new(user, Caller::new(process)),
+                Context::new(&subject, Caller::new(process)),
             )
         })
     })
@@ -2088,33 +2213,43 @@ pub fn mkdir(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
     mode: FileMode,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, directory, path, |dir| {
-        process
-            .file_service()?
-            .mkdir(dir, path, Context::new(user, Caller::new(process)), mode)
+        process.file_service()?.mkdir(
+            dir,
+            path,
+            Context::new(&subject, Caller::new(process)),
+            mode,
+        )
     })
 }
 
 /// Mounts a fresh in-memory filesystem on an existing directory at an absolute path.
-pub fn mount_in_mem(process: &BrokerProcess, path: &str, user: FileUser) -> Result<FileResult<()>> {
+pub fn mount_in_mem(
+    process: &BrokerProcess,
+    path: &str,
+    subject: ObjectHandle,
+) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     if let Err(error) = validate_path(PathAnchor::None, path) {
         return Ok(Err(error));
     }
     process
         .file_service()?
-        .mount_in_mem(path, Context::new(user, Caller::new(process)))
+        .mount_in_mem(path, Context::new(&subject, Caller::new(process)))
 }
 
 /// Mounts the directory at the absolute path `source` on the directory at the absolute path
 /// `target`, as Linux's `mount(source, target, NULL, MS_BIND, NULL)`, if `source` is on a backend
 /// of host directories; see `Resolver::bind_mount`.
 ///
-/// Fails with `NotOwner` unless `user` is root, `NotDirectory` unless both are directories,
+/// Fails with `NotOwner` unless the subject holds `ACT_AS_OWNER` (and `CHANGE_ROOT` if `target`
+/// resolves to the root), `NotDirectory` unless both are directories,
 /// `NotSupported` if `source`'s backend has no subtrees, startup mounts lie below `source`, or
 /// `target` is a held directory, `Busy` if a mount is at or below `target`, and `NoSpace` if the
 /// runtime mount budget is spent.
@@ -2122,9 +2257,10 @@ pub fn bind_mount(
     process: &BrokerProcess,
     source: &str,
     target: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     for path in [source, target] {
         if let Err(error) = validate_path(PathAnchor::None, path) {
             return Ok(Err(error));
@@ -2132,7 +2268,7 @@ pub fn bind_mount(
     }
     process
         .file_service()?
-        .bind_mount(source, target, Context::new(user, Caller::new(process)))
+        .bind_mount(source, target, Context::new(&subject, Caller::new(process)))
 }
 
 /// Moves the mount whose root the absolute path `source` names to the absolute path `target`, as
@@ -2145,7 +2281,8 @@ pub fn bind_mount(
 /// calls `chroot(".")`, and reachable until `pivot_root` and an unmount remove it. Here, a process's
 /// root is its view's, so the old root is gone at once.
 ///
-/// Fails with `NotOwner` unless `user` is root, `NotSupported` unless `target` names the root,
+/// Fails with `NotOwner` unless the subject holds `CHANGE_ROOT`, `NotSupported` unless `target`
+/// names the root,
 /// `InvalidArgument` unless `source` names the root of a mount other than `/`, `Busy` if other
 /// processes share the caller's view, `NoSpace` if the runtime mount budget lacks room for `/proc`
 /// and `/dev`, and with a failed lookup's error if their directories cannot be looked up.
@@ -2153,9 +2290,10 @@ pub fn move_mount(
     process: &BrokerProcess,
     source: &str,
     target: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     for path in [source, target] {
         if let Err(error) = validate_path(PathAnchor::None, path) {
             return Ok(Err(error));
@@ -2165,7 +2303,7 @@ pub fn move_mount(
     fs.with_rerooted_view(
         source,
         target,
-        Context::new(user, Caller::new(process)),
+        Context::new(&subject, Caller::new(process)),
         &mut |view| process.replace_mount_view(&fs, view),
     )
 }
@@ -2177,15 +2315,16 @@ pub fn symlink(
     target: &str,
     directory: impl Into<PathAnchor>,
     linkpath: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, directory, linkpath, |dir| {
         process.file_service()?.symlink(
             target,
             dir,
             linkpath,
-            Context::new(user, Caller::new(process)),
+            Context::new(&subject, Caller::new(process)),
         )
     })
 }
@@ -2196,13 +2335,14 @@ pub fn rmdir(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<FileResult<()>> {
     process.require_object_rights(ObjectRights::WRITE)?;
+    let subject = process.subject(subject)?;
     with_path_anchor(process, directory, path, |dir| {
         process
             .file_service()?
-            .rmdir(dir, path, Context::new(user, Caller::new(process)))
+            .rmdir(dir, path, Context::new(&subject, Caller::new(process)))
     })
 }
 
@@ -2454,26 +2594,16 @@ fn file_sync_error(error: SyncError) -> FileError {
     }
 }
 
-fn file_chmod_error(error: ChmodError) -> FileError {
+fn file_set_security_error(error: SetSecurityError) -> FileError {
     match error {
-        ChmodError::PathOnly => FileError::PathOnly,
-        ChmodError::NotSupported => FileError::NotSupported,
-        ChmodError::NotTheOwner => FileError::NotOwner,
-        ChmodError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
-        ChmodError::PathError(error) => file_path_error(error),
-        // Unreachable by path: chmod follows symbolic links.
+        SetSecurityError::PathOnly => FileError::PathOnly,
+        // A mode change of a symbolic link itself, which Linux does not support either.
+        SetSecurityError::IsSymlink | SetSecurityError::NotSupported => FileError::NotSupported,
+        SetSecurityError::NotTheOwner => FileError::NotOwner,
+        SetSecurityError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
+        SetSecurityError::PathError(error) => file_path_error(error),
         // The resolver retries stale changes before failing with `Io`.
-        ChmodError::IsSymlink | ChmodError::Stale | ChmodError::Io => FileError::Io,
-    }
-}
-
-fn file_chown_error(error: ChownError) -> FileError {
-    match error {
-        ChownError::NotTheOwner => FileError::NotOwner,
-        ChownError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
-        ChownError::PathError(error) => file_path_error(error),
-        ChownError::NotSupported => FileError::NotSupported,
-        ChownError::Stale | ChownError::Io => FileError::Io,
+        SetSecurityError::Stale | SetSecurityError::Io => FileError::Io,
     }
 }
 
@@ -2481,6 +2611,7 @@ fn file_unlink_error(error: UnlinkError) -> FileError {
     match error {
         UnlinkError::NoWritePerms => FileError::NoWritePermissions,
         UnlinkError::IsADirectory => FileError::IsDirectory,
+        UnlinkError::NotTheOwner => FileError::NotOwner,
         UnlinkError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         UnlinkError::PathError(error) => file_path_error(error),
         UnlinkError::Io => FileError::Io,
@@ -2507,6 +2638,7 @@ fn file_rename_error(error: RenameError) -> FileError {
         RenameError::IsADirectory => FileError::IsDirectory,
         RenameError::NotADirectory => FileError::NotDirectory,
         RenameError::NotEmpty => FileError::NotEmpty,
+        RenameError::NotTheOwner => FileError::NotOwner,
         RenameError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         RenameError::Io => FileError::Io,
         RenameError::PathError(error) => file_path_error(error),
@@ -2529,6 +2661,7 @@ fn file_rmdir_error(error: RmdirError) -> FileError {
         RmdirError::Busy => FileError::Busy,
         RmdirError::NotEmpty => FileError::NotEmpty,
         RmdirError::NotADirectory => FileError::NotDirectory,
+        RmdirError::NotTheOwner => FileError::NotOwner,
         RmdirError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         RmdirError::PathError(error) => file_path_error(error),
         RmdirError::Io => FileError::Io,
@@ -2564,8 +2697,9 @@ mod tests {
     use crate::CallerCredential;
     use crate::fs::{in_mem::InMem, inode_allocator::InodeAllocators};
     use crate::test_platform::TestPlatform;
-    use crate::test_support::TestBroker;
+    use crate::test_support::{TestBroker, privileged_subject};
     use core::num::NonZeroU64;
+    use litebox_broker_protocol::authority::Privileges;
     use litebox_broker_protocol::fd::FdKind;
     use litebox_broker_protocol::fs::{FileNodeInfo, FileType};
 
@@ -2590,12 +2724,15 @@ mod tests {
     ) -> (TestBroker, Arc<BrokerProcess>, Arc<dyn ReadinessSink>) {
         use crate::PolicyEngine;
         use crate::readiness::tests::TestReadinessSink;
-        use crate::test_support::TestBrokerBuilder;
+        use crate::test_support::{TestBrokerBuilder, deployment_setting};
 
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
-            .with_file_service(fs)
-            .build()
-            .unwrap();
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(rights),
+            deployment_setting(),
+        )
+        .with_file_service(fs)
+        .build()
+        .unwrap();
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
@@ -2618,7 +2755,7 @@ mod tests {
             &owner,
             None,
             "/",
-            FileUser::ROOT,
+            privileged_subject(&owner),
             FileAccessMode::ReadOnly,
             FileOpenFlags::PATH,
             FileMode::default(),
@@ -2631,11 +2768,11 @@ mod tests {
 
     fn check_descriptor_chmod_policy(rights: ObjectRights, allowed: bool) {
         let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
         resolver
             .open(
-                FileUser::ROOT,
+                &crate::test_support::subject(0, 0, Privileges::all()),
                 None,
                 "/file",
                 crate::fs::OFlags::CREAT | crate::fs::OFlags::RDWR,
@@ -2643,11 +2780,12 @@ mod tests {
             )
             .unwrap();
         let (_broker, process, sink) = broker_with_rights(Arc::new(resolver), rights);
+        let user = privileged_subject(&process);
         let handle = open(
             &process,
             None,
             "/file",
-            FileUser::ROOT,
+            user,
             FileAccessMode::ReadOnly,
             FileOpenFlags::NONE,
             FileMode::empty(),
@@ -2658,10 +2796,14 @@ mod tests {
         let fd = install_file(&process, handle, &sink);
         let chmod = file_attribute_operation(
             &process,
+            &process,
             FileTarget::Fd(fd),
-            FileAttributeOperation::Chmod {
-                user: FileUser::ROOT,
-                mode: FileMode::RUSR,
+            FileAttributeOperation::SetSecurity {
+                subject: user,
+                owner: None,
+                group: None,
+                access: Some(FileMode::RUSR),
+                allow_path: false,
             },
         );
         if allowed {
@@ -2680,15 +2822,16 @@ mod tests {
         use litebox_broker_protocol::fd::{DupTarget, FdIoMode, FdIoTarget};
 
         let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
         let (_, process, sink) = broker_with_rights(Arc::new(resolver), ObjectRights::all());
+        let user = privileged_subject(&process);
         let create = |path| {
             open(
                 &process,
                 None,
                 path,
-                FileUser::ROOT,
+                user,
                 FileAccessMode::ReadWrite,
                 FileOpenFlags::CREATE,
                 FileMode::RUSR | FileMode::WUSR,
@@ -2754,26 +2897,31 @@ mod tests {
     #[test]
     fn chown_cwd_requires_write_authority_even_without_an_explicit_cwd() {
         let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
-            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
+            InMem::<TestPlatform>::new(
+                InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+            ),
         ));
         let (_broker, process, _sink) = broker_with_rights(resolver, ObjectRights::WAIT);
+        let user = privileged_subject(&process);
         assert_eq!(
             file_attribute_operation(
                 &process,
+                &process,
                 FileTarget::Cwd,
-                FileAttributeOperation::Chown {
-                    user: FileUser::ROOT,
-                    owner: Some(123),
+                FileAttributeOperation::SetSecurity {
+                    subject: user,
+                    owner: Some(crate::test_support::IDENTITIES.owner(123)),
                     group: None,
+                    access: None,
                     allow_path: true,
                 },
             ),
             Err(BrokerError::PolicyDenied)
         );
-        let Ok(FdResponse::Stat(status)) = stat(&process, FileTarget::Cwd) else {
+        let Ok(FdResponse::Stat(status)) = stat(&process, &process, FileTarget::Cwd, user) else {
             panic!("cwd stat failed");
         };
-        assert_eq!(status.owner, FileUser::ROOT);
+        assert_eq!(status.owner, crate::test_support::FILE_SERVICE.system.owner);
     }
 
     #[test]
@@ -2782,7 +2930,7 @@ mod tests {
         use litebox_broker_protocol::fs::decode_directory_entries;
         use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
 
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .mount("/proc", ProcFs::new)
             .build()
@@ -2793,7 +2941,7 @@ mod tests {
         let other = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         assert_eq!(
             path_status(&owner, None, "/proc/self/cwd", user, true),
             handle_status(&owner, root),
@@ -2823,7 +2971,7 @@ mod tests {
         owner.close_object_reference(dir).unwrap();
         let cwd = install_file(&owner, restricted, &sink);
         assert_eq!(
-            fchdir(&other, None, cwd, user),
+            fchdir(&other, None, cwd, privileged_subject(&other)),
             Err(BrokerError::UnknownObject)
         );
         let regular = open(
@@ -2863,7 +3011,7 @@ mod tests {
         );
         owner.close_object_reference(reopened).unwrap();
         assert_eq!(
-            read_link(&other, None, &pid_cwd, user),
+            read_link(&other, None, &pid_cwd, privileged_subject(&other)),
             Ok(Err(FileError::NoSearchPermissions))
         );
         assert_eq!(
@@ -2937,7 +3085,7 @@ mod tests {
         use litebox_broker_protocol::fs::decode_directory_entries;
         use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus};
 
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .mount("/proc", ProcFs::new)
             .build()
@@ -2948,11 +3096,11 @@ mod tests {
         let other = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         let self_exe = "/proc/self/exe";
         let pid = alloc::format!("/proc/{}", owner.id().0);
         let pid_exe = alloc::format!("{pid}/exe");
-        let read_exe = |process, path| read_link(process, None, path, user);
+        let read_exe = |process, path| read_link(process, None, path, privileged_subject(process));
         assert_eq!(
             read_exe(&owner, self_exe),
             Ok(Err(FileError::NoSuchFileOrDirectory))
@@ -2997,24 +3145,56 @@ mod tests {
         child.complete_start().unwrap();
         assert_eq!(read_exe(&child, self_exe), Ok(Ok("/bin/program".into())));
         assert_eq!(
-            chmod(&child, None, self_exe, user, FileMode::RUSR),
+            set_security(
+                &child,
+                None,
+                self_exe,
+                privileged_subject(&child),
+                true,
+                SetFileSecurity {
+                    owner: None,
+                    group: None,
+                    access: Some(FileMode::RUSR),
+                },
+            ),
             Ok(Err(FileError::NotSupported))
         );
         assert_eq!(
-            mkdir(&child, None, "/proc/self/exe/child", user, FileMode::RWXU),
+            set_security(
+                &child,
+                None,
+                self_exe,
+                privileged_subject(&child),
+                true,
+                SetFileSecurity {
+                    owner: None,
+                    group: Some(crate::test_support::ownership(0, 1).group),
+                    access: None,
+                },
+            ),
+            Ok(Err(FileError::NotSupported))
+        );
+        assert_eq!(
+            mkdir(
+                &child,
+                None,
+                "/proc/self/exe/child",
+                privileged_subject(&child),
+                FileMode::RWXU
+            ),
             Ok(Err(FileError::ComponentNotDirectory))
         );
         unlink(&owner, None, "/bin/program", user).unwrap().unwrap();
         assert!(matches!(read_exe(&child, self_exe), Ok(Ok(_))));
         assert_eq!(
-            path_status(&child, None, self_exe, user, true),
+            path_status(&child, None, self_exe, privileged_subject(&child), true),
             Ok(Ok(program_status))
         );
         let reopened = open(
             &child,
             None,
             self_exe,
-            user,
+            privileged_subject(&child),
             FileAccessMode::ReadOnly,
             FileOpenFlags::NONE,
             FileMode::empty(),
@@ -3070,18 +3250,14 @@ mod tests {
         use crate::fs::{composer::Composer, in_mem::InitialNode, procfs::ProcFs};
         use litebox_broker_protocol::fd::FdKind;
 
-        let user = FileUser {
-            user: 1000,
-            group: 1000,
-        };
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", |allocator| {
                 InMem::<TestPlatform>::new_initialized(
                     [(
                         "/read-only",
                         InitialNode::File {
                             mode: FileMode::RUSR | FileMode::RGRP | FileMode::ROTH,
-                            owner: user,
+                            owner: crate::test_support::ownership(1000, 1000),
                             data: alloc::borrow::Cow::Borrowed(b""),
                         },
                     )],
@@ -3096,6 +3272,13 @@ mod tests {
             ObjectRights::all(),
         );
         process.complete_start().unwrap();
+        let user = process
+            .create_subject(crate::test_support::subject(
+                1000,
+                1000,
+                Privileges::empty(),
+            ))
+            .unwrap();
         let open_as_user = |path, access| {
             open(
                 &process,
@@ -3137,7 +3320,7 @@ mod tests {
         use crate::fs::{composer::Composer, procfs::ProcFs};
         use litebox_broker_protocol::fd::FdKind;
 
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .mount("/proc", ProcFs::new)
             .build()
@@ -3145,10 +3328,11 @@ mod tests {
         let (broker, owner, _, sink) =
             broker_with_root_anchor(Arc::new(Resolver::<TestPlatform, _>::new(fs)));
         owner.complete_start().unwrap();
-        let other_fs: Arc<dyn FileService> =
-            Arc::new(Resolver::<TestPlatform, _>::new(
-                InMem::<TestPlatform>::new(InodeAllocators::new().next()),
-            ));
+        let other_fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(InMem::<
+            TestPlatform,
+        >::new(
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+        )));
         let other = broker
             .core
             .create_process(
@@ -3160,12 +3344,12 @@ mod tests {
                 None,
             )
             .unwrap();
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         let handle = open(
             &other,
             None,
             "/external",
-            user,
+            privileged_subject(&other),
             FileAccessMode::WriteOnly,
             FileOpenFlags::CREATE,
             FileMode::RWXU,
@@ -3226,15 +3410,23 @@ mod tests {
 
     #[test]
     fn relative_directory_handles_are_process_scoped() {
-        let fs = InMem::<TestPlatform>::new(InodeAllocators::new().next());
+        let fs = InMem::<TestPlatform>::new(
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+        );
         let (broker, owner, anchor, sink) =
             broker_with_root_anchor(Arc::new(Resolver::<TestPlatform, _>::new(fs)));
         let other = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         assert_eq!(
-            mkdir(&other, Some(anchor), "old", user, FileMode::RWXU),
+            mkdir(
+                &other,
+                Some(anchor),
+                "old",
+                privileged_subject(&other),
+                FileMode::RWXU
+            ),
             Err(BrokerError::UnknownObject)
         );
         assert_eq!(
@@ -3300,11 +3492,11 @@ mod tests {
     fn relative_directory_handles_are_file_system_scoped() {
         use crate::fs::read_only::ReadOnly;
 
-        let allocators = InodeAllocators::new();
+        let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
         let in_mem = || InMem::<TestPlatform>::new(allocators.next());
         let (broker, owner, anchor, _sink) =
             broker_with_root_anchor(Arc::new(Resolver::<TestPlatform, _>::new(in_mem())));
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
 
         // Another resolver of the same type fails the identity check; one over another backend
         // fails the downcast.
@@ -3328,15 +3520,27 @@ mod tests {
                 .duplicate_object_reference_to(anchor, &other, ObjectRights::WAIT)
                 .unwrap();
             assert_eq!(
-                mkdir(&other, Some(transferred), "x", user, FileMode::RWXU),
+                mkdir(
+                    &other,
+                    Some(transferred),
+                    "x",
+                    privileged_subject(&other),
+                    FileMode::RWXU
+                ),
                 Err(BrokerError::InvalidRights)
             );
             assert_eq!(
-                path_status(&other, Some(transferred), ".", user, true),
+                path_status(
+                    &other,
+                    Some(transferred),
+                    ".",
+                    privileged_subject(&other),
+                    true
+                ),
                 Err(BrokerError::InvalidRights)
             );
             assert_eq!(
-                path_status(&other, None, "/x", user, true),
+                path_status(&other, None, "/x", privileged_subject(&other), true),
                 Ok(Err(FileError::NoSuchFileOrDirectory))
             );
         }
@@ -3349,13 +3553,15 @@ mod tests {
     #[test]
     fn a_mount_moved_onto_the_root_is_all_its_mover_sees() {
         let fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(
-            crate::fs::composer::Composer::<TestPlatform>::builder()
-                .mount("/", InMem::<TestPlatform>::new)
-                .build()
-                .unwrap(),
+            crate::fs::composer::Composer::<TestPlatform>::builder(
+                crate::test_support::FILE_SERVICE,
+            )
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap(),
         ));
         let (broker, owner, _, sink) = broker_with_root_anchor(Arc::clone(&fs));
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         for path in ["/c", "/c/inner"] {
             assert_eq!(mkdir(&owner, None, path, user, FileMode::RWXU), Ok(Ok(())));
             assert_eq!(mount_in_mem(&owner, path, user), Ok(Ok(())));
@@ -3388,11 +3594,12 @@ mod tests {
                 .unwrap()
         };
         let mover = alone();
+        let mover_user = privileged_subject(&mover);
         let old_root = open(
             &mover,
             None,
             "/",
-            user,
+            mover_user,
             FileAccessMode::ReadOnly,
             FileOpenFlags::PATH,
             FileMode::default(),
@@ -3401,21 +3608,34 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            chdir(&mover, None, PathAnchor::None, "/c/inner", user),
+            chdir(&mover, None, PathAnchor::None, "/c/inner", mover_user),
             Ok(Ok(()))
         );
-        let other = FileUser {
-            user: 1000,
-            group: 1000,
-        };
+        let other = mover
+            .create_subject(crate::test_support::subject(
+                1000,
+                1000,
+                Privileges::empty(),
+            ))
+            .unwrap();
         for (source, target, user, error) in [
             ("/c", "/", other, FileError::NotOwner),
-            ("/c", "/c/inner", user, FileError::NotSupported),
-            ("/c", "/missing", user, FileError::NoSuchFileOrDirectory),
-            ("/c/missing", "/", user, FileError::NoSuchFileOrDirectory),
-            ("/", "/", user, FileError::InvalidArgument),
-            ("/c/plain", "/", user, FileError::InvalidArgument),
-            ("c", "/", user, FileError::InvalidPathname),
+            ("/c", "/c/inner", mover_user, FileError::NotSupported),
+            (
+                "/c",
+                "/missing",
+                mover_user,
+                FileError::NoSuchFileOrDirectory,
+            ),
+            (
+                "/c/missing",
+                "/",
+                mover_user,
+                FileError::NoSuchFileOrDirectory,
+            ),
+            ("/", "/", mover_user, FileError::InvalidArgument),
+            ("/c/plain", "/", mover_user, FileError::InvalidArgument),
+            ("c", "/", mover_user, FileError::InvalidPathname),
         ] {
             assert_eq!(
                 move_to_root(&mover, source, target, user),
@@ -3425,18 +3645,19 @@ mod tests {
         }
         // The endpoints are the directories the paths resolve to.
         assert_eq!(
-            move_to_root(&mover, "/c/inner/..", "/c/inner/../..", user),
+            move_to_root(&mover, "/c/inner/..", "/c/inner/../..", mover_user),
             Ok(Ok(()))
         );
 
         assert_eq!(getcwd(&mover, None), Ok(Ok("/".into())));
-        let status = |path| path_status(&mover, None, path, user, true).map(|r| r.map(|_| ()));
+        let status =
+            |path| path_status(&mover, None, path, mover_user, true).map(|r| r.map(|_| ()));
         assert_eq!(status("/inner"), Ok(Ok(())));
         assert_eq!(status("/c"), Ok(Err(FileError::NoSuchFileOrDirectory)));
         assert_eq!(status("/.."), Ok(Ok(())));
         assert_eq!(status("/../inner"), Ok(Ok(())));
         assert_eq!(
-            path_status(&mover, Some(old_root), "c", user, true).map(|r| r.map(|_| ())),
+            path_status(&mover, Some(old_root), "c", mover_user, true).map(|r| r.map(|_| ())),
             Err(BrokerError::InvalidRights),
             "a handle from the old root names nothing in the new one"
         );
@@ -3453,13 +3674,15 @@ mod tests {
         use litebox_broker_protocol::process::OpenProcessHandleRequest;
 
         let fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(
-            crate::fs::composer::Composer::<TestPlatform>::builder()
-                .mount("/", InMem::<TestPlatform>::new)
-                .build()
-                .unwrap(),
+            crate::fs::composer::Composer::<TestPlatform>::builder(
+                crate::test_support::FILE_SERVICE,
+            )
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap(),
         ));
         let (broker, owner, _, sink) = broker_with_root_anchor(Arc::clone(&fs));
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         assert_eq!(mkdir(&owner, None, "/c", user, FileMode::RWXU), Ok(Ok(())));
         assert_eq!(mount_in_mem(&owner, "/c", user), Ok(Ok(())));
         for path in ["/c/inner", "/c/other"] {
@@ -3481,7 +3704,10 @@ mod tests {
             process
         };
         let source = alone();
-        assert_eq!(move_mount(&source, "/c", "/", user), Ok(Ok(())));
+        assert_eq!(
+            move_mount(&source, "/c", "/", privileged_subject(&source)),
+            Ok(Ok(()))
+        );
         let join = |process: &BrokerProcess| {
             let FdResponse::Installed { first, .. } = process
                 .create_pidfd(
@@ -3502,18 +3728,30 @@ mod tests {
 
         let joiner = alone();
         assert_eq!(
-            chdir(&joiner, None, PathAnchor::None, "/c/inner", user),
+            chdir(
+                &joiner,
+                None,
+                PathAnchor::None,
+                "/c/inner",
+                privileged_subject(&joiner)
+            ),
             Ok(Ok(()))
         );
         join(&joiner).unwrap();
         assert_eq!(getcwd(&joiner, None), Ok(Ok("/".into())));
-        let status = |path| path_status(&joiner, None, path, user, true).map(|r| r.map(|_| ()));
+        let status = |path| {
+            path_status(&joiner, None, path, privileged_subject(&joiner), true)
+                .map(|r| r.map(|_| ()))
+        };
         assert_eq!(status("/inner"), Ok(Ok(())));
         assert_eq!(status("/c"), Ok(Err(FileError::NoSuchFileOrDirectory)));
         // The two share the view now, so neither can move its root.
-        assert_eq!(mount_in_mem(&joiner, "/other", user), Ok(Ok(())));
         assert_eq!(
-            move_mount(&source, "/other", "/", user),
+            mount_in_mem(&joiner, "/other", privileged_subject(&joiner)),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            move_mount(&source, "/other", "/", privileged_subject(&source)),
             Ok(Err(FileError::Busy))
         );
     }
@@ -3525,13 +3763,15 @@ mod tests {
         };
 
         let fs: Arc<dyn FileService> = Arc::new(Resolver::<TestPlatform, _>::new(
-            crate::fs::composer::Composer::<TestPlatform>::builder()
-                .mount("/", InMem::<TestPlatform>::new)
-                .build()
-                .unwrap(),
+            crate::fs::composer::Composer::<TestPlatform>::builder(
+                crate::test_support::FILE_SERVICE,
+            )
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap(),
         ));
         let (broker, owner, root, sink) = broker_with_root_anchor(Arc::clone(&fs));
-        let user = FileUser::ROOT;
+        let user = privileged_subject(&owner);
         assert_eq!(
             mkdir(&owner, None, "/work", user, FileMode::RWXU),
             Ok(Ok(()))
@@ -3620,9 +3860,10 @@ mod tests {
                 .duplicate_object_reference_to(handle, &child, ObjectRights::WAIT)
                 .unwrap()
         });
-        assert_eq!(mount_in_mem(&child, "/work/m", user), Ok(Ok(())));
+        let child_user = privileged_subject(&child);
+        assert_eq!(mount_in_mem(&child, "/work/m", child_user), Ok(Ok(())));
         let node = |process: &BrokerProcess, directory, path| {
-            path_status(process, directory, path, user, true)
+            path_status(process, directory, path, privileged_subject(process), true)
                 .unwrap()
                 .unwrap()
                 .node_info
@@ -3642,7 +3883,7 @@ mod tests {
             &child,
             Some(child_work),
             "m/f",
-            user,
+            child_user,
             FileAccessMode::ReadWrite,
             FileOpenFlags::CREATE,
             FileMode::RWXU,
@@ -3652,7 +3893,7 @@ mod tests {
         .unwrap();
         child.close_object_reference(created).unwrap();
         assert!(matches!(
-            path_status(&child, None, "/work/m/f", user, true),
+            path_status(&child, None, "/work/m/f", child_user, true),
             Ok(Ok(_))
         ));
         assert_eq!(
@@ -3662,7 +3903,7 @@ mod tests {
 
         // The shared mount itself is one filesystem in both views.
         assert_eq!(
-            mkdir(&child, Some(child_work), "both", user, FileMode::RWXU),
+            mkdir(&child, Some(child_work), "both", child_user, FileMode::RWXU),
             Ok(Ok(()))
         );
         assert_eq!(
@@ -3670,7 +3911,7 @@ mod tests {
             node(&child, None, "/work/both")
         );
         assert_eq!(
-            path_status(&child, Some(child_file), ".", user, true),
+            path_status(&child, Some(child_file), ".", child_user, true),
             Ok(Err(FileError::ComponentNotDirectory))
         );
 
@@ -3683,7 +3924,14 @@ mod tests {
         );
         assert_eq!(mount_in_mem(&owner, "/work/d/p", user), Ok(Ok(())));
         assert_eq!(
-            rename(&child, None, "/work/d/sub", None, "/work/d/moved", user),
+            rename(
+                &child,
+                None,
+                "/work/d/sub",
+                None,
+                "/work/d/moved",
+                child_user
+            ),
             Ok(Ok(()))
         );
         let mut bytes = [0; 256];
@@ -3717,7 +3965,10 @@ mod tests {
                 .times
                 .map(|times| times.modified)
         };
-        assert_eq!(set_times(&child, child_d_file, user, &times), Ok(Ok(())));
+        assert_eq!(
+            set_times(&child, child_d_file, child_user, &times),
+            Ok(Ok(()))
+        );
         assert_eq!(modified(d_file), Some(mtime));
 
         // A shared directory opened from one of the sender's private ones is a lookup anchor too.
@@ -3758,7 +4009,7 @@ mod tests {
                 "/work/d/s/x/old",
                 None,
                 "/work/d/s/x/new",
-                user
+                child_user
             ),
             Ok(Ok(()))
         );
@@ -3789,7 +4040,7 @@ mod tests {
                 .unwrap();
             assert_eq!(handle_path(&child, shared), Ok(Ok(path.into())));
             // A view lacking the file is never asked to update it.
-            assert_eq!(set_times(&child, shared, user, &times), Ok(Ok(())));
+            assert_eq!(set_times(&child, shared, child_user, &times), Ok(Ok(())));
             assert_eq!(modified(handle), Some(mtime));
         }
     }
@@ -3800,7 +4051,8 @@ mod tests {
             file_type: FileType::RegularFile,
             mode: FileMode::from_bits_retain(0o100644),
             size: u64::MAX,
-            owner: FileUser::ROOT,
+            owner: crate::test_support::ownership(0, 0).owner,
+            group: crate::test_support::ownership(0, 0).group,
             node_info: FileNodeInfo {
                 dev: u64::MAX,
                 ino: u64::MAX - 1,
@@ -3815,5 +4067,296 @@ mod tests {
         mask_status_mode(&mut status);
 
         assert_eq!(status, expected);
+    }
+
+    /// A read-only mount refuses write access to every subject for files, directories and
+    /// symbolic links, and to everything but a device's data; privileges override search, but not
+    /// a regular file's missing execute bits.
+    #[test]
+    fn check_access_reports_read_only_mounts_and_privileges() {
+        use crate::fs::composer::Composer;
+        use crate::fs::devices::Devices;
+        use crate::fs::in_mem::InitialNode;
+        use crate::fs::read_only::ReadOnly;
+        use crate::random::TestRandomProvider;
+        use crate::test_support::{FILE_SERVICE, TestStdioProvider, ownership, subject};
+
+        let owner = ownership(0, 0);
+        let rw = FileMode::RUSR | FileMode::WUSR | FileMode::RGRP;
+        let rw = rw | FileMode::WGRP | FileMode::ROTH | FileMode::WOTH;
+        let all = FileMode::RWXU | FileMode::RWXG | FileMode::RWXO;
+        let nodes = || {
+            [
+                ("/dir", InitialNode::Directory { mode: all, owner }),
+                (
+                    "/file",
+                    InitialNode::File {
+                        mode: rw,
+                        owner,
+                        data: alloc::borrow::Cow::default(),
+                    },
+                ),
+                (
+                    "/link",
+                    InitialNode::Symlink {
+                        mode: all,
+                        owner,
+                        target: "file".into(),
+                    },
+                ),
+                (
+                    "/locked",
+                    InitialNode::Directory {
+                        mode: FileMode::empty(),
+                        owner,
+                    },
+                ),
+            ]
+        };
+        let fs = Composer::<TestPlatform>::builder(FILE_SERVICE)
+            .mount("/", |allocator| {
+                InMem::<TestPlatform>::new_initialized(nodes(), allocator)
+            })
+            .mount("/ro", |allocator| {
+                ReadOnly::new(InMem::<TestPlatform>::new_initialized(nodes(), allocator))
+            })
+            .mount("/ro/dev", |allocator| {
+                ReadOnly::new(Devices::new(
+                    allocator,
+                    Arc::new(TestStdioProvider::default()),
+                    Arc::new(TestRandomProvider),
+                ))
+            })
+            .build()
+            .unwrap();
+        let (_broker, process, _sink) = broker_with_rights(
+            Arc::new(Resolver::<TestPlatform, _>::new(fs)),
+            ObjectRights::all(),
+        );
+        let root = privileged_subject(&process);
+        let user = process
+            .create_subject(subject(1000, 1000, Privileges::empty()))
+            .unwrap();
+        let check = |path: &str, subject, file, directory| {
+            let masks = AccessMasks {
+                file,
+                directory,
+                other: file,
+            };
+            check_access(&process, PathAnchor::None, path, subject, false, masks).unwrap()
+        };
+        for subject in [root, user] {
+            for path in ["/file", "/dir", "/link"] {
+                assert_eq!(
+                    check(path, subject, Rights::WRITE, Rights::ADD_ENTRY),
+                    Ok(())
+                );
+                assert_eq!(
+                    check(
+                        &alloc::format!("/ro{path}"),
+                        subject,
+                        Rights::WRITE,
+                        Rights::ADD_ENTRY
+                    ),
+                    Err(FileError::ReadOnlyFs),
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                check("/ro/dev/null", subject, Rights::WRITE, Rights::ADD_ENTRY),
+                Ok(())
+            );
+            // Changing such a node's metadata does write the filesystem.
+            for rights in [Rights::WRITE_SECURITY, Rights::WRITE | Rights::TOUCH] {
+                assert_eq!(
+                    check("/ro/dev/null", subject, rights, Rights::empty()),
+                    Err(FileError::ReadOnlyFs)
+                );
+            }
+        }
+        assert_eq!(
+            check("/locked", root, Rights::empty(), Rights::TRAVERSE),
+            Ok(())
+        );
+        assert_eq!(
+            check("/locked", user, Rights::empty(), Rights::TRAVERSE),
+            Err(FileError::AccessNotAllowed)
+        );
+        assert_eq!(
+            check("/file", root, Rights::EXECUTE, Rights::empty()),
+            Err(FileError::AccessNotAllowed)
+        );
+    }
+
+    /// A pending vfork child's `/proc/self/fd/<n>` names its own descriptor, which keeps its
+    /// mount's read-only state.
+    #[test]
+    fn check_access_reads_a_pending_childs_proc_fd() {
+        use crate::fs::{composer::Composer, procfs::ProcFs, read_only::ReadOnly};
+        use litebox_broker_protocol::process::AllocateChildRequest;
+
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount("/", InMem::<TestPlatform>::new)
+            .mount("/proc", ProcFs::new)
+            .mount("/ro", |allocator| {
+                ReadOnly::new(InMem::<TestPlatform>::new_initialized(
+                    [(
+                        "/file",
+                        crate::fs::in_mem::InitialNode::File {
+                            mode: FileMode::RUSR | FileMode::WUSR,
+                            owner: crate::test_support::ownership(0, 0),
+                            data: alloc::borrow::Cow::Borrowed(b""),
+                        },
+                    )],
+                    allocator,
+                ))
+            })
+            .build()
+            .unwrap();
+        let broker = crate::test_support::TestBrokerBuilder::new(
+            crate::PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+                .with_process_duplication_enabled(true),
+            crate::test_support::deployment_setting(),
+        )
+        .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
+        .build()
+        .unwrap();
+        let process = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let sink: Arc<dyn ReadinessSink> =
+            Arc::new(crate::readiness::tests::TestReadinessSink::default());
+        process.complete_start().unwrap();
+        let root = privileged_subject(&process);
+        let child = process
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap()
+            .process_id;
+        let handle = open(
+            &process,
+            None,
+            "/ro/file",
+            root,
+            FileAccessMode::ReadOnly,
+            FileOpenFlags::NONE,
+            FileMode::empty(),
+            &sink,
+        )
+        .unwrap()
+        .unwrap();
+        let ([fd], _) = process
+            .with_fd_target(Some(child), |target| {
+                target.reserve_fds::<1>(false)?.install(
+                    &process,
+                    target,
+                    [(handle, FdKind::File)],
+                    &sink,
+                )
+            })
+            .unwrap();
+        let path = alloc::format!("/proc/self/fd/{}", fd.number.0);
+        let check = |anchor, rights| {
+            let masks = AccessMasks {
+                file: rights,
+                directory: rights,
+                other: rights,
+            };
+            check_access(&process, anchor, &path, root, true, masks).unwrap()
+        };
+        assert_eq!(
+            check(PathAnchor::None, Rights::READ),
+            Err(FileError::NoSuchFileOrDirectory)
+        );
+        assert_eq!(check(PathAnchor::PendingRoot(child), Rights::READ), Ok(()));
+        assert_eq!(
+            check(PathAnchor::PendingRoot(child), Rights::WRITE),
+            Err(FileError::ReadOnlyFs)
+        );
+    }
+
+    /// Like `stat`, an access check reads a pending child's descriptor as the child: the
+    /// parent's `/proc/<parent>/fd/<n>` link, installed in the child, is not the child's own.
+    #[test]
+    fn check_access_reads_a_pending_childs_fd_as_the_child() {
+        use crate::fs::{composer::Composer, procfs::ProcFs};
+        use litebox_broker_protocol::process::AllocateChildRequest;
+
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount("/", InMem::<TestPlatform>::new)
+            .mount("/proc", ProcFs::new)
+            .build()
+            .unwrap();
+        let broker = crate::test_support::TestBrokerBuilder::new(
+            crate::PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+                .with_process_duplication_enabled(true),
+            crate::test_support::deployment_setting(),
+        )
+        .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
+        .build()
+        .unwrap();
+        let process = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        let sink: Arc<dyn ReadinessSink> =
+            Arc::new(crate::readiness::tests::TestReadinessSink::default());
+        process.complete_start().unwrap();
+        let root = privileged_subject(&process);
+        let child = process
+            .allocate_child_process(AllocateChildRequest::default())
+            .unwrap()
+            .process_id;
+        let open_path = |path: &str, flags| {
+            open(
+                &process,
+                None,
+                path,
+                root,
+                FileAccessMode::ReadOnly,
+                FileOpenFlags::PATH | flags,
+                FileMode::empty(),
+                &sink,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let install = |pending_child, handle| {
+            let ([fd], _) = process
+                .with_fd_target(pending_child, |target| {
+                    target.reserve_fds::<1>(false)?.install(
+                        &process,
+                        target,
+                        [(handle, FdKind::File)],
+                        &sink,
+                    )
+                })
+                .unwrap();
+            fd.number
+        };
+        let fd = install(None, open_path("/", FileOpenFlags::DIRECTORY));
+        let link = open_path(
+            &alloc::format!("/proc/self/fd/{}", fd.0),
+            FileOpenFlags::NO_FOLLOW,
+        );
+        let fd = install(Some(child), link);
+        let FdResponse::FileFailed(error) = process
+            .with_fd_target(Some(child), |target| {
+                stat(target, &process, FileTarget::Fd(fd), root)
+            })
+            .unwrap()
+        else {
+            panic!("the child read the parent's descriptor link");
+        };
+        assert_eq!(
+            check_access(
+                &process,
+                PathAnchor::PendingFd { child, fd },
+                "",
+                root,
+                false,
+                AccessMasks::default(),
+            )
+            .unwrap(),
+            Err(error)
+        );
     }
 }

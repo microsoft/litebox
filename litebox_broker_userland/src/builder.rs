@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use litebox_broker_core::socket::{SocketAddressing, SocketProvider};
 use litebox_broker_core::vsock_socket::VsockProvider;
-use litebox_broker_core::{BrokerCore, BrokerCoreLimits, BrokerError, PolicyEngine};
+use litebox_broker_core::{
+    BrokerCore, BrokerCoreLimits, BrokerError, DeploymentSetting, PolicyEngine,
+};
 
 use crate::publish::Publishing;
 use crate::random::UserlandRandomProvider;
@@ -78,6 +80,7 @@ impl From<BrokerError> for BrokerBuildError {
 /// would.
 pub struct BrokerCoreBuilder {
     policy: PolicyEngine,
+    deployment: DeploymentSetting,
     limits: BrokerCoreLimits,
     vsock: Option<Arc<dyn VsockProvider>>,
     addressing: SocketAddressing,
@@ -85,12 +88,13 @@ pub struct BrokerCoreBuilder {
 }
 
 impl BrokerCoreBuilder {
-    /// Creates a builder with the given policy and default authority-state
-    /// limits.
+    /// Creates a builder with the given policy and deployment setting, and
+    /// default authority-state limits.
     #[must_use]
-    pub fn new(policy: PolicyEngine) -> Self {
+    pub fn new(policy: PolicyEngine, deployment: DeploymentSetting) -> Self {
         Self {
             policy,
+            deployment,
             limits: BrokerCoreLimits::DEFAULT,
             vsock: None,
             addressing: SocketAddressing::Isolated,
@@ -147,6 +151,7 @@ impl BrokerCoreBuilder {
             platform_socket_provider(&self.limits, self.addressing, self.publishing)?;
         Ok(BrokerCore::new(
             self.policy,
+            self.deployment,
             self.limits,
             socket_provider,
             self.vsock,

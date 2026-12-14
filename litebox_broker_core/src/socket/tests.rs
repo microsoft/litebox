@@ -2168,6 +2168,8 @@ fn test_broker_with_policy(
     let core = BrokerCore {
         policy: crate::PolicyEngine::with_unauthenticated_rights(crate::ObjectRights::all())
             .with_socket_policy(*socket_policy),
+        root_authority: Arc::new(crate::test_support::deployment_setting().root_authority),
+        file_service: crate::test_support::FILE_SERVICE,
         limits: crate::BrokerCoreLimits::new_with_all_limits(16, 4, 8, 8),
         unix_sockets: Arc::new(crate::unix_socket::UnixSockets::new(
             &crate::BrokerCoreLimits::DEFAULT,

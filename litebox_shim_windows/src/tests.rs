@@ -16,7 +16,8 @@ use core::mem::size_of;
 use litebox::platform::RawConstPointer as _;
 use litebox::utils::TruncateExt as _;
 use litebox_broker_core::fs::in_mem::InitialNode;
-use litebox_broker_protocol::fs::{FileMode as Mode, FileUser as UserInfo};
+use litebox_broker_core::test_support::ownership;
+use litebox_broker_protocol::fs::FileMode as Mode;
 
 use crate::nt_types::{ObjectAttributes, UnicodeString};
 use crate::syscalls::Handle;
@@ -153,24 +154,18 @@ pub(crate) fn test_task_with_broker_files_and_stdio(
         owner,
     };
     let mut entries = alloc::vec![
-        ("/".into(), directory(UserInfo::ROOT)),
-        (
-            "/tmp".into(),
-            directory(UserInfo {
-                user: 1000,
-                group: 1000,
-            }),
-        ),
-        (crate::fs::REGISTRY_ROOT.into(), directory(UserInfo::ROOT)),
+        ("/".into(), directory(ownership(0, 0))),
+        ("/tmp".into(), directory(ownership(1000, 1000)),),
+        (crate::fs::REGISTRY_ROOT.into(), directory(ownership(0, 0))),
     ];
     if !files.is_empty() {
         entries.extend([
-            ("/Windows".into(), directory(UserInfo::ROOT)),
-            ("/Windows/System32".into(), directory(UserInfo::ROOT)),
-            ("/Windows/Globalization".into(), directory(UserInfo::ROOT)),
+            ("/Windows".into(), directory(ownership(0, 0))),
+            ("/Windows/System32".into(), directory(ownership(0, 0))),
+            ("/Windows/Globalization".into(), directory(ownership(0, 0))),
             (
                 "/Windows/Globalization/Sorting".into(),
-                directory(UserInfo::ROOT),
+                directory(ownership(0, 0)),
             ),
         ]);
     }
@@ -179,7 +174,7 @@ pub(crate) fn test_task_with_broker_files_and_stdio(
             (*path).into(),
             InitialNode::File {
                 mode: Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
-                owner: UserInfo::ROOT,
+                owner: ownership(0, 0),
                 data: (*bytes).to_vec().into(),
             },
         )
@@ -200,14 +195,15 @@ fn test_task_from_litebox_with_process_id(
         .create_thread()
         .expect("the test broker must create an initial thread");
     let initial_thread_id = initial_thread.id();
+    let fs_context = crate::test_broker::fs_context(&litebox);
     let shim_builder = crate::WindowsShimBuilder::<TestPlatform>::new_with_litebox(
         platform,
         litebox,
         process_id,
         parent_id,
         initial_thread,
+        fs_context.clone(),
     );
-    let fs_context = litebox::fs::Context::new();
     let shim = shim_builder.build();
     let WindowsShim(global) = shim;
     let fs = Arc::clone(&global.fs);

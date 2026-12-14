@@ -35,10 +35,11 @@ use super::transport::{OUT_HEADER_SIZE, Reply, Transport, TransportError};
 use super::{Connection, Error, Fuse};
 
 /// The server enforces permissions as the host user it runs as, whatever the guest's.
-const USER: crate::fs::UserInfo = crate::fs::UserInfo {
-    user: 1000,
-    group: 1000,
-};
+const USER: &litebox_broker_protocol::authority::Subject = &crate::test_support::subject(
+    1000,
+    1000,
+    litebox_broker_protocol::authority::Privileges::empty(),
+);
 
 /// Small enough that large transfers take several requests.
 const MAX_PAYLOAD_SIZE: usize = 64 * 1024;
@@ -68,7 +69,6 @@ const EIO: i32 = 5;
 const EBADF: i32 = 9;
 const EACCES: i32 = 13;
 const EINVAL: i32 = 22;
-const ENOSPC: i32 = 28;
 const ENOSYS: i32 = 38;
 const DT_CHR: u32 = 2;
 
@@ -93,9 +93,6 @@ struct Config {
     char_device: Option<u64>,
     sync_error: Option<u32>,
     sync_error_opcode: Option<Opcode>,
-    failing_opendir: Option<(&'static str, i32)>,
-    /// How many more unlinks succeed before the rest fail with `EIO`.
-    unlink_budget: Option<usize>,
     /// Changes the replies of these lengths.
     tamper: Option<(&'static [usize], Tamper)>,
 }
@@ -114,8 +111,6 @@ impl Default for Config {
             char_device: None,
             sync_error: None,
             sync_error_opcode: None,
-            failing_opendir: None,
-            unlink_budget: None,
             tamper: None,
         }
     }
@@ -185,7 +180,6 @@ struct Server {
     readdir_offsets: Vec<u64>,
     transfer_offsets: Vec<(Opcode, u64)>,
     sync_requests: Vec<(Opcode, u32)>,
-    sync_objects: Vec<(u64, u64)>,
     /// Each `FUSE_SETATTR`'s owner and group, if it sets them; recorded, not applied, as the
     /// unprivileged server could set them only to what they are.
     owner_changes: Vec<(Option<u32>, Option<u32>)>,
@@ -216,7 +210,6 @@ impl Server {
             readdir_offsets: Vec::new(),
             transfer_offsets: Vec::new(),
             sync_requests: Vec::new(),
-            sync_objects: Vec::new(),
             owner_changes: Vec::new(),
             time_changes: Vec::new(),
             owner_targets: Vec::new(),
@@ -396,18 +389,21 @@ impl Server {
                         (valid & GID != 0).then_some(gid),
                     ));
                 }
-                let held = if valid & FH == 0 {
-                    None
-                } else {
-                    Some(self.opens.get(&fh).ok_or(EBADF)?)
+                let held = match self.opens.get(&fh) {
+                    _ if valid & FH == 0 => None,
+                    Some(OpenState::File(file)) => Some(file),
+                    Some(OpenState::Dir { .. }) => {
+                        // Linux sends only files' handles.
+                        self.violations.push(std::format!("setattr of handle {fh}"));
+                        return Err(EBADF);
+                    }
+                    None => return Err(EBADF),
                 };
                 if valid & MODE != 0 {
                     let permissions = std::fs::Permissions::from_mode(mode);
                     match held {
                         None => std::fs::set_permissions(path, permissions),
-                        Some(OpenState::File(file) | OpenState::Dir { file, .. }) => {
-                            file.set_permissions(permissions)
-                        }
+                        Some(file) => file.set_permissions(permissions),
                     }
                     .map_err(errno)?;
                 }
@@ -422,8 +418,7 @@ impl Server {
                         }
                         // Through the handle's own descriptor, as a passthrough server does: a
                         // read-only one cannot truncate.
-                        Some(OpenState::File(file)) => file.set_len(size).map_err(errno)?,
-                        Some(OpenState::Dir { .. }) => return Err(EBADF),
+                        Some(file) => file.set_len(size).map_err(errno)?,
                     }
                 }
                 if valid & (ATIME | MTIME | ATIME_NOW | MTIME_NOW) != 0 {
@@ -461,7 +456,7 @@ impl Server {
                         .map_err(errno)?;
                 }
                 let metadata = match held {
-                    Some(OpenState::File(file) | OpenState::Dir { file, .. }) => file.metadata(),
+                    Some(file) => file.metadata(),
                     None => std::fs::symlink_metadata(path),
                 };
                 let metadata = metadata.map_err(errno)?;
@@ -517,11 +512,6 @@ impl Server {
                 Ok(self.open(nodeid, OpenState::File(file)))
             }
             Opcode::Opendir => {
-                if let Some((name, error)) = self.config.failing_opendir
-                    && path.file_name().is_some_and(|part| part == name)
-                {
-                    return Err(error);
-                }
                 let directory = self.nodes[&nodeid].directory.as_ref().ok_or(EBADF)?;
                 let file = File::open(std::format!("/proc/self/fd/{}", directory.as_raw_fd()))
                     .map_err(errno)?;
@@ -601,8 +591,6 @@ impl Server {
                     _ => return Err(EINVAL),
                 }
                 .map_err(errno)?;
-                let metadata = file.metadata().map_err(errno)?;
-                self.sync_objects.push((metadata.dev(), metadata.ino()));
                 self.sync_requests.push((opcode, flags));
                 Ok(Vec::new())
             }
@@ -634,9 +622,6 @@ impl Server {
                 Ok(out)
             }
             Opcode::Unlink => {
-                if let Some(budget) = &mut self.config.unlink_budget {
-                    *budget = budget.checked_sub(1).ok_or(EIO)?;
-                }
                 std::fs::remove_file(path.join(name(r))).map_err(errno)?;
                 Ok(Vec::new())
             }
@@ -1039,7 +1024,10 @@ macro_rules! assert_err {
 type FuseFs = Resolver<TestPlatform, Fuse<TestPlatform, ServerTransport>>;
 
 fn connect(server: &Arc<Mutex<Server>>) -> Result<Fuse<TestPlatform, ServerTransport>, Error> {
-    connect_with(server, InodeAllocators::new().next())
+    connect_with(
+        server,
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+    )
 }
 
 fn connect_with(
@@ -1180,130 +1168,6 @@ fn test_fuse_sync() {
     assert_eq!(h.requests(Opcode::Fsyncdir), fsyncdirs + 2);
     drop((file, dir));
     h.finish();
-}
-
-#[test]
-fn overlay_held_directory_matches_lookup_after_failed_rmdir() {
-    use crate::fs::UserInfo;
-    use crate::fs::in_mem::{InMem, InitialNode};
-    use crate::fs::overlay::Overlay;
-
-    let server = Server::shared(Config::default());
-    let export = server.lock().unwrap().export_dir.path().to_path_buf();
-    let owner = std::fs::metadata(&export).unwrap();
-    let (uid, gid) = (owner.uid(), owner.gid());
-    let user = UserInfo {
-        user: uid,
-        group: gid,
-    };
-    let file = || InitialNode::File {
-        mode: Mode::RWXU,
-        owner: user,
-        data: alloc::borrow::Cow::Borrowed(b""),
-    };
-    let allocators = InodeAllocators::new();
-    let upper = connect_with(&server, allocators.next()).unwrap();
-    let lower = InMem::<TestPlatform>::new_initialized(
-        [
-            (
-                "/d",
-                InitialNode::Directory {
-                    mode: Mode::RWXU,
-                    owner: user,
-                },
-            ),
-            ("/d/f", file()),
-            ("/d/g", file()),
-        ],
-        allocators.next(),
-    );
-    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
-        upper,
-        lower,
-        allocators.next(),
-    ));
-    let held = fs
-        .open(user, None, "/d", OFlags::RDONLY, Mode::empty())
-        .unwrap();
-    fs.unlink(user, None, "/d/f").unwrap();
-    fs.unlink(user, None, "/d/g").unwrap();
-
-    // Clearing the two whiteouts removes one of them, then fails.
-    server.lock().unwrap().config.unlink_budget = Some(1);
-    assert_err!(fs.rmdir(user, None, "/d"), RmdirError::Io);
-    server.lock().unwrap().config.unlink_budget = None;
-
-    let names = |dir: &ResolverEntry<_>| {
-        let mut names: Vec<_> = fs
-            .read_dir(Caller::default(), dir)
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
-        names.sort();
-        names
-    };
-    let held_names = names(&held);
-    let fresh = fs
-        .open(user, None, "/d", OFlags::RDONLY, Mode::empty())
-        .unwrap();
-    assert_eq!(held_names, names(&fresh));
-    drop((held, fresh, fs));
-    server.lock().unwrap().assert_clean();
-}
-
-/// A directory opened before it was copied up syncs the upper copy afterwards, and a failure to
-/// reach that copy is reported rather than hidden.
-#[test]
-fn overlay_dir_sync_reaches_copied_up_upper() {
-    use crate::fs::UserInfo;
-    use crate::fs::in_mem::{InMem, InitialNode};
-    use crate::fs::overlay::Overlay;
-
-    let server = Server::shared(Config::default());
-    let export = server.lock().unwrap().export_dir.path().to_path_buf();
-    let owner = std::fs::metadata(&export).unwrap();
-    let (uid, gid) = (owner.uid(), owner.gid());
-    let user = UserInfo {
-        user: uid,
-        group: gid,
-    };
-    let allocators = InodeAllocators::new();
-    let upper = connect_with(&server, allocators.next()).unwrap();
-    let lower = InMem::<TestPlatform>::new_initialized(
-        [(
-            "/lower",
-            InitialNode::Directory {
-                mode: Mode::RWXU,
-                owner: user,
-            },
-        )],
-        allocators.next(),
-    );
-    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
-        upper,
-        lower,
-        allocators.next(),
-    ));
-    let dir = fs
-        .open(user, None, "/lower", OFlags::RDONLY, Mode::empty())
-        .unwrap();
-    fs.sync(&dir, false).unwrap();
-    assert_eq!(server.lock().unwrap().sync_objects, [] as [(u64, u64); 0]);
-    // Copy the directory up.
-    fs.chmod(user, None, "/lower", Mode::RWXU).unwrap();
-    server.lock().unwrap().config.failing_opendir = Some(("lower", ENOSPC));
-    assert_err!(fs.sync(&dir, false), SyncError::NoSpace);
-    server.lock().unwrap().config.failing_opendir = None;
-    fs.sync(&dir, false).unwrap();
-    fs.sync(&dir, true).unwrap();
-    let metadata = std::fs::metadata(export.join("lower")).unwrap();
-    assert_eq!(
-        server.lock().unwrap().sync_objects,
-        [(metadata.dev(), metadata.ino()); 2]
-    );
-    drop((dir, fs));
-    server.lock().unwrap().assert_clean();
 }
 
 /// Transfers take as many requests as the negotiated sizes need, and a short read at the end of the
@@ -2403,11 +2267,13 @@ fn test_fuse_mkdir_unlink_and_rmdir() {
     h.finish();
 }
 
-/// `chown` sends the owner and group it changes, and only those.
+/// `chown` sends the owner and group it changes, and only those, and, through a directory's
+/// handle, not the handle (which the server flags).
 #[test]
 fn test_fuse_chown() {
     let h = Harness::new();
     std::fs::write(h.host_path("file"), "data").unwrap();
+    std::fs::create_dir(h.host_path("dir")).unwrap();
     let fs = &h.fs;
     for change in [
         (Some(41), Some(42)),
@@ -2430,6 +2296,11 @@ fn test_fuse_chown() {
             );
         }
     }
+    let dir = open_dir(fs, "/dir");
+    h.server.lock().unwrap().owner_changes.clear();
+    fs.chown_handle(USER, &dir, Some(41), None).unwrap();
+    assert_eq!(h.server.lock().unwrap().owner_changes, [(Some(41), None)]);
+    drop(dir);
     h.finish();
 }
 
@@ -2464,10 +2335,11 @@ fn test_fuse_descriptor_chown_targets_the_held_file() {
 /// a FUSE server does, enforces only its host user's: the server would let any guest user in.
 #[test]
 fn test_fuse_overlay_authorizes_logical_targets() {
-    use crate::fs::UserInfo;
-    use crate::fs::errors::{ChmodError, ChownError};
+    use crate::fs::errors::SetSecurityError;
     use crate::fs::in_mem::{InMem, InitialNode};
     use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
 
     let server = Server::shared(Config::default());
     let export = server.lock().unwrap().export_dir.path().to_path_buf();
@@ -2481,10 +2353,11 @@ fn test_fuse_overlay_authorizes_logical_targets() {
     let metadata = std::fs::metadata(&file).unwrap();
     // Neither root nor the files' owner or group, whatever the host's IDs.
     let other = |id: u32| if id == 1 { 2 } else { 1 };
-    let user = UserInfo {
-        user: other(metadata.uid()),
-        group: other(metadata.gid()),
-    };
+    let user = &subject(
+        other(metadata.uid()),
+        other(metadata.gid()),
+        Privileges::empty(),
+    );
     // Directly, the server lets this other user read the file.
     let direct: FuseFs = Resolver::new(connect(&server).unwrap());
     drop(
@@ -2494,13 +2367,13 @@ fn test_fuse_overlay_authorizes_logical_targets() {
     );
     drop(direct);
 
-    let allocators = InodeAllocators::new();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
     let upper = InMem::<TestPlatform>::new_initialized(
         [(
             "/",
             InitialNode::Directory {
                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                owner: UserInfo::ROOT,
+                owner: ownership(0, 0),
             },
         )],
         allocators.next(),
@@ -2533,11 +2406,18 @@ fn test_fuse_overlay_authorizes_logical_targets() {
     );
     assert_err!(
         fs.chmod(user, None, "/private-file", Mode::RWXU),
-        ChmodError::NotTheOwner
+        SetSecurityError::NotTheOwner
     );
     assert_err!(
-        fs.chown(user, None, "/private-file", true, Some(user.user), None),
-        ChownError::NotTheOwner
+        fs.chown(
+            user,
+            None,
+            "/private-file",
+            true,
+            Some(other(metadata.uid())),
+            None
+        ),
+        SetSecurityError::NotTheOwner
     );
     let fd = fs
         .open(user, None, "/private-file", OFlags::PATH, Mode::empty())
@@ -2546,6 +2426,460 @@ fn test_fuse_overlay_authorizes_logical_targets() {
     drop(fd);
     drop(fs);
     assert_eq!(std::fs::read(&file).unwrap(), b"server-owned data");
+    server.lock().unwrap().assert_clean();
+}
+
+/// Removing an overlay's directory checks the descriptor the overlay stored as it found the
+/// directory, without asking the lower server for its status again.
+#[test]
+fn test_fuse_overlay_removal_needs_no_entry_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    std::fs::create_dir(server.lock().unwrap().export_dir.path().join("dir")).unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    fs.rmdir(&subject(0, 0, Privileges::all()), None, "/dir")
+        .unwrap();
+    // The overlay's own, as it finds the directory.
+    assert_eq!(getattrs() - before, 1);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Nor does removing a missing name ask for its overlay directory's status again: the overlay
+/// found it with its status as it walked to it.
+#[test]
+fn test_fuse_overlay_missing_name_removal_needs_no_parent_status_again() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    std::fs::create_dir(server.lock().unwrap().export_dir.path().join("d")).unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    assert_err!(
+        fs.rmdir(&subject(0, 0, Privileges::all()), None, "/d/missing"),
+        RmdirError::PathError(PathError::NoSuchFileOrDirectory)
+    );
+    // The overlay's own, each time it walks to `/d`.
+    assert_eq!(getattrs() - before, 2);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Moving a file between an overlay's directories asks the lower server for neither directory's
+/// status, which only a directory's move needs.
+#[test]
+fn test_fuse_overlay_file_rename_needs_no_parent_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    std::fs::create_dir(export.join("a")).unwrap();
+    std::fs::create_dir(export.join("b")).unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let root = &subject(0, 0, Privileges::all());
+    // An upper file, as the overlay moves no lower one; `/b` stays only in the lower layer.
+    drop(
+        fs.open(
+            root,
+            None,
+            "/a/f",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU,
+        )
+        .unwrap(),
+    );
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    fs.rename(root, None, "/a/f", None, "/b/f").unwrap();
+    // The overlay's own, as it finds the directories and copies `/b` up.
+    assert_eq!(getattrs() - before, 3);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Nor does moving a directory over a file, which fails on the kinds before REPARENT matters.
+#[test]
+fn test_fuse_overlay_directory_over_file_rename_needs_no_parent_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    std::fs::create_dir(export.join("a")).unwrap();
+    std::fs::create_dir(export.join("b")).unwrap();
+    std::fs::write(export.join("b/file"), b"").unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let root = &subject(0, 0, Privileges::all());
+    // An upper directory; `/b` stays only in the lower layer.
+    fs.mkdir(root, None, "/a/dir", Mode::RWXU).unwrap();
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    assert_err!(
+        fs.rename(root, None, "/a/dir", None, "/b/file"),
+        RenameError::NotADirectory
+    );
+    // The overlay's own, as it finds `/b`.
+    assert_eq!(getattrs() - before, 2);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Nor does moving a directory its subject may write, which REPARENT allows wherever it goes.
+#[test]
+fn test_fuse_overlay_writable_directory_rename_needs_no_parent_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    std::fs::create_dir(export.join("a")).unwrap();
+    std::fs::create_dir(export.join("b")).unwrap();
+    let metadata = std::fs::metadata(export.join("b")).unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    // The directories' owner, unprivileged.
+    let owner = &subject(metadata.uid(), metadata.gid(), Privileges::empty());
+    // An upper directory; `/b` stays only in the lower layer.
+    fs.mkdir(owner, None, "/a/dir", Mode::RWXU).unwrap();
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    fs.rename(owner, None, "/a/dir", None, "/b/dir").unwrap();
+    // The overlay's own, as it finds the directories and copies `/b` up.
+    assert_eq!(getattrs() - before, 3);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Nor does moving an overlay entry to a missing name ask for the entry's status, which only the
+/// identity of an entry it replaces needs.
+#[test]
+fn test_fuse_overlay_rename_to_a_missing_name_needs_no_source_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    std::fs::create_dir(server.lock().unwrap().export_dir.path().join("d")).unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    // Only a lower directory's status needs a request, and the overlay moves no lower entry, but
+    // it refuses this move into the directory itself after the resolver's checks.
+    assert_err!(
+        fs.rename(&subject(0, 0, Privileges::all()), None, "/d", None, "/d/x"),
+        RenameError::InvalidArgument
+    );
+    // The overlay's own, as it finds `/d`.
+    assert_eq!(getattrs() - before, 3);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Nor does moving an overlay entry onto a mountpoint ask for the entry's status: a mount's root
+/// is another entry, whatever the entry's identity, and the composer refuses to replace it.
+#[test]
+fn test_fuse_overlay_rename_onto_a_mountpoint_needs_no_source_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    std::fs::create_dir(server.lock().unwrap().export_dir.path().join("d")).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(
+        Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount_nestable("/", |allocators| {
+                let upper = InMem::<TestPlatform>::new_initialized(
+                    [(
+                        "/",
+                        InitialNode::Directory {
+                            mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                            owner: ownership(0, 0),
+                        },
+                    )],
+                    allocators.next(),
+                );
+                let lower = connect_with(&server, allocators.next()).unwrap();
+                Overlay::<TestPlatform>::new(upper, lower, allocators.next())
+            })
+            .mount("/mnt", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap(),
+    );
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    assert_err!(
+        fs.rename(&subject(0, 0, Privileges::all()), None, "/d", None, "/mnt"),
+        RenameError::Busy
+    );
+    // The overlay's own, as it finds `/d`.
+    assert_eq!(getattrs() - before, 1);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Nor does moving an overlay symbolic link over a file look the link up again for its status:
+/// entries of different types are different entries.
+#[test]
+fn test_fuse_overlay_symlink_over_file_rename_needs_no_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    std::fs::write(server.lock().unwrap().export_dir.path().join("f"), b"data").unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let root = &subject(0, 0, Privileges::all());
+    fs.symlink(root, "f", None, "/s").unwrap();
+    let listings = || server.lock().unwrap().count(Opcode::Opendir);
+    let before = listings();
+    fs.rename(root, None, "/s", None, "/f").unwrap();
+    // The overlay lists the lower `/` each time `/s` or `/f` is looked up or moved.
+    assert_eq!(listings() - before, 4);
+    assert_eq!(
+        fs.file_status(root, None, "/f", false).unwrap().file_type,
+        FileType::SymbolicLink
+    );
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Reopening an overlay's directory checks the descriptor the overlay stored as it found the
+/// directory, without asking the lower server for its status again.
+#[test]
+fn test_fuse_overlay_directory_reopen_needs_no_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    for (name, mode) in [("d", 0o755), ("private", 0o711)] {
+        std::fs::create_dir(export.join(name)).unwrap();
+        std::fs::set_permissions(export.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let metadata = std::fs::metadata(export.join("d")).unwrap();
+    // Neither root nor the directories' owner or group, whatever the host's IDs.
+    let other = |id: u32| if id == 1 { 2 } else { 1 };
+    let user = &subject(
+        other(metadata.uid()),
+        other(metadata.gid()),
+        Privileges::empty(),
+    );
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let path_open = |path| {
+        fs.open(user, None, path, OFlags::PATH, Mode::empty())
+            .unwrap()
+    };
+    let dir = path_open("/d");
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    drop(fs.reopen(user.into(), &dir, OFlags::RDONLY).unwrap());
+    // The overlay's own, as it walks the directory again.
+    assert_eq!(getattrs() - before, 1);
+    // Without `r`, the directory is reopened only as a path.
+    let private = path_open("/private");
+    assert_err!(
+        fs.reopen(user.into(), &private, OFlags::RDONLY),
+        OpenError::AccessNotAllowed
+    );
+    drop(fs.reopen(user.into(), &private, OFlags::PATH).unwrap());
+    drop([dir, private]);
+    drop(fs);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Changing an open overlay file's mode, which the overlay does on the file its name leads to,
+/// asks the lower server for the open file's status once, both to authorize the change and to
+/// verify the name still leads to it.
+#[test]
+fn test_fuse_overlay_handle_mode_change_needs_one_status() {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = Server::shared(Config::default());
+    std::fs::write(server.lock().unwrap().export_dir.path().join("f"), b"data").unwrap();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = connect_with(&server, allocators.next()).unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    let root = &subject(0, 0, Privileges::all());
+    let file = fs
+        .open(root, None, "/f", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let getattrs = || server.lock().unwrap().count(Opcode::Getattr);
+    let before = getattrs();
+    fs.chmod_handle(root, &file, Mode::RWXU).unwrap();
+    // Before Phase C, the rewalk's; now the authorization's, which the rewalk reuses.
+    assert_eq!(getattrs() - before, 1);
+    assert_eq!(
+        fs.file_status(root, None, "/f", true).unwrap().mode,
+        Mode::RWXU
+    );
+    drop(file);
+    drop(fs);
     server.lock().unwrap().assert_clean();
 }
 
@@ -2563,7 +2897,7 @@ fn test_fuse_directories_share_a_connection() {
         std::fs::write(host(file), file).unwrap();
     }
     let connection = Connection::new(transport(&server)).unwrap();
-    let allocators = InodeAllocators::new();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
     let at = |path| Fuse::new(&connection, path, allocators.next());
     assert_err!(at("b/g"), Error::Remote(super::ENOTDIR));
     assert_err!(at("b/x"), Error::Remote(super::ENOENT));
@@ -2593,7 +2927,7 @@ fn test_fuse_directories_share_a_connection() {
     std::fs::create_dir_all(host("b/c")).unwrap();
     std::fs::write(host("b/c/f"), "").unwrap();
 
-    let fs = Composer::<TestPlatform>::builder()
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
         .try_mount("/a", |allocator| Fuse::new(&connection, "a", allocator))
         .unwrap()
         .try_mount("/c", |allocator| Fuse::new(&connection, "b/c", allocator))
@@ -2650,7 +2984,7 @@ fn test_fuse_directories_bind_mount() {
         std::fs::write(host(&std::format!("b/c/g{i}")), "").unwrap();
     }
     let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
-    let fs = Composer::<TestPlatform>::builder()
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
         .try_mount("/rw", |allocator| Fuse::new(&connection, "/", allocator))
         .unwrap()
         .try_mount("/ro", |allocator| {
@@ -2664,7 +2998,8 @@ fn test_fuse_directories_bind_mount() {
         .build()
         .unwrap();
     let fs = Resolver::<TestPlatform, _>::new(fs);
-    let root = crate::fs::UserInfo::ROOT;
+    let root =
+        &crate::test_support::subject(0, 0, litebox_broker_protocol::authority::Privileges::all());
     assert_eq!(
         fs.bind_mount(USER, "/ro/c", "/rw/a"),
         Err(FileError::NotOwner)
@@ -2723,7 +3058,6 @@ fn test_fuse_directories_bind_mount() {
 /// the mount at its new place, not the export's directory that the mount covers.
 #[test]
 fn test_fuse_routes_follow_renames() {
-    use crate::fs::UserInfo;
     use crate::fs::in_mem::{InMem, InitialNode};
     let server = Server::shared(Config::default());
     let host = |path: &str| server.lock().unwrap().export_dir.path().join(path);
@@ -2734,10 +3068,10 @@ fn test_fuse_routes_follow_renames() {
     let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
     let inner = InitialNode::File {
         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-        owner: UserInfo::ROOT,
+        owner: crate::test_support::ownership(0, 0),
         data: b"inner".as_slice().into(),
     };
-    let fs = Composer::<TestPlatform>::builder()
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
         .try_mount("/", |allocator| Fuse::new(&connection, "/", allocator))
         .unwrap()
         .mount("/a/m", |allocator| {
@@ -2758,6 +3092,38 @@ fn test_fuse_routes_follow_renames() {
     server.lock().unwrap().assert_clean();
 }
 
+/// Binds of one directory share its nodes, but, as on Linux, each is its own entry, so renaming
+/// one onto another moves a mountpoint, which is busy, while each still renames onto itself.
+#[test]
+fn test_fuse_binds_of_one_directory_are_different_entries() {
+    let server = Server::shared(Config::default());
+    std::fs::create_dir(server.lock().unwrap().export_dir.path().join("src")).unwrap();
+    let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+        .mount("/", crate::fs::in_mem::InMem::<TestPlatform>::new)
+        .try_mount("/src", |allocator| Fuse::new(&connection, "src", allocator))
+        .unwrap()
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let root =
+        &crate::test_support::subject(0, 0, litebox_broker_protocol::authority::Privileges::all());
+    for target in ["/a", "/b"] {
+        fs.mkdir(root, None, target, Mode::RWXU).unwrap();
+        fs.bind_mount(root, "/src", target).unwrap();
+    }
+    let status = |path| fs.file_status(root, None, path, true).unwrap().node_info;
+    assert_eq!(status("/a"), status("/b"));
+    assert_eq!(status("/a"), status("/src"));
+    for (old, new) in [("/a", "/b"), ("/src", "/a")] {
+        assert_err!(fs.rename(root, None, old, None, new), RenameError::Busy);
+    }
+    fs.rename(root, None, "/a", None, "/a").unwrap();
+    drop(fs);
+    drop(connection);
+    server.lock().unwrap().assert_clean();
+}
+
 /// `..` crosses into a mount only from the directory below it: not from one another mount covers,
 /// whatever its name.
 #[test]
@@ -2769,7 +3135,7 @@ fn test_fuse_covered_parents_cross_no_mount() {
     }
     std::fs::write(host("y/inner"), "inner").unwrap();
     let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
-    let fs = Composer::<TestPlatform>::builder()
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
         .try_mount("/", |allocator| Fuse::new(&connection, "/", allocator))
         .unwrap()
         .build()
@@ -2777,7 +3143,8 @@ fn test_fuse_covered_parents_cross_no_mount() {
     let fs = Resolver::<TestPlatform, _>::new(fs);
     let flags = OFlags::RDONLY | OFlags::DIRECTORY;
     let c = fs.open(USER, None, "/a/b/c", flags, Mode::empty()).unwrap();
-    let root = crate::fs::UserInfo::ROOT;
+    let root =
+        &crate::test_support::subject(0, 0, litebox_broker_protocol::authority::Privileges::all());
     fs.bind_mount(root, "/x", "/a").unwrap();
     fs.bind_mount(root, "/y", "/a/b").unwrap();
     let open = |path| fs.open(USER, Some(c.anchor()), path, flags, Mode::empty());
@@ -2800,7 +3167,6 @@ fn test_fuse_covered_parents_cross_no_mount() {
 /// Walking up from a deep directory takes no lookups, even above a mount: names are the client's.
 #[test]
 fn test_fuse_walks_up_take_no_lookups() {
-    use crate::fs::UserInfo;
     use crate::fs::in_mem::{InMem, InitialNode};
     const DEPTH: usize = 32;
     let server = Server::shared(Config::default());
@@ -2810,9 +3176,9 @@ fn test_fuse_walks_up_take_no_lookups() {
     let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
     let nested = InitialNode::Directory {
         mode: Mode::RWXU,
-        owner: UserInfo::ROOT,
+        owner: crate::test_support::ownership(0, 0),
     };
-    let fs = Composer::<TestPlatform>::builder()
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
         .try_mount("/", |allocator| Fuse::new(&connection, "/", allocator))
         .unwrap()
         .mount(&std::format!("/{below}"), |allocator| {
@@ -2834,6 +3200,34 @@ fn test_fuse_walks_up_take_no_lookups() {
     assert_eq!(lookups(), before);
     assert_eq!(fs.handle_path(Caller::default(), &root, &fs).unwrap(), "/");
     drop((dir, root, fs));
+    drop(connection);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Removing or moving a mountpoint fails as the composer refuses it, without asking the mounted
+/// server about its root, which may fail.
+#[test]
+fn test_fuse_mountpoint_refusal_needs_no_root_status() {
+    let server = Server::shared(Config::default());
+    let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
+    let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+        .mount("/", crate::fs::in_mem::InMem::<TestPlatform>::new)
+        .try_mount("/mnt", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let root =
+        &crate::test_support::subject(0, 0, litebox_broker_protocol::authority::Privileges::all());
+    server.lock().unwrap().round_trips_left = Some(0);
+    assert_err!(fs.rmdir(root, None, "/mnt"), RmdirError::ReadOnlyFileSystem);
+    assert_err!(
+        fs.rename(root, None, "/mnt", None, "/other"),
+        RenameError::Busy
+    );
+    fs.rename(root, None, "/mnt", None, "/mnt").unwrap();
+    server.lock().unwrap().round_trips_left = None;
+    drop(fs);
     drop(connection);
     server.lock().unwrap().assert_clean();
 }

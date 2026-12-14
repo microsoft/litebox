@@ -25,14 +25,16 @@ use thiserror::Error;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution,
-    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck, Resolution, ResolvedDir,
+    ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
+    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SetSecurityError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
+use super::identity::NumericIdentityMap;
+use crate::descriptor::{Access, CheckedOwnership, SecurityChange, SecurityDescriptor};
 use litebox_platform::buffer::{Fault, ReadBuffer, WriteBuffer};
 use litebox_platform::sync;
 use litebox_platform::sync::{Mutex, MutexGuard};
@@ -49,7 +51,7 @@ pub mod transport;
 /// A [`Backend`](super::backend::Backend) backed by a FUSE server.
 ///
 /// As with the userland broker's host files, the server enforces permissions
-/// ([`PermissionCheck::ByBackend`]) and creates files as whoever runs it, and the guest makes no
+/// ([`PermissionCheck::BY_BACKEND`]) and creates files as whoever runs it, and the guest makes no
 /// setuid or setgid files.
 ///
 /// Every file reports this backend's one device id with the server's inode number, so a directory
@@ -66,6 +68,8 @@ pub struct Fuse<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transpo
     namespace: Arc<Mutex<Platform, ()>>,
     dirs: Arc<Dirs<Platform, T>>,
     device_id: u64,
+    /// How the server's numeric owners name principals.
+    identities: NumericIdentityMap,
     no_fsync: AtomicBool,
     no_fsyncdir: AtomicBool,
     /// For a bind mount's backend, the node of the directory it is rooted at, whose counted
@@ -155,6 +159,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
             dirs,
             client,
             device_id: inode_allocator.device_id(),
+            identities: inode_allocator.setting().identities,
             no_fsync: AtomicBool::new(false),
             no_fsyncdir: AtomicBool::new(false),
             source: None,
@@ -186,6 +191,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
             dirs,
             client: Arc::clone(&self.client),
             device_id: self.device_id,
+            identities: self.identities,
             no_fsync: AtomicBool::new(false),
             no_fsyncdir: AtomicBool::new(false),
             source: Some(source),
@@ -352,10 +358,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
             file_type: mode_to_file_type(attr.mode).ok_or(Error::InvalidResponse)?,
             mode: super::Mode::from_u32_bits_truncate(attr.mode),
             size: attr.size,
-            owner: super::UserInfo {
-                user: attr.uid,
-                group: attr.gid,
-            },
+            owner: self.identities.owner(attr.uid.into()),
+            group: self.identities.group(attr.gid.into()),
             node_info: self.node_info(attr.ino),
             blksize: attr.blksize.into(),
             times: Some(super::FileTimestamps {
@@ -633,57 +637,47 @@ where
         Ok(())
     }
 
-    fn chmod_node(
-        &self,
-        node: &Node<Platform, T>,
-        fh: Option<u64>,
-        mode: super::Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        self.change_metadata(
-            node,
-            fh,
-            checked_user.map(|user| move |current: &abi::Attr| current.uid != user),
-            ChmodError::Stale,
-            client::SetAttr {
-                valid: abi::fattr::MODE,
-                mode: host_mode(mode),
-                ..Default::default()
-            },
-        )
+    /// The attributes `change` sets, if the server can store its owner and group.
+    fn security_attr(&self, change: &SecurityChange) -> Result<client::SetAttr, SetSecurityError> {
+        let mut attr = client::SetAttr::default();
+        if let Some(owner) = change.owner {
+            attr.valid |= abi::fattr::UID;
+            attr.uid = (self.identities.owner_id(owner)).ok_or(SetSecurityError::NotSupported)?;
+        }
+        if let Some(group) = change.group {
+            attr.valid |= abi::fattr::GID;
+            attr.gid = (self.identities.group_id(group)).ok_or(SetSecurityError::NotSupported)?;
+        }
+        if let Some(Access::Mode(mode)) = change.access {
+            attr.valid |= abi::fattr::MODE;
+            attr.mode = host_mode(mode);
+        }
+        Ok(attr)
     }
 
     // TODO: Linux updates the change time even for a chown that changes neither ID, but such a
-    // chown sends a `SETATTR` that sets nothing here. Send `FATTR_CTIME` (protocol 7.23 and later) once there is a
+    // change sends no `SETATTR` here. Send `FATTR_CTIME` (protocol 7.23 and later) once there is a
     // clock to take the time from.
     // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
     // only the server's own rules apply.
-    fn chown_node(
+    fn set_security_node(
         &self,
         node: &Node<Platform, T>,
         fh: Option<u64>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<super::UserInfo>,
-    ) -> Result<(), ChownError> {
-        let mut attr = client::SetAttr::default();
-        if let Some(user) = user {
-            attr.valid |= abi::fattr::UID;
-            attr.uid = user;
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        let attr = self.security_attr(change)?;
+        if attr.valid == 0 {
+            return Ok(());
         }
-        if let Some(group) = group {
-            attr.valid |= abi::fattr::GID;
-            attr.gid = group;
-        }
-        self.change_metadata(
-            node,
-            fh,
-            checked_owner.map(|owner| {
-                move |current: &abi::Attr| (current.uid, current.gid) != (owner.user, owner.group)
-            }),
-            ChownError::Stale,
-            attr,
-        )
+        let identities = self.identities;
+        let is_stale =
+            (checked != CheckedOwnership::default()).then_some(move |current: &abi::Attr| {
+                let owner = identities.owner(current.uid.into());
+                !checked.matches(owner, identities.group(current.gid.into()))
+            });
+        self.change_metadata(node, fh, is_stale, SetSecurityError::Stale, attr)
     }
 
     fn target_node(target: ResolvedTarget<'_>) -> Arc<Node<Platform, T>> {
@@ -694,7 +688,7 @@ where
     }
 
     fn resolved_dir<'a>(dir: FuseResolvedDir<Platform, T>) -> ResolvedDir<'a> {
-        ResolvedDir::from_typed::<Self>(dir, PermissionCheck::ByBackend)
+        ResolvedDir::from_typed::<Self>(dir, PermissionCheck::BY_BACKEND)
     }
 
     fn open_node_file(
@@ -755,7 +749,7 @@ where
         _caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        _authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        _authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut current = from.into_typed::<Self>();
         for (index, name) in components.iter().enumerate() {
@@ -805,7 +799,7 @@ where
                         node,
                         attr: entry.attr,
                     },
-                    PermissionCheck::ByBackend,
+                    PermissionCheck::BY_BACKEND,
                     file_type,
                 ),
             )));
@@ -1116,14 +1110,14 @@ where
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: super::backend::CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         let dir = dir.into_typed::<Self>();
         // As with 9P, the server needs an access mode; the resolver enforces the caller's.
         let flags = (OFlags::RDWR | OFlags::CREAT | OFlags::EXCL).bits();
         let (entry, open) = {
             let _namespace = self.namespace.lock();
-            let mode = abi::S_IFREG | host_mode(metadata.mode);
+            let mode = abi::S_IFREG | host_mode(descriptor.mode());
             self.client.create(dir.node.id, name, flags, mode)?
         };
         let node = self.own_file(&entry);
@@ -1139,7 +1133,7 @@ where
         dir: ResolvedDir<'_>,
         name: &str,
         target: &str,
-        _metadata: super::backend::CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         let dir = dir.into_typed::<Self>();
         let entry = {
@@ -1156,12 +1150,12 @@ where
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: super::backend::CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         let dir = dir.into_typed::<Self>();
         let namespace = self.namespace.lock();
         self.look_before_creating(&namespace, &dir.node, name)?;
-        let entry = (self.client).mkdir(dir.node.id, name, host_mode(metadata.mode))?;
+        let entry = (self.client).mkdir(dir.node.id, name, host_mode(descriptor.mode()))?;
         Ok(DirHandle::from_typed::<Self>(FuseDirHandle {
             node: self.dir_node(&namespace, &entry, &dir.node, name)?,
             open: None,
@@ -1272,47 +1266,25 @@ where
         Ok(())
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         h: HandleRef<'_>,
-        mode: super::Mode,
-        checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
         let (node, fh) = Self::handle_parts(h);
-        self.chmod_node(node, fh, mode, checked_user)?;
+        self.set_security_node(node, fh, change, checked)?;
         Ok(true)
     }
 
-    fn chmod(
+    fn set_security(
         &self,
         target: ResolvedTarget<'_>,
-        mode: super::Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        self.chmod_node(&Self::target_node(target), None, mode, checked_user)
-    }
-
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<super::UserInfo>,
-    ) -> Result<bool, ChownError> {
-        let (node, fh) = Self::handle_parts(h);
-        self.chown_node(node, fh, user, group, checked_owner)?;
-        Ok(true)
-    }
-
-    fn chown(
-        &self,
-        target: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<super::UserInfo>,
-    ) -> Result<(), ChownError> {
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
         let node = Self::target_node(target);
-        self.chown_node(&node, None, user, group, checked_owner)
+        self.set_security_node(&node, None, change, checked)
     }
 
     fn subtree(
@@ -1704,21 +1676,7 @@ impl From<Error> for SetTimesError {
     }
 }
 
-impl From<Error> for ChmodError {
-    fn from(e: Error) -> Self {
-        match e {
-            Error::InvalidPathname => Self::PathError(PathError::InvalidPathname),
-            Error::Remote(errno) => match errno {
-                EPERM | EACCES => Self::NotTheOwner,
-                EROFS => Self::ReadOnlyFileSystem,
-                _ => path_error(errno).map_or(Self::Io, Self::PathError),
-            },
-            Error::Io | Error::InvalidResponse | Error::Broker(_) => Self::Io,
-        }
-    }
-}
-
-impl From<Error> for ChownError {
+impl From<Error> for SetSecurityError {
     fn from(e: Error) -> Self {
         match e {
             Error::InvalidPathname => Self::PathError(PathError::InvalidPathname),

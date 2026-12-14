@@ -213,9 +213,16 @@ impl Runner {
     #[cfg(target_os = "linux")]
     pub(crate) fn broker_socket(&mut self, control_socket_path: &Path) -> &mut Self {
         self.use_userland_broker = false;
+        let domains = [
+            litebox_broker_core::test_support::OWNER_DOMAIN,
+            litebox_broker_core::test_support::GROUP_DOMAIN,
+        ]
+        .map(|domain| domain.0.to_string());
         self.command
             .arg("--broker-control-channel")
-            .arg(control_socket_path);
+            .arg(control_socket_path)
+            .args(["--broker-owner-domain", &domains[0]])
+            .args(["--broker-group-domain", &domains[1]]);
         self
     }
 

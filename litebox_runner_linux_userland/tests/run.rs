@@ -248,6 +248,91 @@ fn test_fchown_through_broker_mount() {
     );
 }
 
+/// Permission rules that depend on who asks: as guest root, and as a user owning nothing in the
+/// test broker's fixture, which, unlike the rootfs archive, keeps sticky and set-group-ID bits.
+#[test]
+#[cfg(target_os = "linux")]
+fn file_permissions_depend_on_the_subject() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let target = common::compile(
+        "./tests/file_credentials.c",
+        "file_credentials",
+        true,
+        false,
+    );
+    let read_only = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    std::fs::write(read_only.path().join("file"), b"immutable").unwrap();
+    std::os::unix::fs::symlink("missing", read_only.path().join("link")).unwrap();
+    let output = Runner::new(&target, "file_credentials_root")
+        .guest_uid(0)
+        .arg("/read-only")
+        .broker_arg("--mount-ro")
+        .broker_arg(format!("{}::/read-only", read_only.path().display()))
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("file credentials ok"));
+
+    let mut runner = Runner::new(&target, "file_credentials");
+    runner.with_fs_path(|root| {
+        for (dir, mode) in [
+            ("sticky", 0o1777),
+            ("open", 0o777),
+            ("shared", 0o2777),
+            ("plain", 0o777),
+        ] {
+            let dir = root.join("fixture").join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            if ["sticky", "open"].iter().any(|name| dir.ends_with(name)) {
+                std::fs::create_dir(dir.join("subdir")).unwrap();
+                std::fs::write(dir.join("file"), b"").unwrap();
+                std::fs::write(dir.join("moved"), b"").unwrap();
+            }
+        }
+        // Staging leaves the host umask on `/fixture`, and on the program and its ancestors, which
+        // guest 2000 must search and execute; so it runs a copy there.
+        std::fs::set_permissions(root.join("fixture"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let program = root.join("fixture/file_credentials");
+        std::fs::copy(root.join(target.strip_prefix("/").unwrap()), &program).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    });
+    let control_socket_path = unique_test_socket_path("runner-broker-file-credentials");
+    // Its files are all owned by 1000:1000.
+    let broker = spawn_test_broker(
+        &control_socket_path,
+        litebox_broker_core::PolicyEngine::with_host_guaranteed_rights(
+            litebox_broker_core::ObjectRights::all(),
+        ),
+        &[runner.tar_dir()],
+        1,
+    );
+    runner
+        .broker_socket(&control_socket_path)
+        .guest_uid(2000)
+        .guest_gid(2000)
+        .guest_program_path("/fixture/file_credentials")
+        // Not `/tmp`, which guest 2000 may not write to: staging the program at its host path
+        // makes `/tmp` a directory owned by 1000 when the target directory is under it.
+        .env("TMPDIR=/fixture/plain")
+        .arg("/fixture")
+        .run();
+    assert!(String::from_utf8_lossy(&broker.join_with_stdout()).contains("file credentials ok"));
+}
+
+/// Each thread's credentials, which `set*id` and `setgroups` change, decide its file access.
+#[test]
+#[cfg(target_os = "linux")]
+fn credentials_decide_file_access() {
+    let target = common::compile("./tests/credentials.c", "credentials", true, false);
+    let output = Runner::new(&target, "credentials")
+        .guest_uid(0)
+        .guest_gid(0)
+        .allow_process_duplication()
+        .output();
+    assert!(String::from_utf8_lossy(&output).contains("credentials ok"));
+}
+
 /// A held directory from the read-only lower layer, once its entry and then itself are removed,
 /// must not bring back the entry the lower layer still holds.
 #[test]
@@ -1374,13 +1459,9 @@ fn test_file_service(
         in_mem::{InMem, InitialNode},
         resolver::Resolver,
     };
+    use litebox_broker_core::test_support::ownership;
     use litebox_broker_platform_linux_userland::LinuxSyncPrimitivesProvider;
-    use litebox_broker_protocol::fs::{FileMode as Mode, FileUser as UserInfo};
-
-    const GUEST_USER: UserInfo = UserInfo {
-        user: 1000,
-        group: 1000,
-    };
+    use litebox_broker_protocol::fs::FileMode as Mode;
 
     let directory_mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
     let mut entries = vec![
@@ -1388,14 +1469,14 @@ fn test_file_service(
             "/tmp".to_owned(),
             InitialNode::Directory {
                 mode: directory_mode,
-                owner: UserInfo::ROOT,
+                owner: ownership(0, 0),
             },
         ),
         (
             "/registry".to_owned(),
             InitialNode::Directory {
                 mode: directory_mode,
-                owner: UserInfo::ROOT,
+                owner: ownership(0, 0),
             },
         ),
     ];
@@ -1423,12 +1504,12 @@ fn test_file_service(
             let node = if metadata.is_dir() {
                 InitialNode::Directory {
                     mode,
-                    owner: GUEST_USER,
+                    owner: ownership(1000, 1000),
                 }
             } else {
                 InitialNode::File {
                     mode,
-                    owner: GUEST_USER,
+                    owner: ownership(1000, 1000),
                     data: std::fs::read(entry.path())
                         .expect("failed to read runner test file")
                         .into(),
@@ -1438,30 +1519,30 @@ fn test_file_service(
         }
     }
 
-    let backend = Composer::<LinuxSyncPrimitivesProvider>::builder()
-        .mount("/", |allocator| {
-            InMem::<LinuxSyncPrimitivesProvider>::new_initialized(entries, allocator)
-                .with_shared_memory(
-                    std::sync::Arc::new(
-                        litebox_broker_userland::shared_objects::linux::MemfdFileMemoryProvider,
-                    ),
-                    std::sync::Arc::new(
-                        litebox_broker_core::fs::shared_storage::SharedFileLimit::new(
-                            max_shared_files,
-                        ),
-                    ),
-                )
-        })
-        .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
-        .mount("/dev", |allocator| {
-            litebox_broker_core::fs::devices::Devices::new(
-                allocator,
-                stdio,
-                std::sync::Arc::new(TestRandomProvider),
+    let backend = Composer::<LinuxSyncPrimitivesProvider>::builder(
+        litebox_broker_core::test_support::FILE_SERVICE,
+    )
+    .mount("/", |allocator| {
+        InMem::<LinuxSyncPrimitivesProvider>::new_initialized(entries, allocator)
+            .with_shared_memory(
+                std::sync::Arc::new(
+                    litebox_broker_userland::shared_objects::linux::MemfdFileMemoryProvider,
+                ),
+                std::sync::Arc::new(
+                    litebox_broker_core::fs::shared_storage::SharedFileLimit::new(max_shared_files),
+                ),
             )
-        })
-        .build()
-        .unwrap();
+    })
+    .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
+    .mount("/dev", |allocator| {
+        litebox_broker_core::fs::devices::Devices::new(
+            allocator,
+            stdio,
+            std::sync::Arc::new(TestRandomProvider),
+        )
+    })
+    .build()
+    .unwrap();
     std::sync::Arc::new(Resolver::<LinuxSyncPrimitivesProvider, _>::new(backend))
 }
 
@@ -1503,22 +1584,25 @@ fn spawn_test_broker_with_mode(
                 .expect("failed to start the hybrid vsock bridge")
             });
             let limits = litebox_broker_core::BrokerCoreLimits::DEFAULT;
-            let mut broker = litebox_broker_core::test_support::TestBrokerBuilder::new(policy)
-                .with_limits(limits)
-                .with_socket_provider(std::sync::Arc::new(
-                    litebox_broker_userland::socket::UserlandSocketProvider::new(
-                        limits.max_sockets,
-                        limits.max_sockets_per_process,
-                    )
-                    .expect("failed to create broker test socket provider"),
-                ))
-                .with_random_provider(std::sync::Arc::new(TestRandomProvider))
-                .with_file_service(test_file_service(
-                    &file_roots,
-                    std::sync::Arc::new(CapturingStdioProvider { stdout_tx }),
-                    limits.max_shared_files,
-                ))
-                .with_host_names(litebox_broker_host::default_host_names());
+            let mut broker = litebox_broker_core::test_support::TestBrokerBuilder::new(
+                policy,
+                litebox_broker_core::test_support::deployment_setting(),
+            )
+            .with_limits(limits)
+            .with_socket_provider(std::sync::Arc::new(
+                litebox_broker_userland::socket::UserlandSocketProvider::new(
+                    limits.max_sockets,
+                    limits.max_sockets_per_process,
+                )
+                .expect("failed to create broker test socket provider"),
+            ))
+            .with_random_provider(std::sync::Arc::new(TestRandomProvider))
+            .with_file_service(test_file_service(
+                &file_roots,
+                std::sync::Arc::new(CapturingStdioProvider { stdout_tx }),
+                limits.max_shared_files,
+            ))
+            .with_host_names(litebox_broker_host::default_host_names());
             if let Some(vsock) = &vsock {
                 broker = broker.with_vsock_provider(vsock.provider());
             }

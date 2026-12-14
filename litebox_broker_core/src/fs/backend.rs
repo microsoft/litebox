@@ -13,12 +13,13 @@ use core::marker::PhantomData;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
+    FileStatusError, MapSharedError, MkdirError, OpenError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SetSecurityError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::shared_storage::SharedFile;
-use super::{DirEntry, FileStatus, FileType, Mode, OFlags, SetFileTimes, UserInfo};
+use super::{DirEntry, FileStatus, FileType, OFlags, SetFileTimes};
+use crate::descriptor::{CheckedOwnership, SecurityChange, SecurityDescriptor};
 use crate::readiness::ReadinessSource;
 use crate::terminal::TerminalEndpoint;
 
@@ -104,8 +105,8 @@ pub trait Backend: Send + Sync + Any {
 
     /// Resolve `components` without opening the target.
     ///
-    /// Before looking up a child, backends reporting [`PermissionCheck::ByResolver`] must invoke
-    /// `authorize_dir_lookup` on its parent directory. Callback failure stops resolution immediately,
+    /// Before looking up a child, backends reporting [`Enforcer::Resolver`] must invoke
+    /// `authorize_dir_lookup` on its parent directory's descriptor. Callback failure stops resolution immediately,
     /// before inspecting the child. Self-enforcing backends omit the callback.
     ///
     /// The final component does not invoke `authorize_dir_lookup` upon itself, only its parent.
@@ -122,7 +123,7 @@ pub trait Backend: Send + Sync + Any {
         caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError>;
 
     /// Read the unexpanded target of the symlink `name` in `dir`.
@@ -186,7 +187,7 @@ pub trait Backend: Send + Sync + Any {
     ) -> Result<Option<DirHandle>, WalkError>;
 
     /// Check search permission on `dir` with the backend's own credentials. The resolver calls
-    /// this only for directories reporting [`PermissionCheck::ByBackend`].
+    /// this only for directories reporting [`Enforcer::Backend`].
     fn check_search_permission(&self, dir: &ResolvedDir<'_>) -> Result<(), WalkError>;
 
     /// Open the already-resolved file after resolver authorization, validating `flags`.
@@ -314,29 +315,31 @@ pub trait Backend: Send + Sync + Any {
         None
     }
 
-    /// Create a new file within `parent`.
+    /// Create a new file within `parent`. A backend that stores descriptors stores `descriptor`
+    /// exactly; a self-enforcing one uses what it can (see [`Enforcer::Backend`]).
     fn create_file_at(
         &self,
         parent: ResolvedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError>;
 
-    /// Create a symbolic link storing `target` verbatim at `dir` with the given `name` and metadata.
+    /// Create a symbolic link storing `target` verbatim at `dir` with the given `name`, as
+    /// [`Self::create_file_at`] does.
     fn symlink_at(
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
         target: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError>;
 
-    /// Create a new directory within `parent`.
+    /// Create a new directory within `parent`, as [`Self::create_file_at`] does.
     fn mkdir_at(
         &self,
         parent: ResolvedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError>;
 
     /// Remove the non-directory `name` from `parent` after the resolver authorizes search and
@@ -366,53 +369,35 @@ pub trait Backend: Send + Sync + Any {
         times: &SetFileTimes,
     ) -> Result<(), SetTimesError>;
 
-    /// Apply an authorized permission change to a resolved target, failing with
-    /// [`ChmodError::Stale`] if it is no longer owned by the `checked_user` it was authorized
-    /// against.
-    fn chmod(
+    /// Apply `change` to a resolved target's descriptor after resolver authorization, failing
+    /// with [`SetSecurityError::Stale`] if the target no longer has the `checked` ownership the
+    /// authorization relied on. The check and the change are atomic with respect to this
+    /// backend's other security changes.
+    fn set_security(
         &self,
-        h: ResolvedTarget<'_>,
-        mode: Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError>;
+        target: ResolvedTarget<'_>,
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError>;
 
-    /// Change permissions on the open object, even after rename or unlink, returning whether it
-    /// did. A backend whose handle lacks what the change needs returns `false`, so the resolver
-    /// walks to the object, verifying its identity, and changes it through [`Self::chmod`].
-    #[must_use = "`false` means the mode was not changed and the object must be walked to"]
-    fn try_chmod_handle(
+    /// Apply `change` to the open object, even after rename or unlink, returning whether it did,
+    /// failing like [`Self::set_security`]. A backend whose handle lacks what the change needs
+    /// returns `false`, so the resolver walks to the object, verifying its identity, and changes
+    /// it through [`Self::set_security`]. One for which that walk would be unsafe fails with
+    /// [`SetSecurityError::NotSupported`] instead.
+    #[must_use = "`false` means nothing was changed and the object must be walked to"]
+    fn try_set_security_handle(
         &self,
         h: HandleRef<'_>,
-        mode: Mode,
-        checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError>;
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError>;
 
-    /// Apply an authorized ownership change to a resolved target, failing with
-    /// [`ChownError::Stale`] if it is no longer owned by the `checked_owner` it was authorized
-    /// against.
-    ///
-    /// `user` and `group` are the new IDs, `None` leaving one unchanged.
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError>;
-
-    /// Change the owner/group of the open object, even after rename or unlink, returning whether
-    /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
-    /// walks to the object, verifying its identity, and changes it through [`Self::chown`], whose
-    /// arguments these are. One for which that walk would be unsafe fails with
-    /// [`ChownError::NotSupported`] instead.
-    #[must_use = "`false` means the owner was not changed and the object must be walked to"]
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError>;
+    /// Whether this backend stores every descriptor it is handed exactly, as an overlay's upper
+    /// must (see [`super::overlay::Overlay::new`]).
+    fn stores_descriptors(&self) -> bool {
+        false
+    }
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
     /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
@@ -472,16 +457,11 @@ pub enum ResolvedTarget<'a> {
 }
 
 impl ResolvedTarget<'_> {
-    /// The permissions the resolver checks on the target, or `None` if the backend checks them.
-    #[must_use]
-    pub(super) fn resolver_permissions(&self) -> Option<&PermissionInfo> {
-        let permissions = match self {
-            ResolvedTarget::Dir(dir) => &dir.permissions,
-            ResolvedTarget::File(file) => &file.permissions,
-        };
-        match permissions {
-            PermissionCheck::ByResolver(permissions) => Some(permissions),
-            PermissionCheck::ByBackend => None,
+    /// How permissions on the target are checked.
+    pub const fn permissions(&self) -> &PermissionCheck {
+        match self {
+            Self::Dir(dir) => &dir.permissions,
+            Self::File(file) => &file.permissions,
         }
     }
 }
@@ -750,36 +730,40 @@ pub enum Resolution<'a> {
     },
 }
 
-/// The metadata a backend stamps onto a newly created file or directory.
-#[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
-pub struct CreationMetadata {
-    /// Permission bits for the new node.
-    pub mode: Mode,
-    /// Owner of the new node.
-    pub owner: UserInfo,
+/// Who enforces permissions on a resolved component.
+#[derive(Clone, Debug)]
+pub enum Enforcer {
+    /// The backend enforces permissions on the operations it performs. The resolver builds a
+    /// descriptor from the reported status only for decisions it makes itself.
+    Backend,
+    /// The resolver checks this descriptor, which the backend stores.
+    Resolver(SecurityDescriptor),
 }
 
-/// Whether a resolved component should be permission-checked by the resolver.
+/// How permissions on a resolved component are checked.
 #[derive(Clone, Debug)]
 #[must_use]
-pub enum PermissionCheck {
-    /// The backend is self-enforcing permissions for this item.
-    ByBackend,
-    /// The resolver should check this permission metadata.
-    ByResolver(PermissionInfo),
+pub struct PermissionCheck {
+    /// Who enforces permissions.
+    pub enforcer: Enforcer,
+    /// Whether the filesystem rejects writes, so resolver decisions deny modifying rights with
+    /// EROFS before privileges; unlink, rmdir and rename report it before name lookup.
+    // TODO(jayb): consider a top-level "is read-only fs" backend method instead of a per-node flag.
+    pub read_only: bool,
 }
 
-/// Permission information for a particular component of the walk.
-#[derive(Clone, Debug)]
-pub struct PermissionInfo {
-    /// Permission bits for the component.
-    pub mode: Mode,
-    /// Owner of the component.
-    pub owner: UserInfo,
-    /// Whether the filesystem rejects writes, so writable file opens and directory entry changes
-    /// report EROFS whatever the mode; unlink, rmdir and rename report it before name lookup.
-    /// Self-enforcing backends order their own errors through [`PermissionCheck::ByBackend`].
-    // TODO(jayb): consider a top-level "is read-only fs" backend method instead of a per-node flag.
-    pub on_read_only_fs: bool,
+impl PermissionCheck {
+    /// A writable component whose backend enforces permissions.
+    pub const BY_BACKEND: Self = Self {
+        enforcer: Enforcer::Backend,
+        read_only: false,
+    };
+
+    /// A writable component the resolver checks against `descriptor`.
+    pub const fn by_resolver(descriptor: SecurityDescriptor) -> Self {
+        Self {
+            enforcer: Enforcer::Resolver(descriptor),
+            read_only: false,
+        }
+    }
 }

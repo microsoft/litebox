@@ -21,7 +21,7 @@ use crate::{PtRegs, ResourceLimitValues, TASK_COMM_LEN};
 use litebox::arch::aarch64::vector::SveVectorLength;
 
 const HEADER_SIZE: usize = size_of::<u8>()
-    + size_of::<[u32; 11]>()
+    + size_of::<[u32; 12]>()
     + size_of::<[u64; 2]>()
     + size_of::<ResourceLimitValues>()
     + size_of::<u8>()
@@ -79,6 +79,8 @@ pub struct LinuxProgramStartup {
     pub gid: u32,
     /// Effective group ID.
     pub egid: u32,
+    /// Supplementary group IDs, strictly ascending.
+    pub groups: Vec<u32>,
     /// Signals blocked across `execve`.
     pub blocked_signals: SigSet,
     /// Signals whose ignored disposition survives `execve`.
@@ -124,15 +126,23 @@ pub struct PendingSignalQueues {
 /// the contents of each region that [has contents](ForkMemoryRegion::has_contents) back to back,
 /// in region order. Native fork reuses the inherited memory manager instead.
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the flags are independent parts of the forked thread's state"
+)]
 pub struct LinuxForkStartup {
-    /// Real user ID.
-    pub uid: u32,
-    /// Effective user ID.
-    pub euid: u32,
-    /// Real group ID.
-    pub gid: u32,
-    /// Effective group ID.
-    pub egid: u32,
+    /// Real, effective, saved and filesystem user IDs.
+    pub uids: [u32; 4],
+    /// Real, effective, saved and filesystem group IDs.
+    pub gids: [u32; 4],
+    /// Supplementary group IDs, strictly ascending.
+    pub groups: Vec<u32>,
+    /// Whether the permitted capability set is full rather than empty.
+    pub permitted: bool,
+    /// Whether the effective capability set holds the filesystem capabilities.
+    pub effective_fs: bool,
+    /// Whether the effective capability set holds the other capabilities.
+    pub effective_other: bool,
     /// File mode creation mask, with only permission bits set.
     pub umask: u32,
     /// Resource limits.
@@ -234,6 +244,7 @@ impl LinuxProgramStartup {
         push_u32(&mut output, self.euid);
         push_u32(&mut output, self.gid);
         push_u32(&mut output, self.egid);
+        push_groups(&mut output, &self.groups)?;
         push_u64(&mut output, self.blocked_signals.as_u64());
         push_u64(&mut output, self.ignored_signals.as_u64());
         push_u32(&mut output, self.umask);
@@ -298,6 +309,7 @@ impl LinuxProgramStartup {
         let effective_user_id = read_u32(&mut input)?;
         let real_group_id = read_u32(&mut input)?;
         let effective_group_id = read_u32(&mut input)?;
+        let groups = read_groups(&mut input)?;
         let blocked_signals = SigSet::from_u64(read_u64(&mut input)?);
         let ignored_signals = SigSet::from_u64(read_u64(&mut input)?);
         let umask = read_u32(&mut input)?;
@@ -355,6 +367,7 @@ impl LinuxProgramStartup {
             euid: effective_user_id,
             gid: real_group_id,
             egid: effective_group_id,
+            groups,
             blocked_signals,
             ignored_signals,
             pending_signals,
@@ -379,10 +392,13 @@ impl LinuxForkStartup {
         validate_fork(self)?;
         let mut output = Vec::new();
         output.push(FORK_STARTUP_TAG);
-        push_u32(&mut output, self.uid);
-        push_u32(&mut output, self.euid);
-        push_u32(&mut output, self.gid);
-        push_u32(&mut output, self.egid);
+        for id in self.uids.into_iter().chain(self.gids) {
+            push_u32(&mut output, id);
+        }
+        push_groups(&mut output, &self.groups)?;
+        for held in [self.permitted, self.effective_fs, self.effective_other] {
+            output.push(u8::from(held));
+        }
         push_u32(&mut output, self.umask);
         output.extend_from_slice(&self.comm);
         push_u64(&mut output, self.blocked_signals.as_u64());
@@ -426,10 +442,6 @@ impl LinuxForkStartup {
     }
 
     /// Decodes and validates a bounded broker payload.
-    #[expect(
-        clippy::similar_names,
-        reason = "uid/euid and gid/egid are Linux credential names"
-    )]
     fn decode(payload: &[u8]) -> Result<Self, LinuxProgramStartupError> {
         if payload.len() > MAX_PROCESS_BOOTSTRAP_SIZE as usize {
             return Err(LinuxProgramStartupError::Malformed);
@@ -438,10 +450,20 @@ impl LinuxForkStartup {
         if read_u8(&mut input)? != FORK_STARTUP_TAG {
             return Err(LinuxProgramStartupError::Malformed);
         }
-        let uid = read_u32(&mut input)?;
-        let euid = read_u32(&mut input)?;
-        let gid = read_u32(&mut input)?;
-        let egid = read_u32(&mut input)?;
+        let mut read_ids = || -> Result<[u32; 4], LinuxProgramStartupError> {
+            Ok([
+                read_u32(&mut input)?,
+                read_u32(&mut input)?,
+                read_u32(&mut input)?,
+                read_u32(&mut input)?,
+            ])
+        };
+        let uids = read_ids()?;
+        let gids = read_ids()?;
+        let groups = read_groups(&mut input)?;
+        let permitted = read_bool(&mut input)?;
+        let effective_fs = read_bool(&mut input)?;
+        let effective_other = read_bool(&mut input)?;
         let umask = read_u32(&mut input)?;
         let comm = take_bytes(&mut input, TASK_COMM_LEN)?
             .try_into()
@@ -487,10 +509,12 @@ impl LinuxForkStartup {
             return Err(LinuxProgramStartupError::Malformed);
         }
         let startup = Self {
-            uid,
-            euid,
-            gid,
-            egid,
+            uids,
+            gids,
+            groups,
+            permitted,
+            effective_fs,
+            effective_other,
             umask,
             resource_limits,
             dumpable,
@@ -537,6 +561,7 @@ fn validate(startup: &LinuxProgramStartup) -> Result<(), LinuxProgramStartupErro
     if startup.umask & !0o777 != 0 {
         return Err(LinuxProgramStartupError::InvalidUmask);
     }
+    validate_groups(&startup.groups)?;
     for queue in [
         &startup.pending_signals.process,
         &startup.pending_signals.thread,
@@ -558,6 +583,7 @@ fn validate_fork(startup: &LinuxForkStartup) -> Result<(), LinuxProgramStartupEr
     if startup.umask & !0o777 != 0 {
         return Err(LinuxProgramStartupError::InvalidUmask);
     }
+    validate_groups(&startup.groups)?;
     validate_resource_limits(&startup.resource_limits)?;
     let mut previous_end = 0;
     for region in &startup.regions {
@@ -569,6 +595,14 @@ fn validate_fork(startup: &LinuxForkStartup) -> Result<(), LinuxProgramStartupEr
     Ok(())
 }
 
+fn validate_groups(groups: &[u32]) -> Result<(), LinuxProgramStartupError> {
+    if groups.is_sorted_by(|a, b| a < b) {
+        Ok(())
+    } else {
+        Err(LinuxProgramStartupError::Malformed)
+    }
+}
+
 fn validate_resource_limits(limits: &ResourceLimitValues) -> Result<(), LinuxProgramStartupError> {
     if limits.iter().any(|limit| limit.rlim_cur > limit.rlim_max) {
         return Err(LinuxProgramStartupError::InvalidResourceLimits);
@@ -577,8 +611,12 @@ fn validate_resource_limits(limits: &ResourceLimitValues) -> Result<(), LinuxPro
 }
 
 fn encoded_len(startup: &LinuxProgramStartup) -> Result<usize, LinuxProgramStartupError> {
-    let mut length = HEADER_SIZE
-        .checked_add(startup.path.len())
+    let mut length = startup
+        .groups
+        .len()
+        .checked_mul(size_of::<u32>())
+        .and_then(|length| length.checked_add(HEADER_SIZE))
+        .and_then(|length| length.checked_add(startup.path.len()))
         .and_then(|length| length.checked_add(startup.execfn.len()))
         .ok_or(LinuxProgramStartupError::TooLarge)?;
     if length > MAX_PROCESS_BOOTSTRAP_SIZE as usize {
@@ -611,6 +649,26 @@ fn encoded_len(startup: &LinuxProgramStartup) -> Result<usize, LinuxProgramStart
 
 fn push_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_groups(output: &mut Vec<u8>, groups: &[u32]) -> Result<(), LinuxProgramStartupError> {
+    push_u32(
+        output,
+        u32::try_from(groups.len()).map_err(|_| LinuxProgramStartupError::TooLarge)?,
+    );
+    for &group in groups {
+        push_u32(output, group);
+    }
+    Ok(())
+}
+
+fn read_groups(input: &mut &[u8]) -> Result<Vec<u32>, LinuxProgramStartupError> {
+    let count =
+        usize::try_from(read_u32(input)?).map_err(|_| LinuxProgramStartupError::Malformed)?;
+    if count > input.len() / size_of::<u32>() {
+        return Err(LinuxProgramStartupError::Malformed);
+    }
+    (0..count).map(|_| read_u32(input)).collect()
 }
 
 fn read_signals(input: &mut &[u8], count: usize) -> Result<Vec<Siginfo>, LinuxProgramStartupError> {
@@ -786,6 +844,7 @@ mod tests {
             euid: 0,
             gid: 0,
             egid: 0,
+            groups: Vec::new(),
             blocked_signals: SigSet::empty(),
             ignored_signals: SigSet::empty(),
             pending_signals: PendingSignalQueues::default(),
@@ -847,6 +906,7 @@ mod tests {
             euid: 1001,
             gid: 1002,
             egid: 1003,
+            groups: vec![4, 27, 1002],
             blocked_signals: SigSet::empty().with(Signal::SIGUSR1),
             ignored_signals: SigSet::empty().with(Signal::SIGPIPE),
             pending_signals: PendingSignalQueues {
@@ -874,8 +934,15 @@ mod tests {
 
         assert_eq!(
             LinuxProgramStartup::decode(&startup.encode().unwrap()),
-            Ok(startup)
+            Ok(startup.clone())
         );
+        for groups in [vec![27, 4], vec![4, 4]] {
+            let startup = LinuxProgramStartup {
+                groups,
+                ..startup.clone()
+            };
+            assert_eq!(startup.encode(), Err(LinuxProgramStartupError::Malformed));
+        }
     }
 
     #[test]
@@ -885,6 +952,7 @@ mod tests {
             euid: 0,
             gid: 0,
             egid: 0,
+            groups: Vec::new(),
             blocked_signals: SigSet::empty(),
             ignored_signals: SigSet::empty(),
             pending_signals: PendingSignalQueues::default(),
@@ -959,10 +1027,12 @@ mod tests {
             mask: SigSet::empty().with(Signal::SIGUSR2),
         };
         LinuxForkStartup {
-            uid: 1000,
-            euid: 1001,
-            gid: 1002,
-            egid: 1003,
+            uids: [1000, 1001, 1002, 1003],
+            gids: [1004, 1005, 1006, 1007],
+            groups: vec![4, 27],
+            permitted: true,
+            effective_fs: false,
+            effective_other: true,
             umask: 0o027,
             resource_limits: resource_limits(),
             dumpable: false,
@@ -1007,6 +1077,11 @@ mod tests {
             panic!("fork startup must decode as a fork");
         };
         assert_eq!(decoded.regions, startup.regions);
+        assert_eq!(
+            (decoded.uids, decoded.gids, &decoded.groups),
+            (startup.uids, startup.gids, &startup.groups)
+        );
+        assert!(decoded.permitted && !decoded.effective_fs && decoded.effective_other);
         assert_eq!(decoded.comm, startup.comm);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         assert_eq!(decoded.signal_actions[0].restorer, 0x5678);
@@ -1077,8 +1152,11 @@ mod tests {
     fn fork_startup_rejects_invalid_vector_state() {
         let startup = fork_startup();
         let encoded = startup.encode().unwrap();
+        // The tag; the IDs, group count, groups and umask; and the three capability flags.
+        let words = startup.uids.len() + startup.gids.len() + 1 + startup.groups.len() + 1;
         let vector_state = 1
-            + 5 * size_of::<u32>()
+            + words * size_of::<u32>()
+            + 3
             + TASK_COMM_LEN
             + size_of::<u64>()
             + size_of_val(&startup.signal_actions)
@@ -1161,7 +1239,7 @@ mod tests {
 
         // Raise the soft limit of resource 1 above its hard limit of 1.
         let mut soft_above_hard = startup.encode().unwrap();
-        let limits = 1 + 4 * size_of::<u32>() + 2 * size_of::<u64>() + size_of::<u32>();
+        let limits = 1 + 5 * size_of::<u32>() + 2 * size_of::<u64>() + size_of::<u32>();
         let soft_limit = limits + size_of::<crate::Rlimit>();
         assert_eq!(soft_above_hard[soft_limit], 1);
         soft_above_hard[soft_limit] = 2;

@@ -4,20 +4,23 @@
 //! The credential boundary is a union of terms, not a bag of principals.
 //! Dropping a membership can gain access (e.g. by selecting a different mode
 //! class), so a restriction must preserve identities the caller cannot drop.
-//! Each new term must fit in one old term, for both credential uses. This also makes
-//! restriction transitive without depending on any particular object descriptor.
+//! Each new term must fit in one old term. This also makes restriction
+//! transitive without depending on any particular object descriptor.
 //!
 //! The broker trusts no caller's terms or subjects. It validates terms and
 //! brings each list into canonical form, ascending and distinct, so membership
 //! is a binary search.
 
 use alloc::collections::TryReserveError;
+use alloc::vec;
 use alloc::vec::Vec;
 use litebox_broker_protocol::authority::{
-    AuthorityTerm, CredentialUse, DomainId, MAX_AUTHORITY_TERMS, OwnerGroupChoices, Principal,
-    PrincipalPattern, Privileges, Subject,
+    AuthorityTerm, DomainId, MAX_AUTHORITY_TERMS, Principal, PrincipalPattern, Privileges, Subject,
 };
 use thiserror::Error;
+
+mod process;
+pub(crate) use process::SubjectObject;
 
 /// Reason a proposed authority was rejected.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -25,9 +28,6 @@ pub enum AuthorityError {
     /// A term names [`DomainId::UNMAPPED`] or one of its principals.
     #[error("unmapped principals cannot appear in authority")]
     UnmappedPrincipal,
-    /// A deny-only principal of a term can also be enabled or selected.
-    #[error("a mandatory deny-only principal can also be enabled")]
-    DenyOnlyOverlap,
     /// A term has unknown privileges, or [`Privileges::EXECUTE_ANY`] without
     /// [`Privileges::READ_ANY`].
     #[error("invalid privilege set")]
@@ -41,9 +41,6 @@ pub enum AuthorityError {
     /// The canonical terms could not be allocated.
     #[error("authority allocation failed")]
     OutOfMemory,
-    /// A proposed authority does not fit within the current one.
-    #[error("proposed authority is not a restriction")]
-    NotRestriction,
 }
 
 impl From<TryReserveError> for AuthorityError {
@@ -53,8 +50,9 @@ impl From<TryReserveError> for AuthorityError {
 }
 
 /// Validated credential authority. Only the broker decides which authority
-/// to assign initially; changing it in place can only narrow it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// to assign initially; a process can replace it only with a restriction of
+/// it (see [`Authority::is_restriction_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Authority {
     /// Distinct canonical terms in ascending order.
     terms: Vec<AuthorityTerm>,
@@ -94,14 +92,40 @@ impl Authority {
         Ok(Self { terms: distinct })
     }
 
+    /// An authority that admits no subjects.
+    pub(crate) const fn empty() -> Self {
+        Self { terms: Vec::new() }
+    }
+
+    /// One term in which each owner may be any principal of `owner_domain`,
+    /// and the group and each membership any principal of `group_domain`,
+    /// with `privileges`.
+    pub fn over_domains(
+        owner_domain: DomainId,
+        group_domain: DomainId,
+        privileges: Privileges,
+    ) -> Result<Self, AuthorityError> {
+        let pattern = |domain| PrincipalPattern {
+            exact: Vec::new(),
+            domains: vec![domain],
+        };
+        Self::new([AuthorityTerm {
+            owners: pattern(owner_domain),
+            groups: pattern(group_domain),
+            required: Vec::new(),
+            optional: pattern(group_domain),
+            privileges,
+        }])
+    }
+
     /// The validated terms; no cross-term subsumption or merging is performed.
-    pub fn terms(&self) -> impl ExactSizeIterator<Item = &AuthorityTerm> {
-        self.terms.iter()
+    pub fn terms(&self) -> &[AuthorityTerm] {
+        &self.terms
     }
 
     /// Whether one term admits this whole subject, which must be canonical
-    /// (see [`canonicalize_subject`]). Callers must also require the
-    /// appropriate credential use and check the operation against its object.
+    /// (see [`canonicalize_subject`]). Callers must also check the operation
+    /// against its object.
     pub fn admits(&self, subject: &Subject) -> bool {
         self.terms.iter().any(|term| admits(term, subject))
     }
@@ -113,53 +137,25 @@ impl Authority {
             .iter()
             .all(|new| other.terms.iter().any(|old| restricts(new, old)))
     }
-
-    /// Replace this authority only if the entire proposal is a valid restriction.
-    pub fn restrict(
-        &mut self,
-        terms: impl IntoIterator<Item = AuthorityTerm>,
-    ) -> Result<(), AuthorityError> {
-        let proposed = Self::new(terms)?;
-        if !proposed.is_restriction_of(self) {
-            return Err(AuthorityError::NotRestriction);
-        }
-        *self = proposed;
-        Ok(())
-    }
 }
 
-/// Sorts and dedups the subject's identity and deny-only lists and adds
-/// every privilege its privileges imply (see [`Privileges`]), in place and
-/// without allocating. [`Authority::admits`] requires a canonical subject,
-/// and a check that either of two such privileges overrides need consult
-/// only the implied one.
+/// Sorts and dedups the subject's identities and adds every privilege its
+/// privileges imply (see [`Privileges`]), in place and without allocating.
+/// [`Authority::admits`] requires a canonical subject, and a check that
+/// either of two such privileges overrides need consult only the implied one.
 pub fn canonicalize_subject(subject: &mut Subject) {
-    for list in [&mut subject.identities, &mut subject.deny_only] {
-        list.sort_unstable();
-        list.dedup();
-    }
+    subject.identities.sort_unstable();
+    subject.identities.dedup();
     add_implied(&mut subject.privileges);
 }
 
 /// The patterns whose principals a subject may select or enable.
-fn patterns(term: &AuthorityTerm) -> [&PrincipalPattern; 5] {
-    [
-        &term.object_access.owners,
-        &term.object_access.groups,
-        &term.process_interaction.owners,
-        &term.process_interaction.groups,
-        &term.optional,
-    ]
+fn patterns(term: &AuthorityTerm) -> [&PrincipalPattern; 3] {
+    [&term.owners, &term.groups, &term.optional]
 }
 
-fn patterns_mut(term: &mut AuthorityTerm) -> [&mut PrincipalPattern; 5] {
-    [
-        &mut term.object_access.owners,
-        &mut term.object_access.groups,
-        &mut term.process_interaction.owners,
-        &mut term.process_interaction.groups,
-        &mut term.optional,
-    ]
+fn patterns_mut(term: &mut AuthorityTerm) -> [&mut PrincipalPattern; 3] {
+    [&mut term.owners, &mut term.groups, &mut term.optional]
 }
 
 /// Sorts and dedups every list in place, without allocating. This changes
@@ -171,10 +167,8 @@ fn sort_lists(term: &mut AuthorityTerm) {
         pattern.domains.sort_unstable();
         pattern.domains.dedup();
     }
-    for list in [&mut term.required, &mut term.deny_only] {
-        list.sort_unstable();
-        list.dedup();
-    }
+    term.required.sort_unstable();
+    term.required.dedup();
 }
 
 /// Checks a sorted term before anything is normalized away.
@@ -185,29 +179,14 @@ fn validate(term: &AuthorityTerm) -> Result<(), AuthorityError> {
     {
         return Err(AuthorityError::InvalidPrivileges);
     }
-    if term
-        .required
-        .iter()
-        .chain(&term.deny_only)
-        .any(|p| p.domain == DomainId::UNMAPPED)
-    {
+    if term.required.iter().any(|p| p.domain == DomainId::UNMAPPED) {
         return Err(AuthorityError::UnmappedPrincipal);
-    }
-    if term
-        .required
-        .iter()
-        .any(|p| term.deny_only.binary_search(p).is_ok())
-    {
-        return Err(AuthorityError::DenyOnlyOverlap);
     }
     for pattern in patterns(term) {
         if pattern.domains.binary_search(&DomainId::UNMAPPED).is_ok()
             || pattern.exact.iter().any(|p| p.domain == DomainId::UNMAPPED)
         {
             return Err(AuthorityError::UnmappedPrincipal);
-        }
-        if term.deny_only.iter().any(|&p| matches(pattern, p)) {
-            return Err(AuthorityError::DenyOnlyOverlap);
         }
     }
     Ok(())
@@ -258,18 +237,10 @@ fn may_enable(term: &AuthorityTerm, p: Principal) -> bool {
 }
 
 fn admits(term: &AuthorityTerm, subject: &Subject) -> bool {
-    let choices = match subject.used_for {
-        CredentialUse::ObjectAccess => &term.object_access,
-        CredentialUse::ProcessInteraction => &term.process_interaction,
-    };
-    matches(&choices.owners, subject.owner)
-        && matches(&choices.groups, subject.group)
+    matches(&term.owners, subject.owner)
+        && matches(&term.groups, subject.group)
         && subject.identities.iter().all(|&p| may_enable(term, p))
-        && term.required.iter().all(|p| {
-            subject.identities.binary_search(p).is_ok()
-                || subject.deny_only.binary_search(p).is_ok()
-        })
-        && subset(&term.deny_only, &subject.deny_only)
+        && subset(&term.required, &subject.identities)
         && term.privileges.contains(subject.privileges)
 }
 
@@ -277,23 +248,16 @@ fn pattern_within(new: &PrincipalPattern, old: &PrincipalPattern) -> bool {
     subset(&new.domains, &old.domains) && new.exact.iter().all(|&p| matches(old, p))
 }
 
-fn choices_within(new: &OwnerGroupChoices, old: &OwnerGroupChoices) -> bool {
-    pattern_within(&new.owners, &old.owners) && pattern_within(&new.groups, &old.groups)
-}
-
 fn restricts(new: &AuthorityTerm, old: &AuthorityTerm) -> bool {
-    choices_within(&new.object_access, &old.object_access)
-        && choices_within(&new.process_interaction, &old.process_interaction)
+    pattern_within(&new.owners, &old.owners)
+        && pattern_within(&new.groups, &old.groups)
         && subset(&new.optional.domains, &old.optional.domains)
         && new
             .required
             .iter()
             .chain(&new.optional.exact)
             .all(|&p| may_enable(old, p))
-        && old.required.iter().all(|p| {
-            new.required.binary_search(p).is_ok() || new.deny_only.binary_search(p).is_ok()
-        })
-        && subset(&old.deny_only, &new.deny_only)
+        && subset(&old.required, &new.required)
         && old.privileges.contains(new.privileges)
 }
 

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use litebox_broker_core::BrokerCore;
 use litebox_broker_core::fs::FileService;
+use litebox_broker_core::fs::identity::NumericIdentityMap;
 use litebox_broker_core::pid_namespace::PidNamespace;
 use litebox_broker_core::terminal::TerminalEndpoint;
 use litebox_broker_protocol::process::{CpuTime, ProcessExitStatus, ResourceKind, ResourceLimit};
@@ -68,6 +69,7 @@ pub struct RunnerConfig {
     executable: PathBuf,
     arguments: Vec<OsString>,
     proxy_url: Option<String>,
+    identities: NumericIdentityMap,
     #[cfg(target_os = "linux")]
     disable_aslr: bool,
     #[cfg(target_os = "linux")]
@@ -76,13 +78,19 @@ pub struct RunnerConfig {
 
 impl RunnerConfig {
     /// Creates runner configuration with opaque arguments passed after the
-    /// broker transport arguments.
+    /// broker transport arguments. Runners show their guests the principals of
+    /// `identities`' domains as numeric user and group IDs.
     #[must_use]
-    pub fn new(executable: PathBuf, arguments: Vec<OsString>) -> Self {
+    pub fn new(
+        executable: PathBuf,
+        arguments: Vec<OsString>,
+        identities: NumericIdentityMap,
+    ) -> Self {
         Self {
             executable,
             arguments,
             proxy_url: None,
+            identities,
             #[cfg(target_os = "linux")]
             disable_aslr: false,
             #[cfg(target_os = "linux")]
@@ -117,15 +125,8 @@ impl RunnerConfig {
     }
 
     fn arguments(&self, control_channel: &OsStr) -> Vec<OsString> {
-        let mut arguments = vec![
-            OsString::from("--unstable"),
-            OsString::from("--broker-control-channel"),
-            control_channel.to_os_string(),
-        ];
-        if let Some(proxy_url) = &self.proxy_url {
-            arguments.push(OsString::from("--broker-proxy-url"));
-            arguments.push(OsString::from(proxy_url));
-        }
+        let mut arguments =
+            broker_arguments(control_channel, self.proxy_url.as_deref(), self.identities);
         arguments.extend(self.arguments.iter().cloned());
         arguments
     }
@@ -135,12 +136,39 @@ impl RunnerConfig {
             executable: self.executable.clone(),
             arguments: Vec::new(),
             proxy_url: self.proxy_url.clone(),
+            identities: self.identities,
             #[cfg(target_os = "linux")]
             disable_aslr: self.disable_aslr,
             #[cfg(target_os = "linux")]
             runner_user: self.runner_user,
         }
     }
+}
+
+/// The arguments that connect a runner to its broker: the control channel, the proxy URL, if
+/// any, and the domains of `identities`.
+#[must_use]
+pub fn broker_arguments(
+    control_channel: &OsStr,
+    proxy_url: Option<&str>,
+    identities: NumericIdentityMap,
+) -> Vec<OsString> {
+    let mut arguments = vec![
+        OsString::from("--unstable"),
+        OsString::from("--broker-control-channel"),
+        control_channel.to_os_string(),
+    ];
+    if let Some(proxy_url) = proxy_url {
+        arguments.push(OsString::from("--broker-proxy-url"));
+        arguments.push(OsString::from(proxy_url));
+    }
+    for (option, domain) in [
+        ("--broker-owner-domain", identities.owner_domain()),
+        ("--broker-group-domain", identities.group_domain()),
+    ] {
+        arguments.extend([OsString::from(option), OsString::from(domain.0.to_string())]);
+    }
+    arguments
 }
 
 /// Registration counts of supervised runners, keyed by host process ID.
@@ -736,16 +764,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn root_startup_preserves_runner_connection_error() {
-        use litebox_broker_core::test_support::TestBrokerBuilder;
+        use litebox_broker_core::test_support::{
+            IDENTITIES, TestBrokerBuilder, deployment_setting,
+        };
         use litebox_broker_core::{ObjectRights, PolicyEngine};
 
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_host_guaranteed_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let error = super::run_to_completion(
-            super::RunnerConfig::new("/bin/false".into(), Vec::new()),
+            super::RunnerConfig::new("/bin/false".into(), Vec::new(), IDENTITIES),
             &broker.core,
             Arc::clone(&broker.pid_namespace),
             Arc::clone(&broker.fs),
@@ -765,16 +796,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn root_startup_preserves_runner_spawn_error() {
-        use litebox_broker_core::test_support::TestBrokerBuilder;
+        use litebox_broker_core::test_support::{
+            IDENTITIES, TestBrokerBuilder, deployment_setting,
+        };
         use litebox_broker_core::{ObjectRights, PolicyEngine};
 
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_host_guaranteed_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let error = super::run_to_completion(
-            super::RunnerConfig::new("/nonexistent/runner".into(), Vec::new()),
+            super::RunnerConfig::new("/nonexistent/runner".into(), Vec::new(), IDENTITIES),
             &broker.core,
             Arc::clone(&broker.pid_namespace),
             Arc::clone(&broker.fs),

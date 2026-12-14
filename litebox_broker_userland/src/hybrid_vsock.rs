@@ -998,7 +998,7 @@ mod tests {
 
     use litebox_broker_core::readiness::ReadinessSink;
     use litebox_broker_core::socket::PlatformStreamReceive;
-    use litebox_broker_core::test_support::TestBrokerBuilder;
+    use litebox_broker_core::test_support::{TestBrokerBuilder, deployment_setting};
     use litebox_broker_core::vsock_socket::{create, test_handles as core_vsock};
     use litebox_broker_core::{
         BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine,
@@ -1084,6 +1084,7 @@ mod tests {
             let core = TestBrokerBuilder::new(
                 PolicyEngine::with_host_guaranteed_rights(ObjectRights::all())
                     .with_vsock_policy(VsockPolicy::any()),
+                deployment_setting(),
             )
             .with_vsock_provider(vsock.provider())
             .build()

@@ -38,6 +38,8 @@ pub enum BrokerError {
     InvalidArgument,
     #[error("descriptor is being installed")]
     DescriptorBusy,
+    #[error("registered subject is no longer admitted")]
+    StaleSubject,
 }
 
 impl BrokerError {
@@ -77,6 +79,7 @@ impl From<BrokerError> for ErrorCode {
             BrokerError::TooManyOpenFiles => Self::TooManyOpenFiles,
             BrokerError::InvalidArgument => Self::InvalidArgument,
             BrokerError::DescriptorBusy => Self::DescriptorBusy,
+            BrokerError::StaleSubject => Self::StaleSubject,
         }
     }
 }

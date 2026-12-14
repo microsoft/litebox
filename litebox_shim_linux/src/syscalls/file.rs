@@ -9,7 +9,7 @@ use litebox::{
     fs::{
         DirectoryAnchor,
         errors::{
-            ChmodError, ChownError, FileStatusError, LockError, OpenError, ReadError, SeekError,
+            FileStatusError, LockError, OpenError, ReadError, SeekError, SetSecurityError,
             SetTimesError, SyncError, TerminalControlError, TruncateError, WriteError,
         },
     },
@@ -17,15 +17,17 @@ use litebox::{
     process::ProcessError,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
 };
+use litebox_broker_protocol::authority::Principal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdOperation, FdResponse,
     FileAttributeOperation, FileTarget, GuestFd,
 };
+use litebox_broker_protocol::fs::{AccessMasks, Rights};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate,
-    FileTimestamp, FileUser, MountOperation, SetFileTimes,
+    FileTimestamp, MountOperation, SetFileTimes,
 };
 use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
@@ -34,8 +36,8 @@ use litebox_broker_protocol::terminal::{
 use litebox_broker_protocol::{ObjectHandle, ProcessGroupId};
 use litebox_common_linux::{
     AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, EpollOp, FcntlArg,
-    FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, OFlags, PAGE_SIZE,
-    Statx, StatxMask, TimeParam, errno::Errno,
+    FileDescriptorFlags, FileStat, IdentityDomains, InodeType, IoReadVec, IoWriteVec, IoctlArg,
+    OFlags, PAGE_SIZE, Statx, StatxMask, TimeParam, errno::Errno,
 };
 use litebox_platform::buffer::{Buffer as _, ReadBuffer, WriteBuffer};
 use litebox_platform::time::{Instant as _, TimeProvider};
@@ -43,45 +45,27 @@ use litebox_platform::time::{Instant as _, TimeProvider};
 use super::{fd_cache::fd_errno, process::RestartBlock};
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
-#[cfg(test)]
-use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 /// Task state shared by `CLONE_FS`.
-pub(crate) struct FsState<Platform: ShimPlatform> {
+pub(crate) struct FsState {
     umask: core::sync::atomic::AtomicU32,
-    // XXX: the context stores credentials, might need to reconsider design when implementing
-    // `setuid` and similar.
-    pub(crate) context: litebox::sync::RwLock<Platform, litebox::fs::Context>,
 }
 
-impl<Platform: ShimPlatform> Clone for FsState<Platform> {
+impl Clone for FsState {
     fn clone(&self) -> Self {
         Self {
             umask: self.umask.load(Ordering::Relaxed).into(),
-            context: litebox::sync::RwLock::new(self.context.read().clone()),
         }
     }
 }
 
-impl<Platform: ShimPlatform> FsState<Platform> {
-    /// Create filesystem context and umask state for the task.
-    pub(crate) fn new(context: litebox::fs::Context) -> Self {
+impl FsState {
+    /// Create umask state for the task.
+    pub(crate) fn new() -> Self {
         Self {
             umask: u32::from((Mode::WGRP | Mode::WOTH).bits()).into(),
-            context: litebox::sync::RwLock::new(context),
         }
-    }
-
-    /// The filesystem context of a task running as `credentials`.
-    pub(crate) fn context_for(credentials: &super::process::Credentials) -> litebox::fs::Context {
-        let user_info = FileUser {
-            user: credentials.euid,
-            group: credentials.egid,
-        };
-        let mut context = litebox::fs::Context::new();
-        context.set_acting_user(user_info);
-        context
     }
 
     /// The file mode creation mask.
@@ -323,8 +307,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// A copy of the filesystem context, so no borrow or lock is held across broker calls.
-    fn fs_context(&self) -> litebox::fs::Context {
-        self.fs.borrow().context.read().clone()
+    pub(crate) fn fs_context(&self) -> litebox::fs::Context {
+        self.fs_context
+            .borrow()
+            .clone()
+            .expect("a live thread has a filesystem context")
     }
 
     /// Splits a path operand into the directory it is relative to (if any) and the path, without
@@ -471,16 +458,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Changes permissions through the file descriptor.
     pub(crate) fn sys_fchmod(&self, fd: i32, mode: u32) -> Result<(), Errno> {
-        self.file_attribute_done(
+        self.set_target_security(
             file_target(fd)?,
-            FileAttributeOperation::Chmod {
-                user: self.fs_context().acting_user(),
-                mode: Mode::from_u32_bits_truncate(mode) & Mode::SUPPORTED,
-            },
-            |error| match error {
-                FileError::NotSupported => Errno::EOPNOTSUPP,
-                error => ChmodError::from(error).into(),
-            },
+            None,
+            None,
+            Some(Mode::from_u32_bits_truncate(mode) & Mode::SUPPORTED),
+            false,
         )
     }
 
@@ -490,13 +473,41 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let context = self.fs_context();
         self.global
             .litebox
-            .chmod_file(
+            .set_file_security(
                 &context,
                 path.anchor(self),
                 &path.path,
-                Mode::from_u32_bits_truncate(mode),
+                true,
+                None,
+                None,
+                Some(Mode::from_u32_bits_truncate(mode)),
             )
             .map_err(Errno::from)
+    }
+
+    /// Changes the given parts of the security of `target`.
+    fn set_target_security(
+        &self,
+        target: FileTarget,
+        owner: Option<Principal>,
+        group: Option<Principal>,
+        access: Option<Mode>,
+        allow_path: bool,
+    ) -> Result<(), Errno> {
+        self.file_attribute_done(
+            target,
+            FileAttributeOperation::SetSecurity {
+                subject: self.fs_context().subject(),
+                owner,
+                group,
+                access,
+                allow_path,
+            },
+            |error| match error {
+                FileError::NotSupported => Errno::EOPNOTSUPP,
+                error => SetSecurityError::from(error).into(),
+            },
+        )
     }
 
     /// Handle `utimensat`, including the NULL-path form used by `futimens`.
@@ -640,12 +651,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     fn set_file_times(&self, target: FileTarget, times: &SetFileTimes) -> Result<(), Errno> {
-        let user = self.fs_context().acting_user();
+        let subject = self.fs_context().subject();
         // XXX: the NULL-path form does not reject O_PATH fds (Linux: EBADF).
         self.file_attribute_done(
             target,
             FileAttributeOperation::SetTimes {
-                user,
+                subject,
                 times: *times,
             },
             |error| SetTimesError::from(error).into(),
@@ -653,30 +664,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn sys_fchown(&self, fd: i32, owner: u32, group: u32) -> Result<(), Errno> {
-        let (owner, group) = (chown_id(owner), chown_id(group));
-        self.chown_target(file_target(fd)?, owner, group, false)
+        let (owner, group) = self.chown_principals(owner, group);
+        self.set_target_security(file_target(fd)?, owner, group, None, false)
     }
 
-    /// Changes the ownership of a descriptor or of the working directory.
-    fn chown_target(
-        &self,
-        target: FileTarget,
-        owner: Option<u32>,
-        group: Option<u32>,
-        allow_path: bool,
-    ) -> Result<(), Errno> {
-        self.file_attribute_done(
-            target,
-            FileAttributeOperation::Chown {
-                user: self.fs_context().acting_user(),
-                owner,
-                group,
-                allow_path,
-            },
-            |error| match error {
-                FileError::PathOnly => Errno::EBADF,
-                error => ChownError::from(error).into(),
-            },
+    /// The owner and group principals of `chown` ids; `-1` leaves its part unchanged.
+    fn chown_principals(&self, owner: u32, group: u32) -> (Option<Principal>, Option<Principal>) {
+        let domains = self.global.subjects.domains();
+        (
+            chown_id(owner).map(|uid| domains.user(uid)),
+            chown_id(group).map(|gid| domains.group(gid)),
         )
     }
 
@@ -696,28 +693,28 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if pathname.is_empty() && !flags.contains(AtFlags::AT_EMPTY_PATH) {
             return Err(Errno::ENOENT);
         }
-        let owner = chown_id(owner);
-        let group = chown_id(group);
+        let (owner, group) = self.chown_principals(owner, group);
         if pathname.is_empty() {
             let target = if dirfd == litebox_common_linux::AT_FDCWD {
                 FileTarget::Cwd
             } else {
                 file_target(dirfd)?
             };
-            return self.chown_target(target, owner, group, true);
+            return self.set_target_security(target, owner, group, None, true);
         }
         let path = self.lookup_path_at(dirfd, pathname)?;
         let context = self.fs_context();
         let follow_symlinks = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         self.global
             .litebox
-            .chown_file(
+            .set_file_security(
                 &context,
                 path.anchor(self),
                 &path.path,
                 follow_symlinks,
                 owner,
                 group,
+                None,
             )
             .map_err(Errno::from)
     }
@@ -1128,7 +1125,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     fn do_mkdir(&self, lookup: LookupPath, mode: Mode) -> Result<(), Errno> {
-        let mode = mode & !self.get_umask();
+        // Like Linux's `vfs_mkdir`, which drops requested set-ID bits; a set-group-ID parent
+        // still makes the directory inherit its group.
+        let mode = mode & (Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX) & !self.get_umask();
         let context = self.fs_context();
         self.global
             .litebox
@@ -1489,74 +1488,40 @@ impl<Platform: ShimPlatform> Task<Platform> {
         Ok(())
     }
 
-    fn do_access_mode(
-        mode: Mode,
-        owner: FileUser,
-        caller: FileUser,
-        access_mode: &AccessFlags,
-    ) -> Result<(), Errno> {
-        if access_mode.is_empty() {
-            return Ok(());
-        }
-        if caller.user == 0 {
-            if access_mode.contains(AccessFlags::X_OK)
-                && !mode.intersects(Mode::XUSR | Mode::XGRP | Mode::XOTH)
-            {
-                return Err(Errno::EACCES);
-            }
-            return Ok(());
-        }
-        // TODO: Linux also uses group bits when `owner.group` is in the caller's supplementary
-        // group list. `FileUser` only carries the real/effective primary group today.
-        let (read, write, execute) = if caller.user == owner.user {
-            (Mode::RUSR, Mode::WUSR, Mode::XUSR)
-        } else if caller.group == owner.group {
-            (Mode::RGRP, Mode::WGRP, Mode::XGRP)
-        } else {
-            (Mode::ROTH, Mode::WOTH, Mode::XOTH)
-        };
-        if access_mode.contains(AccessFlags::R_OK) && !mode.contains(read) {
-            return Err(Errno::EACCES);
-        }
-        if access_mode.contains(AccessFlags::W_OK) && !mode.contains(write) {
-            return Err(Errno::EACCES);
-        }
-        if access_mode.contains(AccessFlags::X_OK) && !mode.contains(execute) {
-            return Err(Errno::EACCES);
-        }
-        Ok(())
-    }
-
-    fn access_user(&self, flags: &AtFlags) -> FileUser {
-        if flags.contains(AtFlags::AT_EACCESS) {
-            FileUser {
-                user: self.credentials.euid,
-                group: self.credentials.egid,
-            }
-        } else {
-            FileUser {
-                user: self.credentials.uid,
-                group: self.credentials.gid,
-            }
-        }
-    }
-
+    /// Checks `mode` on the file `pathname` names under `dir`, or on `dir` itself if `pathname`
+    /// is empty, as the real ids, or as the effective ids with `AT_EACCESS`.
     fn do_access(
         &self,
         dir: DirectoryAnchor<'_, Platform>,
         pathname: &str,
         mode: AccessFlags,
-        caller: FileUser,
-        follow_symlink: bool,
+        flags: AtFlags,
     ) -> Result<(), Errno> {
-        let status = self.global.litebox.path_file_status(
-            &self.fs_context(),
+        let context = if flags.contains(AtFlags::AT_EACCESS) {
+            self.fs_context()
+        } else {
+            let credentials = self.credentials.borrow().access_override();
+            self.global.fs_context_for(&credentials)?
+        };
+        let mut masks = AccessMasks::default();
+        for (flag, file, directory) in [
+            (AccessFlags::R_OK, Rights::READ, Rights::LIST),
+            (AccessFlags::W_OK, Rights::WRITE, Rights::ADD_ENTRY),
+            (AccessFlags::X_OK, Rights::EXECUTE, Rights::TRAVERSE),
+        ] {
+            if mode.contains(flag) {
+                masks.file |= file;
+                masks.directory |= directory;
+                masks.other |= file;
+            }
+        }
+        Ok(self.global.litebox.check_file_access(
+            &context,
             dir,
             pathname,
-            follow_symlink,
-        )?;
-        let owner = status.owner;
-        Self::do_access_mode(status.mode, owner, caller, &mode)
+            !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW),
+            masks,
+        )?)
     }
 
     /// Handle syscall `faccessat`
@@ -1574,25 +1539,30 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
 
         Self::validate_access_mode(&mode)?;
-        let caller = self.access_user(&flags);
-        let follow_symlink = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         let fs_path = FsPath::new(dirfd, pathname)?;
         match fs_path {
             FsPath::Absolute { path } => {
-                self.do_access(DirectoryAnchor::None, &path, mode, caller, follow_symlink)
+                let path = LookupPath { dir: None, path };
+                self.do_access(path.anchor(self), &path.path, mode, flags)
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let status = self.broker_stat(FileTarget::Cwd)?;
-                Self::do_access_mode(status.mode, status.owner, caller, &mode)
+                let cwd = LookupPath {
+                    dir: None,
+                    path: String::new(),
+                };
+                self.do_access(cwd.anchor(self), "", mode, flags)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let status = self.broker_stat(file_target(fd)?)?;
-                Self::do_access_mode(status.mode, status.owner, caller, &mode)
+                let file = LookupPath {
+                    dir: Some(GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?),
+                    path: String::new(),
+                };
+                self.do_access(file.anchor(self), "", mode, flags)
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
                 let path = Self::lookup_relative(fd, path);
-                self.do_access(path.anchor(self), &path.path, mode, caller, follow_symlink)
+                self.do_access(path.anchor(self), &path.path, mode, flags)
             }
         }
     }
@@ -1619,7 +1589,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
 impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn broker_stat(&self, target: FileTarget) -> Result<FileStatus, Errno> {
-        match self.fd_request(FdOperation::Stat(target))? {
+        let subject = self.fs_context().subject();
+        match self.fd_request(FdOperation::Stat { target, subject })? {
             FdResponse::Stat(status) => Ok(status),
             FdResponse::FileFailed(error) => Err(FileStatusError::from(error).into()),
             response => {
@@ -1637,7 +1608,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         follow_symlink: bool,
     ) -> Result<T, Errno>
     where
-        T: TryFrom<FileStatus, Error = Errno>,
+        T: TryFrom<(FileStatus, IdentityDomains), Error = Errno>,
     {
         let status = self.global.litebox.path_file_status(
             &self.fs_context(),
@@ -1645,7 +1616,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             pathname,
             follow_symlink,
         )?;
-        T::try_from(status)
+        T::try_from((status, self.global.subjects.domains()))
     }
 
     /// Handle syscall `stat`
@@ -1667,7 +1638,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `fstat`
     pub fn sys_fstat(&self, fd: i32) -> Result<FileStat, Errno> {
-        self.broker_stat(file_target(fd)?)?.try_into()
+        (
+            self.broker_stat(file_target(fd)?)?,
+            self.global.subjects.domains(),
+        )
+            .try_into()
     }
 
     /// Handle syscall `statfs`.
@@ -1684,7 +1659,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn do_fstatat<T>(&self, dirfd: i32, pathname: &str, flags: AtFlags) -> Result<T, Errno>
     where
-        T: TryFrom<FileStatus, Error = Errno>,
+        T: TryFrom<(FileStatus, IdentityDomains), Error = Errno>,
     {
         let follow_symlink = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         let fs_path = FsPath::new(dirfd, pathname)?;
@@ -1693,12 +1668,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 let path = LookupPath { dir: None, path };
                 self.do_path_stat(path.anchor(self), &path.path, follow_symlink)
             }
-            FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                T::try_from(self.broker_stat(FileTarget::Cwd)?)
-            }
-            FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                T::try_from(self.broker_stat(file_target(fd)?)?)
-            }
+            FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => T::try_from((
+                self.broker_stat(FileTarget::Cwd)?,
+                self.global.subjects.domains(),
+            )),
+            FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => T::try_from((
+                self.broker_stat(file_target(fd)?)?,
+                self.global.subjects.domains(),
+            )),
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
                 let path = Self::lookup_relative(fd, path);
@@ -1903,7 +1880,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_fchdir(&self, fd: i32) -> Result<(), Errno> {
         self.fd_file_done(
             fd,
-            FdFileOperation::Chdir(self.fs_context().acting_user()),
+            FdFileOperation::Chdir(self.fs_context().subject()),
             |error| match error {
                 FileError::NotDirectory => Errno::ENOTDIR,
                 error => OpenError::from(error).into(),
@@ -3265,25 +3242,17 @@ mod tests {
     #[test]
     fn fchdir_checks_search_permission_after_open() {
         use crate::syscalls::tests::{create_directory, init_platform};
-        use litebox_common_linux::{AT_FDCWD, AtFlags};
+        use litebox_common_linux::{AT_FDCWD, AtFlags, SetIds};
 
         const USER: u32 = 1000;
-        let mut task = init_platform();
+        let task = init_platform();
         create_directory(&task, "/fchdir_perm");
         create_directory(&task, "/fchdir_perm/child");
         task.sys_fchownat(AT_FDCWD, "/fchdir_perm", USER, USER, AtFlags::empty())
             .unwrap();
         // Test tasks run as root, which can search any directory, so act as the owner instead.
-        task.credentials = Arc::new(crate::syscalls::process::Credentials {
-            uid: USER,
-            euid: USER,
-            gid: USER,
-            egid: USER,
-        });
-        task.fs.borrow().context.write().set_acting_user(FileUser {
-            user: USER,
-            group: USER,
-        });
+        task.sys_set_group_ids(SetIds::Id(USER)).unwrap();
+        task.sys_set_user_ids(SetIds::Id(USER)).unwrap();
         let getcwd = |task: &crate::Task<_>| {
             let mut buf = [0u8; 256];
             let len = task.sys_getcwd(&mut buf).unwrap();

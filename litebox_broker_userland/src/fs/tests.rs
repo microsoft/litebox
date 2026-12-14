@@ -26,7 +26,11 @@ fn directory_path_uses_fd_without_searching_or_listing_ancestors() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     fs::create_dir_all(root.join("old/sub (deleted)")).unwrap();
-    let local = LocalFs::new(root, InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let held = open_path_dir(&local, &["old", "sub (deleted)"]);
     fs::rename(root.join("old"), root.join("new")).unwrap();
     fs::create_dir_all(root.join("old/sub (deleted)")).unwrap();
@@ -48,7 +52,11 @@ fn dot_walk_checks_search_on_start_not_on_parent() {
     let parent = temp.path().join("parent");
     let child = parent.join("child");
     fs::create_dir_all(&child).unwrap();
-    let local = LocalFs::new(temp.path(), InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        temp.path(),
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let held = open_path_dir(&local, &["parent", "child"]);
     let walk = local.walking_dir_at(&held).unwrap();
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
@@ -74,7 +82,11 @@ fn ancestor_replacement_preserves_directory_and_live_parent() {
     fs::create_dir_all(root.join("ancestor/sub")).unwrap();
     fs::create_dir(root.join("destination")).unwrap();
     fs::write(root.join("ancestor/sub/original"), b"original").unwrap();
-    let local = LocalFs::new(root, InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let dir = open_path_dir(&local, &["ancestor", "sub"]);
     let id = local
         .status(Caller::default(), HandleRef::Dir(&dir))
@@ -136,7 +148,11 @@ fn moved_out_of_export_fails_closed_even_after_replacement() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("export");
     fs::create_dir_all(root.join("child")).unwrap();
-    let local = LocalFs::new(&root, InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        &root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let child = open_path_dir(&local, &["child"]);
     fs::rename(root.join("child"), temp.path().join("outside")).unwrap();
     fs::create_dir(root.join("child")).unwrap();
@@ -166,7 +182,11 @@ fn root_and_resolved_children_are_not_reopened_by_name() {
     let root = temp.path().join("mount");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"old").unwrap();
-    let local = LocalFs::new(&root, InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        &root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let Resolution::Found(ResolvedTarget::File(file)) = local
         .resolve(
             Caller::default(),
@@ -220,7 +240,11 @@ fn rename_into_own_subtree_is_invalid_before_destination_type() {
     let root = temp.path();
     fs::create_dir(root.join("dir")).unwrap();
     fs::write(root.join("dir/file"), b"").unwrap();
-    let local = LocalFs::new(root, InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let parent = open_path_dir(&local, &[]);
     let dir = open_path_dir(&local, &["dir"]);
     // Linux: rename("dir", "dir/file") fails with EINVAL, not ENOTDIR (native probe).
@@ -271,7 +295,11 @@ fn absolute_link_targets_cannot_climb_out_of_the_root() {
     let canonical = fs::canonicalize(&root).unwrap();
     symlink(canonical.join("../x"), root.join("escape")).unwrap();
     symlink(canonical.join("x"), root.join("inside")).unwrap();
-    let local = LocalFs::new(&root, InodeAllocators::new().next()).unwrap();
+    let local = LocalFs::new(
+        &root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap();
     let dir = local.root(Caller::default()).unwrap();
     assert!(
         local

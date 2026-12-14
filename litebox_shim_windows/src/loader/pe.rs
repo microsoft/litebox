@@ -1131,7 +1131,7 @@ struct PeImageFile<Platform: crate::ShimPlatform> {
 impl<Platform: crate::ShimPlatform> PeImageFile<Platform> {
     fn open(fs: Arc<crate::fs::Fs<Platform>>, path: &str) -> Result<Self, PeImageAccessError> {
         let file = fs.open_file(
-            &litebox::fs::Context::new(),
+            fs.context(),
             path,
             FileAccessMode::ReadOnly,
             FileOpenFlags::NONE,

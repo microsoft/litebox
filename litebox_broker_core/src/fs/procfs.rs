@@ -14,21 +14,20 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, DirHandle, Enforcer, FileHandle, HandleRef, LinkTarget,
+    PermissionCheck, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
+    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SetSecurityError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::inode_allocator::InodeAllocator;
 use super::service::HeldObject;
 use super::{
     DEFAULT_DIRECTORY_SIZE, DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, SetFileTimes,
-    UserInfo,
 };
+use crate::descriptor::{CheckedOwnership, FileKind, SecurityChange, SecurityDescriptor};
 use crate::{BrokerProcess, ProcessKey};
 
 /// The broker's procfs, intended to be mounted at `/proc` for Linux guests.
@@ -182,14 +181,6 @@ fn parse_fd(name: &str) -> Option<GuestFd> {
     }
 }
 
-fn permissions(mode: Mode) -> PermissionCheck {
-    PermissionCheck::ByResolver(PermissionInfo {
-        mode,
-        owner: UserInfo::ROOT,
-        on_read_only_fs: true,
-    })
-}
-
 const DIR_MODE: Mode = Mode::RUSR
     .union(Mode::XUSR)
     .union(Mode::RGRP)
@@ -214,8 +205,15 @@ impl ProcFs {
         matches!(name, "self" | "thread-self") || parse_pid(name).is_some()
     }
 
-    fn resolved_dir<'a>(dir: Directory) -> ResolvedDir<'a> {
-        ResolvedDir::from_typed::<Self>(dir, permissions(DIR_MODE))
+    fn permissions(&self, kind: FileKind, mode: Mode) -> PermissionCheck {
+        PermissionCheck {
+            enforcer: Enforcer::Resolver(self.allocator.setting().system.descriptor(kind, mode)),
+            read_only: true,
+        }
+    }
+
+    fn resolved_dir<'a>(&self, dir: Directory) -> ResolvedDir<'a> {
+        ResolvedDir::from_typed::<Self>(dir, self.permissions(FileKind::Directory, DIR_MODE))
     }
 
     fn process_inodes(&self, process: &Arc<BrokerProcess>) -> ProcessInodes {
@@ -250,11 +248,13 @@ impl ProcFs {
                 self.process_inodes(&process).fd_dir
             }
         };
+        let system = self.allocator.setting().system;
         Ok(FileStatus {
             file_type: FileType::Directory,
             mode: DIR_MODE,
             size: DEFAULT_DIRECTORY_SIZE,
-            owner: UserInfo::ROOT,
+            owner: system.owner,
+            group: system.group,
             node_info,
             times: None,
             blksize: DEFAULT_DIRECTORY_SIZE,
@@ -287,11 +287,13 @@ impl ProcFs {
                 (fd_inode(fd_dir, id), 0, Mode::RWXU)
             }
         };
+        let system = self.allocator.setting().system;
         Ok(FileStatus {
             file_type: FileType::SymbolicLink,
             mode,
             size,
-            owner: UserInfo::ROOT,
+            owner: system.owner,
+            group: system.group,
             node_info,
             times: None,
             blksize: DEFAULT_DIRECTORY_SIZE,
@@ -308,7 +310,7 @@ impl BackendHandles for ProcFs {
 
 impl Backend for ProcFs {
     fn root(&self, _caller: Caller<'_>) -> Result<ResolvedDir<'_>, WalkError> {
-        Ok(Self::resolved_dir(Directory::Root))
+        Ok(self.resolved_dir(Directory::Root))
     }
 
     fn resolve<'a>(
@@ -316,7 +318,7 @@ impl Backend for ProcFs {
         caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut current = from;
         for (index, &name) in components.iter().enumerate() {
@@ -324,10 +326,10 @@ impl Backend for ProcFs {
                 component: Some(index),
                 error,
             };
-            let PermissionCheck::ByResolver(info) = &current.permissions else {
+            let Enforcer::Resolver(descriptor) = &current.permissions.enforcer else {
                 unreachable!()
             };
-            authorize_dir_lookup(info).map_err(fail)?;
+            authorize_dir_lookup(descriptor).map_err(fail)?;
             let link = match current.get_typed::<Self>() {
                 Directory::Root if name == "self" && caller.process().is_some() => {
                     Some(Symlink::SelfLink)
@@ -339,7 +341,7 @@ impl Backend for ProcFs {
                             .registered_process(parse_pid(name)?)
                             .ok()
                     }) {
-                        current = Self::resolved_dir(Directory::Process(Arc::downgrade(&target)));
+                        current = self.resolved_dir(Directory::Process(Arc::downgrade(&target)));
                         continue;
                     }
                     None
@@ -350,7 +352,7 @@ impl Backend for ProcFs {
                     if name == "fd" {
                         Directory::own_process(target, caller)
                             .map_err(|error| fail(error.into()))?;
-                        current = Self::resolved_dir(Directory::Fds(target.clone()));
+                        current = self.resolved_dir(Directory::Fds(target.clone()));
                         continue;
                     }
                     ProcessLink::from_name(name).map(|link| Symlink::Process(target.clone(), link))
@@ -376,7 +378,7 @@ impl Backend for ProcFs {
                 };
                 let file = ResolvedFile::from_typed::<Self>(
                     link,
-                    permissions(mode),
+                    self.permissions(FileKind::File, mode),
                     FileType::SymbolicLink,
                 );
                 return Ok(Resolution::Found(ResolvedTarget::File(file)));
@@ -471,7 +473,7 @@ impl Backend for ProcFs {
         if let Directory::Process(process) | Directory::Fds(process) = dir {
             Directory::live_process(process)?;
         }
-        Ok(Self::resolved_dir(dir.clone()))
+        Ok(self.resolved_dir(dir.clone()))
     }
 
     fn dir_path(
@@ -654,7 +656,7 @@ impl Backend for ProcFs {
         &self,
         _parent: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         Err(OpenError::ReadOnlyFileSystem)
     }
@@ -664,7 +666,7 @@ impl Backend for ProcFs {
         _dir: ResolvedDir<'_>,
         _name: &str,
         _target: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         Err(SymlinkError::ReadOnlyFileSystem)
     }
@@ -673,7 +675,7 @@ impl Backend for ProcFs {
         &self,
         _parent: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
@@ -704,41 +706,21 @@ impl Backend for ProcFs {
         Err(SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(
+    fn set_security(
         &self,
-        _h: ResolvedTarget<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
+        _target: ResolvedTarget<'_>,
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         _h: HandleRef<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
-    }
-
-    fn chown(
-        &self,
-        _h: ResolvedTarget<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
-    }
-
-    fn try_chown_handle(
-        &self,
-        _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 }

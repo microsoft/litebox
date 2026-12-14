@@ -26,19 +26,20 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir as ScopedDir,
-    ResolvedFile, ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, DirHandle, DirPathResult, Enforcer, FileHandle, HandleRef,
+    LinkTarget, PermissionCheck, Resolution, ResolvedDir as ScopedDir, ResolvedFile,
+    ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
+    FileStatusError, MapSharedError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
+    RenameError, ResolutionError, RmdirError, SetSecurityError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use super::errors::{open_to_walk_error, walk_error_or};
 use super::inode_allocator::InodeAllocator;
 use super::shared_storage::SharedFile;
-use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
+use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags};
+use crate::descriptor::{CheckedOwnership, FileKind, SecurityChange, SecurityDescriptor};
 use crate::readiness::ReadinessSource;
 
 /// The reserved namespace prefix; no overlay-visible name may start with it.
@@ -182,6 +183,8 @@ pub struct OverlayResolvedFile<'a, Platform: RawSyncPrimitivesProvider> {
     name: String,
     layer: Option<usize>,
     target: ResolvedTarget<'a>,
+    /// `target`'s status in its layer, fetched as it was resolved under `locked`.
+    status: FileStatus,
     locked: NamespaceGuard<'a, Platform>,
 }
 
@@ -275,7 +278,9 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
     ///
     /// # Panics
     ///
-    /// Panics if `lowers` is empty.
+    /// Panics if `lowers` is empty, or if `upper` does not store descriptors exactly (see
+    /// [`Backend::stores_descriptors`]): overlay nodes are resolver-enforced, and copy-up and
+    /// creation hand their checked descriptors to the upper.
     pub fn with_boxed_lowers(
         upper: impl Backend,
         lowers: Vec<Box<dyn Backend>>,
@@ -284,6 +289,10 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
         assert!(
             !lowers.is_empty(),
             "an overlay requires at least one lower backend"
+        );
+        assert!(
+            upper.stores_descriptors(),
+            "an overlay's upper must store descriptors exactly"
         );
         Self {
             upper: Box::new(upper),
@@ -453,11 +462,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 resolved,
                 locked,
             },
-            PermissionCheck::ByResolver(PermissionInfo {
-                mode: status.mode,
-                owner: status.owner,
-                on_read_only_fs: false,
-            }),
+            PermissionCheck::by_resolver((&status).into()),
         ))
     }
 
@@ -483,10 +488,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                 .walking_dir_at(upper_dir)
                 .map_err(OpenError::from)?,
             name,
-            CreationMetadata {
-                mode: status.mode,
-                owner: status.owner,
-            },
+            status.into(),
         )?;
         let copied = if truncate {
             Ok(())
@@ -587,10 +589,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                     .map_err(OpenError::from)?,
                 name,
                 &link,
-                CreationMetadata {
-                    mode: status.mode,
-                    owner: status.owner,
-                },
+                status.into(),
             )
             .map_err(|error| match error {
                 SymlinkError::PathError(error) => OpenError::PathError(error),
@@ -693,14 +692,12 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
                     name,
                     layer,
                     target,
+                    status,
                     locked,
                 } = file.into_typed::<Self>();
                 let Some(layer) = layer else {
                     return Ok(f(target));
                 };
-                let status = self.lowers[layer]
-                    .resolved_status(Caller::default(), &target)
-                    .map_err(file_status_to_open_error)?;
                 let upper_dir = match status.file_type {
                     FileType::RegularFile => {
                         let ResolvedTarget::File(file) = target else {
@@ -759,14 +756,14 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             return Ok(());
         }
         // Markers are overlay-internal bookkeeping, never visible to callers, so they are owned by
-        // root rather than by whoever happened to trigger the write.
+        // the system rather than by whoever happened to trigger the write.
         self.upper.create_file_at(
             self.upper.walking_dir_at(dir).map_err(OpenError::from)?,
             marker,
-            CreationMetadata {
-                mode: Mode::empty(),
-                owner: UserInfo::ROOT,
-            },
+            self.alloc
+                .setting()
+                .system
+                .descriptor(FileKind::File, Mode::empty()),
         )?;
         Ok(())
     }
@@ -866,10 +863,7 @@ impl<Platform: RawSyncPrimitivesProvider> Overlay<Platform> {
             .mkdir_at(
                 self.upper.walking_dir_at(parent).map_err(OpenError::from)?,
                 name,
-                CreationMetadata {
-                    mode: status.mode,
-                    owner: status.owner,
-                },
+                (&status).into(),
             )
             .map_err(|error| match error {
                 MkdirError::PathError(error) => OpenError::PathError(error),
@@ -1239,7 +1233,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         _caller: Caller<'_>,
         from: ScopedDir<'a>,
         components: &[&str],
-        authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut current = from;
         for (index, name) in components.iter().enumerate() {
@@ -1247,13 +1241,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 component: Some(index),
                 error,
             };
-            let PermissionCheck::ByResolver(permissions) = &current.permissions else {
+            let Enforcer::Resolver(descriptor) = &current.permissions.enforcer else {
                 unreachable!()
             };
-            authorize_dir_lookup(permissions).map_err(fail)?;
+            authorize_dir_lookup(descriptor).map_err(fail)?;
             if !valid(name) {
                 return Err(fail(PathError::InvalidPathname.into()));
             }
+            let permissions = current.permissions.clone();
             let OverlayWalkingDir {
                 path,
                 resolved,
@@ -1266,10 +1261,15 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .map_err(fail)?
             else {
                 if index + 1 == components.len() {
-                    let parent = self
-                        .scoped_dir(Ok(path), resolved, locked)
-                        .map_err(open_to_walk_error)
-                        .map_err(fail)?;
+                    // The same directory, under the same namespace lock, so its status is too.
+                    let parent = ScopedDir::from_typed::<Self>(
+                        OverlayWalkingDir {
+                            path: Ok(path),
+                            resolved,
+                            locked,
+                        },
+                        permissions,
+                    );
                     return Ok(Resolution::MissingFinal { parent });
                 }
                 return Err(fail(PathError::NoSuchFileOrDirectory.into()));
@@ -1309,17 +1309,14 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .map_err(file_status_to_open_error)
                 .map_err(open_to_walk_error)
                 .map_err(fail)?;
-            let permissions = PermissionCheck::ByResolver(PermissionInfo {
-                mode: status.mode,
-                owner: status.owner,
-                on_read_only_fs: false,
-            });
+            let permissions = PermissionCheck::by_resolver((&status).into());
             let file = ResolvedFile::from_typed::<Self>(
                 OverlayResolvedFile {
                     parent: path,
                     name: String::from(*name),
                     layer,
                     target,
+                    status,
                     locked,
                 },
                 permissions,
@@ -1444,12 +1441,10 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             name,
             layer,
             target,
+            status,
             locked,
         } = file.into_typed::<Self>();
         let layer = if let Some(layer) = layer {
-            let status = self.lowers[layer]
-                .resolved_status(Caller::default(), &target)
-                .map_err(file_status_to_open_error)?;
             let ResolvedTarget::File(file) = target else {
                 unreachable!()
             };
@@ -1715,11 +1710,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             }
             ResolvedTarget::File(file) => {
                 let file = file.get_typed::<Self>();
-                let backend = self.layer_backend(file.layer);
-                Ok(self.map_status(
-                    backend.resolved_status(Caller::default(), &file.target)?,
-                    file.layer,
-                ))
+                Ok(self.map_status(file.status, file.layer))
             }
         }
     }
@@ -1728,7 +1719,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         dir: ScopedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         if !valid(name) {
             return Err(PathError::InvalidPathname.into());
@@ -1746,7 +1737,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         let file = self.upper.create_file_at(
             self.upper.walking_dir_at(&upper).map_err(OpenError::from)?,
             name,
-            metadata,
+            descriptor,
         )?;
         if let Err(error) = self.remove_marker(&locked, &upper, &whiteout(name)) {
             let _rollback_result = self
@@ -1766,7 +1757,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         dir: ScopedDir<'_>,
         name: &str,
         target: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         fn open_to_symlink_error(error: OpenError) -> SymlinkError {
             match error {
@@ -1802,7 +1793,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .map_err(walk_error_or(SymlinkError::Io))?,
             name,
             target,
-            metadata,
+            descriptor,
         )?;
         // Like a regular file, a replacement link clears its whiteout but
         // needs no opaque marker: only directories can merge with lower entries.
@@ -1821,7 +1812,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         &self,
         dir: ScopedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         fn open_to_mkdir_error(error: OpenError) -> MkdirError {
             match error {
@@ -1860,7 +1851,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .walking_dir_at(&upper)
                 .map_err(walk_error_or(MkdirError::Io))?,
             name,
-            metadata,
+            descriptor,
         )?;
 
         // A directory recreated over a whiteout must not re-merge with its lower.
@@ -2193,58 +2184,19 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
             })?
     }
 
-    /// Changes an upper file in place. A file still in a lower layer must be copied up first,
-    /// which needs its name, as does a directory.
-    fn try_chmod_handle(
+    /// Changes an upper object in place. An object still in a lower layer must be copied up
+    /// first, which needs its name.
+    fn try_set_security_handle(
         &self,
         h: HandleRef<'_>,
-        mode: Mode,
-        checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        let HandleRef::File(handle) = h else {
-            return Ok(false);
-        };
-        self.with_file(handle.get_typed::<Self>(), |layer, backend, handle| {
-            if layer.is_some() {
-                return Ok(false);
-            }
-            backend.try_chmod_handle(HandleRef::File(handle), mode, checked_user)
-        })
-    }
-
-    fn chmod(
-        &self,
-        h: ResolvedTarget<'_>,
-        mode: Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        if let ResolvedTarget::File(file) = &h
-            && file.file_type() == FileType::SymbolicLink
-        {
-            return Err(ChmodError::IsSymlink);
-        }
-        self.with_upper(h, |target| self.upper.chmod(target, mode, checked_user))
-            .map_err(|error| match error {
-                OpenError::PathError(error) => ChmodError::PathError(error),
-                OpenError::ReadOnlyFileSystem => ChmodError::ReadOnlyFileSystem,
-                _ => ChmodError::Io,
-            })?
-    }
-
-    /// Changes an upper object in place.
-    /// An object still in a lower layer must be copied up first, which needs its name.
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
         let in_upper = |layer: Option<usize>, backend: &dyn Backend, handle: HandleRef<'_>| {
             if layer.is_some() {
                 return Ok(false);
             }
-            backend.try_chown_handle(handle, user, group, checked_owner)
+            backend.try_set_security_handle(handle, change, checked)
         };
         match h {
             HandleRef::File(handle) => self
@@ -2255,25 +2207,33 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
                 .with_owning_dir(handle, |layer, backend, handle| {
                     in_upper(layer, backend, HandleRef::Dir(handle))
                 })
-                .map_err(walk_error_or(ChownError::Io))?,
+                .map_err(walk_error_or(SetSecurityError::Io))?,
         }
     }
 
-    fn chown(
+    /// A symbolic link keeps its own owner and group, but has no access to change.
+    fn set_security(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        self.with_upper(h, |target| {
-            self.upper.chown(target, user, group, checked_owner)
-        })
-        .map_err(|error| match error {
-            OpenError::PathError(error) => ChownError::PathError(error),
-            OpenError::ReadOnlyFileSystem => ChownError::ReadOnlyFileSystem,
-            OpenError::NotSupported => ChownError::NotSupported,
-            _ => ChownError::Io,
-        })?
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        if change.access.is_some()
+            && let ResolvedTarget::File(file) = &h
+            && file.file_type() == FileType::SymbolicLink
+        {
+            return Err(SetSecurityError::IsSymlink);
+        }
+        self.with_upper(h, |target| self.upper.set_security(target, change, checked))
+            .map_err(|error| match error {
+                OpenError::PathError(error) => SetSecurityError::PathError(error),
+                OpenError::ReadOnlyFileSystem => SetSecurityError::ReadOnlyFileSystem,
+                OpenError::NotSupported => SetSecurityError::NotSupported,
+                _ => SetSecurityError::Io,
+            })?
+    }
+
+    fn stores_descriptors(&self) -> bool {
+        self.upper.stores_descriptors()
     }
 }

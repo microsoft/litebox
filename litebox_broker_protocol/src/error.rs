@@ -43,5 +43,9 @@ wire_enum! {
         InvalidArgument,
         #[error("descriptor is being installed")]
         DescriptorBusy,
+        /// The caller's authority no longer admits the registered subject the
+        /// request names.
+        #[error("registered subject is no longer admitted")]
+        StaleSubject,
     }
 }

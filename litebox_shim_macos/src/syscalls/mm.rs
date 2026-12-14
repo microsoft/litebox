@@ -1442,11 +1442,12 @@ mod tests {
             inode_allocator::InodeAllocators,
             resolver::Resolver,
         },
-        test_support::TestBrokerBuilder,
+        test_support::{FILE_SERVICE, TestBrokerBuilder, deployment_setting, ownership},
     };
     use litebox_broker_host::in_process::InProcessBrokerSetup;
     use litebox_broker_local::BrokerLocal;
-    use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags, FileUser};
+    use litebox_broker_protocol::authority::Privileges;
+    use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags};
     use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
     use litebox_broker_transport::shared_memory::HeapSharedMemory;
     use litebox_common_linux::{PtRegs, vmem::VmFlags};
@@ -1521,23 +1522,24 @@ mod tests {
                     "/",
                     InitialNode::Directory {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: ownership(0, 0),
                     },
                 ),
                 (
                     "/image",
                     InitialNode::File {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: ownership(0, 0),
                         data: data.to_vec().into(),
                     },
                 ),
             ],
-            InodeAllocators::new().next(),
+            InodeAllocators::new(FILE_SERVICE).next(),
         );
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_file_service(Arc::new(Resolver::<Platform, _>::new(fs)))
         .build()
         .unwrap();
@@ -1555,11 +1557,12 @@ mod tests {
         .unwrap();
         let litebox = LiteBox::new_with_broker_local(platform, local);
         readiness.attach(litebox.broker_notification_dispatcher());
-        let mut builder = MacosShimBuilder::new_with_litebox(platform, litebox);
+        let mut builder =
+            MacosShimBuilder::new_with_litebox(platform, litebox, crate::tests::DOMAINS);
         let file = builder
             .litebox()
             .open_file(
-                &litebox::fs::Context::new(),
+                &crate::tests::context(builder.litebox(), 1000, Privileges::empty()),
                 None,
                 "/image",
                 FileAccessMode::ReadOnly,
@@ -1924,7 +1927,7 @@ mod tests {
             .global
             .litebox
             .open_file(
-                &litebox::fs::Context::new(),
+                &task.fs_context(1000, 1000).unwrap(),
                 None,
                 "/image",
                 FileAccessMode::ReadWrite,

@@ -119,7 +119,10 @@ pub(super) fn handle<Memory: SharedMemory>(
                 target.cancel_fd_io(retry)?;
                 FdResponse::Done
             }
-            FdOperation::Stat(file) => litebox_broker_core::fs::stat(target, file)?,
+            FdOperation::Stat {
+                target: file,
+                subject,
+            } => litebox_broker_core::fs::stat(target, process, file, subject)?,
             FdOperation::GetStatus(fd) => target.fd_status(fd, None)?,
             FdOperation::SetStatus { fd, mask, flags } => {
                 target.fd_status(fd, Some((mask, flags)))?
@@ -210,7 +213,9 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::FileAttribute {
                 target: file,
                 operation,
-            } => litebox_broker_core::fs::file_attribute_operation(target, file, operation)?,
+            } => {
+                litebox_broker_core::fs::file_attribute_operation(target, process, file, operation)?
+            }
             FdOperation::Terminal { file, operation } => target.fd_terminal(file, operation)?,
             FdOperation::SetIoctlCloexec { fd, cloexec } => target.fd_ioctl_cloexec(fd, cloexec)?,
             FdOperation::PidfdSignal { fd, signal } => {

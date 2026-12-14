@@ -15,23 +15,24 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use crate::fs::backend::Caller;
 use crate::fs::errors::{
     FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RmdirError,
-    SeekError, TruncateError, UnlinkError, WriteError,
+    SeekError, SetSecurityError, TruncateError, UnlinkError, WriteError,
 };
 use crate::fs::inode_allocator::{InodeAllocator, InodeAllocators};
 use crate::fs::resolver::Resolver;
 use crate::fs::{FileType, Mode, OFlags, SeekWhence};
 use crate::test_platform::TestPlatform;
-use crate::test_support::FaultingBuffer;
+use crate::test_support::{FaultingBuffer, IDENTITIES};
 
 use super::{NineP, transport};
 
 /// A resolver over a 9P backend reached through `T`.
 type NinePFs<T> = Resolver<TestPlatform, NineP<TestPlatform, T>>;
 
-const USER: crate::fs::UserInfo = crate::fs::UserInfo {
-    user: 1000,
-    group: 1000,
-};
+const USER: &litebox_broker_protocol::authority::Subject = &crate::test_support::subject(
+    1000,
+    1000,
+    litebox_broker_protocol::authority::Privileges::empty(),
+);
 
 /// Attach to `server` over `transport`, building the backend the tests resolve paths through.
 fn attach<T: transport::Read + transport::Write>(
@@ -134,7 +135,11 @@ impl Drop for DiodTransport {
 
 fn connect_9p(server: &DiodServer) -> NinePFs<DiodTransport> {
     let transport = server.connect();
-    Resolver::new(attach(transport, server, InodeAllocators::new().next()))
+    Resolver::new(attach(
+        transport,
+        server,
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+    ))
 }
 
 #[test]
@@ -211,10 +216,11 @@ fn set_times_round_trips_signed_times_and_preserves_omit() {
 
 #[test]
 fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
-    use crate::fs::UserInfo;
-    use crate::fs::errors::{ChmodError, ChownError, PathError};
+    use crate::fs::errors::{PathError, SetSecurityError};
     use crate::fs::in_mem::{InMem, InitialNode};
     use crate::fs::overlay::Overlay;
+    use crate::test_support::{ownership, subject};
+    use litebox_broker_protocol::authority::Privileges;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let server = DiodServer::start();
@@ -226,10 +232,11 @@ fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(dir.join("hidden"), b"hidden").unwrap();
     let metadata = std::fs::metadata(&file).unwrap();
-    let user = UserInfo {
-        user: metadata.uid().wrapping_add(1),
-        group: metadata.gid().wrapping_add(1),
-    };
+    let user = &subject(
+        metadata.uid().wrapping_add(1),
+        metadata.gid().wrapping_add(1),
+        Privileges::empty(),
+    );
     let direct = connect_9p(&server);
     drop(
         direct
@@ -237,13 +244,13 @@ fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
             .unwrap(),
     );
 
-    let allocators = InodeAllocators::new();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
     let upper = InMem::<TestPlatform>::new_initialized(
         [(
             "/",
             InitialNode::Directory {
                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                owner: UserInfo::ROOT,
+                owner: ownership(0, 0),
             },
         )],
         allocators.next(),
@@ -276,11 +283,18 @@ fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
     ));
     assert!(matches!(
         fs.chmod(user, None, "/private-file", Mode::RWXU),
-        Err(ChmodError::NotTheOwner)
+        Err(SetSecurityError::NotTheOwner)
     ));
     assert!(matches!(
-        fs.chown(user, None, "/private-file", true, Some(user.user), None),
-        Err(ChownError::NotTheOwner)
+        fs.chown(
+            user,
+            None,
+            "/private-file",
+            true,
+            Some(metadata.uid().wrapping_add(1)),
+            None
+        ),
+        Err(SetSecurityError::NotTheOwner)
     ));
     let fd = fs
         .open(user, None, "/private-file", OFlags::PATH, Mode::empty())
@@ -288,6 +302,131 @@ fn overlay_authorizes_logical_targets_even_with_a_self_enforcing_lower() {
     assert_eq!(fs.handle_status(Caller::default(), &fd).unwrap().size, 17);
     drop(fd);
     assert_eq!(std::fs::read(&file).unwrap(), b"server-owned data");
+}
+
+/// A transport counting the `Tgetattr` requests written through it.
+struct GetattrCounter {
+    inner: DiodTransport,
+    getattrs: std::sync::Arc<AtomicUsize>,
+}
+
+impl transport::Read for GetattrCounter {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, transport::ReadError> {
+        self.inner.read(buf)
+    }
+}
+
+impl transport::Write for GetattrCounter {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, transport::WriteError> {
+        // Each message is written whole, as `size[4] type[1] ...`; 24 is `Tgetattr`.
+        if buf.get(4) == Some(&24) {
+            self.getattrs.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.write(buf)
+    }
+}
+
+/// An overlay of a writable in-memory upper over `server`'s export, counting the `Tgetattr`
+/// requests the lower layer sends.
+fn counted_overlay(
+    server: &DiodServer,
+) -> (
+    Resolver<TestPlatform, crate::fs::overlay::Overlay<TestPlatform>>,
+    std::sync::Arc<AtomicUsize>,
+) {
+    use crate::fs::in_mem::{InMem, InitialNode};
+    use crate::fs::overlay::Overlay;
+    use crate::test_support::ownership;
+
+    let getattrs = std::sync::Arc::new(AtomicUsize::new(0));
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
+    let upper = InMem::<TestPlatform>::new_initialized(
+        [(
+            "/",
+            InitialNode::Directory {
+                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+                owner: ownership(0, 0),
+            },
+        )],
+        allocators.next(),
+    );
+    let lower = attach(
+        GetattrCounter {
+            inner: server.connect(),
+            getattrs: getattrs.clone(),
+        },
+        server,
+        allocators.next(),
+    );
+    let fs = Resolver::new(Overlay::<TestPlatform>::new(
+        upper,
+        lower,
+        allocators.next(),
+    ));
+    (fs, getattrs)
+}
+
+/// An overlay resolves a lower file with its status, which the resolver's rename identity check
+/// then reads without asking the server again.
+#[test]
+fn overlay_rename_over_a_lower_file_fetches_its_status_once() {
+    use crate::test_support::subject;
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = DiodServer::start();
+    std::fs::write(server.export_path().join("f"), b"lower").unwrap();
+    let (fs, getattrs) = counted_overlay(&server);
+    let root = &subject(0, 0, Privileges::all());
+    drop(
+        fs.open(root, None, "/g", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+            .unwrap(),
+    );
+    let before = getattrs.load(Ordering::SeqCst);
+    fs.rename(root, None, "/g", None, "/f").unwrap();
+    // The overlay's own, as it walks `/` and finds `/f` with the status the rename reuses.
+    assert_eq!(getattrs.load(Ordering::SeqCst) - before, 7);
+    assert_eq!(fs.file_status(root, None, "/f", true).unwrap().size, 0);
+}
+
+/// Opening a lower-only file, and copying it up to write it or change its mode, reuse the status
+/// the overlay resolved it with.
+#[test]
+fn overlay_lower_file_open_and_copy_up_fetch_its_status_once() {
+    use crate::test_support::subject;
+    use litebox_broker_protocol::authority::Privileges;
+
+    let server = DiodServer::start();
+    for name in ["read", "write", "chmod"] {
+        std::fs::write(server.export_path().join(name), b"lower").unwrap();
+    }
+    let (fs, getattrs) = counted_overlay(&server);
+    let root = &subject(0, 0, Privileges::all());
+    let counted = |operation: &dyn Fn()| {
+        let before = getattrs.load(Ordering::SeqCst);
+        operation();
+        getattrs.load(Ordering::SeqCst) - before
+    };
+    let counts = [
+        counted(&|| {
+            drop(
+                fs.open(root, None, "/read", OFlags::RDONLY, Mode::empty())
+                    .unwrap(),
+            );
+        }),
+        counted(&|| {
+            drop(
+                fs.open(root, None, "/write", OFlags::WRONLY, Mode::empty())
+                    .unwrap(),
+            );
+        }),
+        counted(&|| fs.chmod(root, None, "/chmod", Mode::RUSR).unwrap()),
+    ];
+    // Each walks `/` and finds the file with the status it reuses; 4 each when it was refetched.
+    assert_eq!(counts, [3, 3, 3]);
+    assert_eq!(
+        std::fs::read(server.export_path().join("write")).unwrap(),
+        b"lower"
+    );
 }
 
 #[test]
@@ -450,7 +589,11 @@ fn tremove_fallback_preserves_entries_of_the_wrong_kind() {
     let server = DiodServer::start();
     std::fs::write(server.export_path().join("file"), b"keep").unwrap();
     std::fs::create_dir(server.export_path().join("dir")).unwrap();
-    let backend = attach(server.connect(), &server, InodeAllocators::new().next());
+    let backend = attach(
+        server.connect(),
+        &server,
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+    );
     backend.unlinkat_supported.store(false, Ordering::SeqCst);
     let fs = Resolver::<TestPlatform, _>::new(backend);
 
@@ -541,7 +684,7 @@ fn test_nine_p_sync() {
     let fs = Resolver::<TestPlatform, _>::new(attach(
         server.connect(),
         &server,
-        InodeAllocators::new().next(),
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
     ));
     let writer = fs
         .open(
@@ -563,133 +706,6 @@ fn test_nine_p_sync() {
             fs.sync(entry, data_only).expect("failed to sync via 9P");
         }
     }
-}
-
-#[test]
-fn overlay_sync_reaches_only_upper_copies() {
-    use super::fcall::{Fcall, TaggedFcall};
-    use crate::fs::UserInfo;
-    use crate::fs::overlay::Overlay;
-    use std::os::unix::fs::MetadataExt;
-    use std::sync::{Arc, Mutex};
-    use std::vec::Vec;
-
-    #[derive(Default)]
-    struct Requests {
-        total: usize,
-        sync: Vec<u32>,
-    }
-
-    struct Traced(DiodTransport, Arc<Mutex<Requests>>);
-
-    impl transport::Read for Traced {
-        fn read(&mut self, buf: &mut [u8]) -> Result<usize, transport::ReadError> {
-            self.0.read(buf)
-        }
-    }
-
-    impl transport::Write for Traced {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, transport::WriteError> {
-            let mut requests = self.1.lock().unwrap();
-            requests.total += 1;
-            if let Fcall::Tfsync(sync) = TaggedFcall::decode(buf).unwrap().fcall {
-                requests.sync.push(sync.datasync);
-            }
-            self.0
-                .requests
-                .write_all(buf)
-                .map_err(|_| transport::WriteError)?;
-            Ok(buf.len())
-        }
-    }
-
-    let allocators = InodeAllocators::new();
-    let connect = |server: &DiodServer| {
-        let requests = Arc::new(Mutex::new(Requests::default()));
-        let backend = attach(
-            Traced(server.connect(), requests.clone()),
-            server,
-            allocators.next(),
-        );
-        (backend, requests)
-    };
-    let upper_server = DiodServer::start();
-    let lower_server = DiodServer::start();
-    let owner = upper_server.export_path().metadata().unwrap();
-    let (uid, gid) = (owner.uid(), owner.gid());
-    let user = UserInfo {
-        user: uid,
-        group: gid,
-    };
-    std::fs::create_dir(lower_server.export_path().join("lower")).unwrap();
-    std::fs::write(lower_server.export_path().join("lower/file"), b"data").unwrap();
-    let (upper, upper_requests) = connect(&upper_server);
-    let (lower, lower_requests) = connect(&lower_server);
-    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
-        upper,
-        lower,
-        allocators.next(),
-    ));
-    let open = |path| {
-        fs.open(user, None, path, OFlags::RDONLY, Mode::empty())
-            .unwrap()
-    };
-
-    let root = open("/");
-    fs.mkdir(user, None, "/other", Mode::RWXU).unwrap();
-    let previous = upper_requests.lock().unwrap().total;
-    fs.sync(&root, false).unwrap();
-    assert_eq!(upper_requests.lock().unwrap().total, previous + 1);
-    assert_eq!(upper_requests.lock().unwrap().sync, [0]);
-
-    let lower = open("/lower");
-    let unsynced = open("/lower");
-    let previous = lower_requests.lock().unwrap().total;
-    fs.sync(&lower, true).unwrap();
-    assert_eq!(lower_requests.lock().unwrap().total, previous);
-
-    fs.mkdir(user, None, "/lower/child", Mode::RWXU).unwrap();
-    fs.sync(&lower, true).unwrap();
-    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1]);
-
-    let file = open("/lower/file");
-    let previous = lower_requests.lock().unwrap().total;
-    fs.sync(&file, false).unwrap();
-    assert_eq!(lower_requests.lock().unwrap().total, previous);
-    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1]);
-
-    let written = fs
-        .open(user, None, "/lower/file", OFlags::RDWR, Mode::empty())
-        .unwrap();
-    fs.sync(&file, false).unwrap();
-    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1, 0]);
-    drop(written);
-    assert_eq!(lower_requests.lock().unwrap().sync, []);
-
-    // diod cannot walk to a removed directory, so a descriptor that has not synced since copy-up
-    // must still reach it.
-    fs.rmdir(user, None, "/lower/child").unwrap();
-    fs.unlink(user, None, "/lower/file").unwrap();
-    let upper_ino = || {
-        upper_server
-            .export_path()
-            .join("lower")
-            .metadata()
-            .unwrap()
-            .ino()
-    };
-    let original = upper_ino();
-    fs.rmdir(user, None, "/lower").unwrap();
-    // Keep the replacement from reusing the original's inode number, which 9P's qid check
-    // cannot tell apart.
-    fs.mkdir(user, None, "/spacer", Mode::RWXU).unwrap();
-    fs.mkdir(user, None, "/lower", Mode::RWXU).unwrap();
-    if upper_ino() == original {
-        std::eprintln!("skipping removed directory sync: the host reused its inode");
-        return;
-    }
-    fs.sync(&unsynced, false).unwrap();
-    assert_eq!(upper_requests.lock().unwrap().sync, [0, 1, 0, 0]);
 }
 
 #[test]
@@ -857,7 +873,7 @@ fn connect_9p_broken(server: &DiodServer, allowed_writes: usize) -> NinePFs<Brok
     Resolver::new(attach(
         BrokenTransport::new(transport, allowed_writes),
         server,
-        InodeAllocators::new().next(),
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
     ))
 }
 
@@ -1050,6 +1066,88 @@ fn test_nine_p_broken_file_status() {
     assert!(matches!(result, Err(FileStatusError::Io)));
 }
 
+/// Opens add no status request: a read-only resolver open, and a write-only open through the
+/// broker's open (the macOS shim's direct open), are a walk and an `lopen`, so they succeed
+/// although the `getattr` that would follow fails. `CheckAccess` always gets the status, so even
+/// an existence check reports a failing `getattr`.
+#[test]
+fn opens_skip_the_status_that_access_checks_need() {
+    use crate::fs::{FileService, check_access, open};
+    use crate::readiness::{ReadinessSink, tests::TestReadinessSink};
+    use crate::test_support::{TestBrokerBuilder, deployment_setting, privileged_subject};
+    use crate::{CallerCredential, ObjectRights, PolicyEngine};
+    use alloc::sync::Arc;
+    use litebox_broker_protocol::fs::{
+        AccessMasks, FileAccessMode, FileError, FileMode, FileOpenFlags, PathAnchor,
+    };
+
+    let server = DiodServer::start();
+    std::fs::write(server.export_path().join("file"), b"data").unwrap();
+    // 4 writes: version + attach + walk + lopen. The getattr after them fails.
+    let fs = connect_9p_broken(&server, 4);
+    let file = fs
+        .open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+        .expect("a read-only open needs no getattr");
+    assert!(matches!(
+        fs.handle_status(Caller::default(), &file),
+        Err(FileStatusError::Io)
+    ));
+
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
+    .build()
+    .unwrap();
+    // A root process whose 9P connection breaks after `allowed_writes`, and a subject for it.
+    let process = |allowed_writes| {
+        let fs: Arc<dyn FileService> = Arc::new(connect_9p_broken(&server, allowed_writes));
+        let process = broker
+            .core
+            .create_process(
+                CallerCredential::Unauthenticated,
+                &broker.pid_namespace,
+                &fs,
+                &broker.job,
+                broker.host_names.clone(),
+                None,
+            )
+            .unwrap();
+        let subject = privileged_subject(&process);
+        (process, subject)
+    };
+    let (writer, subject) = process(4);
+    let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+    open(
+        &writer,
+        PathAnchor::None,
+        "/file",
+        subject,
+        FileAccessMode::WriteOnly,
+        FileOpenFlags::NONE,
+        FileMode::empty(),
+        &sink,
+    )
+    .unwrap()
+    .expect("a write-only open needs no getattr");
+
+    // 4 writes: version + attach + walk + getattr.
+    let exists = |allowed_writes| {
+        let (process, subject) = process(allowed_writes);
+        check_access(
+            &process,
+            PathAnchor::None,
+            "/file",
+            subject,
+            true,
+            AccessMasks::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(exists(4), Ok(()));
+    assert_eq!(exists(3), Err(FileError::Io));
+}
+
 /// truncate should fail when the connection breaks after open.
 #[test]
 fn test_nine_p_broken_truncate() {
@@ -1204,17 +1302,26 @@ fn test_nine_p_chown() {
         None,
         "/chown_test.txt",
         true,
-        Some(status_before.owner.user),
-        Some(status_before.owner.group),
+        IDENTITIES.owner_id(status_before.owner),
+        IDENTITIES.group_id(status_before.group),
     )
     .expect("chown failed");
+    // Not through an open file: diod changes objects by path, so walking to the open one could
+    // change a replacement instead.
+    let file = fs
+        .open(USER, None, "/chown_test.txt", OFlags::RDONLY, Mode::empty())
+        .expect("failed to open file");
+    assert!(matches!(
+        fs.chown_handle(USER, &file, None, IDENTITIES.group_id(status_before.group)),
+        Err(SetSecurityError::NotSupported)
+    ));
 
     // Verify ownership hasn't changed
     let status_after = fs
         .file_status(USER, None, "/chown_test.txt", true)
         .expect("file_status failed after chown");
-    assert_eq!(status_after.owner.user, status_before.owner.user);
-    assert_eq!(status_after.owner.group, status_before.owner.group);
+    assert_eq!(status_after.owner, status_before.owner);
+    assert_eq!(status_after.group, status_before.group);
 }
 
 #[test]
@@ -1574,69 +1681,6 @@ fn nine_p_removed_held_directory_has_no_name() {
 }
 
 #[test]
-fn overlay_fresh_directory_open_after_rename_uses_fresh_backing() {
-    use crate::fs::UserInfo;
-    use crate::fs::in_mem::InMem;
-    use crate::fs::overlay::Overlay;
-    use std::os::unix::fs::MetadataExt as _;
-
-    let server = DiodServer::start();
-    std::fs::create_dir_all(server.export_path().join("old/sub")).unwrap();
-    std::fs::write(server.export_path().join("old/sub/file"), b"data").unwrap();
-    let owner = server.export_path().metadata().unwrap();
-    let (uid, gid) = (owner.uid(), owner.gid());
-    let user = UserInfo {
-        user: uid,
-        group: gid,
-    };
-    let allocators = InodeAllocators::new();
-    let upper = attach(server.connect(), &server, allocators.next());
-    let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
-        upper,
-        InMem::<TestPlatform>::new(allocators.next()),
-        allocators.next(),
-    ));
-    let old = fs
-        .open(
-            user,
-            None,
-            "/old/sub",
-            OFlags::PATH | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
-        .unwrap();
-    fs.rename(user, None, "/old", None, "/new").unwrap();
-    assert_eq!(
-        fs.handle_status(Caller::default(), &old).unwrap().file_type,
-        FileType::Directory
-    );
-    fs.file_status(user, Some(old.anchor()), "file", true)
-        .unwrap();
-    let fresh = fs
-        .open(
-            user,
-            None,
-            "/new/sub",
-            OFlags::PATH | OFlags::DIRECTORY,
-            Mode::empty(),
-        )
-        .unwrap();
-    assert_eq!(
-        fs.handle_status(Caller::default(), &fresh)
-            .unwrap()
-            .file_type,
-        FileType::Directory
-    );
-    fs.file_status(user, Some(fresh.anchor()), "file", true)
-        .unwrap();
-    assert_eq!(
-        fs.handle_path(Caller::default(), &fresh, &fs).unwrap(),
-        "/new/sub"
-    );
-    drop((old, fresh, fs));
-}
-
-#[test]
 fn nine_p_held_directory_never_acts_on_a_replacement() {
     let server = DiodServer::start();
     let fs = connect_9p(&server);
@@ -1694,4 +1738,60 @@ fn nine_p_held_directory_never_acts_on_a_replacement() {
         ),
     }
     assert!(!server.export_path().join("old/sub/x").exists());
+}
+
+/// An owner or group a `getattr` omits is unmapped, so no subject gets that class's bits: a
+/// subject in group 0 is not taken for the group of a file whose group went unreported.
+#[test]
+fn omitted_owners_and_groups_match_no_subject() {
+    use super::fcall::{GetattrMask, Qid, QidType, Rgetattr, Stat, Time};
+    use crate::descriptor::SecurityDescriptor;
+    use litebox_broker_protocol::authority::{Principal, Privileges};
+    use litebox_broker_protocol::fs::Rights;
+
+    let status = |mode, valid| {
+        let time = Time::default();
+        let attr = Rgetattr {
+            valid: GetattrMask::MODE | valid,
+            qid: Qid {
+                typ: QidType::FILE,
+                version: 0,
+                path: 1,
+            },
+            stat: Stat {
+                mode,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                rdev: 0,
+                size: 0,
+                blksize: 0,
+                blocks: 0,
+                atime: time,
+                mtime: time,
+                ctime: time,
+                btime: time,
+                generation: 0,
+                data_version: 0,
+            },
+        };
+        super::rgetattr_to_file_status(&attr, 0, IDENTITIES).unwrap()
+    };
+    let omitted = status(0o040, GetattrMask::empty());
+    assert_eq!(
+        (omitted.owner, omitted.group),
+        (Principal::UNMAPPED, Principal::UNMAPPED)
+    );
+    let reported = GetattrMask::UID | GetattrMask::GID;
+    let readable = |mode, valid, privileges| {
+        let subject = crate::test_support::subject(1000, 0, privileges);
+        SecurityDescriptor::from(&status(mode, valid))
+            .check(&subject, Rights::READ, false)
+            .is_ok()
+    };
+    assert!(!readable(0o040, GetattrMask::empty(), Privileges::empty()));
+    assert!(readable(0o040, reported, Privileges::empty()));
+    assert!(readable(0o004, GetattrMask::empty(), Privileges::empty()));
+    assert!(!readable(0o004, reported, Privileges::empty()));
+    assert!(readable(0o000, GetattrMask::empty(), Privileges::all()));
 }

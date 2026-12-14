@@ -167,25 +167,23 @@ pub enum MapSharedError {
     Io,
 }
 
-/// Possible errors from [`super::resolver::Resolver::chmod`] and
-/// [`super::resolver::Resolver::chmod_handle`]
+/// Possible errors from [`super::resolver::Resolver::set_security`] and
+/// [`super::resolver::Resolver::set_security_handle`]
 #[derive(Error, Debug)]
-pub enum ChmodError {
+pub enum SetSecurityError {
     #[error("operation not supported")]
     NotSupported,
     #[error("the handle is path-only")]
     PathOnly,
-    #[error(
-        "the effective UID does not match the owner of the file, \
-         and the process is not privileged"
-    )]
+    #[error("the caller may not make this change")]
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("the named file is a symbolic link")]
     IsSymlink,
-    /// The object's owning user changed after the change was authorized.
-    #[error("the file's owner changed concurrently")]
+    /// The object's owner or group changed after the change was authorized; the resolver
+    /// authorizes it again.
+    #[error("the file's ownership changed concurrently")]
     Stale,
     #[error("I/O error")]
     Io,
@@ -210,33 +208,13 @@ pub enum SetTimesError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`super::resolver::Resolver::chown`] and
-/// [`super::resolver::Resolver::chown_handle`]
-#[derive(Error, Debug)]
-pub enum ChownError {
-    #[error("operation not supported")]
-    NotSupported,
-    #[error(
-        "the effective UID does not match the owner of the file, \
-         and the process is not privileged"
-    )]
-    NotTheOwner,
-    #[error("the named file resides on a read-only filesystem")]
-    ReadOnlyFileSystem,
-    /// The object's owner changed after the change was authorized.
-    #[error("the file's owner changed concurrently")]
-    Stale,
-    #[error("I/O error")]
-    Io,
-    #[error(transparent)]
-    PathError(#[from] PathError),
-}
-
 /// Possible errors from [`super::resolver::Resolver::unlink`]
 #[derive(Error, Debug)]
 pub enum UnlinkError {
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("the caller owns neither the entry nor its restricted-deletion directory")]
+    NotTheOwner,
     #[error("pathname is a directory")]
     IsADirectory,
     #[error("the named file resides on a read-only filesystem")]
@@ -269,6 +247,8 @@ pub enum SymlinkError {
 pub enum RenameError {
     #[error("a parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("the caller owns neither the entry nor its restricted-deletion directory")]
+    NotTheOwner,
     #[error("the path is a root, mount point, or otherwise busy")]
     Busy,
     #[error("the paths cannot be renamed across filesystems")]
@@ -309,6 +289,8 @@ pub enum MkdirError {
 pub enum RmdirError {
     #[error("the parent directory does not allow write permission")]
     NoWritePerms,
+    #[error("the caller owns neither the entry nor its restricted-deletion directory")]
+    NotTheOwner,
     #[error(
         "currently in use by the system, or something prevents its removal (e.g., is the root directory)"
     )]

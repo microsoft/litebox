@@ -10,7 +10,9 @@ extern crate alloc;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use litebox_broker_local_userland as broker;
+use litebox_broker_protocol::authority::DomainId;
 use litebox_platform_windows_userland::{GuestTlsMode, WindowsUserland};
+use std::sync::Arc;
 
 type Platform = WindowsUserland<{ litebox_common_linux::PAGE_SIZE }>;
 
@@ -51,6 +53,24 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_proxy_url: Option<String>,
+    /// Broker-supplied domain of the guest's owner.
+    #[arg(
+        long = "broker-owner-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_owner_domain: Option<u32>,
+    /// Broker-supplied domain of the guest's group.
+    #[arg(
+        long = "broker-group-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_group_domain: Option<u32>,
 }
 
 /// Run Windows PE programs with LiteBox on unmodified Windows.
@@ -94,12 +114,30 @@ pub fn run(cli_args: CliArgs) -> Result<i32> {
         litebox.broker_notification_dispatcher(),
         litebox.broker_failure_dispatcher(),
     )?;
+    let subject = litebox_shim_windows::guest_subject(
+        DomainId(
+            cli_args
+                .broker_owner_domain
+                .context("file operations require --broker-owner-domain")?,
+        ),
+        DomainId(
+            cli_args
+                .broker_group_domain
+                .context("file operations require --broker-group-domain")?,
+        ),
+    );
+    let fs_context = litebox::fs::Context::new(Arc::new(
+        litebox
+            .register_subject(&subject)
+            .context("failed to register the guest subject")?,
+    ));
     let shim_builder = litebox_shim_windows::WindowsShimBuilder::new_with_litebox(
         platform,
         litebox,
         process_id,
         None,
         initial_thread,
+        fs_context,
     );
 
     let (program_path, program_args) = cli_args

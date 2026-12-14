@@ -7,9 +7,10 @@ use core::net::SocketAddrV4;
 use core::num::TryFromIntError;
 use core::time::Duration;
 
+use crate::authority::Principal;
 use crate::fs::{
     DirectoryRecordBudget, FileError, FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence,
-    FileStatus, FileStatusFlags, FileUser, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
+    FileStatus, FileStatusFlags, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
     SetFileTimes,
 };
 use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest, ResourceLimit};
@@ -262,7 +263,8 @@ wire_enum! {
         Directory { buffer: SharedBufferSequence, budget: DirectoryRecordBudget },
         MapShared { end: u64, write: bool },
         Lock { expected: Option<ObjectHandle>, wait: bool, operation: FileLockOperation },
-        Chdir(FileUser),
+        /// Change the working directory as the registered subject.
+        Chdir(ObjectHandle),
         Sync { data_only: bool },
         RecordLock,
     }
@@ -272,10 +274,11 @@ wire_enum! {
     /// Changes to a filesystem object's attributes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FileAttributeOperation {
-        SetTimes { user: FileUser, times: SetFileTimes },
-        Chmod { user: FileUser, mode: FileMode },
-        /// `allow_path` permits a path-only (`O_PATH`) target.
-        Chown { user: FileUser, owner: Option<u32>, group: Option<u32>, allow_path: bool },
+        SetTimes { subject: ObjectHandle, times: SetFileTimes },
+        /// Changes the parts given. `allow_path` permits a path-only target (an `O_PATH` fd or
+        /// the working directory) when no access is given.
+        SetSecurity { subject: ObjectHandle, owner: Option<Principal>, group: Option<Principal>,
+            access: Option<FileMode>, allow_path: bool },
     }
 }
 
@@ -449,7 +452,8 @@ wire_struct! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct SocketSend {
         pub destination: SocketDestination,
-        pub user: FileUser,
+        /// Registered subject a Unix destination is looked up as.
+        pub subject: ObjectHandle,
         pub fds: u8,
         pub unix_control: Option<UnixSocketError>,
         pub inet_control: bool,
@@ -467,7 +471,7 @@ impl Default for SocketSend {
     fn default() -> Self {
         Self {
             destination: SocketDestination::None,
-            user: FileUser::ROOT,
+            subject: ObjectHandle::default(),
             fds: 0,
             unix_control: None,
             inet_control: false,
@@ -502,8 +506,10 @@ wire_enum! {
     /// Operations that resolve and dispatch sockets in the broker.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdSocketOperation {
-        Bind { address: FdSocketAddress, user: FileUser, mode: FileMode },
-        Connect { address: Option<FdSocketAddress>, user: FileUser, restart: bool },
+        /// `subject` creates a Unix socket's path.
+        Bind { address: FdSocketAddress, subject: ObjectHandle, mode: FileMode },
+        /// `subject` looks up a Unix socket's path.
+        Connect { address: Option<FdSocketAddress>, subject: ObjectHandle, restart: bool },
         CancelConnect,
         Listen(u32),
         Accept { flags: FileOpenFlags, cloexec: bool, name: Option<SharedBufferSequence> },
@@ -559,7 +565,8 @@ wire_enum! {
         /// On a file read, `more` means a previous window already succeeded; do not wait.
         Io { file: FdIoTarget, buffer: SharedBufferSequence, mode: FdIoMode, more: bool },
         CancelIo(u64),
-        Stat(FileTarget),
+        /// `subject` looks up `/` for a process without a working directory.
+        Stat { target: FileTarget, subject: ObjectHandle },
         /// Reads access mode and status flags from the open file description.
         GetStatus(GuestFd),
         /// Changes flags in `mask` (within [`FileOpenFlags::STATUS`]) to their values in

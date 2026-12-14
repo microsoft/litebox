@@ -22,11 +22,11 @@ use litebox_broker_protocol::shared_buffer::{
 };
 #[cfg(target_os = "linux")]
 use litebox_broker_protocol::{
+    ObjectHandle,
     fd::{
         FdSocketAddress, FdSocketOperation as Op, SocketBuffer, SocketDestination, SocketReceive,
         SocketSend, SocketTarget,
     },
-    fs::FileUser,
     socket::{AddressFamily, CreateSocketRequest, IpProtocol, SocketType},
 };
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -210,6 +210,15 @@ fn run_fake_runner(args: &[OsString]) {
         args.get(1).map(OsString::as_os_str),
         Some(OsStr::new("--broker-control-channel"))
     );
+    assert_eq!(
+        args.get(3..7).map(|domains| [&domains[0], &domains[2]]),
+        Some([
+            &OsString::from("--broker-owner-domain"),
+            &OsString::from("--broker-group-domain")
+        ]),
+        "unexpected runner arguments: {args:?}"
+    );
+    let args = &[&args[..3], &args[7..]].concat();
 
     let control_channel = args.get(2).unwrap();
     #[cfg(target_os = "linux")]
@@ -325,7 +334,7 @@ fn run_fake_runner(args: &[OsString]) {
                 gateway, tcp_port,
             ))),
             restart: false,
-            user: FileUser::ROOT,
+            subject: ObjectHandle::default(),
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

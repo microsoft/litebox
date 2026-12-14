@@ -13,11 +13,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_broker_core::{
-    BrokerCore, BrokerCoreLimits, ObjectRights, PolicyEngine, SocketPolicy, VsockPolicy,
+    BrokerCore, BrokerCoreLimits, DeploymentSetting, ObjectRights, PolicyEngine, SocketPolicy,
+    VsockPolicy,
+    authority::Authority,
     fs::{
-        FileService, Mode, UserInfo,
+        FileService, Mode,
         composer::Composer,
         devices::Devices,
+        identity::{FileServiceSetting, NumericIdentityMap, Ownership},
         in_mem::{InMem, InitialNode},
         overlay::Overlay,
         procfs::ProcFs,
@@ -32,9 +35,31 @@ use litebox_broker_core::{
     timer::TimerProvider,
     vsock_socket::VsockProvider,
 };
+use litebox_broker_protocol::authority::{DomainId, Privileges};
 use litebox_broker_protocol::process::PidNamespaceOptions;
 use litebox_platform_vm_kernel::VmKernel;
 use litebox_platform_vm_kernel::mm::shared_memory::Reaper;
+
+/// The domain of the owners the kernel's guests may act as.
+const OWNER_DOMAIN: DomainId = DomainId(litebox_common_vm_abi::BROKER_OWNER_DOMAIN);
+/// The domain of the groups and memberships the kernel's guests may act as.
+const GROUP_DOMAIN: DomainId = DomainId(litebox_common_vm_abi::BROKER_GROUP_DOMAIN);
+/// Numeric owners in [`OWNER_DOMAIN`] and groups in [`GROUP_DOMAIN`].
+const IDENTITIES: NumericIdentityMap =
+    NumericIdentityMap::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ");
+/// The kernel's file service: numeric ids through [`IDENTITIES`], system objects owned by user and
+/// group 0, and empty archives' roots by user and group 1000.
+const FILE_SERVICE: FileServiceSetting = FileServiceSetting {
+    identities: IDENTITIES,
+    system: Ownership {
+        owner: IDENTITIES.owner(0),
+        group: IDENTITIES.group(0),
+    },
+    empty_archive: Ownership {
+        owner: IDENTITIES.owner(1000),
+        group: IDENTITIES.group(1000),
+    },
+};
 
 /// The HAL's hardware CSPRNG as the broker's randomness.
 struct HardwareRandom(litebox_hal::rng::Hardware);
@@ -72,7 +97,7 @@ fn file_service(
         }
     };
     let mut containers = Vec::new();
-    let mut composer = Composer::<VmKernel>::builder().runtime_devices(devices.clone());
+    let mut composer = Composer::<VmKernel>::builder(FILE_SERVICE).runtime_devices(devices.clone());
     if LIMITS.max_shared_files != 0 {
         // Those of in-memory file systems that guests mount too.
         composer = composer.runtime_shared_memory(Arc::clone(shared_memory), Arc::clone(&limit));
@@ -81,7 +106,7 @@ fn file_service(
         composer = composer.mount_nestable("/", |allocators| {
             let tmp = InitialNode::Directory {
                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                owner: UserInfo::ROOT,
+                owner: FILE_SERVICE.system,
             };
             let upper = in_mem([("/tmp", tmp)], allocators.next());
             let tar = TarRo::new(root.into(), allocators.next());
@@ -162,7 +187,8 @@ pub(crate) fn random() -> u64 {
 /// devices, `root`'s, if any, and the shares' binds (read-only unless `rw`);
 /// sockets, to `socket_policy`'s destinations; with a `vsock` provider, vsock
 /// sockets, to and on any port; and, if `allow_process_duplication`, start
-/// child processes.
+/// child processes. They may act as any owner in [`OWNER_DOMAIN`], with any
+/// group and memberships in [`GROUP_DOMAIN`], and with every privilege.
 ///
 /// # Panics
 ///
@@ -186,6 +212,11 @@ pub(crate) fn core(
     let random: Arc<dyn RandomProvider> = Arc::new(HardwareRandom(litebox_hal::rng::hardware()));
     let shared_memory: Arc<dyn SharedFileMemoryProvider> =
         Arc::new(KernelMemoryProvider(objects, reaper));
+    let deployment = DeploymentSetting {
+        root_authority: Authority::over_domains(OWNER_DOMAIN, GROUP_DOMAIN, Privileges::all())
+            .unwrap_or_else(|error| panic!("root authority: {error:?}")),
+        file_service: FILE_SERVICE,
+    };
     let core = BrokerCore::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::WAIT | ObjectRights::WRITE)
             .with_socket_policy(*socket_policy)
@@ -195,6 +226,7 @@ pub(crate) fn core(
                 VsockPolicy::deny()
             })
             .with_process_duplication_enabled(allow_process_duplication),
+        deployment,
         LIMITS,
         sockets,
         vsock,

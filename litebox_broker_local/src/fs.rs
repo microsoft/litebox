@@ -7,13 +7,13 @@ use alloc::vec::Vec;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChownFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
+    AccessMasks, CheckAccessFileRequest, DirectoryPayloadError, DirectoryRecordBudget,
     DirectoryTransferError, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FilePathResponse, FileSeekWhence, FileStatus, FileUser, HandleFilePathRequest,
-    HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
-    MountOperation, OpenFileRequest, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
-    ReadDirectoryResponse, ReadFileRequest, ReadLinkFileRequest, RenameFileRequest,
-    RmdirFileRequest, SeekFileRequest, SetFileTimes, SetTimesFileRequest, SymlinkFileRequest,
+    FilePathResponse, FileSeekWhence, FileStatus, HandleFilePathRequest, HandleFileStatusRequest,
+    MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, MountOperation, OpenFileRequest,
+    PathAnchor, PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse,
+    ReadFileRequest, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
+    SetFileTimes, SetSecurityFileRequest, SetTimesFileRequest, SymlinkFileRequest,
     UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
@@ -43,7 +43,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
@@ -52,7 +52,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         match self.request_file(FileRequest::Open(OpenFileRequest {
             dir,
             path: path_buffer,
-            user,
+            subject,
             access,
             flags,
             mode,
@@ -254,14 +254,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         follow_symlinks: bool,
     ) -> Result<FileOperationResult<FileStatus>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         match self.request_file(FileRequest::PathStatus(PathFileStatusRequest {
             dir,
             path: path_buffer,
-            user,
+            subject,
             follow_symlinks,
         }))? {
             FileResponse::PathStatus(status) => Ok(Ok(status)),
@@ -300,12 +300,12 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn set_file_times(
         &self,
         handle: ObjectHandle,
-        user: FileUser,
+        subject: ObjectHandle,
         times: &SetFileTimes,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         match self.request_file(FileRequest::SetTimes(SetTimesFileRequest {
             handle,
-            user,
+            subject,
             times: *times,
         }))? {
             FileResponse::SetTimes => Ok(Ok(())),
@@ -320,14 +320,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         buffer: SharedBufferSequence,
         dir: PathAnchor,
         payload: &[u8],
-        user: FileUser,
+        subject: ObjectHandle,
         follow: bool,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(buffer, payload, SHARED_BUFFER_SLOT_SIZE)?;
         match self.request_file(FileRequest::SetPathTimes {
             dir,
             path: buffer,
-            user,
+            subject,
             follow,
         })? {
             FileResponse::SetTimes => Ok(Ok(())),
@@ -336,65 +336,66 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         }
     }
 
-    /// Changes mode bits for an optionally anchored path.
+    /// Changes the owner, group or access of the object at an optionally anchored path; unless
+    /// `follow_symlinks`, a final symbolic link is changed itself. `payload` is the change
+    /// followed by the path (see [`litebox_broker_protocol::fs::SetFileSecurity::encode_path`]).
     ///
     /// # Panics
     ///
     /// Panics if the buffer sequence is inconsistent or the broker returns
     /// a response for another file operation.
-    pub fn chmod_file(
+    pub fn set_file_security(
         &self,
-        path_buffer: SharedBufferSequence,
+        buffer: SharedBufferSequence,
         dir: PathAnchor,
-        path: &str,
-        user: FileUser,
-        mode: FileMode,
+        payload: &[u8],
+        subject: ObjectHandle,
+        follow_symlinks: bool,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
-        self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
-        match self.request_file(FileRequest::Chmod(ChmodFileRequest {
+        self.write_file_buffer(buffer, payload, SHARED_BUFFER_SLOT_SIZE)?;
+        match self.request_file(FileRequest::SetSecurity(SetSecurityFileRequest {
             dir,
-            path: path_buffer,
-            user,
-            mode,
+            path: buffer,
+            subject,
+            follow_symlinks,
         }))? {
-            FileResponse::Chmod => Ok(Ok(())),
+            FileResponse::SetSecurity => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file chmod response: {response:?}"),
+            response => {
+                panic!("broker returned unexpected file set-security response: {response:?}")
+            }
         }
     }
 
-    /// Changes ownership for an optionally anchored path.
+    /// Checks whether `subject` holds `rights` on the object at an optionally anchored path;
+    /// see [`CheckAccessFileRequest`].
     ///
     /// # Panics
     ///
     /// Panics if the buffer sequence is inconsistent or the broker returns
     /// a response for another file operation.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one parameter per chown request field, plus the path's shared buffer"
-    )]
-    pub fn chown_file(
+    pub fn check_file_access(
         &self,
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        acting_user: FileUser,
+        subject: ObjectHandle,
         follow_symlinks: bool,
-        user: Option<u32>,
-        group: Option<u32>,
+        rights: AccessMasks,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
-        match self.request_file(FileRequest::Chown(ChownFileRequest {
+        match self.request_file(FileRequest::CheckAccess(CheckAccessFileRequest {
             dir,
             path: path_buffer,
-            acting_user,
+            subject,
             follow_symlinks,
-            user,
-            group,
+            rights,
         }))? {
-            FileResponse::Chown => Ok(Ok(())),
+            FileResponse::CheckAccess => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
-            response => panic!("broker returned unexpected file chown response: {response:?}"),
+            response => {
+                panic!("broker returned unexpected file check-access response: {response:?}")
+            }
         }
     }
 
@@ -409,13 +410,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         match self.request_file(FileRequest::Unlink(UnlinkFileRequest {
             dir,
             path: path_buffer,
-            user,
+            subject,
         }))? {
             FileResponse::Unlink => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
@@ -436,7 +437,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         old_path: &str,
         new_dir: PathAnchor,
         new_path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         let length = old_path
             .len()
@@ -452,7 +453,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             new_dir,
             paths: paths_buffer,
             old_path_length,
-            user,
+            subject,
         }))? {
             FileResponse::Rename => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
@@ -471,14 +472,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         mode: FileMode,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         match self.request_file(FileRequest::Mkdir(MkdirFileRequest {
             dir,
             path: path_buffer,
-            user,
+            subject,
             mode,
         }))? {
             FileResponse::Mkdir => Ok(Ok(())),
@@ -500,7 +501,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         operation: MountOperation,
         source: &str,
         target: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         let length = source
             .len()
@@ -515,7 +516,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             paths: paths_buffer,
             source_path_length,
             operation,
-            user,
+            subject,
         }))? {
             FileResponse::Mount => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
@@ -534,13 +535,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         path_buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(path_buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         match self.request_file(FileRequest::Rmdir(RmdirFileRequest {
             dir,
             path: path_buffer,
-            user,
+            subject,
         }))? {
             FileResponse::Rmdir => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
@@ -562,7 +563,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         target: &str,
         dir: PathAnchor,
         linkpath: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         let length = linkpath
             .len()
@@ -578,7 +579,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             dir,
             buffer,
             path_length,
-            user,
+            subject,
         }))? {
             FileResponse::Symlink => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
@@ -599,14 +600,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         buffer: SharedBufferSequence,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<String>, Channel::Error> {
         let path_length = self.write_path_query_buffer(buffer, path)?;
         match self.request_file(FileRequest::ReadLink(ReadLinkFileRequest {
             dir,
             buffer,
             path_length,
-            user,
+            subject,
         }))? {
             FileResponse::ReadLink(response) => {
                 Ok(Ok(self.read_path_response_buffer(buffer, response)?))
@@ -651,14 +652,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         pending_child: Option<ProcessId>,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(buffer, path.as_bytes(), SHARED_BUFFER_SLOT_SIZE)?;
         self.change_cwd(FileRequest::Chdir {
             pending_child,
             dir,
             path: buffer,
-            user,
+            subject,
         })
     }
 
@@ -782,6 +783,7 @@ mod tests {
     use super::*;
     use alloc::sync::Arc;
     use core::{cell::RefCell, convert::Infallible};
+    use litebox_broker_protocol::authority::{DomainId, Principal, PrincipalId};
     use litebox_broker_protocol::fs::{
         FileNodeInfo, FileType, OpenFileResponse, ReadFileResponse, SeekFileResponse,
         WriteFileResponse, encode_directory_entries,
@@ -796,16 +798,21 @@ mod tests {
 
     use crate::test_support::test_broker_local;
 
-    const ROOT: FileUser = FileUser { user: 0, group: 0 };
+    const SUBJECT: ObjectHandle = ObjectHandle(9);
 
     #[test]
     fn file_calls_stage_shared_data_and_preserve_file_errors() {
         let handle = ObjectHandle(7);
+        let principal = Principal {
+            domain: DomainId(1),
+            id: PrincipalId(0),
+        };
         let status = FileStatus {
             file_type: FileType::RegularFile,
             mode: FileMode::from_bits(0o600).unwrap(),
             size: 3,
-            owner: ROOT,
+            owner: principal,
+            group: principal,
             node_info: FileNodeInfo {
                 dev: 1,
                 ino: 2,
@@ -849,7 +856,7 @@ mod tests {
                     sequence([0], 5),
                     PathAnchor::None,
                     "/file",
-                    ROOT,
+                    SUBJECT,
                     FileAccessMode::ReadWrite,
                     FileOpenFlags::CREATE,
                     FileMode::from_bits(0o600).unwrap(),
@@ -885,7 +892,7 @@ mod tests {
         );
         assert_eq!(
             local
-                .path_file_status(sequence([3], 5), PathAnchor::None, "/file", ROOT, true)
+                .path_file_status(sequence([3], 5), PathAnchor::None, "/file", SUBJECT, true)
                 .unwrap(),
             Ok(status)
         );
@@ -916,7 +923,7 @@ mod tests {
 
     #[test]
     fn mount_calls_stage_path_and_preserve_errors() {
-        let user = FileUser { user: 2, group: 3 };
+        let subject = SUBJECT;
         let channel = ScriptedChannel::new([
             BrokerResult::File(FileResponse::Mount),
             BrokerResult::File(FileResponse::Failed(FileError::AccessNotAllowed)),
@@ -924,7 +931,7 @@ mod tests {
         let memory = Arc::new(TestSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
         let local = test_broker_local(channel, memory.clone());
         let buffer = sequence([1], 6);
-        let mount = |buffer| local.mount(buffer, MountOperation::InMem, "", "/mount", user);
+        let mount = |buffer| local.mount(buffer, MountOperation::InMem, "", "/mount", subject);
         assert_eq!(mount(buffer).unwrap(), Ok(()));
         let mut staged = [0; 6];
         memory
@@ -936,7 +943,7 @@ mod tests {
             paths: buffer,
             source_path_length: 0,
             operation: MountOperation::InMem,
-            user,
+            subject,
         }));
         assert_eq!(request.shared_buffer(), Some(buffer));
         assert_eq!(
@@ -964,7 +971,7 @@ mod tests {
 
         assert_eq!(
             local
-                .rename_file(paths, old_dir, "old", new_dir, "next", ROOT)
+                .rename_file(paths, old_dir, "old", new_dir, "next", SUBJECT)
                 .unwrap(),
             Ok(())
         );
@@ -976,7 +983,7 @@ mod tests {
                     new_dir,
                     paths,
                     old_path_length: 3,
-                    user: ROOT
+                    subject: SUBJECT
                 }
             ))]
         );
@@ -997,21 +1004,24 @@ mod tests {
             }),
         };
         let handle = ObjectHandle(7);
-        let user = FileUser { user: 2, group: 3 };
+        let subject = SUBJECT;
         let channel = ScriptedChannel::new([
             BrokerResult::File(FileResponse::SetTimes),
             BrokerResult::File(FileResponse::Failed(FileError::ReadOnlyFs)),
         ]);
         let memory = Arc::new(TestSharedMemory::new(SHARED_BUFFER_POOL_SIZE));
         let local = test_broker_local(channel, memory);
-        assert_eq!(local.set_file_times(handle, user, &times).unwrap(), Ok(()));
         assert_eq!(
-            local.set_file_times(handle, user, &times).unwrap(),
+            local.set_file_times(handle, subject, &times).unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            local.set_file_times(handle, subject, &times).unwrap(),
             Err(FileError::ReadOnlyFs)
         );
         let request = BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
             handle,
-            user,
+            subject,
             times,
         }));
         assert_eq!(

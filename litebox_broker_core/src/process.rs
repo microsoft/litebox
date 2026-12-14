@@ -10,6 +10,7 @@ use core::any::Any;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::authority::Authority;
 use crate::fs::FileService;
 use crate::job::Job;
 use crate::object::{self, ObjectEntry, ObjectReference, ObjectRights, StatusFlags};
@@ -300,6 +301,12 @@ pub struct BrokerProcess {
     state: Mutex<BrokerProcessState>,
     /// Broker-entry-authenticated caller credential for this process.
     pub(crate) caller_credential: CallerCredential,
+    /// The credentials this process may act with: its creator's, or the
+    /// deployment's root authority, until it (or its creator while it is
+    /// pending) restricts them, and none once its references are released.
+    ///
+    /// No other lock is taken while this one is held.
+    pub(crate) authority: Mutex<Arc<Authority>>,
     /// Handles of the live object references owned by this process.
     references: Mutex<ProcessReferences>,
     // XXX: Share this table for CLONE_FILES across processes.
@@ -718,6 +725,10 @@ impl BrokerProcess {
             creator.resource_limits.lock().limits
         });
         let socket_account = Arc::new(SocketAccount::new(&core, key));
+        let authority = creator.map_or_else(
+            || Arc::clone(&core.root_authority),
+            |creator| creator.authority(),
+        );
         Self {
             core,
             segments: Mutex::new(
@@ -759,6 +770,7 @@ impl BrokerProcess {
                 shutdown: None,
             }),
             caller_credential,
+            authority: Mutex::new(authority),
             references: Mutex::new(ProcessReferences {
                 handles: Vec::new(),
                 pending_handles: 0,
@@ -1211,8 +1223,8 @@ impl BrokerProcess {
     /// if this process's children already go to another namespace. Its parent
     /// is this process, or with `request.sibling` this process's parent, and this
     /// returns `PolicyDenied` if it has none. Its job, file service,
-    /// credential, group, session, limits and host names are this process's
-    /// either way.
+    /// credential, authority, group, session, limits and host names are this
+    /// process's either way.
     /// The returned IDs are in this process's namespace, plus the child's
     /// process ID in its own namespace.
     pub fn allocate_child_process(&self, request: AllocateChildRequest) -> Result<ProcessIdentity> {
@@ -3504,9 +3516,9 @@ impl BrokerProcess {
         self.job.lifecycle_changed();
     }
 
-    /// Releases every object reference owned by this process, and the
-    /// provider socket state charged to it once no socket charged to it
-    /// remains, returning whether an accounting fault was observed.
+    /// Releases every object reference owned by this process, its authority,
+    /// and the provider socket state charged to it once no socket charged to
+    /// it remains, returning whether an accounting fault was observed.
     ///
     /// Calling this method more than once is harmless.
     fn release_references(&self) -> bool {
@@ -3580,6 +3592,11 @@ impl BrokerProcess {
         // never used it) or joined another process's: either stays charged to its creator.
         let children_namespace = self.children_namespace.lock().take();
         drop(children_namespace);
+        // Nor its authority, which may be large and private: children inherit
+        // only from a live creator.
+        let empty = Arc::new(Authority::empty());
+        let authority = core::mem::replace(&mut *self.authority.lock(), empty);
+        drop(authority);
         invariant_fault
     }
 
@@ -3762,16 +3779,19 @@ mod tests {
     use crate::readiness::ReadinessSink;
     use crate::stdio::StdioOutputStream;
     use crate::test_platform::TestPlatform;
-    use crate::test_support::{TestBroker, TestBrokerBuilder, TestStdioProvider};
+    use crate::test_support::{
+        TestBroker, TestBrokerBuilder, TestStdioProvider, deployment_setting, privileged_subject,
+    };
     use crate::{
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
+    use litebox_broker_protocol::authority::Privileges;
     use litebox_broker_protocol::fd::{
         FdInfo, FdIoMode, FdIoTarget, FdKind, FdResponse, PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
-        FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
+        FileType, SetStatusFlagsRequest, decode_directory_entries,
     };
     use litebox_broker_protocol::process::{
         ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName, HostNameKind,
@@ -3790,7 +3810,6 @@ mod tests {
     const TEST_MAX_PIPE_CAPACITY: usize = 8;
     const TEST_MAX_REFERENCES_PER_PROCESS: usize = 2;
     const TEST_MAX_PIPE_CAPACITY_PER_PROCESS: usize = 4;
-    const ROOT: FileUser = FileUser { user: 0, group: 0 };
     const EXITED: ProcessExitStatus = ProcessExitStatus::Exited { code: 23 };
     const SIGNALED: ProcessExitStatus = ProcessExitStatus::Signaled { signal: 11 };
 
@@ -3921,6 +3940,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -3995,6 +4015,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -4077,13 +4098,14 @@ mod tests {
     fn private_mount_view_is_released_before_child_is_reaped() {
         use crate::fs::{self, composer::Composer, in_mem::InMem, resolver::Resolver};
 
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
         .build()
@@ -4107,29 +4129,37 @@ mod tests {
             .unwrap();
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
-        fs::mkdir(&parent, None, "/container", ROOT, FileMode::RWXU)
+        let parent_root = privileged_subject(&parent);
+        let child_root = privileged_subject(&child);
+        fs::mkdir(&parent, None, "/container", parent_root, FileMode::RWXU)
             .unwrap()
             .unwrap();
-        fs::mkdir(&parent, None, "/container/data", ROOT, FileMode::RWXU)
-            .unwrap()
-            .unwrap();
-        fs::mount_in_mem(&child, "/container/data", ROOT)
+        fs::mkdir(
+            &parent,
+            None,
+            "/container/data",
+            parent_root,
+            FileMode::RWXU,
+        )
+        .unwrap()
+        .unwrap();
+        fs::mount_in_mem(&child, "/container/data", child_root)
             .unwrap()
             .unwrap();
         assert_eq!(
-            fs::rename(&parent, None, "/container", None, "/moved", ROOT),
+            fs::rename(&parent, None, "/container", None, "/moved", parent_root),
             Ok(Err(FileError::Busy))
         );
         assert_eq!(
-            fs::rmdir(&parent, None, "/container/data", ROOT),
+            fs::rmdir(&parent, None, "/container/data", parent_root),
             Ok(Err(FileError::Busy))
         );
         child.complete_exit(EXITED, CpuTime::default()).unwrap();
         assert!(broker.pid_namespace.is_registered(child.id()));
-        fs::rename(&parent, None, "/container", None, "/moved", ROOT)
+        fs::rename(&parent, None, "/container", None, "/moved", parent_root)
             .unwrap()
             .unwrap();
-        fs::rmdir(&parent, None, "/moved/data", ROOT)
+        fs::rmdir(&parent, None, "/moved/data", parent_root)
             .unwrap()
             .unwrap();
     }
@@ -4138,13 +4168,14 @@ mod tests {
     fn process_copies_its_own_mount_view() {
         use crate::fs::{self, composer::Composer, in_mem::InMem, resolver::Resolver};
 
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
         .build()
@@ -4159,12 +4190,16 @@ mod tests {
             .process_id;
         let child = parent.take_child_process(child_id).unwrap();
         child.complete_start().unwrap();
+        let parent_root = privileged_subject(&parent);
+        let child_root = privileged_subject(&child);
         for dir in ["/shared", "/private"] {
-            fs::mkdir(&parent, None, dir, ROOT, FileMode::RWXU)
+            fs::mkdir(&parent, None, dir, parent_root, FileMode::RWXU)
                 .unwrap()
                 .unwrap();
         }
-        fs::mount_in_mem(&parent, "/shared", ROOT).unwrap().unwrap();
+        fs::mount_in_mem(&parent, "/shared", parent_root)
+            .unwrap()
+            .unwrap();
         child
             .create_namespaces(CreateNamespacesRequest {
                 process_id: child.id(),
@@ -4178,21 +4213,23 @@ mod tests {
             &child.children_namespace(),
             child.pid_namespace()
         ));
-        fs::mount_in_mem(&child, "/private", ROOT).unwrap().unwrap();
-        fs::mkdir(&child, None, "/private/child", ROOT, FileMode::RWXU)
+        fs::mount_in_mem(&child, "/private", child_root)
             .unwrap()
             .unwrap();
-        fs::mkdir(&parent, None, "/shared/parent", ROOT, FileMode::RWXU)
+        fs::mkdir(&child, None, "/private/child", child_root, FileMode::RWXU)
+            .unwrap()
+            .unwrap();
+        fs::mkdir(&parent, None, "/shared/parent", parent_root, FileMode::RWXU)
             .unwrap()
             .unwrap();
         // The copy keeps the earlier mount shared, and the later one only in the child's view.
         assert!(
-            fs::path_status(&child, None, "/shared/parent", ROOT, true)
+            fs::path_status(&child, None, "/shared/parent", child_root, true)
                 .unwrap()
                 .is_ok()
         );
         assert_eq!(
-            fs::path_status(&parent, None, "/private/child", ROOT, true)
+            fs::path_status(&parent, None, "/private/child", parent_root, true)
                 .unwrap()
                 .err(),
             Some(FileError::NoSuchFileOrDirectory)
@@ -4201,9 +4238,10 @@ mod tests {
 
     #[test]
     fn exited_child_remains_until_its_exit_is_collected() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_limits(BrokerCoreLimits::DEFAULT.with_process_limit(2))
         .build()
         .unwrap();
@@ -4284,9 +4322,10 @@ mod tests {
 
     #[test]
     fn collection_selects_the_oldest_exited_matching_child() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4353,9 +4392,10 @@ mod tests {
 
     #[test]
     fn orphans_move_to_the_nearest_adopting_ancestor() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4423,9 +4463,10 @@ mod tests {
 
     #[test]
     fn orphans_skip_exiting_adopters() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4466,9 +4507,10 @@ mod tests {
 
     #[test]
     fn orphans_without_an_adopter_are_discarded_when_they_exit() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4512,9 +4554,10 @@ mod tests {
 
     #[test]
     fn parent_exit_signal_follows_the_move() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         // The root doesn't adopt orphans, so the parent's children are left
@@ -4564,6 +4607,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -4600,6 +4644,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -4637,6 +4682,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -4676,9 +4722,10 @@ mod tests {
 
     #[test]
     fn exit_in_progress_is_neither_observable_nor_repeated() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4714,9 +4761,10 @@ mod tests {
 
     #[test]
     fn reported_exit_status_replaces_runner_status() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4746,9 +4794,10 @@ mod tests {
             user: core::time::Duration::from_millis(user),
             system: core::time::Duration::from_millis(system),
         };
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4801,9 +4850,10 @@ mod tests {
             user: core::time::Duration::from_millis(3),
             system: core::time::Duration::from_millis(4),
         };
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4831,9 +4881,10 @@ mod tests {
 
     #[test]
     fn children_apply_exit_retention_setting_when_they_terminate() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4897,9 +4948,10 @@ mod tests {
 
     #[test]
     fn startup_failure_is_not_published_as_process_exit() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -4945,9 +4997,10 @@ mod tests {
 
     #[test]
     fn child_process_allocation_is_policy_gated() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let parent = broker
@@ -4965,6 +5018,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(
             BrokerCoreLimits::DEFAULT
@@ -5019,6 +5073,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -5106,6 +5161,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(BrokerCoreLimits {
             max_pid_namespaces_per_process: 0,
@@ -5173,6 +5229,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_host_names(root_names.clone())
         .build()
@@ -5242,6 +5299,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -5283,9 +5341,10 @@ mod tests {
 
     #[test]
     fn resource_limit_enforcement_follows_limits_until_retirement() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let process = broker
@@ -5352,6 +5411,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(BrokerCoreLimits::DEFAULT.with_pending_child_limit(1))
         .build()
@@ -5413,13 +5473,14 @@ mod tests {
     #[test]
     fn owner_death_fails_and_retires_pending_child_processes() {
         use crate::fs::{composer::Composer, in_mem::InMem, resolver::Resolver};
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
         .build()
@@ -5481,6 +5542,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_process_lifecycle_sink(lifecycle.clone())
         .build()
@@ -5542,6 +5604,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -5633,6 +5696,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(BrokerCoreLimits::DEFAULT.with_child_image_size_limits(8, 8))
         .build()
@@ -5717,6 +5781,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(BrokerCoreLimits::DEFAULT.with_child_image_size_limits(8, 12))
         .build()
@@ -5781,6 +5846,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -5806,6 +5872,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap();
@@ -5881,9 +5948,10 @@ mod tests {
 
     #[test]
     fn process_and_thread_ids_share_one_numeric_namespace() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let first = broker
@@ -5902,9 +5970,10 @@ mod tests {
 
     #[test]
     fn parent_teardown_fails_a_starting_child() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let parent = broker
@@ -5927,9 +5996,10 @@ mod tests {
 
     #[test]
     fn owner_death_rejects_new_children() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let parent = broker
@@ -5947,9 +6017,10 @@ mod tests {
 
     #[test]
     fn owner_death_locks_only_direct_children() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -5988,9 +6059,10 @@ mod tests {
     #[test]
     fn retirement_waits_for_the_final_process_owner() {
         let sink = Arc::new(TestProcessLifecycleSink::default());
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_limits(BrokerCoreLimits::DEFAULT.with_process_limit(1))
         .with_process_lifecycle_sink(sink.clone())
         .build()
@@ -6027,9 +6099,10 @@ mod tests {
 
     #[test]
     fn failed_reference_inheritance_rolls_back_target_references() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let source = broker
@@ -6052,9 +6125,10 @@ mod tests {
 
     #[test]
     fn released_thread_id_is_reused_after_rotation() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         *broker.pid_namespace.id_allocator.lock() = crate::id::IdAllocator::new(3).unwrap();
@@ -6070,9 +6144,10 @@ mod tests {
 
     #[test]
     fn process_cannot_release_another_process_thread_id() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let first = broker
@@ -6089,9 +6164,10 @@ mod tests {
 
     #[test]
     fn thread_info_names_the_owning_process() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = broker
@@ -6140,9 +6216,10 @@ mod tests {
 
     #[test]
     fn thread_quotas_are_global_and_per_process() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_limits(BrokerCoreLimits::DEFAULT.with_thread_quotas(4, 2))
         .build()
         .unwrap();
@@ -6172,9 +6249,10 @@ mod tests {
 
     #[test]
     fn process_limit_is_released_after_normal_teardown() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_limits(BrokerCoreLimits::DEFAULT.with_process_limit(1))
         .build()
         .unwrap();
@@ -6197,9 +6275,10 @@ mod tests {
 
     #[test]
     fn finish_removes_process_and_releases_owned_ids() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         *broker.pid_namespace.id_allocator.lock() = crate::id::IdAllocator::new(3).unwrap();
@@ -6232,9 +6311,10 @@ mod tests {
 
     #[test]
     fn fallback_drop_retains_process_and_thread_ids_and_quota() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_limits(BrokerCoreLimits::DEFAULT.with_thread_quotas(3, 2))
         .build()
         .unwrap();
@@ -6268,6 +6348,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(BrokerCoreLimits::DEFAULT.with_thread_quotas(3, 3))
         .build()
@@ -6317,9 +6398,10 @@ mod tests {
 
     #[test]
     fn parent_death_ends_starting_child_threads() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let parent = broker
@@ -6347,9 +6429,10 @@ mod tests {
 
     #[test]
     fn exit_before_retirement_leaves_thread_id_release_to_cleanup() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         *broker.pid_namespace.id_allocator.lock() = crate::id::IdAllocator::new(3).unwrap();
@@ -6373,9 +6456,10 @@ mod tests {
 
     #[test]
     fn drop_sweeps_unindexed_references_and_leaves_id_occupied() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let process = broker
@@ -6524,11 +6608,12 @@ mod tests {
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
         let readiness: Arc<dyn ReadinessSink> = readiness_sink();
+        let root = privileged_subject(&source);
         let file = crate::fs::open(
             &source,
             None,
             "/mapped",
-            ROOT,
+            root,
             FileAccessMode::ReadWrite,
             FileOpenFlags::CREATE,
             FileMode::from_bits(0o600).unwrap(),
@@ -6575,9 +6660,10 @@ mod tests {
             process.close_fd(fd).unwrap();
         }
         assert_eq!(
-            crate::fs::unlink(&source, None, "/mapped", ROOT),
+            crate::fs::unlink(&source, None, "/mapped", root),
             Ok(Ok(()))
         );
+        assert_eq!(source.close_object_reference(root), Ok(()));
     }
 
     fn check_file_reference_lifecycle(broker: &TestBroker, stdio_provider: &TestStdioProvider) {
@@ -6590,11 +6676,12 @@ mod tests {
         let mode = FileMode::from_bits(0o600).unwrap();
         let sink = readiness_sink();
         let readiness: Arc<dyn ReadinessSink> = sink.clone();
+        let root = privileged_subject(&source);
         let file = crate::fs::open(
             &source,
             None,
             "/file",
-            ROOT,
+            root,
             FileAccessMode::ReadWrite,
             FileOpenFlags::CREATE,
             mode,
@@ -6608,6 +6695,26 @@ mod tests {
             crate::fs::seek(&source, file, 0, FileSeekWhence::RelativeToBeginning),
             Ok(Ok(0))
         );
+
+        // The subject and the file fill the process's quota.
+        assert_eq!(
+            crate::fs::open(
+                &source,
+                None,
+                "/uncommitted",
+                root,
+                FileAccessMode::ReadWrite,
+                FileOpenFlags::CREATE,
+                mode,
+                &readiness,
+            ),
+            Err(BrokerError::ResourceExhausted)
+        );
+        assert_eq!(
+            crate::fs::path_status(&source, None, "/uncommitted", root, true),
+            Ok(Err(FileError::NoSuchFileOrDirectory))
+        );
+        assert_eq!(source.close_object_reference(root), Ok(()));
 
         let event = crate::event::create(&source, 0, FileOpenFlags::NONE).unwrap();
         let mut byte = [0];
@@ -6623,24 +6730,7 @@ mod tests {
             source.check_readiness(file),
             Err(BrokerError::InvalidRights)
         );
-        assert_eq!(
-            crate::fs::open(
-                &source,
-                None,
-                "/uncommitted",
-                ROOT,
-                FileAccessMode::ReadWrite,
-                FileOpenFlags::CREATE,
-                mode,
-                &readiness,
-            ),
-            Err(BrokerError::ResourceExhausted)
-        );
         assert_eq!(source.close_object_reference(event), Ok(()));
-        assert_eq!(
-            crate::fs::path_status(&source, None, "/uncommitted", ROOT, true),
-            Ok(Err(FileError::NoSuchFileOrDirectory))
-        );
 
         let mut first = [0; 2];
         assert_eq!(crate::fs::read(&source, file, &mut first, None), Ok(Ok(2)));
@@ -6685,13 +6775,14 @@ mod tests {
         );
         assert_eq!(&byte, b"a");
         assert_eq!(target.close_object_reference(duplicate), Ok(()));
-        assert_eq!(crate::fs::unlink(&source, None, "/file", ROOT), Ok(Ok(())));
+        let root = privileged_subject(&source);
+        assert_eq!(crate::fs::unlink(&source, None, "/file", root), Ok(Ok(())));
 
         let directory = crate::fs::open(
             &source,
             None,
             "/",
-            ROOT,
+            root,
             FileAccessMode::ReadOnly,
             FileOpenFlags::DIRECTORY,
             FileMode::default(),
@@ -6712,7 +6803,7 @@ mod tests {
             &source,
             None,
             "/",
-            ROOT,
+            root,
             FileAccessMode::WriteOnly,
             FileOpenFlags::DIRECTORY,
             FileMode::default(),
@@ -6730,7 +6821,7 @@ mod tests {
             &source,
             None,
             "/dev/urandom",
-            ROOT,
+            root,
             FileAccessMode::ReadOnly,
             FileOpenFlags::NONE,
             FileMode::default(),
@@ -6751,7 +6842,7 @@ mod tests {
             .open(
                 None,
                 "/dev/urandom",
-                ROOT.into(),
+                (&crate::test_support::subject(0, 0, Privileges::all())).into(),
                 FileAccessMode::WriteOnly,
                 FileOpenFlags::NONE,
                 FileMode::default(),
@@ -6768,7 +6859,7 @@ mod tests {
             .open(
                 None,
                 "/dev/null",
-                ROOT.into(),
+                (&crate::test_support::subject(0, 0, Privileges::all())).into(),
                 FileAccessMode::ReadOnly,
                 FileOpenFlags::NONE,
                 FileMode::default(),
@@ -6785,7 +6876,7 @@ mod tests {
             &source,
             None,
             "/dev/stdout",
-            ROOT,
+            root,
             FileAccessMode::WriteOnly,
             FileOpenFlags::NONE,
             FileMode::default(),
@@ -6818,7 +6909,7 @@ mod tests {
             &source,
             None,
             "/dev/stdin",
-            ROOT,
+            root,
             FileAccessMode::ReadOnly,
             FileOpenFlags::NONE,
             FileMode::default(),
@@ -6858,6 +6949,7 @@ mod tests {
         assert_eq!(crate::fs::read(&source, stdin, &mut byte, None), Ok(Ok(0)));
         assert_eq!(source.close_object_reference(stdin), Ok(()));
         assert_eq!(target.close_object_reference(duplicated_stdin), Ok(()));
+        assert_eq!(source.close_object_reference(root), Ok(()));
         assert!(sink.retired.lock().unwrap().contains(&stdin));
         assert!(
             target_sink
@@ -6872,27 +6964,30 @@ mod tests {
     fn object_reference_lifecycle_uses_public_core_constructor_once() {
         let socket_provider = Arc::new(crate::socket::tests::TestSocketProvider::default());
         let stdio_provider = Arc::new(TestStdioProvider::default().with_open_input());
-        let fs = crate::fs::composer::Composer::<TestPlatform>::builder()
-            .mount("/", |allocator| {
-                crate::fs::in_mem::InMem::<TestPlatform>::new(allocator).with_shared_memory(
-                    Arc::new(crate::fs::shared_storage::test_memory::VecMemoryProvider::new(false)),
-                    Arc::new(crate::fs::shared_storage::SharedFileLimit::new(
-                        crate::fs::shared_storage::DEFAULT_MAX_SHARED_FILES,
-                    )),
-                )
-            })
-            .mount("/dev", |allocator| {
-                crate::fs::devices::Devices::new(
-                    allocator,
-                    stdio_provider.clone(),
-                    Arc::new(crate::random::TestRandomProvider),
-                )
-            })
-            .build()
-            .unwrap();
+        let fs = crate::fs::composer::Composer::<TestPlatform>::builder(
+            crate::test_support::FILE_SERVICE,
+        )
+        .mount("/", |allocator| {
+            crate::fs::in_mem::InMem::<TestPlatform>::new(allocator).with_shared_memory(
+                Arc::new(crate::fs::shared_storage::test_memory::VecMemoryProvider::new(false)),
+                Arc::new(crate::fs::shared_storage::SharedFileLimit::new(
+                    crate::fs::shared_storage::DEFAULT_MAX_SHARED_FILES,
+                )),
+            )
+        })
+        .mount("/dev", |allocator| {
+            crate::fs::devices::Devices::new(
+                allocator,
+                stdio_provider.clone(),
+                Arc::new(crate::random::TestRandomProvider),
+            )
+        })
+        .build()
+        .unwrap();
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_socket_policy(SocketPolicy::guest_network()),
+            deployment_setting(),
         )
         .with_limits(
             BrokerCoreLimits::new_with_all_limits(
@@ -7324,6 +7419,7 @@ mod tests {
         TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap()
@@ -7657,9 +7753,10 @@ mod tests {
 
     #[test]
     fn opening_a_process_handle_requires_the_wait_right() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::WRITE,
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::WRITE),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let root = started_root(&broker);

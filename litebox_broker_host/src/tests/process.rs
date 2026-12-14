@@ -2,10 +2,15 @@
 // Licensed under the MIT license.
 
 use alloc::{boxed::Box, vec, vec::Vec};
-use litebox_broker_core::test_support::TestBrokerBuilder;
+use litebox_broker_core::test_support::{GROUP_DOMAIN, OWNER_DOMAIN};
+use litebox_broker_core::test_support::{TestBrokerBuilder, deployment_setting};
 use litebox_broker_core::{
     BrokerError, BrokerProcess, CallerCredential, ChildImage, ObjectRights, PolicyEngine,
     ProcessImage, ProcessKey,
+};
+use litebox_broker_protocol::authority::{
+    Principal, PrincipalId, Privileges, RestrictAuthorityRequest, Subject, encode_subject,
+    encode_terms,
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::message::{
@@ -107,6 +112,99 @@ fn association_shared_buffer_sequences_stage_host_names() {
 }
 
 #[test]
+fn association_shared_buffer_sequences_stage_credentials() {
+    let (broker, _) = test_broker();
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let shared_buffers = test_shared_buffers();
+    let request = |request| {
+        handle_request(
+            &process,
+            BrokerOperation::Process(request),
+            &shared_buffers,
+            &test_readiness_sink(),
+        )
+    };
+    let get = |length| {
+        request(ProcessRequest::GetAuthority(single_slot_sequence(
+            3, length,
+        )))
+    };
+    let restrict = |length| {
+        request(ProcessRequest::RestrictAuthority(
+            RestrictAuthorityRequest {
+                process_id: process.id(),
+                terms: single_slot_sequence(3, length),
+            },
+        ))
+    };
+    let create_subject = |length| {
+        request(ProcessRequest::CreateSubject(single_slot_sequence(
+            4, length,
+        )))
+    };
+    let length_of = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap();
+
+    let authority = encode_terms(process.authority().terms()).unwrap();
+    let length = length_of(&authority);
+    let reported = Ok(BrokerResult::Process(ProcessResponse::GetAuthority(length)));
+    assert_eq!(get(length - 1), reported);
+    let mut output = vec![0; authority.len()];
+    shared_buffers
+        .read(SharedBufferSlotIndex(3), &mut output)
+        .unwrap();
+    assert!(output.iter().all(|&byte| byte == 0));
+    assert_eq!(get(length), reported);
+    shared_buffers
+        .read(SharedBufferSlotIndex(3), &mut output)
+        .unwrap();
+    assert_eq!(output, authority);
+
+    let principal = |domain, id| Principal {
+        domain,
+        id: PrincipalId(id),
+    };
+    let subject = encode_subject(&Subject {
+        owner: principal(OWNER_DOMAIN, 7),
+        group: principal(GROUP_DOMAIN, 8),
+        identities: Vec::new(),
+        privileges: Privileges::empty(),
+    })
+    .unwrap();
+    shared_buffers
+        .write(SharedBufferSlotIndex(4), &subject)
+        .unwrap();
+    let response = create_subject(length_of(&subject));
+    let Ok(BrokerResult::Process(ProcessResponse::CreateSubject(handle))) = response else {
+        panic!("unexpected subject registration response: {response:?}");
+    };
+
+    let malformed = Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
+    let none = encode_terms(&[]).unwrap();
+    shared_buffers
+        .write(SharedBufferSlotIndex(3), &[none.as_slice(), &[0]].concat())
+        .unwrap();
+    assert_eq!(restrict(length_of(&none) + 1), malformed);
+    assert_eq!(
+        restrict(length_of(&none)),
+        Ok(BrokerResult::Process(ProcessResponse::RestrictAuthority))
+    );
+    assert_eq!(
+        get(length),
+        Ok(BrokerResult::Process(ProcessResponse::GetAuthority(
+            length_of(&none)
+        )))
+    );
+    assert_eq!(process.subject(handle), Err(BrokerError::StaleSubject));
+    assert_eq!(
+        create_subject(length_of(&subject)),
+        Err(RequestFailure::Respond(ErrorCode::PolicyDenied))
+    );
+    assert_eq!(create_subject(length_of(&subject) - 1), malformed);
+}
+
+#[test]
 fn active_request_allocates_and_releases_thread_id() {
     let (broker, _) = test_broker();
     let process = broker
@@ -189,6 +287,7 @@ fn existing_runner_launch_receives_the_connection_created_for_its_child() {
     let broker = TestBrokerBuilder::new(
         PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
             .with_process_duplication_enabled(true),
+        deployment_setting(),
     )
     .build()
     .unwrap();

@@ -29,14 +29,19 @@ use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
     BrokerError, BrokerProcess, CallerCredential, ChildImage, ProcessImage, ProcessKey,
 };
+use litebox_broker_protocol::authority::{
+    CredentialCodecError, MAX_ENCODED_SUBJECT_SIZE, MAX_ENCODED_TERMS_SIZE,
+    RestrictAuthorityRequest, decode_subject, decode_terms, encode_terms,
+};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
+    CheckAccessFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
     HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
     MountOperation, OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
     ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
-    SeekFileRequest, SeekFileResponse, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    SeekFileRequest, SeekFileResponse, SetFileSecurity, SetSecurityFileRequest,
+    SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
+    WriteFileResponse,
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
@@ -622,8 +627,53 @@ fn handle_process_request<Memory: SharedMemory>(
         ProcessRequest::SetParentExitSignal(request) => process
             .set_parent_exit_signal(request.process_id, request.signal)
             .map(|()| ProcessResponse::SetParentExitSignal),
+        ProcessRequest::GetAuthority(buffer) => {
+            return get_authority(process, buffer, shared_buffers)
+                .map(ProcessResponse::GetAuthority);
+        }
+        ProcessRequest::RestrictAuthority(RestrictAuthorityRequest { process_id, terms }) => {
+            let terms = read_shared_buffer(shared_buffers, terms, MAX_ENCODED_TERMS_SIZE)?;
+            let terms = decode_terms(&terms).map_err(credential_codec_failure)?;
+            process
+                .restrict_authority(process_id, terms)
+                .map(|()| ProcessResponse::RestrictAuthority)
+        }
+        ProcessRequest::CreateSubject(buffer) => {
+            let subject = read_shared_buffer(shared_buffers, buffer, MAX_ENCODED_SUBJECT_SIZE)?;
+            let subject = decode_subject(&subject).map_err(credential_codec_failure)?;
+            process
+                .create_subject(subject)
+                .map(ProcessResponse::CreateSubject)
+        }
     };
     response.map_err(RequestFailure::from)
+}
+
+/// Writes the caller's authority, encoded, into `buffer` if it fits, and
+/// returns its encoded length.
+fn get_authority<Memory: SharedMemory>(
+    process: &BrokerProcess,
+    buffer: SharedBufferSequence,
+    shared_buffers: &SharedBufferPool<Memory>,
+) -> RequestResult<u32> {
+    validate_shared_buffer(buffer, MAX_ENCODED_TERMS_SIZE)?;
+    let terms = encode_terms(process.authority().terms()).map_err(credential_codec_failure)?;
+    if terms.len() <= buffer.length() as usize {
+        write_shared_buffer(shared_buffers, buffer, &terms, MAX_ENCODED_TERMS_SIZE)?;
+    }
+    Ok(u32::try_from(terms.len()).expect("the encoding is at most MAX_ENCODED_TERMS_SIZE"))
+}
+
+/// Encoded credentials a caller sent that do not decode are malformed, while
+/// lack of memory fails only the request. The broker's own authority always
+/// encodes but for lack of memory.
+fn credential_codec_failure(error: CredentialCodecError) -> RequestFailure {
+    match error {
+        CredentialCodecError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
+        CredentialCodecError::TooLarge | CredentialCodecError::Malformed => {
+            RequestFailure::Abort(ErrorCode::MalformedRequest)
+        }
+    }
 }
 
 /// Writes the host names the request selects into its shared buffer, the
@@ -705,7 +755,7 @@ fn handle_file_request<Memory: SharedMemory>(
         FileRequest::Open(OpenFileRequest {
             dir,
             path,
-            user,
+            subject,
             access,
             flags,
             mode,
@@ -715,7 +765,7 @@ fn handle_file_request<Memory: SharedMemory>(
                 process,
                 dir,
                 &path,
-                user,
+                subject,
                 access,
                 flags,
                 mode,
@@ -784,7 +834,7 @@ fn handle_file_request<Memory: SharedMemory>(
         FileRequest::PathStatus(PathFileStatusRequest {
             dir,
             path,
-            user,
+            subject,
             follow_symlinks,
         }) => {
             let path = read_file_path(shared_buffers, path)?;
@@ -793,7 +843,7 @@ fn handle_file_request<Memory: SharedMemory>(
                     process,
                     dir,
                     &path,
-                    user,
+                    subject,
                     follow_symlinks,
                 )
                 .map_err(RequestFailure::from)?
@@ -813,10 +863,10 @@ fn handle_file_request<Memory: SharedMemory>(
         }
         FileRequest::SetTimes(SetTimesFileRequest {
             handle,
-            user,
+            subject,
             times,
         }) => {
-            match litebox_broker_core::fs::set_times(process, handle, user, &times)
+            match litebox_broker_core::fs::set_times(process, handle, subject, &times)
                 .map_err(RequestFailure::from)?
             {
                 Ok(()) => Ok(FileResponse::SetTimes),
@@ -826,26 +876,26 @@ fn handle_file_request<Memory: SharedMemory>(
         FileRequest::SetPathTimes {
             dir,
             path,
-            user,
+            subject,
             follow,
         } => {
             let payload = read_shared_buffer(shared_buffers, path, SHARED_BUFFER_SLOT_SIZE)?;
             let (times, path) = litebox_broker_protocol::fs::SetFileTimes::decode_path(&payload)
                 .map_err(|_| RequestFailure::Abort(ErrorCode::MalformedRequest))?;
-            Ok(
-                litebox_broker_core::fs::set_path_times(process, dir, path, user, &times, follow)?
-                    .map_or_else(FileResponse::Failed, |()| FileResponse::SetTimes),
-            )
+            Ok(litebox_broker_core::fs::set_path_times(
+                process, dir, path, subject, &times, follow,
+            )?
+            .map_or_else(FileResponse::Failed, |()| FileResponse::SetTimes))
         }
         FileRequest::Chdir {
             pending_child,
             dir,
             path,
-            user,
+            subject,
         } => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::chdir(process, pending_child, dir, &path, user)? {
+                match litebox_broker_core::fs::chdir(process, pending_child, dir, &path, subject)? {
                     Ok(()) => FileResponse::Chdir,
                     Err(error) => FileResponse::Failed(error),
                 },
@@ -881,52 +931,59 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::Chmod(ChmodFileRequest {
+        FileRequest::SetSecurity(SetSecurityFileRequest {
             dir,
             path,
-            user,
-            mode,
-        }) => {
-            let path = read_file_path(shared_buffers, path)?;
-            Ok(
-                match litebox_broker_core::fs::chmod(process, dir, &path, user, mode)
-                    .map_err(RequestFailure::from)?
-                {
-                    Ok(()) => FileResponse::Chmod,
-                    Err(error) => FileResponse::Failed(error),
-                },
-            )
-        }
-        FileRequest::Chown(ChownFileRequest {
-            dir,
-            path,
-            acting_user,
+            subject,
             follow_symlinks,
-            user,
-            group,
         }) => {
-            let path = read_file_path(shared_buffers, path)?;
+            let payload = read_shared_buffer(shared_buffers, path, SHARED_BUFFER_SLOT_SIZE)?;
+            let (change, path) = SetFileSecurity::decode_path(&payload)
+                .map_err(|_| RequestFailure::Abort(ErrorCode::MalformedRequest))?;
             Ok(
-                match litebox_broker_core::fs::chown(
+                match litebox_broker_core::fs::set_security(
                     process,
                     dir,
-                    &path,
-                    acting_user,
+                    path,
+                    subject,
                     follow_symlinks,
-                    user,
-                    group,
+                    change,
                 )
                 .map_err(RequestFailure::from)?
                 {
-                    Ok(()) => FileResponse::Chown,
+                    Ok(()) => FileResponse::SetSecurity,
                     Err(error) => FileResponse::Failed(error),
                 },
             )
         }
-        FileRequest::Unlink(UnlinkFileRequest { dir, path, user }) => {
+        FileRequest::CheckAccess(CheckAccessFileRequest {
+            dir,
+            path,
+            subject,
+            follow_symlinks,
+            rights,
+        }) => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::unlink(process, dir, &path, user)
+                match litebox_broker_core::fs::check_access(
+                    process,
+                    dir,
+                    &path,
+                    subject,
+                    follow_symlinks,
+                    rights,
+                )
+                .map_err(RequestFailure::from)?
+                {
+                    Ok(()) => FileResponse::CheckAccess,
+                    Err(error) => FileResponse::Failed(error),
+                },
+            )
+        }
+        FileRequest::Unlink(UnlinkFileRequest { dir, path, subject }) => {
+            let path = read_file_path(shared_buffers, path)?;
+            Ok(
+                match litebox_broker_core::fs::unlink(process, dir, &path, subject)
                     .map_err(RequestFailure::from)?
                 {
                     Ok(()) => FileResponse::Unlink,
@@ -937,12 +994,12 @@ fn handle_file_request<Memory: SharedMemory>(
         FileRequest::Mkdir(MkdirFileRequest {
             dir,
             path,
-            user,
+            subject,
             mode,
         }) => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::mkdir(process, dir, &path, user, mode)
+                match litebox_broker_core::fs::mkdir(process, dir, &path, subject, mode)
                     .map_err(RequestFailure::from)?
                 {
                     Ok(()) => FileResponse::Mkdir,
@@ -954,22 +1011,22 @@ fn handle_file_request<Memory: SharedMemory>(
             paths,
             source_path_length,
             operation,
-            user,
+            subject,
         }) => {
             let data = read_shared_buffer(shared_buffers, paths, SHARED_BUFFER_SLOT_SIZE)?;
             let (source, target) = split_file_paths(&data, source_path_length)?;
             let result = match operation {
                 MountOperation::InMem if source.is_empty() => {
-                    litebox_broker_core::fs::mount_in_mem(process, target, user)
+                    litebox_broker_core::fs::mount_in_mem(process, target, subject)
                 }
                 MountOperation::InMem => {
                     return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
                 }
                 MountOperation::Bind => {
-                    litebox_broker_core::fs::bind_mount(process, source, target, user)
+                    litebox_broker_core::fs::bind_mount(process, source, target, subject)
                 }
                 MountOperation::Move => {
-                    litebox_broker_core::fs::move_mount(process, source, target, user)
+                    litebox_broker_core::fs::move_mount(process, source, target, subject)
                 }
             };
             Ok(match result.map_err(RequestFailure::from)? {
@@ -981,12 +1038,12 @@ fn handle_file_request<Memory: SharedMemory>(
             dir,
             buffer,
             path_length,
-            user,
+            subject,
         }) => {
             let data = read_shared_buffer(shared_buffers, buffer, SHARED_BUFFER_SLOT_SIZE)?;
             let (linkpath, target) = split_file_paths(&data, path_length)?;
             Ok(
-                match litebox_broker_core::fs::symlink(process, target, dir, linkpath, user)
+                match litebox_broker_core::fs::symlink(process, target, dir, linkpath, subject)
                     .map_err(RequestFailure::from)?
                 {
                     Ok(()) => FileResponse::Symlink,
@@ -999,13 +1056,13 @@ fn handle_file_request<Memory: SharedMemory>(
             new_dir,
             paths,
             old_path_length,
-            user,
+            subject,
         }) => {
             let data = read_shared_buffer(shared_buffers, paths, SHARED_BUFFER_SLOT_SIZE)?;
             let (old_path, new_path) = split_file_paths(&data, old_path_length)?;
             Ok(
                 match litebox_broker_core::fs::rename(
-                    process, old_dir, old_path, new_dir, new_path, user,
+                    process, old_dir, old_path, new_dir, new_path, subject,
                 )
                 .map_err(RequestFailure::from)?
                 {
@@ -1014,10 +1071,10 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::Rmdir(RmdirFileRequest { dir, path, user }) => {
+        FileRequest::Rmdir(RmdirFileRequest { dir, path, subject }) => {
             let path = read_file_path(shared_buffers, path)?;
             Ok(
-                match litebox_broker_core::fs::rmdir(process, dir, &path, user)
+                match litebox_broker_core::fs::rmdir(process, dir, &path, subject)
                     .map_err(RequestFailure::from)?
                 {
                     Ok(()) => FileResponse::Rmdir,
@@ -1029,10 +1086,10 @@ fn handle_file_request<Memory: SharedMemory>(
             dir,
             buffer,
             path_length,
-            user,
+            subject,
         }) => {
             let path = read_file_path_prefix(shared_buffers, buffer, path_length)?;
-            let target = litebox_broker_core::fs::read_link(process, dir, &path, user)
+            let target = litebox_broker_core::fs::read_link(process, dir, &path, subject)
                 .map_err(RequestFailure::from)?;
             Ok(
                 match write_file_path_response(shared_buffers, buffer, target)? {

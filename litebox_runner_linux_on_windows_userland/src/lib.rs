@@ -12,6 +12,8 @@ use clap::Parser;
 use litebox::platform::{ForkError, ProcessHandle as _, ProcessProvider};
 use litebox::process::ProcessError;
 use litebox_broker_local_userland as broker;
+use litebox_broker_protocol::authority::DomainId;
+use litebox_common_linux::IdentityDomains;
 use litebox_common_linux::program_startup::{LinuxProcessStartup, LinuxProgramStartup};
 use litebox_platform_windows_userland::{GuestTlsMode, WindowsUserland};
 use std::os::windows::io::AsRawHandle;
@@ -30,16 +32,18 @@ const DEFAULT_GUEST_GID: u32 = 1000;
 #[derive(Clone)]
 struct NativeForkRunner {
     memory: Arc<litebox_shim_linux::MemoryManager<Platform>>,
+    domains: IdentityDomains,
 }
 
 impl NativeForkRunner {
     /// Configures `builder` to start native fork children.
     fn install(
         builder: litebox_shim_linux::LinuxShimBuilder<Platform>,
+        domains: IdentityDomains,
     ) -> litebox_shim_linux::LinuxShimBuilder<Platform> {
         // SAFETY: `run_child` abandons the copied task, resets platform state,
         // and reconnects to the broker before running the guest in a fresh shim.
-        unsafe { builder.with_native_fork_runner(|memory| Self { memory }) }
+        unsafe { builder.with_native_fork_runner(|memory| Self { memory, domains }) }
     }
 
     /// Bootstraps the clone on its rewound stack and runs the guest to its exit.
@@ -95,10 +99,11 @@ impl NativeForkRunner {
                 platform,
                 litebox,
                 process_id,
+                self.domains,
                 Arc::clone(&self.memory),
             )
         };
-        let shim = Self::install(builder).build();
+        let shim = Self::install(builder, self.domains).build();
         let startup = startup.context("native fork child has no startup data")?;
         // SAFETY: The startup describes this clone, whose inherited memory manager the fresh shim
         // now owns; this path never returns to the copied parent runtime.
@@ -169,7 +174,6 @@ pub struct CliArgs {
     pub forward_environment_variables: bool,
     /// The guest user ID the program runs as, both real and effective. User 0 is guest root, with
     /// the privileges LiteBox grants root, such as creating PID namespaces, and none on the host.
-    /// Provisional until the guest credential model is designed.
     #[arg(
         long = "guest-uid",
         value_name = "UID",
@@ -179,8 +183,7 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub guest_uid: u32,
-    /// The guest group ID the program runs as, both real and effective. Provisional until the
-    /// guest credential model is designed.
+    /// The guest group ID the program runs as, both real and effective.
     #[arg(
         long = "guest-gid",
         value_name = "GID",
@@ -211,6 +214,24 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_proxy_url: Option<String>,
+    /// Broker-supplied domain of the owners that guest user IDs name.
+    #[arg(
+        long = "broker-owner-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_owner_domain: Option<u32>,
+    /// Broker-supplied domain of the groups that guest group IDs name.
+    #[arg(
+        long = "broker-group-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_group_domain: Option<u32>,
 }
 
 /// Run Linux programs with LiteBox on unmodified Windows
@@ -238,6 +259,19 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
         .broker_control_channel
         .as_deref()
         .context("file operations require --broker-control-channel")?;
+    let domains = IdentityDomains::new(
+        DomainId(
+            cli_args
+                .broker_owner_domain
+                .context("file operations require --broker-owner-domain")?,
+        ),
+        DomainId(
+            cli_args
+                .broker_group_domain
+                .context("file operations require --broker-group-domain")?,
+        ),
+    )
+    .context("--broker-owner-domain and --broker-group-domain must differ and be nonzero")?;
     let (connection, startup) = broker::connect(control_pipe)?;
     let broker::BrokerConnection {
         local,
@@ -252,10 +286,11 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
         litebox.broker_notification_dispatcher(),
         litebox.broker_failure_dispatcher(),
     )?;
-    let shim_builder =
-        litebox_shim_linux::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+    let shim_builder = litebox_shim_linux::LinuxShimBuilder::new_with_litebox(
+        platform, litebox, process_id, domains,
+    );
     let shim_builder = if std::env::var_os("LITEBOX_DISABLE_NATIVE_FORK").is_none() {
-        NativeForkRunner::install(shim_builder)
+        NativeForkRunner::install(shim_builder, domains)
     } else {
         shim_builder
     };
@@ -288,6 +323,7 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
                 euid,
                 gid,
                 egid,
+                groups,
                 blocked_signals,
                 ignored_signals,
                 pending_signals,
@@ -306,6 +342,7 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
                     euid,
                     gid,
                     egid,
+                    groups,
                     blocked_signals,
                     ignored_signals,
                     pending_signals,
@@ -351,6 +388,7 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
                     gid: cli_args.guest_gid,
                     euid: cli_args.guest_uid,
                     egid: cli_args.guest_gid,
+                    groups: Vec::new(),
                     blocked_signals: litebox_common_linux::signal::SigSet::empty(),
                     ignored_signals: litebox_common_linux::signal::SigSet::empty(),
                     pending_signals:

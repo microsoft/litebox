@@ -629,7 +629,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         address: Result<SocketAddress, Errno>,
         connect: bool,
     ) -> Result<(), Errno> {
-        let user = unix::acting_user(self);
+        let subject = unix::subject(self);
         let mode = (FileMode::RWXU | FileMode::RWXG | FileMode::RWXO) & !self.fs.borrow().umask();
         let mut name = [0; UNIX_SOCKET_NAME_SLOT];
         let (address, bytes, parse_error) = match address {
@@ -662,13 +662,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 if connect {
                     FdSocketOperation::Connect {
                         address,
-                        user,
+                        subject,
                         restart,
                     }
                 } else {
                     FdSocketOperation::Bind {
                         address: address.expect("validated bind address"),
-                        user,
+                        subject,
                         mode,
                     }
                 }
@@ -795,7 +795,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         let send = SocketSend {
             destination,
-            user: unix::acting_user(self),
+            subject: unix::subject(self),
             fds,
             unix_control,
             inet_control: inet::check_send_control(control, SocketType::Stream).is_err(),

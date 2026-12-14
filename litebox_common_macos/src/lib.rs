@@ -162,11 +162,15 @@ mod file_type {
     pub const SYMBOLIC_LINK: u16 = 0o120_000;
 }
 
-impl TryFrom<&litebox_broker_protocol::fs::FileStatus> for Stat64 {
-    type Error = errno::Errno;
-
+impl Stat64 {
+    /// `status` with `uid` and `gid` as the ids the guest sees for its owner and group.
+    ///
     /// LiteBox files have no link counts or flags: report one link and zero flags.
-    fn try_from(status: &litebox_broker_protocol::fs::FileStatus) -> Result<Self, Self::Error> {
+    pub fn from_status(
+        status: &litebox_broker_protocol::fs::FileStatus,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Self, errno::Errno> {
         use litebox_broker_protocol::fs::FileType;
         let kind = match status.file_type {
             FileType::RegularFile => file_type::REGULAR,
@@ -184,8 +188,8 @@ impl TryFrom<&litebox_broker_protocol::fs::FileStatus> for Stat64 {
             mode: kind | (status.mode.bits() & 0o7777),
             nlink: 1,
             ino: status.node_info.ino,
-            uid: status.owner.user,
-            gid: status.owner.group,
+            uid,
+            gid,
             rdev: status.node_info.rdev.map_or(0, |rdev| {
                 litebox::utils::TruncateExt::<u32>::trunc(rdev.get()).cast_signed()
             }),

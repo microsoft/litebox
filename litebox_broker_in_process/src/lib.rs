@@ -30,7 +30,7 @@ use core::convert::Infallible;
 use litebox::LiteBox;
 use litebox::thread::Thread;
 use litebox_broker_core::{
-    BrokerCore, BrokerCoreLimits, BrokerError, CallerCredential, PolicyEngine,
+    BrokerCore, BrokerCoreLimits, BrokerError, CallerCredential, DeploymentSetting, PolicyEngine,
     fs::{
         FileService,
         composer::{BuildError, Composer},
@@ -78,6 +78,7 @@ pub enum InProcessBrokerError {
 /// timer provider is given, timers are unsupported too.
 pub struct InProcessBrokerBuilder {
     policy: PolicyEngine,
+    deployment: DeploymentSetting,
     limits: BrokerCoreLimits,
     rootfs: &'static [u8],
     stdio: Arc<dyn StdioProvider>,
@@ -98,15 +99,20 @@ impl InProcessBrokerBuilder {
     /// [`PolicyEngine::with_host_guaranteed_rights`], such as
     /// `PolicyEngine::with_host_guaranteed_rights(ObjectRights::all())` for
     /// every right.
+    ///
+    /// `deployment` sets the authority root processes start with and how the
+    /// file system maps the archive's numeric owners and groups to principals.
     #[must_use]
     pub fn new(
         policy: PolicyEngine,
+        deployment: DeploymentSetting,
         rootfs: &'static [u8],
         stdio: Arc<dyn StdioProvider>,
         random: Arc<dyn RandomProvider>,
     ) -> Self {
         Self {
             policy,
+            deployment,
             limits: BrokerCoreLimits::DEFAULT,
             rootfs,
             stdio,
@@ -156,6 +162,7 @@ impl InProcessBrokerBuilder {
     {
         let Self {
             policy,
+            deployment,
             limits,
             rootfs,
             stdio,
@@ -164,7 +171,7 @@ impl InProcessBrokerBuilder {
             host_names,
         } = self;
         let devices_random = Arc::clone(&random);
-        let composer = Composer::<Platform>::builder()
+        let composer = Composer::<Platform>::builder(deployment.file_service)
             .mount("/", |allocator| {
                 TarRo::new(Cow::Borrowed(rootfs), allocator)
             })
@@ -176,6 +183,7 @@ impl InProcessBrokerBuilder {
         let fs: Arc<dyn FileService> = Arc::new(Resolver::<Platform, _>::new(composer));
         let core = BrokerCore::new(
             policy,
+            deployment,
             limits,
             Arc::new(UnsupportedSocketProvider),
             None,

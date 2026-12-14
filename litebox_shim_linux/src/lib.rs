@@ -75,6 +75,7 @@ macro_rules! log_unsupported {
 pub(crate) mod guest_buffer;
 pub mod loader;
 pub(crate) mod stdio;
+mod subject;
 pub mod syscalls;
 mod wait;
 
@@ -414,14 +415,25 @@ pub struct LinuxShimBuilder<Platform: ShimPlatform> {
     platform: &'static Platform,
     litebox: LiteBox<Platform>,
     process_id: i32,
+    identity_domains: litebox_common_linux::IdentityDomains,
     fork_launcher: Option<ForkLauncher>,
     memory_manager: Arc<MemoryManager<Platform>>,
 }
 
 impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
-    /// Returns a new shim builder using the given platform.
-    pub fn new(platform: &'static Platform, process_id: i32) -> Self {
-        Self::new_with_litebox(platform, LiteBox::new(platform), process_id)
+    /// Returns a new shim builder using the given platform, whose user and group ids name
+    /// principals in `identity_domains`.
+    pub fn new(
+        platform: &'static Platform,
+        process_id: i32,
+        identity_domains: litebox_common_linux::IdentityDomains,
+    ) -> Self {
+        Self::new_with_litebox(
+            platform,
+            LiteBox::new(platform),
+            process_id,
+            identity_domains,
+        )
     }
 
     /// Returns a new shim builder using an already-created LiteBox instance.
@@ -429,11 +441,13 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
         platform: &'static Platform,
         litebox: LiteBox<Platform>,
         process_id: i32,
+        identity_domains: litebox_common_linux::IdentityDomains,
     ) -> Self {
         Self {
             platform,
             litebox,
             process_id,
+            identity_domains,
             fork_launcher: None,
             memory_manager: Arc::new(MemoryManager::new(platform)),
         }
@@ -450,6 +464,7 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
         platform: &'static Platform,
         litebox: LiteBox<Platform>,
         process_id: i32,
+        identity_domains: litebox_common_linux::IdentityDomains,
         memory: Arc<MemoryManager<Platform>>,
     ) -> Self {
         // SAFETY: The caller guarantees exclusive use, unlocked state, and compatibility with
@@ -459,6 +474,7 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
             platform,
             litebox,
             process_id,
+            identity_domains,
             fork_launcher: None,
             memory_manager: memory,
         }
@@ -511,6 +527,7 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
             boot_time: self.platform.now(),
             process_id: self.process_id,
             litebox,
+            subjects: subject::Subjects::new(self.identity_domains),
             fork_launcher: self.fork_launcher,
             elf_patch_cache,
         });
@@ -541,6 +558,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             euid,
             gid,
             egid,
+            groups,
             blocked_signals,
             ignored_signals,
             pending_signals,
@@ -559,13 +577,14 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
         let resource_limits = resource_limits
             .unwrap_or_else(syscalls::process::ResourceLimits::<Platform>::default_values);
 
-        let credentials = Arc::new(syscalls::process::Credentials {
-            uid,
-            euid,
-            gid,
-            egid,
-        });
-        let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
+        let credentials = syscalls::credentials::Credentials::new([uid, euid], [gid, egid], groups);
+        self.0
+            .start_authority(&credentials)
+            .map_err(loader::elf::ElfLoaderError::OpenError)?;
+        let context = self
+            .0
+            .fs_context_for(&credentials)
+            .map_err(loader::elf::ElfLoaderError::OpenError)?;
         let files = Arc::new(
             if inherited {
                 syscalls::file::FilesState::from_broker(&self.0, None)
@@ -584,7 +603,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
                 .chdir(&context, None, None, &path)
                 .map_err(|error| loader::elf::ElfLoaderError::OpenError(error.into()))?;
         }
-        let fs_state = syscalls::file::FsState::new(context);
+        let fs_state = syscalls::file::FsState::new();
         if let Some(umask) = umask {
             fs_state.set_umask(umask);
         }
@@ -610,7 +629,8 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
                 shared_futex_waiter: core::cell::OnceCell::new(),
                 vfork: RefCell::new(None),
                 pid,
-                credentials,
+                credentials: RefCell::new(Arc::new(credentials)),
+                fs_context: RefCell::new(Some(context)),
                 comm: [0; litebox_common_linux::TASK_COMM_LEN].into(), // set at load time
                 fs: fs_state.into(),
                 files: files.into(),
@@ -618,6 +638,11 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             },
         };
         entrypoints.task.thread.no_new_privs.set(no_new_privs);
+        // As after `execve`, a program whose real and effective IDs differ is not dumpable.
+        entrypoints.task.process().dumpable.store(
+            uid == euid && gid == egid,
+            core::sync::atomic::Ordering::Relaxed,
+        );
         #[cfg(target_arch = "aarch64")]
         entrypoints.task.thread.sve_vl_inherit.set(sve_vl_inherit);
         // A program started by `execve` keeps an ignored `SIGCHLD`, while the broker starts
@@ -700,10 +725,12 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
         ) -> Result<(), ForkRestoreError>,
     ) -> Result<LoadedProgram<Platform>, ForkRestoreError> {
         let litebox_common_linux::program_startup::LinuxForkStartup {
-            uid,
-            euid,
-            gid,
-            egid,
+            uids,
+            gids,
+            groups,
+            permitted,
+            effective_fs,
+            effective_other,
             umask,
             resource_limits,
             dumpable,
@@ -743,14 +770,28 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
 
         let files = syscalls::file::FilesState::from_broker(&self.0, None)
             .map_err(ForkRestoreError::Descriptors)?;
-        let credentials = Arc::new(syscalls::process::Credentials {
-            uid,
-            euid,
-            gid,
-            egid,
-        });
-        let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
-        let fs_state = syscalls::file::FsState::new(context);
+        let ids = |[real, effective, saved, fs]: [u32; 4]| syscalls::credentials::Ids {
+            real,
+            effective,
+            saved,
+            fs,
+        };
+        let credentials = syscalls::credentials::Credentials {
+            user: ids(uids),
+            group: ids(gids),
+            groups,
+            permitted,
+            effective_fs,
+            effective_other,
+        };
+        self.0
+            .start_authority(&credentials)
+            .map_err(ForkRestoreError::Credentials)?;
+        let context = self
+            .0
+            .fs_context_for(&credentials)
+            .map_err(ForkRestoreError::Credentials)?;
+        let fs_state = syscalls::file::FsState::new();
         fs_state.set_umask(umask);
 
         let signals = syscalls::signal::SignalState::forked(
@@ -784,7 +825,8 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
                 shared_futex_waiter: core::cell::OnceCell::new(),
                 vfork: RefCell::new(None),
                 pid,
-                credentials,
+                credentials: RefCell::new(Arc::new(credentials)),
+                fs_context: RefCell::new(Some(context)),
                 comm: comm.into(),
                 fs: Arc::new(fs_state).into(),
                 files: Arc::new(files).into(),
@@ -869,6 +911,9 @@ pub enum ForkRestoreError {
     /// The broker descriptor table could not be read.
     #[error("failed to read the broker descriptor table")]
     Descriptors(#[source] Errno),
+    /// The process's credentials could not be set up with the broker.
+    #[error("failed to set up the process's credentials")]
+    Credentials(#[source] Errno),
 }
 
 /// A handle to a process loaded via [`LinuxShim::load_program`].
@@ -1002,7 +1047,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getpid
                     | SyscallRequest::Getppid
                     | SyscallRequest::Gettid
-                    // The child shares its parent's credentials until it calls `execve`.
+                    // The child's credential changes stay in the shim until it calls `execve`.
                     | SyscallRequest::Getuid
                     | SyscallRequest::Geteuid
                     | SyscallRequest::Getgid
@@ -1012,6 +1057,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     | SyscallRequest::Getresgid { .. }
                     | SyscallRequest::SetUserIds { .. }
                     | SyscallRequest::SetGroupIds { .. }
+                    | SyscallRequest::Setgroups { .. }
+                    | SyscallRequest::CapGet { .. }
                     | SyscallRequest::Setpgid { .. }
                     | SyscallRequest::Getpgid { .. }
                     | SyscallRequest::Getpgrp
@@ -1777,28 +1824,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             SyscallRequest::SetUserIds { ids } => syscall!(sys_set_user_ids(ids)),
             SyscallRequest::SetGroupIds { ids } => syscall!(sys_set_group_ids(ids)),
             SyscallRequest::Getresuid { ruid, euid, suid } => {
-                let credentials = &self.credentials;
-                Self::sys_getres_ids(credentials.uid, credentials.euid, [ruid, euid, suid])
+                self.sys_getres_ids(false, [ruid, euid, suid])
             }
             SyscallRequest::Getresgid { rgid, egid, sgid } => {
-                let credentials = &self.credentials;
-                Self::sys_getres_ids(credentials.gid, credentials.egid, [rgid, egid, sgid])
+                self.sys_getres_ids(true, [rgid, egid, sgid])
             }
-            SyscallRequest::Getgroups { size, list } => {
-                // Supplementary groups are not tracked yet, so report just the real group ID, as
-                // a login does for a user with no other memberships.
-                litebox_util_log::warn!(
-                    "getgroups is not implemented yet; reporting only the real group ID"
-                );
-                match size {
-                    0 => Ok(1),
-                    1.. => list
-                        .write_at_offset::<Platform>(0, self.sys_getgid())
-                        .ok_or(Errno::EFAULT)
-                        .map(|()| 1),
-                    _ => Err(Errno::EINVAL),
-                }
-            }
+            SyscallRequest::Getgroups { size, list } => self.sys_getgroups(size, list),
+            SyscallRequest::Setgroups { size, list } => self.sys_setgroups(size, list),
             SyscallRequest::Sysinfo { buf } => {
                 let sysinfo = self.sys_sysinfo();
                 buf.write_at_offset::<Platform>(0, sysinfo)
@@ -1878,6 +1910,8 @@ struct GlobalState<Platform: ShimPlatform> {
     boot_time: <Platform as TimeProvider>::Instant,
     /// Process ID assigned to this shim.
     process_id: i32,
+    /// The subjects this process acts as.
+    subjects: subject::Subjects<Platform>,
     /// Native fork launcher, or `None` to use only copy-based fork, if available.
     fork_launcher: Option<ForkLauncher>,
     /// Per-process collection of ELF patching state for runtime syscall rewriting, owned by
@@ -1897,13 +1931,15 @@ struct Task<Platform: ShimPlatform> {
     vfork: RefCell<Option<VforkState<Platform>>>,
     /// Process ID
     pid: i32,
-    /// Task credentials. These are set per task but are Arc'd to save space
-    /// since most tasks never change their credentials.
-    credentials: Arc<syscalls::process::Credentials>,
+    /// This thread's credentials, shared with the threads it created until either changes them.
+    credentials: RefCell<Arc<syscalls::credentials::Credentials>>,
+    /// The filesystem context of this thread's file requests, which act as its credentials;
+    /// `None` once the thread exits.
+    fs_context: RefCell<Option<litebox::fs::Context>>,
     /// Command name (usually the executable name, excluding the path)
     comm: Cell<[u8; litebox_common_linux::TASK_COMM_LEN]>,
     /// Filesystem state. `RefCell` to support `unshare` in the future.
-    fs: RefCell<Arc<syscalls::file::FsState<Platform>>>,
+    fs: RefCell<Arc<syscalls::file::FsState>>,
     /// File descriptors. `RefCell` to support `unshare` in the future.
     files: RefCell<Arc<syscalls::file::FilesState<Platform>>>,
     /// Signal state
@@ -1931,8 +1967,12 @@ struct VforkState<Platform: ShimPlatform> {
     parent_context: litebox_common_linux::PtRegs,
     /// The parent's floating-point and vector state, which the child may change.
     parent_vector_state: litebox_common_linux::GuestVectorState,
-    parent_fs: Arc<syscalls::file::FsState<Platform>>,
+    parent_fs: Arc<syscalls::file::FsState>,
     parent_files: Arc<syscalls::file::FilesState<Platform>>,
+    /// The parent's credentials, which the child's credential changes don't commit to the
+    /// broker, and which this thread's term stands for until the parent resumes.
+    parent_credentials: Arc<syscalls::credentials::Credentials>,
+    parent_fs_context: litebox::fs::Context,
     parent_signals: syscalls::signal::VforkParentSignals<Platform>,
 }
 
@@ -1945,7 +1985,12 @@ impl<Platform: ShimPlatform> GlobalState<Platform> {
 impl<Platform: ShimPlatform> Drop for Task<Platform> {
     fn drop(&mut self) {
         // Cancel the pending child and let the broker release its table.
-        drop(self.vfork.get_mut().take());
+        let committed = match self.vfork.get_mut().take() {
+            Some(vfork) => vfork.parent_credentials,
+            None => Arc::clone(self.credentials.get_mut()),
+        };
+        // Drop this thread's term before its exit wakes anyone. Nothing below acts as its subject.
+        self.global.release_credentials(&committed);
         self.prepare_for_exit();
         // Remove the local identity before the broker can release it for reuse.
         if self.thread.remove_thread_id() {
@@ -1961,6 +2006,8 @@ impl<Platform: ShimPlatform> Drop for Task<Platform> {
                 );
             }
         }
+        drop(self.fs_context.get_mut().take());
+        self.global.release_unused_subjects();
     }
 }
 
@@ -1974,15 +2021,10 @@ mod test_utils {
         pub(crate) fn new_test_task(self: Arc<Self>) -> Task<Platform> {
             let pid = self.process_id;
             let files = Arc::new(syscalls::file::FilesState::new());
-            let credentials = Arc::new(syscalls::process::Credentials {
-                uid: 0,
-                euid: 0,
-                gid: 0,
-                egid: 0,
-            });
-            let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
+            let credentials = syscalls::credentials::Credentials::new([0; 2], [0; 2], Vec::new());
+            self.start_authority(&credentials).unwrap();
+            let context = self.fs_context_for(&credentials).unwrap();
             files.initialize_stdio(&self, &context).unwrap();
-            let fs_state = Arc::new(syscalls::file::FsState::new(context));
             let signals = syscalls::signal::SignalState::new_process();
             Task {
                 wait_state: wait::WaitState::new(self.platform),
@@ -1996,9 +2038,10 @@ mod test_utils {
                 ),
                 vfork: RefCell::new(None),
                 pid,
-                credentials,
+                credentials: RefCell::new(Arc::new(credentials)),
+                fs_context: RefCell::new(Some(context)),
                 comm: Cell::new(*b"test\0\0\0\0\0\0\0\0\0\0\0\0"),
-                fs: fs_state.into(),
+                fs: Arc::new(syscalls::file::FsState::new()).into(),
                 files: files.into(),
                 signals,
                 global: self,
@@ -2017,6 +2060,8 @@ mod test_utils {
                 let _ = litebox_thread.exit();
                 return None;
             };
+            let credentials = Arc::clone(&self.credentials.borrow());
+            self.global.hold_credentials(&credentials);
             let task = Task {
                 wait_state: wait::WaitState::new(self.global.platform),
                 shared_futex_waiter: core::cell::OnceCell::new(),
@@ -2025,7 +2070,8 @@ mod test_utils {
                 thread,
                 vfork: RefCell::new(None),
                 pid: self.pid,
-                credentials: self.credentials.clone(),
+                credentials: RefCell::new(credentials),
+                fs_context: RefCell::new(self.fs_context.borrow().clone()),
                 comm: self.comm.clone(),
                 fs: self.fs.clone(),
                 files: self.files.clone(),

@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use litebox_broker_core::descriptor::CheckedOwnership;
+#[cfg(unix)]
+use litebox_broker_core::descriptor::SecurityChange;
 #[cfg(unix)]
 use litebox_broker_core::fs::SeekWhence;
 use litebox_broker_core::fs::backend::{
@@ -22,16 +25,20 @@ use litebox_broker_core::fs::backend::{
 };
 use litebox_broker_core::fs::composer::Composer;
 use litebox_broker_core::fs::errors::{
-    ChmodError, ChownError, MkdirError, OpenError, PathError, RenameError, ResolutionError,
-    RmdirError, SetTimesError, SymlinkError, UnlinkError, WalkError,
+    MkdirError, OpenError, PathError, RenameError, ResolutionError, RmdirError, SetSecurityError,
+    SetTimesError, SymlinkError, UnlinkError, WalkError,
 };
 #[cfg(unix)]
 use litebox_broker_core::fs::errors::{TruncateError, WriteError};
 use litebox_broker_core::fs::inode_allocator::InodeAllocators;
 use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_broker_core::fs::resolver::Resolver;
-use litebox_broker_core::fs::{FileService, FileType, Mode, OFlags, UserInfo};
+use litebox_broker_core::fs::{FileService, FileType, Mode, OFlags};
 use litebox_broker_core::test_platform::TestPlatform;
+use litebox_broker_core::test_support::subject;
+#[cfg(unix)]
+use litebox_broker_core::test_support::{IDENTITIES, mode_change};
+use litebox_broker_protocol::authority::{Privileges, Subject};
 use litebox_broker_protocol::fs::{FileTimeUpdate, FileTimestamp, FileTimestamps, SetFileTimes};
 use litebox_broker_protocol::shared_buffer::{
     SharedBufferLayout, SharedBufferSequence, SharedBufferSlotIndex,
@@ -42,13 +49,14 @@ use litebox_broker_transport::shared_memory::{
 use litebox_broker_userland::fs::LocalFs;
 use litebox_platform::buffer::{RawBytes, ReadBuffer, WriteBuffer};
 
-const USER: UserInfo = UserInfo {
-    user: 123,
-    group: 456,
-};
+const USER: &Subject = &subject(123, 456, Privileges::empty());
 
 fn backend(root: &Path) -> LocalFs {
-    LocalFs::new(root, InodeAllocators::new().next()).unwrap()
+    LocalFs::new(
+        root,
+        InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE).next(),
+    )
+    .unwrap()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -89,7 +97,7 @@ fn descriptor_chmod_survives_rename_and_unlink() {
         .unwrap();
     assert!(matches!(
         resolver.chmod_handle(USER, &path_only, Mode::RUSR),
-        Err(ChmodError::PathOnly)
+        Err(SetSecurityError::PathOnly)
     ));
     fs::rename(temp.path().join("original"), temp.path().join("renamed")).unwrap();
     fs::write(temp.path().join("original"), b"replacement").unwrap();
@@ -155,7 +163,7 @@ fn descriptor_chmod_on_read_only_mount() {
         .unwrap();
     assert!(matches!(
         read_only.chmod_handle(USER, &open, Mode::WUSR),
-        Err(ChmodError::ReadOnlyFileSystem)
+        Err(SetSecurityError::ReadOnlyFileSystem)
     ));
 }
 
@@ -568,10 +576,10 @@ fn canonical_root_live_io_and_open_file_handles() {
         3
     );
     local
-        .chmod(
+        .set_security(
             ResolvedTarget::File(resolved_file(&local, "moved_file")),
-            Mode::RUSR,
-            None,
+            &mode_change(Mode::RUSR),
+            CheckedOwnership::default(),
         )
         .unwrap();
     assert_eq!(
@@ -614,7 +622,7 @@ impl SharedMemory for CountingMemory {
 #[test]
 fn shared_buffer_io_is_direct_when_the_buffer_is_contiguous_raw_bytes() {
     // In-order slots form one contiguous part; out-of-order slots form several.
-    let allocators = InodeAllocators::new();
+    let allocators = InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE);
     for (raw, slots) in [(true, [1, 2, 3]), (true, [2, 0, 3]), (false, [1, 2, 3])] {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("file"), b"0123456789").unwrap();
@@ -826,7 +834,13 @@ fn resolution_is_unopened_and_reports_component_failures() {
                 .mode,
             Mode::empty()
         );
-        local.chmod(target, Mode::RUSR | Mode::WUSR, None).unwrap();
+        local
+            .set_security(
+                target,
+                &mode_change(Mode::RUSR | Mode::WUSR),
+                CheckedOwnership::default(),
+            )
+            .unwrap();
     }
     assert_eq!(fs::read(temp.path().join("file")).unwrap(), b"intact");
     for (components, component, non_directory) in [
@@ -948,7 +962,7 @@ fn read_only_backend_reads_live_and_refuses_every_host_mutation() {
     fs::create_dir(temp.path().join("empty")).unwrap();
     let before = host_tree(temp.path());
     let resolver: Resolver<TestPlatform, _> = Resolver::new(
-        Composer::<TestPlatform>::builder()
+        Composer::<TestPlatform>::builder(litebox_broker_core::test_support::FILE_SERVICE)
             .try_mount("/ro", |ids| {
                 LocalFs::new(temp.path(), ids).map(ReadOnly::new)
             })
@@ -1010,7 +1024,7 @@ fn read_only_backend_reads_live_and_refuses_every_host_mutation() {
     let parent: &dyn FileService = &resolver;
     let child = parent.copy_mount_view().unwrap();
     child
-        .mount_in_mem("/ro/empty", UserInfo::ROOT.into())
+        .mount_in_mem("/ro/empty", (&subject(0, 0, Privileges::all())).into())
         .unwrap()
         .unwrap();
     assert_err!(resolver.rmdir(USER, None, "/ro/empty"), RmdirError::Busy);
@@ -1020,11 +1034,11 @@ fn read_only_backend_reads_live_and_refuses_every_host_mutation() {
     );
     assert_err!(
         resolver.chmod(USER, None, "/ro/file", Mode::RUSR),
-        ChmodError::ReadOnlyFileSystem
+        SetSecurityError::ReadOnlyFileSystem
     );
     assert_err!(
         resolver.chown(USER, None, "/ro/file", true, None, None),
-        ChownError::ReadOnlyFileSystem
+        SetSecurityError::ReadOnlyFileSystem
     );
     let explicit = FileTimeUpdate::Set(FileTimestamp {
         seconds: 1,
@@ -1422,11 +1436,12 @@ fn final_symlink_removal_does_not_follow_the_link() {
 fn resolver_and_composer_use_host_permissions_and_live_positions() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("file"), b"abc").unwrap();
-    let composer = Composer::<TestPlatform>::builder()
-        .try_mount("/host", |ids| LocalFs::new(temp.path(), ids))
-        .unwrap()
-        .build()
-        .unwrap();
+    let composer =
+        Composer::<TestPlatform>::builder(litebox_broker_core::test_support::FILE_SERVICE)
+            .try_mount("/host", |ids| LocalFs::new(temp.path(), ids))
+            .unwrap()
+            .build()
+            .unwrap();
     let resolver: Resolver<TestPlatform, _> = Resolver::new(composer);
     let mut file = resolver
         .open(USER, None, "/host/file", OFlags::RDWR, Mode::empty())
@@ -1497,7 +1512,7 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     fs::write(a.path().join("f"), b"one").unwrap();
-    let allocators = InodeAllocators::new();
+    let allocators = InodeAllocators::new(litebox_broker_core::test_support::FILE_SERVICE);
     let first = LocalFs::new(a.path(), allocators.next()).unwrap();
     let second = LocalFs::new(b.path(), allocators.next()).unwrap();
     assert!(
@@ -1548,20 +1563,19 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     );
     assert!(
         second
-            .chmod(
+            .set_security(
                 ResolvedTarget::File(resolved_file(&first, "f")),
-                Mode::empty(),
-                None
+                &mode_change(Mode::empty()),
+                CheckedOwnership::default()
             )
             .is_err()
     );
     assert!(
         second
-            .chown(
+            .set_security(
                 ResolvedTarget::File(resolved_file(&first, "f")),
-                None,
-                None,
-                None
+                &SecurityChange::default(),
+                CheckedOwnership::default()
             )
             .is_err()
     );
@@ -1589,10 +1603,10 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
         0o600
     );
     first
-        .chmod(
+        .set_security(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            Mode::RUSR | Mode::SUID | Mode::SGID,
-            None,
+            &mode_change(Mode::RUSR | Mode::SUID | Mode::SGID),
+            CheckedOwnership::default(),
         )
         .unwrap();
     assert_eq!(
@@ -1614,22 +1628,90 @@ fn foreign_handles_are_not_usable_and_host_modes_are_live() {
     let host_metadata = fs::metadata(a.path().join("f")).unwrap();
     let (uid, gid) = (host_metadata.uid(), host_metadata.gid());
     first
-        .chown(
+        .set_security(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            Some(uid),
-            Some(gid),
-            None,
+            &SecurityChange {
+                owner: Some(IDENTITIES.owner(uid.into())),
+                group: Some(IDENTITIES.group(gid.into())),
+                access: None,
+            },
+            CheckedOwnership::default(),
         )
         .unwrap();
     assert!(matches!(
-        first.chown(
+        first.set_security(
             ResolvedTarget::File(resolved_file(&first, "f")),
-            Some(uid.wrapping_add(1)),
-            None,
-            None,
+            &SecurityChange {
+                owner: Some(IDENTITIES.owner(uid.wrapping_add(1).into())),
+                ..SecurityChange::default()
+            },
+            CheckedOwnership::default()
         ),
-        Err(ChownError::NotTheOwner)
+        Err(SetSecurityError::NotTheOwner)
     ));
+}
+
+/// Windows has no numeric owners, so LocalFs reports the system principals and accepts a chown
+/// only to them.
+#[cfg(windows)]
+#[test]
+fn windows_chown_keeps_only_the_synthesized_owner() {
+    use litebox_broker_core::descriptor::SecurityChange;
+    use litebox_broker_core::fs::identity::{FileServiceSetting, Ownership};
+    use litebox_broker_core::test_support::{FILE_SERVICE, IDENTITIES};
+
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("f"), b"one").unwrap();
+    let system = Ownership {
+        owner: IDENTITIES.owner(7),
+        group: IDENTITIES.group(8),
+    };
+    let local = LocalFs::new(
+        temp.path(),
+        InodeAllocators::new(FileServiceSetting {
+            system,
+            ..FILE_SERVICE
+        })
+        .next(),
+    )
+    .unwrap();
+    let file = || ResolvedTarget::File(resolved_file(&local, "f"));
+    let status = local.resolved_status(Caller::default(), &file()).unwrap();
+    assert_eq!((status.owner, status.group), (system.owner, system.group));
+    local
+        .set_security(
+            file(),
+            &SecurityChange {
+                owner: Some(system.owner),
+                group: Some(system.group),
+                access: None,
+            },
+            CheckedOwnership::default(),
+        )
+        .unwrap();
+    // The same id in another domain, or another id, names someone else.
+    for change in [
+        SecurityChange {
+            owner: Some(IDENTITIES.group(7)),
+            ..SecurityChange::default()
+        },
+        SecurityChange {
+            owner: Some(IDENTITIES.owner(8)),
+            ..SecurityChange::default()
+        },
+        SecurityChange {
+            group: Some(IDENTITIES.owner(8)),
+            ..SecurityChange::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                local.set_security(file(), &change, CheckedOwnership::default()),
+                Err(SetSecurityError::NotTheOwner)
+            ),
+            "{change:?}"
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -1809,7 +1891,9 @@ fn chown_removed_directories_and_symlinks_themselves() {
 
     assert!(matches!(
         local.chown(USER, None, "/l", true, Some(uid), None),
-        Err(ChownError::PathError(PathError::NoSuchFileOrDirectory))
+        Err(SetSecurityError::PathError(
+            PathError::NoSuchFileOrDirectory
+        ))
     ));
     local
         .chown(USER, None, "/l", false, Some(uid), Some(gid))
@@ -1846,7 +1930,9 @@ fn descriptor_chown_rejects_a_directory_moved_outside_the_export() {
     fs::rename(root.join("directory"), temp.path().join("outside")).unwrap();
     assert!(matches!(
         local.chown_handle(USER, &held, None, None),
-        Err(ChownError::PathError(PathError::NoSuchFileOrDirectory))
+        Err(SetSecurityError::PathError(
+            PathError::NoSuchFileOrDirectory
+        ))
     ));
 }
 

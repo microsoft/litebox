@@ -627,8 +627,8 @@ impl<Platform: crate::ShimPlatform> RegistryStore<Platform> {
     /// seeded lazily by [`Self::fs`] when the guest first uses the registry.
     pub(crate) fn new(fs: Fs<Platform>) -> Self {
         Self {
+            fs_context: fs.context().clone(),
             fs,
-            fs_context: litebox::fs::Context::new(),
             defaults_seeded: Mutex::new(false),
             notification_state: Mutex::new(RegistryNotificationState::default()),
             notification_pollee: Pollee::new(),
@@ -2574,7 +2574,7 @@ mod tests {
     use super::*;
     use core::mem::size_of;
     use litebox::LiteBox;
-    use litebox_broker_protocol::fs::{FileMode, FileUser};
+    use litebox_broker_protocol::fs::FileMode;
 
     extern crate std;
 
@@ -2649,20 +2649,21 @@ mod tests {
                     "/".into(),
                     litebox_broker_core::fs::in_mem::InitialNode::Directory {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: litebox_broker_core::test_support::ownership(0, 0),
                     },
                 ),
                 (
                     REGISTRY_ROOT.into(),
                     litebox_broker_core::fs::in_mem::InitialNode::Directory {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: litebox_broker_core::test_support::ownership(0, 0),
                     },
                 ),
             ],
         );
+        let fs_context = crate::test_broker::fs_context(&litebox);
         let litebox = Arc::new(litebox);
-        let registry = RegistryStore::new(Fs::registry(Arc::clone(&litebox)));
+        let registry = RegistryStore::new(Fs::registry(Arc::clone(&litebox), fs_context));
         (litebox, registry)
     }
 
@@ -3274,12 +3275,7 @@ mod tests {
         let broker_fs = litebox;
         assert_eq!(
             broker_fs
-                .path_file_status(
-                    &litebox::fs::Context::new(),
-                    None,
-                    value_path.as_str(),
-                    true
-                )
+                .path_file_status(&registry.fs_context, None, value_path.as_str(), true)
                 .unwrap()
                 .file_type,
             FileType::RegularFile

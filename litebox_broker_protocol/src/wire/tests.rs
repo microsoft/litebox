@@ -2,8 +2,15 @@
 // Licensed under the MIT license.
 
 use super::*;
+use alloc::vec;
 use core::time::Duration;
 
+use crate::authority::{
+    AuthorityTerm, CredentialCodecError, DomainId, MAX_AUTHORITY_TERMS, MAX_ENCODED_SUBJECT_SIZE,
+    MAX_ENCODED_TERMS_SIZE, MAX_SET_DOMAINS, MAX_SET_PRINCIPALS, Principal, PrincipalId,
+    PrincipalPattern, Privileges, RestrictAuthorityRequest, Subject, decode_subject, decode_terms,
+    encode_subject, encode_terms,
+};
 use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoMode, FdIoTarget, FdKind,
@@ -12,15 +19,16 @@ use crate::fd::{
     SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
+    AccessMasks, CheckAccessFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
     FileLockOperation, FileMode, FileNodeInfo, FileOpenFlags, FilePathResponse, FileSeekWhence,
-    FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType, FileUser,
+    FileStatus, FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
     HandleFilePathRequest, HandleFileStatusRequest, MapFileResponse, MkdirFileRequest,
     MountFileRequest, MountOperation, OpenFileRequest, OpenFileResponse, PathAnchor,
     PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest,
-    ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
-    SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
-    UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
+    ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, Rights, RmdirFileRequest,
+    SeekFileRequest, SeekFileResponse, SetFileSecurity, SetFileTimes, SetSecurityFileRequest,
+    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
+    WriteFileRequest, WriteFileResponse,
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
@@ -221,8 +229,14 @@ fn request_codec_round_trips_all_variants() {
             bitmap_len: 1,
             buffer: sequence(2, 48)
         }),
-        fd(FdOperation::Stat(FileTarget::Fd(GuestFd(3)))),
-        fd(FdOperation::Stat(FileTarget::Cwd)),
+        fd(FdOperation::Stat {
+            target: FileTarget::Fd(GuestFd(3)),
+            subject: handle,
+        }),
+        fd(FdOperation::Stat {
+            target: FileTarget::Cwd,
+            subject: handle,
+        }),
         fd(FdOperation::GetStatus(GuestFd(3))),
         fd(FdOperation::SetStatus {
             fd: GuestFd(3),
@@ -334,7 +348,7 @@ fn request_codec_round_trips_all_variants() {
         BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(1, 7),
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
             access: FileAccessMode::ReadWrite,
             flags: FileOpenFlags::CREATE | FileOpenFlags::EXCLUSIVE | FileOpenFlags::NO_FOLLOW,
             mode: FileMode::from_bits(0o640).unwrap(),
@@ -376,10 +390,14 @@ fn request_codec_round_trips_all_variants() {
         }),
         fd(FdOperation::FileAttribute {
             target: FileTarget::Fd(GuestFd(7)),
-            operation: FileAttributeOperation::Chown {
-                user: FileUser::ROOT,
-                owner: Some(5),
+            operation: FileAttributeOperation::SetSecurity {
+                subject: handle,
+                owner: Some(Principal {
+                    domain: DomainId(1),
+                    id: PrincipalId(5),
+                }),
                 group: None,
+                access: None,
                 allow_path: true,
             }
         }),
@@ -408,7 +426,7 @@ fn request_codec_round_trips_all_variants() {
                 pending_child: Some(ProcessId(77))
             },
             path: sequence(5, 9),
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
             follow_symlinks: true,
         })),
         BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
@@ -416,7 +434,7 @@ fn request_codec_round_trips_all_variants() {
                 pending_child: None
             },
             path: sequence(5, 9),
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
             follow_symlinks: false,
         })),
         BrokerOperation::File(FileRequest::HandleStatus(HandleFileStatusRequest {
@@ -424,7 +442,7 @@ fn request_codec_round_trips_all_variants() {
         })),
         BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
             handle,
-            user: FileUser::ROOT,
+            subject: handle,
             times: SetFileTimes {
                 access: FileTimeUpdate::Set(FileTimestamp::default()),
                 modify: FileTimeUpdate::Set(FileTimestamp::default()),
@@ -440,61 +458,76 @@ fn request_codec_round_trips_all_variants() {
                 timing: crate::terminal::ChangeTiming::Now,
             },
         }),
-        BrokerOperation::File(FileRequest::Chmod(ChmodFileRequest {
+        BrokerOperation::File(FileRequest::SetSecurity(SetSecurityFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(6, 9),
-            user: FileUser { user: 2, group: 3 },
-            mode: FileMode::from_bits(0o755).unwrap(),
+            subject: handle,
+            follow_symlinks: false,
         })),
         fd(FdOperation::FileAttribute {
             target: FileTarget::Fd(GuestFd(7)),
-            operation: FileAttributeOperation::Chmod {
-                user: FileUser { user: 2, group: 3 },
-                mode: FileMode::from_bits(0o640).unwrap(),
+            operation: FileAttributeOperation::SetSecurity {
+                subject: handle,
+                owner: None,
+                group: None,
+                access: Some(FileMode::from_bits(0o640).unwrap()),
+                allow_path: false,
             }
         }),
-        BrokerOperation::File(FileRequest::Chown(ChownFileRequest {
-            dir: PathAnchor::Fd(GuestFd(7)),
-            path: sequence(7, 9),
-            acting_user: FileUser { user: 0, group: 0 },
+        BrokerOperation::File(FileRequest::SetSecurity(SetSecurityFileRequest {
+            dir: PathAnchor::PendingFd {
+                child: process_id(u32::MAX),
+                fd: GuestFd(u32::MAX),
+            },
+            path: largest_sequence,
+            subject: ObjectHandle(u64::MAX),
             follow_symlinks: true,
-            user: Some(2),
-            group: None,
+        })),
+        BrokerOperation::File(FileRequest::CheckAccess(CheckAccessFileRequest {
+            dir: PathAnchor::Fd(GuestFd(7)),
+            path: sequence(7, 0),
+            subject: handle,
+            follow_symlinks: false,
+            rights: AccessMasks {
+                file: Rights::READ | Rights::WRITE,
+                directory: Rights::LIST | Rights::ADD_ENTRY,
+                other: Rights::all(),
+            },
         })),
         BrokerOperation::File(FileRequest::Unlink(UnlinkFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(8, 9),
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::Mkdir(MkdirFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(9, 9),
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
             mode: FileMode::from_bits(0o750).unwrap(),
         })),
         BrokerOperation::File(FileRequest::Rmdir(RmdirFileRequest {
             dir: PathAnchor::Object(handle),
             path: sequence(10, 9),
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::Rename(RenameFileRequest {
             old_dir: PathAnchor::Object(ObjectHandle(0)),
             new_dir: PathAnchor::Object(handle),
             paths: largest_sequence,
             old_path_length: 3,
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::Symlink(SymlinkFileRequest {
             dir: PathAnchor::Object(handle),
             buffer: sequence(6, 9),
             path_length: 3,
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::ReadLink(ReadLinkFileRequest {
             dir: PathAnchor::Object(handle),
             buffer: sequence(11, 256),
             path_length: 9,
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::HandlePath(HandleFilePathRequest {
             handle,
@@ -511,19 +544,19 @@ fn request_codec_round_trips_all_variants() {
             paths: sequence(14, 9),
             source_path_length: 0,
             operation: MountOperation::InMem,
-            user: FileUser { user: 2, group: 3 },
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::Mount(MountFileRequest {
             paths: sequence(14, 9),
             source_path_length: 5,
             operation: MountOperation::Bind,
-            user: FileUser::ROOT,
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::Mount(MountFileRequest {
             paths: sequence(14, 9),
             source_path_length: 5,
             operation: MountOperation::Move,
-            user: FileUser::ROOT,
+            subject: handle,
         })),
         BrokerOperation::File(FileRequest::Chdir {
             pending_child: Some(ProcessId(77)),
@@ -531,13 +564,13 @@ fn request_codec_round_trips_all_variants() {
                 pending_child: Some(ProcessId(77))
             },
             path: sequence(14, 9),
-            user: FileUser::ROOT,
+            subject: handle,
         }),
         BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::File {
                 fd: GuestFd(7),
-                operation: crate::fd::FdFileOperation::Chdir(FileUser::ROOT)
+                operation: crate::fd::FdFileOperation::Chdir(handle)
             },
         }),
         BrokerOperation::File(FileRequest::GetCwd {
@@ -546,12 +579,15 @@ fn request_codec_round_trips_all_variants() {
         }),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(ProcessId(77)),
-            operation: FdOperation::Stat(FileTarget::Cwd),
+            operation: FdOperation::Stat {
+                target: FileTarget::Cwd,
+                subject: handle,
+            },
         }),
         fd(FdOperation::FileAttribute {
             target: FileTarget::Cwd,
             operation: FileAttributeOperation::SetTimes {
-                user: FileUser::ROOT,
+                subject: handle,
                 times: SetFileTimes {
                     access: FileTimeUpdate::Omit,
                     modify: FileTimeUpdate::Now
@@ -564,7 +600,7 @@ fn request_codec_round_trips_all_variants() {
                 fd: GuestFd(3)
             },
             path: sequence(14, 42),
-            user: FileUser::ROOT,
+            subject: handle,
             follow: false,
         }),
         BrokerOperation::File(FileRequest::SetProcessExecutable(handle)),
@@ -572,13 +608,14 @@ fn request_codec_round_trips_all_variants() {
             pending_child: Some(ProcessId(77)),
             operation: FdOperation::FileAttribute {
                 target: FileTarget::Cwd,
-                operation: FileAttributeOperation::Chown {
-                    user: FileUser {
-                        user: 1000,
-                        group: 1001
-                    },
-                    owner: Some(23),
+                operation: FileAttributeOperation::SetSecurity {
+                    subject: handle,
+                    owner: Some(Principal {
+                        domain: DomainId(1),
+                        id: PrincipalId(23),
+                    }),
                     group: None,
+                    access: None,
                     allow_path: true,
                 },
             },
@@ -729,16 +766,21 @@ fn request_codec_round_trips_all_variants() {
             kind: HostNameKind::Domain,
             name: sequence(0, 0),
         })),
+        BrokerOperation::Process(ProcessRequest::GetAuthority(largest_sequence)),
+        BrokerOperation::Process(ProcessRequest::RestrictAuthority(
+            RestrictAuthorityRequest {
+                process_id: process_id(u32::MAX),
+                terms: largest_sequence,
+            }
+        )),
+        BrokerOperation::Process(ProcessRequest::CreateSubject(sequence(1, 2))),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(process_id(u32::MAX)),
             operation: FdOperation::Socket {
                 socket: SocketTarget::Retry(u64::MAX),
                 operation: FdSocketOperation::Bind {
                     address: FdSocketAddress::Unix(largest_sequence),
-                    user: FileUser {
-                        user: 1000,
-                        group: u32::MAX
-                    },
+                    subject: ObjectHandle(u64::MAX),
                     mode: FileMode::from_bits(0o755).unwrap(),
                 },
             },
@@ -750,6 +792,7 @@ fn request_codec_round_trips_all_variants() {
                 send: SocketSend {
                     fds: 253,
                     destination: SocketDestination::Unix(109),
+                    subject: ObjectHandle(u64::MAX),
                     nonblocking: true,
                     more: true,
                     valid: 99,
@@ -791,7 +834,7 @@ fn request_codec_round_trips_all_variants() {
                 object: FdCreate::Open(OpenFileRequest {
                     dir: PathAnchor::Object(handle),
                     path: largest_sequence,
-                    user: FileUser { user: 1, group: 2 },
+                    subject: handle,
                     access: FileAccessMode::ReadOnly,
                     flags: FileOpenFlags::NONE,
                     mode: FileMode::empty(),
@@ -828,13 +871,13 @@ fn request_codec_round_trips_all_variants() {
     let socket_operations = [
         FdSocketOperation::Bind {
             address,
-            user: FileUser::ROOT,
+            subject: ObjectHandle(3),
             mode: FileMode::empty(),
         },
         FdSocketOperation::Listen(16),
         FdSocketOperation::Connect {
             address: Some(address),
-            user: FileUser::ROOT,
+            subject: ObjectHandle(3),
             restart: false,
         },
         FdSocketOperation::Name {
@@ -877,6 +920,8 @@ fn request_codec_round_trips_all_variants() {
         );
     }
     assert_eq!(maximum_encoded_size, MAX_ENCODED_ACTIVE_MESSAGE_SIZE);
+    // The largest request is a rename between two object anchors.
+    assert_eq!(MAX_ENCODED_ACTIVE_MESSAGE_SIZE, 110);
 }
 
 #[test]
@@ -893,6 +938,119 @@ fn flag_bits_round_trip_unmasked() {
     assert!(ReceiveFromFlags(unsupported).has_unsupported_bits());
     assert!(!ReceiveFromFlags::PEEK.has_unsupported_bits());
     assert!(ReceiveFromFlags::PEEK.contains(ReceiveFromFlags::PEEK));
+}
+
+fn principals(domain: u32, count: usize) -> Vec<Principal> {
+    (0..count)
+        .map(|id| Principal {
+            domain: DomainId(domain),
+            id: PrincipalId(u32::try_from(id).unwrap()),
+        })
+        .collect()
+}
+
+fn largest_pattern() -> PrincipalPattern {
+    PrincipalPattern {
+        exact: principals(1, MAX_SET_PRINCIPALS),
+        domains: (0..MAX_SET_DOMAINS)
+            .map(|domain| DomainId(u32::try_from(domain).unwrap()))
+            .collect(),
+    }
+}
+
+fn largest_term() -> AuthorityTerm {
+    AuthorityTerm {
+        owners: largest_pattern(),
+        groups: largest_pattern(),
+        required: principals(2, MAX_SET_PRINCIPALS),
+        optional: largest_pattern(),
+        privileges: Privileges::all(),
+    }
+}
+
+fn largest_subject() -> Subject {
+    Subject {
+        owner: Principal::UNMAPPED,
+        group: principals(4, 1)[0],
+        identities: principals(5, MAX_SET_PRINCIPALS),
+        privileges: Privileges::all(),
+    }
+}
+
+#[test]
+fn credential_codec_round_trips_values_as_given() {
+    // Repeats, order and unknown privilege bits are the broker's to judge.
+    let mut term = largest_term();
+    term.privileges = Privileges::from_bits_retain(u32::MAX);
+    let terms = vec![term.clone(), AuthorityTerm::default(), term];
+    assert_eq!(decode_terms(&encode_terms(&terms).unwrap()), Ok(terms));
+    assert_eq!(decode_terms(&encode_terms(&[]).unwrap()), Ok(vec![]));
+
+    let largest = encode_terms(&vec![largest_term(); MAX_AUTHORITY_TERMS]).unwrap();
+    assert_eq!(largest.len(), MAX_ENCODED_TERMS_SIZE as usize);
+
+    let mut subject = largest_subject();
+    let encoded = encode_subject(&subject).unwrap();
+    assert_eq!(encoded.len(), MAX_ENCODED_SUBJECT_SIZE as usize);
+    assert_eq!(decode_subject(&encoded), Ok(subject.clone()));
+    subject.identities = principals(5, 2).repeat(2);
+    assert_eq!(
+        decode_subject(&encode_subject(&subject).unwrap()),
+        Ok(subject)
+    );
+}
+
+#[test]
+fn credential_codec_rejects_values_beyond_protocol_limits() {
+    let terms = vec![AuthorityTerm::default(); MAX_AUTHORITY_TERMS + 1];
+    assert_eq!(encode_terms(&terms), Err(CredentialCodecError::TooLarge));
+    let mut term = largest_term();
+    term.optional.domains.push(DomainId(1));
+    assert_eq!(encode_terms(&[term]), Err(CredentialCodecError::TooLarge));
+    let mut subject = largest_subject();
+    subject.identities.push(Principal::UNMAPPED);
+    assert_eq!(
+        encode_subject(&subject),
+        Err(CredentialCodecError::TooLarge)
+    );
+
+    // A count above its limit is rejected even if its elements follow.
+    let default_term = encode_terms(&[AuthorityTerm::default()]).unwrap();
+    let mut encoded = encode_terms(&vec![AuthorityTerm::default(); MAX_AUTHORITY_TERMS]).unwrap();
+    encoded.extend_from_slice(&default_term[2..]);
+    encoded[..2].copy_from_slice(
+        &u16::try_from(MAX_AUTHORITY_TERMS + 1)
+            .unwrap()
+            .to_le_bytes(),
+    );
+    assert_eq!(decode_terms(&encoded), Err(CredentialCodecError::Malformed));
+    let mut encoded = encode_subject(&largest_subject()).unwrap();
+    let identities_end = encoded.len() - 4;
+    encoded.splice(identities_end..identities_end, [0; 8]);
+    encoded[16..18].copy_from_slice(&u16::try_from(MAX_SET_PRINCIPALS + 1).unwrap().to_le_bytes());
+    assert_eq!(
+        decode_subject(&encoded),
+        Err(CredentialCodecError::Malformed)
+    );
+}
+
+#[test]
+fn credential_codec_rejects_malformed_encodings() {
+    let terms = encode_terms(&[largest_term()]).unwrap();
+    let subject = encode_subject(&largest_subject()).unwrap();
+    let mut trailing = terms.clone();
+    trailing.push(0);
+    for encoded in [&terms[..terms.len() - 1], &trailing] {
+        assert_eq!(decode_terms(encoded), Err(CredentialCodecError::Malformed));
+    }
+    let mut trailing = subject.clone();
+    trailing.push(0);
+    for encoded in [&subject[..subject.len() - 1], &trailing] {
+        assert_eq!(
+            decode_subject(encoded),
+            Err(CredentialCodecError::Malformed)
+        );
+    }
 }
 
 #[test]
@@ -1187,7 +1345,14 @@ fn response_codec_round_trips_all_variants() {
             file_type: FileType::AnonymousInode,
             mode: FileMode::RUSR | FileMode::WUSR,
             size: 0,
-            owner: FileUser::ROOT,
+            owner: Principal {
+                domain: DomainId(1),
+                id: PrincipalId(0),
+            },
+            group: Principal {
+                domain: DomainId(2),
+                id: PrincipalId(0),
+            },
             node_info: FileNodeInfo {
                 dev: 0,
                 ino: 0,
@@ -1299,7 +1464,14 @@ fn response_codec_round_trips_all_variants() {
             file_type: FileType::Fifo,
             mode: FileMode::RUSR,
             size: 0,
-            owner: FileUser::ROOT,
+            owner: Principal {
+                domain: DomainId(1),
+                id: PrincipalId(0),
+            },
+            group: Principal {
+                domain: DomainId(2),
+                id: PrincipalId(0),
+            },
             node_info: FileNodeInfo {
                 dev: 0,
                 ino: 0,
@@ -1339,9 +1511,13 @@ fn response_codec_round_trips_all_variants() {
             file_type: FileType::CharacterDevice,
             mode: FileMode::from_bits(0o620).unwrap(),
             size: u64::MAX,
-            owner: FileUser {
-                user: u32::MAX,
-                group: u32::MAX
+            owner: Principal {
+                domain: DomainId(u32::MAX),
+                id: PrincipalId(u32::MAX),
+            },
+            group: Principal {
+                domain: DomainId(u32::MAX),
+                id: PrincipalId(u32::MAX),
             },
             node_info: FileNodeInfo {
                 dev: u64::MAX,
@@ -1368,9 +1544,13 @@ fn response_codec_round_trips_all_variants() {
             file_type: FileType::CharacterDevice,
             mode: FileMode::from_bits(0o620).unwrap(),
             size: u64::MAX,
-            owner: FileUser {
-                user: u32::MAX,
-                group: u32::MAX
+            owner: Principal {
+                domain: DomainId(u32::MAX),
+                id: PrincipalId(u32::MAX),
+            },
+            group: Principal {
+                domain: DomainId(u32::MAX),
+                id: PrincipalId(u32::MAX),
             },
             node_info: FileNodeInfo {
                 dev: u64::MAX,
@@ -1386,8 +1566,8 @@ fn response_codec_round_trips_all_variants() {
                 crate::terminal::TerminalSettings::default()
             )
         )),
-        BrokerResult::File(FileResponse::Chmod),
-        BrokerResult::File(FileResponse::Chown),
+        BrokerResult::File(FileResponse::SetSecurity),
+        BrokerResult::File(FileResponse::CheckAccess),
         BrokerResult::File(FileResponse::Unlink),
         BrokerResult::File(FileResponse::Mkdir),
         BrokerResult::File(FileResponse::Mount),
@@ -1523,7 +1703,11 @@ fn response_codec_round_trips_all_variants() {
             domain: 0
         })),
         BrokerResult::Process(ProcessResponse::SetHostName),
+        BrokerResult::Process(ProcessResponse::GetAuthority(u32::MAX)),
+        BrokerResult::Process(ProcessResponse::RestrictAuthority),
+        BrokerResult::Process(ProcessResponse::CreateSubject(ObjectHandle(u64::MAX))),
         BrokerResult::Error(ErrorCode::PolicyDenied),
+        BrokerResult::Error(ErrorCode::StaleSubject),
         BrokerResult::Error(ErrorCode::WouldBlock),
         BrokerResult::Error(ErrorCode::NonBlockingWouldBlock),
         BrokerResult::Error(ErrorCode::PeerClosed),
@@ -1561,7 +1745,7 @@ fn response_codec_round_trips_all_variants() {
             Err(WireError::WrongMessagePhase)
         );
     }
-    assert_eq!(maximum_encoded_size, 100);
+    assert_eq!(maximum_encoded_size, 108);
 }
 
 #[test]
@@ -1635,7 +1819,10 @@ fn decode_rejects_malformed_handshake_request_frames() {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::Fd(FdRequest {
                 pending_child: None,
-                operation: FdOperation::Stat(FileTarget::Fd(GuestFd(3))),
+                operation: FdOperation::Stat {
+                    target: FileTarget::Fd(GuestFd(3)),
+                    subject: ObjectHandle(13),
+                },
             }),
         })),
         Err(WireError::WrongMessagePhase)
@@ -1976,7 +2163,10 @@ fn decode_rejects_malformed_request_frames() {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            operation: FdOperation::Stat(FileTarget::Fd(GuestFd(3))),
+            operation: FdOperation::Stat {
+                target: FileTarget::Fd(GuestFd(3)),
+                subject: ObjectHandle(13),
+            },
         }),
     });
     frame.push(0xff);
@@ -2011,7 +2201,7 @@ fn file_time_requests_round_trip() {
                 let times = SetFileTimes { access, modify };
                 let operation = BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
                     handle: ObjectHandle(u64::MAX),
-                    user: FileUser { user: 2, group: 3 },
+                    subject: ObjectHandle(u64::MAX),
                     times,
                 }));
                 assert_eq!(operation.shared_buffer(), None);
@@ -2043,7 +2233,7 @@ fn decode_rejects_invalid_file_time_requests() {
             request_id: TEST_REQUEST_ID,
             operation: BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
                 handle: ObjectHandle(7),
-                user: FileUser::ROOT,
+                subject: ObjectHandle(8),
                 times,
             })),
         })
@@ -2090,7 +2280,14 @@ fn decode_rejects_invalid_file_status_times() {
         file_type: FileType::RegularFile,
         mode: FileMode::default(),
         size: 0,
-        owner: FileUser::ROOT,
+        owner: Principal {
+            domain: DomainId(1),
+            id: PrincipalId(0),
+        },
+        group: Principal {
+            domain: DomainId(2),
+            id: PrincipalId(0),
+        },
         node_info: FileNodeInfo {
             dev: 1,
             ino: 2,
@@ -2144,7 +2341,7 @@ fn decode_rejects_malformed_fs_request_frames() {
         operation: BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: PathAnchor::None,
             path: sequence(1, 9),
-            user: FileUser { user: 2, group: 3 },
+            subject: ObjectHandle(13),
             access: FileAccessMode::ReadOnly,
             flags: FileOpenFlags::CREATE,
             mode: FileMode::from_bits(0o640).unwrap(),
@@ -2201,22 +2398,80 @@ fn decode_rejects_malformed_fs_request_frames() {
     });
     *invalid_whence.last_mut().unwrap() = 0xff;
     assert_eq!(decode_request(&invalid_whence), Err(WireError::InvalidTag));
+}
 
-    let chown = BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::File(FileRequest::Chown(ChownFileRequest {
-            dir: PathAnchor::None,
-            path: sequence(1, 9),
-            acting_user: FileUser { user: 0, group: 0 },
-            follow_symlinks: true,
-            user: Some(2),
-            group: None,
-        })),
+#[test]
+fn set_file_security_payload_round_trips() {
+    let largest = SetFileSecurity {
+        owner: Some(Principal {
+            domain: DomainId(u32::MAX),
+            id: PrincipalId(u32::MAX),
+        }),
+        group: Some(Principal {
+            domain: DomainId(1),
+            id: PrincipalId(2),
+        }),
+        access: Some(FileMode::all()),
     };
-    let mut invalid_user = encode_request(&chown);
-    let user_tag = invalid_user.len() - 6;
-    invalid_user[user_tag] = 2;
-    assert_eq!(decode_request(&invalid_user), Err(WireError::InvalidTag));
+    let unchanged = SetFileSecurity {
+        owner: None,
+        group: None,
+        access: None,
+    };
+    for change in [largest, unchanged] {
+        for path in ["", "/a/b", "relative"] {
+            assert_eq!(
+                SetFileSecurity::decode_path(&change.encode_path(path)),
+                Ok((change, path))
+            );
+        }
+    }
+    // A path of Linux's PATH_MAX still fits one slot behind the largest change.
+    let path = "a".repeat(4096);
+    let payload = largest.encode_path(&path);
+    assert_eq!(payload.len(), SetFileSecurity::MAX_SIZE + path.len());
+    assert!(payload.len() <= SHARED_BUFFER_SLOT_SIZE as usize);
+    assert_eq!(
+        SetFileSecurity::decode_path(&payload),
+        Ok((largest, path.as_str()))
+    );
+}
+
+#[test]
+fn set_file_security_payload_rejects_malformed_prefixes() {
+    let change = SetFileSecurity {
+        owner: Some(Principal {
+            domain: DomainId(1),
+            id: PrincipalId(2),
+        }),
+        group: None,
+        access: Some(FileMode::from_bits(0o640).unwrap()),
+    };
+    let payload = change.encode_path("/file");
+    let prefix = payload.len() - "/file".len();
+    for length in 0..prefix {
+        assert_eq!(
+            SetFileSecurity::decode_path(&payload[..length]),
+            Err(WireError::TruncatedFrame)
+        );
+    }
+    // The owner, group and access tags, then mode bits outside `FileMode`.
+    let group_tag = 1 + 8;
+    let access_tag = group_tag + 1;
+    for (at, value) in [(0, 2), (group_tag, 2), (access_tag, 2), (prefix - 1, 0xff)] {
+        let mut invalid = payload.clone();
+        invalid[at] = value;
+        assert_eq!(
+            SetFileSecurity::decode_path(&invalid),
+            Err(WireError::InvalidTag)
+        );
+    }
+    let mut invalid_path = payload;
+    invalid_path.push(0xff);
+    assert_eq!(
+        SetFileSecurity::decode_path(&invalid_path),
+        Err(WireError::InvalidTag)
+    );
 }
 
 #[test]
@@ -2227,7 +2482,14 @@ fn decode_rejects_malformed_fs_response_frames() {
             file_type: FileType::RegularFile,
             mode: FileMode::from_bits(0o640).unwrap(),
             size: 17,
-            owner: FileUser { user: 2, group: 3 },
+            owner: Principal {
+                domain: DomainId(1),
+                id: PrincipalId(2),
+            },
+            group: Principal {
+                domain: DomainId(2),
+                id: PrincipalId(3),
+            },
             node_info: FileNodeInfo {
                 dev: 5,
                 ino: 7,

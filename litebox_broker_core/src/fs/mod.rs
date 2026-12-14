@@ -20,6 +20,7 @@ pub mod devices;
 pub mod errors;
 mod flock;
 pub mod fuse;
+pub mod identity;
 pub mod in_mem;
 #[doc(hidden)]
 pub mod inode_allocator;
@@ -38,14 +39,15 @@ mod tests;
 pub use litebox_broker_protocol::fs::{
     FileDirectoryEntry as DirEntry, FileMode as Mode, FileNodeInfo as NodeInfo,
     FileSeekWhence as SeekWhence, FileStatus, FileTimeUpdate, FileTimestamp, FileTimestamps,
-    FileType, FileUser as UserInfo, SetFileTimes,
+    FileType, SetFileTimes,
 };
 pub(crate) use service::{File, HeldFile, open_without_reference};
 pub use service::{
-    FileResult, FileService, UnsupportedFileService, bind_mount, chdir, chmod, chown, fchdir,
+    FileResult, FileService, UnsupportedFileService, bind_mount, chdir, check_access, fchdir,
     fd_map_shared, fd_operation, file_attribute_operation, getcwd, handle_path, handle_status,
     mkdir, mount_in_mem, move_mount, open, path_status, read, read_directory, read_link, rename,
-    rmdir, seek, set_path_times, set_process_executable, set_times, stat, symlink, unlink, write,
+    rmdir, seek, set_path_times, set_process_executable, set_security, set_times, stat, symlink,
+    unlink, write,
 };
 #[cfg(test)]
 pub(crate) use service::{handle_terminal, handle_terminal_access, terminal_control};

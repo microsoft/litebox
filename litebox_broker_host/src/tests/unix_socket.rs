@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
+use litebox_broker_core::test_support::privileged_subject;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     DupTarget, FdCreate, FdKind, FdOperation, FdRequest, FdResponse, FdSocketAddress,
@@ -18,7 +19,7 @@ use litebox_broker_protocol::unix_socket::{
 
 use crate::tests::fd::create_pipe_operation;
 use crate::tests::{
-    ROOT, handle_test_request_with_buffers, single_slot_sequence, test_broker, test_readiness_sink,
+    handle_test_request_with_buffers, single_slot_sequence, test_broker, test_readiness_sink,
     test_shared_buffers,
 };
 use crate::{complete_request, handle_request};
@@ -29,6 +30,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let root = privileged_subject(&process);
     let buffers = test_shared_buffers();
     let sink = test_readiness_sink();
     let request = |operation| {
@@ -70,7 +72,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
                     valid: u32::try_from(data.len())
                         .unwrap()
                         .saturating_sub(u32::from(fds) * 4),
-                    user: ROOT,
+                    subject: root,
                     ..SocketSend::default()
                 },
             },
@@ -102,7 +104,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
             socket: first.into(),
             operation: Op::Connect {
                 address: Some(FdSocketAddress::Unix(stage(3, &[0xff]))),
-                user: ROOT,
+                subject: root,
                 restart: false
             },
         }),

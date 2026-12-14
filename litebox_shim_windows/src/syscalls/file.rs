@@ -3507,7 +3507,7 @@ mod tests {
             )
             .unwrap();
         file.set_times(
-            task.fs_context.acting_user(),
+            &task.fs_context,
             &SetFileTimes {
                 access: FileTimeUpdate::Set(FileTimestamp {
                     seconds: -1,

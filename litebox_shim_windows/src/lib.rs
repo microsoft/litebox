@@ -26,6 +26,7 @@ use litebox::platform::{
 use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
 use litebox::sync::{Mutex, RawSyncPrimitivesProvider};
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::authority::{DomainId, Principal, PrincipalId, Privileges, Subject};
 use litebox_common_windows::loader::PAGE_SIZE;
 use litebox_common_windows::{NtSysno, Win32Sysno};
 use litebox_platform::sync::{RawMutex as _, RawMutexProvider};
@@ -410,6 +411,29 @@ where
     litebox.descriptor_table().entry_handle(&typed)
 }
 
+/// The numeric id of the single user a Windows guest acts as.
+const GUEST_ID: PrincipalId = PrincipalId(1000);
+
+/// The subject a Windows guest's file requests act as: the guest's single user, as numeric owner
+/// and group 1000 in `owner_domain` and `group_domain`, with no privileges.
+///
+/// The runner registers it and hands it to [`WindowsShimBuilder::new_with_litebox`].
+#[must_use]
+pub fn guest_subject(owner_domain: DomainId, group_domain: DomainId) -> Subject {
+    Subject {
+        owner: Principal {
+            domain: owner_domain,
+            id: GUEST_ID,
+        },
+        group: Principal {
+            domain: group_domain,
+            id: GUEST_ID,
+        },
+        identities: Vec::new(),
+        privileges: Privileges::empty(),
+    }
+}
+
 /// Builds a Windows NT shim instance.
 pub struct WindowsShimBuilder<Platform: ShimPlatform> {
     platform: &'static Platform,
@@ -417,10 +441,12 @@ pub struct WindowsShimBuilder<Platform: ShimPlatform> {
     process_id: usize,
     parent_id: Option<usize>,
     initial_thread: litebox::thread::Thread,
+    fs_context: litebox::fs::Context,
 }
 
 impl<Platform: ShimPlatform> WindowsShimBuilder<Platform> {
-    /// Creates a builder backed by an existing LiteBox instance.
+    /// Creates a builder backed by an existing LiteBox instance, whose file requests act as
+    /// `fs_context`'s subject.
     #[must_use]
     pub fn new_with_litebox(
         platform: &'static Platform,
@@ -428,6 +454,7 @@ impl<Platform: ShimPlatform> WindowsShimBuilder<Platform> {
         process_id: usize,
         parent_id: Option<usize>,
         initial_thread: litebox::thread::Thread,
+        fs_context: litebox::fs::Context,
     ) -> Self {
         Self {
             platform,
@@ -435,6 +462,7 @@ impl<Platform: ShimPlatform> WindowsShimBuilder<Platform> {
             process_id,
             parent_id,
             initial_thread,
+            fs_context,
         }
     }
 
@@ -447,13 +475,17 @@ impl<Platform: ShimPlatform> WindowsShimBuilder<Platform> {
     pub fn build(self) -> WindowsShim<Platform> {
         debug_assert_ne!(self.initial_thread.id() as usize, self.process_id);
         let litebox = Arc::new(self.litebox);
-        let fs = Arc::new(fs::Fs::regular(Arc::clone(&litebox)));
+        let fs = Arc::new(fs::Fs::regular(
+            Arc::clone(&litebox),
+            self.fs_context.clone(),
+        ));
         let global = Arc::new(GlobalState {
             platform: self.platform,
             page_manager: WindowsPageManager::new(self.platform),
-            registry: syscalls::registry::RegistryStore::new(fs::Fs::registry(Arc::clone(
-                &litebox,
-            ))),
+            registry: syscalls::registry::RegistryStore::new(fs::Fs::registry(
+                Arc::clone(&litebox),
+                self.fs_context,
+            )),
             wnf_states: syscalls::wnf::WnfStateStore::new(
                 syscalls::wnf::WnfStateStoreData::default(),
             ),
@@ -584,8 +616,8 @@ impl<Platform: ShimPlatform> WindowsShim<Platform> {
                 task: Task {
                     global: self.0.clone(),
                     process: process.clone(),
+                    fs_context: fs.context().clone(),
                     fs,
-                    fs_context: litebox::fs::Context::new(),
                     wait_state: wait::WaitState::new(self.0.platform),
                     io_completion_worker: Mutex::new(syscalls::iocp::IoCompletionWorkerState::new()),
                     entry_point: load_info.entry_point,

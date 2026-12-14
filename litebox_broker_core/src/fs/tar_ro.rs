@@ -36,18 +36,20 @@ use tar_core::{EntryType, PAX_GID, PAX_MTIME, PAX_SIZE, PAX_UID, PaxExtensions};
 use super::{DirEntry, FileType};
 
 use super::{
-    Mode, NodeInfo, OFlags, UserInfo,
+    Mode, NodeInfo, OFlags,
     backend::{
-        Caller, CreationMetadata, DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck,
-        PermissionInfo, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+        Caller, DirHandle, Enforcer, FileHandle, HandleRef, LinkTarget, PermissionCheck,
+        Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
     },
     errors::{
-        ChmodError, ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
-        RenameError, ResolutionError, RmdirError, SymlinkError, TruncateError, UnlinkError,
-        WalkError, WriteError,
+        MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError, ResolutionError,
+        RmdirError, SetSecurityError, SymlinkError, TruncateError, UnlinkError, WalkError,
+        WriteError,
     },
+    identity::Ownership,
     inode_allocator::InodeAllocator,
 };
+use crate::descriptor::{CheckedOwnership, FileKind, SecurityChange, SecurityDescriptor};
 
 /// Block size for file system I/O operations
 // TODO(jayb): Determine appropriate block size
@@ -63,11 +65,14 @@ pub struct TarRo {
 impl TarRo {
     fn resolved_dir<'a>(&self, dir: TarRoDirHandle) -> ResolvedDir<'a> {
         let indexed = &self.tar_index.dirs[dir.idx];
-        let permissions = PermissionCheck::ByResolver(PermissionInfo {
-            mode: indexed.mode,
-            owner: indexed.owner.unwrap_or(DEFAULT_DIRECTORY_OWNER),
-            on_read_only_fs: true,
-        });
+        let permissions = PermissionCheck {
+            enforcer: Enforcer::Resolver(
+                self.tar_index
+                    .dir_owner(indexed)
+                    .descriptor(FileKind::Directory, indexed.mode),
+            ),
+            read_only: true,
+        };
         ResolvedDir::from_typed::<Self>(dir, permissions)
     }
 
@@ -135,9 +140,9 @@ impl TarRo {
 
     /// The mode and owner of the root.
     #[must_use]
-    pub fn root_mode_and_owner(&self) -> (Mode, UserInfo) {
+    pub fn root_mode_and_owner(&self) -> (Mode, Ownership) {
         let root = &self.tar_index.dirs[self.root];
-        (root.mode, root.owner.unwrap_or(DEFAULT_DIRECTORY_OWNER))
+        (root.mode, self.tar_index.dir_owner(root))
     }
 }
 
@@ -168,7 +173,7 @@ impl super::backend::Backend for TarRo {
         _caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut current = from;
         for (index, component) in components.iter().enumerate() {
@@ -176,10 +181,10 @@ impl super::backend::Backend for TarRo {
                 component: Some(index),
                 error,
             };
-            let PermissionCheck::ByResolver(permissions) = &current.permissions else {
+            let Enforcer::Resolver(descriptor) = &current.permissions.enforcer else {
                 unreachable!()
             };
-            authorize_dir_lookup(permissions).map_err(fail)?;
+            authorize_dir_lookup(descriptor).map_err(fail)?;
             let dir = current.into_typed::<Self>();
             match self.tar_index.dirs[dir.idx].children.get(*component) {
                 Some(IndexedChild::Dir(idx)) => {
@@ -196,11 +201,12 @@ impl super::backend::Backend for TarRo {
                     return Ok(Resolution::Found(ResolvedTarget::File(
                         ResolvedFile::from_typed::<Self>(
                             TarRoFileHandle { idx: *idx },
-                            PermissionCheck::ByResolver(PermissionInfo {
-                                mode: file.mode,
-                                owner: file.owner,
-                                on_read_only_fs: true,
-                            }),
+                            PermissionCheck {
+                                enforcer: Enforcer::Resolver(
+                                    file.owner.descriptor(file.file_type().into(), file.mode),
+                                ),
+                                read_only: true,
+                            },
                             file.file_type(),
                         ),
                     )));
@@ -388,7 +394,8 @@ impl super::backend::Backend for TarRo {
                     mode: file.mode,
                     size: u64::try_from(self.tar_index.file_data(idx).len())
                         .map_err(|_| super::errors::FileStatusError::Io)?,
-                    owner: file.owner,
+                    owner: file.owner.owner,
+                    group: file.owner.group,
                     times: file.times,
                     node_info: file.node_info,
                     blksize: BLOCK_SIZE,
@@ -396,11 +403,13 @@ impl super::backend::Backend for TarRo {
             }
             HandleRef::Dir(h) => {
                 let dir = &self.tar_index.dirs[h.get_typed::<Self>().idx];
+                let owner = self.tar_index.dir_owner(dir);
                 Ok(super::FileStatus {
                     file_type: FileType::Directory,
                     mode: dir.mode,
                     size: super::DEFAULT_DIRECTORY_SIZE,
-                    owner: dir.owner.unwrap_or(DEFAULT_DIRECTORY_OWNER),
+                    owner: owner.owner,
+                    group: owner.group,
                     times: dir.times,
                     node_info: dir.node_info,
                     blksize: BLOCK_SIZE,
@@ -434,7 +443,7 @@ impl super::backend::Backend for TarRo {
         &self,
         _dir: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         Err(OpenError::ReadOnlyFileSystem)
     }
@@ -444,7 +453,7 @@ impl super::backend::Backend for TarRo {
         _dir: ResolvedDir<'_>,
         _name: &str,
         _target: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         Err(SymlinkError::ReadOnlyFileSystem)
     }
@@ -453,7 +462,7 @@ impl super::backend::Backend for TarRo {
         &self,
         _dir: ResolvedDir<'_>,
         _name: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
@@ -484,42 +493,22 @@ impl super::backend::Backend for TarRo {
         Err(super::errors::SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(
+    fn set_security(
         &self,
-        _h: ResolvedTarget<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
+        _target: ResolvedTarget<'_>,
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         _h: HandleRef<'_>,
-        _mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        Err(ChmodError::ReadOnlyFileSystem)
-    }
-
-    fn try_chown_handle(
-        &self,
-        _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
-    }
-
-    fn chown(
-        &self,
-        _h: ResolvedTarget<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        Err(ChownError::ReadOnlyFileSystem)
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
+        Err(SetSecurityError::ReadOnlyFileSystem)
     }
 }
 
@@ -530,7 +519,7 @@ struct IndexedFile {
     content: IndexedContent,
     times: Option<super::FileTimestamps>,
     mode: Mode,
-    owner: UserInfo,
+    owner: Ownership,
     node_info: NodeInfo,
 }
 
@@ -556,7 +545,7 @@ struct IndexedDir {
     times: Option<super::FileTimestamps>,
     mode: Mode,
     /// Set by the directory's own archive entry, or else by the first entry beneath it.
-    owner: Option<UserInfo>,
+    owner: Option<Ownership>,
     /// Whether the directory has an archive entry of its own, rather than only entries beneath it.
     archived: bool,
     node_info: NodeInfo,
@@ -566,7 +555,7 @@ struct IndexedDir {
 impl IndexedDir {
     fn new(
         parent: Option<usize>,
-        owner: Option<UserInfo>,
+        owner: Option<Ownership>,
         inode_allocator: &InodeAllocator,
     ) -> Self {
         Self {
@@ -592,6 +581,9 @@ struct TarIndex {
     files: Vec<IndexedFile>,
     /// The root directory is at index 0.
     dirs: Vec<IndexedDir>,
+    /// The owner of a directory with no entry at or beneath it, which is only the root of an
+    /// archive with no indexed entries.
+    empty_archive: Ownership,
 }
 
 impl TarIndex {
@@ -601,6 +593,7 @@ impl TarIndex {
             tar_data: alloc::borrow::Cow::Borrowed(&[]),
             files: Vec::new(),
             dirs: alloc::vec![IndexedDir::new(None, None, &inode_allocator)],
+            empty_archive: inode_allocator.setting().empty_archive,
         };
         for entry in archive_entries(&tar_data) {
             let (entry, data_range) = entry.unwrap_or_else(|error| panic!("{error}"));
@@ -626,9 +619,10 @@ impl TarIndex {
             return;
         };
         let mode = Mode::from_bits_truncate(u16::try_from(entry.mode & 0o777).unwrap());
-        let owner = UserInfo {
-            user: u32::try_from(entry.uid).unwrap_or(OVERFLOW_ID),
-            group: u32::try_from(entry.gid).unwrap_or(OVERFLOW_ID),
+        let identities = inode_allocator.setting().identities;
+        let owner = Ownership {
+            owner: identities.owner(entry.uid),
+            group: identities.group(entry.gid),
         };
         // tar only records mtime; report it for all three.
         let times = i64::try_from(entry.mtime).ok().map(|seconds| {
@@ -729,7 +723,7 @@ impl TarIndex {
         &mut self,
         path: &str,
         components: &[&str],
-        owner: UserInfo,
+        owner: Ownership,
         inode_allocator: &InodeAllocator,
     ) -> usize {
         let mut dir = 0;
@@ -753,6 +747,11 @@ impl TarIndex {
         }
         self.dirs[dir].owner.get_or_insert(owner);
         dir
+    }
+
+    /// The owner of `dir`.
+    fn dir_owner(&self, dir: &IndexedDir) -> Ownership {
+        dir.owner.unwrap_or(self.empty_archive)
     }
 
     /// The content of a regular file, or the target of a symlink.
@@ -920,11 +919,3 @@ const DEFAULT_DIR_MODE: Mode =
     Mode::from_bits(Mode::RWXU.bits() | Mode::RWXG.bits() | Mode::RWXO.bits()).unwrap();
 
 const SYMLINK_MODE: Mode = DEFAULT_DIR_MODE;
-
-const DEFAULT_DIRECTORY_OWNER: UserInfo = UserInfo {
-    user: 1000,
-    group: 1000,
-};
-
-/// The id that user and group ids beyond `u32` map to: Linux's default overflow id.
-const OVERFLOW_ID: u32 = 65534;

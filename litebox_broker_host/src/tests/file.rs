@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use litebox_broker_core::CallerCredential;
+use litebox_broker_core::test_support::privileged_subject;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::{
@@ -9,15 +10,16 @@ use litebox_broker_protocol::fs::{
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
     HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
     MountOperation, OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest,
-    ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileTimes, SetStatusFlagsRequest,
-    SetTimesFileRequest, WriteFileRequest, WriteFileResponse, decode_directory_entries,
+    ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileSecurity, SetFileTimes,
+    SetSecurityFileRequest, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest,
+    WriteFileResponse, decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex};
 use litebox_broker_protocol::terminal::TerminalOperation;
 
 use crate::tests::{
-    ROOT, handle_test_request, handle_test_request_with_buffers, sequence, single_slot_sequence,
+    handle_test_request, handle_test_request_with_buffers, sequence, single_slot_sequence,
     test_broker, test_readiness_sink, test_shared_buffers,
 };
 use crate::{RequestFailure, handle_request};
@@ -28,6 +30,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let root = privileged_subject(&process);
     let shared_buffers = test_shared_buffers();
     shared_buffers
         .write(SharedBufferSlotIndex(0), b"/file")
@@ -37,7 +40,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
         BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: litebox_broker_protocol::fs::PathAnchor::None,
             path: single_slot_sequence(0, 5),
-            user: ROOT,
+            subject: root,
             access: FileAccessMode::ReadWrite,
             flags: FileOpenFlags::CREATE,
             mode: FileMode::from_bits(0o600).unwrap(),
@@ -101,7 +104,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
         BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: litebox_broker_protocol::fs::PathAnchor::None,
             path: single_slot_sequence(3, 1),
-            user: ROOT,
+            subject: root,
             access: FileAccessMode::ReadOnly,
             flags: FileOpenFlags::DIRECTORY,
             mode: FileMode::default(),
@@ -147,7 +150,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
             &process,
             BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
                 handle: opened.handle,
-                user: ROOT,
+                subject: root,
                 times: SetFileTimes {
                     access: FileTimeUpdate::Set(explicit),
                     modify: FileTimeUpdate::Set(modified),
@@ -184,7 +187,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
             &process,
             BrokerOperation::File(FileRequest::SetTimes(SetTimesFileRequest {
                 handle: opened.handle,
-                user: ROOT,
+                subject: root,
                 times: SetFileTimes {
                     access: FileTimeUpdate::Omit,
                     modify: FileTimeUpdate::Set(later),
@@ -199,7 +202,7 @@ fn association_shared_buffer_sequences_stage_file_data() {
         BrokerOperation::File(FileRequest::PathStatus(PathFileStatusRequest {
             dir: litebox_broker_protocol::fs::PathAnchor::None,
             path: single_slot_sequence(0, 5),
-            user: ROOT,
+            subject: root,
             follow_symlinks: true,
         })),
         &shared_buffers,
@@ -221,11 +224,88 @@ fn association_shared_buffer_sequences_stage_file_data() {
 }
 
 #[test]
+fn set_security_reads_its_change_ahead_of_the_path() {
+    let (broker, _) = test_broker();
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let root = privileged_subject(&process);
+    let shared_buffers = test_shared_buffers();
+    shared_buffers
+        .write(SharedBufferSlotIndex(0), b"/file")
+        .unwrap();
+    let BrokerResult::File(FileResponse::Open(opened)) = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::Open(OpenFileRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(0, 5),
+            subject: root,
+            access: FileAccessMode::ReadOnly,
+            flags: FileOpenFlags::CREATE,
+            mode: FileMode::from_bits(0o600).unwrap(),
+        })),
+        &shared_buffers,
+    ) else {
+        panic!("expected successful file open");
+    };
+    let payload = SetFileSecurity {
+        owner: None,
+        group: None,
+        access: Some(FileMode::from_bits(0o640).unwrap()),
+    }
+    .encode_path("/file");
+    shared_buffers
+        .write(SharedBufferSlotIndex(1), &payload)
+        .unwrap();
+    let set_security = |length| {
+        BrokerOperation::File(FileRequest::SetSecurity(SetSecurityFileRequest {
+            dir: litebox_broker_protocol::fs::PathAnchor::None,
+            path: single_slot_sequence(1, length),
+            subject: root,
+            follow_symlinks: true,
+        }))
+    };
+    assert_eq!(
+        handle_test_request_with_buffers(
+            &process,
+            set_security(u32::try_from(payload.len()).unwrap()),
+            &shared_buffers,
+        ),
+        BrokerResult::File(FileResponse::SetSecurity)
+    );
+    let BrokerResult::File(FileResponse::HandleStatus(status)) = handle_test_request_with_buffers(
+        &process,
+        BrokerOperation::File(FileRequest::HandleStatus(HandleFileStatusRequest {
+            handle: opened.handle,
+        })),
+        &shared_buffers,
+    ) else {
+        panic!("expected successful file handle status");
+    };
+    assert_eq!(status.mode, FileMode::from_bits(0o640).unwrap());
+    // A change cut short, or a payload longer than a slot.
+    for length in [3, SHARED_BUFFER_SLOT_SIZE + 1] {
+        assert_eq!(
+            handle_request(
+                &process,
+                set_security(length),
+                &shared_buffers,
+                &test_readiness_sink(),
+            ),
+            Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
+        );
+    }
+
+    process.close_object_reference(opened.handle).unwrap();
+}
+
+#[test]
 fn association_shared_buffer_sequence_mounts_tmpfs() {
     let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let root = privileged_subject(&process);
     let shared_buffers = test_shared_buffers();
     shared_buffers
         .write(SharedBufferSlotIndex(0), b"/mount")
@@ -237,7 +317,7 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
             BrokerOperation::File(FileRequest::Mkdir(MkdirFileRequest {
                 dir: litebox_broker_protocol::fs::PathAnchor::None,
                 path,
-                user: ROOT,
+                subject: root,
                 mode: FileMode::from_bits(0o755).unwrap(),
             })),
             &shared_buffers,
@@ -252,7 +332,7 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
                     paths: path,
                     source_path_length: 0,
                     operation: MountOperation::InMem,
-                    user: ROOT,
+                    subject: root,
                 })),
                 &shared_buffers,
             ),
@@ -274,7 +354,7 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
                     paths: single_slot_sequence(1, 7),
                     source_path_length: 6,
                     operation: MountOperation::Move,
-                    user: ROOT,
+                    subject: root,
                 })),
                 &shared_buffers,
             ),
@@ -293,7 +373,7 @@ fn association_shared_buffer_sequence_mounts_tmpfs() {
                     paths,
                     source_path_length,
                     operation: MountOperation::InMem,
-                    user: ROOT,
+                    subject: root,
                 })),
                 &shared_buffers,
                 &test_readiness_sink(),
@@ -309,6 +389,7 @@ fn active_request_queries_file_terminal() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let root = privileged_subject(&process);
     let shared_buffers = test_shared_buffers();
     let is_terminal = |path: &[u8]| {
         shared_buffers
@@ -322,7 +403,7 @@ fn active_request_queries_file_terminal() {
                     object: FdCreate::Open(OpenFileRequest {
                         dir: litebox_broker_protocol::fs::PathAnchor::None,
                         path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
-                        user: ROOT,
+                        subject: root,
                         access: FileAccessMode::WriteOnly,
                         flags: FileOpenFlags::NONE,
                         mode: FileMode::default(),
@@ -368,6 +449,7 @@ fn active_request_reads_file_handle_path() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let root = privileged_subject(&process);
     let shared_buffers = test_shared_buffers();
     let path = b"/dev/./stdout";
     shared_buffers
@@ -378,7 +460,7 @@ fn active_request_reads_file_handle_path() {
         BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: litebox_broker_protocol::fs::PathAnchor::None,
             path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
-            user: ROOT,
+            subject: root,
             access: FileAccessMode::WriteOnly,
             flags: FileOpenFlags::NONE,
             mode: FileMode::default(),
@@ -421,6 +503,7 @@ fn active_requests_change_file_status_flags() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    let root = privileged_subject(&process);
     let shared_buffers = test_shared_buffers();
     let path = b"/dev/stdout";
     shared_buffers
@@ -431,7 +514,7 @@ fn active_requests_change_file_status_flags() {
         BrokerOperation::File(FileRequest::Open(OpenFileRequest {
             dir: litebox_broker_protocol::fs::PathAnchor::None,
             path: single_slot_sequence(0, u32::try_from(path.len()).unwrap()),
-            user: ROOT,
+            subject: root,
             access: FileAccessMode::WriteOnly,
             flags: FileOpenFlags::APPEND,
             mode: FileMode::default(),

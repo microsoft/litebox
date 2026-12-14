@@ -7,13 +7,23 @@ use crate::fs::inode_allocator::InodeAllocators;
 use crate::fs::resolver::Resolver;
 use crate::readiness::tests::TestReadinessSink;
 use crate::test_platform::TestPlatform;
-use crate::test_support::TestBrokerBuilder;
+use crate::test_support::{TestBrokerBuilder, deployment_setting};
 use crate::{CallerCredential, PolicyEngine};
+use litebox_broker_protocol::authority::{Privileges, Subject};
 use litebox_broker_protocol::fd::FdInfo;
+use litebox_broker_protocol::fs::SetFileSecurity;
 use litebox_broker_protocol::unix_socket::MAX_UNIX_SOCKET_TRANSFER_SIZE;
 use std::vec;
 
-const USER: FileUser = FileUser::ROOT;
+const ROOT: &Subject = &crate::test_support::subject(0, 0, Privileges::all());
+
+/// Runs `f` with `subject` registered for `process` for the duration of the call.
+fn acting<T>(process: &BrokerProcess, subject: &Subject, f: impl FnOnce(ObjectHandle) -> T) -> T {
+    let handle = process.create_subject(subject.clone()).unwrap();
+    let result = f(handle);
+    process.close_object_reference(handle).unwrap();
+    result
+}
 
 fn install<const N: usize>(
     process: &BrokerProcess,
@@ -74,15 +84,13 @@ fn connect(
     process: &BrokerProcess,
     fd: GuestFd,
     address: &UnixSocketName,
-    user: FileUser,
+    user: &Subject,
 ) -> Result<UnixSocketResult<()>> {
     let file = open_file(process, fd)?;
-    super::connect(
-        process,
-        &Lease::new(&file, ObjectRights::WRITE)?,
-        address,
-        user,
-    )
+    let lease = Lease::new(&file, ObjectRights::WRITE)?;
+    acting(process, user, |subject| {
+        super::connect(process, process, &lease, address, subject)
+    })
 }
 
 fn send(
@@ -101,7 +109,24 @@ fn send(
         Ok(carrying) => carrying,
         Err(error) => return Ok(Err(error)),
     };
-    super::send(process, &lease, address, &mut carrying, &data, USER, false)
+    let mut send = |subject| {
+        super::send(
+            process,
+            process,
+            &lease,
+            address,
+            &mut carrying,
+            &data,
+            subject,
+            false,
+        )
+    };
+    if matches!(address, Some(UnixSocketName::Path(_))) {
+        acting(process, ROOT, send)
+    } else {
+        // Only a path lookup uses the subject, so a full reference quota stays full.
+        send(ObjectHandle(0))
+    }
 }
 
 fn shutdown(
@@ -209,13 +234,16 @@ impl Fixture {
 
     fn build(limits: BrokerCoreLimits, rights: ObjectRights) -> Self {
         let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
-            .with_limits(limits)
-            .with_file_service(Arc::new(fs))
-            .build()
-            .unwrap();
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(rights),
+            deployment_setting(),
+        )
+        .with_limits(limits)
+        .with_file_service(Arc::new(fs))
+        .build()
+        .unwrap();
         let process = broker
             .create_process(CallerCredential::Unauthenticated)
             .unwrap();
@@ -253,13 +281,17 @@ impl Fixture {
 
     fn bind(&self, fd: GuestFd, address: &UnixSocketName) -> UnixSocketResult<()> {
         let file = open_file(&self.process, fd).unwrap();
-        super::bind(
-            &self.process,
-            &Lease::new(&file, ObjectRights::WRITE).unwrap().socket,
-            address.clone(),
-            USER,
-            FileMode::RWXU,
-        )
+        let lease = Lease::new(&file, ObjectRights::WRITE).unwrap();
+        acting(&self.process, ROOT, |subject| {
+            super::bind(
+                &self.process,
+                &self.process,
+                &lease.socket,
+                address.clone(),
+                subject,
+                FileMode::RWXU,
+            )
+        })
         .unwrap()
     }
 
@@ -280,7 +312,7 @@ impl Fixture {
     }
 
     fn connect(&self, fd: GuestFd, address: &UnixSocketName) -> Result<UnixSocketResult<()>> {
-        connect(&self.process, fd, address, USER)
+        connect(&self.process, fd, address, ROOT)
     }
 
     fn accept(&self, listener: GuestFd) -> Result<UnixSocketResult<GuestFd>> {
@@ -458,6 +490,27 @@ fn stream_pairs_carry_bytes_in_both_directions() {
 }
 
 #[test]
+fn only_path_binds_resolve_the_subject() {
+    let fixture = Fixture::new();
+    // Binds with the socket's own handle, which is not a subject.
+    let bind = |address: &UnixSocketName| {
+        let fd = fixture.create(SocketType::Stream);
+        let file = open_file(&fixture.process, fd).unwrap();
+        let lease = Lease::new(&file, ObjectRights::WRITE).unwrap();
+        super::bind(
+            &fixture.process,
+            &fixture.process,
+            &lease.socket,
+            address.clone(),
+            handle_of(&fixture.process, fd),
+            FileMode::RWXU,
+        )
+    };
+    assert_eq!(bind(&abstract_name(b"server")), Ok(Ok(())));
+    assert_eq!(bind(&path("/server")), Err(BrokerError::InvalidRights));
+}
+
+#[test]
 fn path_listeners_accept_connections_with_names() {
     let fixture = Fixture::new();
     let address = path("/server");
@@ -529,9 +582,11 @@ fn path_names_stay_taken_until_unlinked() {
         fixture.bind(other, &address),
         Err(UnixSocketError::AddressInUse)
     );
-    crate::fs::unlink(&fixture.process, None, "/server", USER)
-        .unwrap()
-        .unwrap();
+    acting(&fixture.process, ROOT, |subject| {
+        crate::fs::unlink(&fixture.process, None, "/server", subject)
+    })
+    .unwrap()
+    .unwrap();
     assert_eq!(
         fixture.connect(client, &address).unwrap(),
         Err(UnixSocketError::File(FileError::NoSuchFileOrDirectory))
@@ -583,24 +638,36 @@ fn path_connections_require_write_permission() {
     let fixture = Fixture::new();
     let address = path("/server");
     let listener = fixture.listener(&address, 1);
-    let other = FileUser {
-        user: 1000,
-        group: 1000,
-    };
+    let other = &crate::test_support::subject(1000, 1000, Privileges::empty());
     let client = fixture.create(SocketType::Stream);
     assert_eq!(
         connect(&fixture.process, client, &address, other).unwrap(),
         Err(UnixSocketError::File(FileError::AccessNotAllowed))
     );
-    crate::fs::chmod(
-        &fixture.process,
-        None,
-        "/server",
-        USER,
-        FileMode::RWXU | FileMode::WOTH,
-    )
-    .unwrap()
-    .unwrap();
+    let set_mode = |mode| {
+        acting(&fixture.process, ROOT, |subject| {
+            crate::fs::set_security(
+                &fixture.process,
+                None,
+                "/server",
+                subject,
+                true,
+                SetFileSecurity {
+                    owner: None,
+                    group: None,
+                    access: Some(mode),
+                },
+            )
+        })
+        .unwrap()
+        .unwrap();
+    };
+    // Root's privileges override a mode without write bits.
+    set_mode(FileMode::empty());
+    let root_client = fixture.create(SocketType::Stream);
+    assert_eq!(fixture.connect(root_client, &address).unwrap(), Ok(()));
+    assert!(fixture.accept(listener).unwrap().is_ok());
+    set_mode(FileMode::RWXU | FileMode::WOTH);
     assert_eq!(
         connect(&fixture.process, client, &address, other).unwrap(),
         Ok(())
@@ -611,7 +678,7 @@ fn path_connections_require_write_permission() {
         &fixture.process,
         litebox_broker_protocol::fs::PathAnchor::None,
         "/file",
-        USER,
+        ROOT,
         FileAccessMode::WriteOnly,
         FileOpenFlags::CREATE,
         FileMode::RWXU,
@@ -1419,7 +1486,7 @@ fn messages_carry_references_to_other_processes() {
         &fixture.readiness_sink,
     )
     .unwrap();
-    connect(&fixture.other, client, &address, USER)
+    connect(&fixture.other, client, &address, ROOT)
         .unwrap()
         .unwrap();
     let server = fixture.accept(listener).unwrap().unwrap();

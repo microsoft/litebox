@@ -37,13 +37,16 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
+use litebox_broker_core::authority::Authority;
+use litebox_broker_core::fs::identity::{FileServiceSetting, NumericIdentityMap, Ownership};
 use litebox_broker_core::random::{RandomProvider, RandomProviderError};
 use litebox_broker_core::stdio::{StdioOutputStream, StdioProvider, StdioProviderError};
-use litebox_broker_core::{ObjectRights, PolicyEngine};
+use litebox_broker_core::{DeploymentSetting, ObjectRights, PolicyEngine};
 use litebox_broker_in_process::InProcessBrokerBuilder;
+use litebox_broker_protocol::authority::{DomainId, Privileges};
 use litebox_common_linux::program_startup::PendingSignalQueues;
 use litebox_common_linux::signal::SigSet;
-use litebox_common_linux::{PtRegs, TaskParams};
+use litebox_common_linux::{IdentityDomains, PtRegs, TaskParams};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::Mutex;
 use litebox_platform_magnetar::layout::{MAX_FRAME_PAYLOAD, TEXT_START};
@@ -87,6 +90,15 @@ unsafe extern "C" {
     /// The package, which the image's link must define.
     pub safe static LITEBOX_MAGNETAR_PACKAGE: Package;
 }
+
+/// The domain of the owners the program may act as.
+const OWNER_DOMAIN: DomainId = DomainId(1);
+/// The domain of the groups and memberships the program may act as.
+const GROUP_DOMAIN: DomainId = DomainId(2);
+/// Numeric owners in [`OWNER_DOMAIN`] and groups in [`GROUP_DOMAIN`], as the
+/// program's user and group IDs name them.
+const IDENTITIES: NumericIdentityMap =
+    NumericIdentityMap::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ");
 
 /// Exit status when the program cannot be started.
 const START_FAILED: u32 = 127;
@@ -137,8 +149,24 @@ fn run(
 ) -> Result<u32, String> {
     let program =
         str::from_utf8(package.program.get()).map_err(|_| "the program path is not UTF-8")?;
+    let deployment = DeploymentSetting {
+        root_authority: Authority::over_domains(OWNER_DOMAIN, GROUP_DOMAIN, Privileges::all())
+            .map_err(|error| format!("cannot set the broker's authority: {error:?}"))?,
+        file_service: FileServiceSetting {
+            identities: IDENTITIES,
+            system: Ownership {
+                owner: IDENTITIES.owner(0),
+                group: IDENTITIES.group(0),
+            },
+            empty_archive: Ownership {
+                owner: IDENTITIES.owner(1000),
+                group: IDENTITIES.group(1000),
+            },
+        },
+    };
     let broker = InProcessBrokerBuilder::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
+        deployment,
         package.rootfs.get(),
         console,
         Arc::new(Randomness::default()),
@@ -149,14 +177,18 @@ fn run(
         .create_root_process()
         .map_err(|error| describe("cannot create the process", &error))?;
     let pid = i32::try_from(process_id.0).map_err(|_| "the process ID is not a pid_t")?;
+    let domains =
+        IdentityDomains::new(OWNER_DOMAIN, GROUP_DOMAIN).ok_or("the domains are invalid")?;
     let shim =
-        litebox_shim_linux::LinuxShimBuilder::new_with_litebox(platform, litebox, pid).build();
+        litebox_shim_linux::LinuxShimBuilder::new_with_litebox(platform, litebox, pid, domains)
+            .build();
     let task = TaskParams {
         pid,
         uid: 0,
         euid: 0,
         gid: 0,
         egid: 0,
+        groups: vec![],
         blocked_signals: SigSet::empty(),
         ignored_signals: SigSet::empty(),
         pending_signals: PendingSignalQueues::default(),

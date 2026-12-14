@@ -36,7 +36,8 @@ use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{FdKind, FdPeer, FdResponse, GuestFd, ReceivedFd};
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileError, FileMode, FileOpenFlags, FileStatusFlags, FileUser, PathAnchor,
+    FileAccessMode, FileError, FileMode, FileOpenFlags, FileStatusFlags, FileType, PathAnchor,
+    Rights,
 };
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::socket::{
@@ -51,6 +52,7 @@ use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use spin::{Mutex, MutexGuard, rwlock::RwLock};
 
 use crate::channel::{Channel, ChannelState, Waiter, Wakeups};
+use crate::descriptor::SecurityDescriptor;
 use crate::fd::OpenFile;
 use crate::fs::File;
 use crate::object::{ObjectEntry, ObjectRights, StatusFlags};
@@ -141,12 +143,12 @@ pub fn create_pair(
 
 pub(crate) enum UnixOperation {
     Bind {
-        user: FileUser,
+        subject: ObjectHandle,
         mode: FileMode,
     },
     Listen(u32),
     Connect {
-        user: FileUser,
+        subject: ObjectHandle,
     },
     Shutdown(ShutdownMode),
     Name {
@@ -157,7 +159,7 @@ pub(crate) enum UnixOperation {
     Send {
         fds: u8,
         address_length: u8,
-        user: FileUser,
+        subject: ObjectHandle,
         nonblocking: bool,
         more: bool,
     },
@@ -206,8 +208,13 @@ impl BrokerProcess {
         }
     }
 
+    /// Operates on a Unix descriptor, keeping its open file alive across waits and windows.
+    ///
+    /// Path addresses resolve as a subject `caller` holds; `self` is `caller` or its pending
+    /// child.
     pub(crate) fn unix_fd(
         &self,
+        caller: &Self,
         mut file: OpenFile,
         operation: UnixOperation,
         buffer: Option<&mut (impl ReadBuffer + WriteBuffer)>,
@@ -223,21 +230,21 @@ impl BrokerProcess {
             result.map_or_else(FdResponse::UnixFailed, |()| FdResponse::Done)
         };
         Ok(match operation {
-            Op::Bind { user, mode, .. } => {
+            Op::Bind { subject, mode, .. } => {
                 let buffer = buffer.ok_or(BrokerError::InvalidArgument)?;
                 match read_name(buffer, buffer.len())? {
-                    Ok(address) => done(bind(self, socket, address, user, mode)?),
+                    Ok(address) => done(bind(self, caller, socket, address, subject, mode)?),
                     Err(error) => FdResponse::UnixFailed(error),
                 }
             }
             Op::Listen(backlog) => done(listen(socket, backlog)),
-            Op::Connect { user, .. } => {
+            Op::Connect { subject, .. } => {
                 let buffer = buffer.ok_or(BrokerError::InvalidArgument)?;
                 let address = match read_name(buffer, buffer.len())? {
                     Ok(address) => address,
                     Err(error) => return Ok(FdResponse::UnixFailed(error)),
                 };
-                match connect(self, &lease, &address, user) {
+                match connect(self, caller, &lease, &address, subject) {
                     Err(BrokerError::WouldBlock) => {
                         return self.unix_would_block(
                             file,
@@ -271,7 +278,7 @@ impl BrokerProcess {
             Op::Send {
                 fds,
                 address_length,
-                user,
+                subject,
                 nonblocking,
                 more,
                 ..
@@ -324,11 +331,12 @@ impl BrokerProcess {
                 let data = (&*buffer).sub_buffer(offset, length);
                 let result = send(
                     self,
+                    caller,
                     &lease,
                     address.as_ref(),
                     &mut carrying,
                     &data,
-                    user,
+                    subject,
                     nonblocking,
                 );
                 let may_continue =
@@ -481,14 +489,15 @@ impl BrokerProcess {
         )?;
         if write {
             let mut carrying = Carrying::default();
-            // With no destination, send does not resolve a path using this user.
+            // With no destination, send does not look up a subject.
             let result = send(
+                self,
                 self,
                 &lease,
                 None,
                 &mut carrying,
                 &(&*buffer).sub_buffer(0, len),
-                FileUser::ROOT,
+                ObjectHandle::default(),
                 false,
             );
             let more = more || len < buffer.len();
@@ -610,33 +619,41 @@ fn bounded_count(count: usize) -> u32 {
 
 /// Binds a Unix socket to `address`.
 ///
-/// Binding to a path creates a file there with `mode` as `user`, which fails
+/// Binding to a path creates a file there with `mode` as `subject`, which fails
 /// with [`UnixSocketError::AddressInUse`] if the path already exists.
 fn bind(
     process: &BrokerProcess,
+    caller: &BrokerProcess,
     socket: &Arc<Socket>,
     address: UnixSocketName,
-    user: FileUser,
+    subject: ObjectHandle,
     mode: FileMode,
 ) -> Result<UnixSocketResult<()>> {
-    let path = {
+    // Only a path name touches the file system, so only it needs the subject.
+    let subject = match &address {
+        UnixSocketName::Path(_) => Some(caller.subject(subject)?),
+        UnixSocketName::Abstract(_) | UnixSocketName::Unnamed => None,
+    };
+    let (path, subject) = {
         let mut state = socket.state.lock();
         if state.binding || state.name != UnixSocketName::Unnamed {
             return Ok(Err(UnixSocketError::InvalidArgument));
         }
-        match &address {
-            UnixSocketName::Abstract(bytes) => {
+        match (&address, &subject) {
+            (UnixSocketName::Abstract(bytes), _) => {
                 let key = NameKey::Abstract(socket.kind, bytes.clone());
                 return socket.register_name(&mut state, key, address);
             }
-            UnixSocketName::Path(path) => {
+            (UnixSocketName::Path(path), Some(subject)) => {
                 let Ok(path) = core::str::from_utf8(path) else {
                     return Ok(Err(UnixSocketError::InvalidArgument));
                 };
                 state.binding = true;
-                path
+                (path, subject)
             }
-            UnixSocketName::Unnamed => return Ok(Err(UnixSocketError::InvalidArgument)),
+            (UnixSocketName::Path(_) | UnixSocketName::Unnamed, _) => {
+                return Ok(Err(UnixSocketError::InvalidArgument));
+            }
         }
     };
 
@@ -650,7 +667,7 @@ fn bind(
             }
         },
         path,
-        user,
+        subject,
         FileAccessMode::WriteOnly,
         FileOpenFlags::CREATE | FileOpenFlags::EXCLUSIVE,
         mode,
@@ -717,14 +734,15 @@ fn listen(socket: &Arc<Socket>, backlog: u32) -> UnixSocketResult<()> {
 /// backlog is full. A datagram socket sets its default destination.
 fn connect(
     process: &BrokerProcess,
+    caller: &BrokerProcess,
     lease: &Lease,
     address: &UnixSocketName,
-    user: FileUser,
+    subject: ObjectHandle,
 ) -> Result<UnixSocketResult<()>> {
     let socket = &lease.socket;
     // The node stays open until the connect finishes, so its identity cannot
     // be reused meanwhile.
-    let (key, _node) = match lookup(process, address, user, socket.kind)? {
+    let (key, _node) = match lookup(process, caller, address, subject, socket.kind)? {
         Ok(found) => found,
         Err(error) => return Ok(Err(error)),
     };
@@ -806,14 +824,19 @@ fn accept(
 /// with [`BrokerError::WouldBlock`] while the receiving socket is full.
 ///
 /// The sent data carries the objects in `carrying`, which keeps those not
-/// yet sent.
+/// yet sent. A path `address` resolves in `process` as a subject `caller` holds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the target and the caller, plus one parameter per send field"
+)]
 fn send(
     process: &BrokerProcess,
+    caller: &BrokerProcess,
     lease: &Lease,
     address: Option<&UnixSocketName>,
     carrying: &mut Carrying,
     data: &dyn WriteBuffer,
-    user: FileUser,
+    subject: ObjectHandle,
     nonblocking: bool,
 ) -> Result<UnixSocketResult<usize>> {
     let nonblocking = nonblocking || lease.nonblocking;
@@ -824,10 +847,11 @@ fn send(
             // The node stays open until the send finishes, as for `connect`.
             let (target, _node) = match address {
                 Some(address) => {
-                    let (key, node) = match lookup(process, address, user, SocketType::Datagram)? {
-                        Ok(found) => found,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                    let (key, node) =
+                        match lookup(process, caller, address, subject, SocketType::Datagram)? {
+                            Ok(found) => found,
+                            Err(error) => return Ok(Err(error)),
+                        };
                     match socket.sockets.find(&key, SocketType::Datagram) {
                         Ok(target) => (Some(target), node),
                         Err(error) => return Ok(Err(error)),
@@ -949,8 +973,9 @@ fn creation_rights(
 /// node while they use it.
 fn lookup(
     process: &BrokerProcess,
+    caller: &BrokerProcess,
     address: &UnixSocketName,
-    user: FileUser,
+    subject: ObjectHandle,
     socket_type: SocketType,
 ) -> Result<UnixSocketResult<(NameKey, Option<File>)>> {
     let path = match address {
@@ -963,6 +988,7 @@ fn lookup(
         }
         UnixSocketName::Unnamed => return Ok(Err(UnixSocketError::InvalidArgument)),
     };
+    let subject = caller.subject(subject)?;
     // A path-only open does not copy the node up an overlay, so write
     // permission is checked against its status instead.
     let (file, status) = match crate::fs::open_without_reference(
@@ -975,7 +1001,7 @@ fn lookup(
             }
         },
         path,
-        user,
+        &subject,
         FileAccessMode::ReadOnly,
         FileOpenFlags::PATH,
         FileMode::empty(),
@@ -983,14 +1009,15 @@ fn lookup(
         Ok(opened) => opened,
         Err(error) => return Ok(Err(UnixSocketError::File(error))),
     };
-    let write = if user.user == status.owner.user {
-        FileMode::WUSR
-    } else if user.group == status.owner.group {
-        FileMode::WGRP
+    let write = if status.file_type == FileType::Directory {
+        Rights::ADD_ENTRY
     } else {
-        FileMode::WOTH
+        Rights::WRITE
     };
-    if !status.mode.contains(write) {
+    if SecurityDescriptor::from(&status)
+        .check(&subject, write, false)
+        .is_err()
+    {
         return Ok(Err(UnixSocketError::File(FileError::AccessNotAllowed)));
     }
     let key = NameKey::Node {

@@ -23,7 +23,9 @@ use litebox_broker_core::{
     random::{RandomProvider, RandomProviderError},
     socket::HOST_GATEWAY_IPV4_ADDRESS,
     stdio::{StdioProvider as _, StdioStream},
-    test_support::{self, FailingRandomProvider, TestBrokerBuilder, TestStdioProvider},
+    test_support::{
+        self, FailingRandomProvider, TestBrokerBuilder, TestStdioProvider, deployment_setting,
+    },
 };
 use litebox_broker_host::{
     BrokerHostError, default_host_names,
@@ -31,7 +33,7 @@ use litebox_broker_host::{
 };
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::{
-    fs::{FileMode, FileUser},
+    fs::FileMode,
     shared_buffer::SHARED_BUFFER_POOL_SIZE,
     socket::{Ipv4Address, Port},
 };
@@ -40,6 +42,14 @@ use litebox_broker_transport::{channel::LocalCallChannel, shared_memory::HeapSha
 use crate::syscalls::tests::TestPlatform;
 
 pub(crate) const MAX_TEST_BROKER_REFERENCES: usize = 64;
+
+/// The domains of the test broker's numeric identities.
+pub(crate) const IDENTITY_DOMAINS: litebox_common_linux::IdentityDomains =
+    litebox_common_linux::IdentityDomains::new(
+        test_support::OWNER_DOMAIN,
+        test_support::GROUP_DOMAIN,
+    )
+    .expect("the domains differ");
 
 /// The byte the test broker's random provider fills every buffer with.
 pub(crate) const TEST_RANDOM_BYTE: u8 = 0x5a;
@@ -124,7 +134,7 @@ fn test_broker(limits: BrokerCoreLimits) -> &'static TestBroker {
     BROKER.get_or_init(|| {
         let root = InitialNode::Directory {
             mode: FileMode::RWXU | FileMode::RWXG | FileMode::RWXO,
-            owner: FileUser::ROOT,
+            owner: test_support::ownership(0, 0),
         };
         let stdio = Arc::new(
             TestStdioProvider::default()
@@ -132,23 +142,25 @@ fn test_broker(limits: BrokerCoreLimits) -> &'static TestBroker {
                 .with_terminal(StdioStream::Stdout),
         );
         let devices_stdio = Arc::clone(&stdio);
-        let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder()
-            .mount("/", |allocator| {
-                litebox_broker_core::fs::in_mem::InMem::<TestPlatform>::new_initialized(
-                    vec![("/", root)],
-                    allocator,
-                )
-            })
-            .mount("/dev", |allocator| {
-                litebox_broker_core::fs::devices::Devices::new(
-                    allocator,
-                    devices_stdio,
-                    Arc::new(FailingRandomProvider),
-                )
-            })
-            .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
-            .build()
-            .expect("the test filesystem must be valid");
+        let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder(
+            litebox_broker_core::test_support::FILE_SERVICE,
+        )
+        .mount("/", |allocator| {
+            litebox_broker_core::fs::in_mem::InMem::<TestPlatform>::new_initialized(
+                vec![("/", root)],
+                allocator,
+            )
+        })
+        .mount("/dev", |allocator| {
+            litebox_broker_core::fs::devices::Devices::new(
+                allocator,
+                devices_stdio,
+                Arc::new(FailingRandomProvider),
+            )
+        })
+        .mount("/proc", litebox_broker_core::fs::procfs::ProcFs::new)
+        .build()
+        .expect("the test filesystem must be valid");
         #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
         let socket_provider = litebox_broker_userland::socket::UserlandSocketProvider::new(
             limits.max_sockets,
@@ -168,6 +180,7 @@ fn test_broker(limits: BrokerCoreLimits) -> &'static TestBroker {
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true)
                 .with_socket_policy(socket_policy),
+            deployment_setting(),
         )
         .with_limits(limits)
         .with_random_provider(Arc::new(FixedRandomProvider))

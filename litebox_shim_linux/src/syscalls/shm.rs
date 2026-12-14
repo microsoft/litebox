@@ -111,7 +111,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         prot.set(ProtFlags::PROT_WRITE, writable);
         prot.set(ProtFlags::PROT_EXEC, executable);
         let litebox = &self.global.litebox;
-        let privileged = self.credentials.euid == 0;
+        let privileged = self.credentials.borrow().effective_other;
         if !privileged || address.is_some() {
             let status = litebox.segment_status(id)?;
             if !privileged {
@@ -192,9 +192,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             ShmctlCmd::Remove => litebox.remove_segment(id)?,
             ShmctlCmd::Set => {
                 let ds = buf.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
-                if (ds.shm_perm.uid, ds.shm_perm.gid)
-                    != (self.credentials.euid, self.credentials.egid)
-                {
+                if (ds.shm_perm.uid, ds.shm_perm.gid) != (self.sys_geteuid(), self.sys_getegid()) {
                     log_unsupported!("shmctl(IPC_SET) giving a segment to another owner");
                 }
                 litebox.set_segment(SetSegmentRequest {
@@ -205,8 +203,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             ShmctlCmd::Stat => {
                 let ds = shmid_ds(
                     &litebox.segment_status(id)?,
-                    self.credentials.euid,
-                    self.credentials.egid,
+                    self.sys_geteuid(),
+                    self.sys_getegid(),
                 );
                 buf.write_at_offset::<Platform>(0, ds)
                     .ok_or(Errno::EFAULT)?;
@@ -215,7 +213,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // Linux's IPC indexes do.
             ShmctlCmd::StatIndex | ShmctlCmd::StatIndexAny => {
                 let found = litebox.segment_slot_status(number)?;
-                let ds = shmid_ds(&found.status, self.credentials.euid, self.credentials.egid);
+                let ds = shmid_ds(&found.status, self.sys_geteuid(), self.sys_getegid());
                 buf.write_at_offset::<Platform>(0, ds)
                     .ok_or(Errno::EFAULT)?;
                 return Ok(found.id.0 as usize);

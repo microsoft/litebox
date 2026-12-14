@@ -35,6 +35,22 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_control_channel: PathBuf,
+    /// Broker-supplied domain of guest owners, unused because TAs make no file requests.
+    #[arg(
+        long = "broker-owner-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        help_heading = "Unstable Options"
+    )]
+    pub broker_owner_domain: Option<u32>,
+    /// Broker-supplied domain of guest groups, unused because TAs make no file requests.
+    #[arg(
+        long = "broker-group-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        help_heading = "Unstable Options"
+    )]
+    pub broker_group_domain: Option<u32>,
     /// Apply syscall-rewriter to the ELF file before running it
     ///
     /// This is meant as a convenience feature; real deployments would likely prefer ahead-of-time

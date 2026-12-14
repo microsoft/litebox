@@ -21,12 +21,16 @@ use litebox_broker_core::{
         resolver::Resolver,
     },
     random::{RandomProvider, RandomProviderError},
-    test_support::{FailingRandomProvider, TestBroker, TestBrokerBuilder},
+    test_support::{
+        FILE_SERVICE, FailingRandomProvider, TestBroker, TestBrokerBuilder, deployment_setting,
+        ownership,
+    },
 };
 use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
+use litebox_broker_protocol::authority::Privileges;
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileOpenFlags, FileTimeUpdate, FileTimestamp, FileUser, SetFileTimes,
+    FileAccessMode, FileOpenFlags, FileTimeUpdate, FileTimestamp, SetFileTimes,
 };
 use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
 use litebox_broker_transport::shared_memory::HeapSharedMemory;
@@ -90,7 +94,7 @@ fn builder(executable: Vec<u8>, random: Arc<dyn RandomProvider>) -> MacosShimBui
     let mode = FileMode::from_u32_bits_truncate(0o755);
     let directory = || InitialNode::Directory {
         mode,
-        owner: FileUser::ROOT,
+        owner: ownership(0, 0),
     };
     let fs = InMem::<Platform>::new_initialized(
         vec![
@@ -100,16 +104,17 @@ fn builder(executable: Vec<u8>, random: Arc<dyn RandomProvider>) -> MacosShimBui
                 "/bin/main",
                 InitialNode::File {
                     mode,
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                     data: executable.into(),
                 },
             ),
         ],
-        InodeAllocators::new().next(),
+        InodeAllocators::new(FILE_SERVICE).next(),
     );
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .with_file_service(Arc::new(Resolver::<Platform, _>::new(fs)))
     .with_random_provider(random)
     .build()
@@ -133,7 +138,7 @@ fn builder_for(platform: &'static Platform, broker: &TestBroker) -> MacosShimBui
     .unwrap();
     let litebox = LiteBox::new_with_broker_local(platform, local);
     readiness.attach(litebox.broker_notification_dispatcher());
-    MacosShimBuilder::new_with_litebox(platform, litebox)
+    MacosShimBuilder::new_with_litebox(platform, litebox, crate::tests::DOMAINS)
 }
 
 /// Fixed bytes for the apple[] entropy keys dynamic executables require.
@@ -166,7 +171,7 @@ fn filesystem_loader_runs_linked_static_macho() {
     let fd = builder
         .litebox()
         .open_file(
-            &litebox::fs::Context::new(),
+            &crate::tests::context(builder.litebox(), 1000, Privileges::empty()),
             None,
             "/bin/main",
             FileAccessMode::ReadOnly,
@@ -175,7 +180,7 @@ fn filesystem_loader_runs_linked_static_macho() {
         )
         .unwrap();
     fd.set_times(
-        FileUser::ROOT,
+        &crate::tests::context(builder.litebox(), 0, Privileges::all()),
         &SetFileTimes {
             access: FileTimeUpdate::Set(FileTimestamp {
                 seconds: -123,
@@ -430,9 +435,10 @@ fn aot_rewritten_dyld_loads_like_raw_dyld() {
         MachoParsedFile::parse(&aot).unwrap().parse_trampoline(&aot),
         Ok(Some(_))
     ));
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .with_random_provider(Arc::new(FixedRandomProvider))
     .build()
     .unwrap();

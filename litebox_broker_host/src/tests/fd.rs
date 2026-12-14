@@ -210,6 +210,102 @@ fn descriptor_tables_copy_and_commit_exec() {
 }
 
 #[test]
+fn pending_children_act_as_subjects_their_creator_holds() {
+    use litebox_broker_core::test_support::privileged_subject;
+    use litebox_broker_protocol::fd::{
+        FdSocketAddress, FdSocketOperation, FileAttributeOperation, FileTarget,
+    };
+    use litebox_broker_protocol::fs::{FileAccessMode, FileMode, OpenFileRequest, PathAnchor};
+    use litebox_broker_protocol::socket::SocketType;
+    use litebox_broker_protocol::unix_socket::{
+        CreateUnixSocketRequest, UNIX_SOCKET_NAME_SLOT, UnixSocketName,
+    };
+
+    let (broker, _) = test_broker();
+    let parent = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    parent.complete_start().unwrap();
+    let root = privileged_subject(&parent);
+    let child = parent
+        .allocate_child_process(AllocateChildRequest::default())
+        .unwrap()
+        .process_id;
+    let buffers = test_shared_buffers();
+    let readiness = test_readiness_sink();
+    let request = |operation| match handle_request(
+        &parent,
+        BrokerOperation::Fd(FdRequest {
+            pending_child: Some(child),
+            operation,
+        }),
+        &buffers,
+        &readiness,
+    ) {
+        Ok(BrokerResult::Fd(response)) => response,
+        result => panic!("expected a descriptor response, got {result:?}"),
+    };
+    let created = |object| match request(FdOperation::Create {
+        object,
+        cloexec: false,
+    }) {
+        FdResponse::Installed { first, .. } => first,
+        response => panic!("expected an installed descriptor, got {response:?}"),
+    };
+    buffers.write(SharedBufferSlotIndex(0), b"/file").unwrap();
+    let file = created(FdCreate::Open(OpenFileRequest {
+        dir: PathAnchor::None,
+        path: single_slot_sequence(0, 5),
+        subject: root,
+        access: FileAccessMode::ReadOnly,
+        flags: FileOpenFlags::CREATE,
+        mode: FileMode::RUSR,
+    }));
+    assert_eq!(
+        request(FdOperation::FileAttribute {
+            target: FileTarget::Fd(file.number),
+            operation: FileAttributeOperation::SetSecurity {
+                subject: root,
+                owner: None,
+                group: None,
+                access: Some(FileMode::RUSR | FileMode::WUSR),
+                allow_path: false,
+            },
+        }),
+        FdResponse::Done
+    );
+    assert!(matches!(
+        request(FdOperation::Stat {
+            target: FileTarget::Cwd,
+            subject: root,
+        }),
+        FdResponse::Stat(_)
+    ));
+    let socket = created(FdCreate::Unix(CreateUnixSocketRequest {
+        socket_type: SocketType::Stream,
+        flags: FileOpenFlags::NONE,
+    }));
+    let mut name = [0; UNIX_SOCKET_NAME_SLOT];
+    let length = UnixSocketName::Path(b"/socket".to_vec())
+        .encode(&mut name)
+        .unwrap();
+    buffers
+        .write(SharedBufferSlotIndex(1), &name[..usize::from(length)])
+        .unwrap();
+    assert_eq!(
+        request(FdOperation::Socket {
+            socket: socket.into(),
+            operation: FdSocketOperation::Bind {
+                address: FdSocketAddress::Unix(single_slot_sequence(1, u32::from(length))),
+                subject: root,
+                mode: FileMode::RWXU,
+            },
+        }),
+        FdResponse::Done
+    );
+}
+
+#[test]
 fn active_requests_retry_partial_eventfd_writes() {
     let (broker, _) = test_broker();
     let process = broker

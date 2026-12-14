@@ -16,15 +16,16 @@ use litebox_broker_protocol::readiness_queue::{
 
 use crate::readiness::ReadinessSink;
 use crate::readiness::tests::TestReadinessSink;
-use crate::test_support::TestBrokerBuilder;
+use crate::test_support::{TestBrokerBuilder, deployment_setting};
 use crate::{
     BrokerCoreLimits, BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine,
 };
 
 fn builder() -> TestBrokerBuilder {
-    TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
 }
 
 fn process(builder: TestBrokerBuilder) -> Arc<BrokerProcess> {

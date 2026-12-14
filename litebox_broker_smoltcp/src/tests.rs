@@ -19,8 +19,8 @@ use litebox_broker_core::BrokerCoreLimits;
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::socket as core_socket;
 use litebox_broker_core::test_support::{
-    FaultingBuffer, ManualTimerProvider, StreamData, TestBrokerBuilder, receive_data,
-    receive_data_from,
+    FaultingBuffer, ManualTimerProvider, StreamData, TestBrokerBuilder, deployment_setting,
+    receive_data, receive_data_from,
 };
 use litebox_broker_core::timer::TimerProvider as _;
 use litebox_broker_core::{
@@ -351,6 +351,7 @@ impl Test {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_socket_policy(policy),
+            deployment_setting(),
         )
         .with_socket_provider(provider.clone())
         .build()

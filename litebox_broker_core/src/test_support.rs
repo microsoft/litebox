@@ -11,6 +11,7 @@ use core::net::SocketAddrV4;
 use core::time::Duration;
 
 use litebox_broker_protocol::ObjectHandle;
+use litebox_broker_protocol::authority::{DomainId, Privileges, Subject};
 use litebox_broker_protocol::fs::FileError;
 use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -21,12 +22,16 @@ use litebox_broker_protocol::terminal::{
 use litebox_platform::buffer::{Buffer, Fault, RawBytes, ReadBuffer, WriteBuffer};
 use spin::Mutex;
 
+use crate::descriptor::{Access, SecurityChange};
 use crate::{
-    BrokerCore, BrokerCoreLimits, BrokerProcess, CallerCredential, PolicyEngine,
+    BrokerCore, BrokerCoreLimits, BrokerProcess, CallerCredential, DeploymentSetting, PolicyEngine,
     ProcessLifecycleSink, Result,
+    authority::Authority,
     fs::{
-        FileResult, FileService, UnsupportedFileService,
-        errors::{ReadError, WriteError},
+        FileResult, FileService, Mode, UnsupportedFileService,
+        errors::{ReadError, SetSecurityError, WriteError},
+        identity::{FileServiceSetting, NumericIdentityMap, Ownership},
+        resolver::{Context, DirAnchor, Resolver, ResolverEntry},
         shared_storage::SharedFileMemoryProvider,
     },
     job::Job,
@@ -43,10 +48,166 @@ use crate::{
     vsock_socket::VsockProvider,
 };
 
+/// The domain of the owners [`deployment_setting`] admits.
+pub const OWNER_DOMAIN: DomainId = DomainId(1);
+/// The domain of the groups and memberships [`deployment_setting`] admits.
+pub const GROUP_DOMAIN: DomainId = DomainId(2);
+
+/// Numeric owners in [`OWNER_DOMAIN`] and groups in [`GROUP_DOMAIN`].
+pub const IDENTITIES: NumericIdentityMap =
+    NumericIdentityMap::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ");
+
+/// A file-service setting over [`IDENTITIES`] whose system objects have id 0 as their owner and
+/// group, and whose empty tar images have id 1000 as theirs.
+pub const FILE_SERVICE: FileServiceSetting = FileServiceSetting {
+    identities: IDENTITIES,
+    system: Ownership {
+        owner: IDENTITIES.owner(0),
+        group: IDENTITIES.group(0),
+    },
+    empty_archive: Ownership {
+        owner: IDENTITIES.owner(1000),
+        group: IDENTITIES.group(1000),
+    },
+};
+
+/// An ownership by numeric owner `owner` and group `group` of [`IDENTITIES`].
+#[must_use]
+pub const fn ownership(owner: u32, group: u32) -> Ownership {
+    Ownership {
+        owner: IDENTITIES.owner(owner as u64),
+        group: IDENTITIES.group(group as u64),
+    }
+}
+
+/// A subject acting as numeric owner `owner` and group `group` of [`IDENTITIES`], with no
+/// memberships, to access objects with `privileges`.
+#[must_use]
+pub const fn subject(owner: u32, group: u32, privileges: Privileges) -> Subject {
+    Subject {
+        owner: IDENTITIES.owner(owner as u64),
+        group: IDENTITIES.group(group as u64),
+        identities: Vec::new(),
+        privileges,
+    }
+}
+
+/// Registers with `process` a subject acting as numeric owner and group 0 with every privilege.
+#[must_use]
+#[expect(clippy::missing_panics_doc, reason = "test helper")]
+pub fn privileged_subject(process: &BrokerProcess) -> ObjectHandle {
+    process
+        .create_subject(subject(0, 0, Privileges::all()))
+        .unwrap()
+}
+
+impl<
+    Platform: litebox_platform::sync::RawSyncPrimitivesProvider,
+    Backend: crate::fs::backend::Backend + 'static,
+> Resolver<Platform, Backend>
+{
+    /// Changes the mode at `path` the way the shim's `chmod` does.
+    ///
+    /// # Errors
+    ///
+    /// See [`Resolver::set_security`].
+    pub fn chmod<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        anchor: Option<DirAnchor>,
+        path: &str,
+        mode: Mode,
+    ) -> core::result::Result<(), SetSecurityError> {
+        self.set_security(context, anchor, path, true, mode_change(mode))
+    }
+
+    /// Changes the mode of `entry` the way the shim's `fchmod` does.
+    ///
+    /// # Errors
+    ///
+    /// See [`Resolver::set_security_handle`].
+    pub fn chmod_handle<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        entry: &ResolverEntry<Backend>,
+        mode: Mode,
+    ) -> core::result::Result<(), SetSecurityError> {
+        self.set_security_handle(context, entry, mode_change(mode))
+    }
+
+    /// Changes the numeric owner and group at `path` the way the shim's `chown` does, or its
+    /// `lchown` unless `follow_symlinks`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Resolver::set_security`].
+    pub fn chown<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        anchor: Option<DirAnchor>,
+        path: &str,
+        follow_symlinks: bool,
+        owner: Option<u32>,
+        group: Option<u32>,
+    ) -> core::result::Result<(), SetSecurityError> {
+        let change = ownership_change(owner, group);
+        self.set_security(context, anchor, path, follow_symlinks, change)
+    }
+
+    /// Changes the numeric owner and group of `entry` the way the shim's `fchown` does.
+    ///
+    /// # Errors
+    ///
+    /// See [`Resolver::set_security_handle`].
+    pub fn chown_handle<'a>(
+        &self,
+        context: impl Into<Context<'a>>,
+        entry: &ResolverEntry<Backend>,
+        owner: Option<u32>,
+        group: Option<u32>,
+    ) -> core::result::Result<(), SetSecurityError> {
+        self.set_security_handle(context, entry, ownership_change(owner, group))
+    }
+}
+
+/// A change setting only the numeric owner and group supplied.
+#[must_use]
+pub fn ownership_change(owner: Option<u32>, group: Option<u32>) -> SecurityChange {
+    SecurityChange {
+        owner: owner.map(|owner| IDENTITIES.owner(owner.into())),
+        group: group.map(|group| IDENTITIES.group(group.into())),
+        access: None,
+    }
+}
+
+/// A change setting only the mode.
+#[must_use]
+pub const fn mode_change(mode: Mode) -> SecurityChange {
+    SecurityChange {
+        owner: None,
+        group: None,
+        access: Some(Access::Mode(mode)),
+    }
+}
+
+/// A deployment setting whose root authority admits any owner in
+/// [`OWNER_DOMAIN`] with any group and memberships in [`GROUP_DOMAIN`] and
+/// every privilege, and whose file service has [`FILE_SERVICE`].
+#[must_use]
+#[expect(clippy::missing_panics_doc, reason = "the authority is valid")]
+pub fn deployment_setting() -> DeploymentSetting {
+    DeploymentSetting {
+        root_authority: Authority::over_domains(OWNER_DOMAIN, GROUP_DOMAIN, Privileges::all())
+            .unwrap(),
+        file_service: FILE_SERVICE,
+    }
+}
+
 /// Builder for a [`TestBroker`] with strict providers that reject unexpected
 /// operations.
 pub struct TestBrokerBuilder {
     policy: PolicyEngine,
+    deployment: DeploymentSetting,
     limits: BrokerCoreLimits,
     socket_provider: Arc<dyn SocketProvider>,
     vsock_provider: Option<Arc<dyn VsockProvider>>,
@@ -59,11 +220,13 @@ pub struct TestBrokerBuilder {
 }
 
 impl TestBrokerBuilder {
-    /// Creates a builder with the given policy, default limits, and strict providers.
+    /// Creates a builder with the given policy and deployment setting, default
+    /// limits, and strict providers.
     #[must_use]
-    pub fn new(policy: PolicyEngine) -> Self {
+    pub fn new(policy: PolicyEngine, deployment: DeploymentSetting) -> Self {
         Self {
             policy,
+            deployment,
             limits: BrokerCoreLimits::DEFAULT,
             socket_provider: Arc::new(UnsupportedSocketProvider),
             vsock_provider: None,
@@ -152,6 +315,7 @@ impl TestBrokerBuilder {
     pub fn build(self) -> Result<TestBroker> {
         let core = BrokerCore::new(
             self.policy,
+            self.deployment,
             self.limits,
             self.socket_provider,
             self.vsock_provider,

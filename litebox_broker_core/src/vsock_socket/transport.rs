@@ -1095,7 +1095,7 @@ mod tests {
     use litebox_broker_protocol::vsock_socket::CreateVsockSocketRequest;
 
     use crate::readiness::ReadinessSink;
-    use crate::test_support::TestBrokerBuilder;
+    use crate::test_support::{TestBrokerBuilder, deployment_setting};
     use crate::vsock_socket::{AcceptedBrokerVsockSocket, create, test_handles as core_vsock};
     use crate::{BrokerProcess, CallerCredential, ObjectRights, PolicyEngine, VsockPolicy};
 
@@ -1454,6 +1454,7 @@ mod tests {
             let core = TestBrokerBuilder::new(
                 PolicyEngine::with_host_guaranteed_rights(ObjectRights::all())
                     .with_vsock_policy(VsockPolicy::any()),
+                deployment_setting(),
             )
             .with_vsock_provider(provider.clone())
             .build()

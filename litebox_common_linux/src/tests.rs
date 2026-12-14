@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use super::*;
+use litebox_broker_protocol::authority::{DomainId, Principal};
 use litebox_broker_protocol::fs::{FileTimestamp, FileTimestamps};
 
 #[test]
@@ -30,15 +31,14 @@ fn stat_conversions_preserve_optional_signed_timestamps() {
             nanoseconds: 0,
         },
     };
+    let domains = IdentityDomains::new(DomainId(1), DomainId(2)).unwrap();
     for times in [None, Some(supplied_times)] {
         let status = FileStatus {
             file_type: FileType::RegularFile,
             mode: FileMode::RUSR,
             size: 12,
-            owner: FileUser {
-                user: 10,
-                group: 20,
-            },
+            owner: domains.user(10),
+            group: domains.group(20),
             node_info: FileNodeInfo {
                 dev: 0,
                 ino: 42,
@@ -47,7 +47,8 @@ fn stat_conversions_preserve_optional_signed_timestamps() {
             blksize: 4096,
             times,
         };
-        let stat = FileStat::try_from(status).unwrap();
+        let stat = FileStat::try_from((status, domains)).unwrap();
+        assert_eq!((stat.st_uid, stat.st_gid), (10, 20));
         let actual_times = [
             (stat.st_atime, stat.st_atime_nsec),
             (stat.st_mtime, stat.st_mtime_nsec),
@@ -59,7 +60,7 @@ fn stat_conversions_preserve_optional_signed_timestamps() {
             assert_eq!(actual, (expected.seconds, i64::from(expected.nanoseconds)));
         }
 
-        let statx = Statx::try_from(status).unwrap();
+        let statx = Statx::try_from((status, domains)).unwrap();
         assert_eq!(
             statx.stx_mask,
             if times.is_some() {
@@ -77,6 +78,27 @@ fn stat_conversions_preserve_optional_signed_timestamps() {
         }
         assert_eq!(statx.stx_btime.tv_sec, 0);
         assert_eq!(statx.stx_btime.tv_nsec, 0);
+    }
+}
+
+#[test]
+fn principals_outside_the_identity_domains_show_the_overflow_id() {
+    let domains = IdentityDomains::new(DomainId(1), DomainId(2)).unwrap();
+    // A group principal shown as a user, an unmapped owner, and `(uid_t)-1`.
+    assert_eq!(domains.uid(domains.group(7)), 65534);
+    assert_eq!(domains.gid(Principal::UNMAPPED), 65534);
+    assert_eq!(domains.uid(domains.user(u32::MAX)), 65534);
+    assert_eq!(domains.uid(domains.user(0)), 0);
+}
+
+#[test]
+fn identity_domains_must_be_distinct_and_mapped() {
+    for (user, group) in [
+        (DomainId(1), DomainId(1)),
+        (DomainId::UNMAPPED, DomainId(2)),
+        (DomainId(1), DomainId::UNMAPPED),
+    ] {
+        assert_eq!(IdentityDomains::new(user, group), None);
     }
 }
 

@@ -26,8 +26,10 @@ use elf::ElfBytes;
 use elf::abi::{EM_RISCV, PF_W, PF_X, PT_LOAD};
 use elf::endian::LittleEndian;
 use elf::file::Class;
+use litebox_broker_core::fs::identity::{FileServiceSetting, NumericIdentityMap, Ownership};
 use litebox_broker_core::fs::inode_allocator::InodeAllocators;
 use litebox_broker_core::fs::tar_ro::{TarRo, archive_entries};
+use litebox_broker_protocol::authority::DomainId;
 use litebox_common_linux::loader::parse_trampoline_header;
 use litebox_platform_magnetar::layout::{
     PAGE_BYTES, TASK_RAM_END, TASK_RAM_START, TEXT_START, XIP_WINDOW_BYTES,
@@ -42,6 +44,23 @@ use tar_core::EntryType;
 
 /// The longest path that the shim opens (`litebox_shim_linux`'s `PATH_MAX`).
 const PATH_MAX: usize = 4096;
+/// The file service the image mounts the archive with
+/// (`litebox_runner_magnetar`'s), whose ownership does not decide whether the
+/// archive mounts.
+const FILE_SERVICE: FileServiceSetting = {
+    let identities = NumericIdentityMap::new(DomainId(1), DomainId(2)).expect("the domains differ");
+    FileServiceSetting {
+        identities,
+        system: Ownership {
+            owner: identities.owner(0),
+            group: identities.group(0),
+        },
+        empty_archive: Ownership {
+            owner: identities.owner(1000),
+            group: identities.group(1000),
+        },
+    }
+};
 /// `jal x0, 0`.
 const FILL_INSTRUCTION: u32 = 0x0000_006f;
 /// The input section that the linker script places at the start of the text.
@@ -146,7 +165,10 @@ fn path_components_checked(program: &str) -> Result<Vec<&str>> {
 fn check_mountable(archive: &[u8]) -> Result<()> {
     // `TarRo` panics if it cannot mount the archive.
     std::panic::catch_unwind(|| {
-        TarRo::new(Cow::Owned(archive.to_vec()), InodeAllocators::new().next())
+        TarRo::new(
+            Cow::Owned(archive.to_vec()),
+            InodeAllocators::new(FILE_SERVICE).next(),
+        )
     })
     .map(drop)
     .map_err(|_| anyhow!("the broker cannot mount it (`TarRo` panicked)"))

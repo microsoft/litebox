@@ -74,24 +74,27 @@ mod tests {
     use litebox_broker_protocol::ObjectHandle;
     use litebox_broker_protocol::fd::{FdFileOperation, FdKind, FdResponse, GuestFd};
     use litebox_broker_protocol::fs::{
-        FileAccessMode, FileError, FileLockOperation, FileMode, FileOpenFlags, FileUser,
+        FileAccessMode, FileError, FileLockOperation, FileMode, FileOpenFlags,
     };
 
     use crate::fs;
     use crate::readiness::{ReadinessSink, tests::TestReadinessSink};
     use crate::test_platform::TestPlatform;
-    use crate::test_support::{TestBroker, TestBrokerBuilder};
+    use crate::test_support::{
+        TestBroker, TestBrokerBuilder, deployment_setting, privileged_subject,
+    };
     use crate::{BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine};
 
     use FileLockOperation::{Exclusive, Shared, Unlock};
 
     fn broker() -> TestBroker {
-        TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_file_service(Arc::new(fs::resolver::Resolver::<TestPlatform, _>::new(
             fs::in_mem::InMem::<TestPlatform>::new(
-                fs::inode_allocator::InodeAllocators::new().next(),
+                fs::inode_allocator::InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
             ),
         )))
         .build()
@@ -105,11 +108,12 @@ mod tests {
         flags: FileOpenFlags,
     ) -> GuestFd {
         let readiness: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
+        let subject = privileged_subject(process);
         let handle = fs::open(
             process,
             None,
             path,
-            FileUser::ROOT,
+            subject,
             access,
             flags,
             FileMode::RUSR | FileMode::WUSR,
@@ -117,6 +121,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        process.close_object_reference(subject).unwrap();
         install(process, handle)
     }
 
@@ -269,7 +274,14 @@ mod tests {
         );
 
         assert_eq!(
-            fs::rename(&first, None, "/file", None, "/renamed", FileUser::ROOT),
+            fs::rename(
+                &first,
+                None,
+                "/file",
+                None,
+                "/renamed",
+                privileged_subject(&first)
+            ),
             Ok(Ok(()))
         );
         let renamed = open(

@@ -6,11 +6,10 @@ use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::stdio::StdioStream;
 use litebox_broker_core::test_platform::TestPlatform;
 use litebox_broker_core::test_support::{
-    ManualTimerProvider, TestBroker, TestBrokerBuilder, TestStdioProvider,
+    ManualTimerProvider, TestBroker, TestBrokerBuilder, TestStdioProvider, deployment_setting,
 };
 use litebox_broker_core::{BrokerProcess, ObjectRights, PolicyEngine, SocketPolicy, VsockPolicy};
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::fs::FileUser;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SharedBufferSequence, SharedBufferSlotIndex,
@@ -40,26 +39,29 @@ mod vsock;
 // Nextest isolates each test in a process, as required by BrokerCore.
 fn test_broker() -> (TestBroker, Arc<ManualTimerProvider>) {
     let stdio_provider = Arc::new(TestStdioProvider::default().with_terminal(StdioStream::Stderr));
-    let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder()
-        .mount(
-            "/",
-            litebox_broker_core::fs::in_mem::InMem::<TestPlatform>::new,
+    let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder(
+        litebox_broker_core::test_support::FILE_SERVICE,
+    )
+    .mount(
+        "/",
+        litebox_broker_core::fs::in_mem::InMem::<TestPlatform>::new,
+    )
+    .mount("/dev", |allocator| {
+        litebox_broker_core::fs::devices::Devices::new(
+            allocator,
+            stdio_provider.clone(),
+            Arc::new(TestRandomProvider),
         )
-        .mount("/dev", |allocator| {
-            litebox_broker_core::fs::devices::Devices::new(
-                allocator,
-                stdio_provider.clone(),
-                Arc::new(TestRandomProvider),
-            )
-        })
-        .build()
-        .unwrap();
+    })
+    .build()
+    .unwrap();
     let timer_provider = Arc::new(ManualTimerProvider::default());
     let broker = TestBrokerBuilder::new(
         PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
             .with_socket_policy(SocketPolicy::guest_network())
             .with_vsock_policy(VsockPolicy::any())
             .with_process_duplication_enabled(true),
+        deployment_setting(),
     )
     .with_socket_provider(Arc::new(TestSocketProvider))
     .with_vsock_provider(Arc::new(EchoVsockProvider))
@@ -73,8 +75,6 @@ fn test_broker() -> (TestBroker, Arc<ManualTimerProvider>) {
     .unwrap();
     (broker, timer_provider)
 }
-
-const ROOT: FileUser = FileUser { user: 0, group: 0 };
 
 struct TestReadinessSink;
 

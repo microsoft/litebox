@@ -198,20 +198,17 @@ impl From<crate::platform::page_mgmt::SharedObjectReceiveError> for SharedObject
     }
 }
 
-/// Possible errors when changing a file's permissions.
+/// Possible errors when changing a file's owner, group or access.
 #[non_exhaustive]
 #[derive(Error, Debug)]
-pub enum ChmodError {
+pub enum SetSecurityError {
     #[error("operation not supported")]
     NotSupported,
     #[error("the descriptor is path-only")]
     PathOnly,
     #[error("fd has been closed already")]
     ClosedFd,
-    #[error(
-        "the effective UID does not match the owner of the file, \
-         and the process is not privileged"
-    )]
+    #[error("the caller may not make this change")]
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
@@ -221,19 +218,16 @@ pub enum ChmodError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`crate::LiteBox::chown_file`].
+/// Possible errors from [`crate::LiteBox::check_file_access`].
 #[non_exhaustive]
 #[derive(Error, Debug)]
-pub enum ChownError {
+pub enum CheckAccessError {
+    #[error("the subject lacks the checked rights")]
+    AccessNotAllowed,
+    #[error("a checked right modifies a file on a read-only filesystem")]
+    ReadOnlyFileSystem,
     #[error("operation not supported")]
     NotSupported,
-    #[error(
-        "the effective UID does not match the owner of the file, \
-         and the process is not privileged"
-    )]
-    NotTheOwner,
-    #[error("the named file resides on a read-only filesystem")]
-    ReadOnlyFileSystem,
     #[error("I/O error")]
     Io,
     #[error(transparent)]
@@ -286,6 +280,8 @@ pub enum UnlinkError {
     NoWritePerms,
     #[error("pathname is a directory")]
     IsADirectory,
+    #[error("the caller owns neither the entry nor its sticky directory")]
+    NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]
@@ -312,6 +308,8 @@ pub enum RenameError {
     NotADirectory,
     #[error("the destination directory is not empty")]
     NotEmpty,
+    #[error("the caller owns neither the entry nor its sticky directory")]
+    NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]
@@ -350,6 +348,8 @@ pub enum RmdirError {
     NotEmpty,
     #[error("pathname is not a directory")]
     NotADirectory,
+    #[error("the caller owns neither the entry nor its sticky directory")]
+    NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
     #[error("I/O error")]

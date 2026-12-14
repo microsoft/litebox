@@ -6,10 +6,12 @@
 use anyhow::{Context as _, Result, anyhow};
 use litebox::LiteBox;
 use litebox_broker_core::{
-    CallerCredential, ObjectRights, PolicyEngine,
+    CallerCredential, DeploymentSetting, ObjectRights, PolicyEngine,
+    authority::Authority,
     fs::{
         composer::Composer,
         devices::Devices,
+        identity::{FileServiceSetting, NumericIdentityMap, Ownership},
         in_mem::{InMem, InitialNode},
         overlay::Overlay,
         resolver::Resolver,
@@ -22,10 +24,12 @@ use litebox_broker_core::{
 use litebox_broker_host::{default_host_names, in_process::InProcessBrokerSetup};
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::{
-    fs::{FileMode, FileUser},
+    authority::{DomainId, Privileges},
+    fs::FileMode,
     shared_buffer::SHARED_BUFFER_POOL_SIZE,
 };
 use litebox_broker_transport::shared_memory::HeapSharedMemory;
+use litebox_common_linux::IdentityDomains;
 use litebox_platform_macos_userland::MacosUserland4K;
 use litebox_shim_linux::LinuxShimBuilder;
 use std::{
@@ -36,6 +40,27 @@ use std::{
 };
 
 const HOST_PROGRAM_PATH: &str = "/.litebox-host-program";
+
+/// The domain of the owners this deployment's guests may act as.
+const OWNER_DOMAIN: DomainId = DomainId(1);
+/// The domain of the groups and memberships this deployment's guests may act as.
+const GROUP_DOMAIN: DomainId = DomainId(2);
+/// Numeric owners in [`OWNER_DOMAIN`] and groups in [`GROUP_DOMAIN`].
+const IDENTITIES: NumericIdentityMap =
+    NumericIdentityMap::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ");
+/// The test filesystem: numeric ids through [`IDENTITIES`], system objects owned by user and
+/// group 0, and empty archives' roots by user and group 1000.
+const FILE_SERVICE: FileServiceSetting = FileServiceSetting {
+    identities: IDENTITIES,
+    system: Ownership {
+        owner: IDENTITIES.owner(0),
+        group: IDENTITIES.group(0),
+    },
+    empty_archive: Ownership {
+        owner: IDENTITIES.owner(1000),
+        group: IDENTITIES.group(1000),
+    },
+};
 
 struct TestRandomProvider;
 
@@ -68,7 +93,7 @@ pub(crate) fn setup(
 
     let directory = || InitialNode::Directory {
         mode: FileMode::RWXU | FileMode::RWXG | FileMode::RWXO,
-        owner: FileUser::ROOT,
+        owner: FILE_SERVICE.system,
     };
     let mut entries = vec![("/tmp".to_owned(), directory())];
     if let Some(path) = host_program {
@@ -82,7 +107,7 @@ pub(crate) fn setup(
                     | FileMode::XGRP
                     | FileMode::ROTH
                     | FileMode::XOTH,
-                owner: FileUser::ROOT,
+                owner: FILE_SERVICE.system,
                 data: std::fs::read(path)
                     .with_context(|| format!("reading guest program {}", path.display()))?
                     .into(),
@@ -96,7 +121,7 @@ pub(crate) fn setup(
         ),
         None => Cow::Borrowed(EMPTY_TAR_FILE),
     };
-    let fs = Composer::<MacosUserland4K>::builder()
+    let fs = Composer::<MacosUserland4K>::builder(FILE_SERVICE)
         .mount_nestable("/", |allocators| {
             Overlay::<MacosUserland4K>::new(
                 InMem::<MacosUserland4K>::new_initialized(entries, allocators.next()),
@@ -110,9 +135,15 @@ pub(crate) fn setup(
         })
         .build()
         .map_err(|error| anyhow!("test filesystem: {error:?}"))?;
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let deployment = DeploymentSetting {
+        root_authority: Authority::over_domains(OWNER_DOMAIN, GROUP_DOMAIN, Privileges::all())
+            .map_err(|error| anyhow!("test broker authority: {error:?}"))?,
+        file_service: FILE_SERVICE,
+    };
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment,
+    )
     .with_random_provider(Arc::new(TestRandomProvider))
     .with_file_service(Arc::new(Resolver::<MacosUserland4K, _>::new(fs)))
     .with_host_names(default_host_names())
@@ -137,7 +168,12 @@ pub(crate) fn setup(
     readiness.attach(litebox.broker_notification_dispatcher());
 
     Ok(Setup {
-        builder: LinuxShimBuilder::new_with_litebox(platform, litebox, process_id),
+        builder: LinuxShimBuilder::new_with_litebox(
+            platform,
+            litebox,
+            process_id,
+            IdentityDomains::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ"),
+        ),
         process_id,
         initial_thread,
         program_path: host_program.map_or_else(String::new, |_| HOST_PROGRAM_PATH.to_owned()),

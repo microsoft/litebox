@@ -668,7 +668,7 @@ mod tests {
     use std::sync::mpsc::{Receiver, sync_channel};
     use std::time::{Duration, Instant};
 
-    use litebox_broker_core::test_support::TestBrokerBuilder;
+    use litebox_broker_core::test_support::{TestBrokerBuilder, deployment_setting};
     use litebox_broker_core::{CallerCredential, ObjectRights, PolicyEngine};
     use litebox_broker_host::setup_connection;
     use litebox_broker_protocol::BROKER_PROTOCOL_VERSION;
@@ -885,9 +885,10 @@ mod tests {
         let (outcome_sender, outcome) = sync_channel(1);
         let (start, started) = sync_channel(1);
         let host = std::thread::spawn(move || {
-            let broker = TestBrokerBuilder::new(PolicyEngine::with_host_guaranteed_rights(
-                ObjectRights::all(),
-            ))
+            let broker = TestBrokerBuilder::new(
+                PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
+                deployment_setting(),
+            )
             .with_random_provider(Arc::new(random::UserlandRandomProvider))
             .build()
             .unwrap();

@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::sync::atomic::AtomicUsize;
 
-use litebox_broker_protocol::fs::{FileLockOperation, MAX_FILE_POSITION};
+use litebox_broker_protocol::authority::{Privileges, Subject};
+use litebox_broker_protocol::fs::{FileLockOperation, MAX_FILE_POSITION, Rights};
 
 use super::flock::LockKey;
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -19,19 +20,23 @@ use litebox_platform::sync::RawSyncPrimitivesProvider;
 
 use super::composer::Composer;
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SeekError, SetTimesError,
+    FileStatusError, MapSharedError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
+    RenameError, ResolutionError, RmdirError, SeekError, SetSecurityError, SetTimesError,
     SymlinkError, SyncError, TruncateError, UnlinkError, WalkError, WriteError,
-    open_object_walk_error, walk_error_or,
+    open_object_walk_error, open_to_walk_error, walk_error_or,
 };
+use super::identity::Ownership;
 use super::service::HeldObject;
-use super::{FileService, SeekWhence, UserInfo};
+use super::{FileService, SeekWhence};
 use super::{
     FileTimeUpdate, FileType, Mode, OFlags, SetFileTimes,
     backend::{
-        Caller, CreationMetadata, DirHandle, FileTerminal, Handle, HandleRef, LinkTarget,
-        PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
+        Caller, DirHandle, Enforcer, FileTerminal, Handle, HandleRef, LinkTarget, PermissionCheck,
+        Resolution, ResolvedDir, ResolvedTarget, SeekBehavior,
     },
+};
+use crate::descriptor::{
+    Access, AccessError, CheckedOwnership, FileKind, SecurityChange, SecurityDescriptor,
 };
 use crate::readiness::ReadinessSource;
 use crate::terminal::TerminalEndpoint;
@@ -40,32 +45,22 @@ use crate::terminal::TerminalEndpoint;
 /// with [`PathError::TooManySymlinks`].
 const MAX_SYMLINKS: usize = 40;
 
-/// How many times an owner or mode change is authorized and attempted before failing with `Io`
-/// when its object's owner keeps changing under it.
+/// How many times a security change is authorized and attempted before failing with `Io` when
+/// its object's ownership keeps changing under it.
 const METADATA_CHANGE_ATTEMPTS: usize = 8;
 
-/// Runs `attempt`, an authorized metadata change, until it does not fail `is_stale`, at most
-/// [`METADATA_CHANGE_ATTEMPTS`] times, then fails with `exhausted`.
-fn retry_stale<E>(
-    is_stale: fn(&E) -> bool,
-    exhausted: E,
-    mut attempt: impl FnMut() -> Result<(), E>,
-) -> Result<(), E> {
+/// Runs `attempt`, an authorized security change, until it does not fail with
+/// [`SetSecurityError::Stale`], at most [`METADATA_CHANGE_ATTEMPTS`] times, then fails with `Io`.
+fn retry_stale(
+    mut attempt: impl FnMut() -> Result<(), SetSecurityError>,
+) -> Result<(), SetSecurityError> {
     for _ in 0..METADATA_CHANGE_ATTEMPTS {
         match attempt() {
-            Err(error) if is_stale(&error) => {}
+            Err(SetSecurityError::Stale) => {}
             result => return result,
         }
     }
-    Err(exhausted)
-}
-
-fn chmod_stale(error: &ChmodError) -> bool {
-    matches!(error, ChmodError::Stale)
-}
-
-fn chown_stale(error: &ChownError) -> bool {
-    matches!(error, ChownError::Stale)
+    Err(SetSecurityError::Io)
 }
 
 /// The broker-core filesystem resolver, generic over its synchronization platform and
@@ -138,19 +133,20 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 }
 
-/// Credentials and caller identity for a pathname operation. Standalone resolvers may use
-/// [`UserInfo`] alone when there is no broker process.
+/// The subject and caller of a pathname operation. Standalone resolvers may use a [`Subject`]
+/// alone when there is no broker process. The subject must be canonical (see
+/// [`canonicalize_subject`](crate::authority::canonicalize_subject)), as registered subjects are.
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
-    user_info: UserInfo,
+    subject: &'a Subject,
     caller: Caller<'a>,
     service: Option<&'a dyn FileService>,
 }
 
 impl<'a> Context<'a> {
-    pub(super) fn new(user_info: UserInfo, caller: Caller<'a>) -> Self {
+    pub(super) fn new(subject: &'a Subject, caller: Caller<'a>) -> Self {
         Self {
-            user_info,
+            subject,
             caller,
             service: None,
         }
@@ -183,44 +179,25 @@ impl<'a> Context<'a> {
         self.caller
     }
 
-    fn acting_user(&self) -> UserInfo {
-        self.user_info
+    /// Whether the subject holds `privilege`.
+    fn has_privilege(&self, privilege: Privileges) -> bool {
+        self.subject.privileges.contains(privilege)
     }
 
-    fn can_execute(&self, permissions: &PermissionInfo) -> bool {
-        if self.user_info.user == permissions.owner.user {
-            permissions.mode.contains(Mode::XUSR)
-        } else if self.user_info.group == permissions.owner.group {
-            permissions.mode.contains(Mode::XGRP)
-        } else {
-            permissions.mode.contains(Mode::XOTH)
-        }
-    }
-
-    fn can_read(&self, permissions: &PermissionInfo) -> bool {
-        if self.user_info.user == permissions.owner.user {
-            permissions.mode.contains(Mode::RUSR)
-        } else if self.user_info.group == permissions.owner.group {
-            permissions.mode.contains(Mode::RGRP)
-        } else {
-            permissions.mode.contains(Mode::ROTH)
-        }
-    }
-
-    fn can_write(&self, permissions: &PermissionInfo) -> bool {
-        if self.user_info.user == permissions.owner.user {
-            permissions.mode.contains(Mode::WUSR)
-        } else if self.user_info.group == permissions.owner.group {
-            permissions.mode.contains(Mode::WGRP)
-        } else {
-            permissions.mode.contains(Mode::WOTH)
+    /// Checks `rights` on a component the resolver enforces; `Backend` components pass.
+    fn check(&self, permissions: &PermissionCheck, rights: Rights) -> Result<(), AccessError> {
+        match &permissions.enforcer {
+            Enforcer::Resolver(descriptor) => {
+                descriptor.check(self.subject, rights, permissions.read_only)
+            }
+            Enforcer::Backend => Ok(()),
         }
     }
 }
 
-impl From<UserInfo> for Context<'_> {
-    fn from(user: UserInfo) -> Self {
-        Self::new(user, Caller::default())
+impl<'a> From<&'a Subject> for Context<'a> {
+    fn from(subject: &'a Subject) -> Self {
+        Self::new(subject, Caller::default())
     }
 }
 
@@ -246,6 +223,20 @@ impl DirAnchor {
 }
 
 type Walked<'a> = PathOutcome<Option<Resolution<'a>>>;
+
+/// Where a directory entry is, which tells entries apart as far as can be without their statuses
+/// (see `Resolver::entry_place`).
+#[derive(Clone, Copy, PartialEq)]
+enum EntryPlace {
+    /// A node of this file type in the mount with this [`Composer::target_mount`]. Binds of one
+    /// directory share its nodes, so it takes the node and the mount to identify an entry.
+    Node {
+        mount: Option<usize>,
+        file_type: FileType,
+    },
+    /// The root of the mount with this index, reached through its one mountpoint in the view.
+    MountRoot(usize),
+}
 
 pub(super) enum PathOutcome<T> {
     Value(T),
@@ -289,7 +280,12 @@ impl ResolvedPath {
 impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
     Resolver<Platform, Backend>
 {
-    /// Mount a fresh in-memory filesystem on an existing directory.
+    /// Mount a fresh in-memory filesystem on an existing directory, owned by the subject with
+    /// mode 1777.
+    ///
+    /// Without [`Privileges::ACT_AS_OWNER`], the target and every ancestor must be enforced by the
+    /// resolver, and the subject must own the target and every restricted-deletion ancestor.
+    /// Mounting on the root also needs [`Privileges::CHANGE_ROOT`].
     // XXX(jayb): Once guests can request other mount kinds, replace this with a mount taking the
     // requested kind; the permission checks here are backend-independent.
     pub fn mount_in_mem<'a>(
@@ -305,7 +301,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let composer = self.composer();
         let _mount_lock = composer.map(|c| c.mount_lock.lock());
         let context = context.into();
-        let user = context.acting_user();
+        let subject = context.subject;
         let (path, walked) = self
             .resolve_path(&context, None, path, true, false)
             .map_err(file_walk_error)?;
@@ -319,9 +315,13 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         else {
             return Err(FileError::NotDirectory);
         };
-        if user.user != UserInfo::ROOT.user {
-            // XXX(jayb): Linux requires CAP_SYS_ADMIN; we let non-root mount over directories they own.
-            if !matches!(&target.permissions, PermissionCheck::ByResolver(info) if info.owner.user == user.user)
+        if path.components.is_empty() && !context.has_privilege(Privileges::CHANGE_ROOT) {
+            return Err(FileError::NotOwner);
+        }
+        if !context.has_privilege(Privileges::ACT_AS_OWNER) {
+            // XXX(jayb): Linux requires CAP_SYS_ADMIN; we let subjects mount over directories
+            // they own.
+            if !matches!(&target.permissions.enforcer, Enforcer::Resolver(descriptor) if descriptor.is_owned_by(subject))
             {
                 return Err(FileError::NotOwner);
             }
@@ -338,9 +338,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 else {
                     return Err(FileError::NotOwner);
                 };
-                match ancestor.permissions {
-                    PermissionCheck::ByResolver(info)
-                        if info.owner.user == user.user || !info.mode.contains(Mode::SVTX) => {}
+                match &ancestor.permissions.enforcer {
+                    Enforcer::Resolver(descriptor)
+                        if !descriptor.restricted_deletion() || descriptor.is_owned_by(subject) => {
+                    }
                     _ => return Err(FileError::NotOwner),
                 }
             }
@@ -354,7 +355,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                         "/",
                         InitialNode::Directory {
                             mode: Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX,
-                            owner: user,
+                            owner: Ownership {
+                                owner: subject.owner,
+                                group: subject.group,
+                            },
                         },
                     )],
                     allocator,
@@ -377,6 +381,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     /// device and inode numbers. Unlike Linux, the bind is a backend of its own, so a mount made
     /// inside it doesn't keep the directory it covers from being removed or renamed through
     /// `source`.
+    ///
+    /// Needs [`Privileges::ACT_AS_OWNER`], and [`Privileges::CHANGE_ROOT`] to mount on the root.
     pub fn bind_mount<'a>(
         &self,
         context: impl Into<Context<'a>>,
@@ -388,7 +394,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
         let composer = self.composer().ok_or(FileError::NotSupported)?;
         let context = context.into();
-        if context.acting_user().user != UserInfo::ROOT.user {
+        // Bind sources are host subtrees, so the Mount owner rule would let non-root graft them.
+        if !context.has_privilege(Privileges::ACT_AS_OWNER) {
             return Err(FileError::NotOwner);
         }
         let _mount_lock = composer.mount_lock.lock();
@@ -427,6 +434,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         else {
             return Err(FileError::NotDirectory);
         };
+        if target.components.is_empty() && !context.has_privilege(Privileges::CHANGE_ROOT) {
+            return Err(FileError::NotOwner);
+        }
         let backend = composer.bind_source(&dir).map_err(file_open_error)?;
         composer
             .mount_subtree(&target.to_absolute(), backend)
@@ -443,8 +453,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     /// [`Composer::mount_proc_and_dev`]). The mount lock is held throughout, so no mount, `mkdir`,
     /// `rmdir`, or `rename` in a related view interleaves.
     ///
-    /// Fails with `NoSpace` if those mounts exhaust the runtime mount budget, and with the error
-    /// of a failed lookup of those directories other than a missing one.
+    /// Needs [`Privileges::CHANGE_ROOT`]. Fails with `NoSpace` if those mounts exhaust the runtime
+    /// mount budget, and with the error of a failed lookup of those directories other than a
+    /// missing one.
     pub(super) fn with_rerooted_view<'a, T>(
         &self,
         context: impl Into<Context<'a>>,
@@ -457,7 +468,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
         let composer = self.composer().ok_or(FileError::NotSupported)?;
         let context = context.into();
-        if context.acting_user().user != UserInfo::ROOT.user {
+        if !context.has_privilege(Privileges::CHANGE_ROOT) {
             return Err(FileError::NotOwner);
         }
         let _mount_lock = composer.mount_lock.lock();
@@ -766,8 +777,8 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             }
             Resolution::MissingFinal { .. } => return Err(PathError::MissingComponent.into()),
         };
-        if let PermissionCheck::ByResolver(permissions) = &parent.permissions {
-            Self::check_search_permission(context, permissions)?;
+        if let Enforcer::Resolver(descriptor) = &parent.permissions.enforcer {
+            Self::check_search_permission(context, descriptor)?;
         }
         Ok(Some((parent, String::from(name))))
     }
@@ -817,26 +828,6 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.backend.read_link_at(context.caller, &parent, name)
     }
 
-    /// Check that `context` may add or remove entries in `dir`: `read_only` if `dir` is on a
-    /// read-only filesystem, whatever its mode (Linux checks the mount before permissions), else
-    /// `no_write_perms` if `context` can't write `dir`.
-    fn check_dir_entries_change<E>(
-        context: &Context,
-        dir: &ResolvedDir<'_>,
-        read_only: E,
-        no_write_perms: E,
-    ) -> Result<(), E> {
-        match &dir.permissions {
-            PermissionCheck::ByResolver(permissions) if permissions.on_read_only_fs => {
-                Err(read_only)
-            }
-            PermissionCheck::ByResolver(permissions) if !context.can_write(permissions) => {
-                Err(no_write_perms)
-            }
-            PermissionCheck::ByBackend | PermissionCheck::ByResolver(_) => Ok(()),
-        }
-    }
-
     fn resolve_target<'a>(
         &'a self,
         context: &Context,
@@ -851,13 +842,90 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
 
     fn check_search_permission(
         context: &Context,
-        permissions: &PermissionInfo,
+        descriptor: &SecurityDescriptor,
     ) -> Result<(), WalkError> {
-        if !context.can_execute(permissions) {
-            litebox_util_log::debug!(perms:? = permissions.mode; "no search permission");
+        if descriptor
+            .check(context.subject, Rights::TRAVERSE, false)
+            .is_err()
+        {
+            litebox_util_log::debug!(mode:? = descriptor.mode(); "no search permission");
             return Err(PathError::NoSearchPerms.into());
         }
         Ok(())
+    }
+
+    /// Whether a directory the resolver enforces is read-only, which Linux reports before
+    /// looking up names or checking permissions.
+    fn read_only_resolver_dir(dir: &ResolvedDir<'_>) -> bool {
+        dir.permissions.read_only && matches!(dir.permissions.enforcer, Enforcer::Resolver(_))
+    }
+
+    /// The descriptor a decision on `target`, found in `dir`, evaluates: the stored one on
+    /// `Resolver` nodes, otherwise the reported one, from `status` if given. It is `None` for a
+    /// mount's root (or synthesized directory) reached through its mountpoint
+    /// ([`Composer::enters_mount`]): the entry it covers, which Linux evaluates, isn't visible,
+    /// and the composer refuses to remove, replace or move it. Only a `Backend` node's status is
+    /// fetched.
+    fn entry_descriptor(
+        &self,
+        caller: Caller<'_>,
+        dir: &DirHandle,
+        target: &ResolvedTarget<'_>,
+        status: Option<&super::FileStatus>,
+    ) -> Result<Option<SecurityDescriptor>, WalkError> {
+        if self.composer().is_some() && Composer::<Platform>::enters_mount(dir, target) {
+            return Ok(None);
+        }
+        Ok(Some(match (&target.permissions().enforcer, status) {
+            (Enforcer::Resolver(descriptor), _) => descriptor.clone(),
+            (Enforcer::Backend, Some(status)) => status.into(),
+            (Enforcer::Backend, None) => (&self
+                .backend
+                .resolved_status(caller, target)
+                .map_err(|_| WalkError::Io)?)
+                .into(),
+        }))
+    }
+
+    /// The [`EntryPlace`] of `target`, found in `dir`; nothing is fetched.
+    fn entry_place(&self, dir: &DirHandle, target: &ResolvedTarget<'_>) -> EntryPlace {
+        match self
+            .composer()
+            .and_then(|_| Composer::<Platform>::target_mount(target))
+        {
+            Some(mount) if Composer::<Platform>::enters_mount(dir, target) => {
+                EntryPlace::MountRoot(mount)
+            }
+            mount => EntryPlace::Node {
+                mount,
+                file_type: match target {
+                    ResolvedTarget::Dir(_) => FileType::Directory,
+                    ResolvedTarget::File(file) => file.file_type(),
+                },
+            },
+        }
+    }
+
+    /// Looks up `name` in `dir` and calls `inspect` with what it finds, releasing the lookup
+    /// (which may hold backend locks) before returning.
+    fn inspect_entry<T>(
+        &self,
+        context: &Context,
+        dir: &DirHandle,
+        name: &str,
+        inspect: impl FnOnce(Option<&ResolvedTarget<'_>>) -> Result<T, WalkError>,
+    ) -> Result<T, WalkError> {
+        let walking = self.backend.walking_dir_at(dir)?;
+        match self
+            .backend
+            .resolve(context.caller, walking, &[name], &|descriptor| {
+                Self::check_search_permission(context, descriptor)
+            })
+            .map_err(|error| error.error)?
+        {
+            Resolution::Found(target) => inspect(Some(&target)),
+            Resolution::MissingFinal { .. } => inspect(None),
+        }
     }
 
     fn walk_start(
@@ -880,9 +948,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     fn check_dir_search(&self, context: &Context, dir: &ResolvedDir<'_>) -> Result<(), WalkError> {
-        match &dir.permissions {
-            PermissionCheck::ByResolver(perms) => Self::check_search_permission(context, perms),
-            PermissionCheck::ByBackend => self.backend.check_search_permission(dir),
+        match &dir.permissions.enforcer {
+            Enforcer::Resolver(descriptor) => Self::check_search_permission(context, descriptor),
+            Enforcer::Backend => self.backend.check_search_permission(dir),
         }
     }
 
@@ -1067,15 +1135,15 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 let permission_check = OpenPermissionCheck::from(&dir.permissions);
                 // XXX(jayb): non-read, non-PATH dir opens check search instead of read (#884/#888
                 // workaround); Linux returns EISDIR for write opens.
-                if !path_only
-                    && let PermissionCheck::ByResolver(permissions) = &dir.permissions
-                    && if read_allowed {
-                        !context.can_read(permissions)
+                if !path_only {
+                    let rights = if read_allowed {
+                        Rights::LIST
                     } else {
-                        !context.can_execute(permissions)
-                    }
-                {
-                    return Err(OpenError::AccessNotAllowed);
+                        Rights::TRAVERSE
+                    };
+                    context
+                        .check(&dir.permissions, rights)
+                        .map_err(open_refusal)?;
                 }
                 Ok(entry(
                     Handle::Dir(self.backend.open_dir(dir, flags)?),
@@ -1100,15 +1168,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     return Err(PathError::ComponentNotADirectory.into());
                 }
                 let wants_write = write_allowed || flags.contains(OFlags::TRUNC);
-                if !path_only && let PermissionCheck::ByResolver(permissions) = &file.permissions {
-                    if wants_write && permissions.on_read_only_fs {
-                        return Err(OpenError::ReadOnlyFileSystem);
-                    }
-                    if (read_allowed && !context.can_read(permissions))
-                        || (wants_write && !context.can_write(permissions))
-                    {
-                        return Err(OpenError::AccessNotAllowed);
-                    }
+                if !path_only {
+                    context
+                        .check(&file.permissions, file_rights(read_allowed, wants_write))
+                        .map_err(open_refusal)?;
                 }
                 let permission_check = OpenPermissionCheck::from(&file.permissions);
                 let file = self.backend.open_file(file, flags)?;
@@ -1126,24 +1189,16 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     unreachable!()
                 };
                 // A backend-checked parent was already searched by the backend's own walk.
-                if let PermissionCheck::ByResolver(permissions) = &parent.permissions {
-                    Self::check_search_permission(&context, permissions)?;
+                if let Enforcer::Resolver(descriptor) = &parent.permissions.enforcer {
+                    Self::check_search_permission(&context, descriptor)?;
                 }
-                Self::check_dir_entries_change(
-                    &context,
-                    &parent,
-                    OpenError::ReadOnlyFileSystem,
-                    OpenError::NoWritePerms,
-                )?;
+                let descriptor = Self::creation_descriptor(&context, &parent, FileKind::File, mode)
+                    .map_err(|error| match error {
+                        AccessError::ReadOnly => OpenError::ReadOnlyFileSystem,
+                        AccessError::Denied | AccessError::NotOwner => OpenError::NoWritePerms,
+                    })?;
                 let permission_check = OpenPermissionCheck::from(&parent.permissions);
-                let file = self.backend.create_file_at(
-                    parent,
-                    name,
-                    CreationMetadata {
-                        mode,
-                        owner: context.acting_user(),
-                    },
-                )?;
+                let file = self.backend.create_file_at(parent, name, descriptor)?;
                 let seek_behavior = self.backend.seek_behavior(&file);
                 Ok(entry(
                     Handle::File(file),
@@ -1153,6 +1208,31 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 ))
             }
             Resolution::MissingFinal { .. } => Err(PathError::NoSuchFileOrDirectory.into()),
+        }
+    }
+
+    /// The descriptor of a new `kind` entry with `mode` in `parent`: on `Resolver` parents,
+    /// checked and computed by [`SecurityDescriptor::create_child`]; on `Backend` parents, which
+    /// decide the new object's owner and mode themselves, the subject's owner and group with
+    /// `mode`, unchecked.
+    fn creation_descriptor(
+        context: &Context,
+        parent: &ResolvedDir<'_>,
+        kind: FileKind,
+        mode: Mode,
+    ) -> Result<SecurityDescriptor, AccessError> {
+        match &parent.permissions.enforcer {
+            Enforcer::Resolver(descriptor) => descriptor.create_child(
+                context.subject,
+                kind,
+                Access::Mode(mode),
+                parent.permissions.read_only,
+            ),
+            Enforcer::Backend => Ok(Ownership {
+                owner: context.subject.owner,
+                group: context.subject.group,
+            }
+            .descriptor(kind, mode)),
         }
     }
 
@@ -1174,28 +1254,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             return Err(PathError::ComponentNotADirectory.into());
         }
         if !flags.contains(OFlags::PATH) {
-            if write && matches!(entry.permission_check, OpenPermissionCheck::ReadOnlyFs) {
+            let check = entry.permission_check;
+            if write && check.read_only && check.by_resolver {
                 return Err(OpenError::ReadOnlyFileSystem);
             }
-            let check_mode = !matches!(entry.permission_check, OpenPermissionCheck::ByBackend)
-                && context.acting_user().user != UserInfo::ROOT.user;
-            if check_mode || (entry.path_only && !entry.is_directory()) {
+            // A directory's walk below carries its descriptor.
+            if !entry.is_directory() && (check.by_resolver || entry.path_only) {
                 let status = self
                     .handle_status(context.caller, entry)
                     .map_err(|_| OpenError::Io)?;
                 if status.file_type == FileType::SymbolicLink {
                     return Err(PathError::TooManySymlinks.into());
                 }
-                let permissions = PermissionInfo {
-                    mode: status.mode,
-                    owner: status.owner,
-                    on_read_only_fs: false,
-                };
-                if check_mode
-                    && ((read && !context.can_read(&permissions))
-                        || (write && !context.can_write(&permissions)))
-                {
-                    return Err(OpenError::AccessNotAllowed);
+                if check.by_resolver {
+                    SecurityDescriptor::from(&status)
+                        .check(context.subject, file_rights(read, write), false)
+                        .map_err(open_refusal)?;
                 }
             }
         }
@@ -1207,6 +1281,14 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     .backend
                     .walking_dir_at(dir)
                     .map_err(open_object_walk_error(OpenError::NotSupported))?;
+                if read
+                    && !flags.contains(OFlags::PATH)
+                    && let Enforcer::Resolver(descriptor) = &dir.permissions.enforcer
+                {
+                    descriptor
+                        .check(context.subject, Rights::LIST, false)
+                        .map_err(open_refusal)?;
+                }
                 (
                     Handle::Dir(self.backend.open_dir(dir, flags)?),
                     SeekBehavior::NonSeekable,
@@ -1478,158 +1560,98 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.backend.sync(entry.handle.as_ref(), data_only)
     }
 
-    /// Change permissions on the object held by an open descriptor.
-    pub fn chmod_handle<'a>(
+    /// Changes the security of the object an open entry holds: directly where the backend can,
+    /// otherwise on the object found again (a directory by its handle, a file by its recorded
+    /// name).
+    ///
+    /// A path-only entry cannot change access. On `Resolver` nodes `change` is authorized with
+    /// [`SecurityDescriptor::set_security`] from the held object's descriptor, and again from the
+    /// found object's; on `Backend` nodes the backend decides.
+    pub fn set_security_handle<'a>(
         &self,
         context: impl Into<Context<'a>>,
         entry: &ResolverEntry<Backend>,
-        mode: Mode,
-    ) -> Result<(), ChmodError> {
+        change: SecurityChange,
+    ) -> Result<(), SetSecurityError> {
         let context = context.into();
-        if entry.path_only {
-            return Err(ChmodError::PathOnly);
+        if entry.path_only && change.access.is_some() {
+            return Err(SetSecurityError::PathOnly);
         }
-        retry_stale(chmod_stale, ChmodError::Io, || {
-            let owner = self.handle_owner(
-                &context,
-                entry,
-                ChmodError::ReadOnlyFileSystem,
-                ChmodError::Io,
-            )?;
-            let checked_user = Self::authorize_chmod(&context, owner)?;
+        let check = entry.permission_check;
+        if check.read_only {
+            return Err(SetSecurityError::ReadOnlyFileSystem);
+        }
+        retry_stale(|| {
+            let opened = check
+                .by_resolver
+                .then(|| self.backend.status(context.caller, entry.handle.as_ref()))
+                .transpose()
+                .map_err(|error| match error {
+                    FileStatusError::PathError(error) => error.into(),
+                    FileStatusError::ClosedFd | FileStatusError::Io => SetSecurityError::Io,
+                })?;
+            let (authorized, checked) = match &opened {
+                Some(status) => Self::authorize_security(&context, &status.into(), change.clone())?,
+                None => (change.clone(), CheckedOwnership::default()),
+            };
             if self
                 .backend
-                .try_chmod_handle(entry.handle.as_ref(), mode, checked_user)?
+                .try_set_security_handle(entry.handle.as_ref(), &authorized, checked)?
             {
-                Ok(())
-            } else {
-                self.chmod_by_walk(&context, entry, mode)
+                return Ok(());
             }
+            // The remembered name is already link-expanded, so a path-only handle on a symbolic
+            // link walks to the link itself.
+            let target = self
+                .walk_to_open_object(&context, entry, opened.map(|status| status.node_info))
+                .map_err(open_object_walk_error(SetSecurityError::Io))?;
+            self.set_security_target(&context, target, change.clone())
         })
     }
 
-    /// Fallback for backends that cannot change an open object directly.
-    fn chmod_by_walk(
-        &self,
-        context: &Context,
-        entry: &ResolverEntry<Backend>,
-        mode: Mode,
-    ) -> Result<(), ChmodError> {
-        let target = self
-            .walk_to_open_object(context, entry)
-            .map_err(open_object_walk_error(ChmodError::Io))?;
-        self.chmod_target(context, target, mode)
-    }
-
-    fn chmod_target(
+    /// Authorizes and applies `change` to `target`, once: the caller retries if the target's
+    /// ownership changed meanwhile.
+    fn set_security_target(
         &self,
         context: &Context,
         target: ResolvedTarget<'_>,
-        mode: Mode,
-    ) -> Result<(), ChmodError> {
-        let checked_user = Self::authorize_chmod(
-            context,
-            target
-                .resolver_permissions()
-                .map(|permissions| permissions.owner),
-        )?;
-        self.backend.chmod(target, mode, checked_user)
-    }
-
-    /// Authorizes changing the mode of an object owned by `owner` if the resolver checks it,
-    /// returning the owner's UID if the authorization depended on it.
-    fn authorize_chmod(
-        context: &Context,
-        owner: Option<UserInfo>,
-    ) -> Result<Option<u32>, ChmodError> {
-        let Some(owner) = owner else {
-            return Ok(None);
-        };
-        let acting = context.acting_user();
-        if acting.user == UserInfo::ROOT.user {
-            return Ok(None);
+        change: SecurityChange,
+    ) -> Result<(), SetSecurityError> {
+        let permissions = target.permissions();
+        if permissions.read_only {
+            return Err(SetSecurityError::ReadOnlyFileSystem);
         }
-        if acting.user != owner.user {
-            return Err(ChmodError::NotTheOwner);
-        }
-        Ok(Some(owner.user))
-    }
-
-    /// The owner the resolver checks for a metadata change of the object an open entry holds, or
-    /// `None` if the backend checks it.
-    fn handle_owner<E: From<PathError>>(
-        &self,
-        context: &Context,
-        entry: &ResolverEntry<Backend>,
-        read_only: E,
-        io: E,
-    ) -> Result<Option<UserInfo>, E> {
-        match entry.permission_check {
-            OpenPermissionCheck::ReadOnlyFs => Err(read_only),
-            OpenPermissionCheck::ByBackend => Ok(None),
-            OpenPermissionCheck::ByResolver => {
-                let status = self
-                    .backend
-                    .status(context.caller, entry.handle.as_ref())
-                    .map_err(|error| match error {
-                        FileStatusError::PathError(error) => error.into(),
-                        FileStatusError::ClosedFd | FileStatusError::Io => io,
-                    })?;
-                Ok(Some(status.owner))
+        let (change, checked) = match &permissions.enforcer {
+            Enforcer::Resolver(descriptor) => {
+                Self::authorize_security(context, descriptor, change)?
             }
-        }
-    }
-
-    /// Authorizes changing the owner of an object to `user` and `group`, where `owner` is the
-    /// object's if the resolver checks it, returning the owner the authorization depended on, if
-    /// any.
-    // TODO: The acting identity comes from the request; derive it from broker-owned process
-    // credentials instead.
-    // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
-    // they are left as they are.
-    fn authorize_chown(
-        context: &Context,
-        owner: Option<UserInfo>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<Option<UserInfo>, ChownError> {
-        let Some(owner) = owner else {
-            return Ok(None);
+            Enforcer::Backend => (change, CheckedOwnership::default()),
         };
-        if (user.is_none() && group.is_none()) || context.acting_user().user == UserInfo::ROOT.user
-        {
-            return Ok(None);
-        }
-        if !Self::may_change_owner(context, owner, user, group) {
-            return Err(ChownError::NotTheOwner);
-        }
-        Ok(Some(owner))
+        self.backend.set_security(target, &change, checked)
     }
 
-    /// Whether the caller, other than root, may change an object owned by `owner` to `user` and
-    /// `group`.
-    fn may_change_owner(
+    /// Authorizes `change` on a `Resolver` node with `descriptor`, returning the change to store
+    /// and the ownership the authorization relied on, which the backend confirms as it stores it.
+    ///
+    /// Every supplied part is authorized, but an owner or group equal to the descriptor's is not
+    /// stored, so it cannot overwrite a concurrent change to that id.
+    fn authorize_security(
         context: &Context,
-        owner: UserInfo,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> bool {
-        let acting = context.acting_user();
-        acting.user == owner.user
-            && user.is_none_or(|user| user == owner.user)
-            && group.is_none_or(|group| group == owner.group || group == acting.group)
-    }
-
-    fn owns_or_root(context: &Context, owner: UserInfo) -> bool {
-        let acting = context.acting_user();
-        acting.user == UserInfo::ROOT.user || acting.user == owner.user
-    }
-
-    fn may_change_metadata(context: &Context, target: &ResolvedTarget<'_>) -> bool {
-        let Some(permissions) = target.resolver_permissions() else {
-            return true;
+        descriptor: &SecurityDescriptor,
+        change: SecurityChange,
+    ) -> Result<(SecurityChange, CheckedOwnership), SetSecurityError> {
+        let (changed, checked) = descriptor
+            .set_security(context.subject, change.clone(), false)
+            .map_err(|error| match error {
+                AccessError::ReadOnly => SetSecurityError::ReadOnlyFileSystem,
+                AccessError::Denied | AccessError::NotOwner => SetSecurityError::NotTheOwner,
+            })?;
+        let change = SecurityChange {
+            owner: change.owner.filter(|&owner| owner != descriptor.owner),
+            group: change.group.filter(|&group| group != descriptor.group),
+            access: change.access.map(|_| changed.access),
         };
-        Self::owns_or_root(context, permissions.owner)
+        Ok((change, checked))
     }
 
     fn authorize_set_times(
@@ -1637,33 +1659,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         target: &ResolvedTarget<'_>,
         times: &SetFileTimes,
     ) -> Result<(), SetTimesError> {
-        if matches!(
-            (times.access, times.modify),
-            (FileTimeUpdate::Omit, FileTimeUpdate::Omit)
-        ) {
-            return Ok(());
-        }
-        let Some(permissions) = target.resolver_permissions() else {
+        let to_now = match (times.access, times.modify) {
+            (FileTimeUpdate::Omit, FileTimeUpdate::Omit) => return Ok(()),
+            (FileTimeUpdate::Now, FileTimeUpdate::Now) => true,
+            _ => false,
+        };
+        let permissions = target.permissions();
+        let Enforcer::Resolver(descriptor) = &permissions.enforcer else {
             return Ok(());
         };
-        if permissions.on_read_only_fs {
-            return Err(SetTimesError::ReadOnlyFileSystem);
-        }
-        if Self::may_change_metadata(context, target) {
-            return Ok(());
-        }
-        // Only both-NOW lets write access substitute for ownership.
-        if matches!(
-            (times.access, times.modify),
-            (FileTimeUpdate::Now, FileTimeUpdate::Now)
-        ) {
-            return if context.can_write(permissions) {
-                Ok(())
-            } else {
-                Err(SetTimesError::AccessNotAllowed)
-            };
-        }
-        Err(SetTimesError::NotTheOwner)
+        descriptor
+            .set_times(context.subject, to_now, permissions.read_only)
+            .map_err(|error| match error {
+                AccessError::ReadOnly => SetTimesError::ReadOnlyFileSystem,
+                AccessError::Denied => SetTimesError::AccessNotAllowed,
+                AccessError::NotOwner => SetTimesError::NotTheOwner,
+            })
     }
 
     /// Change timestamps of the object identified by an open entry.
@@ -1675,7 +1686,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     ) -> Result<(), SetTimesError> {
         let context = context.into();
         let target = self
-            .walk_to_open_object(&context, entry)
+            .walk_to_open_object(&context, entry, None)
             .map_err(open_object_walk_error(SetTimesError::Io))?;
         Self::authorize_set_times(&context, &target, times)?;
         if matches!(
@@ -1696,10 +1707,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
+        opened: Option<super::NodeInfo>,
     ) -> Result<ResolvedTarget<'_>, WalkError> {
         match &entry.handle {
             Handle::Dir(dir) => Ok(ResolvedTarget::Dir(self.backend.walking_dir_at(dir)?)),
-            Handle::File(_) => self.rewalk_open_file(context, entry),
+            Handle::File(_) => self.rewalk_open_file(context, entry, opened),
         }
     }
 
@@ -1707,124 +1719,59 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     /// its original resolution base and verify its identity before updating anything, failing
     /// with `Io` when that name now leads to a different object.
     ///
+    /// `opened` is the open file's node, if the caller already fetched its status.
+    ///
     /// XXX: callers therefore fail on a renamed, unlinked, or replaced open file, and on losing
     /// search permission on the walk, where Linux updates the open inode.
     fn rewalk_open_file(
         &self,
         context: &Context,
         entry: &ResolverEntry<Backend>,
+        opened: Option<super::NodeInfo>,
     ) -> Result<ResolvedTarget<'_>, WalkError> {
         // Before resolving: the resolved target can hold a backend lock (e.g. the overlay's
         // namespace) that querying the open handle would take again.
-        let opened = self
-            .backend
-            .status(context.caller, entry.handle.as_ref())
-            .map_err(|_| WalkError::Io)?;
+        let opened = match opened {
+            Some(opened) => opened,
+            None => {
+                self.backend
+                    .status(context.caller, entry.handle.as_ref())
+                    .map_err(|_| WalkError::Io)?
+                    .node_info
+            }
+        };
         let target = self.resolve_target(context, &entry.name, Walked::Value(None))?;
         let resolved = self
             .backend
             .resolved_status(context.caller, &target)
             .map_err(|_| WalkError::Io)?;
         let identity = |info: super::NodeInfo| (info.dev, info.ino);
-        if identity(opened.node_info) != identity(resolved.node_info) {
+        if identity(opened) != identity(resolved.node_info) {
             return Err(WalkError::Io);
         }
         Ok(target)
     }
 
-    /// Change the permissions of a file.
-    pub fn chmod<'a>(
-        &self,
-        context: impl Into<Context<'a>>,
-        anchor: Option<DirAnchor>,
-        path: &str,
-        mode: Mode,
-    ) -> Result<(), ChmodError> {
-        let context = context.into();
-        retry_stale(chmod_stale, ChmodError::Io, || {
-            let (path, walked) = self
-                .resolve_path(&context, anchor.clone(), path, true, false)
-                .map_err(walk_error_or(ChmodError::Io))?;
-            let target = self
-                .resolve_target(&context, &path, walked)
-                .map_err(walk_error_or(ChmodError::Io))?;
-            self.chmod_target(&context, target, mode)
-        })
-    }
-
-    /// Change the owner of a file; unless `follow_symlinks`, a final symbolic link is changed
-    /// itself.
-    pub fn chown<'a>(
+    /// Changes the security of the object at `path` (see [`Self::set_security_handle`]); unless
+    /// `follow_symlinks`, a final symbolic link is changed itself.
+    pub fn set_security<'a>(
         &self,
         context: impl Into<Context<'a>>,
         anchor: Option<DirAnchor>,
         path: &str,
         follow_symlinks: bool,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
+        change: SecurityChange,
+    ) -> Result<(), SetSecurityError> {
         let context = context.into();
-        retry_stale(chown_stale, ChownError::Io, || {
+        retry_stale(|| {
             let (path, walked) = self
                 .resolve_path(&context, anchor.clone(), path, follow_symlinks, false)
-                .map_err(walk_error_or(ChownError::Io))?;
+                .map_err(walk_error_or(SetSecurityError::Io))?;
             let target = self
                 .resolve_target(&context, &path, walked)
-                .map_err(walk_error_or(ChownError::Io))?;
-            self.chown_target(&context, target, user, group)
+                .map_err(walk_error_or(SetSecurityError::Io))?;
+            self.set_security_target(&context, target, change.clone())
         })
-    }
-
-    /// Change the owner of the object held by an open descriptor.
-    pub fn chown_handle<'a>(
-        &self,
-        context: impl Into<Context<'a>>,
-        entry: &ResolverEntry<Backend>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
-        let context = context.into();
-        retry_stale(chown_stale, ChownError::Io, || {
-            let owner = self.handle_owner(
-                &context,
-                entry,
-                ChownError::ReadOnlyFileSystem,
-                ChownError::Io,
-            )?;
-            let checked_owner = Self::authorize_chown(&context, owner, user, group)?;
-            if self
-                .backend
-                .try_chown_handle(entry.handle.as_ref(), user, group, checked_owner)?
-            {
-                return Ok(());
-            }
-            // The remembered name is already link-expanded, so a path-only handle on a symbolic
-            // link walks to the link itself.
-            let target = self
-                .walk_to_open_object(&context, entry)
-                .map_err(open_object_walk_error(ChownError::Io))?;
-            self.chown_target(&context, target, user, group)
-        })
-    }
-
-    fn chown_target(
-        &self,
-        context: &Context<'_>,
-        target: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
-        let permissions = target.resolver_permissions();
-        if permissions.is_some_and(|permissions| permissions.on_read_only_fs) {
-            return Err(ChownError::ReadOnlyFileSystem);
-        }
-        let checked_owner = Self::authorize_chown(
-            context,
-            permissions.map(|permissions| permissions.owner),
-            user,
-            group,
-        )?;
-        self.backend.chown(target, user, group, checked_owner)
     }
 
     /// Unlink a file.
@@ -1845,15 +1792,9 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if matches!(name.as_str(), "." | "..") {
             return Err(UnlinkError::IsADirectory);
         }
-        let writable = Self::check_dir_entries_change(
-            &context,
-            &parent,
-            UnlinkError::ReadOnlyFileSystem,
-            UnlinkError::NoWritePerms,
-        );
         // Linux checks for a read-only mount before looking up the name.
-        if matches!(writable, Err(UnlinkError::ReadOnlyFileSystem)) {
-            return writable;
+        if Self::read_only_resolver_dir(&parent) {
+            return Err(UnlinkError::ReadOnlyFileSystem);
         }
         if trailing_slash {
             // Only a directory may be named with a trailing slash, and unlink cannot remove one.
@@ -1872,16 +1813,46 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 },
             );
         }
-        if let Err(error) = writable {
-            return Err(
-                if matches!(self.name_exists(&context, parent, &name), Ok(false)) {
-                    PathError::NoSuchFileOrDirectory.into()
-                } else {
-                    error
-                },
-            );
-        }
+        let parent = self
+            .authorize_removal(&context, parent, &name)
+            .map_err(walk_error_or(UnlinkError::Io))?
+            .map_err(|error| match error {
+                AccessError::ReadOnly => UnlinkError::ReadOnlyFileSystem,
+                AccessError::NotOwner => UnlinkError::NotTheOwner,
+                AccessError::Denied => UnlinkError::NoWritePerms,
+            })?;
         self.backend.unlink_at(parent, &name)
+    }
+
+    /// If the resolver enforces `parent`, looks up `name` there and checks that `context` may
+    /// remove it ([`SecurityDescriptor::check_remove`]) unless it is a mountpoint, which the
+    /// composer refuses to remove (see `entry_descriptor`), failing with `NoSuchFileOrDirectory`
+    /// if it is missing. Returns `parent` again to remove the entry from.
+    // XXX(jayb): the entry check isn't atomic with the removal; for the broader atomicity work.
+    fn authorize_removal<'a>(
+        &'a self,
+        context: &Context,
+        parent: ResolvedDir<'a>,
+        name: &str,
+    ) -> Result<Result<ResolvedDir<'a>, AccessError>, WalkError> {
+        let Enforcer::Resolver(descriptor) = &parent.permissions.enforcer else {
+            return Ok(Ok(parent));
+        };
+        let (descriptor, read_only) = (descriptor.clone(), parent.permissions.read_only);
+        let dir = self
+            .backend
+            .open_dir(parent, OFlags::PATH)
+            .map_err(open_to_walk_error)?;
+        let entry = self.inspect_entry(context, &dir, name, |target| {
+            let target = target.ok_or(PathError::NoSuchFileOrDirectory)?;
+            self.entry_descriptor(context.caller, &dir, target, None)
+        })?;
+        if let Some(entry) = entry
+            && let Err(error) = descriptor.check_remove(context.subject, &entry, read_only)
+        {
+            return Ok(Err(error));
+        }
+        Ok(Ok(self.backend.walking_dir_at(&dir)?))
     }
 
     /// Create a symbolic link at `linkpath`; `target` is stored verbatim, without resolving it.
@@ -1921,29 +1892,29 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                 },
             );
         }
-        if let Err(error) = Self::check_dir_entries_change(
+        let descriptor = match Self::creation_descriptor(
             &context,
             &parent,
-            SymlinkError::ReadOnlyFileSystem,
-            SymlinkError::NoWritePerms,
+            FileKind::File,
+            Mode::RWXU | Mode::RWXG | Mode::RWXO,
         ) {
-            return Err(
-                if matches!(self.name_exists(&context, parent, &name), Ok(true)) {
-                    SymlinkError::AlreadyExists
-                } else {
-                    error
-                },
-            );
-        }
-        let result = self.backend.symlink_at(
-            parent,
-            &name,
-            target,
-            CreationMetadata {
-                mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                owner: context.acting_user(),
-            },
-        );
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                return Err(
+                    if matches!(self.name_exists(&context, parent, &name), Ok(true)) {
+                        SymlinkError::AlreadyExists
+                    } else {
+                        match error {
+                            AccessError::ReadOnly => SymlinkError::ReadOnlyFileSystem,
+                            AccessError::Denied | AccessError::NotOwner => {
+                                SymlinkError::NoWritePerms
+                            }
+                        }
+                    },
+                );
+            }
+        };
+        let result = self.backend.symlink_at(parent, &name, target, descriptor);
         // Backends refuse writes without checking the name.
         if let Err(SymlinkError::ReadOnlyFileSystem) = result
             && let Ok(Some((parent, name))) = self.parent_dir_and_name(&context, anchor, linkpath)
@@ -1985,12 +1956,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             if matches!(name.as_str(), "." | "..") {
                 return Err(RenameError::Busy);
             }
-            let writable = Self::check_dir_entries_change(
-                &context,
-                &parent,
-                RenameError::ReadOnlyFileSystem,
-                RenameError::NoWritePerms,
-            );
+            let permissions = parent.permissions.clone();
             // Own this directory before walking the other parent: walking handles may retain locks.
             let dir = self
                 .backend
@@ -2003,17 +1969,27 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
                     }
                     _ => RenameError::Io,
                 })?;
-            Ok((dir, name, writable))
+            Ok((dir, name, permissions))
         };
-        let (old_dir, old_name, old_writable) = parent(old_anchor, old_path)?;
-        let (new_dir, new_name, new_writable) = parent(new_anchor, new_path)?;
+        let (old_dir, old_name, old_permissions) = parent(old_anchor, old_path)?;
+        let (new_dir, new_name, new_permissions) = parent(new_anchor, new_path)?;
+        let resolver_descriptor = |permissions: PermissionCheck| match permissions.enforcer {
+            Enforcer::Resolver(descriptor) => Some((descriptor, permissions.read_only)),
+            Enforcer::Backend => None,
+        };
+        let old_parent = resolver_descriptor(old_permissions);
+        let new_parent = resolver_descriptor(new_permissions);
         // Linux checks for a cross-mount rename, then for a read-only mount, before looking up
-        // either name. Only the backend knows whether the directories are on different mounts;
-        // asking it relies on every backend that sets `on_read_only_fs` (TarRo, ReadOnly,
+        // either name.
+        if self.composer().is_some() && Composer::<Platform>::crosses_mounts(&old_dir, &new_dir) {
+            return Err(RenameError::CrossDevice);
+        }
+        // Otherwise only the backend knows whether the directories are on different mounts;
+        // asking it relies on every backend that marks nodes `read_only` (TarRo, ReadOnly,
         // Composer virtual directories) refusing the rename without mutating anything.
-        if [&old_writable, &new_writable]
+        if [&old_parent, &new_parent]
             .into_iter()
-            .any(|writable| matches!(writable, Err(RenameError::ReadOnlyFileSystem)))
+            .any(|parent| matches!(parent, Some((_, true))))
         {
             return match self
                 .backend
@@ -2026,32 +2002,103 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         // A trailing slash on either path requires the source to be a directory; backends already
         // require a directory source to replace only a directory.
         let require_directory = old_path.ends_with('/') || new_path.ends_with('/');
-        // XXX(jayb): like unlink, this source lookup isn't atomic with the rename; fix as part of
-        // broader atomicity fixups.
-        if require_directory || old_writable.is_err() || new_writable.is_err() {
-            let walking = self
-                .backend
-                .walking_dir_at(&old_dir)
-                .map_err(map_walk_error)?;
-            match self
-                .backend
-                .resolve(context.caller, walking, &[&old_name], &|permissions| {
-                    Self::check_search_permission(&context, permissions)
+        // XXX(jayb): entry checks aren't atomic with the rename; for the broader atomicity work.
+        if require_directory || old_parent.is_some() || new_parent.is_some() {
+            let enforced = old_parent.is_some() || new_parent.is_some();
+            let source = self
+                .inspect_entry(&context, &old_dir, &old_name, |target| {
+                    let target = target.ok_or(PathError::NoSuchFileOrDirectory)?;
+                    if require_directory && matches!(target, ResolvedTarget::File(_)) {
+                        return Err(PathError::ComponentNotADirectory.into());
+                    }
+                    enforced
+                        .then(|| {
+                            let descriptor =
+                                self.entry_descriptor(context.caller, &old_dir, target, None)?;
+                            Ok((descriptor, self.entry_place(&old_dir, target)))
+                        })
+                        .transpose()
                 })
-                .map_err(|error| map_walk_error(error.error))?
-            {
-                Resolution::Found(ResolvedTarget::File(_)) if require_directory => {
-                    return Err(PathError::ComponentNotADirectory.into());
+                .map_err(map_walk_error)?;
+            if let Some((source, place)) = source {
+                // Linux renames an entry onto itself (or another link to it) without checks, but
+                // a bind of the same directory is another entry (a busy mountpoint). Entries in
+                // different places differ, and a mount's root is in one place, so only nodes in
+                // one place need their statuses to tell them apart; only then are they fetched.
+                let replaced = self
+                    .inspect_entry(&context, &new_dir, &new_name, |target| {
+                        target
+                            .map(|target| {
+                                let same_place = self.entry_place(&new_dir, target) == place;
+                                let status = (same_place
+                                    && matches!(place, EntryPlace::Node { .. }))
+                                .then(|| self.backend.resolved_status(context.caller, target))
+                                .transpose()
+                                .map_err(|_| WalkError::Io)?;
+                                let descriptor = self.entry_descriptor(
+                                    context.caller,
+                                    &new_dir,
+                                    target,
+                                    status.as_ref(),
+                                )?;
+                                Ok((descriptor, same_place, status.map(|s| s.node_info)))
+                            })
+                            .transpose()
+                    })
+                    .map_err(map_walk_error)?;
+                if let Some((_, true, node)) = &replaced {
+                    let same = match node {
+                        None => true,
+                        Some(node) => self
+                            .inspect_entry(&context, &old_dir, &old_name, |target| {
+                                let target = target.ok_or(PathError::NoSuchFileOrDirectory)?;
+                                let status = self
+                                    .backend
+                                    .resolved_status(context.caller, target)
+                                    .map_err(|_| WalkError::Io)?;
+                                Ok(status.node_info == *node)
+                            })
+                            .map_err(map_walk_error)?,
+                    };
+                    if same {
+                        return Ok(());
+                    }
                 }
-                Resolution::Found(_) => {}
-                Resolution::MissingFinal { .. } => {
-                    return Err(PathError::NoSuchFileOrDirectory.into());
+                let replaced = replaced
+                    .as_ref()
+                    .and_then(|(descriptor, ..)| descriptor.as_ref());
+                let subject = context.subject;
+                // Only the target directory is checked for a source the composer refuses.
+                let old_parent = old_parent.as_ref().zip(source.as_ref());
+                match (old_parent, &new_parent) {
+                    (Some(((old, _), source)), Some((new, _))) => {
+                        let node = |dir| {
+                            self.backend
+                                .status(context.caller, HandleRef::Dir(dir))
+                                .map(|status| status.node_info)
+                                .map_err(|_| RenameError::Io)
+                        };
+                        let moves_away =
+                            || Ok::<_, RenameError>(node(&old_dir)? != node(&new_dir)?);
+                        old.check_rename(subject, source, new, moves_away, replaced, false)?
+                    }
+                    (Some(((old, _), source)), None) => old.check_remove(subject, source, false),
+                    (None, Some((new, _))) => new
+                        .check(subject, Rights::TRAVERSE | Rights::ADD_ENTRY, false)
+                        .and_then(|()| {
+                            replaced.map_or(Ok(()), |replaced| {
+                                new.check_remove(subject, replaced, false)
+                            })
+                        }),
+                    (None, None) => Ok(()),
                 }
+                .map_err(|error| match error {
+                    AccessError::ReadOnly => RenameError::ReadOnlyFileSystem,
+                    AccessError::NotOwner => RenameError::NotTheOwner,
+                    AccessError::Denied => RenameError::NoWritePerms,
+                })?;
             }
         }
-        old_writable.and(new_writable)?;
-        // XXX(jayb): like unlink, rename omits sticky-bit checks and write permission on a moved
-        // directory for updating `..`.
         self.backend
             .rename_at(old_dir, &old_name, new_dir, &new_name)
     }
@@ -2077,31 +2124,22 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if matches!(name.as_str(), "." | "..") {
             return Err(MkdirError::AlreadyExists);
         }
-        if let Err(error) = Self::check_dir_entries_change(
-            &context,
-            &parent,
-            MkdirError::ReadOnlyFileSystem,
-            MkdirError::NoWritePerms,
-        ) {
-            return Err(
-                if matches!(self.name_exists(&context, parent, &name), Ok(true)) {
-                    MkdirError::AlreadyExists
-                } else {
-                    error
-                },
-            );
-        }
-        let result = self
-            .backend
-            .mkdir_at(
-                parent,
-                &name,
-                CreationMetadata {
-                    mode,
-                    owner: context.acting_user(),
-                },
-            )
-            .map(|_| ());
+        let descriptor =
+            match Self::creation_descriptor(&context, &parent, FileKind::Directory, mode) {
+                Ok(descriptor) => descriptor,
+                Err(error) => {
+                    return Err(
+                        if matches!(self.name_exists(&context, parent, &name), Ok(true)) {
+                            MkdirError::AlreadyExists
+                        } else if error == AccessError::ReadOnly {
+                            MkdirError::ReadOnlyFileSystem
+                        } else {
+                            MkdirError::NoWritePerms
+                        },
+                    );
+                }
+            };
+        let result = self.backend.mkdir_at(parent, &name, descriptor).map(|_| ());
         // Backends refuse writes without checking the name.
         if let Err(MkdirError::ReadOnlyFileSystem) = result
             && let Ok(Some((parent, name))) = self.parent_dir_and_name(&context, anchor, path)
@@ -2132,25 +2170,18 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
             ".." => return Err(RmdirError::NotEmpty),
             _ => {}
         }
-        let writable = Self::check_dir_entries_change(
-            &context,
-            &parent,
-            RmdirError::ReadOnlyFileSystem,
-            RmdirError::NoWritePerms,
-        );
         // Linux checks for a read-only mount before looking up the name.
-        if matches!(writable, Err(RmdirError::ReadOnlyFileSystem)) {
-            return writable;
+        if Self::read_only_resolver_dir(&parent) {
+            return Err(RmdirError::ReadOnlyFileSystem);
         }
-        if let Err(error) = writable {
-            return Err(
-                if matches!(self.name_exists(&context, parent, &name), Ok(false)) {
-                    PathError::NoSuchFileOrDirectory.into()
-                } else {
-                    error
-                },
-            );
-        }
+        let parent = self
+            .authorize_removal(&context, parent, &name)
+            .map_err(walk_error_or(RmdirError::Io))?
+            .map_err(|error| match error {
+                AccessError::ReadOnly => RmdirError::ReadOnlyFileSystem,
+                AccessError::NotOwner => RmdirError::NotTheOwner,
+                AccessError::Denied => RmdirError::NoWritePerms,
+            })?;
         self.backend.rmdir_at(parent, &name)
     }
 
@@ -2197,18 +2228,20 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         follow_symlinks: bool,
     ) -> Result<super::FileStatus, FileStatusError> {
         match self.status_or_held(context.into(), anchor, path, follow_symlinks)? {
-            PathOutcome::Value(status) => Ok(status),
+            PathOutcome::Value((status, _)) => Ok(status),
             PathOutcome::Object(_) => Err(FileStatusError::Io),
         }
     }
 
+    /// The status of the object `path` names, with whether it is on a read-only filesystem, or
+    /// the held object a process link names.
     pub(super) fn status_or_held(
         &self,
         context: Context<'_>,
         anchor: Option<DirAnchor>,
         path: &str,
         follow_symlinks: bool,
-    ) -> Result<PathOutcome<super::FileStatus>, FileStatusError> {
+    ) -> Result<PathOutcome<(super::FileStatus, bool)>, FileStatusError> {
         let (path, walked) = self
             .resolve_path(&context, anchor, path, follow_symlinks, false)
             .map_err(walk_error_or(FileStatusError::Io))?;
@@ -2218,10 +2251,11 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         let target = self
             .resolve_target(&context, &path, walked)
             .map_err(walk_error_or(FileStatusError::Io))?;
+        let read_only = target.permissions().read_only;
         // Unlike an O_PATH open, this must not trigger backend open hooks.
         self.backend
             .resolved_status(context.caller, &target)
-            .map(PathOutcome::Value)
+            .map(|status| PathOutcome::Value((status, read_only)))
     }
 
     /// Returns the current physical name of a directory (or, where the backend cannot name it,
@@ -2393,19 +2427,35 @@ fn open_access(flags: OFlags) -> (bool, bool) {
     )
 }
 
+/// The data rights a file open with read and/or write access needs.
+fn file_rights(read: bool, write: bool) -> Rights {
+    let mut rights = Rights::empty();
+    rights.set(Rights::READ, read);
+    rights.set(Rights::WRITE, write);
+    rights
+}
+
+fn open_refusal(error: AccessError) -> OpenError {
+    match error {
+        AccessError::ReadOnly => OpenError::ReadOnlyFileSystem,
+        AccessError::Denied | AccessError::NotOwner => OpenError::AccessNotAllowed,
+    }
+}
+
+/// How an open entry's object is authorized, recorded at open with no status request.
 #[derive(Clone, Copy)]
-enum OpenPermissionCheck {
-    ByBackend,
-    ByResolver,
-    ReadOnlyFs,
+struct OpenPermissionCheck {
+    /// Whether the resolver checks the object's descriptor ([`Enforcer::Resolver`]).
+    by_resolver: bool,
+    /// Whether the object is on a read-only filesystem.
+    read_only: bool,
 }
 
 impl From<&PermissionCheck> for OpenPermissionCheck {
     fn from(check: &PermissionCheck) -> Self {
-        match check {
-            PermissionCheck::ByBackend => Self::ByBackend,
-            PermissionCheck::ByResolver(info) if info.on_read_only_fs => Self::ReadOnlyFs,
-            PermissionCheck::ByResolver(_) => Self::ByResolver,
+        Self {
+            by_resolver: matches!(check.enforcer, Enforcer::Resolver(_)),
+            read_only: check.read_only,
         }
     }
 }
@@ -2446,6 +2496,11 @@ struct ReopenedTerminal {
 }
 
 impl<Backend: super::backend::Backend> ResolverEntry<Backend> {
+    /// Whether the open object is on a read-only filesystem.
+    pub(super) const fn read_only(&self) -> bool {
+        self.permission_check.read_only
+    }
+
     fn new(
         handle: Handle,
         permission_check: OpenPermissionCheck,
@@ -2538,18 +2593,68 @@ mod tests {
     use super::*;
     use crate::fs::{in_mem::InMem, inode_allocator::InodeAllocators};
     use crate::test_platform::TestPlatform;
+    use crate::test_support::subject;
+
+    #[test]
+    fn authorized_security_changes_drop_unchanged_ids() {
+        use crate::test_support::IDENTITIES;
+        let (owner, group) = (IDENTITIES.owner(1), IDENTITIES.group(1));
+        let (new_owner, new_group) = (IDENTITIES.owner(2), IDENTITIES.group(2));
+        let access = Some(Access::Mode(Mode::RWXU));
+        let descriptor = SecurityDescriptor {
+            kind: FileKind::File,
+            owner,
+            group,
+            access: Access::Mode(Mode::RWXU),
+        };
+        let authorize = |user: &Subject, owner, group| {
+            Resolver::<TestPlatform, InMem<TestPlatform>>::authorize_security(
+                &user.into(),
+                &descriptor,
+                SecurityChange {
+                    owner,
+                    group,
+                    access: access.clone(),
+                },
+            )
+            .map(|(change, _)| change)
+        };
+        let user = &subject(1, 1, Privileges::all());
+        // Unchanged ids are dropped, but the access part is kept as supplied.
+        assert_eq!(
+            authorize(user, Some(owner), Some(new_group)).unwrap(),
+            SecurityChange {
+                owner: None,
+                group: Some(new_group),
+                access: access.clone(),
+            }
+        );
+        assert_eq!(
+            authorize(user, Some(new_owner), Some(group)).unwrap(),
+            SecurityChange {
+                owner: Some(new_owner),
+                group: None,
+                access: access.clone(),
+            }
+        );
+        // An unchanged part is still authorized as supplied.
+        assert!(matches!(
+            authorize(&subject(2, 2, Privileges::empty()), Some(owner), None),
+            Err(SetSecurityError::NotTheOwner)
+        ));
+    }
 
     #[test]
     fn directory_paths_follow_identity_across_rename_removal_and_mounts() {
         use crate::fs::composer::Composer;
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/bridge/fs", InMem::<TestPlatform>::new)
                 .mount("/bridge/fs/nested", InMem::<TestPlatform>::new)
                 .build()
                 .unwrap(),
         );
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         let open = |path| fs.open(user, None, path, OFlags::PATH, mode).unwrap();
         for path in ["/", "/bridge", "/bridge/fs", "/bridge/fs/nested"] {
@@ -2614,12 +2719,12 @@ mod tests {
     fn directory_covered_by_a_later_mount_is_not_reported_removed() {
         use crate::fs::composer::Composer;
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .build()
                 .unwrap(),
         );
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         fs.mkdir(user, None, "/mnt", mode).unwrap();
         fs.mkdir(user, None, "/mnt/dir", mode).unwrap();
@@ -2636,12 +2741,12 @@ mod tests {
     fn dotdot_onto_a_covered_directory_reaches_the_covering_mount() {
         use crate::fs::composer::Composer;
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .build()
                 .unwrap(),
         );
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         fs.mkdir(user, None, "/dir", mode).unwrap();
         fs.mkdir(user, None, "/dir/sub", mode).unwrap();
@@ -2667,13 +2772,13 @@ mod tests {
     fn unnamed_mounted_parent_still_supports_dotdot() {
         use crate::fs::composer::Composer;
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .mount("/nested", InMem::<TestPlatform>::new)
                 .build()
                 .unwrap(),
         );
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         fs.mkdir(user, None, "/parent", mode).unwrap();
         fs.mkdir(user, None, "/parent/child", mode).unwrap();
@@ -2705,9 +2810,9 @@ mod tests {
     #[test]
     fn set_times_uses_held_directory_after_rename() {
         let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         fs.mkdir(user, None, "/dir", Mode::RWXU).unwrap();
         let dir = fs
             .open(user, None, "/dir", OFlags::PATH, Mode::empty())
@@ -2747,9 +2852,9 @@ mod tests {
     #[test]
     fn relative_operations_follow_held_directories_after_rename() {
         let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         let open_dir = |path| {
             fs.open(user, None, path, OFlags::PATH | OFlags::DIRECTORY, mode)
@@ -2823,21 +2928,11 @@ mod tests {
                 .is_ok()
         );
         // Search checks apply to held directories as of now, not as of when they were opened.
-        let owner = UserInfo {
-            user: 1000,
-            group: 1000,
-        };
+        let owner = &subject(1000, 1000, Privileges::empty());
         fs.chmod(user, None, "/dst", Mode::RWXU | Mode::XOTH)
             .unwrap();
-        fs.chown(
-            user,
-            None,
-            "/dst/moved",
-            true,
-            Some(owner.user),
-            Some(owner.group),
-        )
-        .unwrap();
+        fs.chown(user, None, "/dst/moved", true, Some(1000), Some(1000))
+            .unwrap();
         fs.chmod(user, None, "/dst/moved", Mode::WUSR).unwrap();
         assert!(matches!(
             fs.open(owner, Some(src.anchor()), "new", OFlags::CREAT, mode),
@@ -2859,12 +2954,12 @@ mod tests {
     fn handles_cross_mounts_added_after_they_were_opened() {
         use crate::fs::composer::Composer;
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .build()
                 .unwrap(),
         );
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         fs.mkdir(user, None, "/a", mode).unwrap();
         fs.mkdir(user, None, "/a/b", mode).unwrap();
@@ -2897,13 +2992,13 @@ mod tests {
     fn dotdot_from_a_mount_root_reaches_the_outer_namespace() {
         use crate::fs::composer::Composer;
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .mount("/m", InMem::<TestPlatform>::new)
                 .build()
                 .unwrap(),
         );
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         fs.mkdir(user, None, "/outer", mode).unwrap();
         let m = fs.open(user, None, "/m", OFlags::PATH, mode).unwrap();
@@ -2931,9 +3026,9 @@ mod tests {
     #[test]
     fn removed_directories_accept_no_new_entries() {
         let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
-        let user = UserInfo::ROOT;
+        let user = &subject(0, 0, Privileges::all());
         let mode = Mode::RWXU;
         fs.mkdir(user, None, "/d", mode).unwrap();
         fs.mkdir(user, None, "/e", mode).unwrap();

@@ -364,7 +364,7 @@ mod tests {
     use crate::id::IdAllocator;
     use crate::readiness::ReadinessSink;
     use crate::readiness::tests::TestReadinessSink;
-    use crate::test_support::{TestBroker, TestBrokerBuilder};
+    use crate::test_support::{TestBroker, TestBrokerBuilder, deployment_setting};
     use crate::{
         BrokerCoreLimits, BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine,
         ProcessShutdown,
@@ -385,9 +385,10 @@ mod tests {
     }
 
     fn broker(limits: BrokerCoreLimits) -> TestBroker {
-        TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_limits(limits)
         .build()
         .unwrap()
@@ -879,6 +880,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_limits(limits)
         .build()

@@ -10,6 +10,7 @@ use core::num::NonZeroU64;
 use bitflags::bitflags;
 use thiserror::Error;
 
+use crate::authority::Principal;
 use crate::fd::GuestFd;
 use crate::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
@@ -31,20 +32,33 @@ const _: () = assert!(
     MAX_FILE_TRANSFER_SLOT_COUNT as usize <= crate::shared_buffer::MAX_SHARED_BUFFER_SEQUENCE_SLOTS
 );
 
-wire_struct! {
-    /// File user identity used for permission checks.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct FileUser {
-        /// Effective user ID.
-        pub user: u32,
-        /// Effective group ID.
-        pub group: u32,
+bitflags! {
+    /// Rights on a file-system object. Which apply depends on the object's kind.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Rights: u32 {
+        /// Read a file's data.
+        const READ             = 1 << 0;
+        /// Write a file's data.
+        const WRITE            = 1 << 1;
+        /// Execute a file.
+        const EXECUTE          = 1 << 2;
+        /// List a directory's entries.
+        const LIST             = 1 << 3;
+        /// Add an entry to a directory.
+        const ADD_ENTRY        = 1 << 4;
+        /// Remove any entry from a directory.
+        const DELETE_CHILD     = 1 << 5;
+        /// Search a directory: look up a name in it.
+        const TRAVERSE         = 1 << 6;
+        /// Move a directory to a new parent, which changes its `..` entry.
+        const REPARENT         = 1 << 7;
+        /// Set both of an object's times to now. Granted wherever [`Self::WRITE_ATTRIBUTES`] is.
+        const TOUCH            = 1 << 8;
+        /// Set an object's times to any value.
+        const WRITE_ATTRIBUTES = 1 << 9;
+        /// Change an object's access.
+        const WRITE_SECURITY   = 1 << 10;
     }
-}
-
-impl FileUser {
-    /// The root user.
-    pub const ROOT: Self = Self { user: 0, group: 0 };
 }
 
 wire_enum! {
@@ -135,19 +149,55 @@ impl SetFileTimes {
     /// Encodes the timestamps followed by a UTF-8 path in one shared-buffer payload.
     #[must_use]
     pub fn encode_path(self, path: &str) -> Vec<u8> {
-        let mut encoder = Encoder::default();
-        self.encode(&mut encoder);
-        encoder.bytes.extend_from_slice(path.as_bytes());
-        encoder.bytes
+        encode_with_path(&self, path)
     }
 
     /// Decodes a timestamp update and its path from the shared buffer.
     pub fn decode_path(bytes: &[u8]) -> Result<(Self, &str), WireError> {
-        let mut decoder = Decoder::new(bytes);
-        let times = Self::decode(&mut decoder)?;
-        let path = core::str::from_utf8(decoder.remaining()).map_err(|_| WireError::InvalidTag)?;
-        Ok((times, path))
+        decode_with_path(bytes)
     }
+}
+
+wire_struct! {
+    /// Changes to a fs object's owner, group or access; `None` keeps a part.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SetFileSecurity {
+        /// New owner, if changed.
+        pub owner: Option<Principal>,
+        /// New group, if changed.
+        pub group: Option<Principal>,
+        /// New mode bits, if changed.
+        pub access: Option<FileMode>,
+    }
+}
+
+impl SetFileSecurity {
+    /// Encodes the change followed by a UTF-8 path in one shared-buffer payload.
+    #[must_use]
+    pub fn encode_path(self, path: &str) -> Vec<u8> {
+        encode_with_path(&self, path)
+    }
+
+    /// Decodes a security change and its path from the shared buffer.
+    pub fn decode_path(bytes: &[u8]) -> Result<(Self, &str), WireError> {
+        decode_with_path(bytes)
+    }
+}
+
+/// Encodes `value` followed by a UTF-8 path in one shared-buffer payload.
+fn encode_with_path(value: &impl Wire, path: &str) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    value.encode(&mut encoder);
+    encoder.bytes.extend_from_slice(path.as_bytes());
+    encoder.bytes
+}
+
+/// Decodes a value and the UTF-8 path after it from the shared buffer.
+fn decode_with_path<T: Wire>(bytes: &[u8]) -> Result<(T, &str), WireError> {
+    let mut decoder = Decoder::new(bytes);
+    let value = T::decode(&mut decoder)?;
+    let path = core::str::from_utf8(decoder.remaining()).map_err(|_| WireError::InvalidTag)?;
+    Ok((value, path))
 }
 
 wire_struct! {
@@ -160,8 +210,10 @@ wire_struct! {
         pub mode: FileMode,
         /// Object size in bytes.
         pub size: u64,
-        /// Owner identity.
-        pub owner: FileUser,
+        /// Owner.
+        pub owner: Principal,
+        /// Group.
+        pub group: Principal,
         /// Device and inode identity.
         pub node_info: FileNodeInfo,
         /// Preferred fs I/O block size.
@@ -484,8 +536,8 @@ wire_struct! {
         pub dir: PathAnchor,
         /// Shared-buffer region containing one UTF-8 path.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
         /// Requested access mode.
         pub access: FileAccessMode,
         /// Open flags.
@@ -662,8 +714,8 @@ wire_struct! {
         pub dir: PathAnchor,
         /// Shared-buffer region containing one UTF-8 path.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
         /// Whether a final symbolic link is followed rather than described itself.
         pub follow_symlinks: bool,
     }
@@ -675,8 +727,8 @@ wire_struct! {
     pub struct SetTimesFileRequest {
         /// Broker-owned file handle.
         pub handle: ObjectHandle,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
         /// Requested timestamp updates.
         pub times: SetFileTimes,
     }
@@ -692,8 +744,8 @@ wire_struct! {
         pub buffer: SharedBufferSequence,
         /// Length of the linkpath at the start of `buffer`; the remaining bytes are the target.
         pub path_length: u32,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
     }
 }
 
@@ -708,8 +760,8 @@ wire_struct! {
         pub buffer: SharedBufferSequence,
         /// Length of the path at the start of `buffer`.
         pub path_length: u32,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
     }
 }
 
@@ -746,36 +798,48 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// Changes mode bits by path.
+    /// Changes an object's owner, group or access by path.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ChmodFileRequest {
+    pub struct SetSecurityFileRequest {
         /// Explicit path anchor.
         pub dir: PathAnchor,
-        /// Shared-buffer region containing one UTF-8 path.
+        /// Shared-buffer region containing the change followed by the path (see
+        /// [`SetFileSecurity::encode_path`]).
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
-        /// New mode bits.
-        pub mode: FileMode,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
+        /// Whether a final symbolic link is followed rather than changed itself.
+        pub follow_symlinks: bool,
     }
 }
 
 wire_struct! {
-    /// Changes ownership by path.
+    /// Checks whether a subject holds rights on an object.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct ChownFileRequest {
-        /// Explicit path anchor.
+    pub struct CheckAccessFileRequest {
+        /// Explicit path anchor, or the held object itself with an empty path.
         pub dir: PathAnchor,
-        /// Shared-buffer region containing one UTF-8 path.
+        /// Shared-buffer region containing a UTF-8 path; empty names the anchor itself.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub acting_user: FileUser,
-        /// Whether a final symbolic link is followed rather than changed itself.
+        /// Registered subject whose access is checked, for the walk and the final object.
+        pub subject: ObjectHandle,
+        /// Whether a final symbolic link is followed rather than checked itself.
         pub follow_symlinks: bool,
-        /// New user ID, if changed.
-        pub user: Option<u32>,
-        /// New group ID, if changed.
-        pub group: Option<u32>,
+        /// Rights checked, chosen by the kind of the object found.
+        pub rights: AccessMasks,
+    }
+}
+
+wire_struct! {
+    /// Rights a [`CheckAccessFileRequest`] checks, chosen by the kind of the object it names.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct AccessMasks {
+        /// Rights checked on a regular file.
+        pub file: Rights,
+        /// Rights checked on a directory.
+        pub directory: Rights,
+        /// Rights checked on any other object, as on a file.
+        pub other: Rights,
     }
 }
 
@@ -787,8 +851,8 @@ wire_struct! {
         pub dir: PathAnchor,
         /// Shared-buffer region containing one UTF-8 path.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
     }
 }
 
@@ -804,8 +868,8 @@ wire_struct! {
         pub paths: SharedBufferSequence,
         /// Length of the old path at the start of `paths`.
         pub old_path_length: u32,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
     }
 }
 
@@ -817,8 +881,8 @@ wire_struct! {
         pub dir: PathAnchor,
         /// Shared-buffer region containing one UTF-8 path.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
         /// New directory mode.
         pub mode: FileMode,
     }
@@ -848,8 +912,8 @@ wire_struct! {
         /// Length of the source path at the start of `paths`; zero for a tmpfs.
         pub source_path_length: u32,
         pub operation: MountOperation,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
     }
 }
 
@@ -861,8 +925,8 @@ wire_struct! {
         pub dir: PathAnchor,
         /// Shared-buffer region containing one UTF-8 path.
         pub path: SharedBufferSequence,
-        /// Caller identity for permission checks.
-        pub user: FileUser,
+        /// Registered subject the request acts as.
+        pub subject: ObjectHandle,
     }
 }
 

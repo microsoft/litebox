@@ -50,6 +50,7 @@ impl BrokerProcess {
             Op::Reject => return Ok(FdResponse::Done),
             Op::Send { send, .. } => {
                 return self.send_socket_fd(
+                    caller,
                     file,
                     kind,
                     buffer.ok_or(BrokerError::InvalidArgument)?,
@@ -158,14 +159,14 @@ impl BrokerProcess {
                 let op = match operation {
                     Op::Bind {
                         address: FdSocketAddress::Unix(_),
-                        user,
+                        subject,
                         mode,
-                    } => UnixOperation::Bind { user, mode },
+                    } => UnixOperation::Bind { subject, mode },
                     Op::Connect {
                         address: Some(FdSocketAddress::Unix(_)),
-                        user,
+                        subject,
                         ..
-                    } => UnixOperation::Connect { user },
+                    } => UnixOperation::Connect { subject },
                     Op::Bind { .. } | Op::Connect { .. } => return wrong_family,
                     Op::Accept {
                         flags,
@@ -211,7 +212,7 @@ impl BrokerProcess {
                     Op::CancelConnect => return done,
                     Op::Send { .. } | Op::Receive { .. } | Op::Reject => unreachable!(),
                 };
-                self.unix_fd(file, op, buffer)
+                self.unix_fd(caller, file, op, buffer)
             }
             FdKind::Vsock => {
                 let (op, invalid) = match operation {
@@ -268,6 +269,7 @@ impl BrokerProcess {
 
     fn send_socket_fd(
         &self,
+        caller: &Self,
         file: OpenFile,
         kind: FdKind,
         buffer: &mut (impl ReadBuffer + WriteBuffer),
@@ -275,7 +277,7 @@ impl BrokerProcess {
     ) -> Result<FdResponse> {
         let SocketSend {
             destination,
-            user,
+            subject,
             fds,
             unix_control,
             inet_control,
@@ -381,11 +383,11 @@ impl BrokerProcess {
                 let operation = UnixOperation::Send {
                     fds,
                     address_length,
-                    user,
+                    subject,
                     nonblocking,
                     more,
                 };
-                Ok(match self.unix_fd(file, operation, Some(buffer))? {
+                Ok(match self.unix_fd(caller, file, operation, Some(buffer))? {
                     FdResponse::UnixFailed(UnixSocketError::BrokenPipe) if stream => {
                         FdResponse::WriteClosed
                     }

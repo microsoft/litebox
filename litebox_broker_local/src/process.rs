@@ -3,6 +3,9 @@
 
 use alloc::vec::Vec;
 
+use litebox_broker_protocol::authority::{
+    AuthorityTerm, CredentialCodecError, RestrictAuthorityRequest, decode_terms,
+};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ProcessRequest, ProcessResponse,
@@ -506,6 +509,94 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             SetParentExitSignalRequest { process_id, signal },
         ))? {
             ProcessResponse::SetParentExitSignal => Ok(()),
+            response => panic!("broker returned unexpected process response: {response:?}"),
+        }
+    }
+
+    /// Returns this process's authority, read through `buffer`, or `None` if
+    /// its encoding is longer than `buffer`. A buffer of
+    /// [`MAX_ENCODED_TERMS_SIZE`](litebox_broker_protocol::authority::MAX_ENCODED_TERMS_SIZE)
+    /// bytes always suffices.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a malformed authority or a response for
+    /// another operation.
+    pub fn get_authority(
+        &self,
+        buffer: SharedBufferSequence,
+    ) -> Result<Option<Vec<AuthorityTerm>>, Channel::Error> {
+        let length = match self.request_process(ProcessRequest::GetAuthority(buffer))? {
+            ProcessResponse::GetAuthority(length) => length,
+            response => panic!("broker returned unexpected process response: {response:?}"),
+        };
+        if length > buffer.length() {
+            return Ok(None);
+        }
+        let out_of_memory = || BrokerLocalError::Broker(ErrorCode::OutOfMemory);
+        let mut data = Vec::new();
+        data.try_reserve_exact(length as usize)
+            .map_err(|_| out_of_memory())?;
+        data.resize(length as usize, 0);
+        self.read_shared_buffer(buffer, &mut data);
+        match decode_terms(&data) {
+            Ok(terms) => Ok(Some(terms)),
+            Err(CredentialCodecError::OutOfMemory) => Err(out_of_memory()),
+            Err(error) => panic!("broker returned a malformed authority: {error}"),
+        }
+    }
+
+    /// Replaces the authority of this process or of its pending child
+    /// `process_id` with `terms`, encoded as by
+    /// [`encode_terms`](litebox_broker_protocol::authority::encode_terms), if
+    /// they restrict it.
+    ///
+    /// `buffer` carries the terms, so its length must be theirs. Returns
+    /// `UnknownObject` if `process_id` is neither, and `PolicyDenied` if the
+    /// terms are invalid or not a restriction; the authority is then
+    /// unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buffer` has another length or the broker returns a response
+    /// for another operation.
+    pub fn restrict_authority(
+        &self,
+        process_id: ProcessId,
+        buffer: SharedBufferSequence,
+        terms: &[u8],
+    ) -> Result<(), Channel::Error> {
+        self.write_shared_buffer(buffer, terms);
+        match self.request_process(ProcessRequest::RestrictAuthority(
+            RestrictAuthorityRequest {
+                process_id,
+                terms: buffer,
+            },
+        ))? {
+            ProcessResponse::RestrictAuthority => Ok(()),
+            response => panic!("broker returned unexpected process response: {response:?}"),
+        }
+    }
+
+    /// Registers `subject`, encoded as by
+    /// [`encode_subject`](litebox_broker_protocol::authority::encode_subject),
+    /// for this process's later requests, returning its handle.
+    ///
+    /// `buffer` carries the subject, so its length must be its. Returns
+    /// `PolicyDenied` if this process's authority does not admit it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buffer` has another length or the broker returns a response
+    /// for another operation.
+    pub fn create_subject(
+        &self,
+        buffer: SharedBufferSequence,
+        subject: &[u8],
+    ) -> Result<ObjectHandle, Channel::Error> {
+        self.write_shared_buffer(buffer, subject);
+        match self.request_process(ProcessRequest::CreateSubject(buffer))? {
+            ProcessResponse::CreateSubject(handle) => Ok(handle),
             response => panic!("broker returned unexpected process response: {response:?}"),
         }
     }

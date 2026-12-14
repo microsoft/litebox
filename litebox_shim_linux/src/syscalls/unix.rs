@@ -6,8 +6,8 @@
 use alloc::{string::String, vec::Vec};
 use core::mem::{offset_of, size_of};
 use litebox_broker_protocol::{
+    ObjectHandle,
     fd::{GuestFd, ReceivedFd},
-    fs::FileUser,
     socket::SocketType,
     unix_socket::{MAX_UNIX_SOCKET_OBJECTS, UnixSocketName},
 };
@@ -241,8 +241,9 @@ pub(super) fn socket_type(sock_type: SockType, protocol: u8) -> Result<SocketTyp
     }
 }
 
-pub(super) fn acting_user<Platform: ShimPlatform>(task: &Task<Platform>) -> FileUser {
-    task.fs.borrow().context.read().acting_user()
+/// The subject a Unix socket's file system name is looked up or created as.
+pub(super) fn subject<Platform: ShimPlatform>(task: &Task<Platform>) -> ObjectHandle {
+    task.fs_context().subject()
 }
 
 #[cfg(test)]

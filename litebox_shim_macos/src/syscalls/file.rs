@@ -8,15 +8,17 @@ use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 use litebox::{
     LiteBox,
+    credential::RegisteredSubject,
     fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry, RawDescriptorStorage, TypedFd},
     fs::errors::{
         FilePathError, FileStatusError, OpenError, PathError, ReadError, StatusFlagsError,
         TruncateError, WriteError,
     },
+    process::ProcessError,
     sync::RwLock,
 };
 use litebox_broker_protocol::fs::{
-    FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileType, FileUser,
+    FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileType,
 };
 use litebox_common_macos::{
     FileDescriptorFlags, OpenFlags, PAGE_SIZE, PATH_MAX, Stat64,
@@ -317,7 +319,7 @@ impl<P: ShimPlatform> Task<P> {
         if flags.contains(OpenFlags::NOFOLLOW) && !path.ends_with('/') {
             open_flags = open_flags.union(FileOpenFlags::NO_FOLLOW);
         }
-        let context = Self::fs_context(self.params.euid, self.params.egid);
+        let context = self.fs_context(self.params.euid, self.params.egid)?;
         let resolved;
         let path = if flags.contains(OpenFlags::NOFOLLOW_ANY) {
             resolved = self.path_without_links(&context, path)?;
@@ -506,11 +508,34 @@ impl<P: ShimPlatform> Task<P> {
         self.files.dup2(old, new)
     }
 
-    /// The filesystem context of guest path lookups, acting as `user`/`group`.
-    pub(crate) fn fs_context(user: u32, group: u32) -> litebox::fs::Context {
-        let mut context = litebox::fs::Context::new();
-        context.set_acting_user(FileUser { user, group });
-        context
+    /// The filesystem context of guest path lookups, acting as user `uid` and group `gid`.
+    pub(crate) fn fs_context(&self, uid: u32, gid: u32) -> Result<litebox::fs::Context, Errno> {
+        Ok(litebox::fs::Context::new(self.subject(uid, gid)?))
+    }
+
+    /// The subject acting as user `uid` and group `gid`. User 0 holds the privileges of the first
+    /// term of the process's authority that admits it; others hold none.
+    pub(crate) fn subject(&self, uid: u32, gid: u32) -> Result<Arc<RegisteredSubject>, Errno> {
+        let (domains, subjects) = self.global.subjects.as_ref().ok_or(Errno::EIO)?;
+        subjects
+            .get(
+                &self.global.litebox,
+                domains.user(uid),
+                domains.group(gid),
+                uid == 0,
+            )
+            .map_err(|error| match error {
+                ProcessError::PolicyDenied => Errno::EPERM,
+                ProcessError::Busy | ProcessError::ResourceExhausted => Errno::EAGAIN,
+                ProcessError::OutOfMemory => Errno::ENOMEM,
+                _ => Errno::EIO,
+            })
+    }
+
+    /// `status` as the guest sees it.
+    fn stat64(&self, status: &FileStatus) -> Result<Stat64, Errno> {
+        let (domains, _) = self.global.subjects.as_ref().ok_or(Errno::EIO)?;
+        Stat64::from_status(status, domains.uid(status.owner), domains.gid(status.group))
     }
 
     /// `stat64` (`follow`) and `lstat64`. A trailing slash makes namei
@@ -525,14 +550,14 @@ impl<P: ShimPlatform> Task<P> {
             return Err(Errno::ENOENT);
         }
         let path = rooted_at_cwd(path);
-        let context = Self::fs_context(self.params.euid, self.params.egid);
+        let context = self.fs_context(self.params.euid, self.params.egid)?;
         let status = self
             .global
             .litebox
             .path_file_status(&context, None, &path, follow || path.ends_with('/'))
             .map_err(file_status_error)?;
         buffer
-            .write_at_offset::<P>(0, Stat64::try_from(&status)?)
+            .write_at_offset::<P>(0, self.stat64(&status)?)
             .ok_or(Errno::EFAULT)
     }
 
@@ -540,7 +565,7 @@ impl<P: ShimPlatform> Task<P> {
         let fd = self.files.typed_fd(fd)?;
         let status = self.files.file(&fd)?.status().map_err(file_status_error)?;
         buffer
-            .write_at_offset::<P>(0, Stat64::try_from(&status)?)
+            .write_at_offset::<P>(0, self.stat64(&status)?)
             .ok_or(Errno::EFAULT)
     }
 
@@ -860,7 +885,7 @@ impl<P: ShimPlatform> Task<P> {
         // NAMEI_NOFOLLOW_ANY fails on any link, even one named with a trailing slash.
         let follow = options & FSOPT_NOFOLLOW_ANY == 0
             && (options & FSOPT_NOFOLLOW == 0 || path.ends_with('/'));
-        let context = Self::fs_context(self.params.euid, self.params.egid);
+        let context = self.fs_context(self.params.euid, self.params.egid)?;
         let resolved;
         let path = if options & FSOPT_NOFOLLOW_ANY != 0 {
             resolved = self.path_without_links(&context, path)?;
@@ -923,7 +948,7 @@ fn file_path_error(error: FilePathError) -> Errno {
     }
 }
 
-fn path_error(error: PathError) -> Errno {
+pub(crate) fn path_error(error: PathError) -> Errno {
     match error {
         PathError::NoSuchFileOrDirectory | PathError::MissingComponent => Errno::ENOENT,
         PathError::NoSearchPerms => Errno::EACCES,
@@ -987,16 +1012,21 @@ mod tests {
         fs::{
             composer::Composer,
             devices::Devices,
+            identity::Ownership,
             in_mem::{InMem, InitialNode},
             resolver::Resolver,
         },
-        test_support::{FailingRandomProvider, TestBrokerBuilder, TestStdioProvider},
+        test_support::{
+            FILE_SERVICE, FailingRandomProvider, TestBrokerBuilder, TestStdioProvider,
+            deployment_setting, ownership,
+        },
     };
     use litebox_broker_host::in_process::InProcessBrokerSetup;
     use litebox_broker_local::BrokerLocal;
+    use litebox_broker_protocol::authority::Privileges;
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileTimeUpdate, FileTimestamp,
-        FileUser, SetFileTimes,
+        SetFileTimes,
     };
     use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
     use litebox_broker_transport::shared_memory::HeapSharedMemory;
@@ -1010,7 +1040,7 @@ mod tests {
     /// A shim whose LiteBox has `nodes` in memory and the stdio devices at `/dev`.
     fn builder_with_files(nodes: Vec<(&'static str, InitialNode)>) -> MacosShimBuilder<Platform> {
         let platform = Platform::new();
-        let fs = Composer::<Platform>::builder()
+        let fs = Composer::<Platform>::builder(FILE_SERVICE)
             .mount("/", |allocator| {
                 InMem::<Platform>::new_initialized(nodes, allocator)
             })
@@ -1023,9 +1053,10 @@ mod tests {
             })
             .build()
             .unwrap();
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_file_service(Arc::new(Resolver::<Platform, _>::new(fs)))
         .build()
         .unwrap();
@@ -1043,7 +1074,7 @@ mod tests {
         .unwrap();
         let litebox = LiteBox::new_with_broker_local(platform, local);
         readiness.attach(litebox.broker_notification_dispatcher());
-        MacosShimBuilder::new_with_litebox(platform, litebox)
+        MacosShimBuilder::new_with_litebox(platform, litebox, crate::tests::DOMAINS)
     }
 
     fn task_with(builder: MacosShimBuilder<Platform>, params: TaskParams) -> Task<Platform> {
@@ -1066,19 +1097,19 @@ mod tests {
                 "/",
                 InitialNode::Directory {
                     mode,
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                 },
             ),
             (
                 "/data",
                 InitialNode::File {
                     mode,
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                     data: (&b"abcdef"[..]).into(),
                 },
             ),
         ]);
-        let context = litebox::fs::Context::new();
+        let context = crate::tests::context(builder.litebox(), 1000, Privileges::empty());
         let rw = builder
             .litebox()
             .open_file(
@@ -1258,11 +1289,11 @@ mod tests {
             .unwrap();
         assert_eq!(status.mode, FileMode::from_u32_bits_truncate(0o644));
         assert_eq!(
-            status.owner,
-            FileUser {
-                user: 1000,
-                group: 1000
-            }
+            Ownership {
+                owner: status.owner,
+                group: status.group
+            },
+            ownership(1000, 1000)
         );
         assert_eq!(
             open(nr::OPEN_NOCANCEL, path, flags, 0o666),
@@ -1402,7 +1433,7 @@ mod tests {
             "/",
             InitialNode::Directory {
                 mode,
-                owner: FileUser::ROOT,
+                owner: ownership(0, 0),
             },
         )];
         let mut path = String::new();
@@ -1413,7 +1444,7 @@ mod tests {
                 String::leak(path.clone()),
                 InitialNode::Directory {
                     mode,
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                 },
             ));
         }
@@ -1462,21 +1493,21 @@ mod tests {
                     "/",
                     InitialNode::Directory {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: ownership(0, 0),
                     },
                 ),
                 (
                     "/dir",
                     InitialNode::Directory {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: ownership(0, 0),
                     },
                 ),
                 (
                     "/dir/data",
                     InitialNode::File {
                         mode,
-                        owner: FileUser::ROOT,
+                        owner: ownership(0, 0),
                         data: (&b"x"[..]).into(),
                     },
                 ),
@@ -1509,7 +1540,13 @@ mod tests {
         let dir = openat(AT_FDCWD, c"/dir", OpenFlags::RDONLY).unwrap();
         task.global
             .litebox
-            .rename_file(&litebox::fs::Context::new(), None, "/dir", None, "/moved")
+            .rename_file(
+                &task.fs_context(1000, 1000).unwrap(),
+                None,
+                "/dir",
+                None,
+                "/moved",
+            )
             .unwrap();
         for flags in [OpenFlags::RDONLY, OpenFlags::NOFOLLOW_ANY] {
             for path in [c"data", c"../moved/data"] {
@@ -1530,11 +1567,11 @@ mod tests {
         let mode = FileMode::from_u32_bits_truncate;
         let directory = |bits| InitialNode::Directory {
             mode: mode(bits),
-            owner: FileUser::ROOT,
+            owner: ownership(0, 0),
         };
         let link = |target: &str| InitialNode::Symlink {
             mode: mode(0o777),
-            owner: FileUser::ROOT,
+            owner: ownership(0, 0),
             target: target.into(),
         };
         let mut builder = builder_with_files(vec![
@@ -1544,7 +1581,7 @@ mod tests {
                 "/lib/libfoo.A.dylib",
                 InitialNode::File {
                     mode: mode(0o644),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                     data: (&b"image"[..]).into(),
                 },
             ),
@@ -1556,7 +1593,7 @@ mod tests {
         let inherited = builder
             .litebox()
             .open_file(
-                &litebox::fs::Context::new(),
+                &crate::tests::context(builder.litebox(), 1000, Privileges::empty()),
                 None,
                 "/lib/libfoo.A.dylib",
                 FileAccessMode::ReadOnly,
@@ -1626,7 +1663,7 @@ mod tests {
         let mode = FileMode::from_u32_bits_truncate;
         let link = |target: &str| InitialNode::Symlink {
             mode: mode(0o777),
-            owner: FileUser::ROOT,
+            owner: ownership(0, 0),
             target: target.into(),
         };
         let builder = builder_with_files(vec![
@@ -1634,21 +1671,21 @@ mod tests {
                 "/",
                 InitialNode::Directory {
                     mode: mode(0o777),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                 },
             ),
             (
                 "/dir",
                 InitialNode::Directory {
                     mode: mode(0o755),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                 },
             ),
             (
                 "/dir/data",
                 InitialNode::File {
                     mode: mode(0o644),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                     data: (&b"0123456789"[..]).into(),
                 },
             ),
@@ -1799,21 +1836,15 @@ mod tests {
         const FIONREAD: usize = 0x4004_667f;
         const FIONBIO: usize = 0x8004_667e;
         const FIOASYNC: usize = 0x8004_667d;
-        let user = FileUser {
-            user: 1000,
-            group: 1000,
-        };
-        let other = FileUser {
-            user: 2000,
-            group: 2000,
-        };
+        let user = ownership(1000, 1000);
+        let other = ownership(2000, 2000);
         let mode = FileMode::from_u32_bits_truncate;
         let builder = builder_with_files(vec![
             (
                 "/",
                 InitialNode::Directory {
                     mode: mode(0o777),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                 },
             ),
             (
@@ -1850,10 +1881,7 @@ mod tests {
                 "/group-only",
                 InitialNode::File {
                     mode: mode(0o040),
-                    owner: FileUser {
-                        user: 2000,
-                        group: 1000,
-                    },
+                    owner: ownership(2000, 1000),
                     data: (&b""[..]).into(),
                 },
             ),
@@ -1861,7 +1889,7 @@ mod tests {
                 "/secret",
                 InitialNode::File {
                     mode: mode(0o000),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                     data: (&b"x"[..]).into(),
                 },
             ),
@@ -1869,7 +1897,7 @@ mod tests {
                 "/locked",
                 InitialNode::Directory {
                     mode: mode(0o000),
-                    owner: FileUser::ROOT,
+                    owner: ownership(0, 0),
                 },
             ),
         ]);
@@ -1928,7 +1956,7 @@ mod tests {
             .file(&task.files.typed_fd(i32::try_from(data).unwrap()).unwrap())
             .unwrap()
             .set_times(
-                user,
+                &task.fs_context(1000, 1000).unwrap(),
                 &SetFileTimes {
                     access: FileTimeUpdate::Set(FileTimestamp {
                         seconds: -123,
@@ -2182,7 +2210,7 @@ mod tests {
         assert_eq!(access(c"/dir/data", 0x10 | 4), Ok(0));
         // The extended _READ_OK, _WRITE_OK, _EXECUTE_OK and _APPEND_OK rights
         // replace R/W/X (access1 passes `mode >> 8` to vnode_authorize).
-        let (read, write, execute, append) = (1 << 9, 1 << 10, 1 << 11, 1 << 13);
+        let (read, write, execute, delete, append) = (1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13);
         assert_eq!(access(c"/dir/data", read | write | append), Ok(0));
         assert_eq!(access(c"/dir/data", execute), Err(Errno::EACCES));
         assert_eq!(access(c"/dir", write | execute | append), Ok(0));
@@ -2190,6 +2218,9 @@ mod tests {
         assert_eq!(access(c"/group-only", append), Err(Errno::EACCES));
         assert_eq!(access(c"/script", execute | 4), Ok(0));
         assert_eq!(access(c"/script", read), Err(Errno::EACCES));
+        // _DELETE_OK is unsupported, which is reported only once the path is found.
+        assert_eq!(access(c"/missing", delete), Err(Errno::ENOENT));
+        assert_eq!(access(c"/dir/data", delete), Err(Errno::ENOTSUP));
 
         close(data);
         close(dir);
@@ -2224,5 +2255,7 @@ mod tests {
         );
         assert_eq!(root_access("/group-only", x), Err(Errno::EPERM));
         assert_eq!(root_access("/script", x), Ok(()));
+        // A device is not a regular file, so root may execute it without an x bit.
+        assert_eq!(root_access("/dev/null", x), Ok(()));
     }
 }

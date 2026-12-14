@@ -432,13 +432,14 @@ mod tests {
     use litebox_broker_protocol::{ObjectHandle, ProcessGroupId, ProcessId, ThreadId};
 
     use crate::readiness::tests::TestReadinessSink;
-    use crate::test_support::{TestBroker, TestBrokerBuilder};
+    use crate::test_support::{TestBroker, TestBrokerBuilder, deployment_setting};
     use crate::{BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine};
 
     fn broker() -> TestBroker {
-        TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .build()
         .unwrap()
     }
@@ -801,9 +802,10 @@ mod tests {
 
     #[test]
     fn opening_signals_requires_the_wait_right() {
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::WRITE,
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::WRITE),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let process = process(&broker);

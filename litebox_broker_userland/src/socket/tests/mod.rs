@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::socket::{GUEST_IPV4_ADDRESS, HOST_GATEWAY_IPV4_ADDRESS};
-use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder};
+use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder, deployment_setting};
 use litebox_broker_core::{
     BrokerCoreLimits, BrokerProcess, CallerCredential, DestinationPortRange, DestinationRule,
     Ipv4Cidr, ObjectRights, PolicyEngine, SocketPolicy,
@@ -44,7 +44,7 @@ fn test_broker_core(
     limits: BrokerCoreLimits,
     socket_provider: Arc<UserlandSocketProvider>,
 ) -> litebox_broker_core::Result<TestBroker> {
-    TestBrokerBuilder::new(policy)
+    TestBrokerBuilder::new(policy, deployment_setting())
         .with_limits(limits)
         .with_socket_provider(socket_provider)
         .build()

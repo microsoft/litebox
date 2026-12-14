@@ -343,7 +343,7 @@ mod tests {
     use crate::random::TestRandomProvider;
     use crate::readiness::ReadinessSink;
     use crate::readiness::tests::TestReadinessSink;
-    use crate::test_support::{TestBroker, TestBrokerBuilder};
+    use crate::test_support::{TestBroker, TestBrokerBuilder, deployment_setting};
     use crate::{BrokerError, BrokerProcess, CallerCredential, ObjectRights};
     use crate::{PolicyEngine, Result};
 
@@ -357,10 +357,13 @@ mod tests {
     }
 
     fn broker(rights: ObjectRights) -> TestBroker {
-        TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
-            .with_random_provider(Arc::new(TestRandomProvider))
-            .build()
-            .unwrap()
+        TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(rights),
+            deployment_setting(),
+        )
+        .with_random_provider(Arc::new(TestRandomProvider))
+        .build()
+        .unwrap()
     }
 
     fn fixture() -> Fixture {
@@ -689,9 +692,10 @@ mod tests {
 
     #[test]
     fn creating_memory_needs_randomness() {
-        let core = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::WAIT,
-        ))
+        let core = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::WAIT),
+            deployment_setting(),
+        )
         .build()
         .unwrap();
         let process = core

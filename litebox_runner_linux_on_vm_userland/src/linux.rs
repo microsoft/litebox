@@ -57,9 +57,11 @@ use alloc::vec::Vec;
 use litebox::platform::ForkError;
 use litebox::process::ProcessError;
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::authority::DomainId;
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ProcessExitStatus, ProcessStartupData,
 };
+use litebox_common_linux::IdentityDomains;
 use litebox_common_linux::program_startup::{LinuxProcessStartup, LinuxProgramStartup};
 use litebox_common_vm_abi::program::{self, ExitStatus, Program};
 use litebox_common_vm_abi::{CallId, CallSet, LogLevel, Message, ProtSet, StartupInfo, UserRange};
@@ -70,6 +72,13 @@ use litebox_shim_linux::{
 };
 
 type Platform = VmUserland;
+
+/// The domains of guest uids and gids: those of the VM-kernel broker's owners and groups.
+const DOMAINS: IdentityDomains = IdentityDomains::new(
+    DomainId(litebox_common_vm_abi::BROKER_OWNER_DOMAIN),
+    DomainId(litebox_common_vm_abi::BROKER_GROUP_DOMAIN),
+)
+.expect("the domains differ");
 
 /// Without `--guest-uid` and `--guest-gid` (see [`guest_ids`]), as other LiteBox Linux runners: a
 /// stable, non-root guest identity.
@@ -110,7 +119,7 @@ pub fn serve(info: &StartupInfo) -> ! {
         litebox.broker_failure_dispatcher(),
     ))));
     let shim = VmForkRunner::install(
-        LinuxShimBuilder::new_with_litebox(platform, litebox, process_id),
+        LinuxShimBuilder::new_with_litebox(platform, litebox, process_id, DOMAINS),
         platform,
         info,
     )
@@ -154,6 +163,7 @@ fn serve_requests(
         euid: uid,
         gid,
         egid: gid,
+        groups: Vec::new(),
         blocked_signals: litebox_common_linux::signal::SigSet::empty(),
         ignored_signals: litebox_common_linux::signal::SigSet::empty(),
         pending_signals: litebox_common_linux::program_startup::PendingSignalQueues::default(),
@@ -249,6 +259,7 @@ fn run_launched(
         euid,
         gid,
         egid,
+        groups,
         blocked_signals,
         ignored_signals,
         pending_signals,
@@ -271,6 +282,7 @@ fn run_launched(
         euid,
         gid,
         egid,
+        groups,
         blocked_signals,
         ignored_signals,
         pending_signals,
@@ -427,8 +439,9 @@ fn run_clone(
     // parent's runner, of which the clone has a copy, never runs here. No
     // lock of it is held (see `ForkLauncher::start`), and the platform
     // manages its mappings.
-    let builder =
-        unsafe { LinuxShimBuilder::new_for_native_fork(platform, litebox, process_id, memory) };
+    let builder = unsafe {
+        LinuxShimBuilder::new_for_native_fork(platform, litebox, process_id, DOMAINS, memory)
+    };
     let shim = VmForkRunner::install(builder, platform, info).build();
     // Safety: as above; the parent's shim sent `startup` for this clone.
     let program = unsafe { shim.restore_fork_from_native_clone(&startup.payload, initial_thread) }

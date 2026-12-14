@@ -75,16 +75,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub fn init_auxv(&self) -> AuxVec {
         let mut aux = AuxVec::new();
 
-        let user_info = &self.credentials;
-        aux.insert(AuxKey::AT_UID, user_info.uid as usize);
-        aux.insert(AuxKey::AT_EUID, user_info.euid as usize);
-        aux.insert(AuxKey::AT_GID, user_info.gid as usize);
-        aux.insert(AuxKey::AT_EGID, user_info.egid as usize);
+        let credentials = self.credentials.borrow();
+        let (user, group) = (credentials.user, credentials.group);
+        aux.insert(AuxKey::AT_UID, user.real as usize);
+        aux.insert(AuxKey::AT_EUID, user.effective as usize);
+        aux.insert(AuxKey::AT_GID, group.real as usize);
+        aux.insert(AuxKey::AT_EGID, group.effective as usize);
         // LiteBox never raises privileges at exec, so as on Linux, secure mode is set exactly when
         // the effective and real IDs differ.
         aux.insert(
             AuxKey::AT_SECURE,
-            usize::from(user_info.uid != user_info.euid || user_info.gid != user_info.egid),
+            usize::from(user.real != user.effective || group.real != group.effective),
         );
         // Linux always provides AT_CLKTCK and AT_FLAGS.
         aux.insert(AuxKey::AT_CLKTCK, litebox_common_linux::USER_HZ as usize);

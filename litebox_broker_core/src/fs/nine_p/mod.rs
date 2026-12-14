@@ -20,14 +20,17 @@ use self::fcall::Rlerror;
 use super::OFlags;
 use super::backend::Caller;
 use super::backend::{
-    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, PermissionCheck, PermissionInfo,
-    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
+    DirHandle, DirPathResult, FileHandle, HandleRef, LinkTarget, PermissionCheck, Resolution,
+    ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SeekError, SymlinkError, SyncError,
+    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SeekError, SetSecurityError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError, walk_error_or,
 };
+use super::identity::NumericIdentityMap;
+use crate::descriptor::{Access, CheckedOwnership, SecurityChange, SecurityDescriptor};
+use litebox_broker_protocol::authority::Principal;
 use litebox_platform::buffer::{Fault, ReadBuffer, WriteBuffer};
 use litebox_platform::sync;
 
@@ -66,6 +69,8 @@ pub struct NineP<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read +
     /// Device id reported in every [`NodeInfo`](super::NodeInfo) from this backend; inode numbers
     /// come from the server's qids instead.
     device_id: u64,
+    /// How the server's numeric owners name principals.
+    identities: NumericIdentityMap,
     /// Whether `unlinkat` is supported by the server
     unlinkat_supported: AtomicBool,
 }
@@ -81,7 +86,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
     /// * `msize` - Maximum message size to negotiate
     /// * `username` - Username for authentication
     /// * `path` - Attach path (typically the root directory path)
-    /// * `inode_allocator` - Supplies the device id reported for this backend's files
+    /// * `inode_allocator` - Supplies the device id reported for this backend's files and the
+    ///   identity map for their owners
     ///
     /// # Errors
     ///
@@ -104,8 +110,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Read + transport::
             root_parent_qid_path: spin::Once::new(),
             client,
             device_id: inode_allocator.device_id(),
+            identities: inode_allocator.setting().identities,
             unlinkat_supported: AtomicBool::new(true),
         })
+    }
+
+    /// The mode and gid to create an object with `descriptor` as, if the server can store its
+    /// group.
+    fn creation_mode_and_gid(&self, descriptor: &SecurityDescriptor) -> Option<(u32, u32)> {
+        Some((
+            descriptor.mode().bits().into(),
+            self.identities.group_id(descriptor.group)?,
+        ))
     }
 
     /// Tie a freshly obtained `fid` to this backend's client, so that it is clunked once the last
@@ -401,65 +417,47 @@ where
         Ok(())
     }
 
-    fn chmod_fid(
-        &self,
-        fid: &client::Fid<Platform>,
-        mode: super::Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        self.change_metadata(
-            fid,
-            checked_user.map(|user| {
-                (fcall::GetattrMask::UID, move |current: &fcall::Stat| {
-                    current.uid != user
-                })
-            }),
-            ChmodError::Stale,
-            fcall::SetattrMask::MODE,
-            fcall::SetAttr {
-                mode: mode.bits().into(),
-                ..Default::default()
-            },
-        )
-    }
-
     // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
     // only the server's own rules apply.
-    fn chown_fid(
+    fn set_security_fid(
         &self,
         fid: &client::Fid<Platform>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<super::UserInfo>,
-    ) -> Result<(), ChownError> {
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
         // Only the fields actually supplied are marked valid, so the rest are left alone.
         let mut valid = fcall::SetattrMask::empty();
         let mut stat = fcall::SetAttr::default();
-        if let Some(user) = user {
+        if let Some(owner) = change.owner {
             valid |= fcall::SetattrMask::UID;
-            stat.uid = user;
+            stat.uid = self
+                .identities
+                .owner_id(owner)
+                .ok_or(SetSecurityError::NotSupported)?;
         }
-        if let Some(group) = group {
+        if let Some(group) = change.group {
             valid |= fcall::SetattrMask::GID;
-            stat.gid = group;
+            stat.gid = self
+                .identities
+                .group_id(group)
+                .ok_or(SetSecurityError::NotSupported)?;
+        }
+        if let Some(Access::Mode(mode)) = change.access {
+            valid |= fcall::SetattrMask::MODE;
+            stat.mode = mode.bits().into();
         }
         if valid.is_empty() {
             valid = fcall::SetattrMask::CTIME;
         }
-        self.change_metadata(
-            fid,
-            checked_owner.map(|owner| {
-                (
-                    fcall::GetattrMask::UID | fcall::GetattrMask::GID,
-                    move |current: &fcall::Stat| {
-                        (current.uid, current.gid) != (owner.user, owner.group)
-                    },
-                )
-            }),
-            ChownError::Stale,
-            valid,
-            stat,
-        )
+        let identities = self.identities;
+        let is_stale = (checked != CheckedOwnership::default()).then_some((
+            fcall::GetattrMask::UID | fcall::GetattrMask::GID,
+            move |current: &fcall::Stat| {
+                let owner = identities.owner(current.uid.into());
+                !checked.matches(owner, identities.group(current.gid.into()))
+            },
+        ));
+        self.change_metadata(fid, is_stale, SetSecurityError::Stale, valid, stat)
     }
 }
 
@@ -474,7 +472,7 @@ where
                 fid: Arc::clone(&self.root),
                 qid_path: self.root_qid_path,
             },
-            PermissionCheck::ByBackend,
+            PermissionCheck::BY_BACKEND,
         ))
     }
 
@@ -483,7 +481,7 @@ where
         _caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        _authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        _authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut current = from.into_typed::<Self>();
         let mut index = 0;
@@ -494,7 +492,7 @@ where
                     return Ok(Resolution::MissingFinal {
                         parent: ResolvedDir::from_typed::<Self>(
                             current,
-                            PermissionCheck::ByBackend,
+                            PermissionCheck::BY_BACKEND,
                         ),
                     });
                 }
@@ -527,7 +525,7 @@ where
                             fid,
                             qid_path: result.wqids[non_dir].path,
                         },
-                        PermissionCheck::ByBackend,
+                        PermissionCheck::BY_BACKEND,
                         qid_type_to_file_type(result.wqids[non_dir].typ),
                     ),
                 )));
@@ -563,11 +561,11 @@ where
                 current = NinePWalkingDirHandle { fid, qid_path };
             }
             return Ok(Resolution::MissingFinal {
-                parent: ResolvedDir::from_typed::<Self>(current, PermissionCheck::ByBackend),
+                parent: ResolvedDir::from_typed::<Self>(current, PermissionCheck::BY_BACKEND),
             });
         }
         Ok(Resolution::Found(ResolvedTarget::Dir(
-            ResolvedDir::from_typed::<Self>(current, PermissionCheck::ByBackend),
+            ResolvedDir::from_typed::<Self>(current, PermissionCheck::BY_BACKEND),
         )))
     }
 
@@ -621,7 +619,7 @@ where
         self.verified_held_dir_attr(dir, fcall::GetattrMask::NLINK)?;
         Ok(ResolvedDir::from_typed::<Self>(
             Self::walking_handle(dir),
-            PermissionCheck::ByBackend,
+            PermissionCheck::BY_BACKEND,
         ))
     }
 
@@ -633,7 +631,7 @@ where
         let dir = dir.get_typed::<Self>();
         let attr = self.verified_held_dir_attr(dir, fcall::GetattrMask::NLINK)?;
         Ok((
-            ResolvedDir::from_typed::<Self>(Self::walking_handle(dir), PermissionCheck::ByBackend),
+            ResolvedDir::from_typed::<Self>(Self::walking_handle(dir), PermissionCheck::BY_BACKEND),
             self.path_of_held_dir(dir, &attr),
         ))
     }
@@ -813,7 +811,11 @@ where
         let attr = self
             .verified_held_attr(fid, qid_path, fcall::GetattrMask::ALL)
             .map_err(walk_error_or(FileStatusError::Io))?;
-        Ok(rgetattr_to_file_status(&attr, self.device_id)?)
+        Ok(rgetattr_to_file_status(
+            &attr,
+            self.device_id,
+            self.identities,
+        )?)
     }
 
     fn resolved_status(
@@ -826,31 +828,34 @@ where
             ResolvedTarget::Dir(h) => &h.get_typed::<Self>().fid,
         };
         let attr = self.client.getattr(&fid.fid, fcall::GetattrMask::ALL)?;
-        Ok(rgetattr_to_file_status(&attr, self.device_id)?)
+        Ok(rgetattr_to_file_status(
+            &attr,
+            self.device_id,
+            self.identities,
+        )?)
     }
 
     fn create_file_at(
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: super::backend::CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
-        // `Tlcreate` turns the directory fid into the new file's fid server-side, so it must be
-        // handed a private clone rather than the caller's directory handle.
         let dir = dir.into_typed::<Self>();
-        let fid = self.client.clone_fid(&dir.fid.fid)?;
         // NOTE: 9P needs to commit to an access mode at creation time. The resolver still enforces
         // the caller's read/write intent via its own `read_allowed`/`write_allowed`.
         //
         // XXX: `Tlcreate` only carries a gid; the owning uid is whichever user the connection
-        // attached as, so `metadata.owner.user` cannot be honored here.
-        let (qid, fid) = self.client.create(
-            fid,
-            name,
-            fcall::LOpenFlags::O_RDWR,
-            metadata.mode.bits().into(),
-            metadata.owner.group,
-        )?;
+        // attached as, so `descriptor.owner` cannot be honored here.
+        let (mode, gid) = self
+            .creation_mode_and_gid(&descriptor)
+            .ok_or(OpenError::Io)?;
+        // `Tlcreate` turns the directory fid into the new file's fid server-side, so it must be
+        // handed a private clone rather than the caller's directory handle.
+        let fid = self.client.clone_fid(&dir.fid.fid)?;
+        let (qid, fid) = self
+            .client
+            .create(fid, name, fcall::LOpenFlags::O_RDWR, mode, gid)?;
         Ok(FileHandle::from_typed::<Self>(NinePFileHandle {
             fid: self.own(fid),
             qid_path: qid.path,
@@ -862,7 +867,7 @@ where
         _dir: ResolvedDir<'_>,
         _name: &str,
         _target: &str,
-        _metadata: super::backend::CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         // The 9P server follows symlinks itself, so on a writable export a guest-created link
         // (e.g., to `/` or `../..`) could make later lookups escape the share onto the host.
@@ -874,16 +879,14 @@ where
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: super::backend::CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         let dir = dir.into_typed::<Self>();
         // XXX: as in `create_file_at`, `Tmkdir` cannot set the owning uid.
-        self.client.mkdir(
-            &dir.fid.fid,
-            name,
-            metadata.mode.bits().into(),
-            metadata.owner.group,
-        )?;
+        let (mode, gid) = self
+            .creation_mode_and_gid(&descriptor)
+            .ok_or(MkdirError::Io)?;
+        self.client.mkdir(&dir.fid.fid, name, mode, gid)?;
         // `Tmkdir` only reports the new directory's qid, so a walk is needed to address it.
         //
         // TODO(jayb): the resolver discards this handle, so the walk is pure overhead, and worse, a
@@ -973,46 +976,24 @@ where
             .map_err(Into::into)
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         _h: HandleRef<'_>,
-        _mode: super::Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
+        _change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
         // TODO: enable this for servers guaranteeing object-bound Tsetattr. diod applies it by path,
         // so falling back to a walk could redirect the change to a replacement.
-        Err(ChmodError::NotSupported)
+        Err(SetSecurityError::NotSupported)
     }
 
-    fn chmod(
+    fn set_security(
         &self,
         h: ResolvedTarget<'_>,
-        mode: super::Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        self.chmod_fid(&Self::target_fid(h).fid, mode, checked_user)
-    }
-
-    fn try_chown_handle(
-        &self,
-        _h: HandleRef<'_>,
-        _user: Option<u32>,
-        _group: Option<u32>,
-        _checked_owner: Option<super::UserInfo>,
-    ) -> Result<bool, ChownError> {
-        // TODO: enable this for servers guaranteeing object-bound Tsetattr. diod applies it by path,
-        // so falling back to a walk could redirect the change to a replacement.
-        Err(ChownError::NotSupported)
-    }
-
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<super::UserInfo>,
-    ) -> Result<(), ChownError> {
-        self.chown_fid(&Self::target_fid(h).fid, user, group, checked_owner)
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        self.set_security_fid(&Self::target_fid(h).fid, change, checked)
     }
 }
 
@@ -1103,6 +1084,7 @@ fn qid_type_to_file_type(qid_type: fcall::QidType) -> super::FileType {
 fn rgetattr_to_file_status(
     attr: &fcall::Rgetattr,
     device_id: u64,
+    identities: NumericIdentityMap,
 ) -> Result<super::FileStatus, Error> {
     let file_type = qid_type_to_file_type(attr.qid.typ);
     let times = if attr
@@ -1132,10 +1114,8 @@ fn rgetattr_to_file_status(
             file_type,
             mode: super::Mode::from_u32_bits_truncate(attr.stat.mode),
             size: attr.stat.size,
-            owner: super::UserInfo {
-                user: attr.stat.uid,
-                group: attr.stat.gid,
-            },
+            owner: identities.owner(attr.stat.uid.into()),
+            group: identities.group(attr.stat.gid.into()),
             node_info: super::NodeInfo {
                 dev: device_id,
                 ino: attr.qid.path,
@@ -1157,17 +1137,15 @@ fn rgetattr_to_file_status(
             } else {
                 0
             },
-            owner: super::UserInfo {
-                user: if attr.valid.contains(fcall::GetattrMask::UID) {
-                    attr.stat.uid
-                } else {
-                    0
-                },
-                group: if attr.valid.contains(fcall::GetattrMask::GID) {
-                    attr.stat.gid
-                } else {
-                    0
-                },
+            owner: if attr.valid.contains(fcall::GetattrMask::UID) {
+                identities.owner(attr.stat.uid.into())
+            } else {
+                Principal::UNMAPPED
+            },
+            group: if attr.valid.contains(fcall::GetattrMask::GID) {
+                identities.group(attr.stat.gid.into())
+            } else {
+                Principal::UNMAPPED
             },
             node_info: super::NodeInfo {
                 dev: device_id,
@@ -1457,34 +1435,19 @@ impl From<Error> for super::errors::SetTimesError {
     }
 }
 
-impl From<Error> for ChmodError {
+impl From<Error> for SetSecurityError {
     fn from(e: Error) -> Self {
         match e {
-            Error::InvalidPathname => ChmodError::PathError(PathError::InvalidPathname),
+            Error::InvalidPathname => SetSecurityError::PathError(PathError::InvalidPathname),
             Error::Remote(errno) => match errno {
-                ENOENT => ChmodError::PathError(PathError::NoSuchFileOrDirectory),
-                ENOTDIR => ChmodError::PathError(PathError::ComponentNotADirectory),
-                EPERM | EACCES => ChmodError::NotTheOwner,
-                _ => ChmodError::Io,
+                ENOENT => SetSecurityError::PathError(PathError::NoSuchFileOrDirectory),
+                ENOTDIR => SetSecurityError::PathError(PathError::ComponentNotADirectory),
+                EPERM | EACCES => SetSecurityError::NotTheOwner,
+                EROFS => SetSecurityError::ReadOnlyFileSystem,
+                ENOSYS | EOPNOTSUPP => SetSecurityError::NotSupported,
+                _ => SetSecurityError::Io,
             },
-            Error::Io | Error::InvalidResponse | Error::Broker(_) => ChmodError::Io,
-        }
-    }
-}
-
-impl From<Error> for ChownError {
-    fn from(e: Error) -> Self {
-        match e {
-            Error::InvalidPathname => ChownError::PathError(PathError::InvalidPathname),
-            Error::Remote(errno) => match errno {
-                ENOENT => ChownError::PathError(PathError::NoSuchFileOrDirectory),
-                ENOTDIR => ChownError::PathError(PathError::ComponentNotADirectory),
-                EPERM | EACCES => ChownError::NotTheOwner,
-                EROFS => ChownError::ReadOnlyFileSystem,
-                ENOSYS | EOPNOTSUPP => ChownError::NotSupported,
-                _ => ChownError::Io,
-            },
-            Error::Io | Error::InvalidResponse | Error::Broker(_) => ChownError::Io,
+            Error::Io | Error::InvalidResponse | Error::Broker(_) => SetSecurityError::Io,
         }
     }
 }

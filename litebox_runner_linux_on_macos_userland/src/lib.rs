@@ -102,6 +102,7 @@ pub fn run(cli_args: CliArgs) -> Result<i32> {
                     euid: 1000,
                     gid: 1000,
                     egid: 1000,
+                    groups: Vec::new(),
                     blocked_signals: litebox_common_linux::signal::SigSet::empty(),
                     ignored_signals: litebox_common_linux::signal::SigSet::empty(),
                     pending_signals:

@@ -9,15 +9,20 @@ use alloc::{
 
 use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
+use litebox_broker_protocol::authority::{
+    AuthorityTerm, CredentialCodecError, MAX_ENCODED_TERMS_SIZE, Subject, encode_subject,
+    encode_terms,
+};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest,
     FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::{
-    DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
-    FileSeekWhence, FileStatus, FileStatusFlags, FileUser, MAX_FILE_TRANSFER_SIZE, MountOperation,
-    OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileTimes,
+    AccessMasks, DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode,
+    FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, MAX_FILE_TRANSFER_SIZE,
+    MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileSecurity,
+    SetFileTimes,
 };
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest, HostName,
@@ -207,6 +212,19 @@ pub(crate) trait BrokerControl: SegmentControl {
         signal: u32,
     ) -> core::result::Result<(), BrokerControlError>;
 
+    fn get_authority(&self) -> core::result::Result<Vec<AuthorityTerm>, BrokerControlError>;
+
+    fn restrict_authority(
+        &self,
+        process_id: litebox_broker_protocol::ProcessId,
+        terms: &[AuthorityTerm],
+    ) -> core::result::Result<(), BrokerControlError>;
+
+    fn create_subject(
+        &self,
+        subject: &Subject,
+    ) -> core::result::Result<ObjectHandle, BrokerControlError>;
+
     fn open_signals(&self) -> core::result::Result<ObjectHandle, BrokerControlError>;
 
     fn send_signal(
@@ -287,7 +305,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
@@ -327,7 +345,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         follow_symlinks: bool,
     ) -> core::result::Result<core::result::Result<FileStatus, FileError>, BrokerControlError>;
 
@@ -335,7 +353,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<String, FileError>, BrokerControlError>;
 
     fn handle_file_status(
@@ -346,7 +364,7 @@ pub(crate) trait BrokerControl: SegmentControl {
     fn set_file_times(
         &self,
         handle: ObjectHandle,
-        user: FileUser,
+        subject: ObjectHandle,
         times: &SetFileTimes,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
@@ -354,7 +372,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         times: SetFileTimes,
         follow: bool,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
@@ -369,7 +387,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         pending_child: Option<ProcessId>,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
     fn getcwd(
@@ -382,37 +400,38 @@ pub(crate) trait BrokerControl: SegmentControl {
         handle: ObjectHandle,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
-    fn chmod_file(
+    /// Unless `follow_symlinks`, a final symbolic link is changed itself.
+    fn set_file_security(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
-        mode: FileMode,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
-
-    fn chown_file(
-        &self,
-        dir: PathAnchor,
-        path: &str,
-        acting_user: FileUser,
+        subject: ObjectHandle,
         follow_symlinks: bool,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
+        change: SetFileSecurity,
+    ) -> Result<Result<(), FileError>, BrokerControlError>;
+
+    fn check_file_access(
+        &self,
+        dir: PathAnchor,
+        path: &str,
+        subject: ObjectHandle,
+        follow_symlinks: bool,
+        rights: AccessMasks,
+    ) -> Result<Result<(), FileError>, BrokerControlError>;
 
     fn symlink_file(
         &self,
         target: &str,
         dir: PathAnchor,
         linkpath: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn unlink_file(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn rename_file(
@@ -421,14 +440,14 @@ pub(crate) trait BrokerControl: SegmentControl {
         old_path: &str,
         new_dir: PathAnchor,
         new_path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn mkdir_file(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         mode: FileMode,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
@@ -438,14 +457,14 @@ pub(crate) trait BrokerControl: SegmentControl {
         operation: MountOperation,
         source: &str,
         target: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn rmdir_file(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError>;
 
     fn issue_shared_memory_id(&self) -> core::result::Result<SharedMemoryId, BrokerControlError>;
@@ -525,7 +544,7 @@ pub(crate) trait BrokerControl: SegmentControl {
         pending_child: Option<ProcessId>,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
@@ -791,6 +810,15 @@ where
     }
 }
 
+/// Credentials beyond the protocol's size limits exhaust its resources.
+fn credential_encoding_failure(error: CredentialCodecError) -> BrokerControlError {
+    BrokerControlError::Broker(match error {
+        CredentialCodecError::TooLarge => ErrorCode::ResourceExhausted,
+        CredentialCodecError::OutOfMemory => ErrorCode::OutOfMemory,
+        CredentialCodecError::Malformed => unreachable!("encoding never finds malformed input"),
+    })
+}
+
 impl<Platform, Channel> SegmentControl for BrokerLocalControl<Platform, Channel>
 where
     Platform: RawSyncPrimitivesProvider + TimeProvider,
@@ -1043,6 +1071,36 @@ where
         self.request(|local| local.set_parent_exit_signal(process_id, signal))
     }
 
+    fn get_authority(&self) -> core::result::Result<Vec<AuthorityTerm>, BrokerControlError> {
+        // One slot holds a typical authority; the maximum always fits.
+        for length in [SHARED_BUFFER_SLOT_SIZE, MAX_ENCODED_TERMS_SIZE] {
+            let lease = self.acquire_shared_buffer(length as usize)?;
+            if let Some(terms) = self.request(|local| local.get_authority(lease.sequence()))? {
+                return Ok(terms);
+            }
+        }
+        unreachable!("the broker's authority fits its maximum encoding")
+    }
+
+    fn restrict_authority(
+        &self,
+        process_id: litebox_broker_protocol::ProcessId,
+        terms: &[AuthorityTerm],
+    ) -> core::result::Result<(), BrokerControlError> {
+        let terms = encode_terms(terms).map_err(credential_encoding_failure)?;
+        let lease = self.acquire_shared_buffer(terms.len())?;
+        self.request(|local| local.restrict_authority(process_id, lease.sequence(), &terms))
+    }
+
+    fn create_subject(
+        &self,
+        subject: &Subject,
+    ) -> core::result::Result<ObjectHandle, BrokerControlError> {
+        let subject = encode_subject(subject).map_err(credential_encoding_failure)?;
+        let lease = self.acquire_shared_buffer(subject.len())?;
+        self.request(|local| local.create_subject(lease.sequence(), &subject))
+    }
+
     fn open_signals(&self) -> core::result::Result<ObjectHandle, BrokerControlError> {
         self.request(BrokerLocal::open_signals)
     }
@@ -1158,7 +1216,7 @@ where
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
@@ -1166,7 +1224,7 @@ where
     {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| {
-            local.open_file(lease.sequence(), dir, path, user, access, flags, mode)
+            local.open_file(lease.sequence(), dir, path, subject, access, flags, mode)
         })
     }
 
@@ -1219,12 +1277,12 @@ where
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         follow_symlinks: bool,
     ) -> core::result::Result<core::result::Result<FileStatus, FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| {
-            local.path_file_status(lease.sequence(), dir, path, user, follow_symlinks)
+            local.path_file_status(lease.sequence(), dir, path, subject, follow_symlinks)
         })
     }
 
@@ -1232,10 +1290,10 @@ where
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<String, FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_result_buffer(path)?;
-        self.request(|local| local.read_link_file(lease.sequence(), dir, path, user))
+        self.request(|local| local.read_link_file(lease.sequence(), dir, path, subject))
     }
 
     fn handle_file_status(
@@ -1248,23 +1306,23 @@ where
     fn set_file_times(
         &self,
         handle: ObjectHandle,
-        user: FileUser,
+        subject: ObjectHandle,
         times: &SetFileTimes,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
-        self.request(|local| local.set_file_times(handle, user, times))
+        self.request(|local| local.set_file_times(handle, subject, times))
     }
 
     fn set_path_times(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         times: SetFileTimes,
         follow: bool,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
         let payload = times.encode_path(path);
         let lease = self.acquire_shared_buffer(payload.len())?;
-        self.request(|local| local.set_path_times(lease.sequence(), dir, &payload, user, follow))
+        self.request(|local| local.set_path_times(lease.sequence(), dir, &payload, subject, follow))
     }
 
     fn handle_file_path(
@@ -1280,10 +1338,10 @@ where
         pending_child: Option<ProcessId>,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.chdir(lease.sequence(), pending_child, dir, path, user))
+        self.request(|local| local.chdir(lease.sequence(), pending_child, dir, path, subject))
     }
 
     fn getcwd(
@@ -1301,36 +1359,38 @@ where
         self.request(|local| local.set_process_executable(handle))
     }
 
-    fn chmod_file(
+    fn set_file_security(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
-        mode: FileMode,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
-        let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.chmod_file(lease.sequence(), dir, path, user, mode))
+        subject: ObjectHandle,
+        follow_symlinks: bool,
+        change: SetFileSecurity,
+    ) -> Result<Result<(), FileError>, BrokerControlError> {
+        let payload = change.encode_path(path);
+        let lease = self.acquire_shared_buffer(payload.len())?;
+        self.request(|local| {
+            local.set_file_security(lease.sequence(), dir, &payload, subject, follow_symlinks)
+        })
     }
 
-    fn chown_file(
+    fn check_file_access(
         &self,
         dir: PathAnchor,
         path: &str,
-        acting_user: FileUser,
+        subject: ObjectHandle,
         follow_symlinks: bool,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
+        rights: AccessMasks,
+    ) -> Result<Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
         self.request(|local| {
-            local.chown_file(
+            local.check_file_access(
                 lease.sequence(),
                 dir,
                 path,
-                acting_user,
+                subject,
                 follow_symlinks,
-                user,
-                group,
+                rights,
             )
         })
     }
@@ -1340,7 +1400,7 @@ where
         target: &str,
         dir: PathAnchor,
         linkpath: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let length = linkpath
             .len()
@@ -1348,17 +1408,17 @@ where
             .filter(|length| *length <= SHARED_BUFFER_SLOT_SIZE as usize)
             .ok_or(BrokerControlError::Broker(ErrorCode::ResourceExhausted))?;
         let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.symlink_file(lease.sequence(), target, dir, linkpath, user))
+        self.request(|local| local.symlink_file(lease.sequence(), target, dir, linkpath, subject))
     }
 
     fn unlink_file(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.unlink_file(lease.sequence(), dir, path, user))
+        self.request(|local| local.unlink_file(lease.sequence(), dir, path, subject))
     }
 
     fn rename_file(
@@ -1367,7 +1427,7 @@ where
         old_path: &str,
         new_dir: PathAnchor,
         new_path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let length = old_path
             .len()
@@ -1376,7 +1436,14 @@ where
             .ok_or(BrokerControlError::Broker(ErrorCode::ResourceExhausted))?;
         let lease = self.acquire_shared_buffer(length)?;
         self.request(|local| {
-            local.rename_file(lease.sequence(), old_dir, old_path, new_dir, new_path, user)
+            local.rename_file(
+                lease.sequence(),
+                old_dir,
+                old_path,
+                new_dir,
+                new_path,
+                subject,
+            )
         })
     }
 
@@ -1384,11 +1451,11 @@ where
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         mode: FileMode,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.mkdir_file(lease.sequence(), dir, path, user, mode))
+        self.request(|local| local.mkdir_file(lease.sequence(), dir, path, subject, mode))
     }
 
     fn mount(
@@ -1396,7 +1463,7 @@ where
         operation: MountOperation,
         source: &str,
         target: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let length = source
             .len()
@@ -1404,17 +1471,17 @@ where
             .filter(|&length| length <= SHARED_BUFFER_SLOT_SIZE as usize)
             .ok_or(BrokerControlError::Broker(ErrorCode::ResourceExhausted))?;
         let lease = self.acquire_shared_buffer(length)?;
-        self.request(|local| local.mount(lease.sequence(), operation, source, target, user))
+        self.request(|local| local.mount(lease.sequence(), operation, source, target, subject))
     }
 
     fn rmdir_file(
         &self,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
     ) -> core::result::Result<core::result::Result<(), FileError>, BrokerControlError> {
         let lease = self.acquire_file_path_buffer(path)?;
-        self.request(|local| local.rmdir_file(lease.sequence(), dir, path, user))
+        self.request(|local| local.rmdir_file(lease.sequence(), dir, path, subject))
     }
 
     fn issue_shared_memory_id(&self) -> core::result::Result<SharedMemoryId, BrokerControlError> {
@@ -1532,7 +1599,7 @@ where
         pending_child: Option<ProcessId>,
         dir: PathAnchor,
         path: &str,
-        user: FileUser,
+        subject: ObjectHandle,
         access: FileAccessMode,
         flags: FileOpenFlags,
         mode: FileMode,
@@ -1542,7 +1609,7 @@ where
         let request = OpenFileRequest {
             dir,
             path: lease.sequence(),
-            user,
+            subject,
             access,
             flags,
             mode,

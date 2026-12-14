@@ -635,7 +635,7 @@ mod tests {
     use super::test_handles::*;
     use super::*;
     use crate::readiness::tests::TestReadinessSink;
-    use crate::test_support::{TestBroker, TestBrokerBuilder};
+    use crate::test_support::{TestBroker, TestBrokerBuilder, deployment_setting};
     use crate::{BrokerCoreLimits, CallerCredential, PolicyEngine, VsockPolicy, VsockPortRange};
 
     const HOST: VsockAddress = VsockAddress {
@@ -864,6 +864,7 @@ mod tests {
         TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_vsock_policy(vsock_policy),
+            deployment_setting(),
         )
         .with_limits(BrokerCoreLimits {
             max_sockets_per_process: PROCESS_SOCKETS,

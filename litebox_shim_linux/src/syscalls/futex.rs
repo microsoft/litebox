@@ -426,7 +426,12 @@ mod tests {
         let platform = test_platform();
         TestPlatform::run_test_thread(|| {
             let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
-            let builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+            let builder = crate::LinuxShimBuilder::new_with_litebox(
+                platform,
+                litebox,
+                process_id,
+                crate::syscalls::test_broker::IDENTITY_DOMAINS,
+            );
             let memory = std::sync::Arc::clone(&builder.memory_manager);
             let parent = builder.build();
             let task = parent.0.clone().new_test_task();
@@ -440,7 +445,13 @@ mod tests {
             // SAFETY: The old task and shim are gone, no locks are held, and this test transfers
             // the manager to a single fresh shim using the same live platform.
             let child = unsafe {
-                crate::LinuxShimBuilder::new_for_native_fork(platform, litebox, process_id, memory)
+                crate::LinuxShimBuilder::new_for_native_fork(
+                    platform,
+                    litebox,
+                    process_id,
+                    crate::syscalls::test_broker::IDENTITY_DOMAINS,
+                    memory,
+                )
             }
             .build();
             let task = child.0.clone().new_test_task();

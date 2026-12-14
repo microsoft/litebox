@@ -40,6 +40,7 @@ use litebox_broker_protocol::process::{
 use litebox_broker_protocol::process_group::ProcessGroupMembership;
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
 use litebox_broker_protocol::{ProcessGroupId, ProcessId, ThreadId};
+use litebox_common_linux::ProtFlags;
 #[cfg(target_arch = "aarch64")]
 use litebox_common_linux::SveSetVlFlags;
 use litebox_common_linux::program_startup::{ForkMemoryRegion, LinuxForkStartup};
@@ -54,7 +55,6 @@ use litebox_common_linux::{
     PAGE_SIZE,
     vmem::{CreatePagesFlags, MappingError},
 };
-use litebox_common_linux::{ProtFlags, SetIds};
 use litebox_platform::sync::{RawMutex as _, RawMutexProvider};
 use litebox_platform::time::{Instant as _, SystemTime as _, TimeProvider};
 use zerocopy::{FromZeros as _, IntoBytes as _};
@@ -548,8 +548,9 @@ pub(crate) struct ProcessState<Platform: ShimPlatform> {
     /// exemption, clearing this.
     pub(crate) init_process: AtomicBool,
     /// Whether this process is dumpable (`PR_SET_DUMPABLE`). As in Linux, which keeps this with
-    /// the address space, a `vfork` child shares its parent's, `fork` copies it, and `execve` sets
-    /// it back to true. Nothing else reads it yet, as LiteBox has no core dumps or `ptrace`.
+    /// the address space, a `vfork` child shares its parent's, `fork` copies it, `execve` resets
+    /// it, and changing the effective or filesystem IDs or gaining permitted capabilities clears it.
+    /// Nothing else reads it yet, as LiteBox has no core dumps or `ptrace`.
     pub(crate) dumpable: AtomicBool,
     /// Signals other processes send to this process and its children's exits, once opened.
     signals: once_cell::race::OnceBox<litebox::process::Signals<Platform>>,
@@ -954,7 +955,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         continue;
                     };
                     let sender = received.sender.0.cast_signed();
-                    let uid = self.credentials.uid;
+                    let uid = self.sys_getuid();
                     match received.thread {
                         None => {
                             self.send_shared_signal(signal, siginfo_kill_from(signal, sender, uid));
@@ -987,7 +988,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             Signal::SIGCHLD,
                             siginfo_child(
                                 exit.process_id.0.cast_signed(),
-                                self.credentials.uid,
+                                self.sys_getuid(),
                                 exit.exit_status,
                                 exit.cpu_time,
                             ),
@@ -1091,13 +1092,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .load(Ordering::Relaxed)
     }
 
-    /// Checks that this process has `CAP_SYS_ADMIN`, which for now means the effective root user,
-    /// failing with `EPERM` otherwise.
+    /// Checks that this thread has `CAP_SYS_ADMIN` in its effective capabilities, failing with
+    /// `EPERM` otherwise.
     ///
-    /// Guest user IDs exist only in the shim today, so the broker doesn't enforce this; whether it
-    /// should is not yet decided.
+    /// The broker doesn't enforce this; whether it should is not yet decided.
     pub(super) fn check_admin(&self) -> Result<(), Errno> {
-        if self.credentials.euid != 0 {
+        if !self.credentials.borrow().effective_other {
             return Err(Errno::EPERM);
         }
         Ok(())
@@ -1433,15 +1433,6 @@ enum ThreadInitState {
     },
 }
 
-/// Credentials of a process
-#[derive(Clone)]
-pub(crate) struct Credentials {
-    pub uid: u32,
-    pub euid: u32,
-    pub gid: u32,
-    pub egid: u32,
-}
-
 impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn process(&self) -> &Arc<ProcessState<Platform>> {
         &self.thread.process
@@ -1502,7 +1493,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 {
                     return Err(Errno::EINVAL);
                 }
-                // Note we don't support capabilities in LiteBox, so we always return 0.
+                // Capability bounding sets are not modeled, so every capability reads as absent.
                 Ok(0)
             }
             PrctlArg::SetChildSubreaper(enabled) => {
@@ -1799,6 +1790,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .expect("completed vfork window lost its parent context");
         self.files.replace(state.parent_files);
         self.fs.replace(state.parent_fs);
+        self.credentials.replace(state.parent_credentials);
+        self.fs_context.replace(Some(state.parent_fs_context));
+        self.global.release_unused_subjects();
         self.signals.restore_vfork_parent(state.parent_signals);
         *ctx = state.parent_context;
         self.global
@@ -1988,11 +1982,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let umask = u32::from(fs.umask().bits());
         drop(fs);
         let (blocked_signals, signal_actions, alternate_signal_stack) = self.signals.fork_state();
+        let credentials = Arc::clone(&self.credentials.borrow());
+        let ids = |ids: super::credentials::Ids| [ids.real, ids.effective, ids.saved, ids.fs];
         let startup = LinuxForkStartup {
-            uid: self.credentials.uid,
-            euid: self.credentials.euid,
-            gid: self.credentials.gid,
-            egid: self.credentials.egid,
+            uids: ids(credentials.user),
+            gids: ids(credentials.group),
+            groups: credentials.groups.clone(),
+            permitted: credentials.permitted,
+            effective_fs: credentials.effective_fs,
+            effective_other: credentials.effective_other,
             umask,
             resource_limits: self.thread.process.limits.get(),
             dumpable: self.thread.process.dumpable.load(Ordering::Relaxed),
@@ -2030,6 +2028,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // Dropping the pending child on failure discards it, releasing any attachments it
         // inherited, so a child with attachments starts natively or not at all.
         let child = self.allocate_child_process(relation, inherit_segments)?;
+        // The child starts with just the calling thread.
+        self.global
+            .restrict_child(child.identity().process_id, &credentials)
+            .map_err(|_| Errno::ENOMEM)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         // Like Linux, the pidfd is installed after the child's descriptors are copied. The other
@@ -2251,6 +2253,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
         // A vfork child shares this address space, so it maps no SysV attachments of its own.
         let child = self.allocate_child_process(relation, false)?;
+        // The child starts with just the calling thread.
+        let credentials = Arc::clone(&self.credentials.borrow());
+        self.global
+            .restrict_child(child.identity().process_id, &credentials)
+            .map_err(|_| Errno::ENOMEM)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         let child_own_pid = (relation.new_pid_namespace || self.children_pid_namespace_nested())
@@ -2283,6 +2290,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
             parent_vector_state: self.global.platform.get_guest_vector_state(),
             parent_fs,
             parent_files,
+            parent_credentials: credentials,
+            parent_fs_context: self.fs_context(),
             parent_signals: self.signals.begin_vfork_child(clear_signal_handlers),
         }));
         if let Some(child_stack) = child_stack {
@@ -2593,6 +2602,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         thread.clear_child_tid.set(clear_child_tid);
         let child_start = set_parent_tid.map(|_| Arc::new(AtomicBool::new(false)));
         let litebox_thread = Arc::new(Mutex::new(Some(litebox_thread)));
+        let credentials = Arc::clone(&self.credentials.borrow());
+        // Dropping the new task, even if the spawn fails, releases this.
+        self.global.hold_credentials(&credentials);
         let r = unsafe {
             self.global.platform.spawn_thread(
                 ctx,
@@ -2605,7 +2617,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         thread,
                         vfork: core::cell::RefCell::new(None),
                         pid: self.pid,
-                        credentials: self.credentials.clone(),
+                        credentials: core::cell::RefCell::new(credentials),
+                        fs_context: core::cell::RefCell::new(self.fs_context.borrow().clone()),
                         comm: self.comm.clone(),
                         fs: fs.into(),
                         files: self.files.clone(), // TODO: !CLONE_FILES support
@@ -2801,8 +2814,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         let index = resource.shim_limit_index().ok_or(Errno::EIO)?;
         let old_limit = limits[index];
-        // Note process with `CAP_SYS_RESOURCE` can increase the hard limit, but we don't
-        // support capabilities in LiteBox, so we don't check for that here.
+        // XXX: Linux lets a thread with `CAP_SYS_RESOURCE` raise the hard limit; LiteBox does not.
         if new_limit.rlim_max > old_limit.rlim_max {
             return Err(Errno::EPERM);
         }
@@ -3446,11 +3458,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     let (code, status) = child_termination(exit.exit_status);
                     (
                         [Signal::SIGCHLD.as_i32(), 0, code],
-                        [
-                            exit.process_id.0,
-                            self.credentials.uid,
-                            status.cast_unsigned(),
-                        ],
+                        [exit.process_id.0, self.sys_getuid(), status.cast_unsigned()],
                     )
                 }
                 _ => ([0; 3], [0; 3]),
@@ -3870,113 +3878,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .and_then(|info| info.parent)
             .map_or(0, |parent| parent.0.cast_signed())
     }
-
-    /// Handle syscall `getuid`.
-    pub(crate) fn sys_getuid(&self) -> u32 {
-        self.credentials.uid
-    }
-
-    /// Handle syscall `geteuid`.
-    pub(crate) fn sys_geteuid(&self) -> u32 {
-        self.credentials.euid
-    }
-
-    /// Handle syscall `getgid`.
-    pub(crate) fn sys_getgid(&self) -> u32 {
-        self.credentials.gid
-    }
-
-    /// Handle syscall `getegid`.
-    pub(crate) fn sys_getegid(&self) -> u32 {
-        self.credentials.egid
-    }
-
-    /// Handle syscalls `setuid`, `setreuid` and `setresuid`.
-    pub(crate) fn sys_set_user_ids(&self, ids: SetIds) -> Result<usize, Errno> {
-        let credentials = &self.credentials;
-        let current = [credentials.uid, credentials.euid, credentials.euid];
-        set_ids(current, ids, credentials.euid == 0)
-    }
-
-    /// Handle syscalls `setgid`, `setregid` and `setresgid`.
-    pub(crate) fn sys_set_group_ids(&self, ids: SetIds) -> Result<usize, Errno> {
-        let credentials = &self.credentials;
-        let current = [credentials.gid, credentials.egid, credentials.egid];
-        set_ids(current, ids, credentials.euid == 0)
-    }
-
-    /// Handle syscalls `getresuid` and `getresgid`, given the IDs to report.
-    pub(crate) fn sys_getres_ids(
-        real: u32,
-        effective: u32,
-        pointers: [UserPtrMut<u32>; 3],
-    ) -> Result<usize, Errno> {
-        // The saved ID is the effective one; see `set_ids`.
-        for (pointer, id) in pointers.into_iter().zip([real, effective, effective]) {
-            pointer
-                .write_at_offset::<Platform>(0, id)
-                .ok_or(Errno::EFAULT)?;
-        }
-        Ok(0)
-    }
-}
-
-/// Only requests that leave every ID unchanged succeed.
-///
-/// Guest credentials stay fixed for their lifetime, so the saved ID is always the effective one.
-fn set_ids(current: [u32; 3], request: SetIds, privileged: bool) -> Result<usize, Errno> {
-    const UNCHANGED: u32 = u32::MAX;
-    let [real, effective, saved] = current;
-    let held = |id: u32| id == UNCHANGED || id == real || id == effective || id == saved;
-    let new = match request {
-        SetIds::Id(UNCHANGED) => return Err(Errno::EINVAL),
-        SetIds::Id(id) if privileged => [id; 3],
-        SetIds::Id(id) if id == real || id == saved => [real, id, saved],
-        SetIds::Id(_) => return Err(Errno::EPERM),
-        SetIds::RealEffective(new_real, new_effective) => {
-            if !privileged
-                && (![UNCHANGED, real, effective].contains(&new_real) || !held(new_effective))
-            {
-                return Err(Errno::EPERM);
-            }
-            let real_after = if new_real == UNCHANGED {
-                real
-            } else {
-                new_real
-            };
-            let effective_after = if new_effective == UNCHANGED {
-                effective
-            } else {
-                new_effective
-            };
-            let saved_after =
-                if new_real != UNCHANGED || (new_effective != UNCHANGED && new_effective != real) {
-                    effective_after
-                } else {
-                    saved
-                };
-            [real_after, effective_after, saved_after]
-        }
-        SetIds::RealEffectiveSaved(new_real, new_effective, new_saved) => {
-            let requested = [new_real, new_effective, new_saved];
-            if !privileged && !requested.into_iter().all(held) {
-                return Err(Errno::EPERM);
-            }
-            core::array::from_fn(|i| {
-                if requested[i] == UNCHANGED {
-                    current[i]
-                } else {
-                    requested[i]
-                }
-            })
-        }
-    };
-    if new == current {
-        Ok(0)
-    } else {
-        log_unsupported!("changing IDs {current:?} to {new:?}");
-        Err(Errno::ENOSYS)
-    }
 }
 
 /// Number of CPUs
@@ -4138,11 +4039,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .as_ref()
             .expect("vfork transfer lost its child")
             .resource_limits;
+        let credentials = Arc::clone(&self.credentials.borrow());
         let startup = LinuxProgramStartup {
-            uid: self.credentials.uid,
-            euid: self.credentials.euid,
-            gid: self.credentials.gid,
-            egid: self.credentials.egid,
+            uid: credentials.user.real,
+            euid: credentials.user.effective,
+            gid: credentials.group.real,
+            egid: credentials.group.effective,
+            groups: credentials.groups.clone(),
             blocked_signals: self.signals.blocked(),
             ignored_signals: self.signals.ignored(),
             pending_signals: self.signals.vfork_child_pending_signals(),
@@ -4159,6 +4062,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let payload = startup.encode().map_err(|_| Errno::E2BIG)?;
         let vfork = self.vfork.borrow();
         let child = &vfork.as_ref().expect("vfork transfer lost its child").child;
+        // Until now the child's credential changes stayed in this process's shim.
+        self.global
+            .restrict_child(child.identity().process_id, &credentials.exec())
+            .map_err(|_| Errno::ENOMEM)?;
         // The broker already owns the child's cwd and descriptors. Failure after commit is fatal.
         let committed = self.fd_request(litebox_broker_protocol::fd::FdOperation::Exec(None));
         let started = committed
@@ -4264,10 +4171,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
         self.thread.clear_child_tid.set(None);
         self.rebind_exec_identity();
-        // The new program is dumpable. Linux makes it non-dumpable instead if the caller can't
-        // read its file, or if the caller's real and effective IDs differ, which they don't in
-        // LiteBox.
-        self.thread.process.dumpable.store(true, Ordering::Relaxed);
+        // Like Linux, the new program is dumpable unless the caller's real and effective IDs
+        // differ (Linux also checks that the caller can read the file), or the new credentials
+        // change the filesystem IDs or gain permitted capabilities.
+        let credentials = Arc::clone(&self.credentials.borrow());
+        let dumpable = credentials.user.real == credentials.user.effective
+            && credentials.group.real == credentials.group.effective;
+        self.thread
+            .process
+            .dumpable
+            .store(dumpable, Ordering::Relaxed);
+        if self.change_credentials(credentials.exec()).is_err()
+            || self.global.settle_authority().is_err()
+        {
+            self.sys_exit_group(127);
+            return Ok(0);
+        }
+        self.global.release_unused_subjects();
 
         let reaped_before_exec = self.signals.reaps_children();
         self.signals.reset_for_exec();
@@ -4552,7 +4472,12 @@ mod tests {
                         requests: observer,
                     }
                 });
-            let builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+            let builder = crate::LinuxShimBuilder::new_with_litebox(
+                platform,
+                litebox,
+                process_id,
+                crate::syscalls::test_broker::IDENTITY_DOMAINS,
+            );
             let builder = match mode {
                 ForkLauncherMode::Default => builder,
                 ForkLauncherMode::Native => {
@@ -4571,6 +4496,8 @@ mod tests {
                 !matches!(mode, ForkLauncherMode::Default)
             );
             let task = shim.0.new_test_task();
+            // Only the requests fork makes count, not the task's subject registration.
+            requests.lock().unwrap().clear();
             let mapping = task
                 .sys_mmap(
                     0,
@@ -4735,7 +4662,12 @@ mod tests {
                     call_release: StdMutex::new(call_release_rx),
                 }
             });
-        let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+        let shim_builder = crate::LinuxShimBuilder::new_with_litebox(
+            platform,
+            litebox,
+            process_id,
+            crate::syscalls::test_broker::IDENTITY_DOMAINS,
+        );
         let leader = shim_builder.build().0.new_test_task();
         let task = leader
             .clone_for_test()
@@ -5181,7 +5113,12 @@ mod tests {
         .with_thread_quotas(2, 2);
         let (litebox, process_id) =
             crate::syscalls::test_broker::litebox_with_limits(platform, limits);
-        let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+        let shim_builder = crate::LinuxShimBuilder::new_with_litebox(
+            platform,
+            litebox,
+            process_id,
+            crate::syscalls::test_broker::IDENTITY_DOMAINS,
+        );
         let leader = shim_builder.build().0.new_test_task();
         let task = leader
             .clone_for_test()
@@ -6520,7 +6457,12 @@ mod fork_tests {
         let platform = test_platform();
         TestPlatform::run_test_thread(|| {
             let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
-            let builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+            let builder = crate::LinuxShimBuilder::new_with_litebox(
+                platform,
+                litebox,
+                process_id,
+                crate::syscalls::test_broker::IDENTITY_DOMAINS,
+            );
             let memory = Arc::clone(&builder.memory_manager);
             let parent = builder.build();
             assert!(Arc::ptr_eq(&memory, &parent.0.mm));
@@ -6554,6 +6496,7 @@ mod fork_tests {
                     platform,
                     litebox,
                     process_id,
+                    crate::syscalls::test_broker::IDENTITY_DOMAINS,
                     Arc::clone(&memory),
                 )
             };
@@ -6594,10 +6537,12 @@ mod fork_tests {
                 continue;
             }
             let startup = LinuxForkStartup {
-                uid: 0,
-                euid: 0,
-                gid: 0,
-                egid: 0,
+                uids: [0; 4],
+                gids: [0; 4],
+                groups: Vec::new(),
+                permitted: true,
+                effective_fs: true,
+                effective_other: true,
                 umask: 0o022,
                 resource_limits: task.process().limits.get(),
                 dumpable: true,

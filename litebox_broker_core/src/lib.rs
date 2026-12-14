@@ -20,6 +20,7 @@ extern crate std;
 
 pub mod authority;
 mod channel;
+pub mod descriptor;
 mod error;
 pub mod event;
 mod fd;
@@ -62,6 +63,7 @@ use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use spin::{Mutex, rwlock::RwLock};
 
+use authority::Authority;
 pub use error::BrokerError;
 use fs::FileService;
 use job::Job;
@@ -84,6 +86,20 @@ use vsock_socket::VsockProvider;
 
 /// BrokerCore result type.
 pub type Result<T> = core::result::Result<T, BrokerError>;
+
+/// Trusted configuration that each deployment supplies to its broker. It has
+/// no defaults: the broker names no guest identity scheme, so only the
+/// deployment can say which principals its guests may act as.
+#[derive(Clone, Debug)]
+pub struct DeploymentSetting {
+    /// The authority every root process starts with. A child starts with its
+    /// creator's; only the process itself, or its creator while the child is
+    /// pending, can restrict it.
+    pub root_authority: Authority,
+    /// The configuration of the broker's file service, which the deployment
+    /// also gives the backends of that service.
+    pub file_service: fs::identity::FileServiceSetting,
+}
 
 /// Broker-wide ceilings and per-process quotas for broker-owned authority state.
 ///
@@ -417,6 +433,10 @@ impl Default for BrokerCoreLimits {
 /// already been constructed.
 pub struct BrokerCore {
     pub(crate) policy: PolicyEngine,
+    /// The deployment's [`DeploymentSetting::root_authority`].
+    pub(crate) root_authority: Arc<Authority>,
+    /// The deployment's [`DeploymentSetting::file_service`].
+    pub(crate) file_service: fs::identity::FileServiceSetting,
     pub(crate) limits: BrokerCoreLimits,
     /// The next [`ProcessKey`] to allocate.
     pub(crate) next_process_key: AtomicU64,
@@ -463,15 +483,21 @@ pub struct BrokerCore {
 static BROKER_CORE_CREATED: AtomicBool = AtomicBool::new(false);
 
 impl BrokerCore {
-    /// Creates the broker core with broker-wide limits and service providers.
+    /// Creates the broker core with the deployment's setting, broker-wide
+    /// limits and service providers.
     ///
     /// Without a `vsock_provider`, creating a vsock socket fails as unsupported
     /// before the policy is checked, so it reports `EAFNOSUPPORT` as Linux
     /// without vsock does (a stand-in provider would report `EACCES` first).
     /// Without a `segment_memory_provider`, keyed shared segments cannot be
     /// created.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the deployment's configuration and providers"
+    )]
     pub fn new(
         policy: PolicyEngine,
+        deployment: DeploymentSetting,
         limits: BrokerCoreLimits,
         socket_provider: Arc<dyn SocketProvider>,
         vsock_provider: Option<Arc<dyn VsockProvider>>,
@@ -486,6 +512,8 @@ impl BrokerCore {
 
         Ok(Arc::new(Self {
             policy,
+            root_authority: Arc::new(deployment.root_authority),
+            file_service: deployment.file_service,
             limits,
             next_process_key: AtomicU64::new(1),
             segments,
@@ -546,7 +574,8 @@ impl BrokerCore {
     }
 
     /// Creates a root process, one with no parent, and its initial thread. The
-    /// process is in `pid_namespace` and `job`, opens files through `fs`, and
+    /// process is in `pid_namespace` and `job`, opens files through `fs`, has
+    /// the deployment's [`DeploymentSetting::root_authority`], and
     /// starts with the host names `host_names`, which no other root shares; its
     /// descendants share `job`, `fs` and those host names (until one takes a
     /// copy, see [`BrokerProcess::create_namespaces`], or moves a mount onto

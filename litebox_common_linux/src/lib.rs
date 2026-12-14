@@ -10,7 +10,8 @@ use core::ffi::{c_char, c_uint};
 use core::time::Duration;
 use int_enum::IntEnum;
 use litebox::utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _};
-use litebox_broker_protocol::fs::{FileMode, FileNodeInfo, FileStatus, FileType, FileUser};
+use litebox_broker_protocol::authority::{DomainId, Principal, PrincipalId};
+use litebox_broker_protocol::fs::{FileMode, FileNodeInfo, FileStatus, FileType};
 use litebox_broker_protocol::terminal::{
     ControlCharacters, GUEST_ATTRIBUTES_LEN, InputFlags, LocalFlags, OutputFlags, TerminalSettings,
     WindowSize,
@@ -606,16 +607,90 @@ fn allocated_blocks(file_type: FileType, size: u64) -> u64 {
     }
 }
 
-impl TryFrom<FileStatus> for FileStat {
+/// The domains whose principals a guest sees as numeric user and group ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdentityDomains {
+    user: DomainId,
+    group: DomainId,
+}
+
+impl IdentityDomains {
+    /// The id shown for a principal outside the domains (Linux's `overflowuid` and `overflowgid`).
+    pub const OVERFLOW_ID: u32 = 65534;
+
+    /// The domains of user ids, `user`, and of group ids, `group`, or `None` if the domains are
+    /// equal or either is [`DomainId::UNMAPPED`].
+    #[must_use]
+    pub const fn new(user: DomainId, group: DomainId) -> Option<Self> {
+        if user.0 == group.0 || user.0 == DomainId::UNMAPPED.0 || group.0 == DomainId::UNMAPPED.0 {
+            return None;
+        }
+        Some(Self { user, group })
+    }
+
+    /// The domain of user ids.
+    #[must_use]
+    pub const fn user_domain(self) -> DomainId {
+        self.user
+    }
+
+    /// The domain of group ids.
+    #[must_use]
+    pub const fn group_domain(self) -> DomainId {
+        self.group
+    }
+
+    /// The principal of user id `uid`.
+    #[must_use]
+    pub fn user(self, uid: u32) -> Principal {
+        Principal {
+            domain: self.user,
+            id: PrincipalId(uid),
+        }
+    }
+
+    /// The principal of group id `gid`.
+    #[must_use]
+    pub fn group(self, gid: u32) -> Principal {
+        Principal {
+            domain: self.group,
+            id: PrincipalId(gid),
+        }
+    }
+
+    /// The user id shown for `principal`.
+    #[must_use]
+    pub fn uid(self, principal: Principal) -> u32 {
+        Self::id_in(self.user, principal)
+    }
+
+    /// The group id shown for `principal`.
+    #[must_use]
+    pub fn gid(self, principal: Principal) -> u32 {
+        Self::id_in(self.group, principal)
+    }
+
+    fn id_in(domain: DomainId, principal: Principal) -> u32 {
+        // An id of `u32::MAX`, `(uid_t)-1`, names no one.
+        if principal.domain == domain && principal.id.0 != u32::MAX {
+            principal.id.0
+        } else {
+            Self::OVERFLOW_ID
+        }
+    }
+}
+
+impl TryFrom<(FileStatus, IdentityDomains)> for FileStat {
     type Error = errno::Errno;
 
-    fn try_from(value: FileStatus) -> Result<Self, Self::Error> {
+    fn try_from((value, domains): (FileStatus, IdentityDomains)) -> Result<Self, Self::Error> {
         // TODO: add more fields
         let FileStatus {
             file_type,
             mode,
             size,
-            owner: FileUser { user, group },
+            owner,
+            group,
             node_info: FileNodeInfo { dev, ino, rdev },
             blksize: block_size,
             times,
@@ -632,8 +707,8 @@ impl TryFrom<FileStatus> for FileStat {
             st_ino: ino,
             st_nlink: 1,
             st_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),
-            st_uid: user,
-            st_gid: group,
+            st_uid: domains.uid(owner),
+            st_gid: domains.gid(group),
             st_rdev: rdev.map_or(0, core::num::NonZeroU64::get),
             #[cfg(target_arch = "x86_64")]
             st_size: usize::try_from(size).map_err(|_| errno::Errno::EOVERFLOW)?,
@@ -757,15 +832,16 @@ fn dev_minor(dev: u64) -> u32 {
     ((dev & 0xff) | ((dev >> 12) & !0xff)).trunc()
 }
 
-impl TryFrom<FileStatus> for Statx {
+impl TryFrom<(FileStatus, IdentityDomains)> for Statx {
     type Error = errno::Errno;
 
-    fn try_from(value: FileStatus) -> Result<Self, Self::Error> {
+    fn try_from((value, domains): (FileStatus, IdentityDomains)) -> Result<Self, Self::Error> {
         let FileStatus {
             file_type,
             mode,
             size,
-            owner: FileUser { user, group },
+            owner,
+            group,
             node_info: FileNodeInfo { dev, ino, rdev },
             blksize: block_size,
             times,
@@ -775,8 +851,8 @@ impl TryFrom<FileStatus> for Statx {
             stx_mask: StatxMask::STATX_BASIC_FILLED.bits(),
             stx_blksize: u32::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
             stx_nlink: 1,
-            stx_uid: user,
-            stx_gid: group,
+            stx_uid: domains.uid(owner),
+            stx_gid: domains.gid(group),
             stx_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),
             stx_ino: ino,
             stx_size: size,
@@ -2122,6 +2198,8 @@ pub struct TaskParams {
     pub gid: u32,
     /// The initial effective gid.
     pub egid: u32,
+    /// The initial supplementary group IDs, strictly ascending.
+    pub groups: alloc::vec::Vec<u32>,
     /// The initially blocked signals.
     pub blocked_signals: SigSet,
     /// The signals initially ignored; all other dispositions start as default.
@@ -3181,6 +3259,8 @@ pub enum SetIds {
     RealEffective(u32, u32),
     /// `setresuid`/`setresgid`: the real, effective and saved IDs.
     RealEffectiveSaved(u32, u32, u32),
+    /// `setfsuid`/`setfsgid`: the filesystem ID.
+    Fs(u32),
 }
 
 /// Request to syscall handler
@@ -3811,11 +3891,15 @@ pub enum SyscallRequest {
         size: i32,
         list: UserPtrMut<u32>,
     },
-    /// `setuid`, `setreuid` and `setresuid`.
+    Setgroups {
+        size: i32,
+        list: UserPtr<u32>,
+    },
+    /// `setuid`, `setreuid`, `setresuid` and `setfsuid`.
     SetUserIds {
         ids: SetIds,
     },
-    /// `setgid`, `setregid` and `setresgid`.
+    /// `setgid`, `setregid`, `setresgid` and `setfsgid`.
     SetGroupIds {
         ids: SetIds,
     },
@@ -4331,6 +4415,7 @@ impl SyscallRequest {
             Sysno::geteuid => SyscallRequest::Geteuid,
             Sysno::getegid => SyscallRequest::Getegid,
             Sysno::getgroups => sys_req!(Getgroups { size, list:* }),
+            Sysno::setgroups => sys_req!(Setgroups { size, list:* }),
             Sysno::setuid => SyscallRequest::SetUserIds {
                 ids: SetIds::Id(ctx.sys_req_arg(0)),
             },
@@ -4356,6 +4441,12 @@ impl SyscallRequest {
                     ctx.sys_req_arg(1),
                     ctx.sys_req_arg(2),
                 ),
+            },
+            Sysno::setfsuid => SyscallRequest::SetUserIds {
+                ids: SetIds::Fs(ctx.sys_req_arg(0)),
+            },
+            Sysno::setfsgid => SyscallRequest::SetGroupIds {
+                ids: SetIds::Fs(ctx.sys_req_arg(0)),
             },
             Sysno::getresuid => sys_req!(Getresuid { ruid:*, euid:*, suid:* }),
             Sysno::getresgid => sys_req!(Getresgid { rgid:*, egid:*, sgid:* }),

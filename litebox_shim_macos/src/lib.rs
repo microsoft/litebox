@@ -25,10 +25,11 @@ use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
 use litebox::{
     LiteBox,
+    credential::SubjectCache,
     platform::PageManagementProvider,
     sync::{Mutex, RawSyncPrimitivesProvider},
 };
-use litebox_common_linux::{PtRegs, mm::VmemManager, vmem::VmFlags};
+use litebox_common_linux::{IdentityDomains, PtRegs, mm::VmemManager, vmem::VmFlags};
 use litebox_common_macos::{
     KernReturn, PAGE_SIZE, SIGINT, SIGSEGV, STACK_ALIGNMENT, SyscallRequest, TaskParams,
     errno::Errno,
@@ -88,34 +89,43 @@ pub struct MacosShimBuilder<P: ShimPlatform> {
     litebox: Arc<LiteBox<P>>,
     files: Arc<syscalls::file::FilesState<P>>,
     host_sysctls: Vec<HostSysctl>,
-    random_source: bool,
+    domains: Option<IdentityDomains>,
 }
 
 impl<P: ShimPlatform> MacosShimBuilder<P> {
     /// Build a shim without a broker, so without file I/O or a random source:
     /// only static executables load, without the apple[] entropy keys.
     pub fn new(platform: &'static P) -> Self {
-        Self::with_litebox(platform, LiteBox::new(platform), false)
+        Self::with_litebox(platform, LiteBox::new(platform), None)
     }
 
-    /// Build a shim around an existing broker-backed LiteBox instance.
+    /// Build a shim around an existing broker-backed LiteBox instance whose
+    /// guest user and group ids name principals in `domains`.
     /// `platform` must be the same platform used to construct `litebox`.
     ///
     /// Loading requests the apple[] entropy keys from the broker's random
     /// source and fails with [`MachoLoaderError::Entropy`] if it cannot supply
     /// them.
-    pub fn new_with_litebox(platform: &'static P, litebox: LiteBox<P>) -> Self {
-        Self::with_litebox(platform, litebox, true)
+    pub fn new_with_litebox(
+        platform: &'static P,
+        litebox: LiteBox<P>,
+        domains: IdentityDomains,
+    ) -> Self {
+        Self::with_litebox(platform, litebox, Some(domains))
     }
 
-    fn with_litebox(platform: &'static P, litebox: LiteBox<P>, random_source: bool) -> Self {
+    fn with_litebox(
+        platform: &'static P,
+        litebox: LiteBox<P>,
+        domains: Option<IdentityDomains>,
+    ) -> Self {
         let litebox = Arc::new(litebox);
         Self {
             platform,
             files: Arc::new(syscalls::file::FilesState::new(Arc::clone(&litebox))),
             litebox,
             host_sysctls: Vec::new(),
-            random_source,
+            domains,
         }
     }
 
@@ -164,9 +174,12 @@ impl<P: ShimPlatform> MacosShimBuilder<P> {
                 reported_unsupported: Mutex::new(alloc::collections::BTreeSet::new()),
                 reported_syscalls: Mutex::new(ReportedSyscalls::default()),
                 next_thread_id: core::sync::atomic::AtomicU64::new(1u64 << 32),
+                subjects: self
+                    .domains
+                    .map(|domains| (domains, SubjectCache::default())),
             }),
             files: self.files,
-            random_source: self.random_source,
+            random_source: self.domains.is_some(),
         }
     }
 }
@@ -327,6 +340,9 @@ struct GlobalState<P: ShimPlatform> {
     reported_unsupported: Mutex<P, alloc::collections::BTreeSet<(&'static str, i64)>>,
     reported_syscalls: Mutex<P, ReportedSyscalls>,
     next_thread_id: core::sync::atomic::AtomicU64,
+    /// The domains guest user and group ids name principals in and the subjects registered for
+    /// them; `None` without a broker.
+    subjects: Option<(IdentityDomains, SubjectCache<P>)>,
 }
 
 /// Fixed-size record of the unsupported syscall selectors already logged, so a

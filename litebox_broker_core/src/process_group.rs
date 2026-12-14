@@ -707,9 +707,7 @@ mod tests {
     use alloc::sync::Arc;
     use litebox_broker_protocol::process::AllocateChildRequest;
 
-    use litebox_broker_protocol::fs::{
-        FileAccessMode, FileError, FileMode, FileOpenFlags, FileUser,
-    };
+    use litebox_broker_protocol::fs::{FileAccessMode, FileError, FileMode, FileOpenFlags};
     use litebox_broker_protocol::process::{ChildSelector, CpuTime, ProcessExitStatus};
     use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMembership};
     use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -728,7 +726,9 @@ mod tests {
     use crate::stdio::{StdioProvider as _, StdioStream};
     use crate::terminal::TerminalEndpoint;
     use crate::test_platform::TestPlatform;
-    use crate::test_support::{TestBroker, TestBrokerBuilder, TestStdioProvider};
+    use crate::test_support::{
+        TestBroker, TestBrokerBuilder, TestStdioProvider, deployment_setting, privileged_subject,
+    };
     use crate::{
         BrokerError, BrokerProcess, CallerCredential, ObjectRights, PidNamespace, PolicyEngine,
         Result,
@@ -738,6 +738,7 @@ mod tests {
         TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .build()
         .unwrap()
@@ -953,7 +954,7 @@ mod tests {
             move |allocator| Devices::new(allocator, stdio, Arc::new(TestRandomProvider))
         };
         let other = Arc::new(TestStdioProvider::default().with_terminal(StdioStream::Stdout));
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/dev", devices(Arc::clone(&stdio)))
             .mount("/other", devices(Arc::clone(&other)))
             .build()
@@ -961,6 +962,7 @@ mod tests {
         let broker = TestBrokerBuilder::new(
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
+            deployment_setting(),
         )
         .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
         .build()
@@ -979,17 +981,20 @@ mod tests {
         flags: FileOpenFlags,
     ) -> FileResult<ObjectHandle> {
         let sink: Arc<dyn ReadinessSink> = Arc::new(TestReadinessSink::default());
-        crate::fs::open(
+        let subject = privileged_subject(process);
+        let handle = crate::fs::open(
             process,
             None,
             path,
-            FileUser::ROOT,
+            subject,
             access,
             flags,
             FileMode::empty(),
             &sink,
         )
-        .unwrap()
+        .unwrap();
+        process.close_object_reference(subject).unwrap();
+        handle
     }
 
     fn signals(process: &BrokerProcess) -> ObjectHandle {
@@ -1456,7 +1461,7 @@ mod tests {
 
     #[test]
     fn a_pseudo_terminal_belongs_to_the_pid_namespace_that_first_acquires_it() {
-        let fs = Composer::<TestPlatform>::builder()
+        let fs = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/dev", |allocator| {
                 Devices::new(
                     allocator,
@@ -1466,9 +1471,10 @@ mod tests {
             })
             .build()
             .unwrap();
-        let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-            ObjectRights::all(),
-        ))
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+            deployment_setting(),
+        )
         .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
         .build()
         .unwrap();

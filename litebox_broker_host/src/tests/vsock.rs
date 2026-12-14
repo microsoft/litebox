@@ -8,12 +8,13 @@ use litebox_broker_core::vsock_socket::{
     AcceptedPlatformVsockSocket, PlatformVsockSocket, VsockProvider,
 };
 use litebox_broker_core::{BrokerError, CallerCredential};
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress,
     FdSocketOperation as Op, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
 };
-use litebox_broker_protocol::fs::{FileOpenFlags, FileUser};
+use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 use litebox_broker_protocol::socket::{
@@ -200,7 +201,7 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
     };
     let connect = |address| Op::Connect {
         address: Some(FdSocketAddress::Vsock(address)),
-        user: FileUser::ROOT,
+        subject: ObjectHandle::default(),
         restart: false,
     };
     assert_eq!(

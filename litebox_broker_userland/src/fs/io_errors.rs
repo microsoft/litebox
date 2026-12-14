@@ -5,13 +5,11 @@
 
 // TODO(jayb): Clean this up as part of the error handling cleanups.
 
-#[cfg(unix)]
-use litebox_broker_core::fs::errors::ChownError;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use litebox_broker_core::fs::errors::SetTimesError;
 use litebox_broker_core::fs::errors::{
-    ChmodError, MkdirError, OpenError, PathError, RenameError, RmdirError, SyncError, UnlinkError,
-    WalkError,
+    MkdirError, OpenError, PathError, RenameError, RmdirError, SetSecurityError, SyncError,
+    UnlinkError, WalkError,
 };
 
 pub(super) fn invalid_path() -> std::io::Error {
@@ -160,11 +158,11 @@ pub(super) fn set_times_error(error: std::io::Error) -> SetTimesError {
     }
 }
 
-pub(super) fn chmod_error(error: std::io::Error) -> ChmodError {
+pub(super) fn set_security_error(error: std::io::Error) -> SetSecurityError {
     match error.kind() {
-        std::io::ErrorKind::PermissionDenied => ChmodError::NotTheOwner,
-        std::io::ErrorKind::ReadOnlyFilesystem => ChmodError::ReadOnlyFileSystem,
-        _ => unmapped(&error, ChmodError::Io),
+        std::io::ErrorKind::PermissionDenied => SetSecurityError::NotTheOwner,
+        std::io::ErrorKind::ReadOnlyFilesystem => SetSecurityError::ReadOnlyFileSystem,
+        _ => unmapped(&error, SetSecurityError::Io),
     }
 }
 
@@ -178,14 +176,5 @@ pub(super) fn sync_error(error: std::io::Error) -> SyncError {
         std::io::ErrorKind::InvalidInput => SyncError::NotSyncable,
         std::io::ErrorKind::ReadOnlyFilesystem => SyncError::ReadOnlyFileSystem,
         _ => unmapped(&error, SyncError::Io),
-    }
-}
-
-#[cfg(unix)]
-pub(super) fn chown_error(error: std::io::Error) -> ChownError {
-    match error.kind() {
-        std::io::ErrorKind::PermissionDenied => ChownError::NotTheOwner,
-        std::io::ErrorKind::ReadOnlyFilesystem => ChownError::ReadOnlyFileSystem,
-        _ => unmapped(&error, ChownError::Io),
     }
 }

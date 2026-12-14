@@ -8,12 +8,11 @@ wire_newtype!(VsockPort: u32);
 
 #[cfg(test)]
 mod tests {
-    use crate::RequestId;
     use crate::fd::{
         FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation as Op,
         FdSocketQuery, GuestFd, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
     };
-    use crate::fs::{FileMode, FileOpenFlags, FileUser};
+    use crate::fs::{FileMode, FileOpenFlags};
     use crate::message::{BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult};
     use crate::shared_buffer::{SharedBufferSequence, SharedBufferSlotIndex};
     use crate::socket::{ShutdownMode, SocketError, SocketType};
@@ -21,6 +20,7 @@ mod tests {
     use crate::wire::{
         WireError, decode_request, decode_response, encode_request, encode_response,
     };
+    use crate::{ObjectHandle, RequestId};
 
     const HOST: VsockAddress = VsockAddress {
         cid: VsockCid::HOST,
@@ -62,7 +62,7 @@ mod tests {
                     socket,
                     Op::Bind {
                         address,
-                        user: FileUser::ROOT,
+                        subject: ObjectHandle(5),
                         mode: FileMode::empty(),
                     },
                 ),
@@ -74,7 +74,7 @@ mod tests {
                     socket,
                     Op::Connect {
                         address: Some(address),
-                        user: FileUser::ROOT,
+                        subject: ObjectHandle(5),
                         restart: false,
                     },
                 ),
@@ -85,7 +85,7 @@ mod tests {
                     retry,
                     Op::Connect {
                         address: None,
-                        user: FileUser::ROOT,
+                        subject: ObjectHandle(5),
                         restart: false,
                     },
                 ),

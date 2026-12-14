@@ -220,16 +220,29 @@ impl From<litebox::fs::errors::OpenError> for Errno {
     }
 }
 
-impl From<litebox::fs::errors::ChmodError> for Errno {
-    fn from(value: litebox::fs::errors::ChmodError) -> Self {
+impl From<litebox::fs::errors::SetSecurityError> for Errno {
+    fn from(value: litebox::fs::errors::SetSecurityError) -> Self {
         match value {
-            litebox::fs::errors::ChmodError::NotTheOwner => Errno::EPERM,
-            litebox::fs::errors::ChmodError::NotSupported => Errno::EOPNOTSUPP,
-            litebox::fs::errors::ChmodError::PathOnly
-            | litebox::fs::errors::ChmodError::ClosedFd => Errno::EBADF,
-            litebox::fs::errors::ChmodError::ReadOnlyFileSystem => Errno::EROFS,
-            litebox::fs::errors::ChmodError::Io => Errno::EIO,
-            litebox::fs::errors::ChmodError::PathError(path_error) => path_error.into(),
+            litebox::fs::errors::SetSecurityError::NotTheOwner => Errno::EPERM,
+            litebox::fs::errors::SetSecurityError::NotSupported => Errno::EOPNOTSUPP,
+            litebox::fs::errors::SetSecurityError::PathOnly
+            | litebox::fs::errors::SetSecurityError::ClosedFd => Errno::EBADF,
+            litebox::fs::errors::SetSecurityError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::SetSecurityError::Io => Errno::EIO,
+            litebox::fs::errors::SetSecurityError::PathError(path_error) => path_error.into(),
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::fs::errors::CheckAccessError> for Errno {
+    fn from(value: litebox::fs::errors::CheckAccessError) -> Self {
+        match value {
+            litebox::fs::errors::CheckAccessError::AccessNotAllowed => Errno::EACCES,
+            litebox::fs::errors::CheckAccessError::ReadOnlyFileSystem => Errno::EROFS,
+            litebox::fs::errors::CheckAccessError::NotSupported => Errno::EINVAL,
+            litebox::fs::errors::CheckAccessError::Io => Errno::EIO,
+            litebox::fs::errors::CheckAccessError::PathError(path_error) => path_error.into(),
             _ => unimplemented!(),
         }
     }
@@ -252,23 +265,11 @@ impl From<litebox::fs::errors::SyncError> for Errno {
     }
 }
 
-impl From<litebox::fs::errors::ChownError> for Errno {
-    fn from(value: litebox::fs::errors::ChownError) -> Self {
-        match value {
-            litebox::fs::errors::ChownError::NotTheOwner => Errno::EPERM,
-            litebox::fs::errors::ChownError::NotSupported => Errno::EOPNOTSUPP,
-            litebox::fs::errors::ChownError::ReadOnlyFileSystem => Errno::EROFS,
-            litebox::fs::errors::ChownError::Io => Errno::EIO,
-            litebox::fs::errors::ChownError::PathError(path_error) => path_error.into(),
-            _ => unimplemented!(),
-        }
-    }
-}
-
 impl From<litebox::fs::errors::UnlinkError> for Errno {
     fn from(value: litebox::fs::errors::UnlinkError) -> Self {
         match value {
             litebox::fs::errors::UnlinkError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::UnlinkError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::UnlinkError::IsADirectory => Errno::EISDIR,
             litebox::fs::errors::UnlinkError::ReadOnlyFileSystem => Errno::EROFS,
             litebox::fs::errors::UnlinkError::Io => Errno::EIO,
@@ -282,6 +283,7 @@ impl From<litebox::fs::errors::RenameError> for Errno {
     fn from(value: litebox::fs::errors::RenameError) -> Self {
         match value {
             litebox::fs::errors::RenameError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::RenameError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::RenameError::Busy => Errno::EBUSY,
             litebox::fs::errors::RenameError::CrossDevice => Errno::EXDEV,
             litebox::fs::errors::RenameError::InvalidArgument => Errno::EINVAL,
@@ -300,6 +302,7 @@ impl From<litebox::fs::errors::RmdirError> for Errno {
     fn from(value: litebox::fs::errors::RmdirError) -> Self {
         match value {
             litebox::fs::errors::RmdirError::NoWritePerms => Errno::EACCES,
+            litebox::fs::errors::RmdirError::NotTheOwner => Errno::EPERM,
             litebox::fs::errors::RmdirError::Busy => Errno::EBUSY,
             litebox::fs::errors::RmdirError::NotEmpty => Errno::ENOTEMPTY,
             litebox::fs::errors::RmdirError::NotADirectory => Errno::ENOTDIR,

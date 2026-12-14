@@ -991,7 +991,9 @@ impl BrokerProcess {
                 .status(self)?
                 .map_or_else(FdResponse::FileFailed, FdResponse::Stat))
         } else {
-            Ok(FdResponse::Stat(object.non_file_status()?))
+            Ok(FdResponse::Stat(
+                object.non_file_status(&self.core.file_service)?,
+            ))
         }
     }
 

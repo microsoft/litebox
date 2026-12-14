@@ -17,20 +17,22 @@ use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider, RwLock};
 
 use super::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, DirPathResult, FileHandle,
-    HandleRef, LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, DirHandle, DirPathResult, Enforcer, FileHandle, HandleRef,
+    LinkTarget, PermissionCheck, Resolution, ResolvedDir, ResolvedFile, ResolvedTarget,
+    SeekBehavior,
 };
 use super::errors::open_to_walk_error;
 use super::errors::{
-    ChmodError, ChownError, FileStatusError, MapSharedError, MkdirError, OpenError, PathError,
-    ReadDirError, ReadError, RenameError, ResolutionError, RmdirError, SymlinkError, SyncError,
+    FileStatusError, MapSharedError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
+    RenameError, ResolutionError, RmdirError, SetSecurityError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
+use super::identity::FileServiceSetting;
 use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::procfs::ProcFs;
 use super::shared_storage::{SharedFile, SharedFileLimit, SharedFileMemoryProvider};
-use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
+use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags};
+use crate::descriptor::{CheckedOwnership, SecurityChange, SecurityDescriptor};
 use crate::readiness::ReadinessSource;
 use thiserror::Error;
 
@@ -342,6 +344,38 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             .is_some_and(|(mine, theirs)| core::ptr::eq(mine, theirs))
     }
 
+    /// Whether directories `a` and `b`, of one view, are in different mounts, between which
+    /// renames fail with `CrossDevice`. Synthesized directories count as one mount.
+    pub(super) fn crosses_mounts(a: &DirHandle, b: &DirHandle) -> bool {
+        Self::dir_mount(a) != Self::dir_mount(b)
+    }
+
+    /// Whether `entry`, found in `dir` of one view, is in another mount: a mount's root (or a
+    /// synthesized directory) that stands for the entry `dir` holds there. Removing, replacing
+    /// or moving such an entry fails here, as it relates to a mount.
+    pub(super) fn enters_mount(dir: &DirHandle, entry: &ResolvedTarget<'_>) -> bool {
+        Self::dir_mount(dir) != Self::target_mount(entry)
+    }
+
+    fn dir_mount(dir: &DirHandle) -> Option<usize> {
+        match &dir.get_typed::<Self>().inner {
+            ComposerDirHandleInner::Mounted { mount_index, .. } => Some(*mount_index),
+            ComposerDirHandleInner::Virtual { .. } => None,
+        }
+    }
+
+    /// The mount, of one view, that `target` is in, or `None` for a synthesized directory. Binds
+    /// of one directory share its nodes, so it takes the node and the mount to identify an entry.
+    pub(super) fn target_mount(target: &ResolvedTarget<'_>) -> Option<usize> {
+        match target {
+            ResolvedTarget::Dir(dir) => match &dir.get_typed::<Self>().inner {
+                ComposerWalkingDirHandleInner::Mounted { mount_index, .. } => Some(*mount_index),
+                ComposerWalkingDirHandleInner::Virtual { .. } => None,
+            },
+            ResolvedTarget::File(file) => Some(file.get_typed::<Self>().mount_index),
+        }
+    }
+
     /// Append a mounted backend without invalidating existing handles.
     ///
     /// Missing ancestor directories are synthesized; callers that require an existing target
@@ -538,14 +572,14 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         }
     }
 
-    /// Start building an empty composer.
+    /// Start building an empty composer whose backends are configured by `setting`.
     #[must_use]
-    pub fn builder() -> ComposerBuilder<Platform> {
+    pub fn builder(setting: FileServiceSetting) -> ComposerBuilder<Platform> {
         ComposerBuilder {
             mounts: vec![],
             // XXX(jayb): Each builder numbers devices from 1, so nesting composers (unsupported
             // for now) would collide device IDs unless the outer `InodeAllocators` is threaded in.
-            allocators: InodeAllocators::new(),
+            allocators: InodeAllocators::new(setting),
             devices: None,
             shared_memory: None,
             _sync: PhantomData,
@@ -893,11 +927,10 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         let permissions = match &dir.inner {
             ComposerWalkingDirHandleInner::Virtual { path } => {
                 let status = self.virtual_dir_status(path);
-                PermissionCheck::ByResolver(PermissionInfo {
-                    mode: status.mode,
-                    owner: status.owner,
-                    on_read_only_fs: true,
-                })
+                PermissionCheck {
+                    enforcer: Enforcer::Resolver((&status).into()),
+                    read_only: true,
+                }
             }
             ComposerWalkingDirHandleInner::Mounted { target, .. } => match target {
                 ResolvedTarget::Dir(handle) => handle.permissions.clone(),
@@ -908,6 +941,7 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
     }
 
     fn virtual_dir_status(&self, path: &[String]) -> FileStatus {
+        let system = self.resources.virtual_dir_allocator.setting().system;
         let node_info = self
             .state
             .read()
@@ -921,7 +955,8 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
             // rwxr-xr-x for virtual dirs
             mode: Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH,
             size: super::DEFAULT_DIRECTORY_SIZE,
-            owner: UserInfo::ROOT,
+            owner: system.owner,
+            group: system.group,
             node_info,
             times: None,
             blksize: super::DEFAULT_DIRECTORY_SIZE,
@@ -1056,7 +1091,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         let mut current = from;
         let mut index = 0;
@@ -1073,8 +1108,8 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
             let permissions = current.permissions.clone();
             match current.into_typed::<Self>().inner {
                 ComposerWalkingDirHandleInner::Virtual { path } => {
-                    if let PermissionCheck::ByResolver(permissions) = permissions {
-                        authorize_dir_lookup(&permissions).map_err(fail)?;
+                    if let Enforcer::Resolver(descriptor) = &permissions.enforcer {
+                        authorize_dir_lookup(descriptor).map_err(fail)?;
                     }
                     let child_path = append_components(path.clone(), &[component]);
                     let inner = if let Some((mount_index, handle)) =
@@ -1113,13 +1148,13 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                     if relation == MountRelation::Exact {
                         // XXX: an overlay can hide a nested server's search denial at a mount
                         // crossing; precise enforcement needs a backend/9P API change.
-                        match &handle.permissions {
-                            PermissionCheck::ByResolver(permissions) => {
-                                authorize_dir_lookup(permissions).map_err(fail)?;
+                        match &handle.permissions.enforcer {
+                            Enforcer::Resolver(descriptor) => {
+                                authorize_dir_lookup(descriptor).map_err(fail)?;
                                 drop(handle);
                             }
                             // A server-authorized parent must still be searched before crossing a mount.
-                            PermissionCheck::ByBackend => {
+                            Enforcer::Backend => {
                                 let _ = backend
                                     .resolve(caller, handle, &[component], authorize_dir_lookup)
                                     .map_err(shift)?;
@@ -1626,7 +1661,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
@@ -1641,7 +1676,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 };
                 self.checked_child_path(path, name, OpenError::ReadOnlyFileSystem)?;
                 self.backend(mount_index)
-                    .create_file_at(handle, name, metadata)
+                    .create_file_at(handle, name, descriptor)
                     .map(|handle| {
                         FileHandle::from_typed::<Self>(ComposerFileHandle {
                             mount_index,
@@ -1657,7 +1692,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         dir: ResolvedDir<'_>,
         name: &str,
         target: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
@@ -1672,7 +1707,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 };
                 self.checked_child_path(path, name, SymlinkError::ReadOnlyFileSystem)?;
                 self.backend(mount_index)
-                    .symlink_at(handle, name, target, metadata)
+                    .symlink_at(handle, name, target, descriptor)
             }
         }
     }
@@ -1681,7 +1716,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
@@ -1696,7 +1731,7 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
                 };
                 let path = self.checked_child_path(path, name, MkdirError::ReadOnlyFileSystem)?;
                 self.backend(mount_index)
-                    .mkdir_at(handle, name, metadata)
+                    .mkdir_at(handle, name, descriptor)
                     .map(|handle| {
                         DirHandle::from_typed::<Self>(
                             ComposerDirHandleInner::Mounted {
@@ -1809,50 +1844,30 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         )
     }
 
-    fn try_chmod_handle(
+    fn try_set_security_handle(
         &self,
         h: HandleRef<'_>,
-        mode: Mode,
-        checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        self.with_metadata_handle(h, ChmodError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chmod_handle(handle, mode, checked_user)
-        })
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
+        self.with_metadata_handle(
+            h,
+            SetSecurityError::ReadOnlyFileSystem,
+            |backend, handle| backend.try_set_security_handle(handle, change, checked),
+        )
     }
 
-    fn chmod(
+    fn set_security(
         &self,
         h: ResolvedTarget<'_>,
-        mode: Mode,
-        checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        self.with_metadata_target(h, ChmodError::ReadOnlyFileSystem, |backend, target| {
-            backend.chmod(target, mode, checked_user)
-        })
-    }
-
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
-        self.with_metadata_handle(h, ChownError::ReadOnlyFileSystem, |backend, handle| {
-            backend.try_chown_handle(handle, user, group, checked_owner)
-        })
-    }
-
-    fn chown(
-        &self,
-        h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        self.with_metadata_target(h, ChownError::ReadOnlyFileSystem, |backend, target| {
-            backend.chown(target, user, group, checked_owner)
-        })
+        change: &SecurityChange,
+        checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        self.with_metadata_target(
+            h,
+            SetSecurityError::ReadOnlyFileSystem,
+            |backend, target| backend.set_security(target, change, checked),
+        )
     }
 }
 
@@ -1866,10 +1881,10 @@ mod tests {
     fn runtime_mount_shadows_files_without_invalidating_handles() {
         let file = |data: &'static [u8]| InitialNode::File {
             mode: Mode::RWXU,
-            owner: UserInfo::ROOT,
+            owner: crate::test_support::ownership(0, 0),
             data: data.into(),
         };
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", |allocator| {
                 InMem::<TestPlatform>::new_initialized(
                     [
@@ -1877,7 +1892,7 @@ mod tests {
                             "/mnt",
                             InitialNode::Directory {
                                 mode: Mode::RWXU,
-                                owner: UserInfo::ROOT,
+                                owner: crate::test_support::ownership(0, 0),
                             },
                         ),
                         ("/mnt/file", file(b"old")),
@@ -1971,7 +1986,7 @@ mod tests {
 
     #[test]
     fn runtime_mount_rejects_duplicates_and_exhaustion_before_construction() {
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
@@ -2012,7 +2027,7 @@ mod tests {
 
     #[test]
     fn copied_views_share_slots_until_the_last_view_releases_the_mount() {
-        let parent = Composer::<TestPlatform>::builder()
+        let parent = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
@@ -2035,13 +2050,13 @@ mod tests {
 
     #[test]
     fn builder_and_runtime_mount_paths_share_validation() {
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
         for path in ["", "relative", "//a", "/a/", "/a/./b", "/a/../b", "/a\0b"] {
             assert_eq!(
-                Composer::<TestPlatform>::builder()
+                Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                     .mount(path, InMem::<TestPlatform>::new)
                     .build()
                     .err(),
@@ -2056,14 +2071,14 @@ mod tests {
 
     #[test]
     fn runtime_mount_retains_virtual_metadata_when_host_ancestor_disappears() {
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", |allocator| {
                 InMem::<TestPlatform>::new_initialized(
                     [(
                         "/host",
                         InitialNode::Directory {
                             mode: Mode::RWXU,
-                            owner: UserInfo::ROOT,
+                            owner: crate::test_support::ownership(0, 0),
                         },
                     )],
                     allocator,
@@ -2137,7 +2152,7 @@ mod tests {
 
     #[test]
     fn runtime_mounts_publish_while_borrowed_backends_are_in_use() {
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
@@ -2183,7 +2198,7 @@ mod tests {
     fn concurrent_mounts_of_the_same_path_construct_one_backend() {
         use core::sync::atomic::{AtomicUsize, Ordering};
 
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
@@ -2219,10 +2234,10 @@ mod tests {
     fn child_mount_before_parent_does_not_truncate_shadowed_file() {
         let file = || InitialNode::File {
             mode: Mode::RWXU,
-            owner: UserInfo::ROOT,
+            owner: crate::test_support::ownership(0, 0),
             data: b"preserve".as_slice().into(),
         };
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", |allocator| {
                 InMem::<TestPlatform>::new_initialized(
                     [
@@ -2230,7 +2245,7 @@ mod tests {
                             "/a",
                             InitialNode::Directory {
                                 mode: Mode::RWXU,
-                                owner: UserInfo::ROOT,
+                                owner: crate::test_support::ownership(0, 0),
                             },
                         ),
                         ("/a/file", file()),
@@ -2290,11 +2305,11 @@ mod tests {
                 path,
                 InitialNode::Directory {
                     mode: Mode::RWXU,
-                    owner: UserInfo::ROOT,
+                    owner: crate::test_support::ownership(0, 0),
                 },
             )
         };
-        let composer = Composer::<TestPlatform>::builder()
+        let composer = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", |allocator| {
                 InMem::<TestPlatform>::new_initialized([dir("/secret")], allocator)
             })
@@ -2391,7 +2406,7 @@ mod tests {
 
     #[test]
     fn related_views_share_handles_only_to_common_objects() {
-        let parent = Composer::<TestPlatform>::builder()
+        let parent = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/data", InMem::<TestPlatform>::new)
             .build()
             .unwrap();
@@ -2399,7 +2414,7 @@ mod tests {
         // Both private mounts take index 1, and each view gets its own virtual `/p`.
         parent.mount("/p/q", InMem::<TestPlatform>::new).unwrap();
         child.mount("/p/r", InMem::<TestPlatform>::new).unwrap();
-        let unrelated = Composer::<TestPlatform>::builder()
+        let unrelated = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/data", InMem::<TestPlatform>::new)
             .build()
             .unwrap();

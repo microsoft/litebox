@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder};
+use litebox_broker_core::test_support::{TestBroker, TestBrokerBuilder, deployment_setting};
 use litebox_broker_core::{
     BrokerCoreLimits, BrokerError, BrokerProcess, CallerCredential, ObjectRights, PolicyEngine,
 };
@@ -53,9 +53,10 @@ fn activating_unnegotiated_setup_fails_process_start() {
 
 #[test]
 fn dropping_active_channel_releases_remaining_thread_quota() {
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .with_limits(BrokerCoreLimits::DEFAULT.with_thread_quotas(2, 2))
     .build()
     .unwrap();

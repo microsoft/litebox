@@ -8,7 +8,9 @@
 //! process.
 
 use crate::{ShimPlatform, Task};
-use litebox_broker_protocol::fs::{FileMode, FileType};
+use litebox::fs::errors::CheckAccessError;
+use litebox_broker_protocol::authority::Privileges;
+use litebox_broker_protocol::fs::{AccessMasks, Rights};
 use litebox_common_macos::{
     SIGABRT, SIGKILL,
     errno::Errno,
@@ -190,28 +192,21 @@ impl<P: ShimPlatform> Task<P> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        let context = Self::fs_context(self.params.uid, self.params.gid);
-        let status = self
-            .global
-            .litebox
-            .path_file_status(&context, None, &super::file::rooted_at_cwd(path), true)
-            .map_err(super::file::file_status_error)?;
-        let mode = if !mode.intersects(AccessFlags::EXTENDED_MASK) {
-            mode
-        } else if mode.intersects(AccessFlags::EXTENDED_MASK.difference(
+        let subject = self.subject(self.params.uid, self.params.gid)?;
+        let unsupported = mode.intersects(AccessFlags::EXTENDED_MASK.difference(
             // The extended rights `vnode_authorize` reduces to a POSIX read,
             // write or execute check.
             AccessFlags::_READ_OK
                 | AccessFlags::_WRITE_OK
                 | AccessFlags::_EXECUTE_OK
                 | AccessFlags::_APPEND_OK,
-        )) {
-            self.log_unsupported_once(
-                "access with extended _*_OK rights",
-                0,
-                format_args!("{:#x}", mode.bits()),
-            );
-            return Err(Errno::ENOTSUP);
+        ));
+        let requested = mode;
+        let mode = if !mode.intersects(AccessFlags::EXTENDED_MASK) {
+            mode
+        } else if unsupported {
+            // Checked for existence first, so a missing path still fails with ENOENT.
+            AccessFlags::empty()
         } else {
             // access1 passes `mode >> 8` to vnode_authorize, whose POSIX
             // fallback (vnode_authorize_simple) checks READ_DATA as VREAD,
@@ -229,46 +224,47 @@ impl<P: ShimPlatform> Task<P> {
             .filter(|&(rights, _)| mode.intersects(rights))
             .fold(AccessFlags::empty(), |bits, (_, bit)| bits | bit)
         };
-        if !mode.intersects(AccessFlags::R_OK | AccessFlags::W_OK | AccessFlags::X_OK) {
-            return Ok(());
-        }
-        if self.params.uid == 0 {
-            // vnode_authorize_callback: root is granted everything, except
-            // that executing a regular file needs some execute bit.
-            if mode.contains(AccessFlags::X_OK)
-                && status.file_type == FileType::RegularFile
-                && !status
-                    .mode
-                    .intersects(FileMode::XUSR | FileMode::XGRP | FileMode::XOTH)
-            {
-                return Err(Errno::EPERM);
+        let mut masks = AccessMasks::default();
+        for (flag, file, directory) in [
+            (AccessFlags::R_OK, Rights::READ, Rights::LIST),
+            (AccessFlags::W_OK, Rights::WRITE, Rights::ADD_ENTRY),
+            (AccessFlags::X_OK, Rights::EXECUTE, Rights::TRAVERSE),
+        ] {
+            if mode.contains(flag) {
+                masks.file |= file;
+                masks.directory |= directory;
+                masks.other |= file;
             }
-            return Ok(());
         }
-        let (read, write, execute) = if status.owner.user == self.params.uid {
-            (
-                status.mode.contains(FileMode::RUSR),
-                status.mode.contains(FileMode::WUSR),
-                status.mode.contains(FileMode::XUSR),
+        if subject.privileges().contains(Privileges::EXECUTE_ANY) {
+            // vnode_authorize_callback lets root execute anything but a regular
+            // file without an execute bit.
+            masks.other.remove(Rights::EXECUTE);
+        }
+        self.global
+            .litebox
+            .check_file_access(
+                &litebox::fs::Context::new(subject),
+                None,
+                &super::file::rooted_at_cwd(path),
+                true,
+                masks,
             )
-        } else if status.owner.group == self.params.gid {
-            (
-                status.mode.contains(FileMode::RGRP),
-                status.mode.contains(FileMode::WGRP),
-                status.mode.contains(FileMode::XGRP),
-            )
-        } else {
-            (
-                status.mode.contains(FileMode::ROTH),
-                status.mode.contains(FileMode::WOTH),
-                status.mode.contains(FileMode::XOTH),
-            )
-        };
-        if (mode.contains(AccessFlags::R_OK) && !read)
-            || (mode.contains(AccessFlags::W_OK) && !write)
-            || (mode.contains(AccessFlags::X_OK) && !execute)
-        {
-            return Err(Errno::EACCES);
+            .map_err(|error| match error {
+                // vnode_authorize_callback denies root with EPERM.
+                CheckAccessError::AccessNotAllowed if self.params.uid == 0 => Errno::EPERM,
+                CheckAccessError::AccessNotAllowed => Errno::EACCES,
+                CheckAccessError::ReadOnlyFileSystem => Errno::EROFS,
+                CheckAccessError::PathError(error) => super::file::path_error(error),
+                _ => Errno::EIO,
+            })?;
+        if unsupported {
+            self.log_unsupported_once(
+                "access with extended _*_OK rights",
+                0,
+                format_args!("{:#x}", requested.bits()),
+            );
+            return Err(Errno::ENOTSUP);
         }
         Ok(())
     }

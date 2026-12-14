@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use litebox_broker_core::fs::FileService;
 use litebox_broker_core::fs::composer::Composer;
+use litebox_broker_core::fs::identity::{FileServiceSetting, NumericIdentityMap, Ownership};
 use litebox_broker_core::fs::in_mem::{InMem, InitialNode};
 use litebox_broker_core::fs::inode_allocator::InodeAllocators;
 use litebox_broker_core::fs::overlay::Overlay;
@@ -30,14 +31,16 @@ use litebox_broker_core::socket::SocketAddressing;
 use litebox_broker_core::terminal::TerminalEndpoint;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use litebox_broker_core::{
-    BrokerCore, BrokerCoreLimits, BrokerError, BrokerProcess, PolicyEngine, VsockPolicy, job::Job,
-    pid_namespace::PidNamespace,
+    BrokerCore, BrokerCoreLimits, BrokerError, BrokerProcess, DeploymentSetting, PolicyEngine,
+    VsockPolicy, authority::Authority, job::Job, pid_namespace::PidNamespace,
 };
 use litebox_broker_core::{
     CallerCredential, DestinationPortRange, DestinationRule, Ipv4Cidr, SocketPolicy,
     SocketPolicyError,
 };
-use litebox_broker_protocol::fs::{FileMode as Mode, FileUser as UserInfo};
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+use litebox_broker_protocol::authority::{DomainId, Privileges};
+use litebox_broker_protocol::fs::FileMode as Mode;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 use litebox_broker_protocol::process::PidNamespaceOptions;
 use litebox_broker_protocol::socket::Port;
@@ -263,8 +266,7 @@ struct CliArgs {
     /// The POSIX user ID a POSIX guest's root process runs as, both real and effective, which
     /// the broker passes to its runner as `--guest-uid`; without it, the runner chooses. User 0 is
     /// guest root, with the privileges LiteBox grants root, such as creating PID namespaces, and
-    /// none on the host (see `--runner-user`). Provisional until the guest credential model is
-    /// designed.
+    /// none on the host (see `--runner-user`).
     #[arg(
         long,
         value_name = "UID",
@@ -273,8 +275,7 @@ struct CliArgs {
     )]
     guest_uid: Option<u32>,
     /// The POSIX group ID a POSIX guest's root process runs as, both real and effective, which
-    /// the broker passes to its runner as `--guest-gid`. Provisional until the guest credential
-    /// model is designed.
+    /// the broker passes to its runner as `--guest-gid`.
     #[arg(
         long,
         value_name = "GID",
@@ -354,19 +355,51 @@ fn configured_vsock_policy(vsock_uds: bool) -> VsockPolicy {
     }
 }
 
+/// The domain of the owners this deployment's guests may act as.
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+const OWNER_DOMAIN: DomainId = DomainId(1);
+/// The domain of the groups and memberships this deployment's guests may act as.
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+const GROUP_DOMAIN: DomainId = DomainId(2);
+/// Numeric owners in [`OWNER_DOMAIN`] and groups in [`GROUP_DOMAIN`].
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+const IDENTITIES: NumericIdentityMap =
+    NumericIdentityMap::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ");
+/// This deployment's file service: numeric ids through [`IDENTITIES`], system objects owned by
+/// user and group 0, and empty archives' roots by user and group 1000.
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+const FILE_SERVICE: FileServiceSetting = FileServiceSetting {
+    identities: IDENTITIES,
+    system: Ownership {
+        owner: IDENTITIES.owner(0),
+        group: IDENTITIES.group(0),
+    },
+    empty_archive: Ownership {
+        owner: IDENTITIES.owner(1000),
+        group: IDENTITIES.group(1000),
+    },
+};
+
 /// Builds the broker core with the published ports of `args` and, if it names one, the hybrid
 /// vsock bridge at `--vsock-uds` as its vsock provider until the returned owner drops. The bridge
 /// starts first, so one that fails leaves the process's only core unbuilt.
+///
+/// Root processes may act as any owner in [`OWNER_DOMAIN`], with any group and memberships in
+/// [`GROUP_DOMAIN`], and with every privilege.
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 fn build_broker(
     policy: PolicyEngine,
     limits: BrokerCoreLimits,
     args: &CliArgs,
 ) -> Result<(Arc<BrokerCore>, Option<HybridVsock>), Box<dyn Error>> {
+    let deployment = DeploymentSetting {
+        root_authority: Authority::over_domains(OWNER_DOMAIN, GROUP_DOMAIN, Privileges::all())?,
+        file_service: FILE_SERVICE,
+    };
     let vsock = (args.vsock_uds.as_deref())
         .map(|path| start_vsock_bridge(path, VsockCid(args.vsock_guest_cid)))
         .transpose()?;
-    let mut builder = BrokerCoreBuilder::new(policy)
+    let mut builder = BrokerCoreBuilder::new(policy, deployment)
         .with_limits(limits)
         .with_publishing(Publishing {
             rules: args.publish.clone(),
@@ -427,9 +460,9 @@ fn create_file_service<Platform>(
 where
     Platform: RawSyncPrimitivesProvider,
 {
-    let writable_directory = |owner| InitialNode::Directory {
+    let writable_directory = || InitialNode::Directory {
         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-        owner,
+        owner: FILE_SERVICE.system,
     };
 
     let tar_data = match initial_files {
@@ -470,7 +503,7 @@ where
         )
     };
     let mut containers = Vec::new();
-    let mut builder = Composer::<Platform>::builder().runtime_devices(devices.clone());
+    let mut builder = Composer::<Platform>::builder(FILE_SERVICE).runtime_devices(devices.clone());
     if let Some((provider, limit)) = &shared_memory {
         builder = builder.runtime_shared_memory(Arc::clone(provider), Arc::clone(limit));
     }
@@ -478,8 +511,8 @@ where
         .mount_nestable("/", |allocators| {
             let upper = in_mem(
                 vec![
-                    ("/tmp".to_owned(), writable_directory(UserInfo::ROOT)),
-                    ("/registry".to_owned(), writable_directory(UserInfo::ROOT)),
+                    ("/tmp".to_owned(), writable_directory()),
+                    ("/registry".to_owned(), writable_directory()),
                 ],
                 allocators,
             );
@@ -541,15 +574,8 @@ fn runner_command_arguments(
     control_channel: &OsStr,
     proxy_url: Option<&str>,
 ) -> Vec<OsString> {
-    let mut runner_arguments = vec![
-        OsString::from("--unstable"),
-        OsString::from("--broker-control-channel"),
-        control_channel.to_os_string(),
-    ];
-    if let Some(proxy_url) = proxy_url {
-        runner_arguments.push(OsString::from("--broker-proxy-url"));
-        runner_arguments.push(OsString::from(proxy_url));
-    }
+    let mut runner_arguments =
+        litebox_broker_userland::runner::broker_arguments(control_channel, proxy_url, IDENTITIES);
     runner_arguments.extend(root_runner_arguments(args));
     runner_arguments
 }
@@ -585,6 +611,7 @@ fn run_runner_instance(
     let mut config = litebox_broker_userland::runner::RunnerConfig::new(
         runner_path.clone(),
         root_runner_arguments(args),
+        IDENTITIES,
     );
     if let Some(proxy_url) = proxy_url {
         config = config.with_proxy_url(proxy_url.to_owned());
@@ -812,13 +839,14 @@ mod cli_tests {
             Arc::new(UserlandStdioProvider::default()),
         )
         .unwrap();
+        let root = litebox_broker_core::test_support::subject(0, 0, Privileges::all());
 
         assert!(matches!(
-            fs.mkdir(None, "/rw/new", UserInfo::ROOT.into(), Mode::RWXU),
+            fs.mkdir(None, "/rw/new", (&root).into(), Mode::RWXU),
             Ok(Ok(()))
         ));
         assert!(matches!(
-            fs.mkdir(None, "/ro/new", UserInfo::ROOT.into(), Mode::RWXU),
+            fs.mkdir(None, "/ro/new", (&root).into(), Mode::RWXU),
             Ok(Err(FileError::ReadOnlyFs))
         ));
         assert!(writable.path().join("new").is_dir());

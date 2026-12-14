@@ -117,25 +117,28 @@ fn check_offset(offset: u64) -> std::io::Result<()> {
         .map_err(|_| std::io::ErrorKind::InvalidInput.into())
 }
 
-#[cfg(unix)]
-use io_errors::chown_error;
 use io_errors::{
-    chmod_error, invalid_path, mkdir_error, open_error, rename_error, rmdir_error,
+    invalid_path, mkdir_error, open_error, rename_error, rmdir_error, set_security_error,
     stale_handle_error, unlink_error, unsupported_object, walk_error,
 };
 
+use litebox_broker_core::descriptor::{
+    Access, CheckedOwnership, SecurityChange, SecurityDescriptor,
+};
 use litebox_broker_core::fs::backend::{
-    Backend, BackendHandles, Caller, CreationMetadata, DirHandle, FileHandle, HandleRef,
-    LinkTarget, PermissionCheck, PermissionInfo, Resolution, ResolvedDir, ResolvedFile,
-    ResolvedTarget, SeekBehavior,
+    Backend, BackendHandles, Caller, DirHandle, FileHandle, HandleRef, LinkTarget, PermissionCheck,
+    Resolution, ResolvedDir, ResolvedFile, ResolvedTarget, SeekBehavior,
 };
 use litebox_broker_core::fs::errors::{
-    ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
-    ReadError, RenameError, ResolutionError, RmdirError, SetTimesError, SymlinkError, SyncError,
+    FileStatusError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
+    ResolutionError, RmdirError, SetSecurityError, SetTimesError, SymlinkError, SyncError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
 use litebox_broker_core::fs::inode_allocator::InodeAllocator;
-use litebox_broker_core::fs::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
+use litebox_broker_core::fs::{
+    DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags,
+    identity::{FileServiceSetting, Ownership},
+};
 use litebox_broker_core::transfer::bounce_buffer;
 use litebox_broker_protocol::fs::{FileTimestamp, FileTimestamps, SetFileTimes};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
@@ -450,22 +453,36 @@ fn timestamps_from_metadata(metadata: &fs::Metadata) -> std::io::Result<FileTime
     }
 }
 
+/// The owner and group a host object reports: on Windows, which has no numeric owners, the
+/// system principals.
+fn host_ownership(metadata: &fs::Metadata, setting: &FileServiceSetting) -> Ownership {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ownership {
+            owner: setting.identities.owner(metadata.uid().into()),
+            group: setting.identities.group(metadata.gid().into()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        setting.system
+    }
+}
+
 fn status_from_metadata(
     metadata: &fs::Metadata,
     node_info: NodeInfo,
+    setting: &FileServiceSetting,
 ) -> std::io::Result<FileStatus> {
     let file_type = host_file_type(metadata)?;
-    let (mode, owner, blksize) = {
+    let (mode, blksize) = {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            let owner = UserInfo {
-                user: metadata.uid(),
-                group: metadata.gid(),
-            };
             (
                 Mode::from_u32_bits_truncate(metadata.mode()),
-                owner,
                 metadata.blksize(),
             )
         }
@@ -490,14 +507,16 @@ fn status_from_metadata(
             litebox_util_log::debug!(
                 "reporting a 4096-byte block size because Windows reports none"
             );
-            (mode, UserInfo::ROOT, 4096)
+            (mode, 4096)
         }
     };
+    let owner = host_ownership(metadata, setting);
     Ok(FileStatus {
         file_type,
         mode,
         size: metadata.len(),
-        owner,
+        owner: owner.owner,
+        group: owner.group,
         node_info,
         blksize,
         times: Some(timestamps_from_metadata(metadata)?),
@@ -713,12 +732,20 @@ impl LocalFs {
         if actual != expected {
             return Err(unsupported_object());
         }
-        status_from_metadata(&metadata, self.node(&metadata, location.as_ref()))
+        status_from_metadata(
+            &metadata,
+            self.node(&metadata, location.as_ref()),
+            self.allocator.setting(),
+        )
     }
 
     fn status_file(&self, file: &File, identity_path: &Path) -> std::io::Result<FileStatus> {
         let metadata = file.metadata()?;
-        status_from_metadata(&metadata, self.node(&metadata, identity_path))
+        status_from_metadata(
+            &metadata,
+            self.node(&metadata, identity_path),
+            self.allocator.setting(),
+        )
     }
 }
 
@@ -726,7 +753,7 @@ impl Backend for LocalFs {
     fn root(&self, _caller: Caller<'_>) -> Result<ResolvedDir<'_>, WalkError> {
         Ok(ResolvedDir::from_typed::<Self>(
             self.root_dir(),
-            PermissionCheck::ByBackend,
+            PermissionCheck::BY_BACKEND,
         ))
     }
 
@@ -735,7 +762,7 @@ impl Backend for LocalFs {
         _caller: Caller<'_>,
         from: ResolvedDir<'a>,
         components: &[&str],
-        _authorize_dir_lookup: &dyn Fn(&PermissionInfo) -> Result<(), WalkError>,
+        _authorize_dir_lookup: &dyn Fn(&SecurityDescriptor) -> Result<(), WalkError>,
     ) -> Result<Resolution<'a>, ResolutionError> {
         guard_path_operations!(
             self,
@@ -786,7 +813,7 @@ impl Backend for LocalFs {
                         && index + 1 == components.len() =>
                 {
                     return Ok(Resolution::MissingFinal {
-                        parent: ResolvedDir::from_typed::<Self>(dir, PermissionCheck::ByBackend),
+                        parent: ResolvedDir::from_typed::<Self>(dir, PermissionCheck::BY_BACKEND),
                     });
                 }
                 Err(error) => {
@@ -817,14 +844,14 @@ impl Backend for LocalFs {
                             readable: false,
                             writable: false,
                         },
-                        PermissionCheck::ByBackend,
+                        PermissionCheck::BY_BACKEND,
                         file_type,
                     ),
                 )));
             }
         }
         Ok(Resolution::Found(ResolvedTarget::Dir(
-            ResolvedDir::from_typed::<Self>(dir, PermissionCheck::ByBackend),
+            ResolvedDir::from_typed::<Self>(dir, PermissionCheck::BY_BACKEND),
         )))
     }
 
@@ -948,7 +975,7 @@ impl Backend for LocalFs {
         }
         Ok(ResolvedDir::from_typed::<Self>(
             dir.clone(),
-            PermissionCheck::ByBackend,
+            PermissionCheck::BY_BACKEND,
         ))
     }
 
@@ -988,7 +1015,7 @@ impl Backend for LocalFs {
                 .map(Some)
         };
         Ok((
-            ResolvedDir::from_typed::<Self>(dir.clone(), PermissionCheck::ByBackend),
+            ResolvedDir::from_typed::<Self>(dir.clone(), PermissionCheck::BY_BACKEND),
             path,
         ))
     }
@@ -1121,7 +1148,7 @@ impl Backend for LocalFs {
                 flags
             };
             self.open_file(
-                ResolvedFile::from_typed::<Self>(file, PermissionCheck::ByBackend, file_type),
+                ResolvedFile::from_typed::<Self>(file, PermissionCheck::BY_BACKEND, file_type),
                 flags,
             )
         }
@@ -1340,22 +1367,23 @@ impl Backend for LocalFs {
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<FileHandle, OpenError> {
         guard_path_operations!(self, Err(OpenError::Io));
+        let Access::Mode(mode) = descriptor.access;
         validate_name(name)?;
         let dir = dir.into_typed::<Self>();
         self.check_walked_dir(&dir, OpenError::Io)?;
         let opened = dir
             .location
-            .create_file_at(name, metadata.mode)
+            .create_file_at(name, mode)
             .map_err(open_error)?;
         #[cfg(unix)]
         if let Ok(host) = opened.metadata() {
-            log_umask_filtered_mode(name, &host, metadata.mode);
+            log_umask_filtered_mode(name, &host, mode);
         }
         #[cfg(windows)]
-        if let Err(error) = set_permissions_file(&opened, metadata.mode) {
+        if let Err(error) = set_permissions_file(&opened, mode) {
             drop(opened);
             if let Err(cleanup) = dir.location.remove_file_at(name) {
                 litebox_util_log::warn!(
@@ -1385,7 +1413,7 @@ impl Backend for LocalFs {
         _dir: ResolvedDir<'_>,
         _name: &str,
         _target: &str,
-        _metadata: CreationMetadata,
+        _descriptor: SecurityDescriptor,
     ) -> Result<(), SymlinkError> {
         // Guest-created host symlinks would let the guest race path checks against later opens
         // to escape the root. Validating the target alone cannot make the path-based non-Linux
@@ -1397,17 +1425,18 @@ impl Backend for LocalFs {
         &self,
         dir: ResolvedDir<'_>,
         name: &str,
-        metadata: CreationMetadata,
+        descriptor: SecurityDescriptor,
     ) -> Result<DirHandle, MkdirError> {
         guard_path_operations!(self, Err(MkdirError::Io));
+        let Access::Mode(mode) = descriptor.access;
         validate_name(name)?;
         let dir = dir.into_typed::<Self>();
         self.check_walked_dir(&dir, MkdirError::Io)?;
         dir.location
-            .create_dir_at(name, metadata.mode)
+            .create_dir_at(name, mode)
             .map_err(mkdir_error)?;
         #[cfg(windows)]
-        if let Err(error) = set_permissions_path(&dir.location.as_ref().join(name), metadata.mode) {
+        if let Err(error) = set_permissions_path(&dir.location.as_ref().join(name), mode) {
             if let Err(cleanup) = dir.location.remove_dir_at(name) {
                 litebox_util_log::warn!(
                     name = name, error:? = cleanup;
@@ -1422,7 +1451,7 @@ impl Backend for LocalFs {
             return Err(MkdirError::Io);
         }
         #[cfg(unix)]
-        log_umask_filtered_mode(name, &host, metadata.mode);
+        log_umask_filtered_mode(name, &host, mode);
         Ok(DirHandle::from_typed::<Self>(LocalDir {
             instance_tag: self.instance_tag.clone(),
             location,
@@ -1565,153 +1594,122 @@ impl Backend for LocalFs {
         }
     }
 
-    /// Changes an open regular file through its host descriptor. Directories hold no I/O
-    /// descriptor.
-    fn try_chmod_handle(
+    /// Changes an open object through its handle. Ownership changes go through the pinned object
+    /// on Linux and through the host descriptor elsewhere; a mode change needs a regular file's
+    /// host descriptor, as directories hold none.
+    fn try_set_security_handle(
         &self,
         h: HandleRef<'_>,
-        mode: Mode,
-        _checked_user: Option<u32>,
-    ) -> Result<bool, ChmodError> {
-        let HandleRef::File(file) = h else {
-            return Ok(false);
-        };
-        let file = file.get_typed::<Self>();
-        if !self.valid_file(file) {
-            return Err(ChmodError::Io);
-        }
-        let Some(open) = &file.file else {
-            return Ok(false);
-        };
-        #[cfg(windows)]
-        log_windows_chmod(mode);
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let result = windows::set_open_file_permissions(open, mode);
-        // TODO: aarch64 Windows builds lack windows-sys here, so a read-only descriptor's
-        // handle cannot change attributes and fails with EPERM.
-        #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
-        let result = set_permissions_file(open, mode);
-        result.map_err(chmod_error)?;
-        Ok(true)
-    }
-
-    fn chmod(
-        &self,
-        h: ResolvedTarget<'_>,
-        mode: Mode,
-        // Unenforced but cannot go stale through the broker, whose `chown` keeps the host's ids;
-        // only the trusted host can change them, and it checks its own owner.
-        _checked_user: Option<u32>,
-    ) -> Result<(), ChmodError> {
-        guard_path_operations!(self, Err(ChmodError::Io));
-        #[cfg(windows)]
-        log_windows_chmod(mode);
-        let result = match h {
-            ResolvedTarget::Dir(dir) => {
-                let dir = dir.get_typed::<Self>();
-                self.check_walked_dir(dir, ChmodError::Io)?;
-                if !dir
-                    .location
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.is_dir())
-                {
-                    return Err(ChmodError::Io);
-                }
-                set_permissions_path(dir.location.as_ref(), mode)
-            }
-            ResolvedTarget::File(file) => {
-                let file = file.get_typed::<Self>();
+        change: &SecurityChange,
+        // Always empty: the host enforces its own permissions on these nodes.
+        _checked: CheckedOwnership,
+    ) -> Result<bool, SetSecurityError> {
+        let mode = change.access.as_ref().map(|Access::Mode(mode)| *mode);
+        match h {
+            HandleRef::File(h) => {
+                let file = h.get_typed::<Self>();
                 if !self.valid_file(file) {
-                    return Err(ChmodError::Io);
+                    return Err(SetSecurityError::Io);
                 }
-                if file.is_symlink() {
-                    return Err(ChmodError::IsSymlink);
+                if mode.is_some() && file.file.is_none() {
+                    return Ok(false);
                 }
-                if !file
-                    .location
-                    .metadata()
-                    .is_ok_and(|metadata| metadata.is_file())
-                {
-                    return Err(ChmodError::Io);
+                if changes_ownership(change) {
+                    #[cfg(target_os = "linux")]
+                    chown_location(
+                        &file.location,
+                        file.file_type,
+                        change,
+                        self.allocator.setting(),
+                    )?;
+                    #[cfg(all(unix, not(target_os = "linux")))]
+                    {
+                        // A path-only handle has no descriptor to bind the change to its object.
+                        let Some(open) = &file.file else {
+                            return Err(SetSecurityError::NotSupported);
+                        };
+                        let metadata = open.metadata().map_err(set_security_error)?;
+                        let (user, group) = kept_ids(&metadata, change, self.allocator.setting())?;
+                        std::os::unix::fs::fchown(open, user, group).map_err(set_security_error)?;
+                    }
+                    #[cfg(windows)]
+                    check_windows_ownership(change, self.allocator.setting())?;
                 }
-                set_permissions_path(file.location.as_ref(), mode)
+                if let (Some(mode), Some(open)) = (mode, &file.file) {
+                    #[cfg(windows)]
+                    log_windows_chmod(mode);
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    let result = windows::set_open_file_permissions(open, mode);
+                    // TODO: aarch64 Windows builds lack windows-sys here, so a read-only
+                    // descriptor's handle cannot change attributes and fails with EPERM.
+                    #[cfg(any(unix, all(windows, target_arch = "aarch64")))]
+                    let result = set_permissions_file(open, mode);
+                    result.map_err(set_security_error)?;
+                }
+                Ok(true)
             }
-        };
-        result.map_err(chmod_error)
+            HandleRef::Dir(h) => {
+                if mode.is_some() {
+                    return Ok(false);
+                }
+                // Changed through its pin on Linux, elsewhere by its name, checked under the guard.
+                guard_path_operations!(self, Err(SetSecurityError::Io));
+                let dir = h.get_typed::<Self>();
+                self.check_usable_dir(dir, SetSecurityError::Io)?;
+                chown_location(
+                    &dir.location,
+                    FileType::Directory,
+                    change,
+                    self.allocator.setting(),
+                )?;
+                Ok(true)
+            }
+        }
     }
 
-    /// The host applies its own set-ID rules. `checked_owner` is unenforced, as in `chmod`: changes
-    /// keep the host's ids, and the broker never sets set-ID bits.
-    fn chown(
+    /// The host applies its own permission checks and set-ID rules. `_checked` is always empty, as
+    /// in [`Self::try_set_security_handle`].
+    fn set_security(
         &self,
         h: ResolvedTarget<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<(), ChownError> {
-        guard_path_operations!(self, Err(ChownError::Io));
+        change: &SecurityChange,
+        _checked: CheckedOwnership,
+    ) -> Result<(), SetSecurityError> {
+        guard_path_operations!(self, Err(SetSecurityError::Io));
         let (location, file_type) = match &h {
             ResolvedTarget::Dir(dir) => {
                 let dir = dir.get_typed::<Self>();
-                self.check_walked_dir(dir, ChownError::Io)?;
+                self.check_walked_dir(dir, SetSecurityError::Io)?;
                 (&dir.location, FileType::Directory)
             }
             ResolvedTarget::File(file) => {
                 let file = file.get_typed::<Self>();
                 if !self.valid_file(file) {
-                    return Err(ChownError::Io);
+                    return Err(SetSecurityError::Io);
                 }
-                // The resolver followed any link it was asked to, so a link is changed itself.
+                // The resolver followed any link it was asked to, so a link is changed itself,
+                // which only its ownership can be.
+                if change.access.is_some() && file.is_symlink() {
+                    return Err(SetSecurityError::IsSymlink);
+                }
                 (&file.location, file.file_type)
             }
         };
-        chown_location(location, file_type, user, group)
-    }
-
-    fn try_chown_handle(
-        &self,
-        h: HandleRef<'_>,
-        user: Option<u32>,
-        group: Option<u32>,
-        _checked_owner: Option<UserInfo>,
-    ) -> Result<bool, ChownError> {
-        match h {
-            HandleRef::File(h) => {
-                let file = h.get_typed::<Self>();
-                if !self.valid_file(file) {
-                    return Err(ChownError::Io);
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    chown_location(&file.location, file.file_type, user, group)?;
-                    Ok(true)
-                }
-                #[cfg(all(unix, not(target_os = "linux")))]
-                {
-                    // A path-only handle has no descriptor to bind the change to its object.
-                    let Some(open) = &file.file else {
-                        return Err(ChownError::NotSupported);
-                    };
-                    let metadata = open.metadata().map_err(chown_error)?;
-                    check_chown_ids(&metadata, user, group)?;
-                    std::os::unix::fs::fchown(open, user, group).map_err(chown_error)?;
-                    Ok(true)
-                }
-                #[cfg(windows)]
-                {
-                    check_windows_chown_ids(user, group)?;
-                    Ok(true)
-                }
-            }
-            HandleRef::Dir(h) => {
-                // Changed through its pin on Linux, elsewhere by its name, checked under the guard.
-                guard_path_operations!(self, Err(ChownError::Io));
-                let dir = h.get_typed::<Self>();
-                self.check_usable_dir(dir, ChownError::Io)?;
-                chown_location(&dir.location, FileType::Directory, user, group)?;
-                Ok(true)
-            }
+        if changes_ownership(change) {
+            chown_location(location, file_type, change, self.allocator.setting())?;
         }
+        if let Some(Access::Mode(mode)) = change.access {
+            if !location
+                .metadata()
+                .is_ok_and(|metadata| host_file_type(&metadata).is_ok_and(|t| t == file_type))
+            {
+                return Err(SetSecurityError::Io);
+            }
+            #[cfg(windows)]
+            log_windows_chmod(mode);
+            set_permissions_path(location.as_ref(), mode).map_err(set_security_error)?;
+        }
+        Ok(())
     }
 
     fn subtree(&self, dir: &DirHandle, read_only: bool) -> Result<Box<dyn Backend>, OpenError> {
@@ -1731,37 +1729,73 @@ impl Backend for LocalFs {
     }
 }
 
-#[cfg(unix)]
-fn check_chown_ids(
-    metadata: &fs::Metadata,
-    user: Option<u32>,
-    group: Option<u32>,
-) -> Result<(), ChownError> {
-    use std::os::unix::fs::MetadataExt as _;
-    if user.is_some_and(|user| user != metadata.uid())
-        || group.is_some_and(|group| group != metadata.gid())
-    {
-        return Err(ChownError::NotTheOwner);
-    }
-    Ok(())
+/// Whether `change` is an ownership change. One with no parts is a chown keeping both ids, which
+/// still gets the host's checks.
+fn changes_ownership(change: &SecurityChange) -> bool {
+    change.owner.is_some() || change.group.is_some() || change.access.is_none()
 }
 
-/// Changes the owner of the host object `location` names, never following a symbolic link,
+/// The host ids keeping the ownership `metadata` reports for each part `change` names. The broker
+/// cannot give host objects away, so naming another owner or group fails with
+/// [`SetSecurityError::NotTheOwner`].
+#[cfg(unix)]
+fn kept_ids(
+    metadata: &fs::Metadata,
+    change: &SecurityChange,
+    setting: &FileServiceSetting,
+) -> Result<(Option<u32>, Option<u32>), SetSecurityError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let current = host_ownership(metadata, setting);
+    if change.owner.is_some_and(|owner| owner != current.owner)
+        || change.group.is_some_and(|group| group != current.group)
+    {
+        return Err(SetSecurityError::NotTheOwner);
+    }
+    Ok((
+        change.owner.map(|_| metadata.uid()),
+        change.group.map(|_| metadata.gid()),
+    ))
+}
+
+/// Emulates a Windows ownership change against the system ownership every file reports.
+#[cfg(windows)]
+fn check_windows_ownership(
+    change: &SecurityChange,
+    setting: &FileServiceSetting,
+) -> Result<(), SetSecurityError> {
+    litebox_util_log::debug!(
+        owner:? = change.owner, group:? = change.group;
+        "emulating Windows chown against the reported system ownership"
+    );
+    if change
+        .owner
+        .is_some_and(|owner| owner != setting.system.owner)
+        || change
+            .group
+            .is_some_and(|group| group != setting.system.group)
+    {
+        Err(SetSecurityError::NotTheOwner)
+    } else {
+        Ok(())
+    }
+}
+
+/// Changes the ownership of the host object `location` names, never following a symbolic link,
 /// provided it is still a `file_type`. Only changes that keep the host's ids are accepted.
 fn chown_location(
     location: &Location,
     file_type: FileType,
-    user: Option<u32>,
-    group: Option<u32>,
-) -> Result<(), ChownError> {
-    let metadata = location.metadata().map_err(|_| ChownError::Io)?;
+    change: &SecurityChange,
+    setting: &FileServiceSetting,
+) -> Result<(), SetSecurityError> {
+    let metadata = location.metadata().map_err(|_| SetSecurityError::Io)?;
     if !host_file_type(&metadata).is_ok_and(|actual| actual == file_type) {
-        return Err(ChownError::Io);
+        return Err(SetSecurityError::Io);
     }
 
     #[cfg(unix)]
     {
-        check_chown_ids(&metadata, user, group)?;
+        let (user, group) = kept_ids(&metadata, change, setting)?;
         // The ids are unchanged, but the host call still applies its own permission check.
         #[cfg(target_os = "linux")]
         {
@@ -1772,31 +1806,15 @@ fn chown_location(
                 group.map(rustix::fs::Gid::from_raw),
                 rustix::fs::AtFlags::EMPTY_PATH,
             )
-            .map_err(|error| chown_error(error.into()))
+            .map_err(|error| set_security_error(error.into()))
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-            std::os::unix::fs::lchown(location, user, group).map_err(chown_error)
+            std::os::unix::fs::lchown(location, user, group).map_err(set_security_error)
         }
     }
 
     #[cfg(windows)]
-    check_windows_chown_ids(user, group)
-}
-
-/// Emulates a Windows ownership change against the root owner every file reports.
-#[cfg(windows)]
-fn check_windows_chown_ids(user: Option<u32>, group: Option<u32>) -> Result<(), ChownError> {
-    litebox_util_log::debug!(
-        user:? = user, group:? = group;
-        "emulating Windows chown against the reported root owner"
-    );
-    if user.is_some_and(|user| user != UserInfo::ROOT.user)
-        || group.is_some_and(|group| group != UserInfo::ROOT.group)
-    {
-        Err(ChownError::NotTheOwner)
-    } else {
-        Ok(())
-    }
+    check_windows_ownership(change, setting)
 }

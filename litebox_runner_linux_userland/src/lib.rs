@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use litebox_broker_local_userland as broker;
+use litebox_broker_protocol::authority::DomainId;
 use litebox_broker_transport_linux_userland::existing_runner::ExistingRunnerDescriptor;
+use litebox_common_linux::IdentityDomains;
 use litebox_common_linux::program_startup::{
     LinuxForkStartup, LinuxProcessStartup, LinuxProgramStartup, PendingSignalQueues,
 };
@@ -44,6 +46,7 @@ struct NativeForkRunner {
     memory: Arc<litebox_shim_linux::MemoryManager<Platform>>,
     /// Receives the control sockets the broker creates for clones.
     platform: &'static Platform,
+    domains: IdentityDomains,
 }
 
 impl NativeForkRunner {
@@ -51,10 +54,17 @@ impl NativeForkRunner {
     fn install(
         builder: litebox_shim_linux::LinuxShimBuilder<Platform>,
         platform: &'static Platform,
+        domains: IdentityDomains,
     ) -> litebox_shim_linux::LinuxShimBuilder<Platform> {
         // SAFETY: `run_child` abandons the copied task, resets platform state,
         // and negotiates over its own socket before running the guest in a fresh shim.
-        unsafe { builder.with_native_fork_runner(|memory| Self { memory, platform }) }
+        unsafe {
+            builder.with_native_fork_runner(|memory| Self {
+                memory,
+                platform,
+                domains,
+            })
+        }
     }
 
     /// Bootstraps the clone on its rewound stack and runs the guest to its exit.
@@ -153,10 +163,11 @@ impl NativeForkRunner {
                 platform,
                 litebox,
                 process_id,
+                self.domains,
                 Arc::clone(&self.memory),
             )
         };
-        let shim = Self::install(builder, platform).build();
+        let shim = Self::install(builder, platform, self.domains).build();
         let startup = startup.context("native fork child has no startup data")?;
         // SAFETY: The startup describes this clone, whose inherited memory manager the fresh shim
         // now owns; this path never returns to the copied parent runtime.
@@ -248,7 +259,6 @@ pub struct CliArgs {
     pub forward_environment_variables: bool,
     /// The guest user ID the program runs as, both real and effective. User 0 is guest root, with
     /// the privileges LiteBox grants root, such as creating PID namespaces, and none on the host.
-    /// Provisional until the guest credential model is designed.
     #[arg(
         long = "guest-uid",
         value_name = "UID",
@@ -258,8 +268,7 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub guest_uid: u32,
-    /// The guest group ID the program runs as, both real and effective. Provisional until the
-    /// guest credential model is designed.
+    /// The guest group ID the program runs as, both real and effective.
     #[arg(
         long = "guest-gid",
         value_name = "GID",
@@ -291,6 +300,24 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_proxy_url: Option<String>,
+    /// Broker-supplied domain of the owners that guest user IDs name.
+    #[arg(
+        long = "broker-owner-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_owner_domain: Option<u32>,
+    /// Broker-supplied domain of the groups that guest group IDs name.
+    #[arg(
+        long = "broker-group-domain",
+        value_name = "DOMAIN",
+        hide = true,
+        requires = "broker_control_channel",
+        help_heading = "Unstable Options"
+    )]
+    pub broker_group_domain: Option<u32>,
 }
 
 /// Run Linux programs with LiteBox on unmodified Linux
@@ -389,6 +416,19 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
         .broker_control_channel
         .as_deref()
         .context("file operations require --broker-control-channel")?;
+    let domains = IdentityDomains::new(
+        DomainId(
+            cli_args
+                .broker_owner_domain
+                .context("file operations require --broker-owner-domain")?,
+        ),
+        DomainId(
+            cli_args
+                .broker_group_domain
+                .context("file operations require --broker-group-domain")?,
+        ),
+    )
+    .context("--broker-owner-domain and --broker-group-domain must differ and be nonzero")?;
     let (connection, startup) =
         litebox_platform_linux_userland::with_guest_signals_blocked(|| {
             broker::connect(control_socket_path)
@@ -437,10 +477,11 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
         && shared_object_fd == NATIVE_FORK_SHARED_OBJECT_FD
         && shutdown_fd == NATIVE_FORK_SHUTDOWN_FD)
         .then_some(NATIVE_FORK_STREAM_FD);
-    let shim_builder =
-        litebox_shim_linux::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
+    let shim_builder = litebox_shim_linux::LinuxShimBuilder::new_with_litebox(
+        platform, litebox, process_id, domains,
+    );
     let shim_builder = if native_fork_stream_fd.is_some() {
-        NativeForkRunner::install(shim_builder, platform)
+        NativeForkRunner::install(shim_builder, platform, domains)
     } else {
         shim_builder
     };
@@ -471,6 +512,7 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
                 euid,
                 gid,
                 egid,
+                groups,
                 blocked_signals,
                 ignored_signals,
                 pending_signals,
@@ -491,6 +533,7 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
                     euid,
                     gid,
                     egid,
+                    groups,
                     blocked_signals,
                     ignored_signals,
                     pending_signals,
@@ -545,6 +588,7 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
                     euid: cli_args.guest_uid,
                     gid: cli_args.guest_gid,
                     egid: cli_args.guest_gid,
+                    groups: Vec::new(),
                     blocked_signals: SigSet::empty(),
                     ignored_signals: inherited_ignored_signals,
                     pending_signals: PendingSignalQueues::default(),

@@ -14,15 +14,14 @@ use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::overlay::Overlay;
 use super::resolver::{Resolver, ResolverEntry};
 use super::tar_ro::TarRo;
-use super::{FileType, Mode, OFlags, SeekWhence, UserInfo};
+use super::{FileType, Mode, OFlags, SeekWhence};
 use crate::test_platform::TestPlatform;
+use crate::test_support::{IDENTITIES, ownership, subject};
+use litebox_broker_protocol::authority::{Privileges, Subject};
 
 const TEST_TAR_FILE: &[u8] = include_bytes!("./test.tar");
-const USER: UserInfo = UserInfo {
-    user: 1000,
-    group: 1000,
-};
-const ROOT: UserInfo = UserInfo::ROOT;
+const USER: &Subject = &subject(1000, 1000, Privileges::empty());
+const ROOT: &Subject = &subject(0, 0, Privileges::all());
 
 impl<
     Platform: litebox_platform::sync::RawSyncPrimitivesProvider,
@@ -32,7 +31,7 @@ impl<
     /// Sets times by path the way the shim does: open the target `O_PATH`, then set by handle.
     pub(crate) fn set_times_at(
         &self,
-        user: UserInfo,
+        user: &Subject,
         path: &str,
         follow_symlinks: bool,
         times: &super::SetFileTimes,
@@ -50,20 +49,24 @@ impl<
 }
 
 fn in_mem_fs() -> Resolver<TestPlatform, InMem<TestPlatform>> {
-    Resolver::new(InMem::<TestPlatform>::new(InodeAllocators::new().next()))
+    Resolver::new(InMem::<TestPlatform>::new(
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+    ))
 }
 
 fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
-    use super::errors::{ChownError, PathError};
+    use super::errors::{PathError, SetSecurityError};
+    use super::identity::Ownership;
 
-    const OTHER: UserInfo = UserInfo {
-        user: 1001,
-        group: 1000,
+    const OTHER: &Subject = &subject(1001, 1000, Privileges::empty());
+    let ids = |status: litebox_broker_protocol::fs::FileStatus| Ownership {
+        owner: status.owner,
+        group: status.group,
     };
     let owner = |entry: &super::resolver::ResolverEntry<B>| {
-        fs.handle_status(Caller::default(), entry).unwrap().owner
+        ids(fs.handle_status(Caller::default(), entry).unwrap())
     };
-    let path_owner = |path, follow| fs.file_status(ROOT, None, path, follow).unwrap().owner;
+    let path_owner = |path, follow| ids(fs.file_status(ROOT, None, path, follow).unwrap());
 
     fs.chmod(ROOT, None, "/", Mode::RWXU | Mode::RWXG | Mode::RWXO)
         .unwrap();
@@ -84,10 +87,10 @@ fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform,
         .unwrap();
     // Ownership is checked as for path chown, and path-only descriptors are accepted.
     assert!(matches!(
-        fs.chown_handle(OTHER, &read_only, Some(OTHER.user), None),
-        Err(ChownError::NotTheOwner)
+        fs.chown_handle(OTHER, &read_only, Some(1001), None),
+        Err(SetSecurityError::NotTheOwner)
     ));
-    fs.chown_handle(USER, &path_only, Some(USER.user), Some(USER.group))
+    fs.chown_handle(USER, &path_only, Some(1000), Some(1000))
         .unwrap();
     fs.rename(USER, None, "/original", None, "/renamed")
         .unwrap();
@@ -102,50 +105,42 @@ fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform,
         .unwrap();
     fs.chown_handle(ROOT, &read_only, Some(1234), Some(4321))
         .unwrap();
-    assert_eq!(
-        owner(&created),
-        UserInfo {
-            user: 1234,
-            group: 4321
-        }
-    );
-    assert_eq!(owner(&replacement), USER);
+    assert_eq!(owner(&created), ownership(1234, 4321));
+    assert_eq!(owner(&replacement), ownership(1000, 1000));
     fs.unlink(USER, None, "/renamed").unwrap();
     fs.chown_handle(ROOT, &created, Some(77), None).unwrap();
-    assert_eq!(owner(&read_only).user, 77);
+    assert_eq!(owner(&read_only).owner, IDENTITIES.owner(77));
 
     fs.mkdir(USER, None, "/directory", Mode::RWXU).unwrap();
     let directory = fs
         .open(USER, None, "/directory", OFlags::RDONLY, Mode::empty())
         .unwrap();
-    fs.chown_handle(USER, &directory, None, Some(USER.group))
-        .unwrap();
+    fs.chown_handle(USER, &directory, None, Some(1000)).unwrap();
     fs.rename(USER, None, "/directory", None, "/moved").unwrap();
     fs.rmdir(USER, None, "/moved").unwrap();
     fs.chown_handle(ROOT, &directory, Some(55), None).unwrap();
-    assert_eq!(owner(&directory).user, 55);
+    assert_eq!(owner(&directory).owner, IDENTITIES.owner(55));
 
     // Without following, a final symlink, even a dangling one, is changed itself.
     fs.symlink(USER, "missing", None, "/dangling").unwrap();
     assert!(matches!(
         fs.chown(ROOT, None, "/dangling", true, Some(9), None),
-        Err(ChownError::PathError(PathError::NoSuchFileOrDirectory))
+        Err(SetSecurityError::PathError(
+            PathError::NoSuchFileOrDirectory
+        ))
     ));
     assert!(matches!(
-        fs.chown(OTHER, None, "/dangling", false, Some(OTHER.user), None),
-        Err(ChownError::NotTheOwner)
+        fs.chown(OTHER, None, "/dangling", false, Some(1001), None),
+        Err(SetSecurityError::NotTheOwner)
     ));
     fs.chown(ROOT, None, "/dangling", false, Some(9), Some(8))
         .unwrap();
-    assert_eq!(
-        path_owner("/dangling", false),
-        UserInfo { user: 9, group: 8 }
-    );
+    assert_eq!(path_owner("/dangling", false), ownership(9, 8));
     fs.symlink(USER, "original", None, "/link").unwrap();
     fs.chown(ROOT, None, "/link", false, Some(10), None)
         .unwrap();
-    assert_eq!(path_owner("/link", false).user, 10);
-    assert_eq!(path_owner("/link", true), USER);
+    assert_eq!(path_owner("/link", false).owner, IDENTITIES.owner(10));
+    assert_eq!(path_owner("/link", true), ownership(1000, 1000));
     let link = fs
         .open(
             ROOT,
@@ -156,11 +151,22 @@ fn check_descriptor_chown<B: super::backend::Backend>(fs: Resolver<TestPlatform,
         )
         .unwrap();
     fs.chown_handle(ROOT, &link, Some(11), None).unwrap();
-    assert_eq!(path_owner("/link", false).user, 11);
-    assert_eq!(path_owner("/link", true), USER);
+    assert_eq!(path_owner("/link", false).owner, IDENTITIES.owner(11));
+    assert_eq!(path_owner("/link", true), ownership(1000, 1000));
     fs.chown(ROOT, None, "/link", true, Some(12), None).unwrap();
-    assert_eq!(path_owner("/link", false).user, 11);
-    assert_eq!(path_owner("/link", true).user, 12);
+    assert_eq!(path_owner("/link", false).owner, IDENTITIES.owner(11));
+    assert_eq!(path_owner("/link", true).owner, IDENTITIES.owner(12));
+    // A mode change of a symbolic link itself is refused.
+    assert!(matches!(
+        fs.set_security(
+            ROOT,
+            None,
+            "/link",
+            false,
+            crate::test_support::mode_change(Mode::RWXU)
+        ),
+        Err(SetSecurityError::IsSymlink)
+    ));
 }
 
 #[test]
@@ -170,10 +176,11 @@ fn in_mem_descriptor_chown() {
 
 #[test]
 fn composed_descriptor_chown() {
-    let backend = super::composer::Composer::<TestPlatform>::builder()
-        .mount("/", InMem::<TestPlatform>::new)
-        .build()
-        .unwrap();
+    let backend =
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap();
     check_descriptor_chown(Resolver::new(backend));
 }
 
@@ -187,16 +194,13 @@ fn overlay_descriptor_chown() {
 
 #[test]
 fn read_only_chown_precedes_ownership() {
-    use super::errors::ChownError;
+    use super::errors::SetSecurityError;
 
     let fs = tar_ro_fs(TEST_TAR_FILE.into());
-    let stranger = UserInfo {
-        user: 4242,
-        group: 4242,
-    };
+    let stranger = &subject(4242, 4242, Privileges::empty());
     assert!(matches!(
-        fs.chown(stranger, None, "/foo", true, Some(stranger.user), None),
-        Err(ChownError::ReadOnlyFileSystem)
+        fs.chown(stranger, None, "/foo", true, Some(4242), None),
+        Err(SetSecurityError::ReadOnlyFileSystem)
     ));
 }
 
@@ -207,9 +211,15 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     use litebox_broker_protocol::fs::FileError;
     use tar_core::builder::ExtensionMode;
 
-    let directory = |mode, owner| InitialNode::Directory { mode, owner };
+    let directory = |mode, owner: &Subject| InitialNode::Directory {
+        mode,
+        owner: super::identity::Ownership {
+            owner: owner.owner,
+            group: owner.group,
+        },
+    };
     let fs = Resolver::<TestPlatform, _>::new(
-        Composer::<TestPlatform>::builder()
+        Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount_nestable("/", |allocators| {
                 Overlay::<TestPlatform>::new(
                     InMem::<TestPlatform>::new_initialized(
@@ -242,7 +252,7 @@ fn runtime_mount_checks_ownership_and_sticky_ancestors() {
     );
     fs.mount_in_mem(USER, "/owned").unwrap();
     let status = fs.file_status(USER, None, "/owned", true).unwrap();
-    assert_eq!(status.owner, USER);
+    assert_eq!(status.owner, USER.owner);
     assert_eq!(
         status.mode,
         Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX
@@ -275,12 +285,12 @@ fn a_new_root_gets_proc_and_devices_on_its_own_directories() {
         let root = |allocator| {
             let directory = InitialNode::Directory {
                 mode: Mode::RWXU,
-                owner: ROOT,
+                owner: ownership(0, 0),
             };
             InMem::<TestPlatform>::new_initialized([("/c", directory)], allocator)
         };
         let fs: View = Resolver::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", root)
                 .runtime_devices(|allocator| {
                     let stdio = Arc::new(TestStdioProvider::default());
@@ -316,8 +326,46 @@ fn a_new_root_gets_proc_and_devices_on_its_own_directories() {
     bare.rename(ROOT, None, "/c/moved", None, "/c/dev").unwrap();
 }
 
+#[test]
+fn mounting_over_a_synthetic_root_needs_change_root() {
+    use super::composer::Composer;
+    use litebox_broker_protocol::fs::FileError;
+
+    const OWNER: &Subject = &subject(0, 0, Privileges::ACT_AS_OWNER);
+    // Only `/child` is mounted, so `/` is a synthetic directory.
+    let fs = Resolver::<TestPlatform, _>::new(
+        Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount("/child", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap(),
+    );
+    let root = fs
+        .open(ROOT, None, "/", OFlags::PATH, Mode::empty())
+        .unwrap();
+    for path in ["/", "/.", "/child/.."] {
+        assert_eq!(
+            fs.mount_in_mem(OWNER, path),
+            Err(FileError::NotOwner),
+            "{path}"
+        );
+    }
+    let synthetic = fs.file_status(ROOT, None, "/", true).unwrap();
+    fs.mount_in_mem(ROOT, "/").unwrap();
+    let status = |anchor, path| fs.file_status(ROOT, anchor, path, true).unwrap();
+    assert_ne!(status(None, "/").node_info, synthetic.node_info);
+    // The earlier root handle still anchors at the synthetic directory.
+    assert_eq!(
+        status(Some(root.anchor()), ".").node_info,
+        synthetic.node_info
+    );
+    status(Some(root.anchor()), "child");
+}
+
 fn tar_ro_fs(tar_data: Cow<'static, [u8]>) -> Resolver<TestPlatform, TarRo> {
-    Resolver::new(TarRo::new(tar_data, InodeAllocators::new().next()))
+    Resolver::new(TarRo::new(
+        tar_data,
+        InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+    ))
 }
 
 #[test]
@@ -326,7 +374,7 @@ fn copied_mount_views_share_files_and_locks_but_not_new_mounts() {
     use litebox_broker_protocol::fs::FileLockOperation::Exclusive;
 
     let parent = Resolver::<TestPlatform, _>::new(
-        super::composer::Composer::<TestPlatform>::builder()
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap(),
@@ -404,9 +452,9 @@ fn copied_mount_views_share_files_and_locks_but_not_new_mounts() {
 
 #[test]
 fn private_mount_rejects_removal_and_replacement() {
-    use super::errors::{RenameError, RmdirError, UnlinkError};
+    use super::errors::{PathError, RenameError, RmdirError, UnlinkError};
     let parent = Resolver::<TestPlatform, _>::new(
-        super::composer::Composer::<TestPlatform>::builder()
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .mount("/other", InMem::<TestPlatform>::new)
             .build()
@@ -428,14 +476,19 @@ fn private_mount_rejects_removal_and_replacement() {
             Err(RenameError::CrossDevice)
         ));
     }
+    // As on Linux, a missing source is reported, unless the rename crosses mounts, before
+    // pinned entries are, and a rename onto itself does nothing.
     assert!(matches!(
         parent.rename(ROOT, None, "/missing", None, "/pinned"),
-        Err(RenameError::Busy)
+        Err(RenameError::PathError(PathError::NoSuchFileOrDirectory))
     ));
     assert!(matches!(
-        parent.rename(ROOT, None, "/pinned", None, "/pinned"),
-        Err(RenameError::Busy)
+        parent.rename(ROOT, None, "/missing", None, "/other/new"),
+        Err(RenameError::CrossDevice)
     ));
+    parent
+        .rename(ROOT, None, "/pinned", None, "/pinned")
+        .unwrap();
     assert!(matches!(
         parent.rename(ROOT, None, "/pinned", None, "/pinned/new"),
         Err(RenameError::Busy)
@@ -459,10 +512,9 @@ fn private_mount_rejects_removal_and_replacement() {
         parent.rmdir(ROOT, None, "/pinned"),
         Err(RmdirError::Busy)
     ));
-    assert!(matches!(
-        child.rename(ROOT, None, "/pinned", None, "/pinned"),
-        Err(RenameError::Busy)
-    ));
+    child
+        .rename(ROOT, None, "/pinned", None, "/pinned")
+        .unwrap();
     assert!(matches!(
         child.rmdir(ROOT, None, "/pinned"),
         Err(RmdirError::ReadOnlyFileSystem)
@@ -474,10 +526,51 @@ fn private_mount_rejects_removal_and_replacement() {
     );
 }
 
+/// A mountpoint's checks would be its covered entry's, which the resolver can't see, so removing,
+/// replacing or moving it fails as the composer refuses it, not by the mounted root's owner.
+#[test]
+fn a_mountpoint_is_refused_by_the_composer_not_its_mounted_root() {
+    use super::errors::{RenameError, RmdirError, UnlinkError};
+    let fs = Resolver::<TestPlatform, _>::new(
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap(),
+    );
+    let sticky = Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SVTX;
+    fs.mkdir(ROOT, None, "/sticky", sticky).unwrap();
+    fs.mkdir(ROOT, None, "/sticky/theirs", Mode::RWXU).unwrap();
+    for mine in ["/sticky/dir", "/sticky/mine"] {
+        fs.mkdir(USER, None, mine, Mode::RWXU).unwrap();
+    }
+    fs.mount_in_mem(ROOT, "/sticky/dir").unwrap();
+    assert!(matches!(
+        fs.rename(USER, None, "/sticky/theirs", None, "/sticky/x"),
+        Err(RenameError::NotTheOwner)
+    ));
+    for (old, new) in [
+        ("/sticky/dir", "/sticky/x"),
+        ("/sticky/mine", "/sticky/dir"),
+    ] {
+        assert!(matches!(
+            fs.rename(USER, None, old, None, new),
+            Err(RenameError::Busy)
+        ));
+    }
+    assert!(matches!(
+        fs.rmdir(USER, None, "/sticky/dir"),
+        Err(RmdirError::ReadOnlyFileSystem)
+    ));
+    assert!(matches!(
+        fs.unlink(USER, None, "/sticky/dir"),
+        Err(UnlinkError::ReadOnlyFileSystem)
+    ));
+}
+
 #[test]
 fn a_private_mount_does_not_pin_names_in_an_unrelated_backend() {
     let fs = Resolver::<TestPlatform, _>::new(
-        super::composer::Composer::<TestPlatform>::builder()
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap(),
@@ -496,7 +589,7 @@ fn a_private_mount_does_not_pin_names_in_an_unrelated_backend() {
 #[test]
 fn relative_rename_uses_the_held_parent_after_its_name_is_reused() {
     let fs = Resolver::<TestPlatform, _>::new(
-        super::composer::Composer::<TestPlatform>::builder()
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap(),
@@ -526,7 +619,7 @@ fn private_mount_and_ancestor_rename_have_one_order() {
     use std::{sync::Barrier, thread};
 
     let parent = Resolver::<TestPlatform, _>::new(
-        super::composer::Composer::<TestPlatform>::builder()
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
             .mount("/", InMem::<TestPlatform>::new)
             .build()
             .unwrap(),
@@ -599,7 +692,7 @@ impl<'a> ArchiveEntry<'a> {
             path,
             link: "",
             mode,
-            owner: u64::from(USER.user),
+            owner: 1000,
             data,
         }
     }
@@ -610,7 +703,7 @@ impl<'a> ArchiveEntry<'a> {
             path,
             link: target,
             mode: 0o777,
-            owner: u64::from(USER.user),
+            owner: 1000,
             data: &[],
         }
     }
@@ -655,7 +748,7 @@ fn build_tar(
 }
 
 fn check_descriptor_chmod<B: super::backend::Backend>(fs: Resolver<TestPlatform, B>) {
-    use super::errors::ChmodError;
+    use super::errors::SetSecurityError;
 
     fs.chmod(ROOT, None, "/", Mode::SUPPORTED).unwrap();
     let created = fs
@@ -675,18 +768,15 @@ fn check_descriptor_chmod<B: super::backend::Backend>(fs: Resolver<TestPlatform,
         .unwrap();
     assert!(matches!(
         fs.chmod_handle(USER, &path_only, Mode::RUSR),
-        Err(ChmodError::PathOnly)
+        Err(SetSecurityError::PathOnly)
     ));
     assert!(matches!(
         fs.chmod_handle(
-            UserInfo {
-                user: 1001,
-                group: USER.group
-            },
+            &subject(1001, 1000, Privileges::empty()),
             &read_only,
             Mode::RUSR
         ),
-        Err(ChmodError::NotTheOwner)
+        Err(SetSecurityError::NotTheOwner)
     ));
     fs.rename(USER, None, "/original", None, "/renamed")
         .unwrap();
@@ -758,10 +848,11 @@ fn in_mem_descriptor_chmod() {
 
 #[test]
 fn composed_descriptor_chmod() {
-    let backend = super::composer::Composer::<TestPlatform>::builder()
-        .mount("/", InMem::<TestPlatform>::new)
-        .build()
-        .unwrap();
+    let backend =
+        super::composer::Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
+            .mount("/", InMem::<TestPlatform>::new)
+            .build()
+            .unwrap();
     check_descriptor_chmod(Resolver::new(backend));
 }
 
@@ -772,15 +863,29 @@ fn descriptor_chmod_on_read_only_tar() {
         .open(ROOT, None, "/", OFlags::RDONLY, Mode::empty())
         .unwrap();
     assert!(matches!(
-        fs.chmod_handle(UserInfo { user: 1001, ..USER }, &directory, Mode::RUSR),
-        Err(super::errors::ChmodError::ReadOnlyFileSystem)
+        fs.chmod_handle(
+            &subject(1001, 1000, Privileges::empty()),
+            &directory,
+            Mode::RUSR
+        ),
+        Err(super::errors::SetSecurityError::ReadOnlyFileSystem)
     ));
     let file = fs
         .open(ROOT, None, "/foo", OFlags::RDONLY, Mode::empty())
         .unwrap();
     assert!(matches!(
         fs.chmod_handle(ROOT, &file, Mode::RUSR),
-        Err(super::errors::ChmodError::ReadOnlyFileSystem)
+        Err(super::errors::SetSecurityError::ReadOnlyFileSystem)
+    ));
+    // Path changes, too, report the read-only filesystem before the caller's lack of ownership.
+    let stranger = &subject(4321, 4321, Privileges::empty());
+    assert!(matches!(
+        fs.chmod(stranger, None, "/foo", Mode::RUSR),
+        Err(super::errors::SetSecurityError::ReadOnlyFileSystem)
+    ));
+    assert!(matches!(
+        fs.chown(stranger, None, "/foo", true, Some(4321), None),
+        Err(super::errors::SetSecurityError::ReadOnlyFileSystem)
     ));
 }
 
@@ -789,7 +894,7 @@ fn overlay_fs(
     upper: impl FnOnce(InodeAllocator) -> InMem<TestPlatform>,
     tar_data: Cow<'static, [u8]>,
 ) -> Resolver<TestPlatform, Overlay<TestPlatform>> {
-    let allocators = InodeAllocators::new();
+    let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
     Resolver::new(Overlay::<TestPlatform>::new(
         upper(allocators.next()),
         TarRo::new(tar_data, allocators.next()),
@@ -835,14 +940,14 @@ mod timestamps {
                     "/dir",
                     InitialNode::Directory {
                         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                     },
                 ),
                 (
                     "/dir/file",
                     InitialNode::File {
                         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                         data: Cow::Borrowed(b"lower"),
                     },
                 ),
@@ -850,7 +955,7 @@ mod timestamps {
                     "/dir/link",
                     InitialNode::Symlink {
                         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                         target: "file".into(),
                     },
                 ),
@@ -885,7 +990,7 @@ mod timestamps {
                     "/",
                     InitialNode::Directory {
                         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                     },
                 )],
                 allocators.next(),
@@ -903,7 +1008,7 @@ mod timestamps {
                     "/owned",
                     InitialNode::File {
                         mode: Mode::empty(),
-                        owner: USER,
+                        owner: ownership(1000, 1000),
                         data: Cow::Borrowed(b""),
                     },
                 ),
@@ -911,7 +1016,7 @@ mod timestamps {
                     "/writable",
                     InitialNode::File {
                         mode: Mode::WOTH,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                         data: Cow::Borrowed(b""),
                     },
                 ),
@@ -919,12 +1024,12 @@ mod timestamps {
                     "/private",
                     InitialNode::File {
                         mode: Mode::empty(),
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                         data: Cow::Borrowed(b""),
                     },
                 ),
             ],
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         );
         let fs = Resolver::<TestPlatform, _>::new(backend);
         let explicit = update(FileTimeUpdate::Set(BEFORE_EPOCH), FileTimeUpdate::Omit);
@@ -1047,13 +1152,7 @@ mod timestamps {
     fn set_times_readonly_precedes_ownership_and_both_omit_is_noop() {
         let fs = tar_ro_fs(TEST_TAR_FILE.into());
         let explicit = update(FileTimeUpdate::Set(BEFORE_EPOCH), FileTimeUpdate::Omit);
-        for user in [
-            ROOT,
-            UserInfo {
-                user: u32::MAX,
-                group: u32::MAX,
-            },
-        ] {
+        for user in [ROOT, &subject(u32::MAX, u32::MAX, Privileges::empty())] {
             assert!(matches!(
                 fs.set_times_at(user, "/foo", true, &explicit),
                 Err(SetTimesError::ReadOnlyFileSystem)
@@ -1157,13 +1256,13 @@ mod timestamps {
 
     #[test]
     fn overlay_set_times_preserves_omitted_lower_values_during_copyup() {
-        let allocators = InodeAllocators::new();
+        let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
         let lower = InMem::<TestPlatform>::new_initialized(
             [(
                 "/file",
                 InitialNode::File {
                     mode: Mode::RWXU,
-                    owner: ROOT,
+                    owner: ownership(0, 0),
                     data: Cow::Borrowed(b"lower"),
                 },
             )],
@@ -1235,7 +1334,7 @@ mod timestamps {
     #[test]
     fn overlay_writable_open_and_truncation_preserve_lower_timestamps() {
         for flags in [OFlags::WRONLY, OFlags::WRONLY | OFlags::TRUNC] {
-            let allocators = InodeAllocators::new();
+            let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
             let fs = Resolver::<TestPlatform, _>::new(timestamped_overlay(&allocators));
             let original = fs
                 .open(ROOT, None, "/dir/file", OFlags::RDONLY, Mode::empty())
@@ -1276,7 +1375,7 @@ mod timestamps {
     #[test]
     fn overlay_chmod_preserves_lower_file_and_directory_timestamps() {
         for path in ["/dir/file", "/dir"] {
-            let allocators = InodeAllocators::new();
+            let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
             let fs = Resolver::<TestPlatform, _>::new(timestamped_overlay(&allocators));
             let before = fs.file_status(ROOT, None, path, true).unwrap();
             let mode = Mode::RUSR | Mode::XUSR | Mode::ROTH | Mode::XOTH;
@@ -1296,14 +1395,14 @@ mod timestamps {
 
     #[test]
     fn overlay_set_times_on_lower_symlink_preserves_omitted_times_and_identity() {
-        let allocators = InodeAllocators::new();
+        let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
         let fs = Resolver::<TestPlatform, _>::new(Overlay::<TestPlatform>::new(
             InMem::<TestPlatform>::new_initialized(
                 [(
                     "/",
                     InitialNode::Directory {
                         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                     },
                 )],
                 allocators.next(),
@@ -1356,12 +1455,12 @@ mod timestamps {
 mod in_mem {
     use super::Caller;
     use super::{
-        FileType, InMem, InodeAllocators, Mode, OFlags, ROOT, Resolver, ResolverEntry, SeekWhence,
-        TestPlatform, USER, UserInfo, in_mem_fs,
+        FileType, InMem, InodeAllocators, Mode, OFlags, Privileges, ROOT, Resolver, ResolverEntry,
+        SeekWhence, TestPlatform, USER, in_mem_fs, ownership, subject,
     };
     use crate::fs::errors::{
-        ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError,
-        RmdirError, SymlinkError, UnlinkError,
+        MkdirError, OpenError, PathError, ReadDirError, ReadError, RenameError, RmdirError,
+        SetSecurityError, SymlinkError, UnlinkError,
     };
     use alloc::vec;
     use alloc::vec::Vec;
@@ -1815,22 +1914,19 @@ mod in_mem {
 
         // The owner may keep its user and pick its own group, but not give the file away or
         // pick another group.
-        fs.chown(USER, None, path, true, Some(USER.user), Some(USER.group))
+        fs.chown(USER, None, path, true, Some(1000), Some(1000))
             .expect("Failed to chown as owner");
         for (user, group) in [(Some(123), None), (None, Some(456))] {
             assert!(matches!(
                 fs.chown(USER, None, path, true, user, group),
-                Err(ChownError::NotTheOwner)
+                Err(SetSecurityError::NotTheOwner)
             ));
         }
 
         // A different user may not chown (should fail)
-        let other = UserInfo {
-            user: 500,
-            group: 500,
-        };
+        let other = &subject(500, 500, Privileges::empty());
         match fs.chown(other, None, path, true, Some(789), Some(101)) {
-            Err(ChownError::NotTheOwner) => {
+            Err(SetSecurityError::NotTheOwner) => {
                 // Expected behavior
             }
             Ok(()) => panic!("Non-owner should not be able to chown"),
@@ -1839,7 +1935,7 @@ mod in_mem {
 
         // Test chown on non-existent file (should fail)
         match fs.chown(USER, None, "/nonexistent", true, Some(123), Some(456)) {
-            Err(ChownError::PathError(PathError::NoSuchFileOrDirectory)) => {
+            Err(SetSecurityError::PathError(PathError::NoSuchFileOrDirectory)) => {
                 // Expected behavior
             }
             Ok(()) => panic!("Should not be able to chown non-existent file"),
@@ -1853,6 +1949,233 @@ mod in_mem {
         // Test partial chown (change only group, leave user unchanged)
         fs.chown(ROOT, None, path, true, None, Some(888))
             .expect("Failed to chown group only");
+    }
+
+    #[test]
+    fn owners_change_groups_only_to_groups_they_hold() {
+        let fs = in_mem_fs();
+        drop(
+            fs.open(
+                ROOT,
+                None,
+                "/file",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::RWXU,
+            )
+            .unwrap(),
+        );
+        fs.chown(ROOT, None, "/file", true, Some(1000), Some(0))
+            .unwrap();
+        assert!(matches!(
+            fs.chown(USER, None, "/file", true, None, Some(4242)),
+            Err(SetSecurityError::NotTheOwner)
+        ));
+        let member = &litebox_broker_protocol::authority::Subject {
+            identities: vec![super::IDENTITIES.group(4242)],
+            ..subject(1000, 1000, Privileges::empty())
+        };
+        fs.chown(member, None, "/file", true, None, Some(4242))
+            .unwrap();
+        fs.chown(USER, None, "/file", true, Some(1000), Some(1000))
+            .unwrap();
+
+        // Others change nothing, not even to the current owner, group or mode, though, as on
+        // Linux, changing neither id succeeds.
+        let other = &subject(500, 500, Privileges::empty());
+        assert!(matches!(
+            fs.chown(other, None, "/file", true, Some(1000), Some(1000)),
+            Err(SetSecurityError::NotTheOwner)
+        ));
+        fs.chown(other, None, "/file", true, None, None).unwrap();
+        assert!(matches!(
+            fs.chmod(other, None, "/file", Mode::RWXU),
+            Err(SetSecurityError::NotTheOwner)
+        ));
+    }
+
+    #[test]
+    fn privileges_override_mode_bits() {
+        let fs = in_mem_fs();
+        fs.mkdir(ROOT, None, "/locked", Mode::empty()).unwrap();
+        drop(
+            fs.open(
+                ROOT,
+                None,
+                "/locked/file",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::empty(),
+            )
+            .unwrap(),
+        );
+        fs.open(ROOT, None, "/locked/file", OFlags::RDWR, Mode::empty())
+            .expect("root opens a mode-000 file in a mode-000 directory");
+        assert!(matches!(
+            fs.open(USER, None, "/locked/file", OFlags::RDONLY, Mode::empty()),
+            Err(OpenError::PathError(PathError::NoSearchPerms))
+        ));
+        fs.chown(ROOT, None, "/locked", true, Some(1000), Some(1000))
+            .unwrap();
+        assert!(matches!(
+            fs.open(USER, None, "/locked/file", OFlags::RDONLY, Mode::empty()),
+            Err(OpenError::PathError(PathError::NoSearchPerms))
+        ));
+    }
+
+    /// In a sticky directory only the owners of an entry or of the directory remove or rename it;
+    /// without the sticky bit, write and search permission on the directory suffice.
+    #[test]
+    fn sticky_directories_restrict_removal_to_owners() {
+        let fs = in_mem_fs();
+        let other = &subject(500, 500, Privileges::empty());
+        for sticky in [true, false] {
+            let dir = if sticky { "/sticky" } else { "/open" };
+            let at = |name| alloc::format!("{dir}/{name}");
+            let mode = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+            fs.mkdir(
+                ROOT,
+                None,
+                dir,
+                if sticky { mode | Mode::SVTX } else { mode },
+            )
+            .unwrap();
+            fs.mkdir(other, None, &at("subdir"), Mode::RWXU).unwrap();
+            for name in ["file", "moved"] {
+                drop(
+                    fs.open(
+                        other,
+                        None,
+                        &at(name),
+                        OFlags::CREAT | OFlags::WRONLY,
+                        Mode::RWXU,
+                    )
+                    .unwrap(),
+                );
+            }
+            let rmdir = fs.rmdir(USER, None, &at("subdir"));
+            let unlink = fs.unlink(USER, None, &at("file"));
+            // Renaming an entry onto itself checks nothing.
+            fs.rename(USER, None, &at("moved"), None, &at("moved"))
+                .unwrap();
+            let rename = fs.rename(USER, None, &at("moved"), None, &at("renamed"));
+            if sticky {
+                assert!(matches!(rmdir, Err(RmdirError::NotTheOwner)));
+                assert!(matches!(unlink, Err(UnlinkError::NotTheOwner)));
+                assert!(matches!(rename, Err(RenameError::NotTheOwner)));
+                fs.rmdir(other, None, &at("subdir")).unwrap();
+                fs.unlink(ROOT, None, &at("file")).unwrap();
+            } else {
+                rmdir.unwrap();
+                unlink.unwrap();
+                rename.unwrap();
+            }
+        }
+    }
+
+    /// A set-group-ID directory gives new entries its group, and new directories its flag too, so
+    /// that grandchildren get the group; other directories give the creator's group.
+    #[test]
+    fn setgid_directories_pass_their_group_down() {
+        let fs = in_mem_fs();
+        world_writable_tmp(&fs);
+        fs.mkdir(ROOT, None, "/shared", Mode::RWXU | Mode::RWXG | Mode::RWXO)
+            .unwrap();
+        fs.chown(ROOT, None, "/shared", true, None, Some(4242))
+            .unwrap();
+        fs.chmod(
+            ROOT,
+            None,
+            "/shared",
+            Mode::RWXU | Mode::RWXG | Mode::RWXO | Mode::SGID,
+        )
+        .unwrap();
+        fs.mkdir(USER, None, "/shared/child", Mode::RWXU).unwrap();
+        fs.mkdir(USER, None, "/shared/child/grandchild", Mode::RWXU)
+            .unwrap();
+        drop(
+            fs.open(
+                USER,
+                None,
+                "/shared/child/file",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .unwrap(),
+        );
+        fs.mkdir(USER, None, "/tmp/plain", Mode::RWXU).unwrap();
+        let status = |path| {
+            let status = fs.file_status(USER, None, path, true).unwrap();
+            (
+                super::IDENTITIES.group_id(status.group).unwrap(),
+                status.mode.contains(Mode::SGID),
+            )
+        };
+        assert_eq!(status("/shared/child"), (4242, true));
+        assert_eq!(status("/shared/child/grandchild"), (4242, true));
+        assert_eq!(status("/shared/child/file"), (4242, false));
+        assert_eq!(status("/tmp/plain"), (1000, false));
+    }
+
+    /// Elevation bits are inert and kept: writes, truncation and an owner change leave a file's
+    /// set-user-ID and set-group-ID bits.
+    #[test]
+    fn elevation_bits_survive_writes_truncation_and_chown() {
+        let fs = in_mem_fs();
+        world_writable_root(&fs);
+        let elevation = Mode::SUID | Mode::SGID;
+        let mode = elevation | Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+        let mut fd = fs
+            .open(USER, None, "/file", OFlags::CREAT | OFlags::RDWR, mode)
+            .unwrap();
+        let kept = |fs: &InMemFs| {
+            let status = fs.file_status(USER, None, "/file", true).unwrap();
+            assert_eq!(status.mode & elevation, elevation);
+        };
+        kept(&fs);
+        fs.write(&mut fd, b"data", None).unwrap();
+        kept(&fs);
+        fs.truncate(&mut fd, 1, false).unwrap();
+        kept(&fs);
+        fs.chown(ROOT, None, "/file", true, Some(2000), None)
+            .unwrap();
+        kept(&fs);
+    }
+
+    /// Moving a directory to a new parent changes its `..`, which needs write permission on it;
+    /// renaming it within its parent does not. As on Linux, replacing a non-directory fails on
+    /// the kinds first.
+    #[test]
+    fn moving_a_directory_to_a_new_parent_needs_write_permission_on_it() {
+        let fs = in_mem_fs();
+        world_writable_tmp(&fs);
+        let open = Mode::RWXU | Mode::RWXG | Mode::RWXO;
+        fs.mkdir(ROOT, None, "/other", open).unwrap();
+        fs.mkdir(ROOT, None, "/other/empty", open).unwrap();
+        drop(
+            fs.open(
+                ROOT,
+                None,
+                "/other/file",
+                OFlags::CREAT | OFlags::WRONLY,
+                open,
+            )
+            .unwrap(),
+        );
+        let read_only = Mode::RUSR | Mode::XUSR | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+        fs.mkdir(USER, None, "/tmp/dir", read_only).unwrap();
+        for target in ["/other/dir", "/other/empty"] {
+            assert!(matches!(
+                fs.rename(USER, None, "/tmp/dir", None, target),
+                Err(RenameError::NoWritePerms)
+            ));
+        }
+        assert!(matches!(
+            fs.rename(USER, None, "/tmp/dir", None, "/other/file"),
+            Err(RenameError::NotADirectory)
+        ));
+        fs.rename(USER, None, "/tmp/dir", None, "/tmp/renamed")
+            .unwrap();
+        fs.rename(ROOT, None, "/tmp/renamed", None, "/other/dir")
+            .unwrap();
     }
 
     #[test]
@@ -2369,11 +2692,11 @@ mod in_mem {
         const ALL_PERMS: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
         let directory = || InitialNode::Directory {
             mode: ALL_PERMS,
-            owner: ROOT,
+            owner: ownership(0, 0),
         };
         let symlink = |target: &str| InitialNode::Symlink {
             mode: ALL_PERMS,
-            owner: ROOT,
+            owner: ownership(0, 0),
             target: target.into(),
         };
         let fs: InMemFs = Resolver::new(InMem::new_initialized(
@@ -2384,7 +2707,7 @@ mod in_mem {
                     "/dir/file",
                     InitialNode::File {
                         mode: ALL_PERMS,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                         data: (&[][..]).into(),
                     },
                 ),
@@ -2395,7 +2718,7 @@ mod in_mem {
                     "/blocked",
                     InitialNode::Directory {
                         mode: Mode::empty(),
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                     },
                 ),
                 ("/dotlink", symlink("blocked/../dir/file")),
@@ -2404,7 +2727,7 @@ mod in_mem {
                 ("/dir/a/b/c", directory()),
                 ("/deep-link", symlink("dir/a/b/c")),
             ],
-            InodeAllocators::new().next(),
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
         ));
         let path = |path: &str, flags: OFlags| -> String {
             let entry = fs
@@ -2441,8 +2764,8 @@ mod in_mem {
 mod tar_ro {
     use super::Caller;
     use super::{
-        ArchiveEntry, FileType, InodeAllocators, Mode, OFlags, ROOT, Resolver, TEST_TAR_FILE,
-        TarRo, TestPlatform, USER, build_tar, read_path, tar_ro_fs,
+        ArchiveEntry, FileType, IDENTITIES, InodeAllocators, Mode, OFlags, ROOT, Resolver,
+        TEST_TAR_FILE, TarRo, TestPlatform, USER, build_tar, ownership, read_path, tar_ro_fs,
     };
     use crate::fs::FileStatus;
     use crate::fs::errors::{
@@ -2529,15 +2852,16 @@ mod tar_ro {
 
     #[test]
     fn read_only_errors_precede_file_permission_denials() {
-        use crate::fs::UserInfo;
         use crate::fs::backend::Backend;
         use crate::fs::composer::Composer;
         use crate::fs::inode_allocator::InodeAllocators;
         use crate::fs::resolver::Resolver;
         use crate::fs::tar_ro::TarRo;
         use crate::test_platform::TestPlatform;
+        use crate::test_support::subject;
+        use litebox_broker_protocol::authority::{Privileges, Subject};
 
-        fn check(backend: impl Backend, path: &str, user: UserInfo) {
+        fn check(backend: impl Backend, path: &str, user: &Subject) {
             let fs = Resolver::<TestPlatform, _>::new(backend);
             for flags in [OFlags::WRONLY, OFlags::RDWR, OFlags::RDONLY | OFlags::TRUNC] {
                 assert!(matches!(
@@ -2581,14 +2905,15 @@ mod tar_ro {
             );
             assert_eq!(fs.file_status(user, None, path, true).unwrap().size, 8);
         }
-        let user = UserInfo {
-            user: 4242,
-            group: 4242,
-        };
+        let user = &subject(4242, 4242, Privileges::empty());
         let tar = |allocator| TarRo::new(TEST_TAR_FILE.into(), allocator);
-        check(tar(InodeAllocators::new().next()), "/foo", user);
         check(
-            Composer::<TestPlatform>::builder()
+            tar(InodeAllocators::new(crate::test_support::FILE_SERVICE).next()),
+            "/foo",
+            user,
+        );
+        check(
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/tar", tar)
                 .build()
                 .unwrap(),
@@ -2681,7 +3006,7 @@ mod tar_ro {
                 ArchiveEntry::file("usr/bin/busybox", 0o755, b"busybox"),
                 ArchiveEntry::file("usr/lib/libc.so", 0o644, b"libc"),
                 ArchiveEntry::symlink("lib", "usr/lib"),
-                ArchiveEntry::dir("bin", 0o755, u64::from(USER.user)),
+                ArchiveEntry::dir("bin", 0o755, 1000),
                 ArchiveEntry::symlink("bin/sh", "/usr/bin/busybox"),
                 ArchiveEntry::symlink("bin/ash", "sh"),
                 ArchiveEntry::symlink("bin/up", "../lib/../../../usr/lib/libc.so"),
@@ -2828,13 +3153,13 @@ mod tar_ro {
             ExtensionMode::Gnu,
             &[
                 ArchiveEntry::file("guest", 0o755, b"guest"),
-                ArchiveEntry::dir("run/containers/a/rootfs", 0o750, u64::from(USER.user)),
+                ArchiveEntry::dir("run/containers/a/rootfs", 0o750, 1000),
                 ArchiveEntry::file("run/containers/a/rootfs/etc/data", 0o644, b"a"),
                 ArchiveEntry::hard_link(
                     "run/containers/a/rootfs/alias",
                     "run/containers/a/rootfs/etc/data",
                 ),
-                ArchiveEntry::dir("run/containers/b/rootfs", 0o755, u64::from(ROOT.user)),
+                ArchiveEntry::dir("run/containers/b/rootfs", 0o755, 0),
                 ArchiveEntry::file("run/containers/b/rootfs/data", 0o644, b"b"),
                 // A root without an entry of its own, whose mode and owner are unknown.
                 ArchiveEntry::file("run/containers/e/rootfs/data", 0o644, b"e"),
@@ -2842,7 +3167,11 @@ mod tar_ro {
                 ArchiveEntry::file("run/containers/d/other", 0o644, b"d"),
             ],
         );
-        let mut roots = TarRo::new(tar, InodeAllocators::new().next()).container_roots();
+        let mut roots = TarRo::new(
+            tar,
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+        )
+        .container_roots();
         assert_eq!(
             roots
                 .iter()
@@ -2854,7 +3183,7 @@ mod tar_ro {
         let (_, a) = roots.remove(0);
         assert_eq!(
             a.root_mode_and_owner(),
-            (Mode::from_bits(0o750).unwrap(), USER)
+            (Mode::from_bits(0o750).unwrap(), ownership(1000, 1000))
         );
         let fs = Resolver::<TestPlatform, _>::new(a);
         assert_eq!(read_path(&fs, "/etc/data").1, b"a");
@@ -2872,7 +3201,7 @@ mod tar_ro {
 
     #[test]
     fn directory_entries_set_mode_and_owner() {
-        let root = u64::from(ROOT.user);
+        let root = 0;
         let fs = tar_ro_fs(build_tar(
             ExtensionMode::Gnu,
             &[
@@ -2883,18 +3212,24 @@ mod tar_ro {
                 ArchiveEntry::file("/before/file", 0o644, b""),
                 ArchiveEntry::dir("wide", 0o555, 70000),
                 ArchiveEntry::file("implicit/file", 0o644, b""),
+                ArchiveEntry::dir("implicit_wide/dir", 0o755, 70000),
             ],
         ));
         let status = |path| {
             let status = fs.file_status(ROOT, None, path, true).unwrap();
             assert_eq!(status.file_type, FileType::Directory);
-            (status.mode.bits(), status.owner.user, status.owner.group)
+            (
+                status.mode.bits(),
+                IDENTITIES.owner_id(status.owner).unwrap(),
+                IDENTITIES.group_id(status.group).unwrap(),
+            )
         };
         assert_eq!(status("/"), (0o755, 0, 0));
         assert_eq!(status("/after"), (0o750, 0, 0));
         assert_eq!(status("/before"), (0o700, 1234, 1234));
         assert_eq!(status("/wide"), (0o555, 70000, 70000));
-        assert_eq!(status("/implicit"), (0o777, USER.user, USER.group));
+        assert_eq!(status("/implicit"), (0o777, 1000, 1000));
+        assert_eq!(status("/implicit_wide"), (0o777, 70000, 70000));
 
         assert!(matches!(
             fs.open(USER, None, "/after/file", OFlags::RDONLY, Mode::empty()),
@@ -2902,12 +3237,72 @@ mod tar_ro {
         ));
     }
 
+    /// The root of an archive without entries has the empty-archive owner, not the system's.
+    #[test]
+    fn an_empty_archive_root_keeps_its_owner() {
+        use crate::fs::tar_ro::EMPTY_TAR_FILE;
+        use crate::test_support::FILE_SERVICE;
+
+        let owner = FILE_SERVICE.empty_archive;
+        assert_ne!(owner, FILE_SERVICE.system);
+        for archive in [EMPTY_TAR_FILE.into(), build_tar(ExtensionMode::Gnu, &[])] {
+            let tar = TarRo::new(archive.clone(), InodeAllocators::new(FILE_SERVICE).next());
+            assert_eq!(tar.root_mode_and_owner().1, owner);
+            let status = tar_ro_fs(archive)
+                .file_status(ROOT, None, "/", true)
+                .unwrap();
+            assert_eq!((status.owner, status.group), (owner.owner, owner.group));
+        }
+    }
+
+    /// Owners above 65535 keep their ids rather than read as the overflow id 65534, which only an
+    /// entry genuinely owned by 65534 matches; ids too wide for a principal match no one.
+    #[test]
+    fn wide_owners_match_only_themselves() {
+        use super::subject;
+        use litebox_broker_protocol::authority::{Principal, Privileges};
+
+        let fs = tar_ro_fs(build_tar(
+            ExtensionMode::Gnu,
+            &[
+                ArchiveEntry::dir("wide", 0o700, 70000),
+                ArchiveEntry::dir("overflow", 0o700, 65534),
+            ],
+        ));
+        let search = |owner, path| {
+            fs.file_status(
+                &subject(owner, owner, Privileges::empty()),
+                None,
+                path,
+                true,
+            )
+            .map(|_| ())
+        };
+        assert!(matches!(
+            search(65534, "/wide/x"),
+            Err(FileStatusError::PathError(PathError::NoSearchPerms))
+        ));
+        for (owner, path) in [(70000, "/wide/x"), (65534, "/overflow/x")] {
+            assert!(matches!(
+                search(owner, path),
+                Err(FileStatusError::PathError(PathError::NoSuchFileOrDirectory))
+            ));
+        }
+
+        let fs = tar_ro_fs(pax_archive(&[("uid", "4294968296"), ("gid", "4294968296")]));
+        let status = fs.file_status(ROOT, None, "/file", true).unwrap();
+        assert_eq!(
+            (status.owner, status.group),
+            (Principal::UNMAPPED, Principal::UNMAPPED)
+        );
+    }
+
     #[test]
     fn long_paths_and_link_targets_round_trip() {
         let directory = "d".repeat(150);
         let long_path = alloc::format!("{directory}/{}", "f".repeat(150));
         let long_target = alloc::format!("/{long_path}");
-        let allocators = InodeAllocators::new();
+        let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
         for extension_mode in [ExtensionMode::Gnu, ExtensionMode::Pax] {
             let fs = Resolver::<TestPlatform, _>::new(TarRo::new(
                 build_tar(
@@ -2937,7 +3332,7 @@ mod tar_ro {
 
     #[test]
     fn read_only_errors_precede_directory_write_denials() {
-        let root = u64::from(ROOT.user);
+        let root = 0;
         let fs = tar_ro_fs(build_tar(
             ExtensionMode::Gnu,
             &[
@@ -3006,12 +3401,12 @@ mod tar_ro {
         use crate::fs::read_only::ReadOnly;
 
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", |allocator| {
                     let archive = build_tar(
                         ExtensionMode::Gnu,
                         &[
-                            ArchiveEntry::dir("ro", 0o755, u64::from(ROOT.user)),
+                            ArchiveEntry::dir("ro", 0o755, 0),
                             ArchiveEntry::file("ro/file", 0o644, b"data"),
                         ],
                     );
@@ -3034,14 +3429,16 @@ mod tar_ro {
                 ("/ro/missing", "/tmp/new"),
                 ("/tmp/missing", "/new"),
                 ("/ro/file", "/mnt/new"),
+                ("/tmp", "/mnt/new"),
+                ("/mnt", "/tmp/new"),
             ] {
                 assert!(
                     matches!(
                         fs.rename(user, None, old, None, new),
                         Err(RenameError::CrossDevice)
                     ),
-                    "{old} -> {new} as {}",
-                    user.user
+                    "{old} -> {new} as {:?}",
+                    user.owner
                 );
             }
             for (old, new) in [
@@ -3054,8 +3451,8 @@ mod tar_ro {
                         fs.rename(user, None, old, None, new),
                         Err(RenameError::ReadOnlyFileSystem)
                     ),
-                    "{old} -> {new} as {}",
-                    user.user
+                    "{old} -> {new} as {:?}",
+                    user.owner
                 );
             }
         }
@@ -3088,7 +3485,7 @@ mod tar_ro {
         use crate::fs::read_only::ReadOnly;
 
         for nested in [false, true] {
-            let mut builder = Composer::<TestPlatform>::builder()
+            let mut builder = Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .mount("/ro", |allocator| {
                     ReadOnly::new(InMem::<TestPlatform>::new_initialized(
@@ -3100,7 +3497,7 @@ mod tar_ro {
                                     | Mode::XGRP
                                     | Mode::ROTH
                                     | Mode::XOTH,
-                                owner: ROOT,
+                                owner: ownership(0, 0),
                             },
                         )],
                         allocator,
@@ -3264,8 +3661,8 @@ mod tar_ro {
 mod overlay {
     use super::Caller;
     use super::{
-        FileType, InodeAllocator, Mode, OFlags, Overlay, Resolver, SeekWhence, TEST_TAR_FILE,
-        TestPlatform, USER, UserInfo,
+        FileType, InodeAllocator, Mode, OFlags, Overlay, Resolver, SeekWhence, Subject,
+        TEST_TAR_FILE, TestPlatform, USER, ownership,
     };
     use crate::fs::errors::{FileStatusError, OpenError, PathError, RmdirError, WalkError};
     use crate::fs::in_mem::{InMem, InitialNode};
@@ -3274,7 +3671,7 @@ mod overlay {
     extern crate std;
 
     /// The user these tests act as, and so the owner of anything they are set up as having created.
-    const ACTING_USER: UserInfo = USER;
+    const ACTING_USER: &Subject = USER;
     const ALL_PERMS: Mode = Mode::RWXU.union(Mode::RWXG).union(Mode::RWXO);
 
     /// An upper backend whose root is writable by the acting user, holding `entries`.
@@ -3290,7 +3687,7 @@ mod overlay {
                     "/",
                     InitialNode::Directory {
                         mode: ALL_PERMS,
-                        owner: UserInfo::ROOT,
+                        owner: ownership(0, 0),
                     },
                 )]
                 .into_iter()
@@ -3356,47 +3753,41 @@ mod overlay {
             .unwrap();
         fs.chown_handle(super::ROOT, &file, Some(5), Some(6))
             .unwrap();
+        let status = fs.handle_status(Caller::default(), &other).unwrap();
         assert_eq!(
-            fs.handle_status(Caller::default(), &other).unwrap().owner,
-            UserInfo { user: 5, group: 6 }
+            (status.owner, status.group),
+            (
+                crate::test_support::IDENTITIES.owner(5),
+                crate::test_support::IDENTITIES.group(6)
+            )
         );
         let dir = fs
             .open(USER, None, "bar", OFlags::RDONLY, Mode::empty())
             .unwrap();
         fs.chown_handle(super::ROOT, &dir, Some(7), None).unwrap();
         assert_eq!(
-            fs.handle_status(Caller::default(), &dir)
-                .unwrap()
-                .owner
-                .user,
-            7
+            fs.handle_status(Caller::default(), &dir).unwrap().owner,
+            crate::test_support::IDENTITIES.owner(7)
         );
         // The copied-up directory is the one its name now reaches.
         fs.chown_handle(super::ROOT, &dir, Some(8), None).unwrap();
         assert_eq!(
             fs.file_status(super::ROOT, None, "bar", true)
                 .unwrap()
-                .owner
-                .user,
-            8
+                .owner,
+            crate::test_support::IDENTITIES.owner(8)
         );
         fs.chmod(super::ROOT, None, "bar", ALL_PERMS).unwrap();
         fs.unlink(super::ROOT, None, "bar/baz").unwrap();
         fs.rmdir(super::ROOT, None, "bar").unwrap();
         assert_eq!(
-            fs.handle_status(Caller::default(), &dir)
-                .unwrap()
-                .owner
-                .user,
-            8
+            fs.handle_status(Caller::default(), &dir).unwrap().owner,
+            crate::test_support::IDENTITIES.owner(8)
         );
         fs.chown_handle(super::ROOT, &dir, Some(9), None).unwrap();
         assert_eq!(
-            fs.handle_status(Caller::default(), &dir)
-                .unwrap()
-                .owner
-                .user,
-            9
+            fs.handle_status(Caller::default(), &dir).unwrap().owner,
+            crate::test_support::IDENTITIES.owner(9)
         );
     }
 
@@ -3581,14 +3972,14 @@ mod overlay {
                 "/upperdir",
                 InitialNode::Directory {
                     mode: ALL_PERMS,
-                    owner: ACTING_USER,
+                    owner: ownership(1000, 1000),
                 },
             ),
             (
                 "/upperfile",
                 InitialNode::File {
                     mode: Mode::RWXU,
-                    owner: ACTING_USER,
+                    owner: ownership(1000, 1000),
                     data: alloc::borrow::Cow::Borrowed(b""),
                 },
             ),
@@ -3709,14 +4100,14 @@ mod overlay {
                 "/upperdir",
                 InitialNode::Directory {
                     mode: ALL_PERMS,
-                    owner: ACTING_USER,
+                    owner: ownership(1000, 1000),
                 },
             ),
             (
                 "/upperfile",
                 InitialNode::File {
                     mode: Mode::RWXU,
-                    owner: ACTING_USER,
+                    owner: ownership(1000, 1000),
                     data: alloc::borrow::Cow::Borrowed(b""),
                 },
             ),
@@ -4155,7 +4546,7 @@ mod overlay {
 
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let allocators = InodeAllocators::new();
+            let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
             let lower = Overlay::<TestPlatform>::new(
                 upper([])(allocators.next()),
                 TarRo::new(TEST_TAR_FILE.into(), allocators.next()),
@@ -4168,14 +4559,14 @@ mod overlay {
                             "/",
                             InitialNode::Directory {
                                 mode: ALL_PERMS,
-                                owner: UserInfo::ROOT,
+                                owner: ownership(0, 0),
                             },
                         ),
                         (
                             "/link",
                             InitialNode::Symlink {
                                 mode: ALL_PERMS,
-                                owner: USER,
+                                owner: ownership(1000, 1000),
                                 target: "/bar/baz".into(),
                             },
                         ),
@@ -4186,7 +4577,7 @@ mod overlay {
                 allocators.next(),
             );
             let fs = Resolver::<TestPlatform, _>::new(
-                Composer::<TestPlatform>::builder()
+                Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                     .mount("/", |allocator| {
                         Overlay::<TestPlatform>::new(nested_upper, lower, allocator)
                     })
@@ -4639,7 +5030,7 @@ mod devices {
         provider: Arc<TestStdioProvider>,
     ) -> Resolver<TestPlatform, Composer<TestPlatform>> {
         Resolver::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/dev", |allocator| {
                     Devices::new(allocator, provider, Arc::new(TestRandomProvider))
                 })
@@ -5021,7 +5412,7 @@ mod devices {
 }
 
 mod composed {
-    use super::{InMem, Mode, OFlags, Resolver, TestPlatform, USER, UserInfo};
+    use super::{InMem, Mode, OFlags, Resolver, TestPlatform, USER, ownership};
     use crate::fs::composer::Composer;
     use crate::fs::devices::Devices;
     use crate::fs::errors::{MkdirError, SymlinkError};
@@ -5036,14 +5427,14 @@ mod composed {
         provider: Arc<TestStdioProvider>,
     ) -> Resolver<TestPlatform, Composer<TestPlatform>> {
         Resolver::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", |allocator| {
                     InMem::<TestPlatform>::new_initialized(
                         [(
                             "/",
                             InitialNode::Directory {
                                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                                owner: UserInfo::ROOT,
+                                owner: ownership(0, 0),
                             },
                         )],
                         allocator,
@@ -5126,7 +5517,9 @@ mod composed {
 }
 
 mod shared_mapping {
-    use super::{Caller, InMem, InodeAllocators, Mode, OFlags, ROOT, Resolver, TestPlatform, USER};
+    use super::{
+        Caller, InMem, InodeAllocators, Mode, OFlags, ROOT, Resolver, TestPlatform, USER, ownership,
+    };
     use crate::fs::errors::{MapSharedError, OpenError, TruncateError, WriteError};
     use crate::fs::in_mem::InitialNode;
     use crate::fs::shared_storage::test_memory::VecMemoryProvider;
@@ -5142,8 +5535,10 @@ mod shared_mapping {
         limit: &Arc<SharedFileLimit>,
     ) -> (InMem<TestPlatform>, Arc<VecMemoryProvider>) {
         let provider = Arc::new(VecMemoryProvider::new(false));
-        let fs = InMem::<TestPlatform>::new(InodeAllocators::new().next())
-            .with_shared_memory(provider.clone(), Arc::clone(limit));
+        let fs = InMem::<TestPlatform>::new(
+            InodeAllocators::new(crate::test_support::FILE_SERVICE).next(),
+        )
+        .with_shared_memory(provider.clone(), Arc::clone(limit));
         (fs, provider)
     }
 
@@ -5319,7 +5714,7 @@ mod shared_mapping {
             Arc::new(FailingProvider),
             Arc::new(VecMemoryProvider::new(false).with_capacity(4)),
         ];
-        let allocators = InodeAllocators::new();
+        let allocators = InodeAllocators::new(crate::test_support::FILE_SERVICE);
         for provider in providers {
             let limit = Arc::new(SharedFileLimit::new(1));
             let backend = InMem::<TestPlatform>::new(allocators.next())
@@ -5354,7 +5749,7 @@ mod shared_mapping {
                     "/",
                     InitialNode::Directory {
                         mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                        owner: ROOT,
+                        owner: ownership(0, 0),
                     },
                 )],
                 allocator,
@@ -5403,7 +5798,7 @@ mod shared_mapping {
 
         let provider = Arc::new(VecMemoryProvider::new(false));
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount("/", InMem::<TestPlatform>::new)
                 .mount("/shared", |allocator| {
                     InMem::<TestPlatform>::new(allocator).with_shared_memory(
@@ -5440,14 +5835,14 @@ mod shared_mapping {
 
         let provider = Arc::new(VecMemoryProvider::new(true).with_capacity(12));
         let fs = Resolver::<TestPlatform, _>::new(
-            Composer::<TestPlatform>::builder()
+            Composer::<TestPlatform>::builder(crate::test_support::FILE_SERVICE)
                 .mount_nestable("/", |allocators| {
                     let upper = InMem::<TestPlatform>::new_initialized(
                         [(
                             "/",
                             InitialNode::Directory {
                                 mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
-                                owner: ROOT,
+                                owner: ownership(0, 0),
                             },
                         )],
                         allocators.next(),

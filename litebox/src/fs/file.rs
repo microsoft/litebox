@@ -7,12 +7,13 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use litebox_broker_protocol::authority::Principal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use litebox_broker_protocol::fs::{
-    DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode as Mode,
-    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileUser as UserInfo,
-    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileTimes,
+    AccessMasks, DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError,
+    FileMode as Mode, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags,
+    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileSecurity, SetFileTimes,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
@@ -20,6 +21,7 @@ use litebox_platform::time::TimeProvider;
 
 use crate::broker::error::BrokerControlError;
 use crate::broker::{BrokerControl, BrokerPollableRegistry};
+use crate::credential::RegisteredSubject;
 use crate::event::Events;
 use crate::event::polling::{Pollee, TryOpError};
 use crate::event::wait::WaitContext;
@@ -27,8 +29,8 @@ use crate::{LiteBox, sync};
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 
 use super::errors::{
-    ChmodError, ChownError, FilePathError, FileStatusError, LockError, MkdirError, OpenError,
-    PathError, ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetTimesError,
+    CheckAccessError, FilePathError, FileStatusError, LockError, MkdirError, OpenError, PathError,
+    ReadDirError, ReadError, RenameError, RmdirError, SeekError, SetSecurityError, SetTimesError,
     SharedObjectError, StatusFlagsError, SymlinkError, SyncError, TerminalControlError,
     TruncateError, UnlinkError, WalkError, WriteError,
 };
@@ -114,8 +116,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
                 _ => PathAnchor::None,
             });
         }
+        if matches!(dir, DirectoryAnchor::None) {
+            return Err(FileError::InvalidPathname);
+        }
+        Self::anchor(broker, dir)
+    }
+
+    fn anchor(
+        broker: &Arc<dyn BrokerControl>,
+        dir: DirectoryAnchor<'_, Platform>,
+    ) -> Result<PathAnchor, FileError> {
         match dir {
-            DirectoryAnchor::None => Err(FileError::InvalidPathname),
+            DirectoryAnchor::None => Ok(PathAnchor::None),
             DirectoryAnchor::Cwd { pending_child } => Ok(PathAnchor::Cwd { pending_child }),
             DirectoryAnchor::Fd {
                 fd,
@@ -143,7 +155,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(OpenError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         Ok(broker
-            .chdir(pending_child, dir, path, context.acting_user())
+            .chdir(pending_child, dir, path, context.subject())
             .map_err(|_| OpenError::Io)??)
     }
 
@@ -164,7 +176,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     ) -> Result<(), SetTimesError> {
         let broker = self.broker_control().ok_or(SetTimesError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
-        Ok(broker.set_path_times(dir, path, context.acting_user(), times, follow)??)
+        Ok(broker.set_path_times(dir, path, context.subject(), times, follow)??)
     }
 
     /// Opens a file. A relative `path` resolves from `dir`; an absolute path ignores `dir`.
@@ -194,7 +206,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             .open_file(
                 dir,
                 path,
-                context.acting_user(),
+                context.subject(),
                 access,
                 flags,
                 mode & Mode::SUPPORTED,
@@ -225,7 +237,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
             pending_child,
             dir,
             path,
-            context.acting_user(),
+            context.subject(),
             access,
             flags,
             mode & Mode::SUPPORTED,
@@ -302,46 +314,57 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         Ok(File::new(self, broker, handle))
     }
 
-    /// Change the permissions of a file. See [`Self::open_file`] for the rules on `dir`.
-    pub fn chmod_file<'a>(
-        &self,
-        context: &Context,
-        dir: impl Into<DirectoryAnchor<'a, Platform>>,
-        path: &str,
-        mode: Mode,
-    ) -> Result<(), ChmodError> {
-        let broker = self.broker_control().ok_or(ChmodError::Io)?;
-        let dir = Self::path_anchor(&broker, dir, path)?;
-        broker
-            .chmod_file(dir, path, context.acting_user(), mode & Mode::SUPPORTED)
-            .map_err(|_| ChmodError::Io)?
-            .map_err(ChmodError::from)
-    }
-
-    /// Change the owner of a file. Unless `follow_symlinks`, a final symbolic link is changed
-    /// itself. See [`Self::open_file`] for the rules on `dir`.
-    pub fn chown_file<'a>(
+    /// Changes the owner, group or access of a file. Unless `follow_symlinks`, a final symbolic
+    /// link is changed itself. See [`Self::open_file`] for the rules on `dir`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the context, the target, and one parameter per change"
+    )]
+    pub fn set_file_security<'a>(
         &self,
         context: &Context,
         dir: impl Into<DirectoryAnchor<'a, Platform>>,
         path: &str,
         follow_symlinks: bool,
-        user: Option<u32>,
-        group: Option<u32>,
-    ) -> Result<(), ChownError> {
-        let broker = self.broker_control().ok_or(ChownError::Io)?;
+        owner: Option<Principal>,
+        group: Option<Principal>,
+        access: Option<Mode>,
+    ) -> Result<(), SetSecurityError> {
+        let broker = self.broker_control().ok_or(SetSecurityError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
+        let change = SetFileSecurity {
+            owner,
+            group,
+            access: access.map(|mode| mode & Mode::SUPPORTED),
+        };
         broker
-            .chown_file(
-                dir,
-                path,
-                context.acting_user(),
-                follow_symlinks,
-                user,
-                group,
-            )
-            .map_err(|_| ChownError::Io)?
-            .map_err(ChownError::from)
+            .set_file_security(dir, path, context.subject(), follow_symlinks, change)
+            .map_err(|_| SetSecurityError::Io)?
+            .map_err(SetSecurityError::from)
+    }
+
+    /// Checks whether the context's subject holds `rights` on a file, for the search of the path
+    /// too. An empty `path` names `dir` itself (the working directory, or `/` without one, for
+    /// [`DirectoryAnchor::Cwd`]); otherwise see [`Self::open_file`] for the rules on `dir`. An
+    /// empty mask checks that the file exists.
+    pub fn check_file_access<'a>(
+        &self,
+        context: &Context,
+        dir: impl Into<DirectoryAnchor<'a, Platform>>,
+        path: &str,
+        follow_symlinks: bool,
+        rights: AccessMasks,
+    ) -> Result<(), CheckAccessError> {
+        let broker = self.broker_control().ok_or(CheckAccessError::Io)?;
+        let dir = if path.is_empty() {
+            Self::anchor(&broker, dir.into())?
+        } else {
+            Self::path_anchor(&broker, dir, path)?
+        };
+        broker
+            .check_file_access(dir, path, context.subject(), follow_symlinks, rights)
+            .map_err(|_| CheckAccessError::Io)?
+            .map_err(CheckAccessError::from)
     }
 
     /// Create a symbolic link at `linkpath`, storing `target` verbatim. A relative `linkpath`
@@ -360,7 +383,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(SymlinkError::Io)?;
         let dir = Self::path_anchor(&broker, dir, linkpath)?;
         broker
-            .symlink_file(target, dir, linkpath, context.acting_user())
+            .symlink_file(target, dir, linkpath, context.subject())
             .map_err(|_| SymlinkError::Io)?
             .map_err(SymlinkError::from)
     }
@@ -375,7 +398,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(UnlinkError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .unlink_file(dir, path, context.acting_user())
+            .unlink_file(dir, path, context.subject())
             .map_err(|_| UnlinkError::Io)?
             .map_err(UnlinkError::from)
     }
@@ -396,7 +419,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let old_dir = Self::path_anchor(&broker, old_dir, old_path)?;
         let new_dir = Self::path_anchor(&broker, new_dir, new_path)?;
         broker
-            .rename_file(old_dir, old_path, new_dir, new_path, context.acting_user())
+            .rename_file(old_dir, old_path, new_dir, new_path, context.subject())
             .map_err(|_| RenameError::Io)?
             .map_err(RenameError::from)
     }
@@ -412,7 +435,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(MkdirError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .mkdir_file(dir, path, context.acting_user(), mode & Mode::SUPPORTED)
+            .mkdir_file(dir, path, context.subject(), mode & Mode::SUPPORTED)
             .map_err(|_| MkdirError::Io)?
             .map_err(MkdirError::from)
     }
@@ -437,7 +460,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         }
         Self::path_anchor(&broker, DirectoryAnchor::None, target)?;
         broker
-            .mount(operation, source, target, context.acting_user())
+            .mount(operation, source, target, context.subject())
             .map_err(|_| FileError::Io)?
     }
 
@@ -451,7 +474,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(RmdirError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .rmdir_file(dir, path, context.acting_user())
+            .rmdir_file(dir, path, context.subject())
             .map_err(|_| RmdirError::Io)?
             .map_err(RmdirError::from)
     }
@@ -470,7 +493,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(FileStatusError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .path_file_status(dir, path, context.acting_user(), follow_symlinks)
+            .path_file_status(dir, path, context.subject(), follow_symlinks)
             .map_err(|_| FileStatusError::Io)?
             .map_err(FileStatusError::from)
     }
@@ -486,45 +509,29 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         let broker = self.broker_control().ok_or(WalkError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
         broker
-            .read_link_file(dir, path, context.acting_user())
+            .read_link_file(dir, path, context.subject())
             .map_err(|_| WalkError::Io)?
             .map_err(WalkError::from)
     }
 }
 
-/// Caller-owned filesystem context holding the acting user.
+/// Caller-owned filesystem context: the registered subject its operations act as.
 #[derive(Clone, Debug)]
 pub struct Context {
-    user_info: UserInfo,
+    subject: Arc<RegisteredSubject>,
 }
 
 impl Context {
-    /// The user that operations on this context act as.
+    /// A context whose operations act as `subject`.
     #[must_use]
-    pub fn acting_user(&self) -> UserInfo {
-        self.user_info
+    pub fn new(subject: Arc<RegisteredSubject>) -> Self {
+        Self { subject }
     }
 
-    /// Set the user that operations on this context act as.
-    pub fn set_acting_user(&mut self, user: UserInfo) {
-        self.user_info = user;
-    }
-
-    /// A new default context for a non-root user.
+    /// The handle of the subject that operations on this context act as.
     #[must_use]
-    pub fn new() -> Self {
-        Self {
-            user_info: UserInfo {
-                user: 1000,
-                group: 1000,
-            },
-        }
-    }
-}
-
-impl Default for Context {
-    fn default() -> Self {
-        Self::new()
+    pub fn subject(&self) -> ObjectHandle {
+        self.subject.handle()
     }
 }
 
@@ -675,10 +682,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> File<Platform> {
             .map_err(FileStatusError::from)
     }
 
-    /// Changes this open file's access and modification timestamps as `user`.
-    pub fn set_times(&self, user: UserInfo, times: &SetFileTimes) -> Result<(), SetTimesError> {
+    /// Changes this open file's access and modification timestamps as the context's subject.
+    pub fn set_times(&self, context: &Context, times: &SetFileTimes) -> Result<(), SetTimesError> {
         self.broker
-            .set_file_times(self.handle, user, times)?
+            .set_file_times(self.handle, context.subject(), times)?
             .map_err(SetTimesError::from)
     }
 
@@ -1010,7 +1017,7 @@ impl From<FileError> for SyncError {
     }
 }
 
-impl From<FileError> for ChmodError {
+impl From<FileError> for SetSecurityError {
     fn from(error: FileError) -> Self {
         if let Some(error) = path_error(error) {
             return error.into();
@@ -1025,15 +1032,15 @@ impl From<FileError> for ChmodError {
     }
 }
 
-impl From<FileError> for ChownError {
+impl From<FileError> for CheckAccessError {
     fn from(error: FileError) -> Self {
         if let Some(error) = path_error(error) {
             return error.into();
         }
         match error {
-            FileError::NotSupported => Self::NotSupported,
-            FileError::NotOwner => Self::NotTheOwner,
+            FileError::AccessNotAllowed => Self::AccessNotAllowed,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
+            FileError::NotSupported => Self::NotSupported,
             _ => Self::Io,
         }
     }
@@ -1077,6 +1084,7 @@ impl From<FileError> for UnlinkError {
         match error {
             FileError::NoWritePermissions => Self::NoWritePerms,
             FileError::IsDirectory => Self::IsADirectory,
+            FileError::NotOwner => Self::NotTheOwner,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,
         }
@@ -1096,6 +1104,7 @@ impl From<FileError> for RenameError {
             FileError::IsDirectory => Self::IsADirectory,
             FileError::NotDirectory => Self::NotADirectory,
             FileError::NotEmpty => Self::NotEmpty,
+            FileError::NotOwner => Self::NotTheOwner,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,
         }
@@ -1126,6 +1135,7 @@ impl From<FileError> for RmdirError {
             FileError::Busy => Self::Busy,
             FileError::NotEmpty => Self::NotEmpty,
             FileError::NotDirectory => Self::NotADirectory,
+            FileError::NotOwner => Self::NotTheOwner,
             FileError::ReadOnlyFs => Self::ReadOnlyFileSystem,
             _ => Self::Io,
         }
@@ -1174,10 +1184,15 @@ mod tests {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicU64, Ordering};
 
+    use alloc::vec::Vec;
     use litebox_broker_local::test_support::test_broker_local;
+    use litebox_broker_protocol::authority::{
+        DomainId, Principal, PrincipalId, Privileges, Subject,
+    };
     use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags, OpenFileResponse};
     use litebox_broker_protocol::message::{
         BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult, FileRequest, FileResponse,
+        ProcessRequest, ProcessResponse,
     };
     use litebox_broker_protocol::{ObjectHandle, fs::PathAnchor};
     use litebox_broker_transport::channel::LocalCallChannel;
@@ -1187,7 +1202,8 @@ mod tests {
     use crate::LiteBox;
     use crate::platform::mock::MockPlatform;
 
-    /// Serves only absolute opens, so any other request reaching it fails the test.
+    /// Serves only absolute opens and subject registrations, so any other request reaching it fails
+    /// the test.
     struct OpenOnlyChannel {
         next_handle: AtomicU64,
     }
@@ -1201,6 +1217,11 @@ mod tests {
                     BrokerResult::File(FileResponse::Open(OpenFileResponse {
                         handle: ObjectHandle(self.next_handle.fetch_add(1, Ordering::SeqCst)),
                     }))
+                }
+                BrokerOperation::Process(ProcessRequest::CreateSubject(_)) => {
+                    BrokerResult::Process(ProcessResponse::CreateSubject(ObjectHandle(
+                        self.next_handle.fetch_add(1, Ordering::SeqCst),
+                    )))
                 }
                 BrokerOperation::CloseObject(_) => BrokerResult::ObjectClosed,
                 request => panic!("unexpected broker request: {request:?}"),
@@ -1224,15 +1245,28 @@ mod tests {
         LiteBox::new_with_broker_local(MockPlatform::new(), local)
     }
 
+    fn context(litebox: &LiteBox<MockPlatform>) -> Context {
+        let principal = Principal {
+            domain: DomainId(1),
+            id: PrincipalId(0),
+        };
+        let subject = Subject {
+            owner: principal,
+            group: principal,
+            identities: Vec::new(),
+            privileges: Privileges::empty(),
+        };
+        Context::new(Arc::new(litebox.register_subject(&subject).unwrap()))
+    }
+
     /// Handle numbers are scoped to a broker connection, so a directory from another connection,
     /// whose number may name an unrelated object here, is refused without sending the request.
     #[test]
     fn relative_paths_refuse_a_directory_from_another_connection() {
         let (first, second) = (litebox(), litebox());
-        let context = Context::new();
         let foreign = first
             .open_file(
-                &context,
+                &context(&first),
                 None,
                 "/",
                 FileAccessMode::ReadOnly,
@@ -1242,7 +1276,7 @@ mod tests {
             .unwrap();
         assert!(
             second
-                .mkdir_file(&context, Some(&foreign), "dir", FileMode::RWXU)
+                .mkdir_file(&context(&second), Some(&foreign), "dir", FileMode::RWXU)
                 .is_err()
         );
     }

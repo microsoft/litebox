@@ -16,7 +16,7 @@ use litebox_broker_protocol::fd::{
     FdSocketOperation as Op, FdSocketSetting, SocketBuffer, SocketDestination, SocketReceive,
     SocketSend, SocketTarget,
 };
-use litebox_broker_protocol::fs::{FileOpenFlags, FileUser};
+use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 use litebox_broker_protocol::socket::{
@@ -246,7 +246,7 @@ fn fd_socket_io_uses_association_shared_buffers() {
     let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
     let connect_to = |address| Op::Connect {
         address: Some(FdSocketAddress::Inet(address)),
-        user: FileUser::ROOT,
+        subject: ObjectHandle::default(),
         restart: false,
     };
     let connect = connect_to(peer);

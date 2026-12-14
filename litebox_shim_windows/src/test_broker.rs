@@ -22,7 +22,10 @@ use litebox_broker_core::{
     fs::{in_mem::InitialNode, resolver::Resolver},
     random::{RandomProvider, RandomProviderError},
     stdio::{StdioProvider, UnsupportedStdioProvider},
-    test_support::{FailingRandomProvider, TestBroker, TestBrokerBuilder},
+    test_support::{
+        FILE_SERVICE, FailingRandomProvider, GROUP_DOMAIN, OWNER_DOMAIN, TestBroker,
+        TestBrokerBuilder, deployment_setting,
+    },
 };
 use litebox_broker_host::{
     BrokerHostError,
@@ -45,9 +48,10 @@ pub(crate) fn litebox(platform: &'static TestPlatform) -> (litebox::LiteBox<Test
 }
 
 fn test_broker() -> TestBroker {
-    TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .build()
     .expect("a test process may build only one broker core")
 }
@@ -60,9 +64,10 @@ fn test_broker() -> TestBroker {
 pub(crate) fn litebox_with_random(
     platform: &'static TestPlatform,
 ) -> (litebox::LiteBox<TestPlatform>, usize) {
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .with_random_provider(Arc::new(FixedRandomProvider))
     .build()
     .expect("a test process may build only one broker core");
@@ -99,7 +104,7 @@ pub(crate) fn litebox_with_broker_files_and_stdio(
     entries: Vec<(String, InitialNode)>,
     stdio: Arc<dyn StdioProvider>,
 ) -> (litebox::LiteBox<TestPlatform>, usize) {
-    let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder()
+    let fs = litebox_broker_core::fs::composer::Composer::<TestPlatform>::builder(FILE_SERVICE)
         .mount("/", |allocator| {
             litebox_broker_core::fs::in_mem::InMem::<TestPlatform>::new_initialized(
                 entries, allocator,
@@ -114,14 +119,23 @@ pub(crate) fn litebox_with_broker_files_and_stdio(
         })
         .build()
         .unwrap();
-    let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(
-        ObjectRights::all(),
-    ))
+    let broker = TestBrokerBuilder::new(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all()),
+        deployment_setting(),
+    )
     .with_file_service(Arc::new(Resolver::<TestPlatform, _>::new(fs)))
     .build()
     .expect("a test process may build only one broker core");
 
     connect(platform, broker)
+}
+
+/// Returns a context acting as [`crate::guest_subject`] in the test broker's domains.
+pub(crate) fn fs_context(litebox: &litebox::LiteBox<TestPlatform>) -> litebox::fs::Context {
+    let subject = litebox
+        .register_subject(&crate::guest_subject(OWNER_DOMAIN, GROUP_DOMAIN))
+        .expect("the test broker admits the guest subject");
+    litebox::fs::Context::new(Arc::new(subject))
 }
 
 fn connect(

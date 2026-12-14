@@ -13,11 +13,29 @@ use litebox::platform::{
     RawConstPointer as _,
     page_mgmt::{AllocationOptions, MemoryRegionPermissions as Permissions},
 };
+use litebox_broker_core::test_support::{GROUP_DOMAIN, OWNER_DOMAIN, subject};
+use litebox_broker_protocol::authority::Privileges;
 use litebox_common_linux::vmem::{CreatePagesFlags, VmFlags};
 use litebox_common_macos::VmProtection;
 use litebox_platform_macos_userland::MacosUserland as Platform;
 
 mod mach;
+
+/// The domains test guests' user and group ids name principals in.
+pub(crate) const DOMAINS: IdentityDomains =
+    IdentityDomains::new(OWNER_DOMAIN, GROUP_DOMAIN).expect("the domains differ");
+
+/// A context acting as user and group `id` with `privileges`.
+pub(crate) fn context(
+    litebox: &LiteBox<Platform>,
+    id: u32,
+    privileges: Privileges,
+) -> litebox::fs::Context {
+    let subject = litebox
+        .register_subject(&subject(id, id, privileges))
+        .unwrap();
+    litebox::fs::Context::new(Arc::new(subject))
+}
 
 pub(crate) fn task(shim: MacosShim<Platform>) -> Task<Platform> {
     let thread = ThreadState::new(1u64 << 32, shim.global.platform);

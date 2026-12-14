@@ -1,16 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use crate::authority::RestrictAuthorityRequest;
 use crate::error::ErrorCode;
 use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use crate::fs::{
-    ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
-    FileUser, HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
+    CheckAccessFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
+    HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
     OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetStatusFlagsRequest,
-    SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
-    WriteFileResponse,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetSecurityFileRequest,
+    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
+    WriteFileRequest, WriteFileResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -116,8 +117,8 @@ impl BrokerOperation {
                 | FileRequest::Write(WriteFileRequest { buffer, .. })
                 | FileRequest::ReadDirectory(ReadDirectoryRequest { buffer, .. })
                 | FileRequest::PathStatus(PathFileStatusRequest { path: buffer, .. })
-                | FileRequest::Chmod(ChmodFileRequest { path: buffer, .. })
-                | FileRequest::Chown(ChownFileRequest { path: buffer, .. })
+                | FileRequest::SetSecurity(SetSecurityFileRequest { path: buffer, .. })
+                | FileRequest::CheckAccess(CheckAccessFileRequest { path: buffer, .. })
                 | FileRequest::Unlink(UnlinkFileRequest { path: buffer, .. })
                 | FileRequest::Rename(RenameFileRequest { paths: buffer, .. })
                 | FileRequest::Mkdir(MkdirFileRequest { path: buffer, .. })
@@ -145,7 +146,12 @@ impl BrokerOperation {
                     ..
                 })
                 | ProcessRequest::GetHostNames(GetHostNamesRequest { buffer, .. })
-                | ProcessRequest::SetHostName(SetHostNameRequest { name: buffer, .. }),
+                | ProcessRequest::SetHostName(SetHostNameRequest { name: buffer, .. })
+                | ProcessRequest::GetAuthority(buffer)
+                | ProcessRequest::RestrictAuthority(RestrictAuthorityRequest {
+                    terms: buffer, ..
+                })
+                | ProcessRequest::CreateSubject(buffer),
             ) => Some(*buffer),
             Self::Thread(_)
             | Self::Fd(_)
@@ -387,6 +393,31 @@ wire_enum! {
         /// Apply the requested namespace changes to the caller or its pending
         /// child together, or leave all its namespaces unchanged.
         CreateNamespaces(CreateNamespacesRequest),
+        /// Read the caller's authority, encoded as by
+        /// [`crate::authority::encode_terms`], into the buffer if it fits.
+        ///
+        /// A buffer longer than
+        /// [`MAX_ENCODED_TERMS_SIZE`](crate::authority::MAX_ENCODED_TERMS_SIZE),
+        /// which always fits the authority, makes the request malformed.
+        GetAuthority(SharedBufferSequence),
+        /// Replace the authority of the caller or of its pending child with the
+        /// proposed terms if they restrict it, or else leave it unchanged.
+        ///
+        /// The terms are encoded in the buffer as by
+        /// [`crate::authority::encode_terms`]. The broker returns
+        /// `UnknownObject` if the process is neither, and `PolicyDenied` if the
+        /// terms are invalid or do not restrict the authority.
+        RestrictAuthority(RestrictAuthorityRequest),
+        /// Register the subject encoded in the buffer, as by
+        /// [`crate::authority::encode_subject`], for the caller's later
+        /// requests.
+        ///
+        /// The subject's handle has no rights, cannot be duplicated, and is
+        /// released when closed or at the caller's exit. The broker returns
+        /// `PolicyDenied` if the caller's authority does not admit the subject;
+        /// requests that use it later fail with `StaleSubject` once the
+        /// caller's authority no longer admits it.
+        CreateSubject(SharedBufferSequence),
     }
 }
 
@@ -597,6 +628,13 @@ wire_enum! {
         SetParentExitSignal,
         /// All the requested namespace changes were applied.
         CreateNamespaces,
+        /// The encoded length of the caller's authority, which was written to
+        /// the request's buffer only if it fits.
+        GetAuthority(u32),
+        /// The authority was replaced.
+        RestrictAuthority,
+        /// The subject was registered under this handle.
+        CreateSubject(ObjectHandle),
     }
 }
 
@@ -656,10 +694,10 @@ wire_enum! {
         SetTimes(SetTimesFileRequest),
         /// Read the name of an open file; see [`HandleFilePathRequest`].
         HandlePath(HandleFilePathRequest),
-        /// Change mode bits by path.
-        Chmod(ChmodFileRequest),
-        /// Change ownership by path.
-        Chown(ChownFileRequest),
+        /// Change owner, group or access by path.
+        SetSecurity(SetSecurityFileRequest),
+        /// Check a subject's access to an object.
+        CheckAccess(CheckAccessFileRequest),
         /// Remove a file by path.
         Unlink(UnlinkFileRequest),
         /// Create a directory by path.
@@ -682,8 +720,8 @@ wire_enum! {
             dir: PathAnchor,
             /// Shared-buffer region containing a UTF-8 path.
             path: SharedBufferSequence,
-            /// Credentials for search permission checks.
-            user: FileUser,
+            /// Registered subject the request acts as.
+            subject: ObjectHandle,
         },
         /// Return the current name of the working directory.
         GetCwd {
@@ -701,7 +739,8 @@ wire_enum! {
             /// Timestamp updates followed by the path (see
             /// [`crate::fs::SetFileTimes::encode_path`]).
             path: SharedBufferSequence,
-            user: FileUser,
+            /// Registered subject the request acts as.
+            subject: ObjectHandle,
             follow: bool,
         },
     }
@@ -729,10 +768,10 @@ wire_enum! {
         SetTimes,
         /// Handle-path response.
         HandlePath(FilePathResponse),
-        /// Mode change completed.
-        Chmod,
-        /// Ownership change completed.
-        Chown,
+        /// Security change completed.
+        SetSecurity,
+        /// The subject holds the checked rights.
+        CheckAccess,
         /// File removal completed.
         Unlink,
         /// Directory creation completed.

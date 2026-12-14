@@ -225,6 +225,8 @@
 //! - A malformed ring or request kills the process. Before the handshake, a
 //!   futex operation on the control ring is [`Status::Denied`]; one on a word
 //!   that is not waitable, [`Status::InvalidArgument`].
+//! - Processes may act as any owner in [`BROKER_OWNER_DOMAIN`] and any groups
+//!   in [`BROKER_GROUP_DOMAIN`].
 
 #![no_std]
 
@@ -277,6 +279,13 @@ pub const MAX_IMAGES: usize = 4;
 
 /// The main thread's [`CloneReply::thread`].
 pub const MAIN_THREAD: u64 = 0;
+
+/// The broker's domain (`litebox_broker_protocol`'s `DomainId`) of the owners
+/// processes may act as.
+pub const BROKER_OWNER_DOMAIN: u32 = 1;
+
+/// The broker's domain of the groups and memberships processes may act as.
+pub const BROKER_GROUP_DOMAIN: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(u32)]

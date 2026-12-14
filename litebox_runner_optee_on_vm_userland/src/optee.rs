@@ -11,10 +11,13 @@
 //! maps.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 use litebox::platform::RawConstPointer as _;
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::authority::{DomainId, Principal, PrincipalId, Privileges, Subject};
 use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags};
 use litebox_common_linux::PtRegs;
 use litebox_common_optee::envelope::{
@@ -132,6 +135,17 @@ const SERVING_CALLS: CallSet = CallSet::EMPTY
 /// instance per process, any constant works.
 const INSTANCE_ID: usize = 1;
 
+/// The owner the runner's own opens act as: id 1000 in the VM-kernel broker's owner domain.
+const OWNER: Principal = Principal {
+    domain: DomainId(litebox_common_vm_abi::BROKER_OWNER_DOMAIN),
+    id: PrincipalId(1000),
+};
+/// The group the runner's own opens act as: id 1000 in the VM-kernel broker's group domain.
+const GROUP: Principal = Principal {
+    domain: DomainId(litebox_common_vm_abi::BROKER_GROUP_DOMAIN),
+    id: PrincipalId(1000),
+};
+
 pub fn serve(info: &StartupInfo) -> ! {
     let platform: &'static Platform = Box::leak(Box::new(VmUserland::new(info)));
     let session_manager: &'static SessionManager<Platform> =
@@ -143,9 +157,19 @@ pub fn serve(info: &StartupInfo) -> ! {
     let litebox = litebox::LiteBox::new_with_broker_local(platform, local);
     let mut builder =
         litebox_shim_optee::OpteeShimBuilder::new_with_litebox(platform, session_manager, litebox);
+    let subject = builder
+        .litebox()
+        .register_subject(&Subject {
+            owner: OWNER,
+            group: GROUP,
+            identities: Vec::new(),
+            privileges: Privileges::empty(),
+        })
+        .unwrap_or_else(|error| panic!("registering the runner's subject: {error:?}"));
+    let context = litebox::fs::Context::new(Arc::new(subject));
     // TA and ldelf output goes to the broker's standard output.
     match builder.litebox().open_file(
-        &litebox::fs::Context::new(),
+        &context,
         None,
         "/dev/stdout",
         FileAccessMode::WriteOnly,
@@ -156,8 +180,10 @@ pub fn serve(info: &StartupInfo) -> ! {
         Err(error) => log::warn!("TA output stays in the log: /dev/stdout: {error:?}"),
     }
     if cfg!(debug_assertions) {
-        check_stdin(platform, builder.litebox(), &mut notifications);
+        check_stdin(platform, builder.litebox(), &context, &mut notifications);
     }
+    // The service loop never returns; release the startup subject's broker reference.
+    drop(context);
     // The receiver's, made before the shim takes the LiteBox.
     let dispatch = builder.litebox().broker_notification_dispatcher();
     let dispatch_failure = builder.litebox().broker_failure_dispatcher();
@@ -775,16 +801,16 @@ fn check_guest_memory_access() {
 fn check_stdin(
     platform: &Platform,
     litebox: &litebox::LiteBox<Platform>,
+    context: &litebox::fs::Context,
     notifications: &mut litebox_broker_local_vm_userland::Notifications,
 ) {
     use litebox::fs::errors::{ReadError, WriteError};
     const WAIT_MS: u64 = 20;
 
-    let context = litebox::fs::Context::new();
     let open = |path, access| {
         litebox
             .open_file(
-                &context,
+                context,
                 None,
                 path,
                 access,

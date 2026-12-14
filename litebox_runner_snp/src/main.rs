@@ -12,6 +12,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::authority::DomainId;
 use litebox_platform_linux_kernel::{HostInterface, host::snp::ghcb::ghcb_prints};
 
 /// `log` backend that forwards to the GHCB serial console.
@@ -152,7 +153,10 @@ pub extern "C" fn sandbox_process_init(
     #[cfg(debug_assertions)]
     litebox_util_log::debug!("sandbox_process_init called");
 
-    let shim_builder = litebox_shim_linux::LinuxShimBuilder::new(platform, 1);
+    // No broker serves this runner yet, so any distinct domains do.
+    let domains = litebox_common_linux::IdentityDomains::new(DomainId(1), DomainId(2))
+        .expect("the domains differ");
+    let shim_builder = litebox_shim_linux::LinuxShimBuilder::new(platform, 1, domains);
     let shim = shim_builder.build();
     let initialized = SHIM.set(Box::new(shim)).is_ok();
     assert!(initialized, "shim initialized more than once");
