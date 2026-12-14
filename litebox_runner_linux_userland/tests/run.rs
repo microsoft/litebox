@@ -1099,6 +1099,87 @@ cd /tmp && umask 027 && (read marker < cwd-marker; echo "nested cwd=$marker umas
     }
 }
 
+/// `cp -a`, run by a regular user, copies a tree with its owners, modes, timestamps, and symbolic
+/// links. The modes deny others access, so the copy relies on the user's owner permissions.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
+fn cp_archive_preserves_metadata() {
+    const PROGRAMS: [&str; 6] = ["cp", "stat", "mkdir", "ln", "chmod", "touch"];
+    const SCRIPT: &str = r#"
+set -e
+cd /tmp
+mkdir -p src/dir
+echo data > src/file
+ln -s file src/link
+chmod 0600 src/file
+chmod 0700 src/dir
+chmod 0750 src
+touch -h -d '2001-02-03 04:05:06' src/file src/dir src/link src
+cp -a src dst
+for entry in "" /file /dir /link; do
+    for tree in src dst; do
+        echo "$tree$entry $(stat -c '%F %u:%g %a %Y' $tree$entry)"
+    done
+done
+read content < dst/file
+echo "content=$content"
+stat -c 'target=%N' dst/link
+"#;
+    let mut runner = Runner::new(Path::new("/usr/bin/dash"), "cp_archive");
+    runner
+        .allow_process_duplication()
+        .guest_uid(1000)
+        .guest_gid(1000)
+        .env("PATH=/usr/bin")
+        .args(["-c", SCRIPT])
+        .with_fs_path(|root| {
+            for program in PROGRAMS {
+                let path = run_which(program);
+                assert!(common::rewrite_with_cache(
+                    &path,
+                    &root.join("usr/bin").join(program),
+                    &[]
+                ));
+                for library in common::find_dependencies(path.to_str().unwrap()) {
+                    assert!(common::rewrite_with_cache(
+                        Path::new(&library),
+                        &root.join(&library[1..]),
+                        &[]
+                    ));
+                }
+            }
+            std::fs::create_dir_all(root.join("tmp")).unwrap();
+        });
+
+    let output = String::from_utf8(runner.output()).unwrap();
+    let lines: Vec<&str> = output.lines().collect();
+    // 981173106 is the Unix time of the `touch` date above (2001-02-03 04:05:06 UTC).
+    for (entry, expected) in [
+        ("", "directory 1000:1000 750 981173106"),
+        ("/file", "regular file 1000:1000 600 981173106"),
+        ("/dir", "directory 1000:1000 700 981173106"),
+        ("/link", "symbolic link 1000:1000 777 981173106"),
+    ] {
+        for tree in ["src", "dst"] {
+            let line = format!("{tree}{entry} {expected}");
+            assert!(
+                lines.contains(&line.as_str()),
+                "missing {line:?} in {output:?}"
+            );
+        }
+    }
+    for expected in ["content=data", "target='dst/link' -> 'file'"] {
+        assert!(
+            lines.contains(&expected),
+            "missing {expected:?} in {output:?}"
+        );
+    }
+}
+
 /// Get the path of a program using `which`
 fn run_which(prog: &str) -> std::path::PathBuf {
     let prog_path_str = std::process::Command::new("which")
