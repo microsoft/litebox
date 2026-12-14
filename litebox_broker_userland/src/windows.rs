@@ -38,6 +38,11 @@ pub(super) fn run(
             &args.allow_udp_destination,
         )?)
         .with_process_duplication_enabled(args.allow_process_duplication)
+        .with_tcp_interception_port(
+            args.pod_sidecar
+                .as_ref()
+                .and_then(|sidecar| sidecar.outbound),
+        )
         .with_vsock_policy(super::configured_vsock_policy(args.vsock_uds.is_some()));
     let limits = BrokerCoreLimits::DEFAULT;
     let fs = super::create_file_service::<WindowsSyncPrimitivesProvider>(

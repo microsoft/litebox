@@ -42,6 +42,7 @@ use super::{
 pub(super) struct AcceptedEndpoints {
     pub(super) local_address: SocketAddrV4,
     pub(super) guest_source_lease: GuestSourceLease,
+    pub(super) original_destination: Option<SocketAddrV4>,
 }
 
 pub(super) enum ReceiveOutcome {
@@ -199,6 +200,9 @@ pub(super) struct TcpSocketState {
     /// Keeps a host-addressed socket's connection through the host recorded in
     /// [`HostAddressedTcpPairs`]. Dropping it ends this socket's record of the connection.
     host_connection: Option<Arc<HostConnection>>,
+    /// Whether this is a redirected inbound connection, whose host socket holds the application
+    /// listener's port, which its `SO_REUSEADDR` must leave alone.
+    redirected: bool,
 }
 
 /// Reserves the host port that a host-addressed socket's in-memory connections use as their local
@@ -645,6 +649,12 @@ struct TcpListener {
     /// The last accept took a queued connection, so the next one takes a host client first if one
     /// waits.
     host_next: bool,
+    /// For a listener whose host clients an inbound proxy takes, a duplicate of its host socket,
+    /// which the proxy accepts from without this listener's state.
+    inbound: Option<Socket>,
+    /// For the inbound proxy, where its next accept starts among its own host socket and the
+    /// sources, so that a busy one starves none of the others.
+    inbound_next: usize,
 }
 
 /// A host-addressed listener's [`HostPortReservation`], with the `SO_REUSEADDR` the listener last
@@ -668,6 +678,7 @@ struct QueuedGuestTcpConnection {
     /// The connection's share of its host-addressed listener's port, with the `SO_REUSEADDR` it
     /// took when it was queued.
     port_share: Option<PortShare>,
+    original_destination: Option<SocketAddrV4>,
 }
 
 /// One end of an internal connection, identified by its connector's socket ID.
@@ -690,6 +701,8 @@ struct TcpLink {
     peer: TcpLinkPeer,
     /// The connection's pair of addresses.
     pair: TcpPair,
+    /// For a diverted connection, the pair its connector sees, which it holds too.
+    original_pair: Option<TcpPair>,
 }
 
 /// The pairs of addresses of the host-addressed sockets' live connections, in memory or through
@@ -721,6 +734,9 @@ struct HostAddressedTcpPairs {
     /// shows that the first one ended. An entry for a connection that a listener accepted also
     /// ends once a listener accepts another connection there.
     host: HashMap<(SocketAddrV4, SocketAddrV4), Weak<HostConnection>>,
+    /// Each redirected inbound connection's pair as its socket shows it, at the proxy, which the
+    /// host knows nothing of. Unlike `host`'s, a connection through the host never replaces one.
+    redirected: HashMap<(SocketAddrV4, SocketAddrV4), Weak<HostConnection>>,
 }
 
 /// The two ends of a connection, sorted, so that a connection has the same pair whichever end
@@ -736,6 +752,8 @@ fn tcp_pair(one: SocketAddrV4, other: SocketAddrV4) -> TcpPair {
 struct HostConnection {
     /// Whether a listener accepted the connection, rather than the socket connecting it.
     accepted: bool,
+    /// For a redirected connection, its key in [`HostAddressedTcpPairs::redirected`].
+    shown: Option<(SocketAddrV4, SocketAddrV4)>,
 }
 
 impl HostAddressedTcpPairs {
@@ -746,48 +764,54 @@ impl HostAddressedTcpPairs {
             .is_some_and(|reservation| reservation.strong_count() > 0)
     }
 
-    /// Whether a socket's live connection through the host connects `one` and `other`. Both ends
-    /// may be the provider's own sockets, each with its own record, so both directions are checked.
+    /// Whether a socket's live connection through the host connects `one` and `other`, as the
+    /// host or its socket sees it. Both ends may be the provider's own sockets, each with its own
+    /// record, so both directions are checked.
     fn host_pair_in_use(&self, one: SocketAddrV4, other: SocketAddrV4) -> bool {
-        let live = |ends| {
-            self.host
-                .get(&ends)
-                .is_some_and(|connection| connection.strong_count() > 0)
-        };
-        live((one, other)) || live((other, one))
+        live_pair(&self.host, one, other) || self.redirected_pair_in_use(one, other)
     }
 
-    /// Makes room for one more in-memory pair, so that inserting it next cannot fail.
+    fn redirected_pair_in_use(&self, one: SocketAddrV4, other: SocketAddrV4) -> bool {
+        live_pair(&self.redirected, one, other)
+    }
+
+    /// Makes room for `count` more in-memory pairs, so that inserting them next cannot fail.
     ///
-    /// If the map is full, this first sweeps the pairs whose connections ended. It then reserves
-    /// room for as many new pairs as remain, so that the next sweep is at least that many inserts
-    /// away.
-    fn try_reserve_memory_pair(&mut self) -> BrokerResult<()> {
-        if self.memory.len() < self.memory.capacity() {
+    /// If the map is too full, this first sweeps the pairs whose connections ended. It then
+    /// reserves room for as many new pairs as remain, so that the next sweep is at least that many
+    /// inserts away.
+    fn try_reserve_memory_pairs(&mut self, count: usize) -> BrokerResult<()> {
+        if self.memory.len() + count <= self.memory.capacity() {
             return Ok(());
         }
         self.memory.retain(|_, port| port.strong_count() > 0);
         self.memory
-            .try_reserve(self.memory.len().max(1))
+            .try_reserve(self.memory.len().max(count))
             .map_err(|_| BrokerError::OutOfMemory)
     }
 
-    /// Makes room for one more host pair, as [`Self::try_reserve_memory_pair`] does.
-    fn try_reserve_host_pair(&mut self) -> BrokerResult<()> {
-        if self.host.len() < self.host.capacity() {
-            return Ok(());
+    /// Makes room for one more host pair, and a redirected one if `redirected`, as
+    /// [`Self::try_reserve_memory_pairs`] does.
+    fn try_reserve_host_pair(&mut self, redirected: bool) -> BrokerResult<()> {
+        let reserve = |map: &mut HashMap<(SocketAddrV4, SocketAddrV4), Weak<HostConnection>>| {
+            if map.len() < map.capacity() {
+                return Ok(());
+            }
+            map.retain(|_, connection| connection.strong_count() > 0);
+            map.try_reserve(map.len().max(1))
+                .map_err(|_| BrokerError::OutOfMemory)
+        };
+        reserve(&mut self.host)?;
+        if redirected {
+            reserve(&mut self.redirected)?;
         }
-        self.host
-            .retain(|_, connection| connection.strong_count() > 0);
-        self.host
-            .try_reserve(self.host.len().max(1))
-            .map_err(|_| BrokerError::OutOfMemory)
+        Ok(())
     }
 
     /// Records an in-memory connection from `source` to `destination`. The record lasts until
     /// `reservation` drops or [`Self::end_memory_pair`] ends it.
     ///
-    /// Call this only after [`Self::try_reserve_memory_pair`] made room for it, and neither
+    /// Call this only after [`Self::try_reserve_memory_pairs`] made room for it, and neither
     /// [`Self::memory_pair_in_use`] nor [`Self::host_pair_in_use`] found its pair in use.
     fn insert_memory_pair(
         &mut self,
@@ -806,21 +830,49 @@ impl HostAddressedTcpPairs {
         self.memory.remove(&pair);
     }
 
-    /// Records a socket's connection through the host from `local` to `peer`, and returns the
-    /// handle that keeps it recorded. Call this only after [`Self::try_reserve_host_pair`] made
-    /// room for it.
+    fn end_memory_pairs(&mut self, pair: TcpPair, original_pair: Option<TcpPair>) {
+        self.end_memory_pair(pair);
+        if let Some(pair) = original_pair {
+            self.end_memory_pair(pair);
+        }
+    }
+
+    /// Records a socket's connection through the host from `local` to `peer`, and, for a
+    /// redirected one, the pair its socket `shown`, and returns the handle that keeps them
+    /// recorded. Call this only after [`Self::try_reserve_host_pair`] made room for them.
     ///
     /// The record replaces another socket's at the same addresses. The host reused the pair, which
     /// shows that the other connection ended, even if its socket has yet to see that.
     fn insert_host_pair(
         &mut self,
         local: SocketAddrV4,
+        shown: Option<(SocketAddrV4, SocketAddrV4)>,
         peer: SocketAddrV4,
         accepted: bool,
     ) -> Arc<HostConnection> {
-        let connection = Arc::new(HostConnection { accepted });
+        let connection = Arc::new(HostConnection { accepted, shown });
         self.host.insert((local, peer), Arc::downgrade(&connection));
+        if let Some(shown) = shown {
+            self.redirected.insert(shown, Arc::downgrade(&connection));
+        }
         connection
+    }
+
+    /// `source`, or else, if its pair with `peer` is taken, another port at its IP whose pair is
+    /// free, if any. As NAT does, a translated connection whose pair clashes with another's gets
+    /// another port rather than failing.
+    fn free_source(&self, source: SocketAddrV4, peer: SocketAddrV4) -> Option<SocketAddrV4> {
+        let free = |port| {
+            let candidate = SocketAddrV4::new(*source.ip(), port);
+            (!self.memory_pair_in_use(candidate, peer) && !self.host_pair_in_use(candidate, peer))
+                .then_some(candidate)
+        };
+        free(source.port()).or_else(|| {
+            (1..=u16::MAX)
+                .map(|step| source.port().wrapping_add(step))
+                .filter(|port| *port != 0)
+                .find_map(free)
+        })
     }
 
     /// Ends the record of a connection that a listener accepted at `local` from `peer`, if any.
@@ -831,15 +883,32 @@ impl HostAddressedTcpPairs {
     /// too. A record of a connection that a socket connected at that pair stays. The host may have
     /// given that connection the pair since.
     fn end_accepted_host_pair(&mut self, local: SocketAddrV4, peer: SocketAddrV4) {
-        if self
-            .host
-            .get(&(local, peer))
+        let Some(connection) = (self.host.get(&(local, peer)))
             .and_then(Weak::upgrade)
-            .is_some_and(|connection| connection.accepted)
+            .filter(|connection| connection.accepted)
+        else {
+            return;
+        };
+        self.host.remove(&(local, peer));
+        if let Some(shown) = connection.shown
+            && (self.redirected.get(&shown))
+                .is_some_and(|alias| alias.as_ptr() == Arc::as_ptr(&connection))
         {
-            self.host.remove(&(local, peer));
+            self.redirected.remove(&shown);
         }
     }
+}
+
+fn live_pair(
+    map: &HashMap<(SocketAddrV4, SocketAddrV4), Weak<HostConnection>>,
+    one: SocketAddrV4,
+    other: SocketAddrV4,
+) -> bool {
+    let live = |ends| {
+        map.get(&ends)
+            .is_some_and(|connection| connection.strong_count() > 0)
+    };
+    live((one, other)) || live((other, one))
 }
 
 enum TcpLinkPeer {
@@ -885,6 +954,7 @@ fn tcp_socket_state(
         named_port: false,
         port_share: None,
         host_connection: None,
+        redirected: false,
     }
 }
 
@@ -904,6 +974,75 @@ pub(super) struct TcpTopology {
     links: HashMap<u64, TcpLink>,
     host_addressed_pairs: HostAddressedTcpPairs,
     pub(super) queued_guest_connection_count: usize,
+    /// See [`crate::publish::InboundInterception`]: the first listener that qualifies, while it
+    /// listens.
+    inbound_proxy: Option<u64>,
+}
+
+impl TcpTopology {
+    /// Also returns the listeners that need an event (see [`post_inbound_sources`]) to see the
+    /// host clients that wait: those whose clients `id` took, if it was the proxy, or else the
+    /// proxy, if `id` was one of them.
+    fn remove_listener(&mut self, id: u64) -> (Option<TcpListener>, Vec<u64>) {
+        let listener = self.listeners.remove(&id);
+        let was_source = (listener.as_ref()).is_some_and(|listener| listener.inbound.is_some());
+        let posted = match self.inbound_proxy {
+            Some(proxy) if proxy == id => {
+                self.inbound_proxy = None;
+                self.inbound_sources()
+            }
+            Some(proxy) if was_source => vec![proxy],
+            _ => Vec::new(),
+        };
+        (listener, posted)
+    }
+
+    /// In a stable order, for [`TcpListener::inbound_next`].
+    fn inbound_sources(&self) -> Vec<u64> {
+        let mut sources: Vec<u64> = (self.listeners.iter())
+            .filter(|(_, listener)| listener.inbound.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        sources.sort_unstable();
+        sources
+    }
+
+    fn inbound_role(&self, id: u64) -> InboundRole {
+        match self.inbound_proxy {
+            Some(proxy) if proxy == id => InboundRole::Proxy,
+            Some(proxy)
+                if (self.listeners.get(&id)).is_some_and(|listener| listener.inbound.is_some()) =>
+            {
+                InboundRole::Diverted(proxy)
+            }
+            _ => InboundRole::None,
+        }
+    }
+}
+
+/// The host clients an accept takes from: its listener's own host socket, then, for the inbound
+/// proxy, `sources`, from `start` on, of which `tried` gave none.
+struct HostClients {
+    sources: Vec<u64>,
+    start: usize,
+    tried: usize,
+    /// A source's error other than `EAGAIN`, which the accept reports once no client is left, as
+    /// `accept` reports pending network errors, for the caller to try again.
+    failure: Option<Errno>,
+}
+
+fn post_inbound_sources(core: &super::ProviderCore, sources: &[u64]) {
+    for source in sources {
+        core.posted.post(listener_token(*source));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InboundRole {
+    None,
+    Proxy,
+    /// Its host clients go to this listener, the proxy.
+    Diverted(u64),
 }
 
 #[derive(Default)]
@@ -1346,7 +1485,7 @@ impl Topology {
             self.release_queued_connections(connection.connector_process_key, 1);
             if let Some(link) = self.tcp.links.remove(&connection.connector_socket_id) {
                 post_guest_reset(&link.connector);
-                self.tcp.host_addressed_pairs.end_memory_pair(link.pair);
+                (self.tcp.host_addressed_pairs).end_memory_pairs(link.pair, link.original_pair);
             }
             // Dropping `connection` closes the connector's peer end only
             // after its reset is posted.
@@ -1986,7 +2125,23 @@ pub(super) fn handle_socket_event(
             let failed = events.contains(SocketEvents::ERROR)
                 || (!listener_event && events.contains(SocketEvents::HANGUP));
             let readable = events.contains(SocketEvents::READABLE);
-            let waits = readable && listener.stream_readable() != Ok(false);
+            // Inbound interception posts an event without flags to look again.
+            let posted = listener_event && events == SocketEvents::empty();
+            let role = socket.inbound_role();
+            if let InboundRole::Diverted(proxy) = role {
+                // Its in-memory connections keep their readiness, which is the queue's.
+                clear_readiness(socket, ReadinessFlags::READ);
+                if readable {
+                    socket.core().posted.post(listener_token(proxy));
+                }
+                return Ok(false);
+            }
+            let waits = ((readable || posted) && listener.stream_readable() != Ok(false))
+                || (role == InboundRole::Proxy && socket.inbound_clients_wait());
+            // Such as after a source listener closed, resetting the clients that waited there.
+            if posted && !failed && !waits {
+                clear_readiness(socket, ReadinessFlags::READ);
+            }
             // A host that reports readiness once until rearmed may report a client an accept took
             // after that accept rearmed the listener. Reporting it disarms the listener again, so
             // rearm it.
@@ -2296,6 +2451,7 @@ impl SocketEntry<'_> {
         let id = self.id();
         let tcp = self.tcp_state_mut()?;
         let host = match &tcp.descriptor {
+            TcpDescriptor::ExternalInet(_) if tcp.redirected => None,
             TcpDescriptor::Bound(host)
             | TcpDescriptor::ExternalInet(host)
             | TcpDescriptor::Listener(host) => Some(host),
@@ -2343,11 +2499,9 @@ impl SocketEntry<'_> {
             return Ok(SocketOutcome::Failed(SocketError::NotConnected));
         }
         let mut topology = self.topology();
-        let listener = topology
-            .tcp
-            .listeners
-            .remove(&self.id())
-            .ok_or(BrokerError::Internal)?;
+        let (listener, sources) = topology.tcp.remove_listener(self.id());
+        let listener = listener.ok_or(BrokerError::Internal)?;
+        post_inbound_sources(self.core(), &sources);
         if self.core().host_addressed()
             && let Some(address) = self.guest_local_address
         {
@@ -2533,12 +2687,17 @@ impl SocketEntry<'_> {
         requested_destination: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
         egress: SocketEgressVerdict,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         if self.core().host_addressed() {
             // The provider chooses a host-addressed socket's port itself, so core's lease is not
             // needed.
             drop(guest_source_lease);
-            return self.connect_host_addressed_tcp(requested_destination, egress);
+            return self.connect_host_addressed_tcp(
+                requested_destination,
+                egress,
+                original_destination,
+            );
         }
         debug_assert_eq!(egress, SocketEgressVerdict::Permitted);
         if self.guest_local_address.is_none() {
@@ -2565,9 +2724,10 @@ impl SocketEntry<'_> {
                 listener_id,
                 concrete_address,
             } => {
+                let routed = original_destination.unwrap_or(concrete_address);
                 let source_address = binding
                     .guest()
-                    .and_then(|guest| guest.source_address_for_destination(concrete_address))
+                    .and_then(|guest| guest.source_address_for_destination(routed))
                     .ok_or(PlatformConnectError::PeerUnchanged(BrokerError::Internal))?;
                 let guest_source_lease = guest_source_lease
                     .filter(|lease| lease.source_address() == source_address)
@@ -2577,6 +2737,8 @@ impl SocketEntry<'_> {
                     listener_id,
                     concrete_address,
                     guest_source_lease,
+                    source_address,
+                    original_destination,
                 )
             }
             ResolvedTcpDestination::External(external_destination) => {
@@ -2607,9 +2769,11 @@ impl SocketEntry<'_> {
         &mut self,
         requested_destination: SocketAddrV4,
         egress: SocketEgressVerdict,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         let binds_implicitly = self.guest_local_address.is_none();
-        let result = self.start_host_addressed_connect(requested_destination, egress);
+        let result =
+            self.start_host_addressed_connect(requested_destination, egress, original_destination);
         match result {
             Ok(SocketConnectionStatus::Connecting | SocketConnectionStatus::Connected)
             | Err(PlatformConnectError::PeerIndeterminate(_)) => result,
@@ -2653,6 +2817,7 @@ impl SocketEntry<'_> {
         &mut self,
         requested_destination: SocketAddrV4,
         egress: SocketEgressVerdict,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         let local_address = self.guest_local_address;
         let descriptor = &self
@@ -2736,10 +2901,11 @@ impl SocketEntry<'_> {
                     let owned = Socket::owns_address(*destination.ip());
                     owns_destination = Some(owned.map_err(rejected_from_errno)?);
                 }
+                // A diverted connection keeps the source it would have had.
                 HostLookup::PreferredSource => {
-                    preferred_source = Some(
-                        Socket::preferred_source_for(destination).map_err(rejected_from_errno)?,
-                    );
+                    let routed = original_destination.unwrap_or(destination);
+                    preferred_source =
+                        Some(Socket::preferred_source_for(routed).map_err(rejected_from_errno)?);
                 }
                 HostLookup::OwnsSource => {
                     owns_source = Some(match owns_destination {
@@ -2791,6 +2957,7 @@ impl SocketEntry<'_> {
                     listener_id,
                     source,
                     destination,
+                    original_destination,
                 )
             }
             // The connect starts under `topology`. So meanwhile, none of the provider's own
@@ -2805,14 +2972,15 @@ impl SocketEntry<'_> {
                 // host chooses it, still under `topology`.
                 if let Some(local_address) = local_address
                     && !bound_ip.is_unspecified()
-                    && pairs.memory_pair_in_use(local_address, destination)
+                    && (pairs.memory_pair_in_use(local_address, destination)
+                        || pairs.redirected_pair_in_use(local_address, destination))
                 {
                     return Err(PlatformConnectError::Rejected(
                         SocketError::AddressNotAvailable,
                     ));
                 }
                 pairs
-                    .try_reserve_host_pair()
+                    .try_reserve_host_pair(false)
                     .map_err(PlatformConnectError::PeerUnchanged)?;
                 // An unbound socket's new host socket is bound by the host as it connects, as a
                 // native socket's is.
@@ -2903,19 +3071,30 @@ impl SocketEntry<'_> {
         listener_id: u64,
         source_address: SocketAddrV4,
         destination: SocketAddrV4,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         // Sockets that share a port by `SO_REUSEADDR` could otherwise connect the same pair of
         // addresses, in either direction. As on the host, the later connect finds the pair taken.
+        // A diverted connection holds both the pair its connector sees and the proxy's, from
+        // another port if connections from its source to other destinations hold that.
+        let seen = original_destination.unwrap_or(destination);
         let pairs = &mut topology.tcp.host_addressed_pairs;
-        if pairs.memory_pair_in_use(source_address, destination)
-            || pairs.host_pair_in_use(source_address, destination)
+        let proxy_facing = if pairs.memory_pair_in_use(source_address, seen)
+            || pairs.host_pair_in_use(source_address, seen)
         {
+            None
+        } else if original_destination.is_some() {
+            pairs.free_source(source_address, destination)
+        } else {
+            Some(source_address)
+        };
+        let Some(proxy_facing) = proxy_facing else {
             return Err(PlatformConnectError::Rejected(
                 SocketError::AddressNotAvailable,
             ));
-        }
+        };
         pairs
-            .try_reserve_memory_pair()
+            .try_reserve_memory_pairs(1 + usize::from(original_destination.is_some()))
             .map_err(PlatformConnectError::PeerUnchanged)?;
         let tcp = self
             .tcp_state_mut()
@@ -2930,18 +3109,24 @@ impl SocketEntry<'_> {
         };
         let port = HostPortReservation::new(Some(host), reuse_address);
         let guest_source_lease =
-            GuestSourceLease::with_port_owner(source_address, Arc::clone(&port) as _);
-        let result =
-            self.connect_internal_tcp(topology, listener_id, destination, guest_source_lease);
+            GuestSourceLease::with_port_owner(proxy_facing, Arc::clone(&port) as _);
+        let result = self.connect_internal_tcp(
+            topology,
+            listener_id,
+            destination,
+            guest_source_lease,
+            source_address,
+            original_destination,
+        );
         let tcp = self
             .tcp_state_mut()
             .map_err(PlatformConnectError::PeerIndeterminate)?;
         if matches!(result, Ok(SocketConnectionStatus::Connected)) {
-            topology.tcp.host_addressed_pairs.insert_memory_pair(
-                source_address,
-                destination,
-                &port,
-            );
+            let pairs = &mut topology.tcp.host_addressed_pairs;
+            pairs.insert_memory_pair(proxy_facing, destination, &port);
+            if let Some(original) = original_destination {
+                pairs.insert_memory_pair(source_address, original, &port);
+            }
             tcp.port_share = Some(PortShare::connector(port, reuse_address));
         } else if let Ok(port) = Arc::try_unwrap(port)
             && let Ok(HostPortReservationState {
@@ -3072,7 +3257,9 @@ impl SocketEntry<'_> {
             ) => match host.local_address() {
                 Ok(local_address) => {
                     let pairs = &mut topology.tcp.host_addressed_pairs;
-                    if pairs.memory_pair_in_use(local_address, address) {
+                    if pairs.memory_pair_in_use(local_address, address)
+                        || pairs.redirected_pair_in_use(local_address, address)
+                    {
                         let rejected = self.reject_host_addressed_connect(
                             true,
                             Ok(SocketError::AddressNotAvailable),
@@ -3080,7 +3267,8 @@ impl SocketEntry<'_> {
                         drop(topology);
                         return rejected;
                     }
-                    host_connection = Some(pairs.insert_host_pair(local_address, address, false));
+                    host_connection =
+                        Some(pairs.insert_host_pair(local_address, None, address, false));
                     Ok(status)
                 }
                 Err(error) => {
@@ -3146,7 +3334,11 @@ impl SocketEntry<'_> {
         listener_id: u64,
         local_address: SocketAddrV4,
         guest_source_lease: GuestSourceLease,
+        connector_address: SocketAddrV4,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
+        // The connector's address as the listener sees it, which only a diverted connection's
+        // translation can make differ from its own, `connector_address`.
         let source_address = guest_source_lease.source_address();
         let core = self.core();
         topology
@@ -3207,7 +3399,7 @@ impl SocketEntry<'_> {
             connector_socket_id,
             reset_state: GuestTcpResetState::None,
         });
-        self.guest_local_address = Some(source_address);
+        self.guest_local_address = Some(connector_address);
         self.connection_status = SocketConnectionStatus::Connected;
         set_own_readiness(self, ReadinessFlags::WRITE);
 
@@ -3223,6 +3415,7 @@ impl SocketEntry<'_> {
             local_address,
             guest_source_lease,
             port_share,
+            original_destination,
         });
         publish_listener_queue(listener);
         topology.charge_queued_connection(self.process_key());
@@ -3232,6 +3425,8 @@ impl SocketEntry<'_> {
                 connector: Arc::clone(&self.socket.inbox),
                 peer: TcpLinkPeer::Queued { listener_id },
                 pair: tcp_pair(source_address, local_address),
+                original_pair: original_destination
+                    .map(|original| tcp_pair(connector_address, original)),
             },
         );
         core.watch_internal(connector_socket_id);
@@ -3318,6 +3513,8 @@ impl SocketEntry<'_> {
                     queue: VecDeque::new(),
                     port: None,
                     host_next: false,
+                    inbound: None,
+                    inbound_next: 0,
                 },
             );
         }
@@ -3373,6 +3570,16 @@ impl SocketEntry<'_> {
         let TcpDescriptor::Bound(host) = &mut tcp.descriptor else {
             return Err(BrokerError::Internal);
         };
+        let interception = core.inbound_interception.as_ref();
+        #[cfg(target_os = "linux")]
+        let inbound = match interception.filter(|inbound| inbound.diverts(local_address)) {
+            Some(_) => Some(host.duplicate().map_err(broker_error_from_errno)?),
+            None => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let inbound = None;
+        let proxy = topology.tcp.inbound_proxy.is_none()
+            && interception.is_some_and(|inbound| inbound.is_proxy(local_address));
         core.watch_host_socket(host, listener_token(id), Interest::Stream)?;
         if let Err(error) = host.listen(backlog) {
             core.unwatch_host_socket(host);
@@ -3392,8 +3599,17 @@ impl SocketEntry<'_> {
                     reuse_address: port_share.reuse_address,
                 }),
                 host_next: false,
+                inbound,
+                inbound_next: 0,
             },
         );
+        if proxy {
+            topology.tcp.inbound_proxy = Some(id);
+            // The proxy looks for the host clients that already wait, and the sources drop the
+            // readiness they had for them.
+            core.posted.post(listener_token(id));
+            post_inbound_sources(core, &topology.tcp.inbound_sources());
+        }
         drop(topology);
         if let TcpDescriptor::Bound(host) =
             core::mem::replace(&mut tcp.descriptor, TcpDescriptor::Unrealized)
@@ -3480,6 +3696,7 @@ impl SocketEntry<'_> {
             local_address,
             guest_source_lease,
             port_share,
+            original_destination,
             ..
         } = listener.queue.pop_front().ok_or(BrokerError::Internal)?;
         listener.host_next = true;
@@ -3524,6 +3741,7 @@ impl SocketEntry<'_> {
         Ok(SocketOutcome::Completed(AcceptedEndpoints {
             local_address,
             guest_source_lease,
+            original_destination,
         }))
     }
 
@@ -3543,11 +3761,37 @@ impl SocketEntry<'_> {
         queued: bool,
         resets: &mut usize,
     ) -> BrokerResult<SocketOutcome<AcceptedEndpoints>> {
-        let TcpDescriptor::Listener(listener) = &self.tcp_state()?.descriptor else {
+        if !matches!(self.tcp_state()?.descriptor, TcpDescriptor::Listener(_)) {
             return Err(BrokerError::WouldBlock);
+        }
+        let mut clients = {
+            let topology = self.topology();
+            let tcp = &topology.tcp;
+            let (sources, start) = match tcp.inbound_role(self.id()) {
+                InboundRole::Proxy => (
+                    tcp.inbound_sources(),
+                    (tcp.listeners.get(&self.id())).map_or(0, |listener| listener.inbound_next),
+                ),
+                InboundRole::Diverted(_) | InboundRole::None => (Vec::new(), 0),
+            };
+            HostClients {
+                sources,
+                start,
+                tried: 0,
+                failure: None,
+            }
         };
         let (core, process_key) = (self.core(), self.process_key());
-        let port = self.guest_local_address.map_or(0, |address| address.port());
+        let listener_address = self.guest_local_address.ok_or(BrokerError::Internal)?;
+        let port = listener_address.port();
+        // As `iptables` `REDIRECT` shows a redirected inbound connection: at the proxy.
+        let redirected = |local: SocketAddrV4| {
+            if listener_address.ip().is_unspecified() {
+                SocketAddrV4::new(*local.ip(), port)
+            } else {
+                listener_address
+            }
+        };
         // A host-addressed connection's local address and `SO_REUSEADDR` are its host socket's,
         // which took `SO_REUSEADDR` from the listener when the host connected it, or, on some
         // hosts, when the listener accepted it. So later changes to the listener's option do not
@@ -3586,19 +3830,19 @@ impl SocketEntry<'_> {
             if *resets >= MAX_RESETS_AT_ONCE {
                 break None;
             }
-            let error = match listener.accept() {
+            let error = match self.accept_next_host_client(&mut clients) {
                 // A client from outside the allowed sources is refused.
-                Ok((host, peer)) if !core.admits(&core.tcp_sources, peer) => {
+                Ok((host, peer, ..)) if !core.admits(&core.tcp_sources, peer) => {
                     skip(Some(&host), resets);
                     continue;
                 }
-                Ok((host, peer)) => {
+                Ok((host, peer, inbound)) => {
                     let accepted = apply_tcp_options(&host, options)
                         .and_then(|()| local_address_of(&host))
                         .and_then(|local_address| Ok((local_address, reuse_address_of(&host)?)));
                     match accepted {
                         Ok((local_address, reuse_address)) if !core.host_addressed() => {
-                            break Some((host, peer, local_address, reuse_address, None));
+                            break Some((host, peer, local_address, reuse_address, None, None));
                         }
                         // Record a host-addressed connection's pair of addresses before the guest
                         // can use it. If an in-memory connection already holds the pair, refuse
@@ -3611,19 +3855,34 @@ impl SocketEntry<'_> {
                         // since have given its pair to a connect, which recorded the pair first.
                         // Still, a new connection at this pair shows that any connection accepted
                         // earlier at the same pair has ended.
+                        // A redirected connection holds the pair its socket shows too, from
+                        // another peer port if a connection from the same client to another
+                        // listener holds that.
                         Ok((local_address, reuse_address)) => {
                             let mut topology = self.topology();
                             let pairs = &mut topology.tcp.host_addressed_pairs;
-                            if pairs.memory_pair_in_use(local_address, peer) {
+                            // The host reused the pair, so a connection accepted at it before has
+                            // ended, even if its socket has yet to see that. Its redirected pair
+                            // goes with it.
+                            pairs.end_accepted_host_pair(local_address, peer);
+                            let shown = inbound.then(|| {
+                                let shown = redirected(local_address);
+                                pairs.free_source(peer, shown).map(|peer| (shown, peer))
+                            });
+                            let taken = match shown {
+                                Some(shown) => shown.is_none(),
+                                None => pairs.redirected_pair_in_use(local_address, peer),
+                            };
+                            let shown = shown.flatten();
+                            if taken || pairs.memory_pair_in_use(local_address, peer) {
                                 drop(topology);
                                 skip(Some(&host), resets);
                                 continue;
                             }
                             let connection = if matches!(host.connection_ended(), Ok(true)) {
-                                pairs.end_accepted_host_pair(local_address, peer);
                                 host.release_connection_port();
                                 None
-                            } else if let Err(error) = pairs.try_reserve_host_pair() {
+                            } else if let Err(error) = pairs.try_reserve_host_pair(inbound) {
                                 drop(topology);
                                 skip(Some(&host), resets);
                                 core.release_socket_charge(process_key);
@@ -3634,10 +3893,17 @@ impl SocketEntry<'_> {
                                     error
                                 });
                             } else {
-                                Some(pairs.insert_host_pair(local_address, peer, true))
+                                Some(pairs.insert_host_pair(local_address, shown, peer, true))
                             };
                             drop(topology);
-                            break Some((host, peer, local_address, reuse_address, connection));
+                            break Some((
+                                host,
+                                peer,
+                                local_address,
+                                reuse_address,
+                                connection,
+                                shown,
+                            ));
                         }
                         // The client reset since the accept (Windows reports it here).
                         Err(Errno::NOTCONN | Errno::CONNRESET | Errno::CONNABORTED) => {
@@ -3673,7 +3939,8 @@ impl SocketEntry<'_> {
             };
             return reported.map(SocketOutcome::Failed);
         };
-        let Some((host, peer, local_address, reuse_address, host_connection)) = admitted else {
+        let Some((host, peer, local_address, reuse_address, host_connection, shown)) = admitted
+        else {
             core.release_socket_charge(process_key);
             if self.refresh_host_read()? {
                 super::republish_own_readiness(self, self.own() | ReadinessFlags::READ);
@@ -3681,6 +3948,10 @@ impl SocketEntry<'_> {
             return Err(BrokerError::WouldBlock);
         };
         self.refresh_host_read()?;
+        let (local_address, peer, original_destination) = match shown {
+            Some((shown, shown_peer)) => (shown, shown_peer, Some(local_address)),
+            None => (local_address, peer, None),
+        };
         state.closed = false;
         state.connection_status = SocketConnectionStatus::Connected;
         state.guest_local_address = Some(local_address);
@@ -3691,6 +3962,7 @@ impl SocketEntry<'_> {
             ..options
         };
         tcp.host_connection = host_connection;
+        tcp.redirected = shown.is_some();
         core.register(accepted)?;
         accepted.inbox.lock().set_own(ReadinessFlags::WRITE);
         // Adding the socket to the poller reports the data that arrived before.
@@ -3699,7 +3971,84 @@ impl SocketEntry<'_> {
         Ok(SocketOutcome::Completed(AcceptedEndpoints {
             local_address,
             guest_source_lease: GuestSourceLease::external(core.guest_client(peer)),
+            original_destination,
         }))
+    }
+
+    fn inbound_role(&self) -> InboundRole {
+        if self.core().inbound_interception.is_none() {
+            return InboundRole::None;
+        }
+        self.topology().tcp.inbound_role(self.id())
+    }
+
+    /// For the inbound proxy, whether a host client waits at a listener whose clients it takes.
+    fn inbound_clients_wait(&self) -> bool {
+        let topology = self.topology();
+        (topology.tcp.listeners.values())
+            .filter_map(|listener| listener.inbound.as_ref())
+            .any(|source| source.stream_readable() == Ok(true))
+    }
+
+    fn accept_next_host_client(
+        &self,
+        clients: &mut HostClients,
+    ) -> Result<(Socket, SocketAddrV4, bool), Errno> {
+        let count = 1 + clients.sources.len();
+        while clients.tried < count {
+            let index = (clients.start + clients.tried) % count;
+            let accepted = if index == 0 {
+                self.accept_own_host_client()
+            } else {
+                let topology = self.topology();
+                (topology.tcp.listeners.get(&clients.sources[index - 1]))
+                    .and_then(|listener| listener.inbound.as_ref())
+                    .map_or(Err(Errno::AGAIN), Socket::accept)
+            };
+            match accepted {
+                Ok((host, peer)) => {
+                    if count > 1
+                        && let Some(listener) = self.topology().tcp.listeners.get_mut(&self.id())
+                    {
+                        listener.inbound_next = index + 1;
+                    }
+                    return Ok((host, peer, index != 0));
+                }
+                // The caller passes over the client and tries again.
+                Err(error @ (Errno::INTR | Errno::CONNABORTED | Errno::CONNRESET)) => {
+                    return Err(error);
+                }
+                Err(error) if index == 0 && error != Errno::AGAIN => return Err(error),
+                Err(error) => {
+                    if error != Errno::AGAIN {
+                        clients.failure.get_or_insert(error);
+                    }
+                    clients.tried += 1;
+                }
+            }
+        }
+        Err(clients.failure.unwrap_or(Errno::AGAIN))
+    }
+
+    /// Accepts a host client from this listener's own host socket, unless an inbound proxy takes
+    /// them. The two are decided under `topology`, so that no proxy starts in between.
+    fn accept_own_host_client(&self) -> Result<(Socket, SocketAddrV4), Errno> {
+        let TcpDescriptor::Listener(listener) =
+            &self.tcp_state().map_err(|_| Errno::AGAIN)?.descriptor
+        else {
+            return Err(Errno::AGAIN);
+        };
+        if self.core().inbound_interception.is_none() {
+            return listener.accept();
+        }
+        let topology = self.topology();
+        if matches!(
+            topology.tcp.inbound_role(self.id()),
+            InboundRole::Diverted(_)
+        ) {
+            return Err(Errno::AGAIN);
+        }
+        listener.accept()
     }
 
     /// Clears the listener's READ once no host client waits, and returns whether READ stays.
@@ -3707,6 +4056,14 @@ impl SocketEntry<'_> {
     /// Windows reports the next client only once the listener is watched again, as an accept that
     /// would block does.
     fn refresh_host_read(&mut self) -> BrokerResult<bool> {
+        match self.inbound_role() {
+            InboundRole::Diverted(_) => {
+                clear_readiness(self, ReadinessFlags::READ);
+                return Ok(false);
+            }
+            InboundRole::Proxy if self.inbound_clients_wait() => return Ok(true),
+            InboundRole::Proxy | InboundRole::None => {}
+        }
         let core = self.core();
         let token = if core.host_addressed() {
             listener_token(self.id())
@@ -3734,7 +4091,8 @@ impl SocketEntry<'_> {
             if let Some(address) = self.guest_local_address {
                 topology.tcp.remove_binding(address.port(), id);
             }
-            let listener = topology.tcp.listeners.remove(&id);
+            let (listener, sources) = topology.tcp.remove_listener(id);
+            post_inbound_sources(self.core(), &sources);
             // Like a native listener, a host-addressed listener stops accepting host clients before
             // its queued connectors see their resets. So no new client reaches it after them.
             if self.core().host_addressed() {
@@ -3797,7 +4155,7 @@ impl SocketEntry<'_> {
         let Some(link) = topology.tcp.links.remove(&connector_socket_id) else {
             return;
         };
-        let pair = link.pair;
+        let pairs = (link.pair, link.original_pair);
         let peer = if connector_socket_id == self.id() {
             match link.peer {
                 TcpLinkPeer::Queued { listener_id } => {
@@ -3826,7 +4184,7 @@ impl SocketEntry<'_> {
         if tcp.abortive_close || unread {
             inbox.reset_posted = true;
             inbox.republish();
-            topology.tcp.host_addressed_pairs.end_memory_pair(pair);
+            (topology.tcp.host_addressed_pairs).end_memory_pairs(pairs.0, pairs.1);
         }
     }
 }

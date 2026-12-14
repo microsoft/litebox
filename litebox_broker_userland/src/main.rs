@@ -50,7 +50,7 @@ use litebox_broker_userland::fs::LocalFs;
 use litebox_broker_userland::hybrid_vsock::{DEFAULT_GUEST_CID, HybridVsock, is_guest_cid};
 use litebox_broker_userland::mapped_file;
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
-use litebox_broker_userland::publish::Publishing;
+use litebox_broker_userland::publish::{InboundInterception, Publishing};
 use litebox_broker_userland::publish::{Publish, parse_ipv4_cidr};
 use litebox_broker_userland::random::UserlandRandomProvider;
 use litebox_broker_userland::stdio::UserlandStdioProvider;
@@ -217,6 +217,20 @@ struct CliArgs {
     /// senders' own addresses. Either way, the guest may reply to them.
     #[arg(long, value_name = "CIDR", value_parser = parse_ipv4_cidr)]
     allow_udp_source: Vec<Ipv4Cidr>,
+    /// Have the pod's sidecar proxy intercept its containers' TCP connections, as a service mesh's
+    /// `iptables` rules do, while it listens; it reads the original destination with
+    /// `SO_ORIGINAL_DST`. `outbound=PORT` diverts connections to addresses other than loopback to
+    /// the proxy at 127.0.0.1:PORT, except the proxy container's own; destination rules apply to
+    /// the proxy's. `inbound=PORT`, with --network host on Linux, gives the proxy listening on PORT
+    /// the host clients of the other listeners, except those at loopback or on a port that an
+    /// `exclude=PORT` names.
+    #[arg(
+        long,
+        value_name = "outbound=PORT,inbound=PORT,exclude=PORT,...",
+        requires = "pod_archive",
+        value_parser = parse_pod_sidecar
+    )]
+    pod_sidecar: Option<PodSidecar>,
     /// Allow using unstable options.
     #[arg(short = 'Z', long = "unstable")]
     unstable: bool,
@@ -332,6 +346,37 @@ struct CliArgs {
     runner_arguments: Vec<OsString>,
 }
 
+/// See `--pod-sidecar`.
+#[derive(Clone, Debug, Default)]
+struct PodSidecar {
+    outbound: Option<u16>,
+    inbound: Option<u16>,
+    excluded: Vec<u16>,
+}
+
+fn parse_pod_sidecar(value: &str) -> Result<PodSidecar, String> {
+    let mut sidecar = PodSidecar::default();
+    for entry in value.split(',') {
+        let (key, port) = entry
+            .split_once('=')
+            .ok_or_else(|| format!("{entry:?} is not KEY=PORT"))?;
+        let port = match port.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => return Err(format!("{port:?} is not a nonzero port")),
+        };
+        match key {
+            "outbound" if sidecar.outbound.is_none() => sidecar.outbound = Some(port),
+            "inbound" if sidecar.inbound.is_none() => sidecar.inbound = Some(port),
+            "exclude" => sidecar.excluded.push(port),
+            _ => return Err(format!("unexpected {key:?}")),
+        }
+    }
+    if sidecar.inbound.is_none() && !sidecar.excluded.is_empty() {
+        return Err("exclude needs inbound".to_owned());
+    }
+    Ok(sidecar)
+}
+
 /// A guest's vsock CID ([`is_guest_cid`]).
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 fn parse_vsock_guest_cid(value: &str) -> Result<u32, String> {
@@ -373,6 +418,12 @@ fn build_broker(
             listener_ip: args.publish_listener_ip,
             tcp_sources: args.allow_tcp_source.clone(),
             udp_sources: args.allow_udp_source.clone(),
+            inbound_interception: (args.pod_sidecar.as_ref()).and_then(|sidecar| {
+                Some(InboundInterception {
+                    port: sidecar.inbound?,
+                    excluded_ports: sidecar.excluded.clone(),
+                })
+            }),
         })
         .with_addressing(args.network);
     if let Some(vsock) = &vsock {

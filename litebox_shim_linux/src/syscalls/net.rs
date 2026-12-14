@@ -240,7 +240,8 @@ impl<Platform: ShimPlatform> GlobalState<Platform> {
             | socket::SocketOptionValue::Broadcast(enabled) => {
                 super::write_to_user::<_, Platform>(u32::from(enabled), optval, len)
             }
-            value @ socket::SocketOptionValue::NoDelay(_) => {
+            value @ (socket::SocketOptionValue::NoDelay(_)
+            | socket::SocketOptionValue::OriginalDestination(_)) => {
                 unreachable!("{value:?} is not a socket-level option")
             }
         }
@@ -1388,6 +1389,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 SocketOptionName::IP(IpOption::TOS) => Setting::TrafficClass,
                 SocketOptionName::IP(IpOption::RECVERR) => Setting::ReceiveErrors(integer()? != 0),
+                SocketOptionName::IP(IpOption::ORIGINAL_DST) => Setting::ReadOnlyIp,
                 SocketOptionName::IP(_) => Setting::UnsupportedIp,
                 SocketOptionName::TCP(TcpOption::NODELAY) => {
                     Setting::Value(socket::SocketOptionValue::NoDelay(integer()? != 0))
@@ -1532,6 +1534,24 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Query::BufferSize
             }
             Some(SocketOptionName::IP(IpOption::RECVERR)) => Query::ReceiveErrors,
+            Some(SocketOptionName::IP(IpOption::ORIGINAL_DST)) => {
+                match get(Query::Value(socket::SocketOptionName::OriginalDestination))? {
+                    FdResponse::InetOption(socket::SocketOptionValue::OriginalDestination(
+                        original,
+                    )) => {
+                        if (len as usize) < size_of::<super::inet::CSockInetAddr>() {
+                            return Err(Errno::EINVAL);
+                        }
+                        // The broker records original destinations only for diverted connections.
+                        let original = original.ok_or(Errno::ENOENT)?;
+                        let original = super::inet::CSockInetAddr::from(original);
+                        // Linux leaves `optlen` as it was.
+                        super::write_to_user::<_, Platform>(original, optval, len)?;
+                        return Ok(len as usize);
+                    }
+                    _ => return Err(Errno::EIO),
+                }
+            }
             Some(SocketOptionName::IP(_)) => Query::UnsupportedIp,
             Some(SocketOptionName::TCP(TcpOption::NODELAY)) => {
                 Query::Value(socket::SocketOptionName::NoDelay)

@@ -382,6 +382,8 @@ wire_enum! {
         InvalidValue { fault: bool, internet_only: bool, stream_only: bool, datagram_only: bool },
         UnsupportedSocket,
         UnsupportedIp,
+        /// An IP option that Linux only reads, such as `SO_ORIGINAL_DST`.
+        ReadOnlyIp,
         Unknown,
     }
 }

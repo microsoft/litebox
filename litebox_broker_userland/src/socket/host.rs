@@ -160,6 +160,10 @@ pub(crate) trait HostSocket: Sized + Send {
     /// Accepts a listener's connection and its peer, or fails with [`HostErrno::AGAIN`].
     fn accept(&self) -> Result<(Self, SocketAddrV4), Self::Errno>;
 
+    /// Another descriptor of this socket, sharing its state, such as a listener's queue.
+    #[cfg(target_os = "linux")]
+    fn duplicate(&self) -> Result<Self, Self::Errno>;
+
     fn bind(&self, address: SocketAddrV4) -> Result<(), Self::Errno>;
 
     /// Binds the socket so that no other socket binds its port at an overlapping address: the same

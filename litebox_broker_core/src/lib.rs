@@ -442,6 +442,7 @@ pub struct BrokerCore {
     pub(crate) vsock_provider: Option<Arc<dyn VsockProvider>>,
     pub(crate) timer_provider: Arc<dyn TimerProvider>,
     pub(crate) socket_ports: BrokerSocketPorts,
+    pub(crate) tcp_interception: socket::TcpInterception,
 }
 
 static BROKER_CORE_CREATED: AtomicBool = AtomicBool::new(false);
@@ -494,6 +495,7 @@ impl BrokerCore {
             vsock_provider,
             timer_provider,
             socket_ports: BrokerSocketPorts::default(),
+            tcp_interception: socket::TcpInterception::default(),
         }))
     }
 

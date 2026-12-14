@@ -773,6 +773,14 @@ impl Inner {
                  namespace of the container's own, where guest sockets bind its ports directly",
             ));
         }
+        if plan.interception.inbound.is_some()
+            && (addressing != SocketAddressing::Host || cfg!(not(target_os = "linux")))
+        {
+            return Err(unsupported(
+                "inbound interception (io.litebox.intercept.inbound) needs a network namespace of \
+                 the container's own on Linux",
+            ));
+        }
         Broker::check(self.backend, &plan)?;
         let guest_service = crate::sandbox::guest_service();
         if !guest_service.is_file() {

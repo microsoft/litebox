@@ -1059,6 +1059,7 @@ impl PlatformSocket for TestPlatformSocket {
                 socket: self.accepted_socket(readiness, local_address),
                 local_address,
                 guest_source_lease,
+                original_destination: None,
             }));
         }
         if self.state.host_addressing.load(Ordering::Relaxed) {
@@ -1093,6 +1094,7 @@ impl PlatformSocket for TestPlatformSocket {
             socket: self.accepted_socket(readiness, local_address),
             local_address,
             guest_source_lease: pending.guest_source_lease,
+            original_destination: None,
         }))
     }
 
@@ -1101,6 +1103,7 @@ impl PlatformSocket for TestPlatformSocket {
         address: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
         egress: SocketEgressVerdict,
+        _original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         let connect_call = self.state.connect_calls.fetch_add(1, Ordering::Relaxed) + 1;
         // Core lets the provider decide egress only with host addressing.
@@ -2195,6 +2198,7 @@ fn test_broker_with_policy(
         vsock_provider: None,
         timer_provider: Arc::new(crate::timer::UnsupportedTimerProvider),
         socket_ports: BrokerSocketPorts::default(),
+        tcp_interception: super::TcpInterception::default(),
     };
     let core = Arc::new(core);
     let pid_namespace = Arc::new(crate::PidNamespace::new(&core).unwrap());
