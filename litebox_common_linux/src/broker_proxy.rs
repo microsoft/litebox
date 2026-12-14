@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! The environment that sends a Linux program's HTTP and HTTPS requests through the broker's
+//! The environment variables that point a Linux program's HTTP and HTTPS requests at the broker's
 //! managed egress proxy.
 
 use alloc::borrow::ToOwned as _;
@@ -18,10 +18,11 @@ const PROXY_KEYS: [&str; 5] = [
     "NO_PROXY",
 ];
 
-/// Changes `environment`, a list of `KEY=VALUE` entries, so that a program sends its HTTP and HTTPS
-/// requests through the proxy at `proxy_url`. It removes the proxy variables already there,
-/// whatever their case, so that none bypasses the proxy, then sets `HTTP_PROXY` and `HTTPS_PROXY`,
-/// in upper and lower case, to `proxy_url`, and `NO_PROXY` to empty.
+/// Changes `environment`, a list of `KEY=VALUE` entries, so that a program that follows the proxy
+/// variables sends its HTTP and HTTPS requests through the proxy at `proxy_url`. It removes the
+/// proxy variables already there, whatever their case, so that none bypasses the proxy, then sets
+/// `HTTP_PROXY` and `HTTPS_PROXY`, in upper and lower case, to `proxy_url`, and `NO_PROXY` to
+/// empty.
 pub fn apply_broker_proxy_environment(environment: &mut Vec<String>, proxy_url: &str) {
     environment.retain(|entry| {
         let key = entry

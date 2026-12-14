@@ -144,7 +144,7 @@ impl FromStr for MountSpec {
 struct CliArgs {
     /// Permit HTTP and HTTPS proxy requests to a hostname and destination ports.
     ///
-    /// The broker runs a proxy that serves these requests and points the Linux guest's root program
+    /// The broker runs a proxy that serves these requests and points the Linux guest's root process
     /// at it through HTTP_PROXY and HTTPS_PROXY. Runners for other guests refuse this option.
     #[arg(long = "allow-host", value_name = "HOST:PORT[-PORT]")]
     allow_host: Vec<String>,
