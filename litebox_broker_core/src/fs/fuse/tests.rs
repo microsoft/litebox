@@ -191,6 +191,7 @@ struct Server {
     owner_changes: Vec<(Option<u32>, Option<u32>)>,
     /// Each timestamp `FUSE_SETATTR`'s flags, atime, and mtime, before host normalization.
     time_changes: Vec<(u32, FileTimestamp, FileTimestamp)>,
+    owner_targets: Vec<(u64, u64)>,
     /// Before the transport fails; `None` for never.
     round_trips_left: Option<usize>,
 }
@@ -218,6 +219,7 @@ impl Server {
             sync_objects: Vec::new(),
             owner_changes: Vec::new(),
             time_changes: Vec::new(),
+            owner_targets: Vec::new(),
             round_trips_left: None,
         }))
     }
@@ -462,7 +464,11 @@ impl Server {
                     Some(OpenState::File(file) | OpenState::Dir { file, .. }) => file.metadata(),
                     None => std::fs::symlink_metadata(path),
                 };
-                Ok(self.attr_out(&metadata.map_err(errno)?))
+                let metadata = metadata.map_err(errno)?;
+                if valid & owner_bits != 0 {
+                    self.owner_targets.push((metadata.dev(), metadata.ino()));
+                }
+                Ok(self.attr_out(&metadata))
             }
             Opcode::Readlink => Ok(std::fs::read_link(path)
                 .map_err(errno)?
@@ -2374,13 +2380,54 @@ fn test_fuse_chown() {
     let h = Harness::new();
     std::fs::write(h.host_path("file"), "data").unwrap();
     let fs = &h.fs;
-    fs.chown(USER, None, "/file", Some(41), Some(42)).unwrap();
-    fs.chown(USER, None, "/file", None, Some(42)).unwrap();
-    fs.chown(USER, None, "/file", Some(41), None).unwrap();
-    assert_eq!(
-        h.server.lock().unwrap().owner_changes,
-        [(Some(41), Some(42)), (None, Some(42)), (Some(41), None)]
-    );
+    for change in [
+        (Some(41), Some(42)),
+        (None, Some(42)),
+        (Some(41), None),
+        (None, None),
+    ] {
+        h.server.lock().unwrap().owner_changes.clear();
+        fs.chown(USER, None, "/file", true, change.0, change.1)
+            .unwrap();
+        let server = h.server.lock().unwrap();
+        if change == (None, None) {
+            assert_eq!(server.owner_changes, []);
+        } else {
+            assert_ne!(server.owner_changes, []);
+            assert!(
+                server.owner_changes.iter().all(|&sent| sent == change),
+                "{change:?}: {:?}",
+                server.owner_changes
+            );
+        }
+    }
+    h.finish();
+}
+
+#[test]
+fn test_fuse_descriptor_chown_targets_the_held_file() {
+    let h = Harness::new();
+    std::fs::write(h.host_path("file"), b"original").unwrap();
+    let metadata = std::fs::metadata(h.host_path("file")).unwrap();
+    let held =
+        h.fs.open(USER, None, "/file", OFlags::RDONLY, Mode::empty())
+            .unwrap();
+    h.fs.rename(USER, None, "/file", None, "/renamed").unwrap();
+    std::fs::write(h.host_path("file"), b"replacement").unwrap();
+    std::fs::remove_file(h.host_path("renamed")).unwrap();
+    h.fs.chown_handle(USER, &held, Some(41), Some(42)).unwrap();
+    {
+        let server = h.server.lock().unwrap();
+        assert!(server.owner_changes.contains(&(Some(41), Some(42))));
+        assert_ne!(server.owner_targets, []);
+        assert!(
+            server
+                .owner_targets
+                .iter()
+                .all(|&target| target == (metadata.dev(), metadata.ino()))
+        );
+    }
+    drop(held);
     h.finish();
 }
 
@@ -2460,7 +2507,7 @@ fn test_fuse_overlay_authorizes_logical_targets() {
         ChmodError::NotTheOwner
     );
     assert_err!(
-        fs.chown(user, None, "/private-file", Some(user.user), None),
+        fs.chown(user, None, "/private-file", true, Some(user.user), None),
         ChownError::NotTheOwner
     );
     let fd = fs

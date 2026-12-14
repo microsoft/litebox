@@ -491,6 +491,53 @@ impl<Platform: RawSyncPrimitivesProvider> Composer<Platform> {
         Ok(())
     }
 
+    fn with_metadata_handle<R, E>(
+        &self,
+        handle: HandleRef<'_>,
+        read_only: E,
+        update: impl FnOnce(&dyn Backend, HandleRef<'_>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        match handle {
+            HandleRef::File(handle) => {
+                let handle = handle.get_typed::<Self>();
+                update(
+                    self.backend(handle.mount_index),
+                    HandleRef::File(&handle.handle),
+                )
+            }
+            HandleRef::Dir(handle) => match &handle.get_typed::<Self>().inner {
+                ComposerDirHandleInner::Virtual { .. } => Err(read_only),
+                ComposerDirHandleInner::Mounted {
+                    mount_index,
+                    handle,
+                    ..
+                } => update(self.backend(*mount_index), HandleRef::Dir(handle)),
+            },
+        }
+    }
+
+    fn with_metadata_target<R, E>(
+        &self,
+        target: ResolvedTarget<'_>,
+        read_only: E,
+        update: impl FnOnce(&dyn Backend, ResolvedTarget<'_>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        match target {
+            ResolvedTarget::File(target) => {
+                let target = target.into_typed::<Self>();
+                update(self.backend(target.mount_index), target.target)
+            }
+            ResolvedTarget::Dir(target) => match target.into_typed::<Self>().inner {
+                ComposerWalkingDirHandleInner::Virtual { .. } => Err(read_only),
+                ComposerWalkingDirHandleInner::Mounted {
+                    mount_index,
+                    target,
+                    ..
+                } => update(self.backend(mount_index), target),
+            },
+        }
+    }
+
     /// Start building an empty composer.
     #[must_use]
     pub fn builder() -> ComposerBuilder<Platform> {
@@ -1750,61 +1797,45 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         target: ResolvedTarget<'_>,
         times: &super::SetFileTimes,
     ) -> Result<(), super::errors::SetTimesError> {
-        match target {
-            ResolvedTarget::File(h) => {
-                let h = h.into_typed::<Self>();
-                self.backend(h.mount_index).set_times(h.target, times)
-            }
-            ResolvedTarget::Dir(h) => match h.into_typed::<Self>().inner {
-                ComposerWalkingDirHandleInner::Virtual { .. } => {
-                    Err(super::errors::SetTimesError::ReadOnlyFileSystem)
-                }
-                ComposerWalkingDirHandleInner::Mounted {
-                    mount_index,
-                    target,
-                    ..
-                } => self.backend(mount_index).set_times(target, times),
-            },
-        }
+        self.with_metadata_target(
+            target,
+            super::errors::SetTimesError::ReadOnlyFileSystem,
+            |backend, target| backend.set_times(target, times),
+        )
     }
 
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError> {
-        match h {
-            HandleRef::File(h) => {
-                let h = h.get_typed::<Self>();
-                self.backend(h.mount_index)
-                    .try_chmod_handle(HandleRef::File(&h.handle), mode)
-            }
-            HandleRef::Dir(h) => match &h.get_typed::<Self>().inner {
-                ComposerDirHandleInner::Virtual { .. } => Err(ChmodError::ReadOnlyFileSystem),
-                ComposerDirHandleInner::Mounted {
-                    mount_index,
-                    handle,
-                    ..
-                } => self
-                    .backend(*mount_index)
-                    .try_chmod_handle(HandleRef::Dir(handle), mode),
-            },
-        }
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: Mode,
+        checked_user: Option<u32>,
+    ) -> Result<bool, ChmodError> {
+        self.with_metadata_handle(h, ChmodError::ReadOnlyFileSystem, |backend, handle| {
+            backend.try_chmod_handle(handle, mode, checked_user)
+        })
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
-        match h {
-            ResolvedTarget::File(h) => {
-                let h = h.into_typed::<Self>();
-                self.backend(h.mount_index).chmod(h.target, mode)
-            }
-            ResolvedTarget::Dir(h) => match h.into_typed::<Self>().inner {
-                ComposerWalkingDirHandleInner::Virtual { .. } => {
-                    Err(ChmodError::ReadOnlyFileSystem)
-                }
-                ComposerWalkingDirHandleInner::Mounted {
-                    mount_index,
-                    target,
-                    ..
-                } => self.backend(mount_index).chmod(target, mode),
-            },
-        }
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.with_metadata_target(h, ChmodError::ReadOnlyFileSystem, |backend, target| {
+            backend.chmod(target, mode, checked_user)
+        })
+    }
+
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<UserInfo>,
+    ) -> Result<bool, ChownError> {
+        self.with_metadata_handle(h, ChownError::ReadOnlyFileSystem, |backend, handle| {
+            backend.try_chown_handle(handle, user, group, checked_owner)
+        })
     }
 
     fn chown(
@@ -1812,23 +1843,11 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Composer<Platform> {
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
-        match h {
-            ResolvedTarget::File(h) => {
-                let h = h.into_typed::<Self>();
-                self.backend(h.mount_index).chown(h.target, user, group)
-            }
-            ResolvedTarget::Dir(h) => match h.into_typed::<Self>().inner {
-                ComposerWalkingDirHandleInner::Virtual { .. } => {
-                    Err(ChownError::ReadOnlyFileSystem)
-                }
-                ComposerWalkingDirHandleInner::Mounted {
-                    mount_index,
-                    target,
-                    ..
-                } => self.backend(mount_index).chown(target, user, group),
-            },
-        }
+        self.with_metadata_target(h, ChownError::ReadOnlyFileSystem, |backend, target| {
+            backend.chown(target, user, group, checked_owner)
+        })
     }
 }
 

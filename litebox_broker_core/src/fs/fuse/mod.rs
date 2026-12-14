@@ -564,13 +564,100 @@ where
     }
 
     /// [`Self::setattr`] on the open object, through its open file handle if it has one.
-    fn setattr_handle(&self, h: HandleRef<'_>, mut attr: client::SetAttr) -> Result<(), Error> {
+    fn setattr_handle(&self, h: HandleRef<'_>, attr: client::SetAttr) -> Result<(), Error> {
         let (node, fh) = Self::handle_parts(h);
-        if let Some(fh) = fh {
+        self.setattr_fh(node, fh, attr)
+    }
+
+    /// [`Self::setattr`], through the open handle `fh` if there is one and it is a file's: as on
+    /// Linux, a directory's handle does not go with `SETATTR`, being another namespace on some
+    /// servers.
+    fn setattr_fh(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        mut attr: client::SetAttr,
+    ) -> Result<(), Error> {
+        if let Some(fh) = fh.filter(|_| node.file_type != abi::S_IFDIR) {
             attr.valid |= abi::fattr::FH;
             attr.fh = fh;
         }
         self.setattr(node, attr)
+    }
+
+    /// Applies `attr` unless `is_stale` holds for the current attributes, failing with `stale`
+    /// then, serialized with the connection's other mode and ownership changes.
+    fn change_metadata<E: From<Error>>(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        is_stale: Option<impl FnOnce(&abi::Attr) -> bool>,
+        stale: E,
+        attr: client::SetAttr,
+    ) -> Result<(), E> {
+        let _metadata = self.client.lock_metadata();
+        if let Some(is_stale) = is_stale {
+            // As in `status`, only a file's handle goes with `FUSE_GETATTR_FH`.
+            let current = self.getattr(node, fh.filter(|_| node.file_type != abi::S_IFDIR))?;
+            if is_stale(&current) {
+                return Err(stale);
+            }
+        }
+        self.setattr_fh(node, fh, attr)?;
+        Ok(())
+    }
+
+    fn chmod_node(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.change_metadata(
+            node,
+            fh,
+            checked_user.map(|user| move |current: &abi::Attr| current.uid != user),
+            ChmodError::Stale,
+            client::SetAttr {
+                valid: abi::fattr::MODE,
+                mode: host_mode(mode),
+                ..Default::default()
+            },
+        )
+    }
+
+    // TODO: Linux updates the change time even for a chown that changes neither ID, but such a
+    // chown sends a `SETATTR` that sets nothing here. Send `FATTR_CTIME` (protocol 7.23 and later) once there is a
+    // clock to take the time from.
+    // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
+    // only the server's own rules apply.
+    fn chown_node(
+        &self,
+        node: &Node<Platform, T>,
+        fh: Option<u64>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<super::UserInfo>,
+    ) -> Result<(), ChownError> {
+        let mut attr = client::SetAttr::default();
+        if let Some(user) = user {
+            attr.valid |= abi::fattr::UID;
+            attr.uid = user;
+        }
+        if let Some(group) = group {
+            attr.valid |= abi::fattr::GID;
+            attr.gid = group;
+        }
+        self.change_metadata(
+            node,
+            fh,
+            checked_owner.map(|owner| {
+                move |current: &abi::Attr| (current.uid, current.gid) != (owner.user, owner.group)
+            }),
+            ChownError::Stale,
+            attr,
+        )
     }
 
     fn target_node(target: ResolvedTarget<'_>) -> Arc<Node<Platform, T>> {
@@ -1142,29 +1229,36 @@ where
         Ok(())
     }
 
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: super::Mode) -> Result<bool, ChmodError> {
-        self.setattr_handle(
-            h,
-            client::SetAttr {
-                valid: abi::fattr::MODE,
-                mode: host_mode(mode),
-                ..Default::default()
-            },
-        )?;
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<bool, ChmodError> {
+        let (node, fh) = Self::handle_parts(h);
+        self.chmod_node(node, fh, mode, checked_user)?;
         Ok(true)
     }
 
-    fn chmod(&self, target: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
-        let node = Self::target_node(target);
-        self.setattr(
-            &node,
-            client::SetAttr {
-                valid: abi::fattr::MODE,
-                mode: host_mode(mode),
-                ..Default::default()
-            },
-        )?;
-        Ok(())
+    fn chmod(
+        &self,
+        target: ResolvedTarget<'_>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.chmod_node(&Self::target_node(target), None, mode, checked_user)
+    }
+
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<super::UserInfo>,
+    ) -> Result<bool, ChownError> {
+        let (node, fh) = Self::handle_parts(h);
+        self.chown_node(node, fh, user, group, checked_owner)?;
+        Ok(true)
     }
 
     fn chown(
@@ -1172,22 +1266,10 @@ where
         target: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChownError> {
         let node = Self::target_node(target);
-        let mut attr = client::SetAttr::default();
-        if let Some(user) = user {
-            attr.valid |= abi::fattr::UID;
-            attr.uid = user;
-        }
-        if let Some(group) = group {
-            attr.valid |= abi::fattr::GID;
-            attr.gid = group;
-        }
-        if attr.valid == 0 {
-            return Ok(());
-        }
-        self.setattr(&node, attr)?;
-        Ok(())
+        self.chown_node(&node, None, user, group, checked_owner)
     }
 
     fn subtree(
@@ -1600,6 +1682,7 @@ impl From<Error> for ChownError {
             Error::Remote(errno) => match errno {
                 EPERM | EACCES => Self::NotTheOwner,
                 EROFS => Self::ReadOnlyFileSystem,
+                ENOSYS | EOPNOTSUPP => Self::NotSupported,
                 _ => path_error(errno).map_or(Self::Io, Self::PathError),
             },
             Error::Io | Error::InvalidResponse | Error::Broker(_) => Self::Io,

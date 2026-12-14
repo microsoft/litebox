@@ -285,7 +285,7 @@ trait OpenFile: Send + Sync {
     fn chown_handle(
         &self,
         context: Context<'_>,
-        owner: Option<u32>,
+        user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()>;
     fn as_any(&self) -> &dyn Any;
@@ -398,10 +398,10 @@ impl OpenFile for PathOnlyObject {
     fn chown_handle(
         &self,
         _context: Context<'_>,
-        _owner: Option<u32>,
-        _group: Option<u32>,
+        user: Option<u32>,
+        group: Option<u32>,
     ) -> ServiceResult<()> {
-        Ok(Err(FileError::PathOnly))
+        Ok(non_file_chown(user, group))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -485,6 +485,7 @@ mod private {
             _directory: Option<&File>,
             _path: &str,
             _context: Context<'_>,
+            _follow_symlinks: bool,
             _user: Option<u32>,
             _group: Option<u32>,
         ) -> ServiceResult<()> {
@@ -738,6 +739,7 @@ where
         directory: Option<&File>,
         path: &str,
         context: Context<'_>,
+        follow_symlinks: bool,
         user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()> {
@@ -746,6 +748,7 @@ where
             context.with_service(self),
             self.directory_anchor(directory)?,
             path,
+            follow_symlinks,
             user,
             group,
         )
@@ -1252,12 +1255,12 @@ where
     fn chown_handle(
         &self,
         context: Context<'_>,
-        owner: Option<u32>,
+        user: Option<u32>,
         group: Option<u32>,
     ) -> ServiceResult<()> {
         self.change_metadata(context.caller(), |resolver, entry| {
             resolver
-                .chown_handle(context, entry, owner, group)
+                .chown_handle(context, entry, user, group)
                 .map_err(file_chown_error)
         })
     }
@@ -1501,7 +1504,14 @@ pub fn file_attribute_operation(
             let Some(file) = process.fd_file(fd)? else {
                 return Ok(match operation {
                     FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
-                    _ => FdResponse::FileFailed(FileError::NotSupported),
+                    FileAttributeOperation::Chown { owner, group, .. } => {
+                        process.require_object_rights(ObjectRights::WRITE)?;
+                        non_file_chown(owner, group)
+                            .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done)
+                    }
+                    FileAttributeOperation::Chmod { .. } => {
+                        FdResponse::FileFailed(FileError::NotSupported)
+                    }
                 });
             };
             if rejects_path_only && file.get_status_flags().flags.contains(FileOpenFlags::PATH) {
@@ -1535,6 +1545,17 @@ pub fn file_attribute_operation(
             .chown_handle(Context::new(user, Caller::new(process)), owner, group)?,
     };
     Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
+}
+
+/// Handles a chown of an object other than a file. Its ownership is not tracked, so only a
+/// change of neither ID succeeds.
+// TODO: Track the ownership of pipes, sockets, and other non-file objects.
+fn non_file_chown(user: Option<u32>, group: Option<u32>) -> FileResult<()> {
+    if user.is_none() && group.is_none() {
+        Ok(())
+    } else {
+        Err(FileError::NotSupported)
+    }
 }
 
 /// Checks whether the descriptor can be mapped shared and returns its host object if available.
@@ -1984,13 +2005,15 @@ pub fn chmod(
     })
 }
 
-/// Changes ownership, resolving a relative `path` from `directory`.
-/// `directory` must be given exactly when `path` is relative.
+/// Changes ownership, resolving a relative `path` from `directory`. Unless `follow_symlinks`, a
+/// final symbolic link is changed itself. `directory` must be given exactly when `path` is
+/// relative.
 pub fn chown(
     process: &BrokerProcess,
     directory: impl Into<PathAnchor>,
     path: &str,
     acting_user: FileUser,
+    follow_symlinks: bool,
     user: Option<u32>,
     group: Option<u32>,
 ) -> Result<FileResult<()>> {
@@ -2000,6 +2023,7 @@ pub fn chown(
             dir,
             path,
             Context::new(acting_user, Caller::new(process)),
+            follow_symlinks,
             user,
             group,
         )
@@ -2426,7 +2450,8 @@ fn file_chmod_error(error: ChmodError) -> FileError {
         ChmodError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChmodError::PathError(error) => file_path_error(error),
         // Unreachable by path: chmod follows symbolic links.
-        ChmodError::IsSymlink | ChmodError::Io => FileError::Io,
+        // The resolver retries stale changes before failing with `Io`.
+        ChmodError::IsSymlink | ChmodError::Stale | ChmodError::Io => FileError::Io,
     }
 }
 
@@ -2435,8 +2460,8 @@ fn file_chown_error(error: ChownError) -> FileError {
         ChownError::NotTheOwner => FileError::NotOwner,
         ChownError::ReadOnlyFileSystem => FileError::ReadOnlyFs,
         ChownError::PathError(error) => file_path_error(error),
-        // Unreachable by path: chown follows symbolic links.
-        ChownError::IsSymlink | ChownError::Io => FileError::Io,
+        ChownError::NotSupported => FileError::NotSupported,
+        ChownError::Stale | ChownError::Io => FileError::Io,
     }
 }
 
@@ -2721,6 +2746,31 @@ mod tests {
     }
 
     #[test]
+    fn chown_cwd_requires_write_authority_even_without_an_explicit_cwd() {
+        let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
+            InMem::<TestPlatform>::new(InodeAllocators::new().next()),
+        ));
+        let (_broker, process, _sink) = broker_with_rights(resolver, ObjectRights::WAIT);
+        assert_eq!(
+            file_attribute_operation(
+                &process,
+                FileTarget::Cwd,
+                FileAttributeOperation::Chown {
+                    user: FileUser::ROOT,
+                    owner: Some(123),
+                    group: None,
+                    allow_path: true,
+                },
+            ),
+            Err(BrokerError::PolicyDenied)
+        );
+        let Ok(FdResponse::Stat(status)) = stat(&process, FileTarget::Cwd) else {
+            panic!("cwd stat failed");
+        };
+        assert_eq!(status.owner, FileUser::ROOT);
+    }
+
+    #[test]
     fn procfs_reports_broker_owned_cwd() {
         use crate::fs::{composer::Composer, procfs::ProcFs};
         use litebox_broker_protocol::fs::decode_directory_entries;
@@ -2942,10 +2992,6 @@ mod tests {
         assert_eq!(read_exe(&child, self_exe), Ok(Ok("/bin/program".into())));
         assert_eq!(
             chmod(&child, None, self_exe, user, FileMode::RUSR),
-            Ok(Err(FileError::NotSupported))
-        );
-        assert_eq!(
-            chown(&child, None, self_exe, user, None, Some(1)),
             Ok(Err(FileError::NotSupported))
         );
         assert_eq!(

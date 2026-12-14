@@ -484,12 +484,32 @@ impl super::backend::Backend for TarRo {
         Err(super::errors::SetTimesError::ReadOnlyFileSystem)
     }
 
-    fn chmod(&self, _h: ResolvedTarget<'_>, _mode: Mode) -> Result<(), ChmodError> {
+    fn chmod(
+        &self,
+        _h: ResolvedTarget<'_>,
+        _mode: Mode,
+        _checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: Mode) -> Result<bool, ChmodError> {
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: Mode,
+        _checked_user: Option<u32>,
+    ) -> Result<bool, ChmodError> {
         Err(ChmodError::ReadOnlyFileSystem)
+    }
+
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _checked_owner: Option<UserInfo>,
+    ) -> Result<bool, ChownError> {
+        Err(ChownError::ReadOnlyFileSystem)
     }
 
     fn chown(
@@ -497,6 +517,7 @@ impl super::backend::Backend for TarRo {
         _h: ResolvedTarget<'_>,
         _user: Option<u32>,
         _group: Option<u32>,
+        _checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
         Err(ChownError::ReadOnlyFileSystem)
     }

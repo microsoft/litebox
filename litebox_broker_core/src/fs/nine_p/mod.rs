@@ -368,6 +368,99 @@ where
             }
         }
     }
+
+    fn target_fid(target: ResolvedTarget<'_>) -> Arc<OwnedFid<Platform, T>> {
+        match target {
+            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
+            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
+        }
+    }
+
+    /// Applies `stat`'s `valid` fields unless `is_stale` holds for the `needed` current
+    /// attributes, failing with `stale` then, serialized with the connection's other mode and
+    /// ownership changes.
+    fn change_metadata<E: From<Error>>(
+        &self,
+        fid: &client::Fid<Platform>,
+        is_stale: Option<(fcall::GetattrMask, impl FnOnce(&fcall::Stat) -> bool)>,
+        stale: E,
+        valid: fcall::SetattrMask,
+        stat: fcall::SetAttr,
+    ) -> Result<(), E> {
+        let _metadata = self.client.lock_metadata();
+        if let Some((needed, is_stale)) = is_stale {
+            let current = self.client.getattr(fid, needed)?;
+            if !current.valid.contains(needed) {
+                return Err(Error::InvalidResponse.into());
+            }
+            if is_stale(&current.stat) {
+                return Err(stale);
+            }
+        }
+        self.client.setattr(fid, valid, stat)?;
+        Ok(())
+    }
+
+    fn chmod_fid(
+        &self,
+        fid: &client::Fid<Platform>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.change_metadata(
+            fid,
+            checked_user.map(|user| {
+                (fcall::GetattrMask::UID, move |current: &fcall::Stat| {
+                    current.uid != user
+                })
+            }),
+            ChmodError::Stale,
+            fcall::SetattrMask::MODE,
+            fcall::SetAttr {
+                mode: mode.bits().into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    // TODO: Linux clears SUID/SGID on a non-directory chown; LiteBox never honors set-ID bits, so
+    // only the server's own rules apply.
+    fn chown_fid(
+        &self,
+        fid: &client::Fid<Platform>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<super::UserInfo>,
+    ) -> Result<(), ChownError> {
+        // Only the fields actually supplied are marked valid, so the rest are left alone.
+        let mut valid = fcall::SetattrMask::empty();
+        let mut stat = fcall::SetAttr::default();
+        if let Some(user) = user {
+            valid |= fcall::SetattrMask::UID;
+            stat.uid = user;
+        }
+        if let Some(group) = group {
+            valid |= fcall::SetattrMask::GID;
+            stat.gid = group;
+        }
+        if valid.is_empty() {
+            valid = fcall::SetattrMask::CTIME;
+        }
+        self.change_metadata(
+            fid,
+            checked_owner.map(|owner| {
+                (
+                    fcall::GetattrMask::UID | fcall::GetattrMask::GID,
+                    move |current: &fcall::Stat| {
+                        (current.uid, current.gid) != (owner.user, owner.group)
+                    },
+                )
+            }),
+            ChownError::Stale,
+            valid,
+            stat,
+        )
+    }
 }
 
 impl<Platform, T> super::backend::Backend for NineP<Platform, T>
@@ -774,7 +867,7 @@ where
         // The 9P server follows symlinks itself, so on a writable export a guest-created link
         // (e.g., to `/` or `../..`) could make later lookups escape the share onto the host.
         // Supporting this requires the server to confine path resolution to the export.
-        unimplemented!()
+        Err(SymlinkError::NotSupported)
     }
 
     fn mkdir_at(
@@ -844,10 +937,7 @@ where
         times: &super::SetFileTimes,
     ) -> Result<(), super::errors::SetTimesError> {
         use super::FileTimeUpdate;
-        let fid = match target {
-            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
-            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
-        };
+        let fid = Self::target_fid(target);
         let mut valid = fcall::SetattrMask::empty();
         let mut stat = fcall::SetAttr::default();
         for (update, value, mask, set_mask) in [
@@ -883,23 +973,36 @@ where
             .map_err(Into::into)
     }
 
-    fn try_chmod_handle(&self, _h: HandleRef<'_>, _mode: super::Mode) -> Result<bool, ChmodError> {
-        // TODO: enable this only for servers guaranteeing object-bound Tsetattr; diod uses a path.
+    fn try_chmod_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _mode: super::Mode,
+        _checked_user: Option<u32>,
+    ) -> Result<bool, ChmodError> {
+        // TODO: enable this for servers guaranteeing object-bound Tsetattr. diod applies it by path,
+        // so falling back to a walk could redirect the change to a replacement.
         Err(ChmodError::NotSupported)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: super::Mode) -> Result<(), ChmodError> {
-        let fid = match h {
-            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
-            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
-        };
-        let stat = fcall::SetAttr {
-            mode: mode.bits().into(),
-            ..Default::default()
-        };
-        Ok(self
-            .client
-            .setattr(&fid.fid, fcall::SetattrMask::MODE, stat)?)
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: super::Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        self.chmod_fid(&Self::target_fid(h).fid, mode, checked_user)
+    }
+
+    fn try_chown_handle(
+        &self,
+        _h: HandleRef<'_>,
+        _user: Option<u32>,
+        _group: Option<u32>,
+        _checked_owner: Option<super::UserInfo>,
+    ) -> Result<bool, ChownError> {
+        // TODO: enable this for servers guaranteeing object-bound Tsetattr. diod applies it by path,
+        // so falling back to a walk could redirect the change to a replacement.
+        Err(ChownError::NotSupported)
     }
 
     fn chown(
@@ -907,33 +1010,9 @@ where
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        checked_owner: Option<super::UserInfo>,
     ) -> Result<(), ChownError> {
-        let fid = match h {
-            ResolvedTarget::File(h) => h.into_typed::<Self>().fid,
-            ResolvedTarget::Dir(h) => h.into_typed::<Self>().fid,
-        };
-        // Only the fields actually supplied are marked valid, so the rest are left alone.
-        let mut valid = fcall::SetattrMask::empty();
-        let uid = match user {
-            Some(u) => {
-                valid |= fcall::SetattrMask::UID;
-                u
-            }
-            None => 0,
-        };
-        let gid = match group {
-            Some(g) => {
-                valid |= fcall::SetattrMask::GID;
-                g
-            }
-            None => 0,
-        };
-        let stat = fcall::SetAttr {
-            uid,
-            gid,
-            ..Default::default()
-        };
-        Ok(self.client.setattr(&fid.fid, valid, stat)?)
+        self.chown_fid(&Self::target_fid(h).fid, user, group, checked_owner)
     }
 }
 
@@ -1401,6 +1480,8 @@ impl From<Error> for ChownError {
                 ENOENT => ChownError::PathError(PathError::NoSuchFileOrDirectory),
                 ENOTDIR => ChownError::PathError(PathError::ComponentNotADirectory),
                 EPERM | EACCES => ChownError::NotTheOwner,
+                EROFS => ChownError::ReadOnlyFileSystem,
+                ENOSYS | EOPNOTSUPP => ChownError::NotSupported,
                 _ => ChownError::Io,
             },
             Error::Io | Error::InvalidResponse | Error::Broker(_) => ChownError::Io,

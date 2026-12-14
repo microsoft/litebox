@@ -269,6 +269,20 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
         false
     }
 
+    fn handle_node(h: super::backend::HandleRef<'_>) -> Node<Platform> {
+        match h {
+            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
+            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
+        }
+    }
+
+    fn target_node(target: ResolvedTarget<'_>) -> Node<Platform> {
+        match target {
+            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
+            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
+        }
+    }
+
     /// Initialize a primarily read-heavy file with static data.
     ///
     /// While this function could technically work with write-heavy files, it has performance
@@ -948,10 +962,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         ) {
             return Ok(());
         }
-        let node = match target {
-            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
-            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        };
+        let node = Self::target_node(target);
         let mut stored = match &node {
             Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.times),
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.times),
@@ -974,50 +985,41 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         h: super::backend::HandleRef<'_>,
         mode: Mode,
+        checked_user: Option<u32>,
     ) -> Result<bool, ChmodError> {
-        match h {
-            super::backend::HandleRef::File(h) => Node::File(h.get_typed::<Self>().file.clone()),
-            super::backend::HandleRef::Dir(h) => Node::Dir(h.get_typed::<Self>().dir.clone()),
-        }
-        .set_mode(mode)?;
+        Self::handle_node(h).set_mode(mode, checked_user)?;
         Ok(true)
     }
 
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError> {
-        match h {
-            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
-            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        }
-        .set_mode(mode)
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError> {
+        Self::target_node(h).set_mode(mode, checked_user)
     }
 
+    fn try_chown_handle(
+        &self,
+        h: super::backend::HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<UserInfo>,
+    ) -> Result<bool, ChownError> {
+        Self::handle_node(h).set_owner(user, group, checked_owner)?;
+        Ok(true)
+    }
+
+    /// Symbolic links keep their own owner.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError> {
-        let node = match h {
-            ResolvedTarget::File(h) => Node::File(h.into_typed::<Self>().file),
-            ResolvedTarget::Dir(h) => Node::Dir(h.into_typed::<Self>().dir),
-        };
-        let mut perms = match &node {
-            Node::File(file) => {
-                let file = file.write();
-                if file.file_type() == FileType::SymbolicLink {
-                    return Err(ChownError::IsSymlink);
-                }
-                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
-            }
-            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
-        };
-        if let Some(new_user) = user {
-            perms.userinfo.user = new_user;
-        }
-        if let Some(new_group) = group {
-            perms.userinfo.group = new_group;
-        }
-        Ok(())
+        Self::target_node(h).set_owner(user, group, checked_owner)
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
@@ -1114,7 +1116,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
         }
     }
 
-    fn set_mode(&self, mode: Mode) -> Result<(), ChmodError> {
+    fn set_mode(&self, mode: Mode, checked_user: Option<u32>) -> Result<(), ChmodError> {
         let mut perms = match self {
             Node::File(file) => {
                 let file = file.write();
@@ -1125,7 +1127,32 @@ impl<Platform: sync::RawSyncPrimitivesProvider> Node<Platform> {
             }
             Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
         };
+        if checked_user.is_some_and(|user| user != perms.userinfo.user) {
+            return Err(ChmodError::Stale);
+        }
         perms.mode = mode;
+        Ok(())
+    }
+
+    fn set_owner(
+        &self,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<UserInfo>,
+    ) -> Result<(), ChownError> {
+        let mut perms = match self {
+            Node::File(file) => sync::RwLockWriteGuard::map(file.write(), |f| &mut f.perms),
+            Node::Dir(dir) => sync::RwLockWriteGuard::map(dir.write(), |d| &mut d.perms),
+        };
+        if checked_owner.is_some_and(|owner| owner != perms.userinfo) {
+            return Err(ChownError::Stale);
+        }
+        if let Some(user) = user {
+            perms.userinfo.user = user;
+        }
+        if let Some(group) = group {
+            perms.userinfo.group = group;
+        }
         Ok(())
     }
 }
@@ -1367,7 +1394,7 @@ mod tests {
         ));
         assert!(upper_root.read().children.is_empty());
         assert!(matches!(
-            fs.chown(other_user, None, "/mnt/a/b/file", Some(2000), None),
+            fs.chown(other_user, None, "/mnt/a/b/file", true, Some(2000), None),
             Err(ChownError::NotTheOwner)
         ));
         assert!(upper_root.read().children.is_empty());

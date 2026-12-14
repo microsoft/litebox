@@ -653,18 +653,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn sys_fchown(&self, fd: i32, owner: u32, group: u32) -> Result<(), Errno> {
-        self.chown_fd(fd, chown_id(owner), chown_id(group), false)
+        let (owner, group) = (chown_id(owner), chown_id(group));
+        self.chown_target(file_target(fd)?, owner, group, false)
     }
 
-    fn chown_fd(
+    /// Changes the ownership of a descriptor or of the working directory.
+    fn chown_target(
         &self,
-        fd: i32,
+        target: FileTarget,
         owner: Option<u32>,
         group: Option<u32>,
         allow_path: bool,
     ) -> Result<(), Errno> {
         self.file_attribute_done(
-            file_target(fd)?,
+            target,
             FileAttributeOperation::Chown {
                 user: self.fs_context().acting_user(),
                 owner,
@@ -673,13 +675,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             },
             |error| match error {
                 FileError::PathOnly => Errno::EBADF,
-                FileError::NotSupported => Errno::EOPNOTSUPP,
                 error => ChownError::from(error).into(),
             },
         )
     }
 
-    /// Handle path-based `chown` and `fchownat`.
+    /// Handle syscalls `chown`, `lchown`, and `fchownat`.
     pub(crate) fn sys_fchownat(
         &self,
         dirfd: i32,
@@ -692,29 +693,32 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if flags.intersects(valid_flags.complement()) {
             return Err(Errno::EINVAL);
         }
-        // XXX: Path-based chown still follows symlinks.
-        if flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW) && !pathname.is_empty() {
-            log_unsupported!("fchownat flags: {flags:?}");
-            return Err(Errno::ENOSYS);
+        if pathname.is_empty() && !flags.contains(AtFlags::AT_EMPTY_PATH) {
+            return Err(Errno::ENOENT);
         }
         let owner = chown_id(owner);
         let group = chown_id(group);
-        if pathname.is_empty()
-            && flags.contains(AtFlags::AT_EMPTY_PATH)
-            && dirfd != litebox_common_linux::AT_FDCWD
-        {
-            return self.chown_fd(dirfd, owner, group, true);
+        if pathname.is_empty() {
+            let target = if dirfd == litebox_common_linux::AT_FDCWD {
+                FileTarget::Cwd
+            } else {
+                file_target(dirfd)?
+            };
+            return self.chown_target(target, owner, group, true);
         }
-        let pathname = if pathname.is_empty() && flags.contains(AtFlags::AT_EMPTY_PATH) {
-            "."
-        } else {
-            pathname
-        };
         let path = self.lookup_path_at(dirfd, pathname)?;
         let context = self.fs_context();
+        let follow_symlinks = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         self.global
             .litebox
-            .chown_file(&context, path.anchor(self), &path.path, owner, group)
+            .chown_file(
+                &context,
+                path.anchor(self),
+                &path.path,
+                follow_symlinks,
+                owner,
+                group,
+            )
             .map_err(Errno::from)
     }
 

@@ -366,22 +366,53 @@ pub trait Backend: Send + Sync + Any {
         times: &SetFileTimes,
     ) -> Result<(), SetTimesError>;
 
-    /// Update a resolved target's permissions.
-    fn chmod(&self, h: ResolvedTarget<'_>, mode: Mode) -> Result<(), ChmodError>;
+    /// Apply an authorized permission change to a resolved target, failing with
+    /// [`ChmodError::Stale`] if it is no longer owned by the `checked_user` it was authorized
+    /// against.
+    fn chmod(
+        &self,
+        h: ResolvedTarget<'_>,
+        mode: Mode,
+        checked_user: Option<u32>,
+    ) -> Result<(), ChmodError>;
 
     /// Change permissions on the open object, even after rename or unlink, returning whether it
     /// did. A backend whose handle lacks what the change needs returns `false`, so the resolver
     /// walks to the object, verifying its identity, and changes it through [`Self::chmod`].
     #[must_use = "`false` means the mode was not changed and the object must be walked to"]
-    fn try_chmod_handle(&self, h: HandleRef<'_>, mode: Mode) -> Result<bool, ChmodError>;
+    fn try_chmod_handle(
+        &self,
+        h: HandleRef<'_>,
+        mode: Mode,
+        checked_user: Option<u32>,
+    ) -> Result<bool, ChmodError>;
 
-    /// Update a resolved target's owner/group.
+    /// Apply an authorized ownership change to a resolved target, failing with
+    /// [`ChownError::Stale`] if it is no longer owned by the `checked_owner` it was authorized
+    /// against.
+    ///
+    /// `user` and `group` are the new IDs, `None` leaving one unchanged.
     fn chown(
         &self,
         h: ResolvedTarget<'_>,
         user: Option<u32>,
         group: Option<u32>,
+        checked_owner: Option<UserInfo>,
     ) -> Result<(), ChownError>;
+
+    /// Change the owner/group of the open object, even after rename or unlink, returning whether
+    /// it did. A backend whose handle lacks what the change needs returns `false`, so the resolver
+    /// walks to the object, verifying its identity, and changes it through [`Self::chown`], whose
+    /// arguments these are. One for which that walk would be unsafe fails with
+    /// [`ChownError::NotSupported`] instead.
+    #[must_use = "`false` means the owner was not changed and the object must be walked to"]
+    fn try_chown_handle(
+        &self,
+        h: HandleRef<'_>,
+        user: Option<u32>,
+        group: Option<u32>,
+        checked_owner: Option<UserInfo>,
+    ) -> Result<bool, ChownError>;
 
     /// A new backend whose root is `dir`, a directory of this one, as a bind mount of it is, in a
     /// [`super::read_only::ReadOnly`] view if `read_only`. As on Linux, its files keep their
@@ -438,6 +469,21 @@ pub enum ResolvedTarget<'a> {
     Dir(ResolvedDir<'a>),
     /// A non-directory target.
     File(ResolvedFile<'a>),
+}
+
+impl ResolvedTarget<'_> {
+    /// The permissions the resolver checks on the target, or `None` if the backend checks them.
+    #[must_use]
+    pub(super) fn resolver_permissions(&self) -> Option<&PermissionInfo> {
+        let permissions = match self {
+            ResolvedTarget::Dir(dir) => &dir.permissions,
+            ResolvedTarget::File(file) => &file.permissions,
+        };
+        match permissions {
+            PermissionCheck::ByResolver(permissions) => Some(permissions),
+            PermissionCheck::ByBackend => None,
+        }
+    }
 }
 
 /// An owned handle to an open file

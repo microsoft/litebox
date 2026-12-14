@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
-use litebox_platform::sync::{Mutex, RawSyncPrimitivesProvider};
+use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
 use super::Error;
 use super::fcall::{self, Fcall, FcallStr, GetattrMask, TaggedFcall};
@@ -128,6 +128,8 @@ pub(super) struct Client<Platform: RawSyncPrimitivesProvider, T: Read + Write> {
     next_tag: AtomicU16,
     /// Whether the transport state is no longer safe to use.
     transport_failed: AtomicBool,
+    /// Serializes the connection's mode and owner changes (see `NineP::change_metadata`).
+    metadata: Mutex<Platform, ()>,
 }
 
 impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
@@ -190,7 +192,12 @@ impl<Platform: RawSyncPrimitivesProvider, T: Read + Write> Client<Platform, T> {
             fids: Arc::new(FidPool::new()),
             next_tag: AtomicU16::new(1),
             transport_failed: AtomicBool::new(false),
+            metadata: Mutex::new(()),
         })
+    }
+
+    pub(super) fn lock_metadata(&self) -> MutexGuard<'_, Platform, ()> {
+        self.metadata.lock()
     }
 
     /// Send a request and wait for the response
