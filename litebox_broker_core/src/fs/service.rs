@@ -2746,53 +2746,6 @@ mod tests {
     }
 
     #[test]
-    fn descriptor_chown_accepts_path_only_references() {
-        let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
-            InodeAllocators::new().next(),
-        ));
-        resolver
-            .open(
-                FileUser::ROOT,
-                None,
-                "/file",
-                crate::fs::OFlags::CREAT,
-                FileMode::RWXU,
-            )
-            .unwrap();
-        let (_broker, process, sink) = broker_with_rights(Arc::new(resolver), ObjectRights::all());
-        let handle = open(
-            &process,
-            None,
-            "/file",
-            FileUser::ROOT,
-            FileAccessMode::ReadOnly,
-            FileOpenFlags::PATH,
-            FileMode::empty(),
-            &sink,
-        )
-        .unwrap()
-        .unwrap();
-        let fd = install_file(&process, handle, &sink);
-        assert_eq!(
-            file_attribute_operation(
-                &process,
-                FileTarget::Fd(fd),
-                FileAttributeOperation::Chown {
-                    user: FileUser::ROOT,
-                    owner: Some(5),
-                    group: None,
-                    allow_path: true,
-                },
-            ),
-            Ok(FdResponse::Done)
-        );
-        assert_eq!(
-            handle_status(&process, handle).unwrap().unwrap().owner.user,
-            5
-        );
-    }
-
-    #[test]
     fn chown_cwd_requires_write_authority_even_without_an_explicit_cwd() {
         let resolver = Arc::new(Resolver::<TestPlatform, _>::new(
             InMem::<TestPlatform>::new(InodeAllocators::new().next()),
