@@ -102,15 +102,23 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         )))
     );
 
-    let BrokerResult::Fd(FdResponse::Installed {
-        first: read,
-        second: Some(write),
-        ..
-    }) = handle_test_request_with_buffers(&process, create_pipe_operation(), &buffers)
+    let BrokerResult::Fd(FdResponse::Installed { first: read, .. }) =
+        handle_test_request_with_buffers(&process, create_pipe_operation(), &buffers)
     else {
         panic!("expected pipe");
     };
-    let mut staged = write.number.0.to_le_bytes().to_vec();
+    let Ok(BrokerResult::Fd(FdResponse::Installed { first: carried, .. })) =
+        request(FdOperation::Create {
+            object: FdCreate::UnixPair(CreateUnixSocketRequest {
+                socket_type: SocketType::Stream,
+                flags: FileOpenFlags::NONE,
+            }),
+            cloexec: false,
+        })
+    else {
+        panic!("expected Unix socket pair");
+    };
+    let mut staged = carried.number.0.to_le_bytes().to_vec();
     staged.push(6);
     assert_eq!(
         send(
@@ -143,7 +151,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         send(first.into(), &staged, 1),
         Ok(BrokerResult::Fd(FdResponse::Io(1)))
     );
-    request(FdOperation::Close(write.number)).unwrap();
+    request(FdOperation::Close(carried.number)).unwrap();
     assert_eq!(
         receive(second.into(), 1, length),
         Ok(BrokerResult::Error(ErrorCode::UnknownObject))
@@ -167,9 +175,9 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     );
     let received =
         ReceivedFd::decode(bytes[8 + UNIX_SOCKET_NAME_SLOT..].try_into().unwrap()).unwrap();
-    assert_eq!(received.info.kind, FdKind::PipeWrite);
-    assert_eq!(received.info.number, write.number);
-    assert_ne!(received.info.handle, write.handle);
+    assert_eq!(received.info.kind, FdKind::Unix(SocketType::Stream));
+    assert_eq!(received.info.number, carried.number);
+    assert_ne!(received.info.handle, carried.handle);
     assert_eq!(process.fd_info(received.info.number), Ok(received.info));
     assert_eq!(
         request(FdOperation::GetCloexec(received.info.number)),

@@ -92,6 +92,8 @@ pub(crate) struct OpenFile {
     pub(crate) unix_send: Option<crate::unix_socket::Carrying>,
     // Keep readiness live even after the last descriptor has been closed.
     _readiness: Option<ReadinessRegistration>,
+    // Declared after `object`, so it sees the object's reference released.
+    pub(crate) unix_release: Option<crate::unix_socket::ReleaseCheck>,
 }
 
 impl OpenFile {
@@ -534,6 +536,7 @@ impl BrokerProcess {
             offset: None,
             unix_send: None,
             _readiness: reference.readiness.clone(),
+            unix_release: None,
         })
     }
 
