@@ -734,22 +734,24 @@ mod tests {
         assert_eq!(task.sys_setgroups(2, invalid), Err(Errno::EINVAL));
         assert_eq!(task.sys_setgroups(-1, invalid), Err(Errno::EINVAL));
         // Like Linux, each ID is checked as it is read, so a bad ID before an unreadable one
-        // fails with EINVAL.
+        // fails with EINVAL. The guard is 64 KiB-aligned so it spans whole host pages: macOS
+        // AArch64 protects each 16 KiB host page as the union of its 4 KiB guest pages.
+        let align = 16 * PAGE_SIZE;
         let read_write = ProtFlags::PROT_READ | ProtFlags::PROT_WRITE;
         let anonymous = MapFlags::MAP_ANON | MapFlags::MAP_PRIVATE;
         let pages = task
-            .sys_mmap(0, 2 * PAGE_SIZE, read_write, anonymous, -1, 0)
+            .sys_mmap(0, 3 * align, read_write, anonymous, -1, 0)
             .unwrap();
-        let guard = UserPtrMut::from_usize(pages.as_usize() + PAGE_SIZE);
-        task.sys_mprotect(guard, PAGE_SIZE, ProtFlags::PROT_NONE)
+        let guard = (pages.as_usize() + align).next_multiple_of(align);
+        task.sys_mprotect(UserPtrMut::from_usize(guard), align, ProtFlags::PROT_NONE)
             .unwrap();
-        let tail = UserPtrMut::<u32>::from_usize(guard.as_usize() - size_of::<u32>());
+        let tail = UserPtrMut::<u32>::from_usize(guard - size_of::<u32>());
         let list = UserPtr::from_usize(tail.as_usize());
         for (group, errno) in [(UNCHANGED, Errno::EINVAL), (4, Errno::EFAULT)] {
             tail.write_at_offset::<TestPlatform>(0, group).unwrap();
             assert_eq!(task.sys_setgroups(2, list), Err(errno));
         }
-        task.sys_munmap(pages, 2 * PAGE_SIZE).unwrap();
+        task.sys_munmap(pages, 3 * align).unwrap();
         assert_eq!(task.sys_setgroups(0, UserPtr::from_usize(0)), Ok(0));
         assert_eq!(task.sys_getgroups(0, UserPtrMut::from_usize(0)), Ok(0));
         // A subject has at most `MAX_SET_PRINCIPALS` memberships.
