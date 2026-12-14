@@ -1130,9 +1130,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         oldact_ptr: Option<UserPtrMut<SigAction>>,
         sigsetsize: usize,
     ) -> Result<usize, Errno> {
-        if signal == Signal::SIGKILL || signal == Signal::SIGSTOP {
-            return Err(Errno::EINVAL);
-        }
         if sigsetsize != core::mem::size_of::<SigSet>() {
             return Err(Errno::EINVAL);
         }
@@ -1141,6 +1138,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         } else {
             None
         };
+        // Like Linux, the actions of SIGKILL and SIGSTOP cannot change, but can be queried.
+        let kernel_only = signal == Signal::SIGKILL || signal == Signal::SIGSTOP;
+        if kernel_only && act.is_some() {
+            return Err(Errno::EINVAL);
+        }
         if signal == Signal::SIGCHLD && act.is_some() {
             // Linux decides whether to send `SIGCHLD` as the child terminates, so terminations
             // already notified to this process are taken under the old action. A termination
@@ -1153,7 +1155,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let old_act = {
             let mut inner = handlers.inner.lock();
             let handler = &mut inner[signal];
-            if handler.immutable {
+            // Otherwise, like Linux's `SA_IMMUTABLE`, a forced fatal signal's action cannot even
+            // be queried.
+            if handler.immutable && !kernel_only {
                 return Err(Errno::EINVAL);
             }
             let old_act = handler.action;
