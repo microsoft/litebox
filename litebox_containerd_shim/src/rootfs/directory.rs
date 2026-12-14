@@ -245,6 +245,72 @@ mod tests {
         );
     }
 
+    /// As busybox's applets: one file under many names, whose content the archive holds once.
+    #[test]
+    fn the_archive_holds_a_hard_linked_files_content_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("rootfs");
+        files(&image, &["bin/busybox", "bin/other"]);
+        for name in ["bin/ls", "sbin/init"] {
+            std::fs::create_dir_all(image.join(name).parent().unwrap()).unwrap();
+            std::fs::hard_link(image.join("bin/busybox"), image.join(name)).unwrap();
+        }
+        let guest = dir.path().join("guest");
+        File::create(&guest).unwrap();
+        let fs = RootFs::build(
+            &image,
+            &guest,
+            &[],
+            "/",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+        )
+        .unwrap();
+        let archive = dir.path().join("rootfs.tar");
+        // Holding one file open whatever descriptors the host leaves.
+        fs.write_archive_holding(&archive, "/r", 1).unwrap();
+        let data = std::fs::read(&archive).unwrap();
+        let (mut parser, mut offset, mut files) = (Parser::new(Limits::default()), 0, Vec::new());
+        while let ParseEvent::Entry { consumed, entry } = parser.parse(&data[offset..]).unwrap() {
+            let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+            if matches!(entry.entry_type, EntryType::Regular | EntryType::Link) {
+                let target = entry.link_target.as_deref().map(text);
+                files.push((text(&entry.path), entry.entry_type, entry.size, target));
+            }
+            offset += consumed + usize::try_from(entry.size.next_multiple_of(512)).unwrap();
+        }
+        let size = |path: &str| u64::try_from(path.len()).unwrap();
+        let link = |path: &str| {
+            let target = Some("r/bin/busybox".to_owned());
+            (path.to_owned(), EntryType::Link, 0, target)
+        };
+        assert_eq!(
+            files,
+            [
+                (
+                    ".litebox/guest-service".to_owned(),
+                    EntryType::Regular,
+                    0,
+                    None
+                ),
+                (
+                    "r/bin/busybox".to_owned(),
+                    EntryType::Regular,
+                    size("bin/busybox"),
+                    None
+                ),
+                link("r/bin/ls"),
+                (
+                    "r/bin/other".to_owned(),
+                    EntryType::Regular,
+                    size("bin/other"),
+                    None
+                ),
+                link("r/sbin/init"),
+            ]
+        );
+    }
+
     #[test]
     fn a_file_the_host_replaces_with_a_fifo_is_left_out_of_the_archive() {
         use rustix::fs::{FileType, Mode, OFlags};

@@ -72,6 +72,25 @@ enum Source {
     Data(Vec<u8>),
 }
 
+/// A file's content, opened to archive it (see `RootFs::open`).
+struct Opened<'a> {
+    content: Box<dyn Read + 'a>,
+    size: u64,
+    /// A directory image's file with other names: its identity, and the file again, which keeps
+    /// its inode from naming another while it is held.
+    linked: Option<(Payload, File)>,
+}
+
+/// What names a file's content, which an archive holds once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Payload {
+    /// At this offset of an archive image.
+    Archive(u64),
+    /// A directory image's file with other names, by host device and inode, as opened.
+    #[cfg(unix)]
+    Image(u64, u64),
+}
+
 #[derive(Debug)]
 enum Image {
     #[cfg(unix)]
@@ -388,7 +407,9 @@ impl RootFs {
         let mut passwd = Vec::new();
         if let Ok(path) = self.resolve("/etc/passwd", true)
             && let Some(Node::File { source, .. }) = self.nodes.get(&path)
-            && let Ok((mut file, ..)) = self.open(source)
+            && let Ok(Opened {
+                content: mut file, ..
+            }) = self.open(source, false)
         {
             let _ = file.read_to_end(&mut passwd);
         }
@@ -587,11 +608,17 @@ impl RootFs {
         Ok(resolved)
     }
 
-    /// Opens `source` if it is a regular file, with its size.
-    fn open<'a>(&'a self, source: &'a Source) -> io::Result<(Box<dyn Read + 'a>, u64)> {
+    /// Opens `source`'s content, and its size, and, if `pin`, for a directory image's file with
+    /// other names, its identity as opened, with the file again, which keeps its inode from naming
+    /// another.
+    fn open<'a>(&'a self, source: &'a Source, pin: bool) -> io::Result<Opened<'a>> {
         let file = match (source, &self.image) {
             (Source::Data(data), _) => {
-                return Ok((Box::new(data.as_slice()), data.len() as u64));
+                return Ok(Opened {
+                    content: Box::new(data.as_slice()),
+                    size: data.len() as u64,
+                    linked: None,
+                });
             }
             (Source::Archive { offset, size }, Image::Archive(file)) => {
                 let slice = Slice {
@@ -599,7 +626,11 @@ impl RootFs {
                     offset: *offset,
                     left: *size,
                 };
-                return Ok((Box::new(slice), *size));
+                return Ok(Opened {
+                    content: Box::new(slice),
+                    size: *size,
+                    linked: None,
+                });
             }
             (Source::Host(path), _) => host::open(path)?,
             #[cfg(unix)]
@@ -611,7 +642,24 @@ impl RootFs {
         if !metadata.is_file() {
             return Err(io::Error::other("not a regular file"));
         }
-        Ok((Box::new(file), metadata.len()))
+        #[cfg(unix)]
+        let payload = {
+            use std::os::unix::fs::MetadataExt as _;
+            (pin && matches!(source, Source::Image(_)) && metadata.nlink() > 1)
+                .then(|| file.try_clone().ok())
+                .flatten()
+                .map(|held| (Payload::Image(metadata.dev(), metadata.ino()), held))
+        };
+        #[cfg(windows)]
+        let payload = {
+            let _ = pin;
+            None
+        };
+        Ok(Opened {
+            size: metadata.len(),
+            content: Box::new(file),
+            linked: payload,
+        })
     }
 
     /// Writes a pod's archive of this container alone to `output`: the guest service at
@@ -619,6 +667,11 @@ impl RootFs {
     /// `litebox_guest_service_protocol::container_root`), parents first. Returns it open for
     /// reading too, as `output` may name another file once written.
     pub fn write_archive(&self, output: &Path, root: &str) -> Result<File> {
+        self.write_archive_holding(output, root, held_files_budget())
+    }
+
+    /// As `write_archive`, holding at most `max_held` files open (see `write`).
+    fn write_archive_holding(&self, output: &Path, root: &str, max_held: usize) -> Result<File> {
         let guest_service = Node::File {
             source: Source::Host(self.guest_service.clone()),
             mode: 0o755,
@@ -637,7 +690,7 @@ impl RootFs {
         .chain((self.nodes.iter()).map(|(path, node)| (format!("{root}/{path}"), node)));
         let file = host::create(output)
             .map_err(|error| internal(format!("cannot write {}: {error}", output.display())))?;
-        self.write(file, &output.display().to_string(), nodes)
+        self.write(file, &output.display().to_string(), nodes, max_held)
     }
 
     /// Writes this container's image, `name`, to the new `file`: its root's nodes, the root's as
@@ -646,7 +699,7 @@ impl RootFs {
         let nodes = [(".".to_owned(), &self.root)]
             .into_iter()
             .chain((self.nodes.iter()).map(|(path, node)| (path.clone(), node)));
-        self.write(file, name, nodes)
+        self.write(file, name, nodes, held_files_budget())
     }
 
     fn write<'a>(
@@ -654,22 +707,30 @@ impl RootFs {
         file: File,
         output: &str,
         nodes: impl Iterator<Item = (String, &'a Node)>,
+        max_held: usize,
     ) -> Result<File> {
         let failed = |error: io::Error| internal(format!("cannot write {output}: {error}"));
         let mut writer = BufWriter::new(file);
         // An image's hard links write their content once, under the first name; the broker still
         // gives each name an inode of its own, with its target's mode.
-        let mut payloads = HashMap::new();
+        // Each directory image's file, held open while it may name others (see `open`).
+        let mut payloads = HashMap::<_, (String, Option<File>)>::new();
+        let mut held_files = 0;
+        // Until descriptors run out: then the held ones are let go, and linked files written again.
+        let mut pin = true;
         for (path, node) in nodes {
             let empty = || Box::new(io::empty());
-            let payload = match node {
+            // An archive image's content is known by its offset before it is read; a directory
+            // image's only as opened, as the host may replace its names meanwhile.
+            let archived = match node {
                 Node::File {
                     source: Source::Archive { offset, .. },
                     mode,
-                } => Some((*offset, *mode)),
+                } => Some((Payload::Archive(*offset), *mode)),
                 _ => None,
             };
-            let first = payload.and_then(|payload| payloads.get(&payload).cloned());
+            let first =
+                archived.and_then(|payload| payloads.get(&payload).map(|(first, _)| first.clone()));
             let (entry_type, mode, content, size, link): (_, _, Box<dyn Read>, _, _) =
                 match (node, first) {
                     (Node::Directory { mode }, _) => {
@@ -681,23 +742,50 @@ impl RootFs {
                     (Node::File { mode, .. }, Some(first)) => {
                         (EntryType::Link, *mode, empty(), 0, Some(first))
                     }
-                    (Node::File { source, mode }, None) => match self.open(source) {
-                        Ok((content, size)) => {
-                            if let Some(payload) = payload {
-                                payloads.insert(payload, path.clone());
+                    (Node::File { source, mode }, None) => {
+                        match self.open(source, pin).or_else(|error| {
+                            if !pin || !out_of_descriptors(&error) {
+                                return Err(error);
                             }
-                            (EntryType::Regular, *mode, content, size, None)
+                            pin = false;
+                            payloads.retain(|_, (_, held)| held.is_none());
+                            self.open(source, false)
+                        }) {
+                            Ok(Opened {
+                                content,
+                                size,
+                                linked,
+                            }) => {
+                                let (payload, held) = match linked {
+                                    Some((payload, held)) => (Some((payload, *mode)), Some(held)),
+                                    None => (archived, None),
+                                };
+                                if let Some((first, _)) =
+                                    payload.and_then(|payload| payloads.get(&payload))
+                                {
+                                    (EntryType::Link, *mode, empty(), 0, Some(first.clone()))
+                                } else {
+                                    // With too many held, the next ones' content is written again.
+                                    if let Some(payload) = payload
+                                        && (held.is_none() || held_files < max_held)
+                                    {
+                                        held_files += usize::from(held.is_some());
+                                        payloads.insert(payload, (path.clone(), held));
+                                    }
+                                    (EntryType::Regular, *mode, content, size, None)
+                                }
+                            }
+                            // The host's files, the guest service and file binds, are no image's to
+                            // lose.
+                            Err(error) if matches!(source, Source::Host(_)) => {
+                                return Err(internal(format!("cannot archive {path:?}: {error}")));
+                            }
+                            Err(error) => {
+                                log::warn!("left {path:?} out of the root archive: {error}");
+                                continue;
+                            }
                         }
-                        // The host's files, the guest service and file binds, are no image's to
-                        // lose.
-                        Err(error) if matches!(source, Source::Host(_)) => {
-                            return Err(internal(format!("cannot archive {path:?}: {error}")));
-                        }
-                        Err(error) => {
-                            log::warn!("left {path:?} out of the root archive: {error}");
-                            continue;
-                        }
-                    },
+                    }
                 };
             let mut entry = entry_builder(&path, size);
             if let Some(link) = link {
@@ -708,6 +796,46 @@ impl RootFs {
         }
         finish(writer).map_err(failed)
     }
+}
+
+/// Whether `error` is for lack of descriptors, of the process or the system.
+fn out_of_descriptors(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    return matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+    #[cfg(windows)]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// The most directory image files that writing an archive holds open, to tell their other names.
+#[cfg(unix)]
+const MAX_HELD_FILES: usize = 256;
+
+/// The descriptors that writing an archive leaves to the rest of the containerd shim.
+#[cfg(unix)]
+const RESERVED_DESCRIPTORS: usize = 64;
+
+/// How many directory image files writing an archive may hold open now: up to `MAX_HELD_FILES`,
+/// leaving `RESERVED_DESCRIPTORS` of those the process may still open.
+fn held_files_budget() -> usize {
+    #[cfg(unix)]
+    {
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+        let Ok(open) = std::fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        let limit = limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        });
+        (limit.saturating_sub(open.count()))
+            .saturating_sub(RESERVED_DESCRIPTORS)
+            .min(MAX_HELD_FILES)
+    }
+    // Held only for their identities, which Windows' files go without.
+    #[cfg(windows)]
+    0
 }
 
 /// The longest ustar prefix, and size.
