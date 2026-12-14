@@ -803,6 +803,35 @@ mod tests {
         }
     }
 
+    /// A notification channel that forwards to `inner` and reports on `overflowing` when it starts
+    /// the first send beyond `capacity`, which blocks while the local endpoint does not drain.
+    struct OverflowReportingChannel<Channel> {
+        inner: Channel,
+        capacity: u64,
+        overflowing: Option<std::sync::mpsc::SyncSender<()>>,
+    }
+
+    impl<Channel: HostNotificationChannel> HostNotificationChannel
+        for OverflowReportingChannel<Channel>
+    {
+        type Error = Channel::Error;
+
+        fn send_notification(
+            &mut self,
+            notification: &BrokerNotification,
+        ) -> Result<(), Self::Error> {
+            match self.capacity.checked_sub(1) {
+                Some(capacity) => self.capacity = capacity,
+                None => {
+                    if let Some(overflowing) = self.overflowing.take() {
+                        overflowing.send(()).unwrap();
+                    }
+                }
+            }
+            self.inner.send_notification(notification)
+        }
+    }
+
     /// Negotiates the local half of an association served by [`spawn_dispatch`].
     fn negotiate_local(
         stream: UnixStream,
@@ -946,7 +975,12 @@ mod tests {
         use litebox_broker_transport::control_ring::CONTROL_RING_NOTIFICATION_SLOT_COUNT;
 
         let association = live_association();
-        let mut notifications = association.notifications;
+        let (overflowing, overflow) = sync_channel(1);
+        let mut notifications = OverflowReportingChannel {
+            inner: association.notifications,
+            capacity: CONTROL_RING_NOTIFICATION_SLOT_COUNT,
+            overflowing: Some(overflowing),
+        };
         let failure_coordinator = HostAssociationFailureCoordinator::new(association.shutdown);
         let readiness = Arc::new(ReadinessPublisherRuntime::new());
 
@@ -964,7 +998,12 @@ mod tests {
         let publisher = std::thread::spawn(move || {
             finished.send(publishing.run(&mut notifications)).unwrap();
         });
-        std::thread::sleep(Duration::from_millis(20));
+        // Closing publication before the publisher starts the send that overflows
+        // the ring could discard the remaining updates and let `run` return
+        // `Ok(())` without that send.
+        overflow
+            .recv_timeout(TEST_SETUP_TIMEOUT)
+            .expect("the publisher must overflow the notification ring");
 
         drop(ReadinessPublicationGuard {
             readiness: &readiness,
