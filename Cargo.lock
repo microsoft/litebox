@@ -4737,6 +4737,14 @@ name = "verus_with_drop_checker"
 version = "0.1.0"
 
 [[package]]
+name = "vlitebox_thirdparty"
+version = "0.1.0"
+dependencies = [
+ "spin 0.9.8",
+ "vstd",
+]
+
+[[package]]
 name = "vlitebox_unverified"
 version = "0.1.0"
 dependencies = [

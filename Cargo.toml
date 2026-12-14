@@ -68,6 +68,7 @@ members = [
     "dev_tools/compat_scanner",
     "dev_tools/verus_with_drop_checker",
     "dev_tools/guest_service_test_client",
+    "vlitebox_thirdparty",
     "vlitebox_unverified",
 ]
 default-members = [
