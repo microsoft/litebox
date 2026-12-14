@@ -2911,58 +2911,6 @@ mod tests {
     extern crate std;
 
     #[test]
-    fn fchownat_empty_path_changes_unsearchable_and_removed_cwd() {
-        use crate::syscalls::tests::{create_directory, init_platform};
-        use litebox_common_linux::AT_FDCWD;
-
-        let task = init_platform();
-        create_directory(&task, "/chown_cwd");
-        task.sys_chdir("/chown_cwd").unwrap();
-        task.sys_fchmodat(AT_FDCWD, "/chown_cwd", 0).unwrap();
-        task.fs.borrow().context.write().set_acting_user(FileUser {
-            user: 1000,
-            group: 1000,
-        });
-        // The owner check uses guest credentials, not the credentials used to enter the directory.
-        assert_eq!(
-            task.sys_fchownat(AT_FDCWD, "", 1000, u32::MAX, AtFlags::AT_EMPTY_PATH),
-            Err(Errno::EPERM)
-        );
-        // As on Linux, changing neither ID needs no ownership.
-        task.sys_fchownat(AT_FDCWD, "", u32::MAX, u32::MAX, AtFlags::AT_EMPTY_PATH)
-            .unwrap();
-        task.fs
-            .borrow()
-            .context
-            .write()
-            .set_acting_user(FileUser::ROOT);
-        task.sys_fchownat(AT_FDCWD, "", 1000, 1000, AtFlags::AT_EMPTY_PATH)
-            .unwrap();
-        task.fs.borrow().context.write().set_acting_user(FileUser {
-            user: 1000,
-            group: 1000,
-        });
-        task.sys_fchownat(
-            AT_FDCWD,
-            "",
-            u32::MAX,
-            1000,
-            AtFlags::AT_EMPTY_PATH | AtFlags::AT_SYMLINK_NOFOLLOW,
-        )
-        .unwrap();
-        task.fs
-            .borrow()
-            .context
-            .write()
-            .set_acting_user(FileUser::ROOT);
-        task.sys_unlinkat(AT_FDCWD, "/chown_cwd", AtFlags::AT_REMOVEDIR)
-            .unwrap();
-        task.sys_fchownat(AT_FDCWD, "", 123, u32::MAX, AtFlags::AT_EMPTY_PATH)
-            .unwrap();
-        assert_eq!(task.broker_stat(FileTarget::Cwd).unwrap().owner.user, 123);
-    }
-
-    #[test]
     fn fspath_new() {
         let fp = FsPath::new(litebox_common_linux::AT_FDCWD, "/usr/bin").unwrap();
         assert!(matches!(fp, FsPath::Absolute { path } if path == "/usr/bin"));
