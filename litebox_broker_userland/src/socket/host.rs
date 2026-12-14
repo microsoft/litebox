@@ -383,9 +383,10 @@ pub(crate) trait HostSocket: Sized + Send {
     }
 
     /// Tells the host that a TCP socket's connection ended, by closing both ways, by a reset, or
-    /// by another error, while the socket stays open. As on Linux, a port that only the connection
-    /// held is then free for guest sockets to bind: one that the host chose for the connect, or an
-    /// accepted connection's. A host that frees the port by itself does nothing.
+    /// by another error, while the socket stays open. As on Linux, the socket then stops holding a
+    /// port that only the connection held: one that the host chose for the connect, or an accepted
+    /// connection's. The connection may still hold the port until it finishes closing. A host that
+    /// frees the port by itself does nothing.
     fn release_connection_port(&self) {}
 
     /// Sets whether a TCP socket sends small segments without delay.

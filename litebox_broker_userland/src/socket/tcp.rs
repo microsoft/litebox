@@ -209,8 +209,8 @@ pub(super) struct TcpSocketState {
 /// connected, until the last guest socket that uses the port closes. A connector's port is also
 /// kept until the connector's peer closes. The host instead keeps a connection's port until TCP
 /// finishes closing the connection, so the reservation can release the port sooner or later than
-/// the host would. As with a host connection's port, another host socket can take a reserved port
-/// only by sharing it, with `SO_REUSEADDR`.
+/// the host would. On Linux, as with a host connection's port, another host socket can take a
+/// reserved port only by sharing it, with `SO_REUSEADDR`.
 ///
 /// The reservation takes a connector's host socket when it connects in memory, and a listener's
 /// when it stops listening. As a result, a stopped listener at the wildcard address keeps its port
@@ -239,10 +239,10 @@ struct HostPortReservationState {
     socket: Option<Socket>,
     /// How many of the guest sockets that hold a [`PortShare`] have `SO_REUSEADDR` off.
     ///
-    /// On the host, each of these guest sockets would have its own host socket bound at the port,
-    /// and another socket could bind the port only if all of them had `SO_REUSEADDR` on. The
-    /// reservation's one host socket stands in for all of them, so it has `SO_REUSEADDR` on only
-    /// while this count is 0.
+    /// On Linux, each of these guest sockets would have its own host socket bound at the port,
+    /// and any of them with `SO_REUSEADDR` off could keep another socket from binding the port.
+    /// The reservation's one host socket stands in for all of them, so it has `SO_REUSEADDR` on
+    /// only while this count is 0.
     ///
     /// A guest socket stops counting when it closes, and a listener at a port the host chose stops
     /// once it stops listening. A connector counts until the reservation is released. On the host,
@@ -652,7 +652,7 @@ struct TcpListener {
 ///
 /// Each connection queued on the listener takes this `SO_REUSEADDR` when it is queued, and keeps
 /// it. A later change to the listener's option does not reach it, even before the guest accepts
-/// it. On the host, too, a connection takes its listener's `SO_REUSEADDR` when the host connects
+/// it. On Linux, too, a connection takes its listener's `SO_REUSEADDR` when the host connects
 /// it.
 struct ListenerPort {
     port: Arc<HostPortReservation>,
@@ -2095,8 +2095,8 @@ fn release_ended_host_connection(
 }
 
 /// Records that a TCP socket's connection through the host ended while the socket stays open. As
-/// on Linux, the connection no longer holds its pair of addresses, and a port that only the
-/// connection held is free again.
+/// on Linux, the connection no longer holds its pair of addresses, and the socket stops holding a
+/// port that only the connection held.
 fn end_host_connection(tcp: &mut TcpSocketState) {
     tcp.host_connection = None;
     if let Ok(host) = tcp.descriptor.socket() {

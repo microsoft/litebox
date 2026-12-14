@@ -14,11 +14,12 @@
 //! For a bind at port 0, or for a connect, the host chooses a port that conflicts with no bind. A
 //! connect and an accepted connection take their addresses without a check, including a connect
 //! that moves a socket bound at the wildcard address to its exact source address. As on Linux, a
-//! connection's port is released once the connection ends, unless its socket was bound there
-//! before it connected.
+//! socket stops holding a connection's port once the connection ends, unless the socket was bound
+//! there before it connected.
 //!
-//! The rules leave out connections that linger after they end (`TIME_WAIT`), whose ports Linux
-//! keeps from overlapping binds as if their sockets were still bound there.
+//! The rules leave out connections that are still closing after their socket closed or their end
+//! was seen, `TIME_WAIT` included. Linux keeps their ports from overlapping binds as if their
+//! sockets were still bound there.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};

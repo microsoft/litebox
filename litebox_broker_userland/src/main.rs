@@ -168,16 +168,20 @@ struct CliArgs {
     /// sockets the same way. Host mode rejects --publish and --publish-listener-ip.
     ///
     /// Guest sockets bind, listen, and share ports by Linux's rules, among themselves and against
-    /// other programs' sockets already there. On Windows, three differences remain among guest
-    /// sockets: a socket accepted from a host client takes its listener's SO_REUSEADDR when it is
-    /// accepted, not when the client connects; once a socket stops sharing its port, later binds
-    /// cannot share it, though Linux may still allow them; and a port that a connection holds
-    /// after both sides closed it (TIME_WAIT) may be bound again at once. Of other programs'
-    /// sockets, the broker on Windows sees only IPv4 ones, and not TCP sockets that are bound but
-    /// neither listen nor connect; it counts those it sees as not sharing their ports. Programs
-    /// that bind later follow the host's own rules; on Windows, any that sets SO_REUSEADDR, or
-    /// binds an exact address where a guest socket is bound at 0.0.0.0, can share a guest
-    /// socket's port.
+    /// other programs' sockets already there. On Windows, three differences remain in these rules
+    /// among guest sockets: a socket accepted from a host client takes its listener's SO_REUSEADDR
+    /// when it is accepted, not when the client connects; once a socket stops sharing its port,
+    /// later binds cannot share it, though Linux may still allow them; and a TCP connection's port
+    /// may be bound again once its socket closes, or once the connection ends if only the
+    /// connection held the port, though Linux may refuse that until the connection finishes
+    /// closing (TIME_WAIT included). A Windows UDP socket bound at 0.0.0.0 keeps reporting the
+    /// source address that its first connect chose, as on Linux, but may send from another after
+    /// it connects again. Of other programs' sockets, the broker on Windows sees only IPv4 ones,
+    /// and not TCP sockets that are bound but neither listen nor connect; it ignores their
+    /// connections in TIME_WAIT or being deleted, and counts the others it sees as not sharing
+    /// their ports. Programs that bind later follow the host's own rules; on Windows, any that
+    /// sets SO_REUSEADDR, or binds an exact address where a guest socket is bound at 0.0.0.0, can
+    /// share a guest socket's port.
     ///
     /// In host mode, a guest connection to one of this broker's guest listeners at one of the
     /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that

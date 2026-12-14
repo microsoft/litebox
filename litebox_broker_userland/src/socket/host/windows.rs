@@ -533,8 +533,8 @@ impl HostSocket for Socket {
         accepted.reuse_address.set(self.reuse_address.get());
         if self.guest.0.get() != Guest::No {
             // Like a connect, an accepted socket keeps its port from other guest sockets until its
-            // connection ends, if Winsock reports its local address. Linux does not keep it longer,
-            // even for a listener bound at an explicit port.
+            // connection ends, if Winsock reports its local address. A Linux socket does not hold
+            // it longer, even for a listener bound at an explicit port.
             let guest = match accepted.local_address() {
                 Ok(local) => {
                     accepted.connection_holds_port.set(true);
@@ -1136,8 +1136,8 @@ fn use_exclusively(socket: SOCKET) -> Result<(), Errno> {
 /// Whether a guest socket's bind or listen at `address` conflicts, by Linux's rules, with another
 /// program's IPv4 socket of `transport`: one at `address`'s port, at an overlapping address (an
 /// equal one, or the wildcard address if either is). That socket counts as not sharing its address,
-/// since the host does not say whether it does. As among guest sockets, a TCP connection that
-/// lingers after it ended (`TIME_WAIT`) does not hold its port.
+/// since the host does not say whether it does. As among guest sockets, a TCP connection in
+/// `TIME_WAIT`, or one being deleted, does not hold its port.
 ///
 /// The broker's own sockets are left out: they are guest sockets, which [`GuestBindTable`] covers,
 /// and short-lived probes. So are other programs' IPv6 sockets, even dual-stack ones that take IPv4
@@ -2114,7 +2114,8 @@ mod tests {
 
     /// A disconnect stops a listener, resetting the clients it did not accept, and binds its port
     /// again, keeping its place among the guest sockets, even while connections it accepted stay
-    /// open.
+    /// open. Closing the accepted socket frees its hold on the port at once, though its connection
+    /// is still closing, which Linux would not do yet.
     #[test]
     fn a_disconnect_resets_a_listeners_unaccepted_clients() {
         let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, unused_port(Ipv4Addr::LOCALHOST));

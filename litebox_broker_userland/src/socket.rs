@@ -61,7 +61,7 @@
 //! Each guest UDP socket, too, has a host socket of its own, bound where the
 //! guest asks. A guest datagram sent to an address where guest sockets would
 //! receive it stays in memory: it is queued in the inbox of the guest socket
-//! that the host would pick among them. Because it never reaches the host, a
+//! that Linux would pick among them. Because it never reaches the host, a
 //! host program's socket bound at the same address, as `SO_REUSEADDR`
 //! allows, never receives it, even where the host would pick that socket.
 //! Any other datagram goes out through the sender's host socket where policy
@@ -187,16 +187,20 @@ impl UserlandSocketProvider {
     ///   accepted, not when the client connects.
     /// - Once a socket stops sharing its port, later binds cannot share it, though Linux may still
     ///   allow them.
-    /// - A port that a connection holds after both sides closed it (`TIME_WAIT`) may be bound
-    ///   again at once.
+    /// - A TCP connection's port may be bound again once its socket closes, or once the connection
+    ///   ends if only the connection held the port. Linux may refuse that until the connection
+    ///   finishes closing, `TIME_WAIT` included.
+    /// - A UDP socket bound at the wildcard address keeps reporting the source address that its
+    ///   first connect chose, as on Linux, but may send from another after it connects again.
     ///
     /// A guest socket also binds and listens by Linux's rules against other programs' sockets
     /// already there, including another broker's guest sockets. On Windows, the broker sees only
-    /// their IPv4 sockets, and not TCP sockets that are bound but neither listen nor connect; it
-    /// counts those it sees as not sharing their addresses, since Windows does not say whether
-    /// they do. Programs that bind later follow the host's own rules: on Windows, one that sets
-    /// `SO_REUSEADDR` can share any guest socket's port, even a listener's, and so can one that
-    /// binds at an exact address where a guest socket is bound at the wildcard address.
+    /// their IPv4 sockets, and not TCP sockets that are bound but neither listen nor connect. It
+    /// ignores their connections in `TIME_WAIT` or being deleted, and counts the other sockets it
+    /// sees as not sharing their addresses, since Windows does not say whether they do. Programs
+    /// that bind later follow the host's own rules: on Windows, one that sets `SO_REUSEADDR` can
+    /// share any guest socket's port, even a listener's, and so can one that binds at an exact
+    /// address where a guest socket is bound at the wildcard address.
     ///
     /// In this mode, `publishing` may set only `tcp_sources` and `udp_sources`: the networks whose
     /// host clients the guest's TCP listeners admit, and whose host datagrams the guest's UDP
@@ -206,10 +210,10 @@ impl UserlandSocketProvider {
     /// send to the peer, it accepts them from the connect on, before it sends anything.
     ///
     /// Datagrams that one of the guest's UDP sockets would receive stay in memory. Several of these
-    /// sockets can share an address if each sets `SO_REUSEADDR`, as on the host. A datagram sent
-    /// in memory then goes to the one the host would pick among them: one connected to the sender,
-    /// or else the newest that is not connected to another peer. These datagrams never reach the
-    /// host, so a host program's socket at the same address never receives them.
+    /// sockets can share an address if each sets `SO_REUSEADDR`, as on Linux. A datagram sent
+    /// in memory then goes to the most recently bound of them that is connected to the sender, or
+    /// else to the most recently bound that is not connected to another peer. These datagrams
+    /// never reach the host, so a host program's socket at the same address never receives them.
     ///
     /// Connections to guest listeners at one of the host's own addresses stay in memory, even if
     /// the host's routing would send a native connection elsewhere. Their ports stay taken on the
