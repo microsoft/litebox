@@ -285,6 +285,9 @@ impl PageTableManager {
     /// No references to user memory may be held across the switch.
     pub(crate) unsafe fn load_base(&self) {
         let previous = without_interrupts(|| {
+            if self.current_address_space() == AddressSpaceId::KERNEL {
+                return None;
+            }
             // Replace the per-CPU owner only after CR3 stops referencing it.
             // Safety: the base table maps all kernel RAM.
             unsafe { self.base_page_table.load() };
@@ -321,6 +324,9 @@ impl PageTableManager {
         };
 
         let previous = without_interrupts(|| {
+            if self.current_address_space() == task_pt_id {
+                return None;
+            }
             // Before CR3 points to it (see `tlb`).
             pt.cpus().enter(cpu::current());
             // Replace the per-CPU owner only after CR3 stops referencing it.
@@ -329,11 +335,8 @@ impl PageTableManager {
             with_per_cpu_variables(|pcv| {
                 // Safety: CR3 now references `pt` and interrupts are disabled.
                 let previous = unsafe { pcv.replace_active_page_table(Some((task_pt_id, pt))) };
-                // Only now that CR3 points elsewhere, unless reloaded (see
-                // `tlb`).
-                if let Some((id, table)) = &previous
-                    && *id != task_pt_id
-                {
+                // Only now that CR3 points elsewhere (see `tlb`).
+                if let Some((_, table)) = &previous {
                     table.cpus().leave(pcv.cpu);
                 }
                 previous
@@ -684,7 +687,8 @@ impl VmKernel {
         self.page_table_manager.current_address_space()
     }
 
-    /// Switch to a registered address space, or [`AddressSpaceId::KERNEL`].
+    /// Switch to a registered address space, or [`AddressSpaceId::KERNEL`],
+    /// unless it is current.
     ///
     /// # Safety
     ///

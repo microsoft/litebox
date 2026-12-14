@@ -4,7 +4,8 @@
 //! Preemptible kernel threads. A thread runs with interrupts enabled but in
 //! [`NoPreempt`] sections, so it is never preempted holding a kernel-grade
 //! lock. It may resume on another CPU: it holds nothing tied to a CPU, and
-//! reads per-CPU variables only in `with_this_cpu`.
+//! reads per-CPU variables only in `with_this_cpu`. It runs on whatever page
+//! table is loaded, and reaches user memory only through kernel mappings.
 //!
 //! No wake is lost: a thread registers ([`WaitQueue::prepare`]), then checks
 //! what it waits for, then sleeps unless woken since it registered.
