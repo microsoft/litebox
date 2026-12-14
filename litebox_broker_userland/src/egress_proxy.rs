@@ -15,8 +15,9 @@ use super::{CliArgs, SETUP_TIMEOUT};
 
 const PROXY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A running `litebox_egress_proxy`, which serves guests' HTTP and HTTPS proxy requests for the
-/// hosts that `--allow-host` permits, at a port of the host's loopback. Dropping it stops it.
+/// A running `litebox_egress_proxy`, listening at a port on the host's loopback, that serves
+/// guests' HTTP and HTTPS proxy requests to the hosts `--allow-host` permits. Dropping it stops
+/// the proxy.
 pub(super) struct ManagedEgressProxy {
     child: Child,
     /// Where guests reach the proxy.
@@ -28,8 +29,8 @@ impl ManagedEgressProxy {
     /// rule that lets guests reach it. On Linux, the proxy runs as `--runner-user`, if any: it
     /// serves the guest, as runners do.
     ///
-    /// Call it before the broker opens any socket. On Windows, the proxy would inherit an accepted
-    /// socket that is not yet made non-inheritable.
+    /// Call it before the broker opens any socket: on Windows, the proxy would otherwise inherit a
+    /// socket the broker has just accepted but not yet made non-inheritable.
     pub(super) fn start(args: &mut CliArgs) -> IoResult<Option<Self>> {
         if args.allow_host.is_empty() {
             return Ok(None);

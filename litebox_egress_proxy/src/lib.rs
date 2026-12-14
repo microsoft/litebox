@@ -64,10 +64,10 @@ pub async fn run(config: ProxyConfig) -> io::Result<()> {
 }
 
 /// Opens the proxy's listener at `address`. While it listens, no other TCP socket can bind its
-/// port at its address or, except on Windows, at the wildcard address. On Windows, it binds
-/// exclusively, which keeps out even sockets that set `SO_REUSEADDR`, as host-addressed guest
-/// sockets do. Winsock still lets a socket bind the port at the wildcard address, though a
-/// host-addressed guest socket's broker refuses that bind.
+/// port at `address`, nor, except on Windows, at the wildcard address. On Windows it binds
+/// exclusively, which also keeps out sockets that set `SO_REUSEADDR`, as host-addressed guest
+/// sockets do; Winsock still lets another socket bind the port at the wildcard address, but the
+/// broker refuses such a bind by a host-addressed guest.
 #[cfg_attr(windows, allow(clippy::unused_async))]
 async fn bind_listener(address: SocketAddrV4) -> io::Result<TcpListener> {
     #[cfg(windows)]
@@ -75,7 +75,7 @@ async fn bind_listener(address: SocketAddrV4) -> io::Result<TcpListener> {
         let socket = tokio::net::TcpSocket::new_v4()?;
         use_exclusively(&socket)?;
         socket.bind(address.into())?;
-        // As `TcpListener::bind` on Windows.
+        // The backlog `TcpListener::bind` uses on Windows.
         socket.listen(128)
     }
     #[cfg(not(windows))]
@@ -93,7 +93,7 @@ fn use_exclusively(socket: &tokio::net::TcpSocket) -> io::Result<()> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     const I32_LENGTH: i32 = size_of::<i32>() as i32;
 
-    // A `SOCKET` is pointer-sized, which holds every raw socket.
+    // Every raw socket came from a `SOCKET`, so the cast loses nothing.
     #[allow(clippy::cast_possible_truncation)]
     let raw = socket.as_raw_socket() as SOCKET;
     let on = 1_i32;

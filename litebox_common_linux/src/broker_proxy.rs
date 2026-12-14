@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The proxy settings that the managed proxy replaces, of any case.
+/// The proxy variables, matched whatever their case, removed before the managed proxy's are set.
 const PROXY_KEYS: [&str; 5] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
@@ -18,10 +18,10 @@ const PROXY_KEYS: [&str; 5] = [
     "NO_PROXY",
 ];
 
-/// Sets `environment`, a list of `KEY=VALUE` entries, to send HTTP and HTTPS requests through the
-/// proxy at `proxy_url`. It drops the environment's own proxy settings, of any case, so that none
-/// bypasses the proxy, then sets both cases of `HTTP_PROXY` and `HTTPS_PROXY` to `proxy_url` and
-/// of `NO_PROXY` to empty.
+/// Changes `environment`, a list of `KEY=VALUE` entries, so that a program sends its HTTP and HTTPS
+/// requests through the proxy at `proxy_url`. It removes the proxy variables already there,
+/// whatever their case, so that none bypasses the proxy, then sets `HTTP_PROXY` and `HTTPS_PROXY`,
+/// in upper and lower case, to `proxy_url`, and `NO_PROXY` to empty.
 pub fn apply_broker_proxy_environment(environment: &mut Vec<String>, proxy_url: &str) {
     environment.retain(|entry| {
         let key = entry

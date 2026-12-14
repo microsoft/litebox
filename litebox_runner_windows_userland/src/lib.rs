@@ -42,7 +42,7 @@ pub struct CliArgs {
         help_heading = "Unstable Options"
     )]
     pub broker_control_channel: Option<std::ffi::OsString>,
-    /// Broker-supplied proxy URL for managed HTTP and HTTPS egress.
+    /// Broker-supplied proxy URL for managed HTTP and HTTPS egress, which this runner refuses.
     #[arg(
         long = "broker-proxy-url",
         value_name = "URL",

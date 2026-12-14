@@ -128,7 +128,8 @@ fn packaged_rootfs(test_directory: &str, image: &str) -> PathBuf {
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let fingerprint = rootfs_fingerprint(root, &args);
-    // Tests that share an image run in parallel; only one packages it.
+    // Tests sharing `test_directory` run in parallel; the lock lets one package the image while
+    // the others wait.
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -202,8 +203,8 @@ fn test_managed_egress_proxy_with_python_on_a_host_network_broker() {
 }
 
 /// Runs Python's `urllib` through the managed egress proxy of a broker started with
-/// `broker_args`: a request to an `--allow-host` host reaches a host server, and one to any other
-/// host is refused.
+/// `broker_args`: a request to an `--allow-host` host reaches a host server, and the proxy answers
+/// one to any other host with 403.
 fn managed_egress_proxy_with_python(broker_args: &[&str]) {
     use std::io::{BufRead as _, BufReader, Write as _};
 
