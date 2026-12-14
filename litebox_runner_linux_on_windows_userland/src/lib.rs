@@ -338,10 +338,7 @@ pub fn run(cli_args: CliArgs) -> Result<()> {
                 environment.extend(std::env::vars().map(|(key, value)| format!("{key}={value}")));
             }
             if let Some(proxy_url) = &cli_args.broker_proxy_url {
-                litebox_common_linux::proxy_environment::apply_broker_proxy_environment(
-                    &mut environment,
-                    proxy_url,
-                );
+                litebox_common_linux::proxy_environment::apply(&mut environment, proxy_url);
             }
             let envp = environment
                 .iter()

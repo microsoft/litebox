@@ -23,7 +23,7 @@ const PROXY_KEYS: [&str; 5] = [
 /// proxy variables already there, whatever their case, so that none bypasses the proxy, then sets
 /// `HTTP_PROXY` and `HTTPS_PROXY`, in upper and lower case, to `proxy_url`, and `NO_PROXY` to
 /// empty.
-pub fn apply_broker_proxy_environment(environment: &mut Vec<String>, proxy_url: &str) {
+pub fn apply(environment: &mut Vec<String>, proxy_url: &str) {
     environment.retain(|entry| {
         let key = entry
             .split_once('=')
@@ -45,7 +45,7 @@ mod tests {
     use alloc::vec;
 
     #[test]
-    fn broker_proxy_replaces_proxy_environment() {
+    fn replaces_proxy_variables_in_any_case() {
         let mut environment = vec![
             "PATH=/bin".to_owned(),
             "HTTPS_PROXY=http://wrong.example:8080".to_owned(),
@@ -53,7 +53,7 @@ mod tests {
             "ALL_PROXY=http://wrong.example:8080".to_owned(),
         ];
 
-        apply_broker_proxy_environment(&mut environment, "http://10.0.2.1:49152");
+        apply(&mut environment, "http://10.0.2.1:49152");
 
         assert_eq!(
             environment,
