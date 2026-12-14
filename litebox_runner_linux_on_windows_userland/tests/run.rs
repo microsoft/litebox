@@ -12,7 +12,8 @@ use std::{
 /// python:3.12-slim-bookworm, pinned for reproducible guest files.
 const PYTHON_IMAGE: &str = "docker.io/library/python@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258";
 
-/// The broker arguments that set up the environment for [`PYTHON_IMAGE`]'s Python.
+/// The runner arguments that set up the environment for [`PYTHON_IMAGE`]'s Python; they go after
+/// the broker's own options.
 const PYTHON_ENVIRONMENT: [&str; 8] = [
     "--env",
     "LD_LIBRARY_PATH=/usr/local/lib:/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",

@@ -2079,7 +2079,6 @@ dependencies = [
  "hyper-util",
  "thiserror 2.0.17",
  "tokio",
- "windows-sys 0.60.2",
 ]
 
 [[package]]
