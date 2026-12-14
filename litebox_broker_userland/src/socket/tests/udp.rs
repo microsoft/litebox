@@ -53,7 +53,8 @@ fn routes_to_other_hosts() -> bool {
 #[cfg(target_os = "linux")]
 #[test]
 fn host_addresses_are_local_by_ownership() {
-    in_network_namespace("udp::host_addresses_are_local_by_ownership", || {
+    let path = "socket::tests::udp::host_addresses_are_local_by_ownership";
+    in_network_namespace(path, || {
         use crate::socket::udp::is_local_ipv4_address;
 
         let secondary = Ipv4Addr::new(198, 51, 100, 2);
@@ -76,7 +77,8 @@ fn host_addresses_are_local_by_ownership() {
 #[cfg(target_os = "linux")]
 #[test]
 fn udp_reconnect_sends_from_the_route_source() {
-    in_network_namespace("udp::udp_reconnect_sends_from_the_route_source", || {
+    let path = "socket::tests::udp::udp_reconnect_sends_from_the_route_source";
+    in_network_namespace(path, || {
         ip("link set lo up");
         ip("addr add 198.51.100.1/24 dev lo");
         ip("addr add 203.0.113.1/24 dev lo");

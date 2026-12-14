@@ -170,21 +170,13 @@ fn run_on_thread(operation: impl FnOnce() + Send + 'static) {
 }
 
 /// Runs `child` in a network namespace of its own, where it may change the network's addresses,
-/// routes, and settings, as [`in_network_namespace_at`] does for the test at `path` under
-/// `socket::tests`.
-#[cfg(target_os = "linux")]
-fn in_network_namespace(path: &str, child: impl FnOnce()) {
-    in_network_namespace_at(&format!("socket::tests::{path}"), child);
-}
-
-/// Runs `child` in a network namespace of its own, where it may change the network's addresses,
 /// routes, and settings.
 ///
 /// The test runs itself again: a new process under `unshare` runs the test at the full `path`, and
 /// that process runs `child`. Where unprivileged network namespaces are unavailable, the test is
 /// skipped, except on CI runners, which must provide them.
 #[cfg(target_os = "linux")]
-pub(super) fn in_network_namespace_at(path: &str, child: impl FnOnce()) {
+pub(super) fn in_network_namespace(path: &str, child: impl FnOnce()) {
     const CHILD_ENV: &str = "LITEBOX_TEST_NETWORK_NAMESPACE";
     if std::env::var_os(CHILD_ENV).is_some() {
         child();

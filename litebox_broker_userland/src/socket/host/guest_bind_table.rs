@@ -184,9 +184,9 @@ mod tests {
     /// stopped sharing it.
     #[test]
     fn the_rules_admit_what_linux_does() {
-        use crate::socket::tests::{in_network_namespace_at, ip};
+        use crate::socket::tests::{in_network_namespace, ip};
 
-        in_network_namespace_at(
+        in_network_namespace(
             "socket::host::guest_bind_table::tests::the_rules_admit_what_linux_does",
             || {
                 ip("link set lo up");
