@@ -76,10 +76,14 @@ pub async fn serve(listener: TcpListener, state: Arc<ProxyState>) -> io::Result<
 
         let stream = match listener.accept().await {
             Ok((stream, _peer)) => stream,
+            // An accept fails with `ConnectionAborted` on Linux, or `ConnectionReset` on
+            // Windows, when the client resets its connection before the accept.
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 continue;

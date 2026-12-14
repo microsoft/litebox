@@ -23,13 +23,6 @@ use litebox_common_linux::signal::{SigSet, Signal};
 // credentials aligned with packaged guest files.
 const DEFAULT_GUEST_UID: u32 = 1000;
 const DEFAULT_GUEST_GID: u32 = 1000;
-const MANAGED_PROXY_ENV_KEYS: [&str; 5] = [
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "FTP_PROXY",
-    "NO_PROXY",
-];
 
 /// Descriptor number of a native clone's broker control socket.
 ///
@@ -537,7 +530,9 @@ fn run_with_seccomp(cli_args: CliArgs, seccomp_scope: SeccompScope) -> Result<i3
             if cli_args.forward_environment_variables {
                 environment.extend(std::env::vars().map(|(key, value)| format!("{key}={value}")));
             }
-            apply_broker_proxy_environment(&mut environment, proxy_url.as_deref());
+            if let Some(proxy_url) = &proxy_url {
+                litebox_common_linux::proxy_environment::apply(&mut environment, proxy_url);
+            }
             let envp = environment
                 .iter()
                 .map(|value| std::ffi::CString::new(value.as_bytes()))
@@ -715,26 +710,6 @@ fn map_process_image(
     Ok(())
 }
 
-fn apply_broker_proxy_environment(environment: &mut Vec<String>, proxy_url: Option<&str>) {
-    environment.retain(|entry| {
-        let key = entry
-            .split_once('=')
-            .map_or(entry.as_str(), |(key, _value)| key);
-        proxy_url.is_none()
-            || !MANAGED_PROXY_ENV_KEYS
-                .iter()
-                .any(|managed| managed.eq_ignore_ascii_case(key))
-    });
-
-    if let Some(proxy_url) = proxy_url {
-        for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
-            environment.push(format!("{key}={proxy_url}"));
-        }
-        environment.push("NO_PROXY=".to_owned());
-        environment.push("no_proxy=".to_owned());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,30 +738,5 @@ mod tests {
         .unwrap();
 
         assert_eq!(args.program_and_arguments, [] as [String; 0]);
-    }
-
-    #[test]
-    fn broker_proxy_replaces_proxy_environment() {
-        let mut environment = vec![
-            "PATH=/bin".to_owned(),
-            "HTTPS_PROXY=http://wrong.example:8080".to_owned(),
-            "No_Proxy=*".to_owned(),
-            "ALL_PROXY=http://wrong.example:8080".to_owned(),
-        ];
-
-        apply_broker_proxy_environment(&mut environment, Some("http://10.0.2.1:49152"));
-
-        assert_eq!(
-            environment,
-            [
-                "PATH=/bin",
-                "HTTP_PROXY=http://10.0.2.1:49152",
-                "http_proxy=http://10.0.2.1:49152",
-                "HTTPS_PROXY=http://10.0.2.1:49152",
-                "https_proxy=http://10.0.2.1:49152",
-                "NO_PROXY=",
-                "no_proxy=",
-            ]
-        );
     }
 }

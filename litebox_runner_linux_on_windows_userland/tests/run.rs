@@ -9,6 +9,22 @@ use std::{
     process::Command,
 };
 
+/// python:3.12-slim-bookworm, pinned for reproducible guest files.
+const PYTHON_IMAGE: &str = "docker.io/library/python@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258";
+
+/// The runner arguments that set up the environment for [`PYTHON_IMAGE`]'s Python; they go after
+/// the broker's own options.
+const PYTHON_ENVIRONMENT: [&str; 8] = [
+    "--env",
+    "LD_LIBRARY_PATH=/usr/local/lib:/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
+    "--env",
+    "PYTHONHOME=/usr/local",
+    "--env",
+    "PYTHONDONTWRITEBYTECODE=1",
+    "--env",
+    "HOME=/",
+];
+
 fn checked_output(command: &mut Command) -> String {
     let output = command
         .output()
@@ -113,6 +129,15 @@ fn packaged_rootfs(test_directory: &str, image: &str) -> PathBuf {
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let fingerprint = rootfs_fingerprint(root, &args);
+    // Tests sharing `test_directory` run in parallel; the lock lets one package the image while
+    // the others wait.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(test_dir.join("rootfs.tar.lock"))
+        .unwrap();
+    lock.lock().unwrap();
     // Length survives archive restores even when the filesystem rounds mtimes.
     if let Ok(metadata) = std::fs::metadata(&tar_path)
         && metadata.is_file()
@@ -147,23 +172,10 @@ fn packaged_rootfs(test_directory: &str, image: &str) -> PathBuf {
 
 #[test]
 fn test_runner_with_python() {
-    let tar_path = packaged_rootfs(
-        "windows_python_rewriter",
-        // python:3.12-slim-bookworm, pinned for reproducible guest files.
-        "docker.io/library/python@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258",
-    );
+    let tar_path = packaged_rootfs("windows_python_rewriter", PYTHON_IMAGE);
     let output = checked_output(
         brokered_runner_command(&tar_path)
-            .args([
-                "--env",
-                "LD_LIBRARY_PATH=/usr/local/lib:/lib64:/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu:/lib",
-                "--env",
-                "PYTHONHOME=/usr/local",
-                "--env",
-                "PYTHONDONTWRITEBYTECODE=1",
-                "--env",
-                "HOME=/",
-            ])
+            .args(PYTHON_ENVIRONMENT)
             .args([
                 "/usr/local/bin/python3",
                 "-c",
@@ -175,6 +187,74 @@ fn test_runner_with_python() {
         output
             .lines()
             .any(|line| line.trim() == "Hello, World from litebox!"),
+        "Unexpected Python output:\n{output}",
+    );
+}
+
+#[test]
+fn test_managed_egress_proxy_with_python() {
+    managed_egress_proxy_with_python(&[]);
+}
+
+/// Like [`test_managed_egress_proxy_with_python`], but on a broker with `--network host`. The guest
+/// shares the host's loopback, so it reaches the proxy there.
+#[test]
+fn test_managed_egress_proxy_with_python_on_a_host_network_broker() {
+    managed_egress_proxy_with_python(&["--network", "host"]);
+}
+
+/// Runs Python's `urllib` through the managed egress proxy of a broker started with
+/// `broker_args`: a request to an `--allow-host` host reaches a host server, and the proxy answers
+/// one to any other host with 403.
+fn managed_egress_proxy_with_python(broker_args: &[&str]) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    const BODY: &str = "hello from the host";
+
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .args(["build", "-p", "litebox_egress_proxy"])
+        .status()
+        .expect("failed to build litebox_egress_proxy");
+    assert!(status.success(), "failed to build litebox_egress_proxy");
+
+    let server = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            while request.read_line(&mut line).is_ok_and(|read| read > 2) {
+                line.clear();
+            }
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                BODY.len()
+            );
+        }
+    });
+
+    let tar_path = packaged_rootfs("windows_python_rewriter", PYTHON_IMAGE);
+    let script = format!(
+        "import urllib.error, urllib.request\n\
+         print(urllib.request.urlopen('http://localhost:{port}/', timeout=30).read().decode())\n\
+         try: urllib.request.urlopen('http://denied.invalid:{port}/', timeout=30)\n\
+         except urllib.error.HTTPError as error: print('denied', error.code)\n"
+    );
+    let output = checked_output(
+        brokered_runner_command(&tar_path)
+            .args(broker_args)
+            .arg("--allow-host")
+            .arg(format!("localhost:{port}"))
+            .args(PYTHON_ENVIRONMENT)
+            .args(["/usr/local/bin/python3", "-c", &script]),
+    );
+    print!("{output}");
+    let lines: Vec<_> = output.lines().map(str::trim).collect();
+    assert!(
+        lines.contains(&BODY) && lines.contains(&"denied 403"),
         "Unexpected Python output:\n{output}",
     );
 }

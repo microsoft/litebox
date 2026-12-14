@@ -56,6 +56,8 @@ use litebox_broker_userland::random::UserlandRandomProvider;
 use litebox_broker_userland::stdio::UserlandStdioProvider;
 use litebox_platform::sync::RawSyncPrimitivesProvider;
 
+#[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
+mod egress_proxy;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -141,7 +143,9 @@ impl FromStr for MountSpec {
 #[allow(clippy::struct_excessive_bools)]
 struct CliArgs {
     /// Permit HTTP and HTTPS proxy requests to a hostname and destination ports.
-    #[cfg(target_os = "linux")]
+    ///
+    /// The broker runs a proxy that serves these requests and points the Linux guest's root process
+    /// at it through HTTP_PROXY and HTTPS_PROXY. Runners for other guests refuse this option.
     #[arg(long = "allow-host", value_name = "HOST:PORT[-PORT]")]
     allow_host: Vec<String>,
     /// Permit outbound TCP connections to a destination CIDR and port range.
@@ -186,11 +190,11 @@ struct CliArgs {
     /// In host mode, a guest connection to one of this broker's guest listeners at one of the
     /// namespace's own addresses stays in memory and needs no rule, as does a guest datagram that
     /// one of this broker's guest UDP sockets would receive. Other traffic needs a rule from
-    /// --allow-tcp-destination, --allow-udp-destination, or, on Linux, --allow-host (for its
-    /// proxy), though a UDP socket may always reply to a sender it admitted. Without a rule,
-    /// traffic to one of the namespace's own addresses fails as if nothing were bound there: a
-    /// connection is refused, and a datagram is dropped, which a UDP socket connected there sees as
-    /// a connection-refused error. Traffic to any other address is denied.
+    /// --allow-tcp-destination, --allow-udp-destination, or --allow-host (for its proxy), though a
+    /// UDP socket may always reply to a sender it admitted. Without a rule, traffic to one of the
+    /// namespace's own addresses fails as if nothing were bound there: a connection is refused, and
+    /// a datagram is dropped, which a UDP socket connected there sees as a connection-refused
+    /// error. Traffic to any other address is denied.
     #[arg(long, value_name = "MODE", default_value = "isolated", value_parser = network_parser())]
     network: SocketAddressing,
     /// Publish guest GUEST_PORT, TCP unless `/udp`, at HOST_IP:HOST_PORT (HOST_IP 0.0.0.0 by

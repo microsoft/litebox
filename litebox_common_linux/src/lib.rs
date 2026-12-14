@@ -26,6 +26,7 @@ pub mod hwcap;
 pub mod loader;
 pub mod mm;
 pub mod program_startup;
+pub mod proxy_environment;
 pub mod signal;
 mod guest_vector_state {
     cfg_if::cfg_if! {
