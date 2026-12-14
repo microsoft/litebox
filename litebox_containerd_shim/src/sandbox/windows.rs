@@ -465,27 +465,43 @@ impl DnsSource for Network {
     }
 }
 
-/// The broker's network. Windows has no host-addressed guest sockets yet: guests have a private
-/// network.
-pub struct BrokerNetwork;
+/// The broker's network, read once for a Create, so that what Create decides from it holds for the
+/// broker.
+pub struct BrokerNetwork {
+    addressing: SocketAddressing,
+}
 
 impl BrokerNetwork {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "the platforms' contract: Linux's opens a namespace, which can fail"
-    )]
-    pub fn open(_: Backend, _: &Network) -> Result<Self> {
-        Ok(Self)
+    /// Reads `network` for the broker. An HCN namespace is the container's own (or its pod's)
+    /// unless it is the host's default, which is the host's network, as the daemon's namespace is
+    /// on Linux. Without a namespace, the container has no network.
+    pub fn open(_: Backend, network: &Network) -> Result<Self> {
+        let own = match *network {
+            Network::Hcn(namespace) => !hcn::is_host_default(namespace).map_err(|error| {
+                crate::error(
+                    crate::ttrpc::Code::FAILED_PRECONDITION,
+                    format!("cannot read the network namespace {namespace}: {error}"),
+                )
+            })?,
+            Network::Daemon | Network::Join(_) | Network::New => false,
+        };
+        let addressing = if own {
+            SocketAddressing::Host
+        } else {
+            SocketAddressing::Isolated
+        };
+        Ok(Self { addressing })
     }
 
-    #[expect(clippy::unused_self, reason = "the platforms' contract")]
+    /// How the broker addresses guest sockets: as the namespace's own in a namespace of the
+    /// container's own, else in a private network.
     pub fn addressing(&self) -> SocketAddressing {
-        SocketAddressing::Isolated
+        self.addressing
     }
 }
 
 impl Broker {
-    pub fn check(_: Backend, plan: &Plan, _: &BrokerNetwork) -> Result<()> {
+    pub fn check(_: Backend, plan: &Plan) -> Result<()> {
         let networked = !(plan.publish.is_empty()
             && plan.egress.tcp.is_empty()
             && plan.egress.udp.is_empty()
@@ -517,7 +533,7 @@ impl Broker {
         archive: File,
         binds: &[Bind],
         plan: &Plan,
-        _: BrokerNetwork,
+        opened: BrokerNetwork,
         exited: impl FnOnce() + Send + 'static,
     ) -> Result<Self> {
         let failed = |error: io::Error| internal(format!("cannot start the broker: {error}"));
@@ -531,9 +547,10 @@ impl Broker {
             _ => None,
         };
         let mut arguments = Vec::new();
-        if namespace.is_some() {
-            // The namespace's port mappings (WinNAT's) then reach the guest's servers.
-            arguments.extend(["--publish-listener-ip", "0.0.0.0"].map(OsString::from));
+        if opened.addressing == SocketAddressing::Host {
+            // Guest sockets are the namespace's, at the addresses and ports the guests bind, so
+            // its port mappings (WinNAT's) reach guest servers.
+            arguments.extend(["--network", "host"].map(OsString::from));
         }
         arguments.extend(broker_arguments(
             &view.bridge,

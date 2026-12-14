@@ -766,8 +766,14 @@ impl Inner {
     ) -> Result<Created> {
         // Before the root archive, which can take long.
         let broker_network = BrokerNetwork::open(self.backend, &plan.network)?;
-        Broker::check(self.backend, &plan, &broker_network)?;
         let addressing = broker_network.addressing();
+        if addressing == SocketAddressing::Host && !plan.publish.is_empty() {
+            return Err(invalid(
+                "the publish annotations (io.litebox.publish.*) are refused in a network \
+                 namespace of the container's own, where guest sockets bind its ports directly",
+            ));
+        }
+        Broker::check(self.backend, &plan)?;
         let guest_service = crate::sandbox::guest_service();
         if !guest_service.is_file() {
             return Err(precondition(&format!(

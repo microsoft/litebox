@@ -68,17 +68,18 @@
 //!
 //! The container joins the HCN namespace of `windows.network.networkNamespace` (a CRI pod's).
 //! Linux network namespaces, `endpointList` and `networkSharedContainerName` are refused, as are
-//! `net.*` sysctls with a namespace (without one they are ignored). In it, guest TCP listeners and
-//! fixed-port UDP sockets bound to the guest's address or to every address also publish on
-//! `0.0.0.0` at the same port, unless a publish annotation for that protocol names the port. Only
-//! the annotations' ports fail Create if they cannot be bound. Loopback peers appear as
-//! `10.0.2.1`.
+//! `net.*` sysctls with a namespace (without one they are ignored). As in a Linux namespace of the
+//! container's own, guest sockets are the namespace's: guests bind its addresses and ports
+//! directly, and the publish annotations are refused. In the host's default namespace, which is
+//! the host's network, guests get a private network instead, as in the daemon's namespace on
+//! Linux.
 //! At Create, the guest's `/etc/resolv.conf` is made from the DNS settings of the
 //! endpoints then in the namespace (`ctr run --cni` attaches its endpoint later), unless a bind
-//! gives one or they name no nameserver the guest can reach: IPv4 only, not reserved or multicast,
-//! and the broker's gateway (10.0.2.1) and guest (10.0.2.15) addresses shadow the network's. The
-//! egress annotations must allow its nameservers. Without a namespace, the container has no
-//! network, and the publish, egress and ingress annotations fail Create.
+//! gives one or they name no nameserver the guest can reach: IPv4 only, not multicast or the
+//! broadcast address, and, in a private network, not reserved, loopback, the broker's gateway
+//! (10.0.2.1) or the guest's address (10.0.2.15). The egress annotations must allow its
+//! nameservers. Without a namespace, the container has no network, and the publish, egress and
+//! ingress annotations fail Create.
 
 #![cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 

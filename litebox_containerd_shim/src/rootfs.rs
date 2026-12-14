@@ -362,8 +362,9 @@ impl Read for Slice<'_> {
 
 impl RootFs {
     /// `cwd` is created as runc creates it. `dns` gives the guest's `/etc/resolv.conf` unless a
-    /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]); `addressing`, the
-    /// broker's, says which nameservers of a bound one guests reach (see [`rewrite_resolv_conf`]).
+    /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]). Guests get only the
+    /// nameservers that they reach with the broker's `addressing` (see [`reachable`]), of `dns` or
+    /// of a file bound at `/etc/resolv.conf`.
     pub fn build(
         image: &Path,
         guest_service: &Path,
@@ -387,7 +388,7 @@ impl RootFs {
         for bind in binds {
             bound.push(fs.bind(bind, addressing)?);
         }
-        fs.set_resolv_conf(&bound, dns)?;
+        fs.set_resolv_conf(&bound, dns, addressing)?;
         fs.cwd = fs.resolve(cwd, true)?;
         if fs.bind_above(&fs.cwd).is_none()
             && let Err(error) = fs.create_directories(&fs.cwd.clone())
@@ -488,12 +489,17 @@ impl RootFs {
 
     /// Like a file bind, `dns`'s file replaces a symlink there, but a bind covering the path or the
     /// symlink's target wins, even over an image's directory there.
-    fn set_resolv_conf(&mut self, bound: &[String], dns: &impl DnsSource) -> Result<()> {
+    fn set_resolv_conf(
+        &mut self,
+        bound: &[String],
+        dns: &impl DnsSource,
+        addressing: SocketAddressing,
+    ) -> Result<()> {
         let target = self.resolve("/etc/resolv.conf", true);
         if (target.as_ref()).is_ok_and(|target| bound.iter().any(|at| is_at_or_below(target, at))) {
             return Ok(());
         }
-        let Some(content) = dns.dns()?.and_then(|dns| dns.resolv_conf()) else {
+        let Some(content) = dns.dns()?.and_then(|dns| dns.resolv_conf(addressing)) else {
             return Ok(());
         };
         let path = self.resolve("/etc/resolv.conf", false)?;
@@ -931,10 +937,11 @@ pub trait DnsSource {
 }
 
 impl Dns {
-    /// The guest's `/etc/resolv.conf`, with the servers it can reach; `None` if there are none.
-    fn resolv_conf(&self) -> Option<Vec<u8>> {
+    /// The guest's `/etc/resolv.conf`, with the servers it reaches with the broker's `addressing`
+    /// (see [`reachable`]); `None` if there are none.
+    fn resolv_conf(&self, addressing: SocketAddressing) -> Option<Vec<u8>> {
         let servers: Vec<&IpAddr> = (self.servers.iter())
-            .filter(|server| reachable(**server, SocketAddressing::Isolated, true))
+            .filter(|server| reachable(**server, addressing, true))
             .collect();
         if servers.is_empty() {
             return None;
@@ -1429,16 +1436,9 @@ mod tests {
             ),
         ];
         std::fs::write(&image, archive(&image_entries)).unwrap();
-        let resolv_conf = |binds: &[Bind], lookup: Lookup, output: &str| {
-            let fs = RootFs::build(
-                &image,
-                &guest,
-                binds,
-                "/",
-                &lookup,
-                SocketAddressing::Isolated,
-            )
-            .unwrap();
+        let isolated = SocketAddressing::Isolated;
+        let resolv_conf = |binds: &[Bind], lookup: Lookup, addressing, output: &str| {
+            let fs = RootFs::build(&image, &guest, binds, "/", &lookup, addressing).unwrap();
             let output = dir.path().join(output);
             fs.write_archive(&output, "/r").unwrap();
             let entries = entries(&std::fs::read(&output).unwrap());
@@ -1453,17 +1453,29 @@ mod tests {
             options: vec!["ndots:5".to_owned()],
         };
         // The broker answers at 10.0.2.1 and 10.0.2.15 itself.
-        let given = dns(&["127.0.0.53", "10.0.2.1", "192.0.2.1", "10.0.2.15"]);
+        let given = ["127.0.0.53", "10.0.2.1", "192.0.2.1", "10.0.2.15"];
         assert_eq!(
-            resolv_conf(&[], Lookup::Given(given), "given.tar"),
+            resolv_conf(&[], Lookup::Given(dns(&given)), isolated, "given.tar"),
             (
                 EntryType::Regular,
                 0o644,
                 format!("search s.example\nnameserver 192.0.2.1\noptions ndots:5\n{options}")
             )
         );
+        // Host-addressed guests reach the namespace's loopback, and its hosts at any address.
+        let (_, _, host) = resolv_conf(
+            &[],
+            Lookup::Given(dns(&given)),
+            SocketAddressing::Host,
+            "host.tar",
+        );
+        let servers = given.map(|ip| format!("nameserver {ip}\n")).concat();
+        assert_eq!(
+            host,
+            format!("search s.example\n{servers}options ndots:5\n{options}")
+        );
         let unreachable = dns(&["2001:db8::1", "10.0.2.1", "10.0.2.15", "240.0.0.1"]);
-        let (kept, ..) = resolv_conf(&[], Lookup::Given(unreachable), "unreachable.tar");
+        let (kept, ..) = resolv_conf(&[], Lookup::Given(unreachable), isolated, "unreachable.tar");
         assert_eq!(kept, EntryType::Symlink);
         let source = dir.path().join("resolv.conf");
         std::fs::write(&source, "nameserver 192.0.2.9\n").unwrap();
@@ -1472,7 +1484,7 @@ mod tests {
             destination: "/etc/resolv.conf".to_owned(),
             read_only: true,
         };
-        let (_, _, bound) = resolv_conf(&[bind], Lookup::Refused, "bound.tar");
+        let (_, _, bound) = resolv_conf(&[bind], Lookup::Refused, isolated, "bound.tar");
         assert_eq!(bound, format!("nameserver 192.0.2.9\n{options}"));
     }
 

@@ -162,7 +162,7 @@ struct CliArgs {
     allow_udp_destination: Vec<AllowedDestination>,
     /// How guest sockets reach the network. `isolated` gives the guest a private network
     /// (10.0.2.15, with the host at 10.0.2.1). `host` uses the addresses and TCP and UDP ports of
-    /// the broker's network namespace or, on Windows, the host's.
+    /// the broker's network namespace (on Windows, its network compartment).
     ///
     /// In host mode, each guest socket is a socket of the namespace, bound at the address and port
     /// the guest asks for. A guest can bind only addresses the namespace owns, whatever

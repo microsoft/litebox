@@ -55,6 +55,23 @@ pub fn dns(namespace: Guid) -> io::Result<Dns> {
     Ok(merge(&endpoints))
 }
 
+/// Whether `namespace` is the host's default compartment (type `HostDefault`), whose addresses
+/// and ports are the host's own.
+pub fn is_host_default(namespace: Guid) -> io::Result<bool> {
+    host_default(&query(Object::Namespace(namespace))?)
+}
+
+/// Fails if HCN's document gives no type, or one that HCN does not define.
+fn host_default(namespace: &Value) -> io::Result<bool> {
+    match field(namespace, "Type").and_then(Value::as_str) {
+        Some("HostDefault") => Ok(true),
+        Some("Host" | "Guest" | "GuestDefault") => Ok(false),
+        _ => Err(io::Error::other(format!(
+            "a namespace without a known type: {namespace}"
+        ))),
+    }
+}
+
 /// An endpoint's domain is its search list unless it has one, as in `resolv.conf`. A server that
 /// is not an IP address is skipped, as resolvers skip it.
 fn merge(endpoints: &[Value]) -> Dns {
@@ -208,5 +225,13 @@ mod tests {
             options: vec!["ndots:5".to_owned()],
         };
         assert_eq!(merge(&endpoints), expected);
+    }
+
+    #[test]
+    fn only_the_host_s_default_namespace_is_the_host_s() {
+        assert!(host_default(&json!({"type": "HostDefault"})).unwrap());
+        assert!(!host_default(&json!({"Type": "Host"})).unwrap());
+        assert!(host_default(&json!({"ID": "no type"})).is_err());
+        assert!(host_default(&json!({"Type": "hostdefault"})).is_err());
     }
 }

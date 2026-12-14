@@ -1531,9 +1531,11 @@ fn directory_binds_cover_but_do_not_nest() {
     shim.finish(pid);
 }
 
+/// In an HCN namespace of the container's own, a guest server is at the namespace's address and
+/// port.
 #[test]
 #[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
-fn a_network_namespace_gives_the_guest_its_dns_and_serves_its_listeners() {
+fn a_network_namespace_gives_the_guest_its_dns_and_its_sockets() {
     let mut network = TestNetwork::create();
     let mut shim = Shim::launch(&process(&["guest", "serve"]));
     shim.configure(|spec| {
@@ -1562,6 +1564,8 @@ fn a_network_namespace_gives_the_guest_its_dns_and_serves_its_listeners() {
         .unwrap_or_else(|error| panic!("cannot connect to {server}: {error}"));
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     assert_eq!(io::read_to_string(stream).unwrap(), "hello");
+    // The guest's socket is the namespace's own, at the endpoint's address.
+    shim.wait_output("c.out", &format!("accepted at {server}\n"));
     assert_eq!(shim.wait(""), 0);
     shim.finish(pid);
     network.created.delete();
