@@ -1,58 +1,86 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Checks that verified code never drops a `MutexGuard` implicitly.
+//! Verifies packages with Verus and checks that verified code never drops a
+//! value of an [`EXPLICIT_DROP`] type implicitly.
 //!
 //! Verus cannot attach a precondition to `Drop`, so verified code must release
 //! each guard via `explicit_drop`, which requires the mutex invariant. This tool
-//! runs `cargo verus focus` on each given package, dumps its MIR and Verus's VIR
-//! log, and reports every non-cleanup `drop` of a place holding a `MutexGuard` by
-//! value in a verified function other than `explicit_drop` itself.
+//! runs `cargo verus focus` on each given package, keeping its MIR and Verus's
+//! VIR log, and then reports every non-cleanup `drop` of a place holding a
+//! checked type in a verified function other than that type's explicit-drop
+//! method.
 //!
 //! The verified functions are taken from Verus itself: the VIR exec functions
 //! with a body that are not assumed specifications. External and
 //! `external_body` functions are skipped. Closures inherit their parent's status.
 //!
-//! Usage: `explicit_drop_checker [--workspace DIR] -p PACKAGE...`.
-//! Set `CARGO` to override the cargo command and `CARGO_TARGET_DIR` to override
-//! the default `target/explicit_drop_checker` directory.
+//! Usage: `cargo run -p verus_with_drop_checker -- -p PACKAGE... [-- VERUS_ARGS...]`.
+//! Builds go to `verify/` under the target directory so that the extra
+//! `RUSTFLAGS` do not invalidate regular builds.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const GUARD_TYPE: &str = "MutexGuard<";
-const RELEASE_FN: &str = "::explicit_drop(";
+/// Maps each type that verified code must drop explicitly to the method that
+/// drops it, both by unqualified name. The method's own body may drop the value.
+const EXPLICIT_DROP: &[(&str, &str)] = &[
+    ("MutexGuard", "explicit_drop"),
+    ("RwLockWriteGuard", "explicit_drop"),
+];
 
 struct Args {
     workspace: PathBuf,
     packages: Vec<String>,
+    verus_flags: Vec<String>,
 }
 
 struct ImplicitDrop {
     function: String,
     place: String,
     ty: String,
+    method: &'static str,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut workspace = std::env::current_dir().map_err(|e| e.to_string())?;
     let mut packages = Vec::new();
+    let mut verus_flags = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-p" | "--package" => packages.push(args.next().ok_or("missing package")?),
-            "--workspace" => workspace = args.next().ok_or("missing workspace")?.into(),
+            "--" => verus_flags.extend(args.by_ref()),
             _ => return Err(format!("unknown argument `{arg}`")),
         }
     }
     if packages.is_empty() {
-        return Err("usage: explicit_drop_checker [--workspace DIR] -p PACKAGE...".into());
+        return Err("usage: verus_with_drop_checker -p PACKAGE... [-- VERUS_ARGS...]".into());
     }
     Ok(Args {
-        workspace,
+        workspace: workspace_root()?,
         packages,
+        verus_flags,
     })
+}
+
+fn cargo() -> String {
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".into())
+}
+
+fn workspace_root() -> Result<PathBuf, String> {
+    let output = Command::new(cargo())
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .output()
+        .map_err(|e| format!("failed to run cargo locate-project: {e}"))?;
+    if !output.status.success() {
+        return Err("cargo locate-project failed".into());
+    }
+    let manifest = String::from_utf8(output.stdout).map_err(|e| e.to_string())?;
+    Path::new(manifest.trim())
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or("workspace manifest has no parent".into())
 }
 
 /// MIR and VIR emitted for one package.
@@ -62,35 +90,25 @@ struct Dump {
     vir: String,
 }
 
-/// Runs `cargo verus focus` for each package, emitting MIR and the VIR log.
+/// Verifies each package with `cargo verus focus`, emitting MIR and the VIR log.
 ///
 /// Packages run one at a time because Verus names every VIR log `crate.vir`.
-fn dump(args: &Args) -> Result<Vec<Dump>, String> {
-    let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || args.workspace.join("target/explicit_drop_checker"),
-        PathBuf::from,
-    );
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+fn verify(args: &Args) -> Result<Vec<Dump>, String> {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| args.workspace.join("target"), PathBuf::from)
+        .join("verify");
     let mut rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
     rustflags.push_str(" --emit=mir,metadata,link -Zmir-include-spans=yes");
 
     let mut dumps = Vec::new();
     for package in &args.packages {
         let log_dir = target.join("vir").join(package);
-        let mut cargo = cargo.split_whitespace();
-        let status = Command::new(cargo.next().ok_or("empty CARGO")?)
-            .args(cargo)
+        let status = Command::new(cargo())
             .args(["verus", "focus", "--manifest-path"])
             .arg(args.workspace.join("Cargo.toml"))
-            .args([
-                "-p",
-                package,
-                "--",
-                "--no-verify",
-                "--log",
-                "vir",
-                "--log-dir",
-            ])
+            .args(["-p", package, "--"])
+            .args(&args.verus_flags)
+            .args(["--log", "vir", "--log-dir"])
             .arg(&log_dir)
             .env("CARGO_TARGET_DIR", &target)
             .env("RUSTC_BOOTSTRAP", "1")
@@ -98,7 +116,7 @@ fn dump(args: &Args) -> Result<Vec<Dump>, String> {
             .status()
             .map_err(|e| format!("failed to run cargo verus: {e}"))?;
         if !status.success() {
-            return Err(format!("cargo verus failed for {package}"));
+            return Err(format!("verification failed for {package}"));
         }
 
         let mut files = Vec::new();
@@ -142,8 +160,30 @@ fn collect_mir_files(
     Ok(())
 }
 
-fn holds_guard(ty: &str) -> bool {
-    ty.contains(GUARD_TYPE) && !ty.trim_start_matches('(').starts_with('&')
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Returns whether `text` mentions `name` as a whole identifier.
+fn mentions(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + name.len()..].chars().next();
+        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+    })
+}
+
+/// Returns the explicit-drop method that `function` must use to drop a value of
+/// type `ty`, if `ty` holds a checked type by value and `function` is not it.
+fn required_drop(ty: &str, function: &str) -> Option<&'static str> {
+    if ty.trim_start_matches('(').starts_with('&') {
+        return None;
+    }
+    let name = fn_name(function).rsplit("::").next();
+    EXPLICIT_DROP
+        .iter()
+        .find(|(checked, method)| mentions(ty, checked) && name != Some(method))
+        .map(|(_, method)| *method)
 }
 
 /// Signature span of a function Verus verifies: `(path, first line, last line)`.
@@ -273,7 +313,7 @@ fn implicit_drops(mir: &str, spans: &[VerifiedSpan]) -> Vec<ImplicitDrop> {
         } else if trimmed.starts_with("bb") && trimmed.ends_with(": {") {
             cleanup = trimmed.contains("(cleanup)");
         } else if let Some(rest) = trimmed.strip_prefix("drop(") {
-            if cleanup || !verified || function.contains(RELEASE_FN) {
+            if cleanup || !verified {
                 continue;
             }
             let place = rest.split_once(") ->").map_or(rest, |(p, _)| p);
@@ -282,11 +322,14 @@ fn implicit_drops(mir: &str, spans: &[VerifiedSpan]) -> Vec<ImplicitDrop> {
                 .cloned()
                 .unwrap_or_default();
             let projected = place.rsplit_once(": ").map_or("", |(_, t)| t);
-            if holds_guard(&ty) || holds_guard(projected) {
+            if let Some(method) =
+                required_drop(&ty, &function).or_else(|| required_drop(projected, &function))
+            {
                 drops.push(ImplicitDrop {
                     function: function.clone(),
                     place: place.into(),
                     ty,
+                    method,
                 });
             }
         }
@@ -297,13 +340,13 @@ fn implicit_drops(mir: &str, spans: &[VerifiedSpan]) -> Vec<ImplicitDrop> {
 fn run() -> Result<usize, String> {
     let args = parse_args()?;
     let mut failures = 0;
-    for dump in dump(&args)? {
+    for dump in verify(&args)? {
         let spans = verified_spans(&dump.vir);
         for drop in implicit_drops(&dump.mir, &spans) {
             failures += 1;
             println!(
-                "{}: {}: implicit drop of {}: {}",
-                dump.package, drop.function, drop.place, drop.ty
+                "{}: {}: implicit drop of {}: {}; call {} instead",
+                dump.package, drop.function, drop.place, drop.ty, drop.method
             );
         }
     }
@@ -313,11 +356,11 @@ fn run() -> Result<usize, String> {
 fn main() -> ExitCode {
     match run() {
         Ok(0) => {
-            println!("no implicit MutexGuard drops");
+            println!("no implicit drops of checked types");
             ExitCode::SUCCESS
         }
         Ok(failures) => {
-            eprintln!("{failures} implicit MutexGuard drop(s); call explicit_drop instead");
+            eprintln!("{failures} implicit drop(s)");
             ExitCode::FAILURE
         }
         Err(error) => {

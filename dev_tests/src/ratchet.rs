@@ -46,7 +46,7 @@ fn ratchet_pub_uses() -> Result<()> {
             ("litebox_broker_transport_windows_userland/", 4),
             ("litebox_common_linux/", 1),
             ("litebox_common_macos/", 2),
-            ("litebox_platform/", 3),
+            ("litebox_platform/", 4),
             ("litebox_platform_linux_kernel/", 3),
             ("litebox_platform_lvbs/", 3),
             ("litebox_platform_vm_kernel/", 1),
@@ -54,6 +54,7 @@ fn ratchet_pub_uses() -> Result<()> {
             ("litebox_shim_optee/", 3),
             ("litebox_syscall_rewriter/", 1),
             ("litebox_util_log/", 7),
+            ("vlitebox_unverified/", 5),
         ],
         |file| {
             Ok(file

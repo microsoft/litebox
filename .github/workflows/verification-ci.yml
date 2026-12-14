@@ -38,3 +38,18 @@ jobs:
       - name: Verify litebox broker
         run: |
           cargo verus focus -p litebox_broker_protocol -- --no-cheating
+      - name: Select all crates with verus.verify = true
+        run: |
+          packages=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '[.packages[] | select(.metadata.verus.verify == true) | .name] | join(" ")')
+          echo "VERUS_PACKAGES=$packages" >> "$GITHUB_ENV"
+      - name: Verify enabled crates and check explicit drop
+        run: |
+          read -r -a packages <<< "$VERUS_PACKAGES"
+          for package in "${packages[@]}"; do
+            verus_args=()
+            if [[ "$package" == litebox_broker_protocol ]]; then
+              verus_args=(-- --no-cheating)
+            fi
+            cargo run --quiet -p verus_with_drop_checker -- -p "$package" "${verus_args[@]}"
+          done

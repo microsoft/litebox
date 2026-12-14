@@ -935,10 +935,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "explicit_drop_checker"
-version = "0.1.0"
-
-[[package]]
 name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2145,6 +2141,8 @@ dependencies = [
  "arrayvec",
  "litebox_util_log",
  "spin 0.9.8",
+ "vlitebox_unverified",
+ "vstd",
 ]
 
 [[package]]
@@ -4732,6 +4730,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "verus_with_drop_checker"
+version = "0.1.0"
+
+[[package]]
+name = "vlitebox_unverified"
+version = "0.1.0"
+dependencies = [
+ "vstd",
 ]
 
 [[package]]

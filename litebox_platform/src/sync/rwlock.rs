@@ -11,6 +11,12 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
+#[cfg(verus_only)]
+use crate::specs::{GuardSpec, HeldLocks, LockInv, LockSpec};
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::proph::ProphecyGhost;
+
 use super::{RawMutex, RawSyncPrimitivesProvider};
 
 #[cfg(feature = "lock_tracing")]
@@ -392,6 +398,9 @@ impl<Platform: RawSyncPrimitivesProvider> RawRwLock<Platform> {
 /// information.
 pub struct RwLock<Platform: RawSyncPrimitivesProvider, T: ?Sized> {
     raw: RawRwLock<Platform>,
+    /// Ghost lock level, resolved through the handle returned by `new`.
+    #[cfg(verus_only)]
+    level: Tracked<ProphecyGhost<int>>,
     /// Creation location and registration state for lock tracing.
     #[cfg(feature = "lock_tracing")]
     creation: super::lock_tracing::Creation,
@@ -426,11 +435,14 @@ pub struct MappedRwLockWriteGuard<'a, Platform: RawSyncPrimitivesProvider, T: ?S
     locked_witness: Option<LockedWitness>,
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> core::ops::Deref
     for RwLockReadGuard<'_, Platform, T>
 {
     type Target = T;
 
+    #[verus_verify(external_body)]
+    #[verus_spec(value => ensures self.deref_ensures(value))]
     fn deref(&self) -> &T {
         unsafe { &*self.rwlock.data.get() }
     }
@@ -449,19 +461,28 @@ impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> Drop for RwLockReadGuard<'_
     }
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> core::ops::Deref
     for RwLockWriteGuard<'_, Platform, T>
 {
     type Target = T;
 
+    #[verus_verify(external_body)]
+    #[verus_spec(value => ensures self.deref_ensures(value))]
     fn deref(&self) -> &T {
         unsafe { &*self.rwlock.data.get() }
     }
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> core::ops::DerefMut
     for RwLockWriteGuard<'_, Platform, T>
 {
+    #[verus_verify(external_body)]
+    #[verus_spec(value =>
+        ensures
+            old(self).deref_mut_ensures(final(self), &*value, &*final(value)),
+    )]
     fn deref_mut(&mut self) -> &mut T {
         unsafe { &mut *self.rwlock.data.get() }
     }
@@ -605,13 +626,26 @@ impl<'a, Platform: RawSyncPrimitivesProvider, T: ?Sized> RwLockWriteGuard<'a, Pl
     }
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T> RwLock<Platform, T> {
     /// Returns a new reader/writer lock wrapping the given value.
     #[inline]
     #[cfg_attr(feature = "lock_tracing", track_caller)]
+    #[verus_verify(external_body)]
+    #[verus_spec(rwlock =>
+        with Ghost(inv): Ghost<LockInv<'_, T>> -> level: Tracked<ProphecyGhost<int>>,
+        requires
+            inv(&val),
+        ensures
+            rwlock.inv() == inv,
+            rwlock.level() == level@.value(),
+    )]
     pub const fn new(val: T) -> Self {
+        proof_with! {|= Tracked::assume_new()}
         Self {
             raw: RawRwLock::new(),
+            #[cfg(verus_only)]
+            level: Tracked::assume_new(),
             #[cfg(feature = "lock_tracing")]
             creation: super::lock_tracing::Creation::new(),
             data: UnsafeCell::new(val),
@@ -619,9 +653,19 @@ impl<Platform: RawSyncPrimitivesProvider, T> RwLock<Platform, T> {
     }
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> RwLock<Platform, T> {
     #[inline]
     #[track_caller]
+    #[verus_verify(external_body)]
+    #[verus_spec(guard =>
+        with Tracked(held): Tracked<&mut HeldLocks>,
+        requires
+            old(held).can_acquire(self.level()),
+        ensures
+            guard.acquire_ensures(self),
+            final(held)@ == old(held)@.insert(self.level(), self.id()),
+    )]
     pub fn read(&self) -> RwLockReadGuard<'_, Platform, T> {
         Platform::might_block();
 
@@ -644,6 +688,15 @@ impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> RwLock<Platform, T> {
 
     #[inline]
     #[track_caller]
+    #[verus_verify(external_body)]
+    #[verus_spec(guard =>
+        with Tracked(held): Tracked<&mut HeldLocks>,
+        requires
+            old(held).can_acquire(self.level()),
+        ensures
+            guard.acquire_ensures(self),
+            final(held)@ == old(held)@.insert(self.level(), self.id()),
+    )]
     pub fn write(&self) -> RwLockWriteGuard<'_, Platform, T> {
         Platform::might_block();
 
@@ -670,6 +723,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> RwLock<Platform, T> {
     /// borrowed it, or has unreleased locks. Thus, no actual locking needs to take place---the
     /// mutable borrow statically guarantees exclusivity.
     #[inline]
+    #[verus_verify(external)]
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }

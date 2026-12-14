@@ -7,6 +7,12 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
+#[cfg(verus_only)]
+use crate::specs::{GuardSpec, HeldLocks, LockInv, LockSpec};
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::proph::ProphecyGhost;
+
 use super::{RawMutex as _, RawMutexProvider, RawSyncPrimitivesProvider};
 
 #[cfg(feature = "lock_tracing")]
@@ -148,20 +154,29 @@ unsafe impl<Platform: RawSyncPrimitivesProvider, T: Sync + ?Sized> Sync
 {
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> core::ops::Deref
     for MutexGuard<'_, Platform, T>
 {
     type Target = T;
 
+    #[verus_verify(external_body)]
+    #[verus_spec(value => ensures self.deref_ensures(value))]
     fn deref(&self) -> &T {
         // SAFETY: Access to the guard means that the current thread is the only thread with access
         unsafe { &*self.mutex.data.get() }
     }
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> core::ops::DerefMut
     for MutexGuard<'_, Platform, T>
 {
+    #[verus_verify(external_body)]
+    #[verus_spec(value =>
+        ensures
+            old(self).deref_mut_ensures(final(self), &*value, &*final(value)),
+    )]
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: Access to the guard means that the current thread is the only thread with access
         unsafe { &mut *self.mutex.data.get() }
@@ -189,6 +204,9 @@ impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> Drop for MutexGuard<'_, Pla
 /// information, thus its [`lock`](Self::lock) functionality directly returns a locked guard.
 pub struct Mutex<Platform: RawSyncPrimitivesProvider, T: ?Sized> {
     raw: SpinEnabledRawMutex<Platform>,
+    /// Ghost lock level, resolved through the handle returned by `new`.
+    #[cfg(verus_only)]
+    level: Tracked<ProphecyGhost<int>>,
     /// Creation location and registration state for lock tracing.
     #[cfg(feature = "lock_tracing")]
     creation: super::lock_tracing::Creation,
@@ -196,13 +214,26 @@ pub struct Mutex<Platform: RawSyncPrimitivesProvider, T: ?Sized> {
     data: UnsafeCell<T>,
 }
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T> Mutex<Platform, T> {
     /// Returns a new mutex wrapping the given value.
     #[inline]
     #[cfg_attr(feature = "lock_tracing", track_caller)]
+    #[verus_verify(external_body)]
+    #[verus_spec(mutex =>
+        with Ghost(inv): Ghost<LockInv<'_, T>> -> level: Tracked<ProphecyGhost<int>>,
+        requires
+            inv(&val),
+        ensures
+            mutex.inv() == inv,
+            mutex.level() == level@.value(),
+    )]
     pub const fn new(val: T) -> Self {
+        proof_with! {|= Tracked::assume_new()}
         Self {
             raw: SpinEnabledRawMutex::new(<Platform as RawMutexProvider>::RawMutex::INIT),
+            #[cfg(verus_only)]
+            level: Tracked::assume_new(),
             #[cfg(feature = "lock_tracing")]
             creation: super::lock_tracing::Creation::new(),
             data: UnsafeCell::new(val),
@@ -211,12 +242,14 @@ impl<Platform: RawSyncPrimitivesProvider, T> Mutex<Platform, T> {
 
     /// Consumes this mutex and returns the protected value.
     #[cfg(not(feature = "lock_tracing"))]
+    #[verus_verify(external)]
     pub fn into_inner(self) -> T {
         self.data.into_inner()
     }
 
     /// Consumes this mutex and returns the protected value.
     #[cfg(feature = "lock_tracing")]
+    #[verus_verify(external)]
     pub fn into_inner(mut self) -> T {
         self.creation
             .record_destruction_if_registered(LockType::Mutex, self.raw.raw.underlying_atomic());
@@ -234,10 +267,12 @@ unsafe impl<Platform: RawSyncPrimitivesProvider, T: Send + ?Sized> Send for Mute
 // threads.
 unsafe impl<Platform: RawSyncPrimitivesProvider, T: Send + ?Sized> Sync for Mutex<Platform, T> {}
 
+#[verus_verify]
 impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> Mutex<Platform, T> {
     /// Attempts to acquire this mutex without blocking.
     #[inline]
     #[track_caller]
+    #[verus_verify(external)]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, Platform, T>> {
         #[cfg(feature = "lock_tracing")]
         self.creation
@@ -263,6 +298,15 @@ impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> Mutex<Platform, T> {
 
     #[inline]
     #[track_caller]
+    #[verus_verify(external_body)]
+    #[verus_spec(guard =>
+        with Tracked(held): Tracked<&mut HeldLocks>,
+        requires
+            old(held).can_acquire(self.level()),
+        ensures
+            guard.acquire_ensures(self),
+            final(held)@ == old(held)@.insert(self.level(), self.id()),
+    )]
     pub fn lock(&self) -> MutexGuard<'_, Platform, T> {
         Platform::might_block();
 
@@ -290,6 +334,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: ?Sized> Mutex<Platform, T> {
     ///
     /// This is safe because we have `&mut self`, so no other threads can access
     /// the data.
+    #[verus_verify(external)]
     pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }
