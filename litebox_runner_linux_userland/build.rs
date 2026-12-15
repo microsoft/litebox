@@ -71,6 +71,7 @@ const DUPLICATING_C_TESTS: &[&str] = &[
     "shared_memory_segment.c",
     "sigtimedwait_fork_parent.c",
     "thread_kill_process_parent.c",
+    "vfork_concurrent_spawn_parent.c",
     "vfork_exit_parent.c",
     "vfork_fault_parent.c",
     "waitid_parent.c",
