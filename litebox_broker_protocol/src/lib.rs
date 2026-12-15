@@ -14,6 +14,8 @@
 
 extern crate alloc;
 
+use vstd::prelude::*;
+
 #[cfg(test)]
 extern crate std;
 
@@ -58,6 +60,7 @@ pub struct ProcessId(pub u32);
 /// the numeric value without applying semantic checks.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[verus_verify]
 pub struct ThreadId(pub u32);
 
 /// Guest process group ID carried by broker protocol messages.

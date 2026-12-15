@@ -21,12 +21,17 @@ sha2 = { version = "0.10", default-features = false }
 spin = { version = "0.9.8", default-features = false, features = ["once", "rwlock", "spin_mutex"] }
 tar-core = { version = "0.1", default-features = false }
 thiserror = { version = "2.0.6", default-features = false }
+vlitebox_externals = { path = "../vlitebox_externals", version = "0.1.0" }
+vstd.workspace = true
 
 [target.'cfg(target_os = "none")'.dependencies]
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 
 [lints]
 workspace = true
+
+[package.metadata.verus]
+verify = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = "3"

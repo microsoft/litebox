@@ -25,6 +25,13 @@ use hashbrown::HashMap;
 use litebox_broker_protocol::process::PidNamespaceOptions;
 use litebox_broker_protocol::{ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
+use vstd::prelude::*;
+#[cfg(verus_only)]
+use vstd::std_specs::iter::{IteratorSpec, rev_post};
+
+#[cfg(verus_only)]
+#[path = "specs/external/pid_namespace.rs"]
+mod external_specs;
 
 use crate::id::{IdAllocator, MAX_ALLOCATED_ID};
 use crate::process::BrokerThreadInfo;
@@ -43,6 +50,7 @@ pub(crate) const MAX_PID_NAMESPACE_LEVEL: u32 = 32;
 /// A PID namespace. It holds the processes and threads that have IDs in it,
 /// including those of the namespaces below it, and records which terminals
 /// control its sessions.
+#[verus_verify]
 pub struct PidNamespace {
     id: PidNamespaceId,
     /// The namespace this one is nested in, if any.
@@ -170,6 +178,7 @@ impl PidNamespace {
     }
 
     /// Returns this namespace's thread registry.
+    #[verus_spec]
     pub(crate) fn thread(&self) -> &RwLock<HashMap<ThreadId, BrokerThreadInfo>> {
         &self.threads
     }
@@ -269,6 +278,7 @@ impl PidNamespace {
 ///
 /// It also identifies the process or thread: compare it by identity
 /// ([`Arc::ptr_eq`]), never by ID.
+#[verus_verify]
 pub(crate) struct PerNamespaceIds {
     /// Each namespace and the ID allocated in it, own namespace first.
     ids_by_namespace: Box<[(Arc<PidNamespace>, u32)]>,
@@ -326,6 +336,12 @@ impl PerNamespaceIds {
     }
 
     /// Each namespace and the ID in it, own namespace first.
+    #[verus_spec(iter =>
+        ensures
+            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            IteratorSpec::decrease(&iter) is Some,
+            forall|r| #[trigger] rev_post(iter, r) ==> r.obeys_prophetic_iter_laws(),
+    )]
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Arc<PidNamespace>, u32)> {
         self.ids_by_namespace
             .iter()

@@ -12,6 +12,8 @@
 //! other channel implementation.
 
 #![no_std]
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+#![cfg_attr(verus_only, verifier::assume(externals_available_without_declaration))]
 
 extern crate alloc;
 
@@ -60,6 +62,12 @@ use hashbrown::HashMap;
 use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use spin::{Mutex, rwlock::RwLock};
+use vlitebox_externals as _;
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
+#[path = "specs/external/core.rs"]
+mod external_specs;
 
 pub use error::BrokerError;
 use fs::FileService;
@@ -89,6 +97,7 @@ pub type Result<T> = core::result::Result<T, BrokerError>;
 ///
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[verus_verify]
 pub struct BrokerCoreLimits {
     /// Maximum broker processes, across every PID namespace, that have not
     /// completed core teardown.
@@ -415,6 +424,7 @@ impl Default for BrokerCoreLimits {
 /// A broker process may construct only one core for its process lifetime.
 /// [`Self::new`] returns [`BrokerError::BrokerCoreAlreadyExists`] if a core has
 /// already been constructed.
+#[verus_verify]
 pub struct BrokerCore {
     pub(crate) policy: PolicyEngine,
     pub(crate) limits: BrokerCoreLimits,
