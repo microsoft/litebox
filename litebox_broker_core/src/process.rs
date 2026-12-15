@@ -18,6 +18,7 @@ use crate::pid_namespace::PidNamespace;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, ReadinessWatchers};
 use crate::signal::ProcessSignals;
 use crate::socket::SocketAccount;
+use crate::unix_socket::SocketHold;
 use crate::{BrokerCore, BrokerError, Result};
 use hashbrown::HashMap;
 use litebox_broker_protocol::fs::{FileAccessMode, FileError, FileOpenFlags, FileStatusFlags};
@@ -3341,6 +3342,8 @@ impl BrokerProcess {
         object: Arc<RwLock<ObjectEntry>>,
         rights: ObjectRights,
     ) -> Result<ObjectHandle> {
+        // Taken before the reference locks, which the object's lock follows.
+        let unix_hold = SocketHold::new(&object.read());
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 1)?;
         let mut references = self.core.references.write();
@@ -3378,7 +3381,7 @@ impl BrokerProcess {
             &mut references,
             &mut process_references.handles,
             handle,
-            object,
+            (object, unix_hold),
             rights,
             None,
         );
@@ -3496,8 +3499,8 @@ impl BrokerProcess {
             .core
             .policy
             .principal_object_rights(self.caller_credential)?;
-        let first = Arc::new(RwLock::new(first));
-        let second = Arc::new(RwLock::new(second));
+        let first = (SocketHold::new(&first), Arc::new(RwLock::new(first)));
+        let second = (SocketHold::new(&second), Arc::new(RwLock::new(second)));
         let mut process_references = self.references.lock();
         self.prepare_process_references(&mut process_references, 2)?;
         let mut references = self.core.references.write();
@@ -3535,12 +3538,12 @@ impl BrokerProcess {
                 return Err(error);
             }
         };
-        for (handle, object) in [(first_handle, first), (second_handle, second)] {
+        for (handle, (unix_hold, object)) in [(first_handle, first), (second_handle, second)] {
             self.insert_object_reference(
                 &mut references,
                 &mut process_references.handles,
                 handle,
-                object,
+                (object, unix_hold),
                 rights,
                 None,
             );
@@ -3619,7 +3622,7 @@ impl BrokerProcess {
         references: &mut HashMap<ObjectHandle, ObjectReference>,
         reference_handles: &mut Vec<ObjectHandle>,
         handle: ObjectHandle,
-        object: Arc<RwLock<ObjectEntry>>,
+        (object, unix_hold): (Arc<RwLock<ObjectEntry>>, Option<SocketHold>),
         rights: ObjectRights,
         readiness: Option<ReadinessRegistration>,
     ) {
@@ -3628,6 +3631,7 @@ impl BrokerProcess {
             handle,
             ObjectReference {
                 object,
+                unix_hold,
                 owner: self.key,
                 rights,
                 process_reference_index,
@@ -3900,7 +3904,7 @@ impl BrokerProcess {
         if let Some(open) = pending {
             open.cancel();
         }
-        self.core.unix_sockets.release_reference(reference.object);
+        drop(reference);
         Ok(())
     }
 
@@ -4087,8 +4091,6 @@ impl BrokerProcess {
         // never used it) or joined another process's: either stays charged to its creator.
         let children_namespace = self.children_namespace.lock().take();
         drop(children_namespace);
-        // Messages may now be all that reach Unix sockets this process held.
-        self.core.unix_sockets.collect_all_garbage();
         invariant_fault
     }
 
@@ -4183,6 +4185,7 @@ impl PendingObjectReference<'_> {
         object: ObjectEntry,
         readiness: Option<ReadinessRegistration>,
     ) -> Result<ObjectHandle> {
+        let unix_hold = SocketHold::new(&object);
         let mut process_references = self.process.references.lock();
         let mut references = self.process.core.references.write();
         if references.contains_key(&self.handle) {
@@ -4204,7 +4207,7 @@ impl PendingObjectReference<'_> {
             &mut references,
             &mut process_references.handles,
             self.handle,
-            Arc::new(RwLock::new(object)),
+            (Arc::new(RwLock::new(object)), unix_hold),
             self.rights,
             readiness,
         );
