@@ -75,6 +75,7 @@ use process::SharedHostNames;
 pub use process::{
     AssociationCancellation, BrokerProcess, CallerCredential, ChildImage, ProcessImage, ProcessKey,
     ProcessLifecycleSink, ProcessShutdown, ReleasedExit, ResourceLimitEnforcement,
+    ResourceLimitEnforcementCallback,
 };
 use random::RandomProvider;
 use socket::{BrokerSocketPorts, SocketAddressing, SocketProvider};
