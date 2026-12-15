@@ -41,8 +41,8 @@ pub enum ProcessError {
     /// The operation is denied by policy or by process group rules.
     #[error("process operation is denied")]
     PolicyDenied,
-    /// Another pending child process already exists.
-    #[error("a child process is already pending")]
+    /// The process or the selected pending child is busy.
+    #[error("the process or its pending child is busy")]
     Busy,
     /// Process capacity is exhausted.
     #[error("process capacity is exhausted")]
@@ -83,7 +83,9 @@ impl<Platform: RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform> {
     /// attachments.
     ///
     /// Fails with [`ProcessError::InvalidChild`] if the child's namespace has
-    /// ended, and with [`ProcessError::ResourceExhausted`] at a process limit,
+    /// ended, with [`ProcessError::Busy`] if this process already holds as
+    /// many pending children as it may, and with
+    /// [`ProcessError::ResourceExhausted`] at a process limit,
     /// a namespace count or nesting limit, or if a segment cannot count the
     /// inherited attachments.
     pub fn allocate_child_process(

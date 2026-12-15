@@ -117,6 +117,8 @@ pub struct BrokerCoreLimits {
     pub max_threads: usize,
     /// Maximum live broker-allocated thread IDs owned by one process.
     pub max_threads_per_process: usize,
+    /// Maximum children one process retains pending startup, in-place exit, or cancellation.
+    pub max_pending_children_per_process: usize,
     /// Maximum size in bytes of one pending child's memory image.
     pub max_child_image_size: u64,
     /// Maximum total size in bytes of child memory images held by the broker.
@@ -166,6 +168,7 @@ impl BrokerCoreLimits {
         max_readiness_queue_entries_per_process: 4096,
         max_threads: 4096,
         max_threads_per_process: 1024,
+        max_pending_children_per_process: 1024,
         max_child_image_size: 1024 * 1024 * 1024,
         max_total_child_image_size: 4 * 1024 * 1024 * 1024,
         max_shared_files: fs::shared_storage::DEFAULT_MAX_SHARED_FILES,
@@ -200,6 +203,7 @@ impl BrokerCoreLimits {
                 .max_readiness_queue_entries_per_process,
             max_threads: Self::DEFAULT.max_threads,
             max_threads_per_process: Self::DEFAULT.max_threads_per_process,
+            max_pending_children_per_process: Self::DEFAULT.max_pending_children_per_process,
             max_child_image_size: Self::DEFAULT.max_child_image_size,
             max_total_child_image_size: Self::DEFAULT.max_total_child_image_size,
             max_shared_files: Self::DEFAULT.max_shared_files,
@@ -240,6 +244,7 @@ impl BrokerCoreLimits {
                 .max_readiness_queue_entries_per_process,
             max_threads: Self::DEFAULT.max_threads,
             max_threads_per_process: Self::DEFAULT.max_threads_per_process,
+            max_pending_children_per_process: Self::DEFAULT.max_pending_children_per_process,
             max_child_image_size: Self::DEFAULT.max_child_image_size,
             max_total_child_image_size: Self::DEFAULT.max_total_child_image_size,
             max_shared_files: Self::DEFAULT.max_shared_files,
@@ -330,6 +335,16 @@ impl BrokerCoreLimits {
         Self {
             max_threads,
             max_threads_per_process,
+            ..self
+        }
+    }
+
+    /// Returns these limits with an explicit quota of children one process retains pending
+    /// startup, in-place exit, or cancellation.
+    #[must_use]
+    pub const fn with_pending_child_limit(self, max_pending_children_per_process: usize) -> Self {
+        Self {
+            max_pending_children_per_process,
             ..self
         }
     }
