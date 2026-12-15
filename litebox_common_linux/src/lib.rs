@@ -3642,6 +3642,12 @@ pub enum SyscallRequest {
         fd: i32,
         length: usize,
     },
+    Fallocate {
+        fd: i32,
+        mode: i32,
+        offset: i64,
+        len: i64,
+    },
     /// `fsync`, or `fdatasync` when `data_only` is set.
     Fsync {
         fd: i32,
@@ -4553,6 +4559,12 @@ impl SyscallRequest {
                 }
             }
             Sysno::ftruncate => sys_req!(Ftruncate { fd, length }),
+            Sysno::fallocate => sys_req!(Fallocate {
+                fd,
+                mode,
+                offset,
+                len
+            }),
             Sysno::fsync => sys_req!(Fsync {
                 fd,
                 data_only: { false }

@@ -427,6 +427,45 @@ fn test_flock_errors() {
 }
 
 #[test]
+fn test_fallocate_errors() {
+    let task = init_platform();
+    let path = "/fallocate_file";
+    let open = |flags| i32::try_from(task.sys_open(path, flags, Mode::RWXU).unwrap()).unwrap();
+    let rdwr = open(OFlags::CREAT | OFlags::RDWR);
+    let rdonly = open(OFlags::RDONLY);
+    let path_fd = open(OFlags::PATH);
+    let dir = i32::try_from(task.sys_open("/", OFlags::RDONLY, Mode::empty()).unwrap()).unwrap();
+    let (read, write) = task.do_pipe2(OFlags::empty(), |_, _| Ok(())).unwrap();
+    let write = i32::try_from(write.0).unwrap();
+
+    assert_eq!(task.sys_fallocate(-1, 0, 0, 1), Err(Errno::EBADF));
+    assert_eq!(task.sys_fallocate(rdwr, 0, -1, 1), Err(Errno::EINVAL));
+    assert_eq!(task.sys_fallocate(rdwr, 0, 0, 0), Err(Errno::EINVAL));
+    assert_eq!(task.sys_fallocate(rdonly, 0, 0, 1), Err(Errno::EBADF));
+    assert_eq!(task.sys_fallocate(path_fd, 0, 0, 1), Err(Errno::EBADF));
+    assert_eq!(task.sys_fallocate(write, 0, 0, 1), Err(Errno::ESPIPE));
+    assert_eq!(task.sys_fallocate(rdwr, 0, i64::MAX, 1), Err(Errno::EFBIG));
+    // Go's linker and glibc's `posix_fallocate` fall back on this error.
+    assert_eq!(task.sys_fallocate(rdwr, 0, 0, 4096), Err(Errno::EOPNOTSUPP));
+    let size = task.sys_fstat(rdwr).unwrap().st_size;
+    assert_eq!(size, 0);
+    // A directory cannot be opened for writing, so it fails the access check first, as on Linux.
+    assert_eq!(task.sys_fallocate(dir, 0, 0, 1), Err(Errno::EBADF));
+
+    for fd in [
+        rdwr,
+        rdonly,
+        path_fd,
+        dir,
+        write,
+        i32::try_from(read.0).unwrap(),
+    ] {
+        task.sys_close(fd).unwrap();
+    }
+    task.sys_unlinkat(0, path, AtFlags::empty()).unwrap();
+}
+
+#[test]
 fn test_file_status_flags() {
     let task = init_platform();
     let path = "/status_flags_file";

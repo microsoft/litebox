@@ -737,6 +737,43 @@ impl<Platform: ShimPlatform> Task<Platform> {
         )
     }
 
+    /// Handle syscall `fallocate`.
+    ///
+    /// Validates the request in Linux's order, then fails with `EOPNOTSUPP`, as Linux does on a
+    /// file system without `fallocate` support. Callers such as glibc's `posix_fallocate` and Go's
+    /// linker fall back to writing or truncating the file. Allocating here would need the broker
+    /// to extend a file without shrinking it, which a size check followed by `ftruncate` would
+    /// race with concurrent writers.
+    pub(crate) fn sys_fallocate(
+        &self,
+        fd: i32,
+        _mode: i32,
+        offset: i64,
+        len: i64,
+    ) -> Result<(), Errno> {
+        let info = self.fd(fd)?;
+        if offset < 0 || len <= 0 {
+            return Err(Errno::EINVAL);
+        }
+        let FdResponse::Status(status) = self.fd_request(FdOperation::GetStatus(info.number))?
+        else {
+            return Err(Errno::EIO);
+        };
+        if status.flags.contains(FileOpenFlags::PATH) || status.access == FileAccessMode::ReadOnly {
+            return Err(Errno::EBADF);
+        }
+        match self.fd_stat(fd)?.file_type {
+            FileType::RegularFile => {}
+            FileType::Fifo => return Err(Errno::ESPIPE),
+            FileType::Directory => return Err(Errno::EISDIR),
+            _ => return Err(Errno::ENODEV),
+        }
+        if offset.checked_add(len).is_none() {
+            return Err(Errno::EFBIG);
+        }
+        Err(Errno::EOPNOTSUPP)
+    }
+
     /// Handle syscalls `fsync` and `fdatasync`.
     pub(crate) fn sys_fsync(&self, fd: i32, data_only: bool) -> Result<(), Errno> {
         self.fd_file_done(fd, FdFileOperation::Sync { data_only }, |error| {
