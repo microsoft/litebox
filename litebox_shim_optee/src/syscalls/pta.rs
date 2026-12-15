@@ -8,8 +8,7 @@ use crate::msg_handler::{ParamOutputs, ShmInfo, TaRequestInfo, client_pta_params
 use crate::{Task, UserConstPtr, UserMutPtr, idk::IdksPta, syscalls::Cleanup};
 use alloc::vec;
 use alloc::vec::Vec;
-use hmac::{Hmac, Mac};
-use litebox::platform::{DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _};
+use litebox::platform::{RawConstPointer as _, RawMutPointer as _};
 use litebox::utils::TruncateExt;
 use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{
@@ -17,8 +16,7 @@ use litebox_common_optee::{
     TeeOrigin, TeeParamType, TeeResult, TeeUuid, UteeParams,
 };
 use num_enum::TryFromPrimitive;
-use sha2::Sha256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 struct SystemPta;
 
@@ -207,11 +205,7 @@ const PTA_SYSTEM_DLSYM: u32 = 11;
 const PTA_SYSTEM_GET_TPM_EVENT_LOG: u32 = 12;
 const PTA_SYSTEM_SUPP_PLUGIN_INVOKE: u32 = 13;
 
-/// Minimum size of a derived key in bytes.
 const TA_DERIVED_KEY_MIN_SIZE: usize = 16;
-/// Maximum size of a derived key in bytes.
-const TA_DERIVED_KEY_MAX_SIZE: usize = 32;
-/// Maximum size of extra data for key derivation in bytes.
 const TA_DERIVED_EXTRA_DATA_MAX_SIZE: usize = 1024;
 
 /// `PTA_SYSTEM_*` command ID from `optee_os/lib/libutee/include/pta_system.h`
@@ -233,8 +227,6 @@ enum PtaSystemCommandId {
     GetTpmEventLog = PTA_SYSTEM_GET_TPM_EVENT_LOG,
     SuppPluginInvoke = PTA_SYSTEM_SUPP_PLUGIN_INVOKE,
 }
-
-type HmacSha256 = Hmac<Sha256>;
 
 impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     /// Try to mark a non-concurrent PTA as busy, returning a guard that clears
@@ -354,15 +346,13 @@ impl SystemPta {
         }
     }
 
-    /// Derives a unique key for a TA using HUK.
-    ///
-    /// This follows the OP-TEE `system_derive_ta_unique_key` implementation from
-    /// `core/pta/system.c`.
     fn derive_ta_unique_key<Platform: crate::OpteeShimPlatform>(
         task: &Task<Platform>,
         params: &UteeParams,
     ) -> Result<(), TeeResult> {
         use TeeParamType::{MemrefInput, MemrefOutput, None};
+        use litebox::key::KeyError;
+        use litebox_broker_protocol::key::{Kdf, KeyOperation, KeyType, PERSISTENT_ROOT_KEY_NAME};
 
         if !params.has_types([MemrefInput, MemrefOutput, None, None]) {
             return Err(TeeResult::BadParameters);
@@ -381,81 +371,46 @@ impl SystemPta {
         let subkey_size: usize = subkey_size_u64.trunc();
 
         if extra_data_size > TA_DERIVED_EXTRA_DATA_MAX_SIZE
-            || !(TA_DERIVED_KEY_MIN_SIZE..=TA_DERIVED_KEY_MAX_SIZE).contains(&subkey_size)
+            || !(TA_DERIVED_KEY_MIN_SIZE..=HUK_SUBKEY_MAX_LEN).contains(&subkey_size)
             || (extra_data_size > 0 && extra_data_addr == 0)
             || subkey_addr == 0
         {
             return Err(TeeResult::BadParameters);
         }
 
-        let extra_data = if extra_data_size == 0 {
-            Vec::new().into_boxed_slice()
-        } else {
-            let extra_data_ptr = UserConstPtr::<Platform, u8>::from_usize(extra_data_addr.trunc());
-            extra_data_ptr
+        // The broker inserts the TA UUID between usage and extra data, as in OP-TEE OS.
+        let usage = (HukSubkeyUsage::UniqueTa as u32).to_le_bytes();
+        let mut context = Zeroizing::new(Vec::with_capacity(usage.len() + extra_data_size));
+        context.extend_from_slice(&usage);
+        if extra_data_size != 0 {
+            let extra = UserConstPtr::<Platform, u8>::from_usize(extra_data_addr.trunc())
                 .to_owned_slice(extra_data_size)
-                .ok_or(TeeResult::BadParameters)?
-        };
-
-        // Unlike OP-TEE OS, `UserMutPtr` (and `UserConstPtr`) in LiteBox ensure this
-        // pointer can never be used to access normal-world memory. That is, we don't
-        // need extra security check for detecting key leakage here.
-        let subkey_ptr = UserMutPtr::<Platform, u8>::from_usize(subkey_addr.trunc());
-
-        // subkey = KDF(huk, usage || ta_uuid || extra_data)
-        let ta_uuid_bytes = task.ta_app_id.to_le_bytes();
-        let mut subkey_buf = Zeroizing::new(vec![0u8; subkey_size]);
-        Self::huk_subkey_derive(
-            task,
-            HukSubkeyUsage::UniqueTa,
-            &[&ta_uuid_bytes, &extra_data],
-            &mut subkey_buf,
-        )
-        .and_then(|()| {
-            subkey_ptr
-                .copy_from_slice(0, &subkey_buf)
-                .ok_or(TeeResult::AccessDenied)
-        })
-    }
-
-    /// Derive a subkey using HUK and constant data.
-    ///
-    /// This follows the OP-TEE `huk_subkey_derive` interface from `core/kernel/huk_subkey.c`.
-    fn huk_subkey_derive<Platform: crate::OpteeShimPlatform>(
-        task: &Task<Platform>,
-        usage: HukSubkeyUsage,
-        const_data: &[&[u8]],
-        subkey: &mut [u8],
-    ) -> Result<(), TeeResult> {
-        let subkey_len = subkey.len();
-        if subkey_len > HUK_SUBKEY_MAX_LEN {
-            return Err(TeeResult::BadParameters);
+                .ok_or(TeeResult::BadParameters)?;
+            context.extend_from_slice(&extra);
         }
 
-        let kdf_context_len =
-            core::mem::size_of::<u32>() + const_data.iter().map(|chunk| chunk.len()).sum::<usize>();
-        let mut kdf_context = Zeroizing::new(Vec::with_capacity(kdf_context_len));
-        kdf_context.extend_from_slice(&(usage as u32).to_le_bytes());
-        for chunk in const_data {
-            kdf_context.extend_from_slice(chunk);
-        }
-        let kdf_params = KDFParams {
-            context: kdf_context.as_slice(),
-            output: subkey,
+        let key_error = |error| match error {
+            KeyError::NoBroker | KeyError::Broker(_) => TeeResult::CommunicationError,
+            KeyError::InvalidArgument => TeeResult::BadParameters,
+            _ => TeeResult::NotSupported,
         };
-
-        task.global
-            .platform
-            .derive_key(Some(huk_subkey_derive_inner), kdf_params)
-            .map_err(|err| match err {
-                DerivedKeyError::ShimKDFRequired
-                | DerivedKeyError::UnsupportedRebootPersistentKey
-                | DerivedKeyError::UnsupportedPerBootKey
-                | DerivedKeyError::KeyUnavailable => TeeResult::NotSupported,
-                DerivedKeyError::ShimKDFError(err) => err,
-            })?;
-
-        Ok(())
+        let litebox = &task.global.litebox;
+        let scope = task.key_scope();
+        let root = litebox
+            .search_key(scope, KeyType::Root, PERSISTENT_ROOT_KEY_NAME)
+            .map_err(key_error)?;
+        let operation = KeyOperation::Derive {
+            kdf: Kdf::HmacSha256,
+            key_length: u8::try_from(subkey_size).map_err(|_| TeeResult::BadParameters)?,
+        };
+        let mut subkey = Zeroizing::new(vec![0; subkey_size]);
+        litebox
+            .compute_with_key(scope, root, operation, &context, &mut subkey)
+            .map_err(key_error)?;
+        // UserMutPtr restricts the destination to TA memory, excluding the normal world.
+        UserMutPtr::<Platform, u8>::from_usize(subkey_addr.trunc())
+            .copy_from_slice(0, &subkey)
+            .ok_or(TeeResult::AccessDenied)
     }
 
     fn map_zi<Platform: crate::OpteeShimPlatform>(
@@ -538,24 +493,6 @@ impl SystemPta {
         task.sys_munmap(UserMutPtr::<Platform, u8>::from_usize(addr), size)
             .map_err(|_| TeeResult::BadParameters)
     }
-}
-
-/// A KDF callback that derives a subkey from `huk` and `params.context` to be passed to
-/// the underlying platform implementation of `derive_key`.
-fn huk_subkey_derive_inner(huk: &[u8], params: KDFParams<'_>) -> Result<(), TeeResult> {
-    let subkey_len = params.output.len();
-    if subkey_len > HUK_SUBKEY_MAX_LEN {
-        return Err(TeeResult::BadParameters);
-    }
-
-    let mut hmac_bytes = HmacSha256::new_from_slice(huk)
-        .map_err(|_| TeeResult::BadParameters)?
-        .chain_update(params.context)
-        .finalize()
-        .into_bytes();
-    params.output.copy_from_slice(&hmac_bytes[..subkey_len]);
-    hmac_bytes.zeroize();
-    Ok(())
 }
 
 /// Device enumeration PTA, following OP-TEE OS `core/pta/device.c`.
@@ -685,6 +622,34 @@ impl DevicePta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ta_unique_keys_are_optee_huk_subkeys() {
+        let task = crate::syscalls::tests::key_task();
+        let extra = b"extra data";
+        let mut key = [0u8; 32];
+        let mut params = UteeParams::new();
+        params.set_type(0, TeeParamType::MemrefInput).unwrap();
+        params.set_type(1, TeeParamType::MemrefOutput).unwrap();
+        params
+            .set_values(0, extra.as_ptr() as u64, extra.len() as u64)
+            .unwrap();
+        params
+            .set_values(1, key.as_mut_ptr() as u64, key.len() as u64)
+            .unwrap();
+        SystemPta::derive_ta_unique_key(&task, &params).unwrap();
+
+        // HMAC-SHA256([0x11; 32], 3_le32 || "3210547689abcdef" || "extra data").
+        // TEE_UUID stores its first three fields in little endian.
+        assert_eq!(
+            key,
+            [
+                0x97, 0xb1, 0xf9, 0xb5, 0xab, 0x76, 0x7b, 0x3f, 0xd7, 0x7b, 0x9f, 0x8d, 0x9d, 0x4e,
+                0x61, 0x89, 0x46, 0x3a, 0x18, 0x47, 0xf8, 0x6c, 0xbf, 0xfa, 0x0a, 0xbe, 0x3a, 0xeb,
+                0xb3, 0x1b, 0x69, 0x56,
+            ]
+        );
+    }
 
     fn uuid(seed: u8) -> TeeUuid {
         TeeUuid::from_bytes([seed; 16])

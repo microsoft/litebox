@@ -5,6 +5,9 @@
 
 extern crate alloc;
 
+mod attestation;
+mod broker;
+
 use alloc::{boxed::Box, vec, vec::Vec};
 use core::panic::PanicInfo;
 use litebox::utils::{ReinterpretSignedExt, TruncateExt};
@@ -259,9 +262,15 @@ pub fn init(is_bsp: bool) -> &'static Platform {
     timer::init(is_bsp);
 
     if is_bsp {
-        let shim = litebox_shim_optee::OpteeShimBuilder::new(platform, session_manager())
-            .with_ta_signing_cert(TA_SIGNING_CERT_DER)
-            .build();
+        let litebox =
+            broker::litebox(platform).unwrap_or_else(|error| panic!("in-kernel broker: {error:?}"));
+        let shim = litebox_shim_optee::OpteeShimBuilder::new_with_litebox(
+            platform,
+            session_manager(),
+            litebox,
+        )
+        .with_ta_signing_cert(TA_SIGNING_CERT_DER)
+        .build();
         register_embedded_tas(&shim);
     }
     platform
@@ -295,9 +304,10 @@ fn vtlcall_dispatch(platform: &'static Platform, params: &[u64; NUM_VTLCALL_PARA
             optee_smc_handler_entry(platform, smc_args_pfn)
         }
         VsmFunction::GenerateIdentitySigningKey => {
-            let public_key_pa = params[1];
-            let key_alg = params[2];
-            litebox_shim_optee::idk::generate_identity_signing_key(platform, public_key_pa, key_alg)
+            match attestation::generate_identity_signing_key(platform, params[1], params[2]) {
+                Ok(()) => 0,
+                Err(error) => error.as_neg().into(),
+            }
         }
         _ => vsm_dispatch(platform, func_id, &params[1..]),
     }
@@ -1233,9 +1243,14 @@ fn open_session_new_instance(
     ta_req_info: &mut TaRequestInfo<PAGE_SIZE>,
     ta_binary: &mut Option<Vec<u8>>,
 ) -> Result<(), OpteeSmcReturnCode> {
-    let shim = litebox_shim_optee::OpteeShimBuilder::new(platform, session_manager())
-        .with_ta_signing_cert(TA_SIGNING_CERT_DER)
-        .build();
+    let litebox = broker::litebox(platform).map_err(|_| OpteeSmcReturnCode::ENomem)?;
+    let shim = litebox_shim_optee::OpteeShimBuilder::new_with_litebox(
+        platform,
+        session_manager(),
+        litebox,
+    )
+    .with_ta_signing_cert(TA_SIGNING_CERT_DER)
+    .build();
 
     if ta_binary.is_none() && !shim.contains_embedded_ta_bin(&ta_uuid) {
         debug_serial_println!(

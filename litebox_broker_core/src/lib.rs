@@ -458,6 +458,7 @@ pub struct BrokerCore {
     pub(crate) next_process_key: AtomicU64,
     pub(crate) key_ids: Arc<Mutex<id::IdAllocator>>,
     pub(crate) key_bytes: Arc<AtomicU64>,
+    pub(crate) system_keys: spin::Once<key::SystemKeys>,
     /// Keyed shared segment IDs, byte usage and storage.
     pub(crate) segments: segment::SegmentService,
     /// The next [`PidNamespaceId`](pid_namespace::PidNamespaceId) to allocate.
@@ -529,6 +530,7 @@ impl BrokerCore {
             next_process_key: AtomicU64::new(1),
             key_ids: Arc::new(Mutex::new(id::IdAllocator::new(id::MAX_ALLOCATED_ID)?)),
             key_bytes: Arc::default(),
+            system_keys: spin::Once::new(),
             segments,
             next_pid_namespace_id: AtomicU64::new(1),
             next_fd_slot_id: AtomicU64::new(1),

@@ -541,19 +541,32 @@ fn handle_key_request<Memory: SharedMemory>(
         MAX_KEY_NAME_SIZE, MAX_KEY_READ_SIZE, MAX_KEY_TRANSFER_SIZE,
     };
 
+    let read_input = |buffer, length: u32| -> RequestResult<_> {
+        validate_shared_buffer(buffer, MAX_KEY_TRANSFER_SIZE)?;
+        if length > buffer.length() {
+            return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
+        }
+        // A failed read may already have copied part of the input.
+        let mut data = zeroize::Zeroizing::new(allocate_zeroed(length as usize)?);
+        shared_buffers
+            .read_sequence(buffer, 0, &mut data)
+            .map_err(shared_buffer_access_failure)?;
+        Ok(data)
+    };
+    let write_output = |buffer, output: &[u8], length: usize| {
+        let written = output
+            .get(..length)
+            .ok_or(RequestFailure::Abort(ErrorCode::Internal))?;
+        write_shared_buffer(shared_buffers, buffer, written, MAX_KEY_TRANSFER_SIZE)?;
+        u32::try_from(length).map_err(|_| RequestFailure::Abort(ErrorCode::Internal))
+    };
     let response = match request {
         KeyRequest::Search(request) => {
             let name = read_shared_buffer(shared_buffers, request.buffer, MAX_KEY_NAME_SIZE)?;
             key::search(process, request.scope, request.key_type, &name)?.map(KeyResponse::Found)
         }
         KeyRequest::Add(request) => {
-            let buffer = request.buffer;
-            validate_shared_buffer(buffer, MAX_KEY_TRANSFER_SIZE)?;
-            // A failed read may already have copied part of the payload.
-            let mut data = zeroize::Zeroizing::new(allocate_zeroed(buffer.length() as usize)?);
-            shared_buffers
-                .read_sequence(buffer, 0, &mut data)
-                .map_err(shared_buffer_access_failure)?;
+            let data = read_input(request.buffer, request.buffer.length())?;
             let (name, payload) = data
                 .split_at_checked(usize::from(request.name_length))
                 .ok_or(RequestFailure::Abort(ErrorCode::MalformedRequest))?;
@@ -572,18 +585,11 @@ fn handle_key_request<Memory: SharedMemory>(
                 Ok(length) => length,
                 Err(error) => return Ok(KeyResponse::Failed(error)),
             };
-            let written = output
-                .get(..length)
-                .ok_or(RequestFailure::Abort(ErrorCode::Internal))?;
-            write_shared_buffer(
-                shared_buffers,
+            Ok(KeyResponse::Read(write_output(
                 request.buffer,
-                written,
-                MAX_KEY_TRANSFER_SIZE,
-            )?;
-            Ok(KeyResponse::Read(
-                u32::try_from(length).expect("key read fits the shared buffer"),
-            ))
+                &output,
+                length,
+            )?))
         }
         KeyRequest::Unlink(request) => {
             key::unlink(process, request.scope, request.key)?.map(|()| KeyResponse::Unlinked)
@@ -591,6 +597,30 @@ fn handle_key_request<Memory: SharedMemory>(
         KeyRequest::Clear(scope) => key::clear(process, scope)?.map(|()| KeyResponse::Cleared),
         KeyRequest::KeyringId { scope, create } => {
             key::keyring_id(process, scope, create)?.map(KeyResponse::KeyringId)
+        }
+        KeyRequest::Compute(request) => {
+            let input = read_input(request.buffer, request.input_length)?;
+            let output_length = request
+                .operation
+                .max_output_length()
+                .unwrap_or(request.buffer.length() as usize);
+            let mut output = zeroize::Zeroizing::new(allocate_zeroed(output_length)?);
+            let length = match key::compute(
+                process,
+                request.scope,
+                request.key,
+                request.operation,
+                &input,
+                &mut output,
+            )? {
+                Ok(length) => length,
+                Err(error) => return Ok(KeyResponse::Failed(error)),
+            };
+            Ok(KeyResponse::Computed(write_output(
+                request.buffer,
+                &output,
+                length,
+            )?))
         }
         KeyRequest::JoinSessionKeyring(request) => {
             let name = request

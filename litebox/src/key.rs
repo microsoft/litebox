@@ -11,8 +11,8 @@ use crate::broker::{KeyControl, KeyControlResult};
 use crate::sync::RawSyncPrimitivesProvider;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::key::{
-    KeyError as BrokerKeyError, KeyFormat, KeyId, KeyInfo, KeyScope, KeyType, MAX_KEY_READ_SIZE,
-    is_valid_key_input, is_valid_key_name,
+    KeyError as BrokerKeyError, KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType,
+    MAX_KEY_READ_SIZE, MAX_KEY_TRANSFER_SIZE, is_valid_key_input, is_valid_key_name,
 };
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -136,5 +136,27 @@ impl<Platform: RawSyncPrimitivesProvider> LiteBox<Platform> {
             return Err(KeyError::InvalidArgument);
         }
         self.key_request(|broker| broker.join_session_keyring(name))
+    }
+
+    pub fn compute_with_key(
+        &self,
+        scope: KeyScope,
+        key: KeyId,
+        operation: KeyOperation,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, KeyError> {
+        if output.is_empty()
+            || output.len() > MAX_KEY_TRANSFER_SIZE as usize
+            || input.len() > MAX_KEY_TRANSFER_SIZE as usize
+            || !operation.accepts_input(input.len())
+        {
+            return Err(KeyError::InvalidArgument);
+        }
+        let needed = operation.min_output_length();
+        if output.len() < needed {
+            return Err(KeyError::ShortBuffer(needed));
+        }
+        self.key_request(|broker| broker.compute_with_key(scope, key, operation, input, output))
     }
 }

@@ -27,6 +27,12 @@
         "param_type": "memref_output",
         "buffer_size": 300
       }
+    ],
+    "expect_outputs": [
+      {
+        "index": 1,
+        "data_prefix_base64": "BAACAAcAAAABAAAA"
+      }
     ]
   },
   {
@@ -60,10 +66,15 @@
         "param_type": "memref_output",
         "buffer_size": 300
       }
+    ],
+    "expect_outputs": [
+      {
+        "index": 1,
+        "data_prefix_base64": "BAACAAcAAAABAAAA"
+      }
     ]
   },
   {
     "func_id": "close_session"
   }
 ]
-

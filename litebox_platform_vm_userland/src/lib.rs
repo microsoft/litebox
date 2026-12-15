@@ -850,52 +850,6 @@ impl litebox::platform::GuestVectorStateProvider for VmUserland {
     }
 }
 
-/// Requires a shim KDF, which runs on a kernel-derived key bound to the
-/// process's identity; the platform root key never leaves the kernel. The
-/// shim KDF binds `params.context`, so the kernel key needs none (and the
-/// kernel's context limit does not apply).
-impl litebox::platform::DerivedKeyProvider for VmUserland {
-    fn derive_key<E>(
-        &self,
-        shim_kdf: Option<fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>>,
-        params: litebox::platform::KDFParams,
-    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
-        let Some(shim_kdf) = shim_kdf else {
-            return Err(litebox::platform::DerivedKeyError::ShimKDFRequired);
-        };
-        let reply = kcall::derive_key(&[]).map_err(|status| match status {
-            // The kernel has no root key.
-            Status::Unsupported => {
-                litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey
-            }
-            status => panic!("DeriveKey: unexpected {status:?}"),
-        })?;
-        let mut key = reply.key;
-        let result = shim_kdf(&key, params);
-        zeroize::Zeroize::zeroize(&mut key);
-        Ok(result?)
-    }
-
-    fn compute_with_derived_key<E, const KEY_LEN: usize>(
-        &self,
-        root: litebox::platform::RootKey,
-        _shim_kdf: fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>,
-        _key_context: &[u8],
-        _op: fn(&[u8], litebox::platform::ComputeParams) -> Result<(), E>,
-        _params: litebox::platform::ComputeParams,
-    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
-        // No per-boot root key, and reboot-persistent keys are only exposed via `derive_key`.
-        Err(match root {
-            litebox::platform::RootKey::Persistent => {
-                litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey
-            }
-            litebox::platform::RootKey::PerBoot => {
-                litebox::platform::DerivedKeyError::UnsupportedPerBootKey
-            }
-        })
-    }
-}
-
 /// Unsupported: physical memory is not accessible from ring 3.
 // Safety: every operation fails, so no foreign memory is ever mapped.
 unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for VmUserland {

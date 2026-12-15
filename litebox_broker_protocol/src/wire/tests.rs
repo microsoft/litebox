@@ -23,8 +23,9 @@ use crate::fs::{
     UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::key::{
-    AddKeyRequest, JoinSessionKeyringRequest, KeyError, KeyFormat, KeyId, KeyInfo, KeyScope,
-    KeyType, ReadKeyRequest, SearchKeyRequest, UnlinkKeyRequest,
+    AddKeyRequest, ComputeKeyRequest, EndorsementFraming, JoinSessionKeyringRequest, KeyError,
+    KeyFormat, KeyId, KeyInfo, KeyOperation, KeyScope, KeyType, ProgramId, ReadKeyRequest,
+    SearchKeyRequest, UnlinkKeyRequest,
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, KeyRequest, KeyResponse,
@@ -142,6 +143,13 @@ fn request_codec_round_trips_all_variants() {
             buffer,
         })),
         BrokerOperation::Key(KeyRequest::Info { scope, key }),
+        BrokerOperation::Key(KeyRequest::Compute(ComputeKeyRequest {
+            scope: KeyScope::Program(ProgramId::Ta { uuid: [7; 16] }),
+            key,
+            operation: KeyOperation::Endorse(EndorsementFraming::Prefix),
+            input_length: 44,
+            buffer: sequence(10, 300),
+        })),
         BrokerOperation::Key(KeyRequest::Read(ReadKeyRequest {
             key,
             format: KeyFormat::Raw,
@@ -1143,9 +1151,11 @@ fn response_codec_round_trips_all_variants() {
         BrokerResult::Key(KeyResponse::Found(key)),
         BrokerResult::Key(KeyResponse::Added(key)),
         BrokerResult::Key(KeyResponse::Info(KeyInfo {
-            key_type: KeyType::Data,
-            size: 32
+            key_type: KeyType::Asymmetric,
+            size: 0,
+            endorsement_overhead: 200,
         })),
+        BrokerResult::Key(KeyResponse::Computed(32)),
         BrokerResult::Key(KeyResponse::Read(32)),
         BrokerResult::Key(KeyResponse::Unlinked),
         BrokerResult::Key(KeyResponse::Cleared),

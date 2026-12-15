@@ -77,7 +77,7 @@ const GUEST_UID: u32 = 1000;
 const GUEST_GID: u32 = 1000;
 
 /// Besides [`CallId::Exit`] and [`CallId::ExitThread`], which are always
-/// allowed. No key derivation: the process has no identity.
+/// allowed.
 const SERVING_CALLS: CallSet = CallSet::EMPTY
     .with(CallId::ReplyAndWait)
     .with(CallId::Map)

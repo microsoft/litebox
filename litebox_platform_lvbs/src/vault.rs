@@ -13,7 +13,7 @@
 //!
 //! - Boot reserves the PRK and stack pages outside the normal kernel mapping
 //!   and allocator. Only the vault page tables map them.
-//! - Shim callbacks (KDFs and computations) run on the vault stack, which is
+//! - Key derivation and signing run on the vault stack, which is
 //!   wiped on exit, derived keys included. Caller-saved GPRs and VTL1 extended
 //!   state (x87/SSE) are overwritten too.
 //! - Entry: IBPB, STIBP, SSBD, RSB stuffing; vault dispatch uses retpolines.
@@ -23,7 +23,7 @@
 //!   Each slot's page table maps the shared PRK page and only its own stack.
 //!
 //! Retpolines protect explicit vault dispatches, not indirect branches inside
-//! the shim callbacks. Those rely on available IBPB and eIBRS/AutoIBRS controls.
+//! cryptographic routines. Those rely on available IBPB and eIBRS/AutoIBRS controls.
 //!
 //! SMT: the sibling hyperthread may run userspace or VTL0 of this VM. STIBP
 //! blocks branch injection from it (eIBRS/AutoIBRS does not separate VTL0 and
@@ -31,8 +31,8 @@
 //! older CPUs. Concurrent vault entries on siblings can expose data only to
 //! each other.
 //!
-//! Other cores share the last-level cache, which the vault does not flush; shim
-//! callbacks should avoid secret-dependent branches and memory accesses.
+//! Other cores share the last-level cache, which the vault does not flush; vault
+//! code should avoid secret-dependent branches and memory accesses.
 //!
 //! The vault shares only the VTL1 kernel region (`>= KERNEL_OFFSET`: image,
 //! heap, stacks); see [`is_accessible`].
@@ -55,11 +55,11 @@ use alloc::boxed::Box;
 use core::panic::Location;
 use core::sync::atomic::{AtomicU32, Ordering};
 use litebox::mm::page::PageRange;
-use litebox::platform::{ComputeParams, KDFParams};
 use litebox::utils::TruncateExt;
 use litebox_common_linux::vmem::VmFlags;
 use litebox_common_lvbs::PAGE_SIZE;
 use litebox_common_lvbs::PRK_LEN;
+use litebox_platform::key::DerivedKeyError;
 use x86_64::{
     VirtAddr,
     structures::paging::{PageTableFlags, PhysFrame, Size4KiB},
@@ -102,7 +102,9 @@ pub(crate) enum InstallError<E> {
     Fill(E),
 }
 
-pub(crate) struct NotInstalled;
+pub(crate) fn is_installed() -> bool {
+    VAULT.get().is_some()
+}
 
 /// Returns whether `buf` is mapped inside the vault, i.e., lies in the VTL1
 /// kernel region (`>= KERNEL_OFFSET`) rather than user, vmap, or the
@@ -276,155 +278,61 @@ fn build_page_table(
 ///
 /// User/vmap memory is unmapped in the vault. `ctx` must be kernel-resident.
 /// `f` must not take locks or re-enter the vault, to avoid deadlock.
-pub(crate) fn with_prk<C>(ctx: &mut C, f: fn(&[u8; PRK_LEN], &mut C)) -> Result<(), NotInstalled> {
+fn with_prk<C>(ctx: &mut C, f: fn(&[u8; PRK_LEN], &mut C)) -> Result<(), DerivedKeyError> {
     struct Call<'a, C> {
         ctx: &'a mut C,
         f: fn(&[u8; PRK_LEN], &mut C),
     }
 
     unsafe extern "C" fn thunk<C>(call: *mut u8, prk: *const u8) {
-        union Dispatch<C> {
-            entry: *const (),
-            call: unsafe fn(&[u8; PRK_LEN], &mut C),
-        }
         // Safety: `call` points to the live `Call<C>` passed by `with_prk`.
         #[allow(clippy::cast_ptr_alignment, reason = "`call` points to a `Call<C>`")]
         let call = unsafe { &mut *call.cast::<Call<'_, C>>() };
         // Safety: `prk` is `VAULT_PRK_VA`, mapped read-only in the vault.
         let prk = unsafe { &*prk.cast::<[u8; PRK_LEN]>() };
         // Safety: inside a vault window; signature matches `call.f`.
-        unsafe {
-            set_dispatch(call.f as *const () as usize);
-            (Dispatch {
-                entry: dispatch_retpoline as *const (),
-            }
-            .call)(prk, call.ctx);
-        }
+        unsafe { invoke(call.f, prk, call.ctx) };
     }
 
-    let vault = VAULT.get().ok_or(NotInstalled)?;
+    let vault = VAULT.get().ok_or(DerivedKeyError::Unavailable)?;
     let mut call = Call { ctx, f };
     // Safety: the thunk matches `Call<C>`, which outlives the window.
     unsafe { vault.run(thunk::<C>, (&raw mut call).cast()) };
     Ok(())
 }
 
-/// Input to a pipeline stage, copied to the kernel heap if the vault cannot
-/// reach it.
-pub(crate) enum Input<'a> {
-    Borrowed(&'a [u8]),
-    Copied(Zeroizing<alloc::vec::Vec<u8>>),
-}
-
-impl<'a> Input<'a> {
-    pub(crate) fn new(buf: &'a [u8]) -> Self {
-        if is_accessible(buf) {
-            Self::Borrowed(buf)
-        } else {
-            Self::Copied(Zeroizing::new(buf.to_vec()))
-        }
-    }
-
-    fn get(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(buf) => buf,
-            Self::Copied(buf) => buf,
-        }
-    }
-}
-
-/// A stage of a vault pipeline: maps `key` to `output`.
-pub(crate) trait Stage<E> {
-    /// # Safety
-    ///
-    /// Must run inside a vault window.
-    unsafe fn run(&self, key: &[u8], output: &mut [u8]) -> Result<(), E>;
-}
-
-/// Shim KDF stage: `f(key, KDFParams { context, output })`.
-pub(crate) struct Kdf<'a, E> {
-    pub f: fn(&[u8], KDFParams) -> Result<(), E>,
-    pub context: Input<'a>,
-}
-
-impl<E> Stage<E> for Kdf<'_, E> {
-    unsafe fn run(&self, key: &[u8], output: &mut [u8]) -> Result<(), E> {
-        let params = KDFParams {
-            context: self.context.get(),
-            output,
-        };
-        // Safety: the caller is inside the vault window, and `DerivedKeyProvider`
-        // requires `f` to obey the vault restrictions.
-        unsafe { invoke(self.f, key, params) }
-    }
-}
-
-/// Shim computation stage: `f(key, ComputeParams { input, output })`.
-pub(crate) struct Compute<'a, E> {
-    pub f: fn(&[u8], ComputeParams) -> Result<(), E>,
-    pub input: Input<'a>,
-}
-
-impl<E> Stage<E> for Compute<'_, E> {
-    unsafe fn run(&self, key: &[u8], output: &mut [u8]) -> Result<(), E> {
-        let params = ComputeParams {
-            input: self.input.get(),
-            output,
-        };
-        // Safety: the caller is inside the vault window, and `DerivedKeyProvider`
-        // requires `f` to obey the vault restrictions.
-        unsafe { invoke(self.f, key, params) }
-    }
-}
-
-/// `A` then `B`: `A`'s `N`-byte output, kept on the (wiped) vault stack, is
-/// `B`'s key.
-pub(crate) struct Then<A, B, const N: usize>(pub A, pub B);
-
-impl<E, A: Stage<E>, B: Stage<E>, const N: usize> Stage<E> for Then<A, B, N> {
-    unsafe fn run(&self, key: &[u8], output: &mut [u8]) -> Result<(), E> {
-        let mut mid = Zeroizing::new([0u8; N]);
-        // Safety: the caller is inside the vault window.
-        unsafe {
-            self.0.run(key, &mut *mid)?;
-            self.1.run(&*mid, output)
-        }
-    }
-}
-
-/// Run `stage` inside the vault with the PRK as its key, writing `output`
-/// (copied out on success if the vault cannot reach it).
-pub(crate) fn run<E, S: Stage<E>>(
-    stage: &S,
-    output: &mut [u8],
-) -> Result<Result<(), E>, NotInstalled> {
-    struct Ctx<'a, S, E> {
-        stage: &'a S,
+/// Run a platform key operation with the PRK, copying buffers the vault cannot reach.
+/// Captures must be kernel-resident. No allocation, locks, panics or re-entry in `op`.
+pub(crate) fn run<F>(input: &[u8], output: &mut [u8], op: F) -> Result<(), DerivedKeyError>
+where
+    F: Fn(&[u8], &[u8], &mut [u8]) -> Result<(), DerivedKeyError>,
+{
+    struct Ctx<'a, F> {
+        op: F,
+        input: &'a [u8],
         output: &'a mut [u8],
-        result: Option<Result<(), E>>,
+        result: Result<(), DerivedKeyError>,
     }
-
+    let input_copy = (!is_accessible(input)).then(|| Zeroizing::new(input.to_vec()));
     let mut output_copy =
         (!is_accessible(output)).then(|| Zeroizing::new(alloc::vec![0u8; output.len()]));
-    let result = {
-        let mut ctx = Ctx {
-            stage,
-            output: match output_copy.as_mut() {
-                Some(copy) => copy.as_mut_slice(),
-                None => &mut *output,
-            },
-            result: None,
-        };
-        with_prk(&mut ctx, |prk, ctx| {
-            // Safety: inside a vault window.
-            ctx.result = Some(unsafe { ctx.stage.run(prk, ctx.output) });
-        })?;
-        ctx.result.expect("vault did not run the stage")
+    let mut ctx = Ctx {
+        op,
+        input: input_copy.as_ref().map_or(input, |copy| copy.as_slice()),
+        output: match output_copy.as_mut() {
+            Some(copy) => copy.as_mut_slice(),
+            None => output,
+        },
+        result: Err(DerivedKeyError::Unavailable),
     };
-    if let (Ok(()), Some(copy)) = (&result, &output_copy) {
-        output.copy_from_slice(copy);
+    with_prk(&mut ctx, |prk, ctx| {
+        ctx.result = (ctx.op)(prk, ctx.input, ctx.output);
+    })?;
+    ctx.result?;
+    if let Some(copy) = output_copy {
+        output.copy_from_slice(&copy);
     }
-    Ok(result)
+    Ok(())
 }
 
 impl Vault {
@@ -594,15 +502,15 @@ fn evict_l1d(buffer: Option<&[u8]>) {
     }
 }
 
-/// Invoke a shim callback (KDF or computation) through a retpoline.
+/// Invoke a vault operation through a retpoline.
 ///
 /// # Safety
 ///
 /// Must run inside a vault window; `f` must obey its restrictions.
-unsafe fn invoke<E, P>(f: fn(&[u8], P) -> Result<(), E>, key: &[u8], params: P) -> Result<(), E> {
-    union Dispatch<E, P> {
+unsafe fn invoke<R, P>(f: fn(&[u8; PRK_LEN], P) -> R, key: &[u8; PRK_LEN], params: P) -> R {
+    union Dispatch<R, P> {
         entry: *const (),
-        call: unsafe fn(&[u8], P) -> Result<(), E>,
+        call: unsafe fn(&[u8; PRK_LEN], P) -> R,
     }
     // Safety: caller holds a vault slot and has loaded its page table.
     unsafe {
@@ -751,7 +659,10 @@ unsafe fn trampoline(vault_p4: u64, thunk: unsafe extern "C" fn(*mut u8, *const 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use litebox::platform::KDFParams;
+    struct KDFParams<'a> {
+        context: &'a [u8],
+        output: &'a mut [u8],
+    }
 
     #[test]
     fn retpoline_preserves_kdf_arguments_and_error_returns() {
@@ -767,7 +678,7 @@ mod tests {
             assert_eq!(params.context, b"context");
             params.output.copy_from_slice(prk);
         }
-        fn small(prk: &[u8], params: KDFParams) -> Result<(), u32> {
+        fn small(prk: &[u8; PRK_LEN], params: KDFParams) -> Result<(), u32> {
             check(prk, params);
             Err(0x1234_5678)
         }
@@ -775,7 +686,7 @@ mod tests {
             clippy::result_large_err,
             reason = "exercise hidden return-pointer ABI"
         )]
-        fn large(prk: &[u8], params: KDFParams) -> Result<(), [u8; 128]> {
+        fn large(prk: &[u8; PRK_LEN], params: KDFParams) -> Result<(), [u8; 128]> {
             check(prk, params);
             Err([0x5a; 128])
         }

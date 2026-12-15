@@ -7,11 +7,11 @@
 
 use core::sync::atomic::AtomicU32;
 use litebox_common_vm_abi::{
-    CallSet, CloneKind, CloneRequest, DeriveKeyReply, DeriveKeyRequest, ExitRequest,
-    ExitThreadRequest, FutexRequest, InterruptThreadRequest, KernelCall, LogLevel, LogRequest,
-    MAIN_THREAD, MapRequest, Message, NewThread, Placement, Populate, Prot, ProtSet,
-    ProtectRequest, ReadyRequest, ReleaseRequest, Resource, ResourceUsage, ResourceUsageRequest,
-    RestrictRequest, SetTimerRequest, Sharing, Status, UnmapRequest, UsageTarget, UserRange,
+    CallSet, CloneKind, CloneRequest, ExitRequest, ExitThreadRequest, FutexRequest,
+    InterruptThreadRequest, KernelCall, LogLevel, LogRequest, MAIN_THREAD, MapRequest, Message,
+    NewThread, Placement, Populate, Prot, ProtSet, ProtectRequest, ReadyRequest, ReleaseRequest,
+    Resource, ResourceUsage, ResourceUsageRequest, RestrictRequest, SetTimerRequest, Sharing,
+    Status, UnmapRequest, UsageTarget, UserRange,
 };
 use zerocopy::{FromZeros as _, IntoBytes as _};
 
@@ -284,13 +284,4 @@ pub fn set_timer(deadline: Option<crate::Instant>) -> Result<(), Status> {
 /// See [`call`].
 pub fn resource_usage(resource: Resource, target: UsageTarget) -> Result<ResourceUsage, Status> {
     call(&ResourceUsageRequest { resource, target })
-}
-
-/// # Errors
-///
-/// See [`call`].
-pub fn derive_key(context: &[u8]) -> Result<DeriveKeyReply, Status> {
-    call(&DeriveKeyRequest {
-        context: user_bytes(context),
-    })
 }

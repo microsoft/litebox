@@ -429,7 +429,13 @@ fn build_broker(
     if let Some(vsock) = &vsock {
         builder = builder.with_vsock_provider(vsock.provider());
     }
-    Ok((builder.build()?, vsock))
+    let roots = litebox_broker_userland::key::roots()?;
+    let core = builder.build()?;
+    core.install_key_provider(
+        Arc::new(roots),
+        Some(litebox_broker_userland::key::ENDORSEMENT),
+    )?;
+    Ok((core, vsock))
 }
 
 /// Parses `--network` as a [`SocketAddressing`]: `isolated` or `host`.

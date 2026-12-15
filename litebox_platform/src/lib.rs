@@ -11,6 +11,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod buffer;
+pub mod key;
 pub mod peer_memory;
 pub mod sync;
 pub mod time;
