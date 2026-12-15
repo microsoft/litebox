@@ -82,11 +82,13 @@ struct Args {
     /// unless given).
     #[arg(long, value_name = "FUNCTION", action = ArgAction::Append)]
     callers: Vec<String>,
-    /// After a run that proofs accept, proves it as one proof and verifies
-    /// the proof with a verifier key built from the image.
+    /// If the image halts normally with a well-formed output frame and a zero
+    /// panic word, proves the run as one proof and verifies the proof with a
+    /// verifier key built from the image.
     #[arg(long)]
     prove: bool,
-    /// Writes the proof, in Magnetar's canonical encoding, to FILE.
+    /// Writes the proof, once it verifies, to FILE in Magnetar's canonical
+    /// encoding. Requires --prove.
     #[arg(long, value_name = "FILE", requires = "prove")]
     proof: Option<PathBuf>,
 }
@@ -797,10 +799,10 @@ fn main() -> Result<ExitCode> {
     }
 
     let byte = |address| state.machine().memory_byte(address);
-    // Only a guest that halted halts at its pc: a run that --max-chunks cuts
-    // short can stop anywhere, even at the panic halt's instruction.
     // The output payload of a run that proofs accept.
     let mut accepted = None;
+    // Only a guest that halted halts at its pc: a run that --max-chunks cuts
+    // short can stop anywhere, even at the panic halt's instruction.
     if halted && let Some(word) = guest.panic_word(state.cpu(), byte) {
         writeln!(out, "halt: panic, word {word:#x}")?;
     } else if halted && guest.is_normal_halt(state.cpu()) {
@@ -841,6 +843,9 @@ fn main() -> Result<ExitCode> {
             .collect();
         writeln!(out, "{symbol}: {}", words.join(" "))?;
     }
+    // Whether the report's last line has no newline yet: the console's bytes
+    // need not end with one.
+    let mut line_open = false;
     if let Some((symbol, buffer, length)) = console {
         let length = u64::from_le_bytes(core::array::from_fn(|k| byte(length + k as u64)));
         let shown = length.min(1 << 20);
@@ -853,33 +858,38 @@ fn main() -> Result<ExitCode> {
         }
         // The bytes as the guest wrote them, whether or not they are UTF-8.
         out.write_all(&bytes)?;
+        line_open = bytes.last().is_some_and(|&last| last != b'\n');
     }
     out.flush()?;
     let Some(output) = accepted else {
         return Ok(ExitCode::FAILURE);
     };
-    if args.prove
-        && !prove(
-            &elf,
-            &args.input.0,
-            &output,
-            active_rows,
-            args.proof.as_deref(),
-            &mut out,
-        )?
-    {
-        return Ok(ExitCode::from(5));
+    if !args.prove {
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(ExitCode::SUCCESS)
+    if line_open {
+        writeln!(out)?;
+    }
+    // Free what the run and its report used before proving.
+    drop((state, inputs, guest, profiler, image));
+    let path = args.proof.as_deref();
+    Ok(
+        if prove(&elf, &args.input.0, &output, active_rows, path, &mut out)? {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(5)
+        },
+    )
 }
 
 /// Proves the run of the image `elf` on the public input `input` as one
-/// proof, at the fewest rows that hold its `active_rows` (a power of two, as
-/// a proof's trace length must be), writes the proof to `path` if given, and
-/// verifies it with a verifier key built from `elf`, for the output that the
-/// executor's run produced. Returns whether Magnetar proved the run and
-/// accepted the proof, after noting why not; failing to write the proof or
-/// the report is an error.
+/// proof, at the fewest rows that hold its `active_rows`, a power of two, as
+/// a proof's trace length must be, and at least Magnetar's minimum. Verifies
+/// the proof with a verifier key built from `elf`, for the output that the
+/// executor's run produced, and writes it to `path`, if given, once it
+/// verifies. Returns whether Magnetar proved the run and accepted the proof,
+/// noting why if building a key or proving failed; failing to write the
+/// proof or the report is an error.
 fn prove(
     elf: &[u8],
     input: &[u8],
@@ -892,26 +902,24 @@ fn prove(
         .next_power_of_two()
         .max(MIN_CPU_TRACE_LENGTH);
     let trace_len = NonZeroUsize::new(rows).context("a trace has rows")?;
-    let started = Instant::now();
-    // The prover key, much larger than the proof, is dropped before verifying.
+    // The prover key, much larger than the proof, is dropped before the
+    // verifier key is built. The times leave out building the keys, which
+    // depend only on the image and can be reused across runs.
     let proved = ProverKey::new(elf)
         .map_err(|error| format!("building the prover key failed: {error:?}"))
         .and_then(|key| {
+            let started = Instant::now();
             MagnetarProof::prove(&key, input, Advice::default(), trace_len)
+                .map(|(proof, _)| (proof, started.elapsed()))
                 .map_err(|error| format!("proving {rows} rows failed: {error:?}"))
         });
-    let proof = match proved {
-        Ok((proof, _)) => proof,
+    let (proof, proving) = match proved {
+        Ok(proved) => proved,
         Err(message) => {
             note!("{message}");
             return Ok(false);
         }
     };
-    let proved = started.elapsed();
-    let bytes = spartan_verifier::encoding::encode(&proof);
-    if let Some(path) = path {
-        std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-    }
     let key = match VerifierKey::new(elf) {
         Ok(key) => key,
         Err(error) => {
@@ -928,14 +936,18 @@ fn prove(
             output,
         )
         .is_ok();
+    let verifying = started.elapsed();
+    let bytes = spartan_verifier::encoding::encode(&proof);
     writeln!(
         out,
-        "proof: {} bytes, {rows} rows, proved in {proved:.2?}; {} in {:.2?}",
+        "proof: {} bytes, {rows} rows, proved in {proving:.2?}; {} in {verifying:.2?}",
         bytes.len(),
         if verified { "verified" } else { "rejected" },
-        started.elapsed(),
     )?;
     out.flush()?;
+    if verified && let Some(path) = path {
+        std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
     Ok(verified)
 }
 

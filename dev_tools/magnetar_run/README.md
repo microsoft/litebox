@@ -101,27 +101,30 @@ The main options, each given at most once except `--callers`:
   returns are jumps through them to the instruction after a call that has
   not returned yet; other jumps through them, such as the runtime's entry
   into the program, are only jumps.
-- `--prove` proves the run, if it would exit 0 without the option, and
-  verifies the proof against the output payload of the run, with a verifier
-  key built from the image. It reports the proof's size, its rows and how
-  long proving and verifying took.
-- `--proof FILE` (with `--prove`) writes the proof to `FILE` in Magnetar's
-  canonical encoding.
+- `--prove` proves the run, if the image halts normally with a well-formed
+  output frame and a zero panic word, and verifies the proof against the
+  output payload of the run, with a verifier key built from the image. It
+  reports the proof's size, its rows and how long proving and verifying
+  took, not counting building the image's prover and verifier keys.
+- `--proof FILE` (with `--prove`) writes the proof, once it verifies, to
+  `FILE` in Magnetar's canonical encoding.
 
-`--prove` proves the whole run as one proof, whose trace is the fewest rows,
-a power of two, that hold the active rows, regardless of the chunk options
-above, which only set how the executor runs the image. The prover's memory
-and time grow with those rows, so a run too long for one proof needs
-Magnetar's driver, which proves it in chunks; this tool does not use it.
-Proofs are not zero-knowledge: they do not hide the run.
+`--prove` proves the whole run as one proof, whose trace is the fewest rows
+that hold the active rows, a power of two and at least Magnetar's minimum
+trace length, regardless of the chunk options above, which only set how the
+executor runs the image. The prover's memory and time grow with those rows, so
+a run too long for one proof needs chunked proving, which Magnetar's driver
+provides; this tool makes one proof. Proofs are not zero-knowledge: they do
+not hide the run.
 
 The exit status is 0 if the image halted normally with a well-formed output
-frame and a zero panic word, as proofs require; 1 if it panicked, did not
-halt, halted elsewhere than at its normal or panic halt, halted normally with a
-malformed output frame or a nonzero panic word, or the tool failed, such as
-at writing its report to standard output; 2 if the arguments are invalid; 3 if
-Magnetar's executor or key generation rejected the image; 4 if the executor
-failed; and 5 if Magnetar failed to prove the run for `--prove` or rejected
-the proof. Messages on standard error are best effort and do not change the
-status. The status is the tool's, not the program's: the runner's output frame
-carries the program's exit status.
+frame and a zero panic word, as proofs require, and, with `--prove`, Magnetar
+proved the run and accepted the proof; 1 if the image panicked, did not halt,
+halted elsewhere than at its normal or panic halt, halted normally with a
+malformed output frame or a nonzero panic word, or the tool failed, such as at
+writing its report to standard output; 2 if the arguments are invalid; 3 if
+Magnetar's executor or key generation rejected the image before the run; 4 if
+the executor failed; and 5 if, for `--prove`, Magnetar failed to build a key
+or prove the run, or rejected the proof. Messages on standard error are best
+effort and do not change the status. The status is the tool's, not the
+program's: the runner's output frame carries the program's exit status.

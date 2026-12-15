@@ -22,8 +22,10 @@
 #
 # With --run, it then runs the image on Magnetar's executor with
 # dev_tools/magnetar_run, printing the console, and passes any further
-# arguments to it. That tool needs access to the private microsoft/magnetar
-# repository (see dev_tools/magnetar_run/README.md).
+# arguments to it. The tool runs in the current directory, so relative paths
+# in them, such as --proof's, are relative to that directory. It needs access
+# to the private microsoft/magnetar repository (see
+# dev_tools/magnetar_run/README.md).
 #
 # Needs clang with the RISC-V target, GNU tar, mv and realpath, and rustup,
 # which installs the runner's pinned nightly toolchain; the links use the host
@@ -50,8 +52,9 @@ repo=${script%/*/*}
 runner=$repo/litebox_runner_magnetar
 target_dir=${CARGO_TARGET_DIR:-$repo/target}
 # The script changes directories, so resolve a relative target directory
-# against the one it was run from.
-[[ $target_dir == /* ]] || target_dir=$PWD/$target_dir
+# against the one it was run from, where it runs magnetar_run.
+caller=$PWD
+[[ $target_dir == /* ]] || target_dir=$caller/$target_dir
 export CARGO_TARGET_DIR=$target_dir
 # The script picks each build's target: the host for its tools and the
 # runner's configured Magnetar target, which CARGO_BUILD_TARGET would override.
@@ -96,8 +99,15 @@ mv -fT -- "$stage/rootfs.tar" "$out/rootfs.tar"
 echo "image: $image"
 
 if $run; then
-    # The arguments name the symbols of the console buffer and its length.
+    # Cargo takes its configuration and toolchain from the directory it runs
+    # in, so the tool is built in the repository and run from the caller's
+    # directory. The explicit target fixes where the binary goes, whatever
+    # target the configuration sets.
     cd "$repo"
-    cargo run --quiet --release --manifest-path dev_tools/magnetar_run/Cargo.toml -- \
+    cargo build --quiet --release --target "$host" \
+        --manifest-path dev_tools/magnetar_run/Cargo.toml
+    cd "$caller"
+    # The arguments name the symbols of the console buffer and its length.
+    "$CARGO_TARGET_DIR/$host/release/magnetar_run" \
         "$image" --console LITEBOX_CONSOLE_BYTES LITEBOX_CONSOLE_LEN "$@"
 fi
