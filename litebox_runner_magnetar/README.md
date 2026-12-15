@@ -24,8 +24,10 @@ code.
 to `magnetar/image` in the Cargo target directory (`target` unless
 `CARGO_TARGET_DIR` is set). It needs `clang` with the RISC-V target, GNU
 `tar`, `mv` and `realpath`, and `rustup`. With `--run`, it also runs the image
-on Magnetar's executor with `dev_tools/magnetar_run`, printing the console;
-that tool needs access to the private Magnetar repository.
+on Magnetar's executor with `dev_tools/magnetar_run`, printing the console,
+and passes any further arguments to that tool, such as `--prove` to prove
+the run and verify the proof; that tool needs access to the private Magnetar
+repository.
 
 To pack your own program: this crate is a static library that holds no program,
 which `dev_tools/magnetar_pack` links with one into an image. Build the library

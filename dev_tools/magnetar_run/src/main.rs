@@ -9,14 +9,15 @@
 //! unit that proving cost scales with) and the rows that ran the guest, how it
 //! halted and, on a normal halt, the payload of its public output frame, or
 //! why the frame is malformed. It can also dump memory from the final state,
-//! such as the runner's console buffer, and profile the rows by function.
+//! such as the runner's console buffer, profile the rows by function, and
+//! prove the run as one proof and verify it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -28,7 +29,9 @@ use magnetar_prover::statement::cpu::{CPU_CYCLES_PER_INSTANCE, CpuState};
 use magnetar_prover::statement::cpu_proof::MIN_CPU_TRACE_LENGTH;
 use magnetar_prover::statement::elf::guest::{Advice, GuestExecutable, GuestInputs};
 use magnetar_prover::statement::memory::MEMORY_NULL_WORDS;
+use magnetar_prover::{Prove, ProverKey};
 use magnetar_verifier::keygen::memory::MEMORY_WORD_BYTES;
+use magnetar_verifier::{MagnetarProof, VerifierKey};
 use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, SectionFlags, SegmentFlags, SymbolKind,
     SymbolSection,
@@ -79,6 +82,13 @@ struct Args {
     /// unless given).
     #[arg(long, value_name = "FUNCTION", action = ArgAction::Append)]
     callers: Vec<String>,
+    /// After a run that proofs accept, proves it as one proof and verifies
+    /// the proof with a verifier key built from the image.
+    #[arg(long)]
+    prove: bool,
+    /// Writes the proof, in Magnetar's canonical encoding, to FILE.
+    #[arg(long, value_name = "FILE", requires = "prove")]
+    proof: Option<PathBuf>,
 }
 
 impl Args {
@@ -789,7 +799,8 @@ fn main() -> Result<ExitCode> {
     let byte = |address| state.machine().memory_byte(address);
     // Only a guest that halted halts at its pc: a run that --max-chunks cuts
     // short can stop anywhere, even at the panic halt's instruction.
-    let mut success = false;
+    // The output payload of a run that proofs accept.
+    let mut accepted = None;
     if halted && let Some(word) = guest.panic_word(state.cpu(), byte) {
         writeln!(out, "halt: panic, word {word:#x}")?;
     } else if halted && guest.is_normal_halt(state.cpu()) {
@@ -798,16 +809,16 @@ fn main() -> Result<ExitCode> {
         // for it there.
         let panic_halt = CpuState::new(guest.panic_halt_pc(), 0, 0, false, false);
         let panic_word = guest.panic_word(panic_halt, byte).unwrap_or_default();
-        let (output, well_formed) = match guest.decode_output(byte) {
-            Ok(output) => {
-                let hex: String = output.iter().map(|b| format!("{b:02x}")).collect();
-                (format!("output {hex}"), true)
+        let (output, payload) = match guest.decode_output(byte) {
+            Ok(payload) => {
+                let hex: String = payload.iter().map(|b| format!("{b:02x}")).collect();
+                (format!("output {hex}"), Some(payload))
             }
-            Err(error) => (format!("malformed output frame: {error:?}"), false),
+            Err(error) => (format!("malformed output frame: {error:?}"), None),
         };
         if panic_word == 0 {
             writeln!(out, "halt: normal, {output}")?;
-            success = well_formed;
+            accepted = payload;
         } else {
             writeln!(
                 out,
@@ -844,11 +855,88 @@ fn main() -> Result<ExitCode> {
         out.write_all(&bytes)?;
     }
     out.flush()?;
-    Ok(if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    let Some(output) = accepted else {
+        return Ok(ExitCode::FAILURE);
+    };
+    if args.prove
+        && !prove(
+            &elf,
+            &args.input.0,
+            &output,
+            active_rows,
+            args.proof.as_deref(),
+            &mut out,
+        )?
+    {
+        return Ok(ExitCode::from(5));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Proves the run of the image `elf` on the public input `input` as one
+/// proof, at the fewest rows that hold its `active_rows` (a power of two, as
+/// a proof's trace length must be), writes the proof to `path` if given, and
+/// verifies it with a verifier key built from `elf`, for the output that the
+/// executor's run produced. Returns whether Magnetar proved the run and
+/// accepted the proof, after noting why not; failing to write the proof or
+/// the report is an error.
+fn prove(
+    elf: &[u8],
+    input: &[u8],
+    output: &[u8],
+    active_rows: u64,
+    path: Option<&Path>,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let rows = usize::try_from(active_rows)?
+        .next_power_of_two()
+        .max(MIN_CPU_TRACE_LENGTH);
+    let trace_len = NonZeroUsize::new(rows).context("a trace has rows")?;
+    let started = Instant::now();
+    // The prover key, much larger than the proof, is dropped before verifying.
+    let proved = ProverKey::new(elf)
+        .map_err(|error| format!("building the prover key failed: {error:?}"))
+        .and_then(|key| {
+            MagnetarProof::prove(&key, input, Advice::default(), trace_len)
+                .map_err(|error| format!("proving {rows} rows failed: {error:?}"))
+        });
+    let proof = match proved {
+        Ok((proof, _)) => proof,
+        Err(message) => {
+            note!("{message}");
+            return Ok(false);
+        }
+    };
+    let proved = started.elapsed();
+    let bytes = spartan_verifier::encoding::encode(&proof);
+    if let Some(path) = path {
+        std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+    }
+    let key = match VerifierKey::new(elf) {
+        Ok(key) => key,
+        Err(error) => {
+            note!("building the verifier key failed: {error:?}");
+            return Ok(false);
+        }
+    };
+    let started = Instant::now();
+    let verified = proof
+        .verify(
+            &mut spartan_verifier::hash::Sha256::default(),
+            &key,
+            input,
+            output,
+        )
+        .is_ok();
+    writeln!(
+        out,
+        "proof: {} bytes, {rows} rows, proved in {proved:.2?}; {} in {:.2?}",
+        bytes.len(),
+        if verified { "verified" } else { "rejected" },
+        started.elapsed(),
+    )?;
+    out.flush()?;
+    Ok(verified)
 }
 
 #[cfg(test)]

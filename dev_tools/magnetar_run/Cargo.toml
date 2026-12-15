@@ -16,7 +16,10 @@ anyhow = "1.0.99"
 clap = { version = "4.5.33", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # Magnetar v0.1.0-alpha.
 magnetar-prover = { git = "https://github.com/microsoft/magnetar", rev = "a3df18d70e1d586500489776b92542880de73116" }
-# For key generation's checks of the image, which the prover's do not cover.
-magnetar-verifier = { git = "https://github.com/microsoft/magnetar", rev = "a3df18d70e1d586500489776b92542880de73116" }
+# For key generation's checks of the image, which the prover's do not cover,
+# and for verifying proofs; `serde` for their encoding.
+magnetar-verifier = { git = "https://github.com/microsoft/magnetar", rev = "a3df18d70e1d586500489776b92542880de73116", features = ["serde"] }
 object = { version = "0.37", default-features = false, features = ["read", "elf", "std"] }
 rustc-demangle = { version = "0.1", default-features = false }
+# For the hasher that verification takes and the canonical encoding of proofs.
+spartan-verifier = { git = "https://github.com/microsoft/magnetar", rev = "a3df18d70e1d586500489776b92542880de73116", features = ["serde"] }

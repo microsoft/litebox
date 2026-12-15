@@ -132,6 +132,7 @@ dependencies = [
  "magnetar-verifier",
  "object",
  "rustc-demangle",
+ "spartan-verifier",
 ]
 
 [[package]]
