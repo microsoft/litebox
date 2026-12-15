@@ -295,7 +295,8 @@ wire_enum! {
         /// The broker returns `UnsupportedOperation` if the request asks for a new
         /// PID namespace while the caller's children already go to another one,
         /// `PolicyDenied` if process creation is disabled or the request asks for
-        /// a sibling of a process without a parent, `ResourceExhausted` at a
+        /// a sibling of a process without a parent, `WouldBlock` if the caller
+        /// already holds as many pending children as it may, `ResourceExhausted` at a
         /// process limit or a namespace count or nesting limit, and `PeerClosed`
         /// if the child's namespace has ended.
         AllocateChild(AllocateChildRequest),

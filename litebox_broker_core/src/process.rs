@@ -605,8 +605,7 @@ struct BrokerProcessState {
     /// Final termination status reported by the running process.
     reported_exit_status: Option<ProcessExitStatus>,
     /// Children retained until this process requests their startup, as many as
-    /// [`BrokerCoreLimits::max_pending_children_per_process`] allows, each created by one of its
-    /// threads.
+    /// [`BrokerCoreLimits::max_pending_children_per_process`] allows.
     pending_children: Vec<PendingChild>,
     retirement: ProcessRetirement,
     shutdown_request: ProcessShutdownRequest,
@@ -1205,9 +1204,9 @@ impl BrokerProcess {
     /// parent's child from the start, so its exit is reported to the parent
     /// even if it exits before starting its own runner.
     ///
-    /// A process may hold several pending children at once, one for each of its threads
-    /// creating a child, up to [`BrokerCoreLimits::max_pending_children_per_process`]; past
-    /// that, this returns `ResourceExhausted`.
+    /// A process may hold several pending children at once, up to
+    /// [`BrokerCoreLimits::max_pending_children_per_process`]; past that, this returns
+    /// `WouldBlock`.
     ///
     /// The child gets its IDs in this process's namespace for its children
     /// (see [`Self::create_namespaces`]), or, if
@@ -1235,7 +1234,7 @@ impl BrokerProcess {
                 return Err(BrokerError::PeerClosed);
             }
             if !self.may_add_pending_child(&state) {
-                return Err(BrokerError::ResourceExhausted);
+                return Err(BrokerError::WouldBlock);
             }
         }
 
@@ -1249,7 +1248,9 @@ impl BrokerProcess {
             if !self.accepts_operations(&state) {
                 Err(BrokerError::PeerClosed)
             } else if !self.may_add_pending_child(&state) {
-                Err(BrokerError::ResourceExhausted)
+                Err(BrokerError::WouldBlock)
+            } else if state.pending_children.try_reserve(1).is_err() {
+                Err(BrokerError::OutOfMemory)
             } else {
                 let child_state = child.state.lock();
                 if !child.awaits_startup(&child_state) || !child.created_by(self) {
@@ -1368,26 +1369,34 @@ impl BrokerProcess {
                 return Err(BrokerError::Internal);
             }
         };
-        let pending = state.pending_children.swap_remove(index);
-        pending.process.revoke_pending_fd_access();
-        drop(state);
-        pending.process.reset_fd_readiness();
+        let pending = Self::remove_pending_child(state, index);
         Ok((pending.process, connection))
     }
 
     /// Takes the pending child selected by `child_process_id`.
     fn take_pending_child(&self, child_process_id: ProcessId) -> Result<PendingChild> {
-        let mut state = self.state.lock();
+        let state = self.state.lock();
         let index = self.pending_child_index(&state, child_process_id)?;
-        let child = &state.pending_children[index].process;
-        if child.pending_fd_calls.load(Ordering::Acquire) != 0 {
+        if state.pending_children[index]
+            .process
+            .pending_fd_calls
+            .load(Ordering::Acquire)
+            != 0
+        {
             return Err(BrokerError::WouldBlock);
         }
-        child.revoke_pending_fd_access();
+        Ok(Self::remove_pending_child(state, index))
+    }
+
+    fn remove_pending_child(
+        mut state: spin::MutexGuard<'_, BrokerProcessState>,
+        index: usize,
+    ) -> PendingChild {
         let pending = state.pending_children.swap_remove(index);
+        pending.process.revoke_pending_fd_access();
         drop(state);
         pending.process.reset_fd_readiness();
-        Ok(pending)
+        pending
     }
 
     /// Runs one descriptor-table operation on this process or its pending child.
@@ -1923,28 +1932,11 @@ impl BrokerProcess {
         // A registration left behind by a later failure only publishes
         // readiness the process does not need.
         self.register_readiness(readiness_sink)?;
-        // Hold the state lock so the child stays pending, since a child
-        // removed from its slot may release its references before receiving
-        // these.
-        let state = self.state.lock();
-        if !self.accepts_operations(&state) {
-            return Err(BrokerError::PeerClosed);
-        }
-        let child = &state
-            .pending_children
-            .iter()
-            .find(|pending| {
-                pending
-                    .process
-                    .process_id_in_namespace(self.pid_namespace())
-                    == Some(child_process_id)
-            })
-            .ok_or(BrokerError::UnknownObject)?
-            .process;
-        if !child.awaits_startup(&child.state.lock()) {
-            return Err(BrokerError::PeerClosed);
-        }
-        self.duplicate_object_references_to(handles, child)
+        // The child stays pending while its references are duplicated, since a child
+        // removed from the pending list may release its references before receiving these.
+        self.with_pending_child(child_process_id, |child| {
+            self.duplicate_object_references_to(handles, child)
+        })?
     }
 
     /// Returns the process group this process is in, and so its session.
@@ -4998,11 +4990,11 @@ mod tests {
         assert_ne!(first.process_id, second.process_id);
         assert_eq!(
             parent.allocate_child_process(AllocateChildRequest::default()),
-            Err(BrokerError::ResourceExhausted)
+            Err(BrokerError::WouldBlock)
         );
         assert_eq!(parent.references.lock().handles, []);
         assert!(matches!(
-            parent.take_child_process(ProcessId(second.process_id.0 + 1)),
+            parent.take_child_process(parent.id()),
             Err(BrokerError::UnknownObject)
         ));
 
@@ -5446,26 +5438,14 @@ mod tests {
                 copy_mount_view: true,
             })
             .unwrap();
-        let child = broker
-            .pid_namespace
-            .processes
-            .read()
-            .get(&process_id)
-            .and_then(alloc::sync::Weak::upgrade)
-            .unwrap();
+        let child = broker.pid_namespace.registered_process(process_id).unwrap();
 
         let fs = Arc::downgrade(&child.file_service().unwrap());
         let second_id = parent
             .allocate_child_process(AllocateChildRequest::default())
             .unwrap()
             .process_id;
-        let second = broker
-            .pid_namespace
-            .processes
-            .read()
-            .get(&second_id)
-            .and_then(alloc::sync::Weak::upgrade)
-            .unwrap();
+        let second = broker.pid_namespace.registered_process(second_id).unwrap();
         parent.handle_owner_death();
 
         assert!(fs.upgrade().is_none());
@@ -5479,6 +5459,16 @@ mod tests {
                 parent.take_child_process(process_id),
                 Err(BrokerError::PeerClosed)
             ));
+        }
+        drop((child, second));
+        for process_id in [process_id, second_id] {
+            assert!(
+                !broker
+                    .pid_namespace
+                    .id_allocator
+                    .lock()
+                    .is_allocated(process_id.0)
+            );
         }
     }
 

@@ -117,7 +117,7 @@ pub struct BrokerCoreLimits {
     pub max_threads: usize,
     /// Maximum live broker-allocated thread IDs owned by one process.
     pub max_threads_per_process: usize,
-    /// Maximum children one process has allocated and not yet started, exited, or cancelled.
+    /// Maximum children one process retains pending startup, in-place exit, or cancellation.
     ///
     /// Each thread of a process may create a child at once, as threads that `vfork` and `execve`
     /// concurrently do, so the default matches the per-process thread quota.
@@ -342,8 +342,8 @@ impl BrokerCoreLimits {
         }
     }
 
-    /// Returns these limits with an explicit quota of children one process has allocated and
-    /// not yet started, exited, or cancelled.
+    /// Returns these limits with an explicit quota of children one process retains pending
+    /// startup, in-place exit, or cancellation.
     #[must_use]
     pub const fn with_pending_child_limit(self, max_pending_children_per_process: usize) -> Self {
         Self {
