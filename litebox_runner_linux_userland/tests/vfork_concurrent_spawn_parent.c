@@ -1,11 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Threads of one process create children at the same time, as Go's `os/exec` does from parallel
-// goroutines. One thread holds a `CLONE_VM | CLONE_VFORK` child before it execs while another
-// thread's `posix_spawn` succeeds rather than failing with `EAGAIN`; then several threads spawn
-// children concurrently.
-
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>

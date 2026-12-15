@@ -1204,10 +1204,6 @@ impl BrokerProcess {
     /// parent's child from the start, so its exit is reported to the parent
     /// even if it exits before starting its own runner.
     ///
-    /// A process may hold several pending children at once, up to
-    /// [`crate::BrokerCoreLimits::max_pending_children_per_process`]; past that, this returns
-    /// `WouldBlock`.
-    ///
     /// The child gets its IDs in this process's namespace for its children
     /// (see [`Self::create_namespaces`]), or, if
     /// `request.new_pid_namespace` gives options, in a new namespace with those

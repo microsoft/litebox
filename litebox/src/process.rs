@@ -41,9 +41,7 @@ pub enum ProcessError {
     /// The operation is denied by policy or by process group rules.
     #[error("process operation is denied")]
     PolicyDenied,
-    /// The process or the selected pending child is busy, such as a child whose descriptor
-    /// table is still being copied, or the process already holds as many pending children as
-    /// it may.
+    /// The process or the selected pending child is busy.
     #[error("the process or its pending child is busy")]
     Busy,
     /// Process capacity is exhausted.

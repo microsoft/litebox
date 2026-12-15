@@ -118,9 +118,6 @@ pub struct BrokerCoreLimits {
     /// Maximum live broker-allocated thread IDs owned by one process.
     pub max_threads_per_process: usize,
     /// Maximum children one process retains pending startup, in-place exit, or cancellation.
-    ///
-    /// Each thread of a process may create a child at once, as threads that `vfork` and `execve`
-    /// concurrently do, so the default matches the per-process thread quota.
     pub max_pending_children_per_process: usize,
     /// Maximum size in bytes of one pending child's memory image.
     pub max_child_image_size: u64,
