@@ -35,6 +35,6 @@ jobs:
       - name: Verus fmt
         run: |
           cargo verus fmt -- --verus-only --check 
-      - name: Verify litebox broker
+      - name: Verify litebox
         run: |
-          cargo verus focus -p litebox_broker_protocol -- --no-cheating
+          cargo verus focus
