@@ -51,7 +51,19 @@ pub type ProcessShutdown = Arc<dyn Fn() + Send + Sync>;
 /// It is called for every resource, and holds the runner to those the host can
 /// enforce. Calls can race and so arrive out of order, so it keeps the lowest
 /// hard limit it was given, which is the latest, since hard limits only fall.
-pub type ResourceLimitEnforcement = Arc<dyn Fn(ResourceKind, ResourceLimit) + Send + Sync>;
+pub trait ResourceLimitEnforcementCallback: Send + Sync {
+    /// Holds the runner to `limit` for `resource`.
+    fn enforce(&self, resource: ResourceKind, limit: ResourceLimit);
+}
+
+impl<F: Fn(ResourceKind, ResourceLimit) + Send + Sync> ResourceLimitEnforcementCallback for F {
+    fn enforce(&self, resource: ResourceKind, limit: ResourceLimit) {
+        self(resource, limit);
+    }
+}
+
+/// Shared host action that enforces a process's resource limits.
+pub type ResourceLimitEnforcement = Arc<dyn ResourceLimitEnforcementCallback>;
 
 /// Platform storage for a pending child's memory image.
 ///
@@ -1717,7 +1729,7 @@ impl BrokerProcess {
             ))
         })??;
         if let Some(enforcement) = enforcement {
-            enforcement(resource, limit);
+            enforcement.enforce(resource, limit);
         }
         Ok(previous)
     }
@@ -2478,7 +2490,7 @@ impl BrokerProcess {
             limits.limits
         };
         for resource in ResourceKind::ALL {
-            enforcement(resource, limits.get(resource));
+            enforcement.enforce(resource, limits.get(resource));
         }
     }
 
@@ -2805,7 +2817,7 @@ impl BrokerProcess {
         let mut registries = chain
             .iter()
             .rev()
-            .map(|namespace| namespace.threads.write())
+            .map(|namespace| namespace.thread().write())
             .collect::<Vec<_>>();
         for registry in &mut registries {
             registry
@@ -2813,7 +2825,7 @@ impl BrokerProcess {
                 .map_err(|_| BrokerError::OutOfMemory)?;
         }
         self.job
-            .threads
+            .threads()
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < max_tasks).then(|| count + 1)
             })
@@ -2826,7 +2838,7 @@ impl BrokerProcess {
             })
             .is_err()
         {
-            self.job.threads.fetch_sub(1, Ordering::Relaxed);
+            self.job.threads().fetch_sub(1, Ordering::Relaxed);
             return Err(BrokerError::ResourceExhausted);
         }
         let ids = match PerNamespaceIds::create(self.pid_namespace()) {
@@ -2837,9 +2849,10 @@ impl BrokerProcess {
             }
         };
         let thread_id = ThreadId(ids.own_id());
-        let owner_ids = self.ids.iter().map(|(_, id)| id).rev();
-        for ((registry, (_, id)), owner_id) in
-            registries.iter_mut().zip(ids.iter().rev()).zip(owner_ids)
+        for ((registry, (_, id)), (_, owner_id)) in registries
+            .iter_mut()
+            .zip(ids.iter().rev())
+            .zip(self.ids.iter().rev())
         {
             let registered = BrokerThreadInfo {
                 owner: self.key,
@@ -2881,7 +2894,7 @@ impl BrokerProcess {
     /// Stops counting `count` of this process's threads against its job's
     /// and the broker's thread limits.
     fn uncount_threads(&self, count: usize) {
-        self.job.threads.fetch_sub(count, Ordering::Relaxed);
+        self.job.threads().fetch_sub(count, Ordering::Relaxed);
         self.core
             .active_thread_count
             .fetch_sub(count, Ordering::Relaxed);

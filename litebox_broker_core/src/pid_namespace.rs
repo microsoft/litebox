@@ -169,6 +169,11 @@ impl PidNamespace {
         self.level
     }
 
+    /// Returns this namespace's thread registry.
+    pub(crate) fn thread(&self) -> &RwLock<HashMap<ThreadId, BrokerThreadInfo>> {
+        &self.threads
+    }
+
     /// Returns the top-level namespace this one is in, or itself.
     pub(crate) fn top_level(self: &Arc<Self>) -> &Arc<Self> {
         let mut namespace = self;
