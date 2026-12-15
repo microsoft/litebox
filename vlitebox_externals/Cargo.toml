@@ -1,0 +1,17 @@
+[package]
+name = "vlitebox_externals"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
+hashbrown = { version = "0.15.2", default-features = false, features = ["allocator-api2", "default-hasher"] }
+spin = { version = "0.9.8", default-features = false, features = ["once", "rwlock", "spin_mutex"] }
+vstd.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true
