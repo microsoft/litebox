@@ -5,50 +5,21 @@
 //!
 //! Translates Linux socket calls to broker operations on guest descriptors.
 
-use core::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    time::Duration,
-};
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use litebox::{
-    event::wait::{WaitContext, WaitError},
-    guest_fd::FdIoError,
-};
-use litebox_broker_protocol::{
-    fd::{FdCreate, FdInfo, FdKind, FdOperation, FdResponse, InetOperation},
-    fs::FileOpenFlags,
-    socket::{self, SocketError, SocketType},
-};
+use litebox_broker_protocol::socket::{self, SocketType};
 use litebox_common_linux::{
-    AddressFamily, IPProtocol, IpOption, ReceiveFlags, SendFlags, SockFlags, SockType,
-    SocketControlMessageName, SocketOption, SocketOptionName, TcpOption, errno::Errno,
+    AddressFamily, IPProtocol, SockFlags, SockType, SocketControlMessageName, errno::Errno,
 };
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::net::{control_messages, open_flags};
-use crate::{ShimPlatform, Task, UserPtr, UserPtrMut, wait::wait_errno};
-
-pub(super) fn is_stream(fd: FdInfo) -> bool {
-    fd.kind == FdKind::Inet(SocketType::Stream)
-}
+use crate::{ShimPlatform, UserPtr, UserPtrMut};
 
 pub(super) fn ipv4(address: SocketAddr) -> Result<SocketAddrV4, Errno> {
     match address {
         SocketAddr::V4(address) => Ok(address),
         SocketAddr::V6(_) => Err(Errno::EAFNOSUPPORT),
-    }
-}
-
-fn io_errno((error, timeout): (FdIoError, Option<Duration>)) -> Errno {
-    match error {
-        FdIoError::Socket(error) => error.into(),
-        FdIoError::Broker(error) => super::fd_cache::fd_errno(error, Errno::ENOBUFS),
-        FdIoError::Wait(WaitError::Interrupted) => wait_errno(timeout, Errno::ERESTARTSYS),
-        FdIoError::Wait(WaitError::TimedOut) => Errno::EAGAIN,
-        FdIoError::Fault => Errno::EFAULT,
-        FdIoError::TimedSocketInterrupted => Errno::EINTR,
-        FdIoError::File(_) | FdIoError::Unix(_) => Errno::EIO,
     }
 }
 
@@ -169,364 +140,6 @@ pub(super) fn create_request(
     })
 }
 
-impl<Platform: ShimPlatform> Task<Platform> {
-    fn inet_request(&self, fd: FdInfo, operation: InetOperation) -> Result<FdResponse, Errno> {
-        match self.fd_request(FdOperation::Inet {
-            socket: fd.into(),
-            operation,
-        })? {
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            response => Ok(response),
-        }
-    }
-
-    pub(super) fn inet_control(&self, fd: FdInfo, operation: InetOperation) -> Result<(), Errno> {
-        match self.inet_request(fd, operation)? {
-            FdResponse::Done => Ok(()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn inet_accept(
-        &self,
-        fd: FdInfo,
-        flags: FileOpenFlags,
-        cloexec: bool,
-    ) -> Result<FdResponse, Errno> {
-        if !is_stream(fd) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        match self
-            .global
-            .litebox
-            .wait_inet_fd(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                false,
-                |listener, _| FdOperation::Create {
-                    object: FdCreate::AcceptInet { listener, flags },
-                    cloexec,
-                },
-            )
-            .map_err(io_errno)?
-        {
-            FdResponse::SocketFailed(SocketError::NotConnected) => Err(Errno::EINVAL),
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            response => Ok(response),
-        }
-    }
-
-    pub(super) fn inet_connect(&self, fd: FdInfo, address: SocketAddrV4) -> Result<(), Errno> {
-        match self
-            .global
-            .litebox
-            .wait_inet_fd(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                true,
-                |socket, restart| FdOperation::Inet {
-                    socket,
-                    operation: InetOperation::Connect { address, restart },
-                },
-            )
-            .map_err(io_errno)?
-        {
-            FdResponse::Done => Ok(()),
-            FdResponse::Connecting => Err(Errno::EINPROGRESS),
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    /// Returns the bound address (unspecified on an unbound socket), or the connected
-    /// peer's address if `peer` is set.
-    pub(super) fn inet_name(&self, fd: FdInfo, peer: bool) -> Result<SocketAddr, Errno> {
-        match self.inet_request(fd, InetOperation::Name { peer })? {
-            FdResponse::InetName(Some(address)) => Ok(address.into()),
-            FdResponse::InetName(None) if peer => Err(Errno::ENOTCONN),
-            FdResponse::InetName(None) => Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    /// Sends stream bytes or a datagram. The caller handles `MSG_NOSIGNAL`.
-    pub(super) fn inet_send(
-        &self,
-        fd: FdInfo,
-        buffer: impl WriteBuffer,
-        flags: SendFlags,
-        destination: Option<SocketAddr>,
-    ) -> Result<usize, Errno> {
-        // Like Linux, reject an oversized datagram before reading its bytes.
-        if !is_stream(fd) && buffer.len() > socket::MAX_UDP_DATAGRAM_SIZE as usize {
-            return Err(Errno::EMSGSIZE);
-        }
-        if flags.intersects(
-            SendFlags::CONFIRM
-                | SendFlags::DONTROUTE
-                | SendFlags::EOR
-                | SendFlags::MORE
-                | SendFlags::OOB,
-        ) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let destination = destination.map(ipv4).transpose()?;
-        if destination.is_some_and(|addr| addr.port() == 0 || addr.ip().is_unspecified()) {
-            return Err(Errno::EINVAL);
-        }
-        self.global
-            .litebox
-            .fd_inet_send(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                buffer,
-                destination,
-                flags.contains(SendFlags::DONTWAIT),
-            )
-            .map_err(io_errno)
-    }
-
-    pub(super) fn inet_receive(
-        &self,
-        fd: FdInfo,
-        cx: &WaitContext<'_, Platform>,
-        buffer: impl ReadBuffer,
-        flags: ReceiveFlags,
-        preserve_error: bool,
-    ) -> Result<(usize, Option<SocketAddr>), Errno> {
-        if is_stream(fd) && buffer.is_empty() {
-            return Ok((0, None));
-        }
-        let mut receive = socket::ReceiveFlags::NONE;
-        if flags.contains(ReceiveFlags::PEEK) {
-            receive.0 |= socket::ReceiveFlags::PEEK.0;
-        }
-        if flags.contains(ReceiveFlags::WAITALL) {
-            receive.0 |= socket::ReceiveFlags::WAITALL.0;
-        }
-        // `MSG_TRUNC` reports a datagram's full length, but skips copyout for stream data.
-        self.global
-            .litebox
-            .fd_inet_receive(
-                self.pending_fd_child(),
-                fd,
-                cx,
-                buffer,
-                receive,
-                flags.contains(ReceiveFlags::DONTWAIT),
-                is_stream(fd) && flags.contains(ReceiveFlags::TRUNC),
-                preserve_error,
-            )
-            .map(|(count, address)| (count, address.map(SocketAddr::V4)))
-            .map_err(io_errno)
-    }
-
-    fn inet_option(
-        &self,
-        fd: FdInfo,
-        name: socket::SocketOptionName,
-    ) -> Result<socket::SocketOptionValue, Errno> {
-        match self.inet_request(fd, InetOperation::GetOption(name))? {
-            FdResponse::InetOption(value) if value.name() == name => Ok(value),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn inet_setsockopt(
-        &self,
-        fd: FdInfo,
-        optname: SocketOptionName,
-        optval: UserPtr<u8>,
-        optlen: usize,
-    ) -> Result<(), Errno> {
-        let stream = is_stream(fd);
-        match self
-            .global
-            .setsockopt_common(optname, optval, optlen, |value| match value {
-                socket::SocketOptionValue::Linger(Some(_)) if stream => Err(Errno::EOPNOTSUPP),
-                socket::SocketOptionValue::Broadcast(false) => {
-                    log_unsupported!("disabling SO_BROADCAST");
-                    Err(Errno::EOPNOTSUPP)
-                }
-                value => self.inet_control(fd, InetOperation::SetOption(value)),
-            }) {
-            Err(Errno::ENOPROTOOPT) => {} // fall through to handle other options
-            other => return other,
-        }
-
-        match optname {
-            SocketOptionName::IP(ip) => match ip {
-                // IP_TOS is an advisory traffic-class hint. Accept it (we don't
-                // propagate the bit anywhere) instead of returning EOPNOTSUPP,
-                // which Node's Socket.setTypeOfService treats as fatal and
-                // cascades into tearing down the connection. Log at debug so the
-                // accepted-but-ignored option stays visible.
-                IpOption::TOS => {
-                    litebox_util_log::debug!("accepting and ignoring setsockopt(IP_TOS)");
-                    Ok(())
-                }
-                IpOption::RECVERR => {
-                    if stream {
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    let enabled = super::read_from_user::<u32, Platform>(optval, optlen)? != 0;
-                    self.inet_control(fd, InetOperation::ReceiveErrors(Some(enabled)))
-                }
-                _ => Err(Errno::EOPNOTSUPP),
-            },
-            SocketOptionName::Socket(so) => match so {
-                // handled by `setsockopt_common`
-                SocketOption::RCVTIMEO
-                | SocketOption::SNDTIMEO
-                | SocketOption::LINGER
-                | SocketOption::REUSEADDR
-                | SocketOption::BROADCAST
-                | SocketOption::KEEPALIVE => unreachable!(),
-                // SO_RCVBUF / SO_SNDBUF are advisory hints. Accept them and keep
-                // the fixed internal buffer size that getsockopt reports, instead
-                // of returning EOPNOTSUPP (which Node's TLS socket path treats as
-                // fatal). Log at debug so the accepted-but-ignored option stays
-                // visible.
-                SocketOption::RCVBUF | SocketOption::SNDBUF => {
-                    litebox_util_log::debug!(
-                        "accepting and ignoring setsockopt(SO_RCVBUF/SO_SNDBUF); using fixed buffer size"
-                    );
-                    Ok(())
-                }
-                // Socket does not support these options
-                SocketOption::TYPE | SocketOption::PEERCRED | SocketOption::ERROR => {
-                    Err(Errno::ENOPROTOOPT)
-                }
-            },
-            SocketOptionName::TCP(to) => match to {
-                TcpOption::CONGESTION => {
-                    const TCP_CONGESTION_NAME_MAX: usize = 16;
-                    let data = optval
-                        .to_owned_slice::<Platform>(TCP_CONGESTION_NAME_MAX.min(optlen))
-                        .ok_or(Errno::EFAULT)?;
-                    let name = core::str::from_utf8(&data).map_err(|_| Errno::EINVAL)?;
-                    if !matches!(name, "reno" | "cubic" | "none") {
-                        return Err(Errno::EINVAL);
-                    }
-                    Err(if stream {
-                        Errno::EOPNOTSUPP
-                    } else {
-                        Errno::ENOPROTOOPT
-                    })
-                }
-                TcpOption::KEEPCNT | TcpOption::KEEPIDLE => {
-                    litebox_util_log::debug!(
-                        "TCP_{to:?} is not implemented yet; ignoring and returning success"
-                    );
-                    Ok(())
-                }
-                TcpOption::INFO => Err(Errno::EOPNOTSUPP),
-                TcpOption::NODELAY | TcpOption::CORK => {
-                    if !stream {
-                        return Err(Errno::ENOPROTOOPT);
-                    }
-                    let val: u32 = super::read_from_user::<_, Platform>(optval, optlen)?;
-                    if matches!(to, TcpOption::CORK) {
-                        return Err(Errno::EOPNOTSUPP);
-                    }
-                    self.inet_control(
-                        fd,
-                        InetOperation::SetOption(socket::SocketOptionValue::NoDelay(val != 0)),
-                    )
-                }
-                TcpOption::KEEPINTVL => {
-                    const MAX_TCP_KEEPINTVL: u32 = 32767;
-                    let val: u32 = super::read_from_user::<_, Platform>(optval, size_of::<u32>())?;
-                    if !(1..=MAX_TCP_KEEPINTVL).contains(&val) {
-                        return Err(Errno::EINVAL);
-                    }
-                    if !stream {
-                        return Err(Errno::ENOPROTOOPT);
-                    }
-                    litebox_util_log::debug!(
-                        "TCP_{to:?} is not implemented yet; ignoring and returning success"
-                    );
-                    Ok(())
-                }
-            },
-        }
-    }
-
-    pub(super) fn inet_getsockopt(
-        &self,
-        fd: FdInfo,
-        optname: SocketOptionName,
-        optval: UserPtrMut<u8>,
-        len: u32,
-    ) -> Result<usize, Errno> {
-        let stream = is_stream(fd);
-        match self
-            .global
-            .getsockopt_common(optname, optval, len, |name| self.inet_option(fd, name))
-        {
-            Err(Errno::ENOPROTOOPT) => {} // fall through to handle other options
-            other => return other,
-        }
-
-        let val: u32 = match optname {
-            SocketOptionName::IP(ip) => match ip {
-                IpOption::RECVERR if !stream => {
-                    match self.inet_request(fd, InetOperation::ReceiveErrors(None))? {
-                        FdResponse::InetReceiveErrors(enabled) => u32::from(enabled),
-                        _ => return Err(Errno::EIO),
-                    }
-                }
-                _ => return Err(Errno::EOPNOTSUPP),
-            },
-            SocketOptionName::Socket(so) => match so {
-                // handled by `getsockopt_common`
-                SocketOption::RCVTIMEO
-                | SocketOption::SNDTIMEO
-                | SocketOption::LINGER
-                | SocketOption::REUSEADDR
-                | SocketOption::KEEPALIVE
-                | SocketOption::BROADCAST => unreachable!(),
-                // SO_ERROR is self-clearing: atomically read and reset to 0.
-                SocketOption::ERROR => match self.inet_request(fd, InetOperation::TakeError)? {
-                    FdResponse::SocketError(error) => {
-                        error.map_or(0, |error| i32::from(Errno::from(error)).cast_unsigned())
-                    }
-                    _ => return Err(Errno::EIO),
-                },
-                SocketOption::TYPE => {
-                    if stream {
-                        SockType::Stream as u32
-                    } else {
-                        SockType::Datagram as u32
-                    }
-                }
-                // Fixed sizes reported through socket options, not transfer limits.
-                SocketOption::RCVBUF | SocketOption::SNDBUF => 256 * 1024,
-                SocketOption::PEERCRED => return Err(Errno::ENOPROTOOPT),
-            },
-            SocketOptionName::TCP(to) => match to {
-                TcpOption::KEEPCNT | TcpOption::KEEPIDLE | TcpOption::INFO => {
-                    return Err(Errno::EOPNOTSUPP);
-                }
-                _ if !stream => return Err(Errno::ENOPROTOOPT),
-                TcpOption::CONGESTION | TcpOption::KEEPINTVL | TcpOption::CORK => {
-                    return Err(Errno::EOPNOTSUPP);
-                }
-                TcpOption::NODELAY => {
-                    match self.inet_option(fd, socket::SocketOptionName::NoDelay)? {
-                        socket::SocketOptionValue::NoDelay(enabled) => u32::from(enabled),
-                        value => unreachable!("{value:?} is not TCP_NODELAY"),
-                    }
-                }
-            },
-        };
-        super::write_to_user::<_, Platform>(val, optval, len)
-    }
-}
-
 #[cfg(any(target_os = "linux", all(windows, target_arch = "x86_64")))]
 #[cfg(test)]
 mod tests {
@@ -598,7 +211,7 @@ mod tests {
         let raw_server = task
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .unwrap();
-        let server = typed_socket(&task, raw_server);
+        let server = raw_server;
         task.do_bind(&server, loopback_addr(0)).unwrap();
         task.do_listen(&server, 1).unwrap();
         let timeout = Duration::from_millis(200);
@@ -620,16 +233,9 @@ mod tests {
         close_socket(&task, raw_server);
     }
 
-    fn typed_socket(task: &TestTask, fd: GuestFd) -> crate::syscalls::net::SocketFd {
-        task.files
-            .borrow()
-            .socket_from_raw(i32::try_from(fd.0).unwrap())
-            .unwrap()
-    }
-
     /// Helper to read SO_ERROR from a socket via getsockopt.
     /// Returns the errno integer value (0 means no error).
-    fn get_so_error(task: &TestTask, sockfd: &crate::syscalls::net::SocketFd) -> u32 {
+    fn get_so_error(task: &TestTask, sockfd: &GuestFd) -> u32 {
         let mut optval: u32 = 0xDEAD;
         let len = task
             .do_getsockopt(
@@ -684,7 +290,7 @@ mod tests {
                 0,
             )
             .unwrap();
-        let server = typed_socket(task, raw_server);
+        let server = raw_server;
         task.do_bind(&server, loopback_addr(0))
             .expect("Failed to bind socket");
         let server_sockaddr = task.do_getsockname(&server).unwrap();
@@ -704,7 +310,7 @@ mod tests {
             let raw_fd = task
                 .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
                 .expect("failed to create client socket");
-            let fd = typed_socket(&task, raw_fd);
+            let fd = raw_fd;
             task.do_connect(&fd, client_server_addr)
                 .expect("failed to connect to server");
             let local_addr = task.do_getsockname(&fd).unwrap();
@@ -757,7 +363,7 @@ mod tests {
                 },
             )
             .expect("Failed to accept connection");
-        let client_fd = typed_socket(task, raw_client_fd);
+        let client_fd = raw_client_fd;
         assert_eq!(server_sockaddr, task.do_getsockname(&client_fd).unwrap());
         assert_eq!(remote_addr, task.do_getpeername(&client_fd).unwrap());
         let SocketAddress::Inet(SocketAddr::V4(remote_v4)) = remote_addr.clone() else {
@@ -794,7 +400,7 @@ mod tests {
                     h
                 };
                 assert_eq!(
-                    task.do_sendmsg(&client_fd, &hdr, SendFlags::empty())
+                    task.do_sendmsg(client_fd, &hdr, SendFlags::empty())
                         .expect("Failed to sendmsg"),
                     buf1.len() + buf2.len()
                 );
@@ -917,7 +523,7 @@ mod tests {
         let raw_socket_fd2 = task
             .sys_dup(i32::try_from(raw_socket_fd.0).unwrap(), None, None)
             .unwrap();
-        let socket_fd2 = typed_socket(&task, GuestFd(raw_socket_fd2));
+        let socket_fd2 = GuestFd(raw_socket_fd2);
 
         close_socket(&task, raw_socket_fd);
         let err = task
@@ -937,24 +543,24 @@ mod tests {
         let raw_server = task
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .unwrap();
-        let server = typed_socket(&task, raw_server);
+        let server = raw_server;
         task.do_bind(&server, loopback_addr(0)).unwrap();
         task.do_listen(&server, 1).unwrap();
         let raw_client = task
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .unwrap();
-        let client = typed_socket(&task, raw_client);
+        let client = raw_client;
         task.do_connect(&client, task.do_getsockname(&server).unwrap())
             .unwrap();
         let raw_accepted = task.do_accept(&server, None, SockFlags::empty()).unwrap();
-        let accepted = typed_socket(&task, raw_accepted);
+        let accepted = raw_accepted;
         assert_eq!(
             task.do_sendto(&client, b"a", SendFlags::empty(), None),
             Ok(1)
         );
 
         let peeker = task.spawn_clone_for_test(move |task| {
-            let accepted = typed_socket(&task, raw_accepted);
+            let accepted = raw_accepted;
             let mut buf = [0; 4];
             task.do_recvfrom(
                 &accepted,
@@ -1001,7 +607,7 @@ mod tests {
         let raw_client_fd = task
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .expect("failed to create client socket");
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let client_fd = raw_client_fd;
 
         // Guests reach host-loopback services through the gateway address.
         let server_addr = SocketAddress::Inet(SocketAddr::V4(core::net::SocketAddrV4::new(
@@ -1048,7 +654,7 @@ mod tests {
                 litebox_common_linux::IPProtocol::UDP as u8,
             )
             .expect("failed to create server socket");
-        let server_fd = typed_socket(task, raw_server_fd);
+        let server_fd = raw_server_fd;
         task.do_bind(&server_fd, loopback_addr(0))
             .expect("failed to bind server");
         let server_addr = task.do_getsockname(&server_fd).expect("getsockname failed");
@@ -1069,7 +675,7 @@ mod tests {
                 litebox_common_linux::IPProtocol::UDP as u8,
             )
             .expect("failed to create client socket");
-        let client_fd = typed_socket(task, raw_client_fd);
+        let client_fd = raw_client_fd;
         task.do_bind(&client_fd, loopback_addr(0))
             .expect("failed to bind client");
         let client_addr = task.do_getsockname(&client_fd).expect("getsockname failed");
@@ -1198,7 +804,7 @@ mod tests {
                 litebox_common_linux::IPProtocol::UDP as u8,
             )
             .expect("failed to create client socket");
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let client_fd = raw_client_fd;
 
         let server_addr = loopback_addr(UNUSED_GUEST_PORT);
 
@@ -1245,7 +851,7 @@ mod tests {
         let raw_sockfd = task
             .do_socket(AddressFamily::INET, SockType::Stream, SockFlags::empty(), 0)
             .expect("failed to create socket");
-        let sockfd = typed_socket(&task, raw_sockfd);
+        let sockfd = raw_sockfd;
 
         let val: u32 = 1;
         let optval = UserPtr::from_usize((&raw const val).cast::<u8>() as usize);

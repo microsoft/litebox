@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::FdPeer;
 use litebox_broker_protocol::fd::{
-    FD_LIST_STRIDE, FdCreate, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
-    GuestFd, InetOperation, InetTarget, InetTransfer, ReceivedFd, UnixOperation, VsockOperation,
+    FD_LIST_STRIDE, FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest,
+    FdResponse, FdSocketOperation, GuestFd, ReceivedFd,
 };
 use litebox_broker_protocol::fs::OpenFileRequest;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
@@ -113,87 +113,74 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         pending_child: Option<ProcessId>,
         file: FdIoTarget,
         buffer: SharedBufferSequence,
-        write: bool,
+        transfer: FdIoMode,
         more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, Channel::Error> {
-        self.transfer_fd(
+        let write = matches!(
+            transfer,
+            FdIoMode::Write { .. } | FdIoMode::WriteVector { .. } | FdIoMode::EventWords { .. }
+        );
+        if write && !bytes.is_empty() {
+            self.write_shared_buffer(buffer, bytes);
+        }
+        let response = self.fd_request(FdRequest {
             pending_child,
-            buffer,
-            bytes,
-            write,
-            more,
-            FdOperation::Io {
+            operation: FdOperation::Io {
                 file,
                 buffer,
-                write,
+                mode: transfer,
                 more,
             },
-        )
+        })?;
+        let count = match response {
+            FdResponse::Io(count) => count as usize,
+            FdResponse::FileRead {
+                count, more: again, ..
+            } if matches!(
+                transfer,
+                FdIoMode::Read | FdIoMode::ReadNext { .. } | FdIoMode::Map
+            ) && (!again || (more && count != 0 && count as usize == bytes.len())) =>
+            {
+                count as usize
+            }
+            FdResponse::WouldBlock { transferred, .. }
+                if (transferred as usize) < bytes.len().max(1) =>
+            {
+                transferred as usize
+            }
+            FdResponse::WriteRemainder { transferred, .. }
+                if write && (1..bytes.len()).contains(&(transferred as usize)) =>
+            {
+                transferred as usize
+            }
+            FdResponse::Continue { transferred, .. }
+                if transferred != 0
+                    && (more || (write && (transferred as usize) < bytes.len())) =>
+            {
+                transferred as usize
+            }
+            FdResponse::FileFailed(_)
+            | FdResponse::SocketFailed(_)
+            | FdResponse::UnixFailed(_)
+            | FdResponse::EventWords(_)
+            | FdResponse::Fault
+            | FdResponse::WriteClosed
+            | FdResponse::InetWouldBlock { .. }
+            | FdResponse::SocketWouldBlock { .. } => return Ok(response),
+            _ => return Err(BrokerLocalError::Broker(ErrorCode::Internal)),
+        };
+        if count > bytes.len() {
+            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
+        }
+        if !write && count != 0 {
+            self.read_shared_buffer(buffer, &mut bytes[..count]);
+        }
+        Ok(response)
     }
 
-    /// Stages one vsock stream transfer.
-    #[expect(clippy::too_many_arguments, reason = "vsock I/O request fields")]
-    pub fn fd_vsock_io(
-        &self,
-        pending_child: Option<ProcessId>,
-        socket: FdIoTarget,
-        buffer: SharedBufferSequence,
-        write: bool,
-        more: bool,
-        nonblocking: bool,
-        bytes: &mut [u8],
-    ) -> Result<FdResponse, Channel::Error> {
-        self.transfer_fd(
-            pending_child,
-            buffer,
-            bytes,
-            write,
-            more,
-            FdOperation::Vsock {
-                socket,
-                operation: VsockOperation::Io {
-                    buffer,
-                    write,
-                    more,
-                    nonblocking,
-                },
-            },
-        )
-    }
-
-    /// Stages one IPv4 socket transfer, copying send data in or received data back out.
-    ///
-    /// The caller must retain exclusive ownership of the shared-buffer sequence's slots
-    /// until this method returns. The sequence must cover exactly `bytes.len()` bytes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the broker returns a response outside the fd response family, or if a
-    /// nonempty send's data does not match the sequence length.
-    pub fn fd_inet_io(
-        &self,
-        pending_child: Option<ProcessId>,
-        socket: InetTarget,
-        buffer: SharedBufferSequence,
-        transfer: InetTransfer,
-        bytes: &mut [u8],
-    ) -> Result<FdResponse, Channel::Error> {
-        self.transfer_fd(
-            pending_child,
-            buffer,
-            bytes,
-            matches!(transfer, InetTransfer::Send { .. }),
-            false,
-            FdOperation::Inet {
-                socket,
-                operation: InetOperation::Io { buffer, transfer },
-            },
-        )
-    }
-
-    /// Stages Unix socket data and descriptor records for one I/O attempt.
-    pub fn fd_unix_io(
+    /// Stages socket data, names and descriptor records for one I/O attempt.
+    pub fn fd_socket_io(
         &self,
         pending_child: Option<ProcessId>,
         operation: FdOperation,
@@ -201,31 +188,27 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     ) -> Result<FdResponse, Channel::Error> {
         let invalid = BrokerLocalError::Broker(ErrorCode::InvalidArgument);
         let (buffer, input, capacity, names, max_fds) = match &operation {
-            FdOperation::Unix { operation, .. } => match *operation {
-                UnixOperation::Send { buffer, .. }
-                | UnixOperation::Bind { buffer, .. }
-                | UnixOperation::Connect { buffer, .. } => (buffer, true, 0, false, 0),
-                UnixOperation::Receive {
-                    buffer,
-                    capacity,
-                    options,
-                } => (
-                    buffer,
-                    false,
-                    capacity as usize,
-                    options.source,
-                    options.max_fds,
-                ),
-                UnixOperation::Name { buffer, .. } => (buffer, false, 0, true, 0),
-                _ => return Err(invalid),
-            },
-            FdOperation::Create {
-                object:
-                    FdCreate::AcceptUnix {
-                        name: Some(buffer), ..
-                    },
-                ..
-            } => (*buffer, false, 0, true, 0),
+            FdOperation::Socket { operation, .. } => {
+                let buffer = operation
+                    .buffer()
+                    .ok_or(BrokerLocalError::Broker(ErrorCode::InvalidArgument))?;
+                match operation {
+                    FdSocketOperation::Bind { .. }
+                    | FdSocketOperation::Connect { .. }
+                    | FdSocketOperation::Send { .. } => (buffer, true, 0, false, 0),
+                    FdSocketOperation::Receive { receive, .. } => (
+                        buffer,
+                        false,
+                        receive.capacity as usize,
+                        receive.options.source,
+                        receive.options.max_fds,
+                    ),
+                    FdSocketOperation::Name { .. } | FdSocketOperation::Accept { .. } => {
+                        (buffer, false, 0, true, 0)
+                    }
+                    _ => return Err(invalid),
+                }
+            }
             _ => return Err(invalid),
         };
         if bytes.len() != buffer.length() as usize {
@@ -240,6 +223,33 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         })?;
         let error = BrokerLocalError::Broker(ErrorCode::Internal);
         match response {
+            FdResponse::Io(received)
+            | FdResponse::Continue {
+                transferred: received,
+                ..
+            } if !input => {
+                let received = received as usize;
+                if received > capacity {
+                    return Err(error);
+                }
+                self.read_shared_buffer(buffer, bytes.get_mut(..received).ok_or(error)?);
+            }
+            FdResponse::Discarded(received)
+            | FdResponse::ContinueDiscarded {
+                transferred: received,
+                ..
+            } if !input => {
+                if received as usize > capacity {
+                    return Err(error);
+                }
+            }
+            FdResponse::InetDatagram(data) if !input => {
+                let received = data.received as usize;
+                if received > capacity || data.received > data.datagram_length {
+                    return Err(error);
+                }
+                self.read_shared_buffer(buffer, bytes.get_mut(..received).ok_or(error)?);
+            }
             FdResponse::UnixReceived {
                 received,
                 fds,
@@ -270,61 +280,6 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
                 self.read_shared_buffer(buffer, bytes.get_mut(..usize::from(len)).ok_or(error)?);
             }
             _ => (),
-        }
-        Ok(response)
-    }
-
-    fn transfer_fd(
-        &self,
-        pending_child: Option<ProcessId>,
-        buffer: SharedBufferSequence,
-        bytes: &mut [u8],
-        write: bool,
-        more: bool,
-        operation: FdOperation,
-    ) -> Result<FdResponse, Channel::Error> {
-        if write && !bytes.is_empty() {
-            self.write_shared_buffer(buffer, bytes);
-        }
-        let inet = matches!(operation, FdOperation::Inet { .. });
-        let response = self.fd_request(FdRequest {
-            pending_child,
-            operation,
-        })?;
-        let count = match response {
-            FdResponse::Io(count) => count as usize,
-            FdResponse::WouldBlock { transferred, .. }
-                if !inet && (transferred as usize) < bytes.len().max(1) =>
-            {
-                transferred as usize
-            }
-            FdResponse::InetDatagram(data)
-                if inet
-                    && !write
-                    && data.received as usize
-                        == (data.datagram_length as usize).min(bytes.len()) =>
-            {
-                data.received as usize
-            }
-            FdResponse::FileFailed(_) | FdResponse::SocketFailed(_) => return Ok(response),
-            FdResponse::InetWouldBlock { .. } if inet => return Ok(response),
-            FdResponse::Continue { transferred, .. }
-                if transferred != 0
-                    && if write {
-                        more || (transferred as usize) < bytes.len()
-                    } else {
-                        inet
-                    } =>
-            {
-                transferred as usize
-            }
-            _ => return Err(BrokerLocalError::Broker(ErrorCode::Internal)),
-        };
-        if count > bytes.len() {
-            return Err(BrokerLocalError::Broker(ErrorCode::Internal));
-        }
-        if !write && count != 0 {
-            self.read_shared_buffer(buffer, &mut bytes[..count]);
         }
         Ok(response)
     }

@@ -10,17 +10,17 @@ use litebox_broker_core::vsock_socket::{
 use litebox_broker_core::{BrokerError, CallerCredential};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse, VsockOperation,
+    DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress,
+    FdSocketOperation as Op, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
 };
-use litebox_broker_protocol::fs::FileOpenFlags;
+use litebox_broker_protocol::fs::{FileOpenFlags, FileUser};
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 use litebox_broker_protocol::socket::{
-    MAX_SOCKET_TRANSFER_SIZE, ShutdownMode, SocketConnectionStatus, SocketError, SocketOutcome,
-    SocketType,
+    ShutdownMode, SocketConnectionStatus, SocketError, SocketOutcome, SocketType,
 };
 use litebox_broker_protocol::vsock_socket::{
-    CreateVsockSocketRequest, MAX_VSOCK_LISTEN_BACKLOG, VsockAddress, VsockCid, VsockPort,
+    CreateVsockSocketRequest, VsockAddress, VsockCid, VsockPort,
 };
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use std::sync::{Arc, Mutex};
@@ -169,28 +169,53 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         first
     };
     let fd = create();
-    let vsock = |socket, operation| request(FdOperation::Vsock { socket, operation });
+    let vsock = |socket, operation| request(FdOperation::Socket { socket, operation });
     let op = |operation| vsock(fd.into(), operation);
     let ok = |response| Ok(BrokerResult::Fd(response));
-    let io = |write, slot, length, nonblocking| VsockOperation::Io {
-        buffer: single_slot_sequence(slot, length),
-        write,
-        more: false,
-        nonblocking,
+    let io = |write, slot, length, nonblocking| {
+        let buffer = SocketBuffer::new(single_slot_sequence(slot, length)).unwrap();
+        if write {
+            Op::Send {
+                buffer,
+                send: SocketSend {
+                    valid: length,
+                    nonblocking,
+                    ..SocketSend::default()
+                },
+            }
+        } else {
+            Op::Receive {
+                buffer,
+                receive: SocketReceive {
+                    capacity: length,
+                    writable: length,
+                    options: litebox_broker_protocol::unix_socket::ReceiveOptions {
+                        nonblocking,
+                        ..Default::default()
+                    },
+                    ..SocketReceive::default()
+                },
+            }
+        }
+    };
+    let connect = |address| Op::Connect {
+        address: Some(FdSocketAddress::Vsock(address)),
+        user: FileUser::ROOT,
+        restart: false,
     };
     assert_eq!(
-        op(VsockOperation::Connect(VsockAddress {
+        op(connect(VsockAddress {
             cid: VsockCid(3),
             port: VsockPort(1)
         })),
         ok(FdResponse::SocketFailed(SocketError::NetworkUnreachable))
     );
+    assert_eq!(op(connect(VSOCK_HOST)), ok(FdResponse::Done));
     assert_eq!(
-        op(VsockOperation::Connect(VSOCK_HOST)),
-        ok(FdResponse::Done)
-    );
-    assert_eq!(
-        op(VsockOperation::Name { peer: true }),
+        op(Op::Name {
+            peer: true,
+            buffer: single_slot_sequence(0, 0)
+        }),
         ok(FdResponse::VsockName(Some(VSOCK_HOST)))
     );
 
@@ -199,11 +224,7 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         op(io(false, 4, 4, true)),
         Ok(BrokerResult::Error(ErrorCode::NonBlockingWouldBlock))
     );
-    let Ok(BrokerResult::Fd(FdResponse::WouldBlock {
-        object,
-        retry,
-        transferred: 0,
-    })) = op(receive)
+    let Ok(BrokerResult::Fd(FdResponse::SocketWouldBlock { object, retry, .. })) = op(receive)
     else {
         panic!("expected a retained vsock receive");
     };
@@ -225,10 +246,6 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
     let replacement = create();
     assert_eq!(fd.number, replacement.number);
     assert_ne!(fd.handle, replacement.handle);
-    assert_eq!(
-        op(receive),
-        Ok(BrokerResult::Error(ErrorCode::UnknownObject))
-    );
 
     shared_buffers
         .write(SharedBufferSlotIndex(2), &[1, 2, 3])
@@ -242,7 +259,7 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         Ok(BrokerResult::Fd(FdResponse::Changed(_)))
     ));
     assert_eq!(
-        vsock(FdIoTarget::Retry(retry), receive),
+        vsock(SocketTarget::Retry(retry), receive),
         ok(FdResponse::Io(3))
     );
     let mut received = [0; 3];
@@ -255,20 +272,8 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         Ok(BrokerResult::Error(ErrorCode::NonBlockingWouldBlock))
     );
 
-    for malformed in [
-        io(true, 2, MAX_SOCKET_TRANSFER_SIZE + 1, false),
-        VsockOperation::Listen(MAX_VSOCK_LISTEN_BACKLOG + 1),
-    ] {
-        assert_eq!(
-            vsock(replacement.into(), malformed),
-            Err(ErrorCode::MalformedRequest)
-        );
-    }
     assert_eq!(
-        vsock(
-            replacement.into(),
-            VsockOperation::Shutdown(ShutdownMode::Abort)
-        ),
+        vsock(replacement.into(), Op::Shutdown(ShutdownMode::Abort)),
         Ok(BrokerResult::Error(ErrorCode::UnsupportedOperation))
     );
     process.retire(true);

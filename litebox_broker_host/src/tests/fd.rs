@@ -3,9 +3,10 @@
 
 use alloc::vec::Vec;
 use litebox_broker_core::{BrokerError, CallerCredential};
+use litebox_broker_protocol::RequestId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
+    FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerRequest, BrokerResult};
@@ -13,7 +14,6 @@ use litebox_broker_protocol::process::AllocateChildRequest;
 use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex,
 };
-use litebox_broker_protocol::{ObjectHandle, RequestId};
 use litebox_broker_transport::shared_memory::SharedBufferPool;
 
 use crate::tests::{
@@ -224,16 +224,21 @@ fn active_requests_retry_partial_eventfd_writes() {
         panic!("eventfd creation failed");
     };
     let fd = io_target(first);
-    let io = |file, length, write| {
+    let io = |file, length, mode| {
         request(BrokerOperation::Fd(FdRequest {
             pending_child: None,
             operation: FdOperation::Io {
                 file,
                 buffer: single_slot_sequence(0, length),
-                write,
+                mode,
                 more: false,
             },
         }))
+    };
+    let BrokerResult::Fd(FdResponse::EventWords(retry)) =
+        io(fd, 0, FdIoMode::WriteVector { valid: 0 })
+    else {
+        panic!("expected a pinned eventfd");
     };
     let words = [u64::MAX - 2, 1, 3];
     let bytes: Vec<_> = words.into_iter().flat_map(u64::to_ne_bytes).collect();
@@ -242,13 +247,20 @@ fn active_requests_retry_partial_eventfd_writes() {
         object,
         retry,
         transferred,
-    }) = io(fd, 24, true)
+    }) = io(
+        FdIoTarget::Retry(retry),
+        24,
+        FdIoMode::EventWords { fault: false },
+    )
     else {
         panic!("eventfd write did not block");
     };
     assert_eq!((object, transferred), (first.handle, 16));
     let read = || {
-        assert_eq!(io(fd, 8, false), BrokerResult::Fd(FdResponse::Io(8)));
+        assert_eq!(
+            io(fd, 8, FdIoMode::Read),
+            BrokerResult::Fd(FdResponse::Io(8))
+        );
         let mut word = [0; 8];
         buffers.read(SharedBufferSlotIndex(0), &mut word).unwrap();
         u64::from_ne_bytes(word)
@@ -258,7 +270,11 @@ fn active_requests_retry_partial_eventfd_writes() {
         .write(SharedBufferSlotIndex(0), &bytes[16..])
         .unwrap();
     assert_eq!(
-        io(FdIoTarget::Retry(retry), 8, true),
+        io(
+            FdIoTarget::Retry(retry),
+            8,
+            FdIoMode::EventWords { fault: false }
+        ),
         BrokerResult::Fd(FdResponse::Io(8))
     );
     assert_eq!(read(), 3);
@@ -287,10 +303,6 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
     };
     let read_target = io_target(reader);
     let write_target = io_target(writer);
-    assert_eq!(
-        request(fd_io_operation(read_target, 4, 6, false, true)),
-        BrokerResult::Error(ErrorCode::InvalidArgument)
-    );
     assert_eq!(
         request(fd_io_operation(write_target, 2, 0, true, true)),
         BrokerResult::Error(ErrorCode::InvalidArgument)
@@ -325,7 +337,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
         .unwrap();
     assert_eq!(
         request(fd_io_operation(write_target, 2, 8, true, false)),
-        BrokerResult::Error(ErrorCode::UnknownObject)
+        BrokerResult::Fd(FdResponse::Io(8))
     );
     assert_eq!(
         request(fd_io_operation(io_target(replacement), 2, 8, false, false)),
@@ -335,7 +347,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
     shared_buffers
         .read(SharedBufferSlotIndex(2), &mut count)
         .unwrap();
-    assert_eq!(u64::from_ne_bytes(count), 7);
+    assert_eq!(u64::from_ne_bytes(count), 8);
 
     shared_buffers
         .write(SharedBufferSlotIndex(3), &[4, 5, 6])
@@ -363,7 +375,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
 pub(super) fn read_request(request_id: u64, slot_index: u32) -> BrokerRequest {
     let file = FdIoTarget::Number {
         fd: GuestFd(u32::MAX),
-        handle: ObjectHandle(u64::MAX),
+        offset: None,
     };
     BrokerRequest {
         request_id: RequestId(request_id),
@@ -379,10 +391,7 @@ pub(super) fn write_request(request_id: u64, slot_index: u32, fd: FdInfo) -> Bro
 }
 
 pub(super) fn io_target(info: FdInfo) -> FdIoTarget {
-    FdIoTarget::Number {
-        fd: info.number,
-        handle: info.handle,
-    }
+    info.into()
 }
 
 fn fd_io_operation(
@@ -397,7 +406,11 @@ fn fd_io_operation(
         operation: FdOperation::Io {
             file,
             buffer: single_slot_sequence(slot_index, len),
-            write,
+            mode: if write {
+                FdIoMode::Write { valid: len }
+            } else {
+                FdIoMode::Read
+            },
             more,
         },
     })

@@ -55,6 +55,7 @@ use crate::socket::{PlatformStreamReceive, SocketAccount};
 use crate::{BrokerError, BrokerProcess, Result};
 
 mod fd;
+pub(crate) use fd::VsockOperation;
 pub mod transport;
 
 /// Broker-wide vsock provider supplied by the platform, which owns the port

@@ -8,7 +8,7 @@ use core::any::Any;
 use core::sync::atomic::AtomicUsize;
 
 use litebox_broker_protocol::fd::{
-    FdFileOperation, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
+    FdFileOperation, FdIoTarget, FdResponse, FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError, FileLockOperation,
@@ -1431,13 +1431,14 @@ pub fn fd_operation(
     output: Option<&mut dyn ReadBuffer>,
 ) -> Result<FdResponse> {
     let expected = match operation {
-        FdFileOperation::Lock { handle, .. } | FdFileOperation::Seek { handle, .. } => Some(handle),
+        FdFileOperation::Lock { expected, .. } => expected,
         _ => None,
     };
-    let (file, rights) = process.fd_file_with_rights(fd, expected)?;
+    let (file, rights, object) = process.fd_file_with_rights(fd, expected)?;
     let Some(file) = file else {
         return Ok(match operation {
             FdFileOperation::Lock { .. } => FdResponse::Done,
+            FdFileOperation::RecordLock => return Err(BrokerError::InvalidRights),
             FdFileOperation::Seek { .. } => FdResponse::FileFailed(FileError::NonSeekable),
             FdFileOperation::Truncate(_) => FdResponse::FileFailed(FileError::InvalidArgument),
             FdFileOperation::Sync { .. } => FdResponse::FileFailed(FileError::NotSyncable),
@@ -1476,9 +1477,14 @@ pub fn fd_operation(
                 )?
                 .map(FdResponse::Directory)
         }
-        FdFileOperation::Lock { operation, .. } => {
-            file.state.lock(operation)?.map(|()| FdResponse::Done)
-        }
+        FdFileOperation::Lock {
+            operation, wait, ..
+        } => match file.state.lock(operation) {
+            Err(BrokerError::NonBlockingWouldBlock) if wait => Ok(FdResponse::LockBlocked(object)),
+            result => result?.map(|()| FdResponse::Done),
+        },
+        // XXX: POSIX record locks are not tracked.
+        FdFileOperation::RecordLock => Ok(FdResponse::Done),
         FdFileOperation::Chdir(_) | FdFileOperation::MapShared { .. } => {
             return Err(BrokerError::InvalidArgument);
         }
@@ -1565,18 +1571,21 @@ pub fn fd_map_shared(
     end: u64,
     write: bool,
 ) -> Result<FileResult<SharedFileMapping>> {
-    let (file, rights) = process.fd_file_with_rights(fd, None)?;
+    let opened = process.io_target(FdIoTarget::Number { fd, offset: None })?;
+    opened.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+    let file = match &*opened.object.read() {
+        ObjectEntry::File(file) => Some(file.clone()),
+        _ => None,
+    };
     let Some(file) = file else {
-        let FdResponse::Status(status) = process.fd_status(fd, None)? else {
-            return Err(BrokerError::Internal);
-        };
+        let status = crate::object::get_status_flags(&opened.object)?;
         return Ok(Err(
             if status.access == FileAccessMode::WriteOnly
                 || (write && status.access != FileAccessMode::ReadWrite)
             {
                 FileError::AccessNotAllowed
             } else {
-                FileError::NoSuchDevice
+                FileError::NotFile
             },
         ));
     };
@@ -1590,8 +1599,11 @@ pub fn fd_map_shared(
         return Ok(Err(FileError::InvalidOffset));
     }
     let writable =
-        status.access == FileAccessMode::ReadWrite && rights.contains(ObjectRights::WRITE);
-    if !readable(status.access) || !rights.contains(ObjectRights::WAIT) || (write && !writable) {
+        status.access == FileAccessMode::ReadWrite && opened.require(ObjectRights::WRITE).is_ok();
+    if !readable(status.access)
+        || opened.require(ObjectRights::WAIT).is_err()
+        || (write && !writable)
+    {
         return Ok(Err(FileError::AccessNotAllowed));
     }
     let SharedMapping {
@@ -1680,7 +1692,7 @@ pub fn fchdir(
     user: FileUser,
 ) -> ServiceResult<()> {
     process.with_fd_target(pending_child, |target| {
-        let (file, rights) = target.fd_file_with_rights(fd, None)?;
+        let (file, rights, _) = target.fd_file_with_rights(fd, None)?;
         let Some(file) = file else {
             return Ok(Err(FileError::ComponentNotDirectory));
         };
@@ -2665,7 +2677,7 @@ mod tests {
 
     #[test]
     fn file_write_continuation_does_not_follow_a_reused_descriptor() {
-        use litebox_broker_protocol::fd::{DupTarget, FdIoTarget};
+        use litebox_broker_protocol::fd::{DupTarget, FdIoMode, FdIoTarget};
 
         let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
             InodeAllocators::new().next(),
@@ -2691,17 +2703,18 @@ mod tests {
             .duplicate_fd(fd, DupTarget::Lowest, false)
             .unwrap()
             .0;
-        let first = FdIoTarget::Positioned {
+        let first = FdIoTarget::Number {
             fd,
-            handle,
-            offset: 1,
+            offset: Some(1),
         };
         let mut a = *b"a";
         let mut b = *b"b";
         let FdResponse::Continue {
             retry,
             transferred: 1,
-        } = process.fd_io(first, a.as_mut_slice(), true, true).unwrap()
+        } = process
+            .fd_io(first, a.as_mut_slice(), FdIoMode::Write { valid: 1 }, true)
+            .unwrap()
         else {
             panic!("expected a retained file write");
         };
@@ -2709,24 +2722,17 @@ mod tests {
         let replacement = create("/replacement");
         assert_eq!(install_file(&process, replacement, &sink), fd);
         assert_eq!(
-            process.fd_io(first, b.as_mut_slice(), true, false),
-            Err(BrokerError::UnknownObject)
-        );
-        assert_eq!(
-            process.fd_io(FdIoTarget::Retry(retry), b.as_mut_slice(), true, false),
+            process.fd_io(
+                FdIoTarget::Retry(retry),
+                b.as_mut_slice(),
+                FdIoMode::Write { valid: 1 },
+                false
+            ),
             Ok(FdResponse::Io(1))
         );
         let mut contents = [0xff; 3];
         assert_eq!(
-            process.fd_io(
-                FdIoTarget::Number {
-                    fd: alias.number,
-                    handle
-                },
-                contents.as_mut_slice(),
-                false,
-                false
-            ),
+            process.fd_io(alias.into(), contents.as_mut_slice(), FdIoMode::Read, false),
             Ok(FdResponse::Io(3))
         );
         assert_eq!(&contents, b"\0ab");

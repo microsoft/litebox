@@ -4,13 +4,13 @@
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdKind, FdOperation, FdRequest, FdResponse, ReceivedFd, UnixIoTarget,
-    UnixOperation,
+    DupTarget, FdCreate, FdKind, FdOperation, FdRequest, FdResponse, FdSocketAddress,
+    FdSocketOperation as Op, ReceivedFd, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
-use litebox_broker_protocol::socket::SocketType;
+use litebox_broker_protocol::socket::{SocketError, SocketType};
 use litebox_broker_protocol::unix_socket::{
     CreateUnixSocketRequest, MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions, UNIX_SOCKET_NAME_SLOT,
     UnixSocketError, UnixSocketName,
@@ -61,40 +61,49 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         panic!("expected Unix socket pair");
     };
     let send = |socket, data: &[u8], fds| {
-        request(FdOperation::Unix {
+        request(FdOperation::Socket {
             socket,
-            operation: UnixOperation::Send {
-                buffer: stage(2, data),
-                fds,
-                address_length: 0,
-                user: ROOT,
-                nonblocking: false,
-                more: false,
+            operation: Op::Send {
+                buffer: SocketBuffer::new(stage(2, data)).unwrap(),
+                send: SocketSend {
+                    fds,
+                    valid: u32::try_from(data.len())
+                        .unwrap()
+                        .saturating_sub(u32::from(fds) * 4),
+                    user: ROOT,
+                    ..SocketSend::default()
+                },
             },
         })
     };
     let receive = |socket, max_fds, length| {
-        request(FdOperation::Unix {
+        request(FdOperation::Socket {
             socket,
-            operation: UnixOperation::Receive {
-                buffer: single_slot_sequence(9, u32::try_from(length).unwrap()),
-                capacity: 8,
-                options: ReceiveOptions {
-                    source: true,
-                    max_fds,
-                    cloexec: true,
-                    ..Default::default()
+            operation: Op::Receive {
+                buffer: SocketBuffer::new(single_slot_sequence(9, u32::try_from(length).unwrap()))
+                    .unwrap(),
+                receive: SocketReceive {
+                    capacity: 8,
+                    writable: 8,
+                    options: ReceiveOptions {
+                        source: true,
+                        max_fds,
+                        cloexec: true,
+                        ..Default::default()
+                    },
+                    ..SocketReceive::default()
                 },
             },
         })
     };
 
     assert_eq!(
-        request(FdOperation::Unix {
+        request(FdOperation::Socket {
             socket: first.into(),
-            operation: UnixOperation::Connect {
-                buffer: stage(3, &[0xff]),
-                user: ROOT
+            operation: Op::Connect {
+                address: Some(FdSocketAddress::Unix(stage(3, &[0xff]))),
+                user: ROOT,
+                restart: false
             },
         }),
         Ok(BrokerResult::Fd(FdResponse::UnixFailed(
@@ -124,7 +133,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     // Park a receive, then replace its descriptor number. Retrying must still read the
     // original socket and install the message's descriptors into the receiving table.
     let length = 8 + UNIX_SOCKET_NAME_SLOT + ReceivedFd::STRIDE;
-    let Ok(BrokerResult::Fd(FdResponse::UnixWouldBlock { object, retry, .. })) =
+    let Ok(BrokerResult::Fd(FdResponse::SocketWouldBlock { object, retry, .. })) =
         receive(second.into(), 1, length)
     else {
         panic!("expected a retained receive");
@@ -146,10 +155,12 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     request(FdOperation::Close(write.number)).unwrap();
     assert_eq!(
         receive(second.into(), 1, length),
-        Ok(BrokerResult::Error(ErrorCode::UnknownObject))
+        Ok(BrokerResult::Fd(FdResponse::SocketFailed(
+            SocketError::NotSocket
+        )))
     );
     assert_eq!(
-        receive(UnixIoTarget::Retry(retry), 1, length),
+        receive(SocketTarget::Retry(retry), 1, length),
         Ok(BrokerResult::Fd(FdResponse::UnixReceived {
             received: 1,
             length: 1,

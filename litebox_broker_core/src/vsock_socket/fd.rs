@@ -2,13 +2,17 @@
 // Licensed under the MIT license.
 
 use alloc::sync::Arc;
+use core::ops::Range;
 use litebox_broker_protocol::{
-    fd::{FdIoTarget, FdKind, FdPeer, FdResponse, VsockOperation},
+    fd::{FdKind, FdPeer, FdResponse},
     fs::FileOpenFlags,
     readiness::ReadinessFlags,
-    socket::{SocketConnectionStatus, SocketError, SocketOutcome},
+    socket::{
+        MAX_SOCKET_TRANSFER_SIZE, ShutdownMode, SocketConnectionStatus, SocketError, SocketOutcome,
+    },
+    vsock_socket::VsockAddress,
 };
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 
 use super::{
     VsockSocketResource, accept_socket, bind_socket, check_socket_connect, connect_socket,
@@ -29,17 +33,28 @@ fn outcome<T>(result: SocketOutcome<T>, completed: impl FnOnce(T) -> FdResponse)
     }
 }
 
+pub(crate) enum VsockOperation {
+    Bind(VsockAddress),
+    Listen(u32),
+    Connect(VsockAddress),
+    CheckConnect,
+    CancelConnect,
+    TakeError,
+    Name { peer: bool },
+    Shutdown(ShutdownMode),
+    Probe { nonblocking: bool },
+}
+
 impl BrokerProcess {
     /// Accepts on the selected descriptor table, installing the new socket in that table.
-    pub fn fd_accept_vsock(
+    pub(crate) fn accept_vsock_fd(
         &self,
         caller: &Self,
-        listener: FdIoTarget,
+        file: OpenFile,
         flags: FileOpenFlags,
         cloexec: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let file = self.io_target(listener)?;
         let (listener, nonblocking) = file.vsock(ObjectRights::WAIT)?;
         let pending = self.reserve_fds::<1>(cloexec)?;
         match accept_socket(caller, &listener, flags, readiness.clone()) {
@@ -54,23 +69,16 @@ impl BrokerProcess {
                 })
             }
             Ok(SocketOutcome::Failed(error)) => Ok(FdResponse::SocketFailed(error)),
-            Err(BrokerError::WouldBlock) => self.vsock_would_block(file, nonblocking),
+            Err(BrokerError::WouldBlock) => self.vsock_would_block(file, nonblocking, None),
             Err(error) => Err(error),
         }
     }
 
-    /// Operates on a vsock descriptor, retaining its open file while an operation waits.
-    pub fn fd_vsock(
-        &self,
-        target: FdIoTarget,
-        operation: VsockOperation,
-        buffer: Option<&mut (impl ReadBuffer + WriteBuffer)>,
-    ) -> Result<FdResponse> {
+    pub(crate) fn vsock_fd(&self, file: OpenFile, operation: VsockOperation) -> Result<FdResponse> {
         use SocketConnectionStatus::{Connected, Connecting, Unconnected};
         use VsockOperation as Op;
-        let file = self.io_target(target)?;
         let rights = match operation {
-            Op::Io { write: false, .. } | Op::Probe { .. } => ObjectRights::WAIT,
+            Op::Probe { .. } => ObjectRights::WAIT,
             Op::Name { .. } | Op::TakeError => ObjectRights::WAIT | ObjectRights::WRITE,
             _ => ObjectRights::WRITE,
         };
@@ -83,12 +91,12 @@ impl BrokerProcess {
                 SocketOutcome::Completed(Connecting) if nonblocking => FdResponse::Connecting,
                 SocketOutcome::Completed(Connecting) => {
                     // If retaining the wait fails, don't leave a newly started connect behind.
-                    return self.vsock_would_block(file, false).inspect_err(|_| {
+                    return self.vsock_would_block(file, false, None).inspect_err(|_| {
                         let _ = socket.socket.cancel_connect();
                     });
                 }
                 SocketOutcome::Failed(SocketError::AlreadyInProgress) if !nonblocking => {
-                    return self.vsock_would_block(file, false);
+                    return self.vsock_would_block(file, false, None);
                 }
                 SocketOutcome::Completed(Connected) => FdResponse::Done,
                 SocketOutcome::Failed(error) => FdResponse::SocketFailed(error),
@@ -96,7 +104,9 @@ impl BrokerProcess {
             },
             Op::CheckConnect => match check_socket_connect(&socket)? {
                 SocketOutcome::Completed(Connected) => FdResponse::Done,
-                SocketOutcome::Completed(Connecting) => return self.vsock_would_block(file, false),
+                SocketOutcome::Completed(Connecting) => {
+                    return self.vsock_would_block(file, false, None);
+                }
                 SocketOutcome::Completed(Unconnected) => {
                     FdResponse::SocketFailed(SocketError::TimedOut)
                 }
@@ -126,52 +136,11 @@ impl BrokerProcess {
                         FdResponse::Io(1)
                     }
                     Ok(_) | Err(BrokerError::WouldBlock) => {
-                        return self.vsock_would_block(file, nonblocking || dontwait);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            Op::Io {
-                write,
-                more,
-                nonblocking: dontwait,
-                ..
-            } => {
-                let buffer = buffer.ok_or(BrokerError::InvalidArgument)?;
-                if more && (!write || buffer.len() == 0) {
-                    return Err(BrokerError::InvalidArgument);
-                }
-                let result = if write {
-                    send_socket(&socket, buffer)
-                } else {
-                    match receive_socket(&socket, buffer) {
-                        Ok(SocketOutcome::Completed(received)) => {
-                            Ok(SocketOutcome::Completed(match received {
-                                PlatformStreamReceive::Received(count) => count,
-                                PlatformStreamReceive::EndOfStream => 0,
-                            }))
-                        }
-                        Ok(SocketOutcome::Failed(error)) => Ok(SocketOutcome::Failed(error)),
-                        Err(error) => Err(error),
-                    }
-                };
-                match result {
-                    Ok(SocketOutcome::Completed(count)) => {
-                        let transferred =
-                            u32::try_from(count).map_err(|_| BrokerError::Internal)?;
-                        if write && (more || count < buffer.len()) {
-                            self.retain_io(file)
-                                .map_or(FdResponse::Io(transferred), |retry| FdResponse::Continue {
-                                    retry,
-                                    transferred,
-                                })
-                        } else {
-                            FdResponse::Io(transferred)
-                        }
-                    }
-                    Ok(SocketOutcome::Failed(error)) => FdResponse::SocketFailed(error),
-                    Err(BrokerError::WouldBlock) => {
-                        return self.vsock_would_block(file, nonblocking || dontwait);
+                        return self.vsock_would_block(
+                            file,
+                            nonblocking || dontwait,
+                            Some(ReadinessFlags::READ),
+                        );
                     }
                     Err(error) => return Err(error),
                 }
@@ -179,16 +148,108 @@ impl BrokerProcess {
         })
     }
 
-    fn vsock_would_block(&self, file: OpenFile, nonblocking: bool) -> Result<FdResponse> {
+    pub(crate) fn fd_vsock_plain_io(
+        &self,
+        file: OpenFile,
+        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
+        write: bool,
+        more: bool,
+        valid: u32,
+    ) -> Result<FdResponse> {
+        let len = buffer.len().min(MAX_SOCKET_TRANSFER_SIZE as usize);
+        if len > valid as usize {
+            return Ok(FdResponse::Fault);
+        }
+        if !write && len == 0 {
+            return Ok(FdResponse::Io(0));
+        }
+        let more = write && (more || len < buffer.len());
+        Ok(
+            match self.vsock_io(file, buffer, write, more, false, 0..len)? {
+                FdResponse::SocketFailed(SocketError::Shutdown) if write => FdResponse::WriteClosed,
+                response => response,
+            },
+        )
+    }
+
+    pub(crate) fn vsock_io(
+        &self,
+        file: OpenFile,
+        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
+        write: bool,
+        more: bool,
+        dontwait: bool,
+        range: Range<usize>,
+    ) -> Result<FdResponse> {
+        let (socket, nonblocking) = file.vsock(if write {
+            ObjectRights::WRITE
+        } else {
+            ObjectRights::WAIT
+        })?;
+        let len = range.len();
+        let result = if write {
+            send_socket(&socket, &(&*buffer).sub_buffer(range.start, len))
+        } else {
+            match receive_socket(&socket, &mut (&mut *buffer).sub_buffer(range.start, len)) {
+                Ok(SocketOutcome::Completed(received)) => {
+                    Ok(SocketOutcome::Completed(match received {
+                        PlatformStreamReceive::Received(count) => count,
+                        PlatformStreamReceive::EndOfStream => 0,
+                    }))
+                }
+                Ok(SocketOutcome::Failed(error)) => Ok(SocketOutcome::Failed(error)),
+                Err(error) => Err(error),
+            }
+        };
+        Ok(match result {
+            Ok(SocketOutcome::Completed(count)) => {
+                let transferred = u32::try_from(count).map_err(|_| BrokerError::Internal)?;
+                if write && (more || count < len) {
+                    self.retain_io(file)
+                        .map_or(FdResponse::Io(transferred), |retry| FdResponse::Continue {
+                            retry,
+                            transferred,
+                        })
+                } else {
+                    FdResponse::Io(transferred)
+                }
+            }
+            Ok(SocketOutcome::Failed(error)) => FdResponse::SocketFailed(error),
+            Err(BrokerError::WouldBlock) => {
+                return self.vsock_would_block(
+                    file,
+                    nonblocking || dontwait,
+                    Some(ReadinessFlags::READ | ReadinessFlags::WRITE),
+                );
+            }
+            Err(error) => return Err(error),
+        })
+    }
+
+    fn vsock_would_block(
+        &self,
+        file: OpenFile,
+        nonblocking: bool,
+        interest: Option<ReadinessFlags>,
+    ) -> Result<FdResponse> {
         if nonblocking {
             return Err(BrokerError::NonBlockingWouldBlock);
         }
         let object = file.identity;
         let retry = self.retain_io(file)?;
-        Ok(FdResponse::WouldBlock {
-            object,
-            retry,
-            transferred: 0,
+        Ok(if let Some(interest) = interest {
+            FdResponse::SocketWouldBlock {
+                object,
+                retry,
+                timeout: None,
+                interest,
+            }
+        } else {
+            FdResponse::WouldBlock {
+                object,
+                retry,
+                transferred: 0,
+            }
         })
     }
 }

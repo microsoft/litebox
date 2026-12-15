@@ -2,10 +2,7 @@
 // Licensed under the MIT license.
 
 use crate::error::ErrorCode;
-use crate::fd::{
-    FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd, UnixOperation,
-    VsockOperation,
-};
+use crate::fd::{FdCreate, FdFileOperation, FdOperation, FdRequest, FdResponse, GuestFd};
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, FileError, FilePathResponse, FileStatus, FileStatusFlags,
     FileUser, HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
@@ -92,39 +89,22 @@ impl BrokerOperation {
     pub const fn shared_buffer(&self) -> Option<SharedBufferSequence> {
         match self {
             Self::Fd(FdRequest {
+                operation: FdOperation::Socket { operation, .. },
+                ..
+            }) => operation.buffer(),
+            Self::Fd(FdRequest {
                 operation:
                     FdOperation::List(buffer)
                     | FdOperation::Exec(Some(buffer))
                     | FdOperation::Io { buffer, .. }
                     | FdOperation::Poll { buffer, .. }
                     | FdOperation::EpollTake { buffer, .. }
-                    | FdOperation::Vsock {
-                        operation: VsockOperation::Io { buffer, .. },
-                        ..
-                    }
-                    | FdOperation::Unix {
-                        operation:
-                            UnixOperation::Send { buffer, .. }
-                            | UnixOperation::Receive { buffer, .. }
-                            | UnixOperation::Bind { buffer, .. }
-                            | UnixOperation::Connect { buffer, .. }
-                            | UnixOperation::Name { buffer, .. },
-                        ..
-                    }
-                    | FdOperation::Inet {
-                        operation: crate::fd::InetOperation::Io { buffer, .. },
-                        ..
-                    }
                     | FdOperation::File {
                         operation: FdFileOperation::Directory { buffer, .. },
                         ..
                     }
                     | FdOperation::Create {
-                        object:
-                            FdCreate::Open(OpenFileRequest { path: buffer, .. })
-                            | FdCreate::AcceptUnix {
-                                name: Some(buffer), ..
-                            },
+                        object: FdCreate::Open(OpenFileRequest { path: buffer, .. }),
                         ..
                     },
                 ..

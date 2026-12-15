@@ -7,38 +7,16 @@
 //! socket's state before its address, and a send never parses its destination, which fails it.
 
 use alloc::boxed::Box;
-use litebox::{
-    event::{
-        Events,
-        wait::{WaitContext, WaitError},
-    },
-    guest_fd::FdIoError,
-};
 use litebox_broker_protocol::{
-    fd::{FdInfo, FdIoTarget, FdOperation, FdResponse, VsockOperation},
-    socket::{SocketError, SocketType},
+    socket::SocketType,
     vsock_socket::{CreateVsockSocketRequest, VsockAddress, VsockCid, VsockPort},
 };
 use litebox_common_linux::{
-    AddressFamily, PF_VSOCK, ReceiveFlags, SendFlags, SockAddrVm, SockFlags, SockType,
-    SocketOption, SocketOptionLevel, VMADDR_FLAG_TO_HOST, errno::Errno,
+    AddressFamily, PF_VSOCK, SockAddrVm, SockFlags, SockType, VMADDR_FLAG_TO_HOST, errno::Errno,
 };
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
-use crate::{ShimPlatform, Task, UserPtr, UserPtrMut, syscalls::net::open_flags};
-
-// TODO: add `SO_PROTOCOL` and `SO_DOMAIN` to `SocketOption`, answered for every family as on
-// Linux, and drop these.
-/// `SO_PROTOCOL`, which [`SocketOption`] does not have.
-const SO_PROTOCOL: u32 = 38;
-/// `SO_DOMAIN`, which [`SocketOption`] does not have.
-const SO_DOMAIN: u32 = 39;
-
-const ANY_ADDRESS: VsockAddress = VsockAddress {
-    cid: VsockCid::ANY,
-    port: VsockPort::ANY,
-};
+use crate::{ShimPlatform, UserPtr, UserPtrMut, syscalls::net::open_flags};
 
 /// Parses a `sockaddr_vm` of `bytes.len()` bytes as Linux does: the whole structure, of family
 /// `AF_VSOCK`, with no flags but `VMADDR_FLAG_TO_HOST`. Like Linux, the reserved and zero bytes
@@ -72,23 +50,6 @@ fn copy_sockaddr<Platform: ShimPlatform>(
     sockaddr
         .to_owned_slice::<Platform>(addrlen)
         .ok_or(Errno::EFAULT)
-}
-
-/// Copies a bind's address, which must be a vsock address (else `EINVAL`).
-pub(super) fn read_bind_address<Platform: ShimPlatform>(
-    sockaddr: UserPtr<u8>,
-    addrlen: usize,
-) -> Result<VsockAddress, Errno> {
-    parse_sockaddr(&copy_sockaddr::<Platform>(sockaddr, addrlen)?)
-}
-
-/// Copies a connect's address, returning it if it is a vsock address; see
-/// [`Task::vsock_connect`] for an invalid one.
-pub(super) fn read_connect_address<Platform: ShimPlatform>(
-    sockaddr: UserPtr<u8>,
-    addrlen: usize,
-) -> Result<Option<VsockAddress>, Errno> {
-    Ok(parse_sockaddr(&copy_sockaddr::<Platform>(sockaddr, addrlen)?).ok())
 }
 
 /// Copies a `sendto`'s destination, never parsing it, and returns whether there is one: a
@@ -125,8 +86,7 @@ pub(super) fn read_sockaddr<Platform: ShimPlatform>(
     sockaddr: UserPtr<u8>,
     addrlen: usize,
 ) -> Result<VsockAddress, Errno> {
-    let addr = super::read_from_user::<SockAddrVm, Platform>(sockaddr, addrlen)?;
-    parse_sockaddr(addr.as_bytes())
+    parse_sockaddr(&copy_sockaddr::<Platform>(sockaddr, addrlen)?)
 }
 
 /// Writes `addr`, truncated to `capacity` bytes, to `dst`, returning its full length.
@@ -150,16 +110,6 @@ pub(super) fn write_sockaddr<Platform: ShimPlatform>(
     Ok(bytes.len())
 }
 
-fn receive_nonblocking(flags: ReceiveFlags) -> Result<bool, Errno> {
-    let unsupported =
-        ReceiveFlags::OOB | ReceiveFlags::ERRQUEUE | ReceiveFlags::PEEK | ReceiveFlags::WAITALL;
-    if flags.intersects(unsupported) {
-        log_unsupported!("vsock receive flags {flags:?}");
-        return Err(Errno::EOPNOTSUPP);
-    }
-    Ok(flags.contains(ReceiveFlags::DONTWAIT))
-}
-
 pub(super) fn create_request(
     ty: SockType,
     protocol: u8,
@@ -176,228 +126,6 @@ pub(super) fn create_request(
         socket_type: SocketType::Stream,
         flags: open_flags(flags),
     })
-}
-
-pub(super) fn io_errno(error: FdIoError) -> Errno {
-    match error {
-        FdIoError::Socket(error) => error.into(),
-        FdIoError::Broker(error) => super::fd_cache::fd_errno(error, Errno::ENOBUFS),
-        FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
-        FdIoError::Wait(WaitError::TimedOut) => Errno::ETIMEDOUT,
-        FdIoError::Fault => Errno::EFAULT,
-        FdIoError::File(_) | FdIoError::Unix(_) | FdIoError::TimedSocketInterrupted => Errno::EIO,
-    }
-}
-
-impl<Platform: ShimPlatform> Task<Platform> {
-    fn vsock_request(&self, fd: FdInfo, operation: VsockOperation) -> Result<FdResponse, Errno> {
-        match self.fd_request(FdOperation::Vsock {
-            socket: fd.into(),
-            operation,
-        })? {
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            response => Ok(response),
-        }
-    }
-
-    pub(super) fn vsock_control(&self, fd: FdInfo, operation: VsockOperation) -> Result<(), Errno> {
-        match self.vsock_request(fd, operation)? {
-            FdResponse::Done => Ok(()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    /// Accepts on a vsock listener; an interrupted accept is not restarted.
-    pub(super) fn vsock_accept(
-        &self,
-        fd: FdInfo,
-        flags: litebox_broker_protocol::fs::FileOpenFlags,
-        cloexec: bool,
-    ) -> Result<FdResponse, Errno> {
-        let response = self
-            .global
-            .litebox
-            .wait_fd(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                Events::IN,
-                |listener| FdOperation::Create {
-                    object: litebox_broker_protocol::fd::FdCreate::AcceptVsock { listener, flags },
-                    cloexec,
-                },
-                None,
-            )
-            .map_err(|error| match error {
-                FdIoError::Wait(WaitError::Interrupted) => Errno::EINTR,
-                error => io_errno(error),
-            })?;
-        match response {
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            response => Ok(response),
-        }
-    }
-
-    pub(super) fn vsock_connect(
-        &self,
-        fd: FdInfo,
-        address: Option<VsockAddress>,
-    ) -> Result<(), Errno> {
-        // The broker uses ANY to check socket state before rejecting an invalid address.
-        let response = self
-            .global
-            .litebox
-            .wait_fd(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                Events::IN | Events::OUT,
-                |socket| FdOperation::Vsock {
-                    socket,
-                    operation: if matches!(socket, FdIoTarget::Retry(_)) {
-                        VsockOperation::CheckConnect
-                    } else {
-                        VsockOperation::Connect(address.unwrap_or(ANY_ADDRESS))
-                    },
-                },
-                Some(|socket| FdOperation::Vsock {
-                    socket,
-                    operation: VsockOperation::CancelConnect,
-                }),
-            )
-            .map_err(io_errno)?;
-        match response {
-            FdResponse::Done => Ok(()),
-            FdResponse::Connecting => Err(Errno::EINPROGRESS),
-            FdResponse::ConnectInterrupted => Err(Errno::EINTR),
-            FdResponse::SocketFailed(SocketError::NetworkUnreachable) if address.is_none() => {
-                Err(Errno::EINVAL)
-            }
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn vsock_send(
-        &self,
-        fd: FdInfo,
-        buf: impl WriteBuffer,
-        flags: SendFlags,
-        destination: bool,
-    ) -> Result<usize, Errno> {
-        if flags.contains(SendFlags::OOB) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let send = |buf: &dyn WriteBuffer, nonblocking| {
-            self.global.litebox.fd_vsock_send(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                buf,
-                nonblocking,
-            )
-        };
-        if destination {
-            // An empty send checks the state only.
-            return Err(match send(&&[][..], true) {
-                Ok(_) | Err(FdIoError::Socket(SocketError::Shutdown)) => Errno::EISCONN,
-                Err(FdIoError::Socket(SocketError::NotConnected)) => Errno::EOPNOTSUPP,
-                Err(error) => io_errno(error),
-            });
-        }
-        send(&buf, flags.contains(SendFlags::DONTWAIT)).map_err(io_errno)
-    }
-
-    pub(super) fn vsock_receive(
-        &self,
-        fd: FdInfo,
-        cx: &WaitContext<'_, Platform>,
-        buf: impl ReadBuffer,
-        flags: ReceiveFlags,
-    ) -> Result<usize, Errno> {
-        self.global
-            .litebox
-            .fd_vsock_receive(
-                self.pending_fd_child(),
-                fd,
-                cx,
-                buf,
-                receive_nonblocking(flags)?,
-            )
-            .map_err(io_errno)
-    }
-
-    /// Checks the socket state before reporting a receive fault, without consuming data.
-    pub(super) fn vsock_probe(
-        &self,
-        fd: FdInfo,
-        cx: &WaitContext<'_, Platform>,
-        flags: ReceiveFlags,
-    ) -> Result<bool, Errno> {
-        let nonblocking = receive_nonblocking(flags)?;
-        match self
-            .global
-            .litebox
-            .wait_fd(
-                self.pending_fd_child(),
-                fd,
-                cx,
-                Events::IN,
-                |socket| FdOperation::Vsock {
-                    socket,
-                    operation: VsockOperation::Probe { nonblocking },
-                },
-                None,
-            )
-            .map_err(io_errno)?
-        {
-            FdResponse::Io(count) => Ok(count != 0),
-            FdResponse::SocketFailed(error) => Err(error.into()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn vsock_name(&self, fd: FdInfo, peer: bool) -> Result<VsockAddress, Errno> {
-        match self.vsock_request(fd, VsockOperation::Name { peer })? {
-            FdResponse::VsockName(Some(address)) => Ok(address),
-            FdResponse::VsockName(None) if peer => Err(Errno::ENOTCONN),
-            FdResponse::VsockName(None) => Ok(ANY_ADDRESS),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn vsock_getsockopt(
-        &self,
-        fd: FdInfo,
-        level: u32,
-        optname: u32,
-        optval: UserPtrMut<u8>,
-        len: u32,
-    ) -> Result<usize, Errno> {
-        if level != SocketOptionLevel::SOCKET as u32 {
-            return Err(Errno::ENOPROTOOPT);
-        }
-        let value: u32 = match optname {
-            SO_DOMAIN => AddressFamily::VSOCK as u32,
-            SO_PROTOCOL => 0,
-            _ => match SocketOption::try_from(optname) {
-                Ok(SocketOption::TYPE) => SockType::Stream as u32,
-                Ok(SocketOption::ERROR) => {
-                    match self.vsock_request(fd, VsockOperation::TakeError)? {
-                        FdResponse::SocketError(error) => {
-                            error.map_or(0, |error| i32::from(Errno::from(error)).cast_unsigned())
-                        }
-                        _ => return Err(Errno::EIO),
-                    }
-                }
-                _ => {
-                    log_unsupported!("vsock getsockopt(optname = {optname})");
-                    return Err(Errno::ENOPROTOOPT);
-                }
-            },
-        };
-        super::write_to_user::<_, Platform>(value, optval, len)
-    }
 }
 
 #[cfg(test)]

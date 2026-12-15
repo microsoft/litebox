@@ -34,9 +34,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use hashbrown::HashMap;
 use litebox_broker_protocol::ObjectHandle;
-use litebox_broker_protocol::fd::{
-    FdIoTarget, FdKind, FdPeer, FdResponse, GuestFd, ReceivedFd, UnixOperation,
-};
+use litebox_broker_protocol::fd::{FdKind, FdPeer, FdResponse, GuestFd, ReceivedFd};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FileStatusFlags, FileUser, PathAnchor,
 };
@@ -45,8 +43,9 @@ use litebox_broker_protocol::socket::{
     ShutdownMode, SocketOptionName, SocketOptionValue, SocketType,
 };
 use litebox_broker_protocol::unix_socket::{
-    MAX_UNIX_SOCKET_BACKLOG, MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE,
-    UNIX_SOCKET_NAME_SLOT, UnixSocketError, UnixSocketName,
+    MAX_UNIX_SOCKET_BACKLOG, MAX_UNIX_SOCKET_OBJECTS, MAX_UNIX_SOCKET_TRANSFER_SIZE,
+    ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UNIX_SOCKET_NAME_SLOT, UnixSocketError,
+    UnixSocketName,
 };
 use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use spin::{Mutex, MutexGuard, rwlock::RwLock};
@@ -140,17 +139,40 @@ pub fn create_pair(
     }
 }
 
+pub(crate) enum UnixOperation {
+    Bind {
+        user: FileUser,
+        mode: FileMode,
+    },
+    Listen(u32),
+    Connect {
+        user: FileUser,
+    },
+    Shutdown(ShutdownMode),
+    Name {
+        peer: bool,
+    },
+    SetOption(SocketOptionValue),
+    GetOption(SocketOptionName),
+    Send {
+        fds: u8,
+        address_length: u8,
+        user: FileUser,
+        nonblocking: bool,
+        more: bool,
+    },
+}
+
 impl BrokerProcess {
     /// Accepts on the retained listener and installs the connection in this table.
-    pub fn fd_accept_unix(
+    pub(crate) fn accept_unix_fd(
         &self,
-        listener: FdIoTarget,
+        file: OpenFile,
         flags: FileOpenFlags,
         peer: Option<&mut dyn ReadBuffer>,
         cloexec: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let file = self.io_target(listener)?;
         let lease = Lease::new(&file, ObjectRights::WAIT)?;
         let pending = self.reserve_fds::<1>(cloexec)?;
         if peer
@@ -159,6 +181,11 @@ impl BrokerProcess {
         {
             return Err(BrokerError::InvalidArgument);
         }
+        let interest = if peer.is_some() {
+            ReadinessFlags::READ | ReadinessFlags::WRITE
+        } else {
+            ReadinessFlags::READ
+        };
         match accept(self, &lease, flags, peer, readiness) {
             Ok(Ok((handle, peer))) => {
                 let kind = FdKind::Unix(lease.socket.kind);
@@ -173,24 +200,20 @@ impl BrokerProcess {
             }
             Ok(Err(error)) => Ok(FdResponse::UnixFailed(error)),
             Err(BrokerError::WouldBlock) => {
-                self.unix_would_block(file, &lease, SocketOptionName::ReceiveTimeout)
+                self.unix_would_block(file, &lease, SocketOptionName::ReceiveTimeout, interest)
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Operates on a Unix descriptor, keeping its open file alive across waits and windows.
-    pub fn fd_unix(
+    pub(crate) fn unix_fd(
         &self,
-        target: FdIoTarget,
+        mut file: OpenFile,
         operation: UnixOperation,
         buffer: Option<&mut (impl ReadBuffer + WriteBuffer)>,
-        readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
         use UnixOperation as Op;
-        let mut file = self.io_target(target)?;
         let rights = match operation {
-            Op::Receive { .. } => ObjectRights::WAIT,
             Op::Name { .. } | Op::GetOption(_) => ObjectRights::WAIT | ObjectRights::WRITE,
             _ => ObjectRights::WRITE,
         };
@@ -216,7 +239,12 @@ impl BrokerProcess {
                 };
                 match connect(self, &lease, &address, user) {
                     Err(BrokerError::WouldBlock) => {
-                        return self.unix_would_block(file, &lease, SocketOptionName::SendTimeout);
+                        return self.unix_would_block(
+                            file,
+                            &lease,
+                            SocketOptionName::SendTimeout,
+                            ReadinessFlags::READ | ReadinessFlags::WRITE,
+                        );
                     }
                     result => done(result?),
                 }
@@ -255,10 +283,16 @@ impl BrokerProcess {
                 let fds = usize::from(fds);
                 let address_length = usize::from(address_length);
                 let offset = address_length + fds * size_of::<u32>();
-                let length = buffer
+                let requested = buffer
                     .len()
                     .checked_sub(offset)
                     .ok_or(BrokerError::InvalidArgument)?;
+                let length = if socket.kind == SocketType::Stream {
+                    requested.min(CAPACITY)
+                } else {
+                    requested
+                };
+                let more = more || length < requested;
                 if more && (length == 0 || socket.kind != SocketType::Stream) {
                     return Err(BrokerError::InvalidArgument);
                 }
@@ -287,96 +321,247 @@ impl BrokerProcess {
                         Err(error) => return Ok(FdResponse::UnixFailed(error)),
                     }
                 };
-                match send(
+                let data = (&*buffer).sub_buffer(offset, length);
+                let result = send(
                     self,
                     &lease,
                     address.as_ref(),
                     &mut carrying,
-                    &(&*buffer).sub_buffer(offset, length),
+                    &data,
                     user,
                     nonblocking,
-                ) {
-                    Ok(Ok(count)) => {
-                        let transferred = bounded_count(count);
-                        if socket.kind == SocketType::Stream
-                            && count != 0
-                            && !nonblocking
-                            && !lease.nonblocking
-                            && (more || count < length)
-                        {
-                            self.retain_io(file)
-                                .map_or(FdResponse::Io(transferred), |retry| FdResponse::Continue {
-                                    retry,
-                                    transferred,
-                                })
-                        } else {
-                            FdResponse::Io(transferred)
-                        }
-                    }
-                    Ok(Err(error)) => FdResponse::UnixFailed(error),
-                    Err(BrokerError::WouldBlock) => {
-                        if !carrying.is_empty() {
-                            file.unix_send = Some(carrying);
-                        }
-                        return self.unix_would_block(file, &lease, SocketOptionName::SendTimeout);
-                    }
-                    Err(error) => return Err(error),
+                );
+                let may_continue =
+                    socket.kind == SocketType::Stream && !nonblocking && !lease.nonblocking;
+                return self.finish_unix_send(
+                    file,
+                    &lease,
+                    carrying,
+                    result,
+                    may_continue.then_some(if more { usize::MAX } else { length }),
+                );
+            }
+        })
+    }
+
+    pub(crate) fn receive_unix_fd(
+        &self,
+        file: OpenFile,
+        buffer: &mut (impl ReadBuffer + WriteBuffer),
+        capacity: u32,
+        writable: u32,
+        mut options: ReceiveOptions,
+        readiness: &Arc<dyn ReadinessSink>,
+    ) -> Result<FdResponse> {
+        let lease = Lease::new(&file, ObjectRights::WAIT)?;
+        let capacity = capacity as usize;
+        let max_fds = options.max_fds as usize;
+        let fd_offset = capacity
+            .checked_add(usize::from(options.source) * UNIX_SOCKET_NAME_SLOT)
+            .ok_or(BrokerError::InvalidArgument)?;
+        if max_fds > MAX_UNIX_SOCKET_OBJECTS as usize
+            || fd_offset
+                .checked_add(max_fds * ReceivedFd::STRIDE)
+                .is_none_or(|len| len > buffer.len())
+        {
+            return Err(BrokerError::InvalidArgument);
+        }
+        let stream = lease.socket.kind == SocketType::Stream;
+        options.source &= !stream;
+        let len = capacity.min(CAPACITY);
+        let probe = stream && len != 0 && writable == 0;
+        let mut probe_buffer = [0];
+        let mut data = (&mut *buffer).sub_buffer(
+            0,
+            if stream {
+                len.min(writable as usize)
+            } else {
+                len
+            },
+        );
+        // Looked up before taking any data, which a failure must not lose.
+        let allowed = self
+            .core
+            .policy
+            .principal_object_rights(self.caller_credential)?;
+        let result = if probe {
+            receive(
+                &lease,
+                &mut probe_buffer,
+                ReceiveOptions {
+                    peek: true,
+                    source: false,
+                    max_fds: 0,
+                    ..options
+                },
+            )
+        } else {
+            receive(&lease, &mut data, options)
+        };
+        Ok(match result {
+            Ok(Ok((received, _))) if probe => {
+                if received.received == 0 {
+                    FdResponse::Io(0)
+                } else {
+                    FdResponse::Fault
                 }
             }
-            Op::Receive {
-                capacity, options, ..
-            } => {
-                let buffer = buffer.ok_or(BrokerError::InvalidArgument)?;
-                let capacity = capacity as usize;
-                let max_fds = options.max_fds as usize;
-                let fd_offset = capacity
-                    .checked_add(usize::from(options.source) * UNIX_SOCKET_NAME_SLOT)
-                    .ok_or(BrokerError::InvalidArgument)?;
-                if max_fds > MAX_UNIX_SOCKET_OBJECTS as usize
-                    || fd_offset
-                        .checked_add(max_fds * ReceivedFd::STRIDE)
-                        .is_none_or(|len| len > buffer.len())
-                {
-                    return Err(BrokerError::InvalidArgument);
+            Ok(Ok((received, delivery))) => {
+                let source_length = if let Some(source) = received.source {
+                    write_name(buffer, capacity, &source)?
+                } else {
+                    0
+                };
+                let (fds, truncated) = delivery.install(self, options, allowed, readiness);
+                for (index, fd) in fds.iter().enumerate() {
+                    buffer
+                        .copy_from_slice_at(fd_offset + index * ReceivedFd::STRIDE, &fd.encode())?;
                 }
-                // Looked up before taking any data, which a failure must not lose.
-                let allowed = self
-                    .core
-                    .policy
-                    .principal_object_rights(self.caller_credential)?;
-                match receive(&lease, &mut (&mut *buffer).sub_buffer(0, capacity), options) {
-                    Ok(Ok((received, delivery))) => {
-                        let source_length = if let Some(source) = received.source {
-                            write_name(buffer, capacity, &source)?
-                        } else {
-                            0
-                        };
-                        let (fds, truncated) = delivery.install(self, options, allowed, readiness);
-                        for (index, fd) in fds.iter().enumerate() {
-                            buffer.copy_from_slice_at(
-                                fd_offset + index * ReceivedFd::STRIDE,
-                                &fd.encode(),
-                            )?;
-                        }
-                        FdResponse::UnixReceived {
-                            received: bounded_count(received.received),
-                            length: bounded_count(received.length),
-                            source_length,
-                            fds: bounded_count(fds.len()),
-                            truncated,
-                        }
-                    }
-                    Ok(Err(error)) => FdResponse::UnixFailed(error),
-                    Err(BrokerError::WouldBlock) => {
-                        return self.unix_would_block(
-                            file,
-                            &lease,
-                            SocketOptionName::ReceiveTimeout,
-                        );
-                    }
-                    Err(error) => return Err(error),
+                FdResponse::UnixReceived {
+                    received: bounded_count(received.received),
+                    length: bounded_count(received.length),
+                    source_length,
+                    fds: bounded_count(fds.len()),
+                    truncated,
                 }
             }
+            Ok(Err(error)) => FdResponse::UnixFailed(error),
+            Err(BrokerError::WouldBlock) => {
+                return self.unix_would_block(
+                    file,
+                    &lease,
+                    SocketOptionName::ReceiveTimeout,
+                    ReadinessFlags::READ | ReadinessFlags::WRITE,
+                );
+            }
+            Err(error) => return Err(error),
+        })
+    }
+
+    pub(crate) fn unix_peer_credentials(file: &OpenFile) -> Result<FdResponse> {
+        let lease = Lease::new(file, ObjectRights::WAIT | ObjectRights::WRITE)?;
+        Ok(
+            if lease.socket.kind == SocketType::Datagram || name(&lease.socket, true).is_ok() {
+                FdResponse::UnixFailed(UnixSocketError::Unsupported)
+            } else {
+                FdResponse::NoPeerCredentials
+            },
+        )
+    }
+
+    pub(crate) fn fd_unix_plain_io(
+        &self,
+        file: OpenFile,
+        socket_type: SocketType,
+        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
+        write: bool,
+        more: bool,
+        valid: u32,
+    ) -> Result<FdResponse> {
+        let stream = socket_type == SocketType::Stream;
+        let limit = if write && !stream {
+            MAX_UNIX_SOCKET_TRANSFER_SIZE
+        } else {
+            UNIX_SOCKET_BUFFER_SIZE
+        } as usize;
+        if write && !stream && (more || buffer.len() > limit) {
+            return Ok(FdResponse::UnixFailed(UnixSocketError::MessageTooLarge));
+        }
+        let len = buffer.len().min(limit);
+        if len > valid as usize {
+            return Ok(FdResponse::Fault);
+        }
+        let lease = Lease::new(
+            &file,
+            if write {
+                ObjectRights::WRITE
+            } else {
+                ObjectRights::WAIT
+            },
+        )?;
+        if write {
+            let mut carrying = Carrying::default();
+            // With no destination, send does not resolve a path using this user.
+            let result = send(
+                self,
+                &lease,
+                None,
+                &mut carrying,
+                &(&*buffer).sub_buffer(0, len),
+                FileUser::ROOT,
+                false,
+            );
+            let more = more || len < buffer.len();
+            Ok(
+                match self.finish_unix_send(
+                    file,
+                    &lease,
+                    carrying,
+                    result,
+                    (stream && !lease.nonblocking).then_some(if more { usize::MAX } else { len }),
+                )? {
+                    FdResponse::UnixFailed(UnixSocketError::BrokenPipe) if stream => {
+                        FdResponse::WriteClosed
+                    }
+                    response => response,
+                },
+            )
+        } else {
+            let options = ReceiveOptions {
+                peek: false,
+                source: false,
+                nonblocking: false,
+                cloexec: false,
+                max_fds: 0,
+            };
+            match receive(&lease, &mut (&mut *buffer).sub_buffer(0, len), options) {
+                Ok(Ok((result, _))) => Ok(FdResponse::Io(bounded_count(result.received))),
+                Ok(Err(error)) => Ok(FdResponse::UnixFailed(error)),
+                Err(BrokerError::WouldBlock) => self.unix_would_block(
+                    file,
+                    &lease,
+                    SocketOptionName::ReceiveTimeout,
+                    ReadinessFlags::READ | ReadinessFlags::WRITE,
+                ),
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    fn finish_unix_send(
+        &self,
+        mut file: OpenFile,
+        lease: &Lease,
+        carrying: Carrying,
+        result: Result<UnixSocketResult<usize>>,
+        continue_below: Option<usize>,
+    ) -> Result<FdResponse> {
+        Ok(match result {
+            Ok(Ok(count)) => {
+                let transferred = bounded_count(count);
+                if count != 0 && continue_below.is_some_and(|length| count < length) {
+                    self.retain_io(file)
+                        .map_or(FdResponse::Io(transferred), |retry| FdResponse::Continue {
+                            retry,
+                            transferred,
+                        })
+                } else {
+                    FdResponse::Io(transferred)
+                }
+            }
+            Ok(Err(error)) => FdResponse::UnixFailed(error),
+            Err(BrokerError::WouldBlock) => {
+                if !carrying.is_empty() {
+                    file.unix_send = Some(carrying);
+                }
+                return self.unix_would_block(
+                    file,
+                    lease,
+                    SocketOptionName::SendTimeout,
+                    ReadinessFlags::READ | ReadinessFlags::WRITE,
+                );
+            }
+            Err(error) => return Err(error),
         })
     }
 
@@ -385,6 +570,7 @@ impl BrokerProcess {
         file: OpenFile,
         lease: &Lease,
         option: SocketOptionName,
+        interest: ReadinessFlags,
     ) -> Result<FdResponse> {
         let (SocketOptionValue::ReceiveTimeout(timeout) | SocketOptionValue::SendTimeout(timeout)) =
             lease.socket.state.lock().options.get(option)?
@@ -393,10 +579,11 @@ impl BrokerProcess {
         };
         let object = file.identity;
         let retry = self.retain_io(file)?;
-        Ok(FdResponse::UnixWouldBlock {
+        Ok(FdResponse::SocketWouldBlock {
             object,
             retry,
             timeout,
+            interest,
         })
     }
 }

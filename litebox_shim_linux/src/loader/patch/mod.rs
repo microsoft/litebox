@@ -25,7 +25,7 @@ use alloc::{
 use core::ops::Range;
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FdInfo, FileTarget},
+    fd::{FdInfo, FdIoMode, FileTarget},
     fs::FileStatus,
     segment::SegmentId,
 };
@@ -83,6 +83,10 @@ enum ElfPatchInit {
     AlreadyTracked,
     /// The file is not a patchable ELF; nothing is cached.
     Untracked,
+    /// The broker rejected a non-file descriptor before the mapping can be placed.
+    NotAFile,
+    /// The broker no longer resolves the mapping's descriptor to this file.
+    StaleFile,
     /// The file is a pre-patched `ET_DYN`, but this mapping does not reveal its load base.
     MissingLoadBase,
     /// The file carries malformed ELF or LiteBox trampoline metadata.
@@ -185,7 +189,13 @@ impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
     pub(crate) fn read(&self, buf: impl ReadBuffer, offset: usize) -> Result<usize, Errno> {
         match self {
             Self::Private(file) => Ok(file.read(buf, Some(offset), None)?),
-            Self::Guest(task, info) => task.read_broker_fd(*info, buf, Some(offset)),
+            Self::Guest(task, info) => task.read_broker_fd(
+                info.number,
+                buf,
+                Some(offset),
+                FdIoMode::Map,
+                Some(info.handle),
+            ),
         }
     }
 
@@ -397,7 +407,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let metadata = if (syscall_entry != 0 || !prot.contains(ProtFlags::PROT_EXEC))
             && !self.global.elf_patch_cache.lock().contains_key(&key)
         {
-            Some(Self::read_elf_patch_metadata(file, offset))
+            let metadata = Self::read_elf_patch_metadata(file, offset);
+            match metadata {
+                Err(ElfPatchInit::NotAFile) => return Err(Errno::ENODEV),
+                Err(ElfPatchInit::StaleFile) => return Err(Errno::EBADF),
+                metadata => Some(metadata),
+            }
         } else {
             None
         };
@@ -692,6 +707,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let mut ehdr_buf = [0u8; core::mem::size_of::<FileHeader64<LittleEndian>>()];
         match file.read(&mut ehdr_buf, 0) {
             Ok(n) if n == ehdr_buf.len() => {}
+            Err(Errno::ENODEV) => return Err(ElfPatchInit::NotAFile),
+            Err(Errno::EBADF) => return Err(ElfPatchInit::StaleFile),
             _ => return Err(ElfPatchInit::Untracked), // Not readable or short read, skip
         }
 

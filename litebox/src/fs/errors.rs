@@ -178,6 +178,8 @@ pub enum SharedObjectError {
     NotForReading,
     #[error("this platform or file system cannot share the file's pages")]
     Unsupported,
+    #[error("the descriptor does not name a file")]
+    NotAFile,
     #[error("out of host shared memory")]
     NoMemory,
     #[error("I/O error")]

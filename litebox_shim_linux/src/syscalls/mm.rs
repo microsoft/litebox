@@ -14,14 +14,14 @@ use litebox_common_linux::{
     mm::MmapPlacement,
     vmem::{MappingError, SharedObjectMapping, VmemProtectError},
 };
-use litebox_platform::buffer::Buffer as _;
+use litebox_platform::buffer::{Buffer as _, ReadBuffer as _};
 
 use crate::ShimPlatform;
 use crate::Task;
 use crate::UserPtrMut;
 use crate::guest_buffer::GuestReadBuffer;
 use crate::loader::patch::MappedFile;
-use litebox_broker_protocol::fd::{FdKind, GuestFd};
+use litebox_broker_protocol::{fd::GuestFd, fs::MAX_FILE_TRANSFER_SIZE};
 
 pub(crate) fn prot_flags_from_permissions(permissions: MemoryRegionPermissions) -> ProtFlags {
     let mut prot = ProtFlags::PROT_NONE;
@@ -75,10 +75,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         fd: i32,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
+        // Deferred ELF patch state is still keyed by the cached identity, not by descriptor number.
         let info = self.fd(fd)?;
-        if info.kind != FdKind::File {
-            return Err(Errno::ENODEV);
-        }
         self.do_mmap_resolved_file(
             suggested_addr,
             len,
@@ -122,6 +120,32 @@ impl<Platform: ShimPlatform> Task<Platform> {
         file: &MappedFile<'_, Platform>,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
+        let file_read_errno = |error| {
+            if error == Errno::EISDIR {
+                Errno::ENODEV
+            } else {
+                error
+            }
+        };
+        let first_window = if matches!(file, MappedFile::Guest(..))
+            && suggested_addr.is_some()
+            && flags.contains(MapFlags::MAP_FIXED)
+            && !flags.contains(MapFlags::MAP_FIXED_NOREPLACE)
+        {
+            // Read before replacing pages: the cached file kind can be stale and ELF metadata
+            // reads may have been skipped, so this is the first read that can fail (e.g. ENODEV).
+            let window = len.min(MAX_FILE_TRANSFER_SIZE as usize);
+            let mut bytes = alloc::vec::Vec::new();
+            bytes.try_reserve_exact(window).map_err(|_| Errno::ENOMEM)?;
+            bytes.resize(window, 0);
+            let count = file
+                .read(bytes.as_mut_slice(), offset)
+                .map_err(file_read_errno)?;
+            bytes.truncate(count);
+            Some(bytes)
+        } else {
+            None
+        };
         let mut read_error = None;
         let op = |ptr: UserPtrMut<u8>| -> Result<usize, MappingError> {
             // A malicious user may unmap ptr while we are reading, which the
@@ -132,6 +156,16 @@ impl<Platform: ShimPlatform> Task<Platform> {
             };
             let mut buffer = GuestReadBuffer::<Platform>::single(&iov);
             let mut copied = 0;
+            if let Some(bytes) = first_window {
+                if bytes.is_empty() {
+                    return Ok(0);
+                }
+                buffer
+                    .copy_from_slice_at(0, &bytes)
+                    .map_err(|_| MappingError::MemoryAccess)?;
+                copied = bytes.len();
+            }
+            // XXX: A failure on a later read cannot restore pages replaced by MAP_FIXED.
             while copied < len {
                 let size = file
                     .read(
@@ -139,11 +173,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         offset + copied,
                     )
                     .map_err(|error| {
-                        read_error = Some(if error == Errno::EISDIR {
-                            Errno::ENODEV
-                        } else {
-                            error
-                        });
+                        read_error = Some(file_read_errno(error));
                         MappingError::MemoryAccess
                     })?;
                 if size == 0 {
@@ -240,7 +270,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<UserPtrMut<u8>, Errno> {
         use litebox::fs::errors::SharedObjectError;
 
-        let descriptor = self.fd(fd)?;
         let wants_write = prot.contains(ProtFlags::PROT_WRITE);
         let object = match self.global.litebox.fd_shared_object::<_, PAGE_SIZE>(
             self.pending_fd_child(),
@@ -251,18 +280,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         ) {
             Ok(object) => object,
             Err(SharedObjectError::Unsupported) if !wants_write => {
-                let info = descriptor;
-                if info.kind == FdKind::File {
-                    return self.do_mmap_resolved_file(
-                        suggested_addr,
-                        len,
-                        prot,
-                        flags,
-                        &MappedFile::Guest(self, info),
-                        offset,
-                    );
-                }
-                return Err(Errno::ENODEV);
+                return self.do_mmap_file(suggested_addr, len, prot, flags, fd, offset);
             }
             Err(error) => return Err(error.into()),
         };
@@ -505,6 +523,56 @@ mod tests {
         );
         task.sys_munmap(addr, 0x1000).unwrap();
         task.sys_close(fd).unwrap();
+    }
+
+    #[test]
+    fn fixed_mapping_rejects_nonfiles_before_replacing_pages() {
+        use crate::loader::patch::MappedFile;
+        use litebox_common_linux::{AddressFamily, SockFlags, SockType};
+
+        let task = init_platform();
+        let len = super::PAGE_SIZE;
+        let addr = task
+            .sys_mmap(
+                0,
+                len,
+                ProtFlags::PROT_READ_WRITE,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_ANON,
+                -1,
+                0,
+            )
+            .unwrap();
+        addr.write_slice_at_offset::<Platform>(0, b"keep").unwrap();
+        let (pipe, writer) = task.do_pipe2(OFlags::NONBLOCK, |_, _| Ok(())).unwrap();
+        let socket = task
+            .do_socket(AddressFamily::UNIX, SockType::Stream, SockFlags::empty(), 0)
+            .unwrap();
+        for fd in [pipe, socket] {
+            let fd = i32::try_from(fd.0).unwrap();
+            // Exercise the data read directly, as when ELF metadata probing is skipped.
+            let file = MappedFile::Guest(&task, task.fd(fd).unwrap());
+            assert_eq!(
+                task.do_mmap_file_memcpy(
+                    Some(addr.as_usize()),
+                    len,
+                    ProtFlags::PROT_READ_EXEC,
+                    MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED,
+                    &file,
+                    0,
+                )
+                .unwrap_err(),
+                Errno::ENODEV
+            );
+            task.sys_mprotect(addr, len, ProtFlags::PROT_READ_WRITE)
+                .unwrap();
+            assert_eq!(
+                addr.to_owned_slice::<Platform>(4).unwrap().as_ref(),
+                b"keep"
+            );
+            task.sys_close(fd).unwrap();
+        }
+        task.sys_close(i32::try_from(writer.0).unwrap()).unwrap();
+        task.sys_munmap(addr, len).unwrap();
     }
 
     #[test]

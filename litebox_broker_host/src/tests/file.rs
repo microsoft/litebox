@@ -3,7 +3,7 @@
 
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
-use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
+use litebox_broker_protocol::fd::{FdCreate, FdOperation, FdRequest, FdResponse};
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileError, FileMode, FileOpenFlags, FilePathResponse, FileSeekWhence,
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
@@ -340,10 +340,7 @@ fn active_request_queries_file_terminal() {
             BrokerOperation::Fd(FdRequest {
                 pending_child: None,
                 operation: FdOperation::Terminal {
-                    file: FdIoTarget::Number {
-                        fd: first.number,
-                        handle: first.handle,
-                    },
+                    file: first.into(),
                     operation: TerminalOperation::GetSettings,
                 },
             }),

@@ -280,6 +280,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
                 Ok(unsafe { SharedFileObject::take(platform, delivery) }?)
             }
             FdResponse::FileFailed(FileError::InvalidOffset) => Err(SharedObjectError::Overflow),
+            FdResponse::FileFailed(FileError::NotFile) => Err(SharedObjectError::NotAFile),
             FdResponse::FileFailed(error) => Err(error.into()),
             _ => Err(SharedObjectError::Io),
         }

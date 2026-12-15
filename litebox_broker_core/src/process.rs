@@ -3762,7 +3762,9 @@ mod tests {
     use crate::{
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
-    use litebox_broker_protocol::fd::{FdInfo, FdIoTarget, FdKind, FdResponse, PidfdWaitTarget};
+    use litebox_broker_protocol::fd::{
+        FdInfo, FdIoMode, FdIoTarget, FdKind, FdResponse, PidfdWaitTarget,
+    };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
         FileType, FileUser, SetStatusFlagsRequest, decode_directory_entries,
@@ -6410,30 +6412,29 @@ mod tests {
                 &readiness,
             )
             .unwrap();
-        let read_fd = FdIoTarget::Number {
-            fd: reader.number,
-            handle: reader.handle,
-        };
-        let write_fd = FdIoTarget::Number {
-            fd: writer.number,
-            handle: writer.handle,
-        };
+        let read_fd = FdIoTarget::from(reader);
+        let write_fd = FdIoTarget::from(writer);
         let mut bytes = 1u64.to_ne_bytes();
         assert_eq!(
-            target.fd_io(read_fd, &mut bytes[..], true, false),
+            target.fd_io(read_fd, &mut bytes[..], FdIoMode::Write { valid: 8 }, false),
             Err(BrokerError::InvalidRights)
         );
         assert_eq!(
-            target.fd_io(write_fd, &mut bytes[..], false, false),
+            target.fd_io(write_fd, &mut bytes[..], FdIoMode::Read, false),
             Err(BrokerError::InvalidRights)
         );
         assert_eq!(
-            target.fd_io(write_fd, &mut bytes[..], true, false),
+            target.fd_io(
+                write_fd,
+                &mut bytes[..],
+                FdIoMode::Write { valid: 8 },
+                false
+            ),
             Ok(FdResponse::Io(8))
         );
         bytes.fill(0);
         assert_eq!(
-            target.fd_io(read_fd, &mut bytes[..], false, false),
+            target.fd_io(read_fd, &mut bytes[..], FdIoMode::Read, false),
             Ok(FdResponse::Io(8))
         );
         assert_eq!(u64::from_ne_bytes(bytes), 1);

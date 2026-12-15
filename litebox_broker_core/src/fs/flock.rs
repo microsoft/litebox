@@ -139,7 +139,11 @@ mod tests {
         match fs::fd_operation(
             process,
             fd,
-            FdFileOperation::Lock { handle, operation },
+            FdFileOperation::Lock {
+                expected: Some(handle),
+                operation,
+                wait: false,
+            },
             None,
         )? {
             FdResponse::Done => Ok(Ok(())),
