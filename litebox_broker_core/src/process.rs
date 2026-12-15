@@ -5353,6 +5353,7 @@ mod tests {
             PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
                 .with_process_duplication_enabled(true),
         )
+        .with_limits(BrokerCoreLimits::DEFAULT.with_pending_child_limit(1))
         .build()
         .unwrap();
         let parent = broker
@@ -5365,6 +5366,12 @@ mod tests {
             .unwrap()
             .process_id;
         let child = parent.with_pending_child(process_id, Arc::clone).unwrap();
+        assert_eq!(
+            parent
+                .allocate_child_process(AllocateChildRequest::default())
+                .map(|_| ()),
+            Err(BrokerError::WouldBlock)
+        );
         assert_eq!(
             parent.cancel_child_process(ProcessId(process_id.0 + 1)),
             Err(BrokerError::UnknownObject)
