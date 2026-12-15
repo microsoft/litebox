@@ -24,6 +24,9 @@ pub enum BrokerLocalError<E> {
     },
     #[error("broker rejected request: {0}")]
     Broker(#[source] ErrorCode),
+    /// The caller must retire the association before releasing the affected slots.
+    #[error("failed to wipe a shared key buffer")]
+    KeyBufferWipeFailed,
     #[error("copying the transferred bytes faulted")]
     Fault,
 }

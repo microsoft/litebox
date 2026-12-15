@@ -22,11 +22,15 @@ use crate::fs::{
     SeekFileResponse, SetFileTimes, SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest,
     UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
+use crate::key::{
+    AddKeyRequest, JoinSessionKeyringRequest, KeyError, KeyFormat, KeyId, KeyInfo, KeyScope,
+    KeyType, ReadKeyRequest, SearchKeyRequest, UnlinkKeyRequest,
+};
 use crate::message::{
-    BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
-    ProcessGroupResponse, ProcessRequest, ProcessResponse, ReadinessNotification, SegmentRequest,
-    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
-    ThreadRequest, ThreadResponse,
+    BrokerOperation, BrokerResult, FileRequest, FileResponse, KeyRequest, KeyResponse,
+    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
+    ReadinessNotification, SegmentRequest, SegmentResponse, SharedFutexRequest,
+    SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -120,7 +124,38 @@ fn request_codec_round_trips_all_variants() {
             operation,
         })
     };
+    let key = KeyId::new(7).unwrap();
+    let scope = KeyScope::Session;
+    let key_type = KeyType::Data;
+    let buffer = sequence(10, 10);
     let operations = alloc::vec![
+        BrokerOperation::Key(KeyRequest::Search(SearchKeyRequest {
+            scope,
+            key_type,
+            buffer
+        })),
+        BrokerOperation::Key(KeyRequest::Add(AddKeyRequest {
+            scope,
+            key_type,
+            name_length: 4,
+            payload_length: 6,
+            buffer,
+        })),
+        BrokerOperation::Key(KeyRequest::Info { scope, key }),
+        BrokerOperation::Key(KeyRequest::Read(ReadKeyRequest {
+            key,
+            format: KeyFormat::Raw,
+            buffer
+        })),
+        BrokerOperation::Key(KeyRequest::Unlink(UnlinkKeyRequest { scope, key })),
+        BrokerOperation::Key(KeyRequest::Clear(KeyScope::SessionById(key))),
+        BrokerOperation::Key(KeyRequest::KeyringId {
+            scope,
+            create: true
+        }),
+        BrokerOperation::Key(KeyRequest::JoinSessionKeyring(JoinSessionKeyringRequest {
+            name: Some(buffer)
+        })),
         BrokerOperation::Segment(SegmentRequest::Get(GetSegmentRequest {
             key: -7,
             size: u64::MAX,
@@ -1103,7 +1138,20 @@ fn handshake_response_codec_round_trips_all_variants() {
 #[test]
 fn response_codec_round_trips_all_variants() {
     let handle = ObjectHandle(13);
+    let key = KeyId::new(7).unwrap();
     let results = alloc::vec![
+        BrokerResult::Key(KeyResponse::Found(key)),
+        BrokerResult::Key(KeyResponse::Added(key)),
+        BrokerResult::Key(KeyResponse::Info(KeyInfo {
+            key_type: KeyType::Data,
+            size: 32
+        })),
+        BrokerResult::Key(KeyResponse::Read(32)),
+        BrokerResult::Key(KeyResponse::Unlinked),
+        BrokerResult::Key(KeyResponse::Cleared),
+        BrokerResult::Key(KeyResponse::KeyringId(key)),
+        BrokerResult::Key(KeyResponse::JoinedSessionKeyring(key)),
+        BrokerResult::Key(KeyResponse::Failed(KeyError::ShortBuffer(u32::MAX))),
         BrokerResult::Segment(SegmentResponse::Get(SegmentId(53))),
         BrokerResult::Segment(SegmentResponse::Status(SegmentStatus {
             key: -11,
@@ -2632,4 +2680,31 @@ fn decode_rejects_malformed_notification_frames() {
         decode_notification(&trailing),
         Err(WireError::TrailingBytes)
     );
+}
+
+#[test]
+fn key_requests_reject_invalid_ids_and_lengths() {
+    for request in [
+        KeyRequest::Clear(KeyScope::SessionById(KeyId { id: 0 })),
+        KeyRequest::Info {
+            scope: KeyScope::Session,
+            key: KeyId { id: 1 << 31 },
+        },
+        KeyRequest::Add(AddKeyRequest {
+            scope: KeyScope::Session,
+            key_type: KeyType::Data,
+            name_length: 4,
+            payload_length: 4,
+            buffer: sequence(1, 9),
+        }),
+    ] {
+        let request = BrokerRequest {
+            request_id: TEST_REQUEST_ID,
+            operation: BrokerOperation::Key(request),
+        };
+        assert_eq!(
+            decode_request(&encode_request(&request)),
+            Err(WireError::InvalidTag)
+        );
+    }
 }

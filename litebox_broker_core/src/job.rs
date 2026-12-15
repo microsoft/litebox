@@ -37,6 +37,9 @@ pub struct Job {
     pub(crate) segments: Arc<AtomicUsize>,
     /// The page-rounded bytes of those segments.
     pub(crate) segment_bytes: Arc<AtomicU64>,
+    pub(crate) key_bytes: Arc<AtomicU64>,
+    /// Naming a keyring must not keep it alive after the last member leaves.
+    pub(crate) named_session_keyrings: spin::Mutex<Vec<Weak<crate::key::Keyring>>>,
     lifecycle_sink: Option<Arc<dyn ProcessLifecycleSink>>,
 }
 
@@ -62,6 +65,8 @@ impl Job {
             pid_namespaces: Arc::new(AtomicUsize::new(0)),
             segments: Arc::new(AtomicUsize::new(0)),
             segment_bytes: Arc::new(AtomicU64::new(0)),
+            key_bytes: Arc::default(),
+            named_session_keyrings: spin::Mutex::new(Vec::new()),
             lifecycle_sink,
         })
     }

@@ -1804,6 +1804,7 @@ dependencies = [
  "tar-core",
  "tempfile",
  "thiserror 2.0.17",
+ "zeroize",
 ]
 
 [[package]]
@@ -1817,6 +1818,7 @@ dependencies = [
  "litebox_platform",
  "spin 0.9.8",
  "thiserror 2.0.17",
+ "zeroize",
 ]
 
 [[package]]

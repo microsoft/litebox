@@ -40,9 +40,9 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
-    FileRequest, FileResponse, ProcessGroupRequest, ProcessGroupResponse, ProcessRequest,
-    ProcessResponse, SegmentRequest, SegmentResponse, SharedFutexRequest, SharedFutexResponse,
-    SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
+    FileRequest, FileResponse, KeyRequest, KeyResponse, ProcessGroupRequest, ProcessGroupResponse,
+    ProcessRequest, ProcessResponse, SegmentRequest, SegmentResponse, SharedFutexRequest,
+    SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
 };
 use litebox_broker_protocol::process::{
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
@@ -525,7 +525,83 @@ fn handle_request<Memory: SharedMemory>(
             handle_file_request(process, request, shared_buffers, readiness_sink)
                 .map(BrokerResult::File)
         }
+        BrokerOperation::Key(request) => {
+            handle_key_request(process, request, shared_buffers).map(BrokerResult::Key)
+        }
     }
+}
+
+fn handle_key_request<Memory: SharedMemory>(
+    process: &BrokerProcess,
+    request: KeyRequest,
+    shared_buffers: &SharedBufferPool<Memory>,
+) -> RequestResult<KeyResponse> {
+    use litebox_broker_core::key;
+    use litebox_broker_protocol::key::{
+        MAX_KEY_NAME_SIZE, MAX_KEY_READ_SIZE, MAX_KEY_TRANSFER_SIZE,
+    };
+
+    let response = match request {
+        KeyRequest::Search(request) => {
+            let name = read_shared_buffer(shared_buffers, request.buffer, MAX_KEY_NAME_SIZE)?;
+            key::search(process, request.scope, request.key_type, &name)?.map(KeyResponse::Found)
+        }
+        KeyRequest::Add(request) => {
+            let buffer = request.buffer;
+            validate_shared_buffer(buffer, MAX_KEY_TRANSFER_SIZE)?;
+            // A failed read may already have copied part of the payload.
+            let mut data = zeroize::Zeroizing::new(allocate_zeroed(buffer.length() as usize)?);
+            shared_buffers
+                .read_sequence(buffer, 0, &mut data)
+                .map_err(shared_buffer_access_failure)?;
+            let (name, payload) = data
+                .split_at_checked(usize::from(request.name_length))
+                .ok_or(RequestFailure::Abort(ErrorCode::MalformedRequest))?;
+            if payload.len() != usize::from(request.payload_length) {
+                return Err(RequestFailure::Respond(ErrorCode::InvalidArgument));
+            }
+            key::add(process, request.scope, request.key_type, name, payload)?
+                .map(KeyResponse::Added)
+        }
+        KeyRequest::Info { scope, key } => key::info(process, scope, key)?.map(KeyResponse::Info),
+        KeyRequest::Read(request) => {
+            validate_shared_buffer(request.buffer, MAX_KEY_TRANSFER_SIZE)?;
+            let size = request.buffer.length().min(MAX_KEY_READ_SIZE);
+            let mut output = zeroize::Zeroizing::new(allocate_zeroed(size as usize)?);
+            let length = match key::read(process, request.key, request.format, &mut output)? {
+                Ok(length) => length,
+                Err(error) => return Ok(KeyResponse::Failed(error)),
+            };
+            let written = output
+                .get(..length)
+                .ok_or(RequestFailure::Abort(ErrorCode::Internal))?;
+            write_shared_buffer(
+                shared_buffers,
+                request.buffer,
+                written,
+                MAX_KEY_TRANSFER_SIZE,
+            )?;
+            Ok(KeyResponse::Read(
+                u32::try_from(length).expect("key read fits the shared buffer"),
+            ))
+        }
+        KeyRequest::Unlink(request) => {
+            key::unlink(process, request.scope, request.key)?.map(|()| KeyResponse::Unlinked)
+        }
+        KeyRequest::Clear(scope) => key::clear(process, scope)?.map(|()| KeyResponse::Cleared),
+        KeyRequest::KeyringId { scope, create } => {
+            key::keyring_id(process, scope, create)?.map(KeyResponse::KeyringId)
+        }
+        KeyRequest::JoinSessionKeyring(request) => {
+            let name = request
+                .name
+                .map(|name| read_shared_buffer(shared_buffers, name, MAX_KEY_NAME_SIZE))
+                .transpose()?;
+            key::join_session_keyring(process, name.as_deref())?
+                .map(KeyResponse::JoinedSessionKeyring)
+        }
+    };
+    Ok(response.unwrap_or_else(KeyResponse::Failed))
 }
 
 fn handle_thread_request(

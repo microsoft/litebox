@@ -15,6 +15,7 @@ use litebox_broker_core::{
 };
 use litebox_broker_in_process::InProcessBrokerBuilder;
 use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags};
+use litebox_broker_protocol::key::{KeyFormat, KeyScope, KeyType, MAX_KEY_TRANSFER_SIZE};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{RawMutexProvider, WaitWakerProvider};
 use litebox_platform::time::{Instant, SystemTime, TimeProvider};
@@ -120,7 +121,7 @@ fn tar_with_file(path: &str, contents: &[u8]) -> &'static [u8] {
 }
 
 #[test]
-fn litebox_reads_the_root_file_system_and_writes_standard_output() {
+fn litebox_uses_files_stdio_and_session_keys() {
     let stdio = Arc::new(RecordingStdio::default());
     let broker = InProcessBrokerBuilder::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
@@ -131,6 +132,14 @@ fn litebox_reads_the_root_file_system_and_writes_standard_output() {
     .build(Box::leak(Box::new(TestPlatform)))
     .unwrap();
     let (litebox, _process_id, _thread) = broker.create_root_process().unwrap();
+    let key = litebox
+        .add_key(KeyScope::Session, KeyType::Data, b"name", b"secret")
+        .unwrap();
+    let mut output = vec![0xaa; MAX_KEY_TRANSFER_SIZE as usize + 1];
+    let len = litebox.read_key(key, KeyFormat::Raw, &mut output).unwrap();
+    assert_eq!(&output[..len], b"secret");
+    assert!(output[len..].iter().all(|&byte| byte == 0xaa));
+
     let context = Context::new();
 
     let file = litebox

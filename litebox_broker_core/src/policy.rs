@@ -466,6 +466,7 @@ pub struct PolicyEngine {
     vsock_policy: VsockPolicy,
     process_duplication_enabled: bool,
     tcp_interception_port: Option<u16>,
+    key_access: bool,
 }
 
 impl PolicyEngine {
@@ -477,6 +478,7 @@ impl PolicyEngine {
             vsock_policy: VsockPolicy::deny(),
             process_duplication_enabled: false,
             tcp_interception_port: None,
+            key_access: true,
         }
     }
 
@@ -532,13 +534,30 @@ impl PolicyEngine {
         self.tcp_interception_port
     }
 
+    /// On by default. Keys need no object rights, so this governs them instead.
+    #[must_use]
+    pub const fn with_key_access(mut self, enabled: bool) -> Self {
+        self.key_access = enabled;
+        self
+    }
+
+    pub(crate) fn authorize_key_access(
+        &self,
+        caller_credential: CallerCredential,
+    ) -> Result<(), BrokerError> {
+        if !self.key_access {
+            return Err(BrokerError::PolicyDenied);
+        }
+        self.profile_rights(caller_credential).map(|_| ())
+    }
+
     /// Returns whether a process may duplicate itself into a child process.
     #[must_use]
     pub const fn process_duplication_enabled(&self) -> bool {
         self.process_duplication_enabled
     }
 
-    pub(crate) fn principal_object_rights(
+    fn profile_rights(
         &self,
         caller_credential: CallerCredential,
     ) -> Result<ObjectRights, BrokerError> {
@@ -549,6 +568,14 @@ impl PolicyEngine {
             (PolicyProfile::HostGuaranteed { rights }, CallerCredential::HostGuaranteed) => rights,
             _ => return Err(BrokerError::PolicyDenied),
         };
+        Ok(rights)
+    }
+
+    pub(crate) fn principal_object_rights(
+        &self,
+        caller_credential: CallerCredential,
+    ) -> Result<ObjectRights, BrokerError> {
+        let rights = self.profile_rights(caller_credential)?;
         if rights.is_empty() {
             return Err(BrokerError::PolicyDenied);
         }
@@ -686,11 +713,16 @@ mod tests {
 
     #[test]
     fn static_policy_allows_configured_principal_rights() {
-        let policy = PolicyEngine::with_unauthenticated_rights(ObjectRights::all());
+        let policy =
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all()).with_key_access(false);
 
         assert_eq!(
             policy.principal_object_rights(CallerCredential::Unauthenticated),
             Ok(ObjectRights::WAIT | ObjectRights::WRITE)
+        );
+        assert_eq!(
+            policy.authorize_key_access(CallerCredential::Unauthenticated),
+            Err(BrokerError::PolicyDenied)
         );
     }
 

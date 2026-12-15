@@ -2179,6 +2179,10 @@ fn test_broker_with_policy(
         segments: crate::segment::SegmentService::new(&crate::BrokerCoreLimits::DEFAULT, None)
             .unwrap(),
         next_process_key: core::sync::atomic::AtomicU64::new(1),
+        key_ids: Arc::new(Mutex::new(
+            crate::id::IdAllocator::new(crate::id::MAX_ALLOCATED_ID).unwrap(),
+        )),
+        key_bytes: Arc::default(),
         next_pid_namespace_id: core::sync::atomic::AtomicU64::new(1),
         next_fd_slot_id: core::sync::atomic::AtomicU64::new(1),
         pid_namespaces: Arc::new(AtomicUsize::new(0)),

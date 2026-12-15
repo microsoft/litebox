@@ -23,6 +23,7 @@ mod macros;
 pub mod error;
 pub mod fd;
 pub mod fs;
+pub mod key;
 pub mod message;
 pub mod process;
 pub mod process_group;
