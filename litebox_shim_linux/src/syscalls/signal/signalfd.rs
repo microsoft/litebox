@@ -210,9 +210,12 @@ impl<Platform: ShimPlatform> GuestReadiness for SignalFileReadiness<'_, Platform
 
     fn check(&mut self, state: u64) -> (Events, u64) {
         let mask = SigSet::from_u64(state);
-        let ready = !(self.task.signalfd_pending_set() & mask).is_empty()
-            || (!self.refreshed && self.task.signalfd_pending() & state != 0);
-        self.refreshed |= !ready;
+        if !self.refreshed {
+            // Even an already readable mask may have a new, not yet notified edge.
+            self.task.take_signals(true);
+            self.refreshed = true;
+        }
+        let ready = !(self.task.signalfd_pending_set() & mask).is_empty();
         // Every queue of the process, including a vfork child's, shares the edge.
         let edge = self
             .task

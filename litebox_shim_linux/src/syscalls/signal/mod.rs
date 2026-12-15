@@ -1655,11 +1655,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let init = self.is_init_process();
         let handlers = self.signals.handlers.borrow();
         let inner = handlers.inner.lock();
-        self.signals
-            .with_pending_signals(|queue| {
-                queue.push_unless_ignored(max_queued, signal, siginfo, &inner, init)
-            })
-            .map(drop)
+        let queued = self.signals.with_pending_signals(|queue| {
+            queue.push_unless_ignored(max_queued, signal, siginfo, &inner, init)
+        })?;
+        drop(inner);
+        if queued {
+            self.interrupt_siblings();
+        }
+        Ok(())
     }
 
     /// Creates the `Siginfo` for `signal` sent by this process and its user, naming the process by

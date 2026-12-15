@@ -274,18 +274,20 @@ fn events_readiness(events: Events) -> ReadinessFlags {
 }
 
 /// Lists the queue's enabled guest entries this process added, starting after the one last
-/// claimed, in pages of up to `page` entries staged in `listed`, calling `visit` on each until it
-/// returns false.
+/// claimed, stopping at the take's snapshot count if known or when `visit` returns false.
 fn for_each_guest_entry(
     broker: &dyn BrokerControl,
     pending_child: Option<ProcessId>,
     queue: GuestFd,
     expected: Option<ObjectHandle>,
-    page: usize,
+    snapshot_count: Option<usize>,
     listed: &mut Vec<GuestEntry>,
     mut visit: impl FnMut(&GuestEntry) -> Result<bool, FdIoError>,
 ) -> Result<(), FdIoError> {
-    let page = page.clamp(1, MAX_READINESS_QUEUE_EVENTS as usize);
+    let page = snapshot_count
+        .unwrap_or(GUEST_POLL_PAGE)
+        .clamp(1, MAX_READINESS_QUEUE_EVENTS as usize);
+    let mut remaining = snapshot_count.unwrap_or(usize::MAX);
     if listed.len() != page {
         listed.clear();
         listed
@@ -319,9 +321,10 @@ fn for_each_guest_entry(
                 return Ok(());
             }
         }
-        if count < page {
+        if count < page || count >= remaining {
             return Ok(());
         }
+        remaining -= count;
     }
 }
 
@@ -421,7 +424,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     pending_child,
                     queue,
                     expected,
-                    guest_entries,
+                    Some(guest_entries),
                     &mut listed,
                     |entry| {
                         if let Some((ready, edge)) = guest_ready(guest, entry) {
@@ -491,7 +494,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                     pending_child,
                     queue,
                     expected,
-                    guest_entries,
+                    Some(guest_entries),
                     &mut listed,
                     |entry| {
                         found = guest_ready(guest, entry).is_some();
@@ -527,7 +530,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             pending_child,
             queue,
             expected,
-            GUEST_POLL_PAGE,
+            None,
             &mut listed,
             |entry| {
                 found = guest_ready(guest, entry).is_some();

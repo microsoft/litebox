@@ -746,6 +746,8 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             // Publish before waking, so the thread finds the signal when it rechecks. Like
             // Linux, the signal also wakes the process's signal file waiters, such as a sibling
             // whose edge-triggered entry reports its own pending signals again.
+            // TODO: Track armed signal file waiters so both self and non-self sends can skip
+            // sibling interrupts without racing a waiter going to sleep.
             interrupt_threads(&self.inner, None);
         }
         Ok(())
@@ -4888,6 +4890,61 @@ mod tests {
         });
     }
 
+    fn epoll_with_pending_signalfd(task: &TestTask) -> i32 {
+        use litebox_common_linux::{
+            EpollCreateFlags, EpollEvent, EpollOp, SfdFlags,
+            signal::{SigSet, Signal},
+        };
+
+        let mask = SigSet::empty().with(Signal::SIGUSR1);
+        let fd = task
+            .sys_signalfd4(
+                -1,
+                UserPtr::from_ptr(&raw const mask),
+                size_of::<SigSet>(),
+                SfdFlags::empty(),
+            )
+            .unwrap();
+        let epfd = task
+            .sys_epoll_create(EpollCreateFlags::empty())
+            .unwrap()
+            .cast_signed();
+        let event = EpollEvent::new(litebox::event::Events::IN.bits() | (1 << 31), 1);
+        task.sys_epoll_ctl(
+            epfd,
+            EpollOp::EpollCtlAdd,
+            fd.cast_signed(),
+            UserPtr::from_ptr(&raw const event),
+        )
+        .unwrap();
+        task.sys_tgkill(task.pid, task.tid(), Signal::SIGUSR1.as_i32())
+            .unwrap();
+        assert_eq!(poll_signalfd_edge(task, epfd), 1);
+        assert_eq!(poll_signalfd_edge(task, epfd), 0);
+        epfd
+    }
+
+    fn poll_signalfd_edge(task: &TestTask, epfd: i32) -> usize {
+        let mut event = litebox_common_linux::EpollEvent::new(0, 0);
+        task.sys_epoll_pwait(epfd, UserPtrMut::from_ptr(&raw mut event), 1, 0, None, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn signalfd_edge_includes_unnotified_signal_while_readable() {
+        use litebox_common_linux::signal::{SigSet, Signal};
+
+        run_with_unwatched_signals(
+            SigSet::empty().with(Signal::SIGUSR1).with(Signal::SIGUSR2),
+            |task| {
+                let epfd = epoll_with_pending_signalfd(task);
+                send_unnotified_process_signal(task, Signal::SIGUSR2);
+                assert_eq!(poll_signalfd_edge(task, epfd), 1);
+                assert_eq!(poll_signalfd_edge(task, epfd), 0);
+            },
+        );
+    }
+
     #[test]
     fn sigpending_reports_unnotified_broker_signal() {
         use litebox_common_linux::signal::{SigSet, Signal};
@@ -6068,6 +6125,58 @@ mod tests {
             task.queue_signals(Signal::SIGALRM);
             assert!(!task.has_pending_signals());
             sibling.resume_and_join();
+        });
+    }
+
+    #[test]
+    fn self_tgkill_wakes_sibling_waiting_for_signalfd_edge() {
+        use crate::syscalls::tests::TestPlatform;
+        use core::time::Duration;
+        use litebox::platform::ThreadProvider as _;
+        use litebox_common_linux::signal::{SigSet, Signal};
+        use std::sync::mpsc;
+
+        let task = crate::syscalls::tests::init_platform();
+        TestPlatform::run_test_thread(|| {
+            crate::syscalls::tests::sigprocmask(
+                &task,
+                litebox_common_linux::signal::SigmaskHow::SIG_BLOCK,
+                SigSet::empty().with(Signal::SIGUSR1).with(Signal::SIGUSR2),
+            );
+            let (checked, armed) = mpsc::sync_channel(0);
+            let (resume, resumed) = mpsc::sync_channel(0);
+            let waiter = task.spawn_clone_for_test(move |sibling| {
+                TestPlatform::run_test_thread(|| {
+                    sibling.handle_init_request(&mut litebox_common_linux::PtRegs::default());
+                    let epfd = epoll_with_pending_signalfd(&sibling);
+                    let check = FirstCheck {
+                        task: &sibling,
+                        first: core::cell::Cell::new(true),
+                        checked,
+                        resume: resumed,
+                    };
+                    let events = sibling
+                        .global
+                        .litebox
+                        .fd_epoll_wait(
+                            None,
+                            litebox_broker_protocol::fd::GuestFd(epfd.cast_unsigned()),
+                            &sibling
+                                .wait_cx()
+                                .with_check_for_interrupt(&check)
+                                .with_timeout(Duration::from_secs(5)),
+                            1,
+                            &mut crate::syscalls::signal::SignalFileReadiness::new(&sibling),
+                        )
+                        .unwrap();
+                    assert_eq!(events.len(), 1);
+                });
+            });
+            armed.recv_timeout(Duration::from_secs(5)).unwrap();
+            task.sys_tgkill(task.pid, task.tid(), Signal::SIGUSR2.as_i32())
+                .unwrap();
+            resume.send(()).unwrap();
+            waiter.join().unwrap();
         });
     }
 

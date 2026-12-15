@@ -628,7 +628,7 @@ wire_enum! {
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
         /// Writes up to `buffer.length() / GUEST_ENTRY_SIZE` encoded `GuestEntry`s of the
         /// queue's enabled entries whose readiness the guest decides that the caller added, in ID
-        /// order from the first after `after`, or if `None`, after the entry last claimed,
+        /// order from the first after `after`, or if `None`, after the caller's last claim,
         /// wrapping around. Entries whose targets closed are removed instead.
         EpollListGuest {
             queue: GuestFd,
@@ -724,7 +724,7 @@ wire_enum! {
         /// `guest_entries` counts the queue's enabled entries whose readiness the guest decides
         /// that the caller added, which `EpollListGuest` lists. `guest_turn` reports that the
         /// take left the queue's ready entries for a later take so that the caller reports those
-        /// entries first: while both kinds may be ready, takes alternate which kind goes first.
+        /// entries first: while both kinds may be ready, the caller's takes alternate which kind goes first.
         EpollReady { object: ObjectHandle, count: u32, guest_entries: u32, guest_turn: bool },
         /// Number of `GuestEntry` records written to the shared buffer.
         EpollGuestEntries(u32),

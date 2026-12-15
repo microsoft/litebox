@@ -250,17 +250,21 @@ struct QueueState {
     /// watchers, so it may be waiting while a take holds entries it will
     /// queue again.
     found_empty: bool,
-    /// For each process that added entries whose readiness the guest decides,
-    /// how many of them are enabled and how many exist.
-    guest_owners: HashMap<ProcessKey, (usize, usize)>,
+    guest_owners: HashMap<ProcessKey, GuestOwner>,
+    next_id: u64,
+    next_sequence: u64,
+}
+
+#[derive(Default)]
+struct GuestOwner {
+    enabled: usize,
+    total: usize,
     /// The ID to list entries whose readiness the guest decides from: the
     /// one after the entry last claimed.
-    guest_cursor: u64,
+    cursor: u64,
     /// Whether the next take that finds entries queued while there are
     /// enabled guest entries leaves them for the guest's entries.
     guest_next: bool,
-    next_id: u64,
-    next_sequence: u64,
 }
 
 /// Identifies an entry by its caller-chosen key and its target's address.
@@ -365,9 +369,9 @@ impl Queue {
                     .guest_owners
                     .try_reserve(1)
                     .map_err(|_| BrokerError::OutOfMemory)?;
-                let (enabled, total) = state.guest_owners.entry(process.key()).or_default();
-                *enabled += 1;
-                *total += 1;
+                let owner = state.guest_owners.entry(process.key()).or_default();
+                owner.enabled += 1;
+                owner.total += 1;
             }
             state.entry_ids.insert(key, id);
             state.entries.insert(
@@ -416,7 +420,7 @@ impl Queue {
             entry.claimed_edge = None;
             let (guest, owner) = (entry.guest, entry.owner);
             if guest && !enabled {
-                state.guest_enabled(owner).0 += 1;
+                state.guest_owner_mut(owner).enabled += 1;
             }
             (id, guest)
         };
@@ -531,10 +535,13 @@ impl Queue {
         let owner = process.key();
         let guest_turn = {
             let mut state = self.state.lock();
-            let contended = state.guest_count(owner) > 0 && !state.ready.is_empty();
-            let guest_turn = contended && state.guest_next;
-            state.guest_next = contended && !guest_turn;
-            guest_turn
+            let ready = !state.ready.is_empty();
+            state.guest_owners.get_mut(&owner).is_some_and(|owner| {
+                let contended = ready && owner.enabled > 0;
+                let guest_turn = contended && owner.guest_next;
+                owner.guest_next = contended && !guest_turn;
+                guest_turn
+            })
         };
         let events = if guest_turn {
             Vec::new()
@@ -559,7 +566,14 @@ impl Queue {
         let mut ids = Vec::new();
         let start = {
             let state = self.state.lock();
-            ids.try_reserve_exact(state.guest_count(owner))
+            let Some(guest) = state
+                .guest_owners
+                .get(&owner)
+                .filter(|guest| guest.enabled > 0)
+            else {
+                return Ok(Vec::new());
+            };
+            ids.try_reserve_exact(guest.enabled)
                 .map_err(|_| BrokerError::OutOfMemory)?;
             ids.extend(
                 state
@@ -568,7 +582,7 @@ impl Queue {
                     .filter(|(_, entry)| entry.guest && entry.enabled && entry.owner == owner)
                     .map(|(&id, _)| id),
             );
-            after.map_or(state.guest_cursor, |after| after.wrapping_add(1))
+            after.map_or(guest.cursor, |after| after.wrapping_add(1))
         };
         let mut entries = Vec::new();
         entries
@@ -657,8 +671,7 @@ impl Queue {
             let flags = entry.interest.flags;
             if flags.contains(ReadinessQueueEntryFlags::ONE_SHOT) {
                 entry.enabled = false;
-                let owner = entry.owner;
-                state.guest_enabled(owner).0 -= 1;
+                state.guest_owner_mut(owner).enabled -= 1;
             } else if flags.contains(ReadinessQueueEntryFlags::EDGE_TRIGGERED) {
                 if entry.claimed_edge == Some(edge) {
                     return false;
@@ -667,7 +680,7 @@ impl Queue {
                 // A claim listed before this one can no longer succeed.
                 entry.revision = entry.revision.wrapping_add(1);
             }
-            state.guest_cursor = id.wrapping_add(1);
+            state.guest_owner_mut(owner).cursor = id.wrapping_add(1);
             true
         };
         drop(target);
@@ -715,23 +728,18 @@ impl Queue {
             entries,
             entry_ids,
             ready,
-            ..
-        } = &mut *state;
-        entries.retain(|_, entry| entry.target.strong_count() != 0);
-        entry_ids.retain(|_, id| entries.contains_key(id));
-        ready.retain(|(id, _)| entries.contains_key(id));
-        // Fewer processes own entries now, so this does not allocate.
-        let QueueState {
-            entries,
             guest_owners,
             ..
         } = &mut *state;
-        guest_owners.clear();
-        for entry in entries.values().filter(|entry| entry.guest) {
-            let (enabled, total) = guest_owners.entry(entry.owner).or_default();
-            *enabled += usize::from(entry.enabled);
-            *total += 1;
-        }
+        entries.retain(|_, entry| {
+            let keep = entry.target.strong_count() != 0;
+            if !keep && entry.guest {
+                remove_guest_entry(guest_owners, entry);
+            }
+            keep
+        });
+        entry_ids.retain(|_, id| entries.contains_key(id));
+        ready.retain(|(id, _)| entries.contains_key(id));
     }
 
     /// Queues entry `id` if its target has its watched readiness.
@@ -755,18 +763,27 @@ impl Queue {
     }
 }
 
+fn remove_guest_entry(owners: &mut HashMap<ProcessKey, GuestOwner>, entry: &Entry) {
+    let owner = owners
+        .get_mut(&entry.owner)
+        .expect("a process's guest entries are counted");
+    owner.enabled -= usize::from(entry.enabled);
+    owner.total -= 1;
+    if owner.total == 0 {
+        owners.remove(&entry.owner);
+    }
+}
+
 impl QueueState {
     /// Returns how many enabled entries whose readiness the guest decides
     /// `owner` added.
     fn guest_count(&self, owner: ProcessKey) -> usize {
         self.guest_owners
             .get(&owner)
-            .map_or(0, |&(enabled, _)| enabled)
+            .map_or(0, |guest| guest.enabled)
     }
 
-    /// Returns the counts of the entries whose readiness the guest decides
-    /// `owner` added, which must have added one.
-    fn guest_enabled(&mut self, owner: ProcessKey) -> &mut (usize, usize) {
+    fn guest_owner_mut(&mut self, owner: ProcessKey) -> &mut GuestOwner {
         self.guest_owners
             .get_mut(&owner)
             .expect("a process's guest entries are counted")
@@ -798,12 +815,7 @@ impl QueueState {
         let entry = self.entries.remove(&id)?;
         self.entry_ids.remove(&entry.key);
         if entry.guest {
-            let counts = self.guest_enabled(entry.owner);
-            counts.0 -= usize::from(entry.enabled);
-            counts.1 -= 1;
-            if counts.1 == 0 {
-                self.guest_owners.remove(&entry.owner);
-            }
+            remove_guest_entry(&mut self.guest_owners, &entry);
         }
         if entry.queued {
             self.ready.retain(|(queued, _)| *queued != id);

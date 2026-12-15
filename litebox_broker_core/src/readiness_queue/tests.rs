@@ -563,6 +563,10 @@ fn guest_entries_are_decided_by_the_process_that_added_them() {
     super::add(&parent, queue, counter, 1, read_interest(2))
         .unwrap()
         .unwrap();
+    assert_eq!(
+        super::take_ready(&parent, queue, 1).unwrap().events,
+        [event(2, ReadinessFlags::READ)]
+    );
     for _ in 0..2 {
         let taken = super::take_ready(&child, child_queue, 1).unwrap();
         assert_eq!(
@@ -570,7 +574,22 @@ fn guest_entries_are_decided_by_the_process_that_added_them() {
             (alloc::vec![event(2, ReadinessFlags::READ)], 0, false)
         );
     }
+    assert!(super::take_ready(&parent, queue, 1).unwrap().guest_turn);
+    let second = signal_mask(&parent, 1);
+    super::add(&parent, queue, second, 2, read_interest(3))
+        .unwrap()
+        .unwrap();
+    let child_mask = signal_mask(&child, 1);
+    super::add(&child, child_queue, child_mask, 3, read_interest(4))
+        .unwrap()
+        .unwrap();
     assert!(super::claim_guest_entry(&parent, queue, id, 0, 0).unwrap());
+    let child_entry = list(&child, child_queue, None)[0];
+    assert!(
+        super::claim_guest_entry(&child, child_queue, child_entry.id, child_entry.revision, 0)
+            .unwrap()
+    );
+    assert_eq!(list(&parent, queue, None)[0].interest.token, 3);
 }
 
 #[test]
