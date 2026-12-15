@@ -644,7 +644,8 @@ impl TestNetwork {
     const NETWORK: u128 = 0x6c697465_626f_7874_6573_740000000001;
     const ENDPOINT: u128 = 0x6c697465_626f_7874_6573_740000000002;
     const NAMESPACE: u128 = 0x6c697465_626f_7874_6573_740000000003;
-    const DNS_SERVER: &str = "192.0.2.53";
+    /// A private network's gateway, so guests keep it only if they use the namespace's addresses.
+    const DNS_SERVER: &str = "10.0.2.1";
     const DNS_SEARCH: &str = "litebox.test";
 
     fn create() -> Self {

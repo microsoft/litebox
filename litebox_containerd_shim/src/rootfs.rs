@@ -596,8 +596,15 @@ impl RootFs {
                     .map_err(|error| {
                         internal(format!("cannot read {}: {error}", bind.source.display()))
                     })?;
-                let fallback =
-                    || std::fs::read("/run/systemd/resolve/resolv.conf").unwrap_or_default();
+                let fallback = || {
+                    if cfg!(target_os = "linux") {
+                        std::fs::read("/run/systemd/resolve/resolv.conf").unwrap_or_default()
+                    } else {
+                        // Windows has no systemd-resolved, and there the path is on the current
+                        // drive, where any user may create it.
+                        Vec::new()
+                    }
+                };
                 Source::Data(rewrite_resolv_conf(&content, addressing, fallback))
             } else {
                 Source::Host(bind.source.clone())
@@ -982,8 +989,8 @@ fn reachable(ip: IpAddr, addressing: SocketAddressing, local: bool) -> bool {
 }
 
 /// The guest's copy of a bound `resolv.conf`: with only the nameservers that guests reach with the
-/// broker's `addressing` (see [`reachable`]), those of `fallback` (systemd-resolved's list, for
-/// the daemon's namespace) if none is left, and [`IPV4_ONLY`].
+/// broker's `addressing` (see [`reachable`]), those of `fallback` (systemd-resolved's list on
+/// Linux, for the daemon's namespace) if none is left, and [`IPV4_ONLY`].
 fn rewrite_resolv_conf(
     content: &[u8],
     addressing: SocketAddressing,
