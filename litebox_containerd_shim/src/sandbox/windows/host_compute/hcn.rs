@@ -232,6 +232,6 @@ mod tests {
         assert!(host_default(&json!({"type": "HostDefault"})).unwrap());
         assert!(!host_default(&json!({"Type": "Host"})).unwrap());
         assert!(host_default(&json!({"ID": "no type"})).is_err());
-        assert!(host_default(&json!({"Type": "hostdefault"})).is_err());
+        assert!(host_default(&json!({"Type": "Unknown"})).is_err());
     }
 }

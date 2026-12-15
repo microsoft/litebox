@@ -177,9 +177,10 @@ pub struct Bind {
 /// addresses guests see. Userland guests in a network namespace of the container's own use its
 /// addresses as they are. Otherwise the guests' gateway, 10.0.2.1, is that namespace's loopback:
 /// the container's (or its pod's) for the VM backends, or the host's in the daemon's namespace
-/// ([`Network::Daemon`]) or Windows' default one. The VMs' network takes 10.0.2.0/24: in QEMU, only the gateway and the DNS forwarder,
-/// 10.0.2.3, are reachable of it; in Cloud Hypervisor, passt sends the rest to the namespace's
-/// network, as any other address, but drops UDP to port 67 (DHCP's), whatever the destination.
+/// ([`Network::Daemon`]) or in the host's default HCN namespace. The VMs' network takes
+/// 10.0.2.0/24: in QEMU, only the gateway and the DNS forwarder, 10.0.2.3, are reachable of it; in
+/// Cloud Hypervisor, passt sends the rest to the namespace's network, as any other address, but
+/// drops UDP to port 67 (DHCP's), whatever the destination.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Egress {
     pub tcp: Vec<Destination>,

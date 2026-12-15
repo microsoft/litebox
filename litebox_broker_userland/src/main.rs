@@ -204,7 +204,7 @@ struct CliArgs {
     #[arg(long, value_name = "[HOST_IP:]HOST_PORT:GUEST_PORT[/tcp|/udp]")]
     publish: Vec<Publish>,
     /// Also publish each other guest TCP listener or explicitly bound UDP socket at HOST_IP and
-    /// its own port, e.g. in a container's network namespace.
+    /// its own port.
     #[arg(long, value_name = "HOST_IP")]
     publish_listener_ip: Option<Ipv4Addr>,
     /// Admit clients of published TCP ports from CIDR, as the guest sees them (local ones as

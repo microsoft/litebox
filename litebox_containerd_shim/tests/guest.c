@@ -203,7 +203,8 @@ int main(int argc, char **argv) {
         printf("%.*s", (int)size, content);
         return 0;
     }
-    // Listens on port 80, then prints the address one client reached and writes it "hello".
+    // Listens on port 80, accepts one client, prints the accepted socket's local address, and
+    // sends the client "hello".
     if (strcmp(mode, "serve") == 0) {
         struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(80)};
         int server = socket(AF_INET, SOCK_STREAM, 0);

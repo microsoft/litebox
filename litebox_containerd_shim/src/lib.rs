@@ -68,16 +68,17 @@
 //!
 //! The container joins the HCN namespace of `windows.network.networkNamespace` (a CRI pod's).
 //! Linux network namespaces, `endpointList` and `networkSharedContainerName` are refused, as are
-//! `net.*` sysctls with a namespace (without one they are ignored). As in a Linux namespace of the
-//! container's own, guest sockets are the namespace's: guests bind its addresses and ports
-//! directly, and the publish annotations are refused. In the host's default namespace, which is
-//! the host's network, guests get a private network instead, as in the daemon's namespace on
-//! Linux.
+//! `net.*` sysctls with a namespace (without one they are ignored). As for the userland backend in
+//! a network namespace of the container's own on Linux, guest sockets are the namespace's: guests
+//! bind its addresses and ports directly, and the publish annotations are refused. In the host's
+//! default namespace (HCN type `HostDefault`), which is the host's network, guests get a private
+//! network instead, as in the daemon's namespace on Linux. A namespace of no known type fails
+//! Create.
 //! At Create, the guest's `/etc/resolv.conf` is made from the DNS settings of the
 //! endpoints then in the namespace (`ctr run --cni` attaches its endpoint later), unless a bind
 //! gives one or they name no nameserver the guest can reach: IPv4 only, not multicast or the
-//! broadcast address, and, in a private network, not reserved, loopback, the broker's gateway
-//! (10.0.2.1) or the guest's address (10.0.2.15). The egress annotations must allow its
+//! broadcast address, and, in a private network, not reserved (0/8, 240/4), loopback, the broker's
+//! gateway (10.0.2.1) or the guest's address (10.0.2.15). The egress annotations must allow its
 //! nameservers. Without a namespace, the container has no network, and the publish, egress and
 //! ingress annotations fail Create.
 

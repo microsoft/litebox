@@ -362,9 +362,9 @@ impl Read for Slice<'_> {
 
 impl RootFs {
     /// `cwd` is created as runc creates it. `dns` gives the guest's `/etc/resolv.conf` unless a
-    /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]). Guests get only the
-    /// nameservers that they reach with the broker's `addressing` (see [`reachable`]), of `dns` or
-    /// of a file bound at `/etc/resolv.conf`.
+    /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]); a file bound there is
+    /// rewritten (see [`rewrite_resolv_conf`]). Both keep only the nameservers that guests reach
+    /// with the broker's `addressing` (see [`reachable`]).
     pub fn build(
         image: &Path,
         guest_service: &Path,
