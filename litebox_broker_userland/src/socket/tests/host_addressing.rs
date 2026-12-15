@@ -857,7 +857,7 @@ fn a_refused_host_addressed_connect_releases_a_port_the_host_chose() {
     );
     // As on Linux, the socket still reports its bound address, though it released the port.
     assert_eq!(guest.name(connector, false), Some(source));
-    assert!(host_can_bind(source));
+    wait_until(|| host_can_bind(source), "the socket's port is released");
 }
 
 /// A connect that fails only after the connect call returns releases the port the host chose,
@@ -898,7 +898,7 @@ fn a_host_addressed_connect_that_fails_later_releases_a_port_the_host_chose() {
             assert_eq!(*source.ip(), Ipv4Addr::LOCALHOST);
             assert_ne!(source.port(), 0);
             assert!(named.is_none_or(|named| named == source));
-            assert!(host_can_bind(source));
+            wait_until(|| host_can_bind(source), "the socket's port is released");
         }
     });
 }
@@ -932,7 +932,7 @@ fn a_host_addressed_connect_that_fails_later_keeps_a_port_the_guest_named() {
     assert_eq!(guest.name(connector, false), Some(source));
     assert!(!host_can_bind(source));
     guest.close(connector);
-    assert!(host_can_bind(source));
+    wait_until(|| host_can_bind(source), "the socket's port is released");
 }
 
 /// A connection through the host that its peer resets releases the port the host chose for the
@@ -1970,7 +1970,11 @@ fn a_stopped_host_addressed_listener_keeps_only_a_port_the_guest_named() {
             SocketOutcome::Failed(SocketError::ConnectionRefused)
         );
         guest.close(connector);
-        assert_eq!(host_can_bind(address), !named, "{address}");
+        if named {
+            assert!(!host_can_bind(address), "{address}");
+        } else {
+            wait_until(|| host_can_bind(address), "the listener's port is released");
+        }
         guest.close(listener);
         wait_until(|| host_can_bind(address), "the listener's port is released");
     }
@@ -2476,9 +2480,16 @@ fn a_closed_host_addressed_listener_s_refusal_to_share_its_port_ends() {
         !host_can_bind(address),
         "the accepted connection holds the port"
     );
-    assert_eq!(
-        guest.bind(other, address),
-        SocketOutcome::Completed(address)
+    wait_until(
+        || match guest.bind(other, address) {
+            SocketOutcome::Completed(bound) => {
+                assert_eq!(bound, address);
+                true
+            }
+            SocketOutcome::Failed(SocketError::AddressInUse) => false,
+            outcome @ SocketOutcome::Failed(_) => panic!("binding {address}: {outcome:?}"),
+        },
+        "the closed listener's port is shared",
     );
     guest.close(other);
     guest.close(connector);

@@ -260,7 +260,7 @@ pub(super) fn ip(args: &str) {
 }
 
 /// Waits until `condition` holds, failing after [`TEST_TIMEOUT`].
-fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+pub(super) fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
     let deadline = Instant::now() + TEST_TIMEOUT;
     while !condition() {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
