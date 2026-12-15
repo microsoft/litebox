@@ -4251,6 +4251,10 @@ impl SyscallRequest {
                 log_unsupported(format_args!("unsupported syscall {sysno:?}"));
                 return Err(errno::Errno::EOPNOTSUPP);
             }
+            Sysno::fallocate => {
+                log_unsupported(format_args!("unsupported syscall {sysno:?}"));
+                return Err(errno::Errno::EOPNOTSUPP);
+            }
             Sysno::fstatfs => sys_req!(Fstatfs { fd, buf:* }),
             Sysno::fcntl => {
                 let cmd: i32 = ctx.sys_req_arg(1);
