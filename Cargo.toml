@@ -32,6 +32,7 @@ members = [
     "litebox_platform_lvbs",
     "litebox_platform_vm_kernel",
     "litebox_platform_vm_userland",
+    "litebox_platform_magnetar",
     "litebox_bootloader",
     "litebox_hal",
     "litebox_runner_linux_userland",
@@ -47,6 +48,7 @@ members = [
     "litebox_runner_vm_kernel",
     "litebox_runner_snp",
     "litebox_runner_optee_on_linux_userland",
+    "litebox_runner_magnetar",
     "litebox_shim_linux",
     "litebox_shim_macos",
     "litebox_shim_windows",
@@ -68,6 +70,7 @@ members = [
     "dev_bench",
     "dev_tools/compat_scanner",
     "dev_tools/guest_service_test_client",
+    "dev_tools/magnetar_pack",
 ]
 default-members = [
     "litebox",
@@ -125,6 +128,7 @@ default-members = [
     "dev_test_support",
     "dev_bench",
     "dev_tools/guest_service_test_client",
+    "dev_tools/magnetar_pack",
 ]
 # We exclude `litebox_runner_lvbs` from `default-members` because it requires
 # a custom target and `-Z build-std`, which requires a nightly toolchain.
@@ -133,12 +137,20 @@ default-members = [
 # are excluded because they only build for `x86_64-unknown-none`.
 # `litebox_bootloader` is excluded because it is empty except on that target
 # (it still builds, as an empty crate, on others).
+# `litebox_platform_magnetar` and `litebox_runner_magnetar` are excluded
+# because they target the Magnetar zkVM, a custom target that requires
+# `-Z build-std`; elsewhere, the platform holds only its portable parts and
+# the runner is empty (see `litebox_runner_magnetar/README.md`).
 
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
+# `magnetar` is the vendor of the Magnetar zkVM's custom target.
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(verus_only)",
+    'cfg(target_vendor, values("magnetar"))',
+] }
 
 [workspace.dependencies]
 # Keep these publications compatible with the release in dev_tools/install_verus.

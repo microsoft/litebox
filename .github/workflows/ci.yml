@@ -54,7 +54,7 @@ jobs:
           save-if: false
       - run: ./.github/tools/github_actions_run_cargo fmt
       - run: |
-          ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland
+          ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_optee_on_linux_userland --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
           ./.github/tools/github_actions_run_cargo clippy --all-targets --all-features -p litebox_runner_optee_on_linux_userland
           (cd litebox_runner_optee_on_qemu && ../.github/tools/github_actions_run_cargo clippy --all-features)
           (cd litebox_runner_vm_kernel && ../.github/tools/github_actions_run_cargo clippy --all-features)
@@ -65,6 +65,8 @@ jobs:
           (cd litebox_runner_linux_on_vm_userland && env -u RUSTFLAGS ../.github/tools/github_actions_run_cargo clippy --all-features -- -D warnings)
           # We exclude `litebox_runner_lvbs` because it requires a custom target and nightly
           # features. `build_and_test_lvbs` covers it.
+          # `litebox_runner_magnetar` is the library of a Magnetar guest image, which requires a
+          # custom target and nightly features, and is empty elsewhere. `build_magnetar` covers it.
           # `litebox_runner_optee_on_qemu` and `litebox_runner_vm_kernel` are kernels, and
           # `litebox_runner_optee_on_vm_userland` and `litebox_runner_linux_on_vm_userland` are
           # ring-3 programs for them, all for
@@ -112,6 +114,8 @@ jobs:
       - run: |
           ./.github/tools/github_actions_run_cargo nextest
           ./.github/tools/github_actions_run_cargo nextest -p litebox_runner_optee_on_linux_userland
+          # Not a default member, as its platform proper only builds for Magnetar.
+          ./.github/tools/github_actions_run_cargo nextest -p litebox_platform_magnetar
       - name: Test the containerd shim's root file system mounts and unprivileged user
         # They need mount privilege, which a user namespace of its own gives, and users other than
         # root for the broker (`LITEBOX_USER`), which `--map-auto` maps from the runner's
@@ -129,7 +133,7 @@ jobs:
       - name: Build documentation (fail on warnings)
         env:
           RUSTDOCFLAGS: -Dwarnings
-        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland
+        run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items --workspace --exclude litebox_runner_lvbs --exclude litebox_runner_optee_on_qemu --exclude litebox_runner_optee_on_vm_userland --exclude litebox_runner_linux_on_vm_userland --exclude litebox_runner_vm_kernel --exclude litebox_runner_snp --exclude litebox_runner_linux_on_macos_userland --exclude litebox_runner_magnetar
       # Base-branch saves avoid large PR-scoped caches evicting dependency caches.
       # Save before cleanup: rust-cache's post step does not preserve these fixtures.
       - name: Save Linux test fixtures
@@ -884,6 +888,32 @@ jobs:
       - name: Build documentation (fail on warnings)
         run: ./.github/tools/github_actions_run_cargo doc --no-deps --all-features --document-private-items
 
+  build_magnetar:
+    name: Build Magnetar
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Dwarnings
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The runner is the library of a Magnetar zkVM guest image. Its custom target needs
+      # `-Z build-std`, and thus the runner's pinned nightly toolchain, while the host tools that
+      # build the sample program and link the image build with the workspace's toolchain.
+      # Running the image needs the private Magnetar repository, so CI only builds and checks it.
+      - name: Set up Rust
+        run: |
+          rustup toolchain install $(awk -F'"' '/channel/{print $2}' rust-toolchain.toml) --profile minimal --no-self-update
+          rustup toolchain install $(awk -F'"' '/channel/{print $2}' litebox_runner_magnetar/rust-toolchain.toml) --profile minimal --no-self-update --component clippy,rust-src
+      - name: Build the image with its sample program
+        run: ./dev_tools/build_magnetar_hello.sh
+      - name: Check the image's crates on the Magnetar target
+        working-directory: litebox_runner_magnetar
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: |
+          ../.github/tools/github_actions_run_cargo clippy --release -p litebox_runner_magnetar -p litebox_platform_magnetar
+          ../.github/tools/github_actions_run_cargo doc --release --no-deps --document-private-items -p litebox_runner_magnetar -p litebox_platform_magnetar
+
   confirm_no_std:
     name: Confirm no_std
     runs-on: ubuntu-latest
@@ -980,6 +1010,9 @@ jobs:
           # - `litebox_runner_lvbs` has a custom target (`no_std`), so it does
           #   not work with the current no_std checker.
           #
+          # - `litebox_runner_magnetar` has a custom target (`no_std`), so it
+          #   does not work with the current no_std checker.
+          #
           # - `litebox_runner_optee_on_linux_userland` is allowed to have `std`
           #   access since it needs to actually access the file-system, pull in
           #   relevant files, and then actually trigger LiteBox itself.
@@ -1021,6 +1054,13 @@ jobs:
           # - `dev_tools/guest_service_test_client` is a host-side test tool
           #   for the stacked runners, and thus can safely use std.
           #
+          # - `dev_tools/magnetar_pack` is a host-side development tool, and
+          #   thus can safely use std.
+          #
+          # - `dev_tools/magnetar_run` is a host-side development tool, and
+          #   thus can safely use std. It is not built in CI at all, as it
+          #   depends on the private Magnetar repository.
+          #
           # - `litebox_guest_service_protocol` is allowed to have `std` access,
           #   since it is the guest service's protocol, whose code is generated
           #   for the `ttrpc` and `protobuf` crates, which require `std`.
@@ -1052,6 +1092,7 @@ jobs:
             -not -path './litebox_runner_linux_userland/Cargo.toml' \
             -not -path './litebox_runner_windows_userland/Cargo.toml' \
             -not -path './litebox_runner_lvbs/Cargo.toml' \
+            -not -path './litebox_runner_magnetar/Cargo.toml' \
             -not -path './litebox_runner_optee_on_linux_userland/Cargo.toml' \
             -not -path './litebox_shim_optee/Cargo.toml' \
             -not -path './litebox_shim_windows/Cargo.toml' \
@@ -1064,6 +1105,8 @@ jobs:
             -not -path './dev_bench/Cargo.toml' \
             -not -path './dev_tools/compat_scanner/Cargo.toml' \
             -not -path './dev_tools/guest_service_test_client/Cargo.toml' \
+            -not -path './dev_tools/magnetar_pack/Cargo.toml' \
+            -not -path './dev_tools/magnetar_run/Cargo.toml' \
             -not -path './litebox_guest_service/Cargo.toml' \
             -not -path './litebox_guest_service_protocol/Cargo.toml' \
             -not -path './litebox_containerd_shim/Cargo.toml' \
