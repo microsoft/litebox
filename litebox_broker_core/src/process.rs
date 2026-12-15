@@ -36,6 +36,31 @@ use litebox_broker_protocol::signal::MAX_SIGNAL;
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
 
+#[cfg(verus_only)]
+use vlitebox_externals::{hashbrown_s::HashMapSpec, spin_s::LockGuardSpec};
+use vstd::prelude::*;
+
+#[cfg(verus_only)]
+use vstd::std_specs::iter::IteratorSpec;
+
+#[cfg(verus_only)]
+#[path = "specs/external/process.rs"]
+mod external_specs;
+
+#[cfg(verus_only)]
+include!("specs/process_s.rs");
+
+#[cfg(verus_only)]
+verus! {
+
+broadcast use {
+    vlitebox_externals::hashbrown_s::group_hash_axioms,
+    vlitebox_externals::hashbrown_s::thread_id_map_components_do_not_unwind,
+    vlitebox_externals::hashbrown_s::axiom_thread_id_obeys_hash_table_key_model,
+};
+
+} // verus!
+
 /// Platform-provided notification destination for broker-process lifecycle changes.
 pub trait ProcessLifecycleSink: Send + Sync {
     /// Wakes waiters after authoritative process state changes.
@@ -51,12 +76,15 @@ pub type ProcessShutdown = Arc<dyn Fn() + Send + Sync>;
 /// It is called for every resource, and holds the runner to those the host can
 /// enforce. Calls can race and so arrive out of order, so it keeps the lowest
 /// hard limit it was given, which is the latest, since hard limits only fall.
+#[verus_verify]
 pub trait ResourceLimitEnforcementCallback: Send + Sync {
     /// Holds the runner to `limit` for `resource`.
     fn enforce(&self, resource: ResourceKind, limit: ResourceLimit);
 }
 
+#[verus_verify]
 impl<F: Fn(ResourceKind, ResourceLimit) + Send + Sync> ResourceLimitEnforcementCallback for F {
+    #[verus_verify(external_body)]
     fn enforce(&self, resource: ResourceKind, limit: ResourceLimit) {
         self(resource, limit);
     }
@@ -196,6 +224,7 @@ pub(crate) struct FsState {
 
 /// What a namespace's thread registry records about one live thread with an
 /// ID there.
+#[verus_verify]
 pub(crate) struct BrokerThreadInfo {
     /// The process that owns the thread.
     owner: ProcessKey,
@@ -276,6 +305,7 @@ pub struct ReleasedExit {
 /// User mode cannot choose the process ID. The broker entry layer authenticates
 /// the caller, then [`BrokerCore`] creates and registers this object before
 /// serving its association.
+#[verus_verify]
 pub struct BrokerProcess {
     pub(crate) segments: Mutex<crate::segment::ProcessSegments>,
     pub(crate) core: Arc<BrokerCore>,
@@ -366,6 +396,7 @@ pub struct BrokerProcess {
 }
 
 /// A process's resource limits and the host action that enforces them.
+#[verus_verify]
 struct ProcessResourceLimits {
     limits: ResourceLimits,
     /// Installed once the process's runner starts, until the process retires.
@@ -386,6 +417,7 @@ impl SharedHostNames {
 
 /// A process's limits on each [`ResourceKind`].
 #[derive(Clone, Copy)]
+#[verus_verify]
 struct ResourceLimits {
     cpu_time: ResourceLimit,
     tasks: ResourceLimit,
@@ -2789,7 +2821,11 @@ impl BrokerProcess {
     pub fn create_thread(&self) -> Result<ThreadId> {
         self.add_thread(false)
     }
+}
 
+#[verus_verify]
+impl BrokerProcess {
+    #[verus_spec]
     fn add_thread(&self, initial: bool) -> Result<ThreadId> {
         // Creating a thread fails once the thread count reaches this
         // process's soft limit on tasks, which a new process copies from its
@@ -2816,6 +2852,14 @@ impl BrokerProcess {
             .rev()
             .map(|namespace| namespace.thread().write())
             .collect::<Vec<_>>();
+        #[cfg_attr(
+            verus_only,
+            verus_spec(iter =>
+                invariant
+                    forall|i: int| 0 <= i < iter.index() ==>
+                        #[trigger] final(iter.seq()[i])@.value.spare_capacity() > 0,
+            )
+        )]
         for registry in &mut registries {
             registry
                 .try_reserve(1)
@@ -2824,14 +2868,23 @@ impl BrokerProcess {
         self.job
             .threads()
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < max_tasks).then(|| count + 1)
+                (count < max_tasks).then(
+                    #[cfg_attr(verus_only, verus_spec(ret: usize => requires count < max_tasks))]
+                    || count + 1,
+                )
             })
             .map_err(|_| BrokerError::ResourceExhausted)?;
         if self
             .core
             .active_thread_count
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < self.core.limits.max_threads).then(|| count + 1)
+                (count < self.core.limits.max_threads).then(
+                    #[cfg_attr(
+                        verus_only,
+                        verus_spec(ret: usize => requires count < self.core.limits.max_threads)
+                    )]
+                    || count + 1,
+                )
             })
             .is_err()
         {
@@ -2846,6 +2899,17 @@ impl BrokerProcess {
             }
         };
         let thread_id = ThreadId(ids.own_id());
+        // TODO: discharge the uniqueness assumptions with IdAllocator allocation tokens.
+        #[cfg_attr(
+            verus_only,
+            verus_spec(iter =>
+                invariant
+                    iter.iter.obeys_prophetic_iter_laws(),
+                    threads@.value.spare_capacity() > 0,
+                    forall|i: int| 0 <= i < iter.seq().len() ==>
+                        #[trigger] iter.seq()[i].0.0@.value.spare_capacity() > 0,
+            )
+        )]
         for ((registry, (_, id)), (_, owner_id)) in registries
             .iter_mut()
             .zip(ids.iter().rev())
@@ -2857,10 +2921,17 @@ impl BrokerProcess {
                 own_id: thread_id,
                 initial,
             };
+            proof! {
+                assert(registry@.value.spare_capacity() > 0);
+                assume(thread_slot_vacant(registry@.value, ThreadId(id)));
+            }
             assert!(
                 registry.insert(ThreadId(id), registered).is_none(),
                 "the ID allocator returned a registered thread ID"
             );
+        }
+        proof! {
+            assume(thread_slot_vacant(threads@.value, thread_id));
         }
         assert!(
             threads.insert(thread_id, ids).is_none(),
@@ -2868,7 +2939,9 @@ impl BrokerProcess {
         );
         Ok(thread_id)
     }
+}
 
+impl BrokerProcess {
     /// Records broker thread exit after its local task teardown completes.
     ///
     /// Signals sent to the thread that this process has yet to take are
@@ -2890,6 +2963,7 @@ impl BrokerProcess {
 
     /// Stops counting `count` of this process's threads against its job's
     /// and the broker's thread limits.
+    #[verus_spec]
     fn uncount_threads(&self, count: usize) {
         self.job.threads().fetch_sub(count, Ordering::Relaxed);
         self.core

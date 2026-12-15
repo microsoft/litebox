@@ -17,11 +17,17 @@ use core::sync::atomic::{AtomicU64, AtomicUsize};
 
 use hashbrown::HashMap;
 use spin::rwlock::RwLock;
+use vstd::prelude::*;
 
 use crate::{BrokerError, BrokerProcess, ProcessKey, ProcessLifecycleSink, Result};
 
+#[cfg(verus_only)]
+#[path = "specs/external/job.rs"]
+mod external_specs;
+
 /// A group of processes that share thread accounting and are terminated
 /// together.
+#[verus_verify]
 pub struct Job {
     /// Lock order: a PID namespace's registry, then this lock, then the
     /// namespace's ID allocator.
@@ -50,6 +56,7 @@ struct JobState {
 
 impl Job {
     /// Returns this job's thread counter.
+    #[verus_spec]
     pub(crate) fn threads(&self) -> &AtomicUsize {
         &self.threads
     }

@@ -9,7 +9,7 @@
 
 // Only Verus builds use the dependencies; outside them, the crate is empty.
 #[cfg(not(verus_only))]
-use {hashbrown as _, spin as _, vstd as _};
+use {hashbrown as _, litebox_broker_protocol as _, spin as _, vstd as _};
 
 #[cfg(verus_only)]
 extern crate alloc as alloc_crate;
