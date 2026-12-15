@@ -72,7 +72,8 @@
 //! a network namespace of the container's own on Linux, guest sockets are the namespace's: guests
 //! bind its addresses and ports directly, and the publish annotations are refused. In the host's
 //! default namespace (HCN type `HostDefault`), which is the host's network, guests get a private
-//! network instead, as in the daemon's namespace on Linux. A namespace of no known type fails
+//! network instead, as in the daemon's namespace on Linux. A namespace created without a type (as
+//! containerd creates them) is HCN's default, `Host`; one of a type HCN does not define fails
 //! Create.
 //! At Create, the guest's `/etc/resolv.conf` is made from the DNS settings of the
 //! endpoints then in the namespace (`ctr run --cni` attaches its endpoint later), unless a bind

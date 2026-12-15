@@ -61,9 +61,14 @@ pub fn is_host_default(namespace: Guid) -> io::Result<bool> {
     host_default(&query(Object::Namespace(namespace))?)
 }
 
-/// Fails if HCN's document gives no type, or one that HCN does not define.
+/// HCN's document omits the type of a namespace created without one (as containerd creates
+/// them), which is then HCN's default, `Host`. Fails if the type is one HCN does not define.
 fn host_default(namespace: &Value) -> io::Result<bool> {
-    match field(namespace, "Type").and_then(Value::as_str) {
+    let kind = match field(namespace, "Type") {
+        None if namespace.is_object() => Some("Host"),
+        kind => kind.and_then(Value::as_str),
+    };
+    match kind {
         Some("HostDefault") => Ok(true),
         Some("Host" | "Guest" | "GuestDefault") => Ok(false),
         _ => Err(io::Error::other(format!(
@@ -231,7 +236,9 @@ mod tests {
     fn only_the_host_s_default_namespace_is_the_host_s() {
         assert!(host_default(&json!({"type": "HostDefault"})).unwrap());
         assert!(!host_default(&json!({"Type": "Host"})).unwrap());
-        assert!(host_default(&json!({"ID": "no type"})).is_err());
+        assert!(!host_default(&json!({"ID": "no type"})).unwrap());
         assert!(host_default(&json!({"Type": "Unknown"})).is_err());
+        assert!(host_default(&json!({"Type": null})).is_err());
+        assert!(host_default(&json!(null)).is_err());
     }
 }
