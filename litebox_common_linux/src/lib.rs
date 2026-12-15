@@ -23,6 +23,7 @@ use crate::signal::SigSet;
 pub mod errno;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub mod hwcap;
+pub mod keyctl;
 pub mod loader;
 pub mod mm;
 pub mod program_startup;
@@ -3795,6 +3796,26 @@ pub enum SyscallRequest {
         count: usize,
         flags: RngFlags,
     },
+    AddKey {
+        key_type: UserPtr<c_char>,
+        description: UserPtr<c_char>,
+        payload: UserPtr<u8>,
+        plen: usize,
+        keyring: i32,
+    },
+    RequestKey {
+        key_type: UserPtr<c_char>,
+        description: UserPtr<c_char>,
+        callout_info: UserPtr<c_char>,
+        dest_keyring: i32,
+    },
+    Keyctl {
+        operation: keyctl::KeyctlOperation,
+        arg2: usize,
+        arg3: usize,
+        arg4: usize,
+        arg5: usize,
+    },
     Getpid,
     Getppid,
     Unshare {
@@ -4624,6 +4645,23 @@ impl SyscallRequest {
             }
             Sysno::timerfd_gettime => sys_req!(TimerfdGettime { fd, curr_value:* }),
             Sysno::getrandom => sys_req!(GetRandom { buf:*,count,flags }),
+            Sysno::add_key => {
+                sys_req!(AddKey { key_type:*, description:*, payload:*, plen, keyring })
+            }
+            Sysno::request_key => {
+                sys_req!(RequestKey { key_type:*, description:*, callout_info:*, dest_keyring })
+            }
+            Sysno::keyctl => sys_req!(Keyctl {
+                operation: {
+                    ctx.sys_req_arg::<i32>(0)
+                        .try_into()
+                        .map_err(|_| errno::Errno::EOPNOTSUPP)?
+                },
+                arg2,
+                arg3,
+                arg4,
+                arg5
+            }),
             Sysno::clone => {
                 let args = CloneArgs {
                     // The upper 32 bits are clone3-specific. The low 8 bits are the exit signal.

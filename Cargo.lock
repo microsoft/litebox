@@ -2627,6 +2627,7 @@ dependencies = [
  "syscalls",
  "thiserror 2.0.17",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]

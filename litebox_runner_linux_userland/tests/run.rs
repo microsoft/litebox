@@ -1188,6 +1188,53 @@ stat -c 'target=%N' dst/link
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(
+    target_arch = "riscv64",
+    ignore = "the RISC-V syscall rewriter doesn't yet rewrite dynamically linked programs"
+)]
+fn keyctl_manages_session_keys() {
+    const SCRIPT: &str = r#"
+case "$(keyctl rdescribe @s)" in *";3f030000;_ses") ;; *) exit 1;; esac
+key=$(keyctl add user disk secret @s)
+[ "$(keyctl add user disk updated @s)" = "$key" ]
+[ "$(sh -c "exec keyctl print $key")" = updated ]
+for op in revoke invalidate; do
+    if keyctl "$op" "$key" 2>/dev/null; then exit 1; fi
+done
+[ "$(keyctl print "$key")" = updated ]
+case "$(keyctl show @s)" in *"user: disk"*) ;; *) exit 1;; esac
+
+if keyctl session - keyctl print "$key" 2>/dev/null; then exit 1; fi
+keyctl session shared sh -ec '
+    id=$(keyctl id @s)
+    [ "$(keyctl search @s keyring shared)" = "$id" ]
+    [ "$(keyctl request keyring shared)" = "$id" ]
+    case "$(keyctl rdescribe @s)" in *";3f130000;shared") ;; *) exit 1;; esac
+    k=$(keyctl add user inner value @s)
+    [ "$(keyctl session shared keyctl print "$k")" = value ]
+'
+
+# 4095 bytes, including a non-UTF-8 byte, leave room for the terminating NUL.
+name=$(printf '%04094d\377' 0)
+long=$(keyctl add user "$name" value @s)
+if keyctl add user "${name}x" value @s 2>/dev/null; then exit 1; fi
+d=$(keyctl rdescribe "$long")
+[ "${d##*;}" = "$name" ]
+keyctl unlink "$key" @s
+if keyctl print "$key" 2>/dev/null; then exit 1; fi
+[ "$(keyctl search @s user "$name")" = "$long" ]
+keyctl clear @s
+if keyctl search @s user "$name" 2>/dev/null; then exit 1; fi
+"#;
+    Runner::new(Path::new("/usr/bin/keyctl"), "keyctl_session")
+        .allow_process_duplication()
+        .with_fs_path(stage_shell)
+        .args(["session", "-", "/bin/sh", "-exc", SCRIPT])
+        .run();
+}
+
 /// Get the path of a program using `which`
 fn run_which(prog: &str) -> std::path::PathBuf {
     let prog_path_str = std::process::Command::new("which")

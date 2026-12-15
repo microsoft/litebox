@@ -8,6 +8,7 @@ pub(crate) mod fd_cache;
 pub mod file;
 mod futex;
 pub(crate) mod inet;
+pub(crate) mod key;
 pub(crate) mod misc;
 pub(crate) mod mm;
 pub(crate) mod net;
