@@ -177,6 +177,8 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     use super::{GuestBindTable, Transport};
+    use crate::socket::host::{Errno, HostErrno, HostSocket as _, LISTEN_BACKLOG, Socket};
+    use crate::socket::tests::wait_until;
 
     /// Runs random binds, listens, `SO_REUSEADDR` changes, and closes on Linux's own sockets, in a
     /// network namespace where no other program takes the port, and checks that the rules admit
@@ -196,9 +198,29 @@ mod tests {
         );
     }
 
-    fn check_the_rules_against_linux() {
-        use crate::socket::host::{Errno, HostErrno, HostSocket as _, LISTEN_BACKLOG, Socket};
+    fn check_linux_result(
+        admitted: bool,
+        context: &str,
+        mut operation: impl FnMut() -> Result<(), Errno>,
+    ) {
+        // A closed socket's port can linger briefly, so retry EADDRINUSE; lingering can only add a
+        // conflict, never remove one, so an unexpected success fails at once.
+        wait_until(
+            || match operation() {
+                Ok(()) => {
+                    assert!(admitted, "{context}: unexpected Linux success");
+                    true
+                }
+                Err(error) => {
+                    assert_eq!(error, <Errno as HostErrno>::ADDRINUSE, "{context}");
+                    !admitted
+                }
+            },
+            &format!("Linux admits {context}"),
+        );
+    }
 
+    fn check_the_rules_against_linux() {
         const IPS: [Ipv4Addr; 3] = [
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
@@ -230,23 +252,22 @@ mod tests {
             let mut binds = GuestBindTable::new();
             let mut sockets = Vec::new();
             for step in 0..STEPS {
-                let context = format!("{transport:?} step {step}");
                 match random(4) {
                     0 | 1 if sockets.len() < MAX_SOCKETS => {
                         let address = SocketAddrV4::new(IPS[random(IPS.len())], port);
                         let reuse_address = random(2) == 0;
                         let socket = open().unwrap();
                         let admitted = binds.admits(transport, address, reuse_address, None);
-                        match socket.bind_as_guest(address, reuse_address) {
-                            Ok(()) => {
-                                assert!(admitted, "{context}: {address} {reuse_address}");
-                                let id = binds.insert(transport, address, reuse_address);
-                                sockets.push((socket, id));
-                            }
-                            Err(error) => {
-                                assert_eq!(error, <Errno as HostErrno>::ADDRINUSE, "{context}");
-                                assert!(!admitted, "{context}: {address} {reuse_address}");
-                            }
+                        check_linux_result(
+                            admitted,
+                            &format!(
+                                "{transport:?} step {step}: bind at {address} (SO_REUSEADDR={reuse_address})"
+                            ),
+                            || socket.bind_as_guest(address, reuse_address),
+                        );
+                        if admitted {
+                            let id = binds.insert(transport, address, reuse_address);
+                            sockets.push((socket, id));
                         }
                     }
                     2 if !sockets.is_empty() => {
@@ -256,15 +277,13 @@ mod tests {
                         let turn_on = !bind.reuse_address;
                         if transport == Transport::Tcp && !bind.listening && random(2) == 0 {
                             let admitted = binds.admits_listen(id);
-                            match socket.listen(LISTEN_BACKLOG) {
-                                Ok(()) => {
-                                    assert!(admitted, "{context}: listen at {}", bind.ip);
-                                    binds.get_mut(id).listening = true;
-                                }
-                                Err(error) => {
-                                    assert_eq!(error, <Errno as HostErrno>::ADDRINUSE, "{context}");
-                                    assert!(!admitted, "{context}: listen at {}", bind.ip);
-                                }
+                            check_linux_result(
+                                admitted,
+                                &format!("{transport:?} step {step}: listen at {}:{port}", bind.ip),
+                                || socket.listen(LISTEN_BACKLOG),
+                            );
+                            if admitted {
+                                binds.get_mut(id).listening = true;
                             }
                         } else if transport == Transport::Udp || turn_on {
                             socket.set_reuse_address(turn_on).unwrap();
