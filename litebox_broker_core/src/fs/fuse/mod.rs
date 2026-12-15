@@ -12,7 +12,7 @@
 //!
 //! As with Linux's dentries, a directory's `..` is where the client last found it, never asked of
 //! the server (`virtiofsd` resolves `..` within the directory itself): the host's moves show once a
-//! lookup or a listing finds them.
+//! lookup or a listing finds them, as does its name there.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -60,8 +60,10 @@ pub struct Fuse<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transpo
     client: Arc<client::Client<Platform, T>>,
     root: Arc<Node<Platform, T>>,
     /// Held across each request that finds or changes names and the parents it updates, and while
-    /// reading a parent: with one request at a time, parents change in the server's order.
-    namespace: Mutex<Platform, ()>,
+    /// reading a parent: with one request at a time, parents change in the server's order. The
+    /// connection's, as a directory may be reached through several `Fuse`s, as Linux's bind mounts
+    /// share their super block's rename lock.
+    namespace: Arc<Mutex<Platform, ()>>,
     dirs: Arc<Dirs<Platform, T>>,
     device_id: u64,
     no_fsync: AtomicBool,
@@ -74,6 +76,9 @@ pub struct Fuse<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transpo
 /// The live directories' nodes, one per node id, as Linux keeps one dentry per directory.
 type Dirs<Platform, T> = Mutex<Platform, BTreeMap<u64, Weak<Node<Platform, T>>>>;
 
+/// A directory's parent, and its name there.
+type Parent<Platform, T> = (Arc<Node<Platform, T>>, String);
+
 /// The namespace lock, held.
 type Namespace<'a, Platform> = MutexGuard<'a, Platform, ()>;
 
@@ -84,14 +89,18 @@ enum Found<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> {
 }
 
 /// A session with a FUSE server, which [`Fuse`]s of directories of its export can share.
-pub struct Connection<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport>(
-    Arc<client::Client<Platform, T>>,
-);
+pub struct Connection<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> {
+    client: Arc<client::Client<Platform, T>>,
+    namespace: Arc<Mutex<Platform, ()>>,
+}
 
 impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Connection<Platform, T> {
     /// Negotiates the protocol with the server (`FUSE_INIT`).
     pub fn new(transport: T) -> Result<Self, Error> {
-        Ok(Self(Arc::new(client::Client::new(transport)?)))
+        Ok(Self {
+            client: Arc::new(client::Client::new(transport)?),
+            namespace: Arc::new(Mutex::new(())),
+        })
     }
 }
 
@@ -106,7 +115,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         if path.is_empty() {
             return Err(Error::InvalidPathname);
         }
-        let client = &connection.0;
+        let client = &connection.client;
         let dirs = Arc::new(Mutex::new(BTreeMap::new()));
         let mut root = Node {
             id: abi::ROOT_ID,
@@ -142,7 +151,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         }
         Ok(Self {
             root,
-            namespace: Mutex::new(()),
+            namespace: Arc::clone(&connection.namespace),
             dirs,
             client,
             device_id: inode_allocator.device_id(),
@@ -173,7 +182,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         dirs.lock().insert(root.id, Arc::downgrade(&root));
         Self {
             root,
-            namespace: Mutex::new(()),
+            namespace: Arc::clone(&self.namespace),
             dirs,
             client: Arc::clone(&self.client),
             device_id: self.device_id,
@@ -204,7 +213,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
     ) -> Result<Found<Platform, T>, Error> {
         let entry = self.client.lookup(dir.id, name)?;
         if entry.attr.is_dir() {
-            let node = self.dir_node(namespace, &entry, dir)?;
+            let node = self.dir_node(namespace, &entry, dir, name)?;
             Ok(Found::Dir(node, entry.attr))
         } else {
             Ok(Found::Other(entry))
@@ -227,27 +236,28 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         }
     }
 
-    /// The node of the directory `entry`, whose lookup in `parent` the server just counted: the live
-    /// one, moved there, else a new one.
+    /// The node of the directory `entry`, `name` in `parent`, whose lookup the server just counted:
+    /// the live one, moved there, else a new one.
     fn dir_node(
         &self,
         namespace: &Namespace<'_, Platform>,
         entry: &abi::EntryOut,
         parent: &Arc<Node<Platform, T>>,
+        name: &str,
     ) -> Result<Arc<Node<Platform, T>>, Error> {
         let mut dirs = self.dirs.lock();
         if let Some(node) = dirs.get(&entry.nodeid).and_then(Weak::upgrade) {
             // A last reference's drop takes the lock.
             drop(dirs);
             node.lookups.fetch_add(1, Ordering::Relaxed);
-            Self::reparent(namespace, &node, parent)?;
+            Self::reparent(namespace, &node, parent, name)?;
             return Ok(node);
         }
         let node = Arc::new(Node {
             id: entry.nodeid,
             lookups: AtomicU64::new(1),
             file_type: abi::S_IFDIR,
-            parent: Mutex::new(Some(Arc::clone(parent))),
+            parent: Mutex::new(Some((Arc::clone(parent), name.into()))),
             dirs: Some(Arc::clone(&self.dirs)),
             client: Arc::clone(&self.client),
         });
@@ -255,20 +265,28 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         Ok(node)
     }
 
-    /// Moves the directory `node` to `parent`; fails with `ELOOP` on a loop, as Linux does.
+    /// Moves the directory `node` to `name` in `parent`; fails with `ELOOP` on a loop, as Linux
+    /// does.
     fn reparent(
         namespace: &Namespace<'_, Platform>,
         node: &Arc<Node<Platform, T>>,
         parent: &Arc<Node<Platform, T>>,
+        name: &str,
     ) -> Result<(), Error> {
-        let current = node.parent.lock().clone();
-        if current.is_some_and(|current| Arc::ptr_eq(&current, parent)) {
+        let moved = node
+            .parent
+            .lock()
+            .as_ref()
+            .is_none_or(|(current, current_name)| {
+                !Arc::ptr_eq(current, parent) || current_name != name
+            });
+        if !moved {
             return Ok(());
         }
         if Self::is_ancestor(namespace, node, parent) {
             return Err(Error::Remote(ELOOP));
         }
-        Self::set_parent(namespace, node, parent);
+        Self::set_parent(namespace, node, parent, name);
         Ok(())
     }
 
@@ -276,8 +294,12 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         _namespace: &Namespace<'_, Platform>,
         node: &Node<Platform, T>,
         parent: &Arc<Node<Platform, T>>,
+        name: &str,
     ) {
-        let old = node.parent.lock().replace(Arc::clone(parent));
+        let old = node
+            .parent
+            .lock()
+            .replace((Arc::clone(parent), name.into()));
         // After the lock: a last reference's drop forgets.
         drop(old);
     }
@@ -289,7 +311,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         descendant: &Arc<Node<Platform, T>>,
     ) -> bool {
         core::iter::successors(Some(Arc::clone(descendant)), |above| {
-            above.parent.lock().clone()
+            above
+                .parent
+                .lock()
+                .as_ref()
+                .map(|(parent, _)| Arc::clone(parent))
         })
         .any(|above| Arc::ptr_eq(&above, dir))
     }
@@ -354,7 +380,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Fuse<Pl
         let namespace = self.namespace.lock();
         let entry = self.client.lookup(dir.id, name)?;
         if entry.attr.is_dir() {
-            drop(self.dir_node(&namespace, &entry, dir));
+            drop(self.dir_node(&namespace, &entry, dir, name));
         } else {
             self.client.forget(entry.nodeid, 1);
         }
@@ -393,9 +419,9 @@ struct Node<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> 
     lookups: AtomicU64,
     /// `S_IFMT` bits.
     file_type: u32,
-    /// A directory's `..` (see the module's docs); none for the root and non-directories. Changes
-    /// under the namespace lock.
-    parent: Mutex<Platform, Option<Arc<Node<Platform, T>>>>,
+    /// A directory's `..` (see the module's docs), and its name there; none for the root and
+    /// non-directories. Changes under the namespace lock.
+    parent: Mutex<Platform, Option<Parent<Platform, T>>>,
     /// A directory's table, which it leaves with its last reference; none for the export's root
     /// (a bind's root has one).
     dirs: Option<Arc<Dirs<Platform, T>>>,
@@ -433,7 +459,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, T: transport::Transport> Drop
         // The ancestors it alone kept, here rather than by nested drops: a chain can be deeper
         // than the stack.
         let mut parent = self.parent.get_mut().take();
-        while let Some(mut node) = parent.and_then(Arc::into_inner) {
+        while let Some(mut node) = parent.and_then(|(parent, _)| Arc::into_inner(parent)) {
             parent = node.parent.get_mut().take();
             drop(node);
         }
@@ -840,7 +866,8 @@ where
         }))
     }
 
-    /// FUSE cannot ask for a node's name, so only the root's is known, as for 9P.
+    /// Where the guest last found it, as Linux's dentries name a directory: a host's move shows
+    /// once a lookup finds it.
     fn dir_path(
         &self,
         _caller: Caller<'_>,
@@ -850,10 +877,22 @@ where
         if node.id == abi::ROOT_ID {
             return Ok(Some(Vec::new()));
         }
+        // Guest removals and renames wait, so the name is one it had while linked.
+        let _namespace = self.namespace.lock();
         if self.getattr(node, None)?.nlink == 0 {
             return Err(PathError::NoSuchFileOrDirectory.into());
         }
-        Ok((node.id == self.root.id).then(Vec::new))
+        let mut names = Vec::new();
+        let mut current = Arc::clone(node);
+        while current.id != self.root.id {
+            let Some((parent, name)) = current.parent.lock().clone() else {
+                return Ok(None);
+            };
+            names.push(name);
+            current = parent;
+        }
+        names.reverse();
+        Ok(Some(names))
     }
 
     fn parent_dir(
@@ -863,7 +902,8 @@ where
     ) -> Result<Option<DirHandle>, WalkError> {
         let parent = {
             let _namespace = self.namespace.lock();
-            dir.get_typed::<Self>().node.parent.lock().clone()
+            (dir.get_typed::<Self>().node.parent.lock().as_ref())
+                .map(|(parent, _)| Arc::clone(parent))
         };
         Ok(parent.map(|node| DirHandle::from_typed::<Self>(FuseDirHandle { node, open: None })))
     }
@@ -1120,7 +1160,7 @@ where
         self.look_before_creating(&namespace, &dir.node, name)?;
         let entry = (self.client).mkdir(dir.node.id, name, host_mode(metadata.mode))?;
         Ok(DirHandle::from_typed::<Self>(FuseDirHandle {
-            node: self.dir_node(&namespace, &entry, &dir.node)?,
+            node: self.dir_node(&namespace, &entry, &dir.node, name)?,
             open: None,
         }))
     }
@@ -1180,7 +1220,7 @@ where
         (self.client).rename(old_dir.node.id, old_name, new_dir.node.id, new_name)?;
         if let Some(moved) = &moved {
             // No loop: checked above, under the lock.
-            Self::set_parent(&namespace, moved, &new_dir.node);
+            Self::set_parent(&namespace, moved, &new_dir.node, new_name);
         }
         // Best effort: the rename is done.
         drop(self.dir_at(&namespace, &new_dir.node, new_name));

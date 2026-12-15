@@ -1554,8 +1554,8 @@ fn test_fuse_readdir_cookies() {
 
 /// A held directory is walked by node id, so a rename does not lose it; `..` is its current
 /// parent, looked up on the server, but never from the root. Its search permission is the server's
-/// to check (`FUSE_ACCESS`). FUSE cannot name it, so it keeps the name it was opened by, until it
-/// is removed: then it has none, and reading it fails with `ENOENT`, as Linux's `getdents`.
+/// to check (`FUSE_ACCESS`). Its name is where the guest last found it, until it is removed: then
+/// it has none, and reading it fails with `ENOENT`, as Linux's `getdents`.
 #[test]
 fn test_fuse_held_directories() {
     let h = Harness::new();
@@ -1569,7 +1569,7 @@ fn test_fuse_held_directories() {
     fs.rename(USER, None, "/d", None, "/e").unwrap();
     assert_eq!(
         fs.handle_path(Caller::default(), &sub, fs).unwrap(),
-        "/d/sub"
+        "/e/sub"
     );
     let flags = OFlags::CREAT | OFlags::WRONLY;
     drop(
@@ -1672,7 +1672,7 @@ fn test_fuse_deep_ancestors_drop_iteratively() {
             // Never looked up: nothing to forget.
             lookups: core::sync::atomic::AtomicU64::new(0),
             file_type: abi::S_IFDIR,
-            parent: litebox_platform::sync::Mutex::new(dir),
+            parent: litebox_platform::sync::Mutex::new(dir.map(|dir| (dir, String::new()))),
             dirs: None,
             client: Arc::clone(&fuse.client),
         }));
@@ -2686,6 +2686,125 @@ fn test_fuse_directories_bind_mount() {
         ino(&host("b/c/f"))
     );
     drop(view);
+    drop(connection);
+    server.lock().unwrap().assert_clean();
+}
+
+/// After a guest rename, a directory's route is its current path: a relative walk from it reaches
+/// the mount at its new place, not the export's directory that the mount covers.
+#[test]
+fn test_fuse_routes_follow_renames() {
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::{InMem, InitialNode};
+    let server = Server::shared(Config::default());
+    let host = |path: &str| server.lock().unwrap().export_dir.path().join(path);
+    for dir in ["p/q", "a/m"] {
+        std::fs::create_dir_all(host(dir)).unwrap();
+    }
+    std::fs::write(host("a/m/covered"), "covered").unwrap();
+    let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
+    let inner = InitialNode::File {
+        mode: Mode::RWXU | Mode::RWXG | Mode::RWXO,
+        owner: UserInfo::ROOT,
+        data: b"inner".as_slice().into(),
+    };
+    let fs = Composer::<TestPlatform>::builder()
+        .try_mount("/", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .mount("/a/m", |allocator| {
+            InMem::<TestPlatform>::new_initialized([("/inner", inner)], allocator)
+        })
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+    let q = fs.open(USER, None, "/p/q", flags, Mode::empty()).unwrap();
+    fs.rename(USER, None, "/p/q", None, "/a/q").unwrap();
+    let open = |path| fs.open(USER, Some(q.anchor()), path, OFlags::RDONLY, Mode::empty());
+    assert!(open("../m/inner").is_ok());
+    assert!(open("../m/covered").is_err());
+    assert_eq!(fs.handle_path(Caller::default(), &q, &fs).unwrap(), "/a/q");
+    drop((q, fs));
+    drop(connection);
+    server.lock().unwrap().assert_clean();
+}
+
+/// `..` crosses into a mount only from the directory below it: not from one another mount covers,
+/// whatever its name.
+#[test]
+fn test_fuse_covered_parents_cross_no_mount() {
+    let server = Server::shared(Config::default());
+    let host = |path: &str| server.lock().unwrap().export_dir.path().join(path);
+    for dir in ["a/b/c", "x/b", "y"] {
+        std::fs::create_dir_all(host(dir)).unwrap();
+    }
+    std::fs::write(host("y/inner"), "inner").unwrap();
+    let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
+    let fs = Composer::<TestPlatform>::builder()
+        .try_mount("/", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+    let c = fs.open(USER, None, "/a/b/c", flags, Mode::empty()).unwrap();
+    let root = crate::fs::UserInfo::ROOT;
+    fs.bind_mount(root, "/x", "/a").unwrap();
+    fs.bind_mount(root, "/y", "/a/b").unwrap();
+    let open = |path| fs.open(USER, Some(c.anchor()), path, flags, Mode::empty());
+    assert!(open("../c").is_ok());
+    assert!(
+        fs.open(
+            USER,
+            Some(c.anchor()),
+            "../inner",
+            OFlags::RDONLY,
+            Mode::empty()
+        )
+        .is_err()
+    );
+    drop((c, fs));
+    drop(connection);
+    server.lock().unwrap().assert_clean();
+}
+
+/// Walking up from a deep directory takes no lookups, even above a mount: names are the client's.
+#[test]
+fn test_fuse_walks_up_take_no_lookups() {
+    use crate::fs::UserInfo;
+    use crate::fs::in_mem::{InMem, InitialNode};
+    const DEPTH: usize = 32;
+    let server = Server::shared(Config::default());
+    let deep = std::vec!["d"; DEPTH].join("/");
+    let below = std::format!("{deep}/m");
+    std::fs::create_dir_all(server.lock().unwrap().export_dir.path().join(&below)).unwrap();
+    let connection = Connection::<TestPlatform, _>::new(transport(&server)).unwrap();
+    let nested = InitialNode::Directory {
+        mode: Mode::RWXU,
+        owner: UserInfo::ROOT,
+    };
+    let fs = Composer::<TestPlatform>::builder()
+        .try_mount("/", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .mount(&std::format!("/{below}"), |allocator| {
+            InMem::<TestPlatform>::new_initialized([("/", nested)], allocator)
+        })
+        .build()
+        .unwrap();
+    let fs = Resolver::<TestPlatform, _>::new(fs);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+    let dir = fs
+        .open(USER, None, &std::format!("/{deep}"), flags, Mode::empty())
+        .unwrap();
+    let lookups = || server.lock().unwrap().count(Opcode::Lookup);
+    let before = lookups();
+    let up = std::vec![".."; DEPTH].join("/");
+    let root = fs
+        .open(USER, Some(dir.anchor()), &up, flags, Mode::empty())
+        .unwrap();
+    assert_eq!(lookups(), before);
+    assert_eq!(fs.handle_path(Caller::default(), &root, &fs).unwrap(), "/");
+    drop((dir, root, fs));
     drop(connection);
     server.lock().unwrap().assert_clean();
 }
