@@ -598,6 +598,14 @@ pub struct IoReadVec {
 /// `iovec` struct for both read and write
 pub type IoVec = IoReadVec;
 
+/// Returns a file's `st_blocks`: the 512-byte units it occupies.
+fn allocated_blocks(file_type: FileType, size: u64) -> u64 {
+    match file_type {
+        FileType::RegularFile | FileType::Directory => size.div_ceil(512),
+        _ => 0,
+    }
+}
+
 impl TryFrom<FileStatus> for FileStat {
     type Error = errno::Errno;
 
@@ -613,6 +621,8 @@ impl TryFrom<FileStatus> for FileStat {
             times,
         } = value;
         let times = times.unwrap_or_default();
+        let blocks = i64::try_from(allocated_blocks(file_type, size))
+            .map_err(|_| errno::Errno::EOVERFLOW)?;
         // Linux exposes signed sizes even where the Rust ABI struct uses `usize`.
         let size = i64::try_from(size).map_err(|_| errno::Errno::EOVERFLOW)?;
         #[cfg(target_arch = "x86_64")]
@@ -633,7 +643,7 @@ impl TryFrom<FileStatus> for FileStat {
             st_blksize: usize::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             st_blksize: i32::try_from(block_size).map_err(|_| errno::Errno::EOVERFLOW)?,
-            st_blocks: 0,
+            st_blocks: blocks,
             st_atime: times.accessed.seconds,
             st_atime_nsec: i64::from(times.accessed.nanoseconds),
             st_mtime: times.modified.seconds,
@@ -770,7 +780,7 @@ impl TryFrom<FileStatus> for Statx {
             stx_mode: (u32::from(mode.bits()) | InodeType::from(file_type) as u32).trunc(),
             stx_ino: ino,
             stx_size: size,
-            stx_blocks: 0,
+            stx_blocks: allocated_blocks(file_type, size),
             stx_rdev_major: dev_major(rdev),
             stx_rdev_minor: dev_minor(rdev),
             stx_dev_major: dev_major(dev),
