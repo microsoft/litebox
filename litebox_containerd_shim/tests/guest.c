@@ -203,13 +203,18 @@ int main(int argc, char **argv) {
         printf("%.*s", (int)size, content);
         return 0;
     }
-    // Listens on port 80, then writes "hello" to one client.
+    // Listens on port 80, accepts one client, prints the accepted socket's local address, and
+    // sends the client "hello".
     if (strcmp(mode, "serve") == 0) {
         struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(80)};
         int server = socket(AF_INET, SOCK_STREAM, 0);
         if (bind(server, (struct sockaddr *)&addr, sizeof addr) || listen(server, 1)) return 61;
         dprintf(1, "listening\n");
-        return write(accept(server, NULL, NULL), "hello", 5) == 5 ? 0 : 62;
+        int client = accept(server, NULL, NULL);
+        socklen_t size = sizeof addr;
+        if (client < 0 || getsockname(client, (struct sockaddr *)&addr, &size)) return 62;
+        dprintf(1, "accepted at %s:%d\n", inet_ntoa(addr.sin_addr), ntohs(addr.sin_port));
+        return write(client, "hello", 5) == 5 ? 0 : 63;
     }
     // Connects to an endpoint over TCP, sends "ping", and prints the reply.
     if (strcmp(mode, "tcp") == 0 && argc > 2) {

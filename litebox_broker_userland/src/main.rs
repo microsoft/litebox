@@ -162,7 +162,7 @@ struct CliArgs {
     allow_udp_destination: Vec<AllowedDestination>,
     /// How guest sockets reach the network. `isolated` gives the guest a private network
     /// (10.0.2.15, with the host at 10.0.2.1). `host` uses the addresses and TCP and UDP ports of
-    /// the broker's network namespace or, on Windows, the host's.
+    /// the broker's network namespace (on Windows, its network compartment).
     ///
     /// In host mode, each guest socket is a socket of the namespace, bound at the address and port
     /// the guest asks for. A guest can bind only addresses the namespace owns, whatever
@@ -204,7 +204,7 @@ struct CliArgs {
     #[arg(long, value_name = "[HOST_IP:]HOST_PORT:GUEST_PORT[/tcp|/udp]")]
     publish: Vec<Publish>,
     /// Also publish each other guest TCP listener or explicitly bound UDP socket at HOST_IP and
-    /// its own port, e.g. in a container's network namespace.
+    /// its own port.
     #[arg(long, value_name = "HOST_IP")]
     publish_listener_ip: Option<Ipv4Addr>,
     /// Admit clients of published TCP ports from CIDR, as the guest sees them (local ones as

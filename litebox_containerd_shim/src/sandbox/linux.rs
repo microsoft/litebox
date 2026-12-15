@@ -33,7 +33,7 @@ use super::{
 };
 use crate::rootfs::{Dns, DnsSource, check_below};
 use crate::spec::{Bind, Network, Plan};
-use crate::{Result, internal, invalid, unsupported};
+use crate::{Result, internal, unsupported};
 
 /// The installed name of LiteBox's Linux runner, which the broker runs once per guest process.
 const RUNNER: &str = "litebox_runner_linux_userland";
@@ -581,17 +581,9 @@ impl DnsSource for Network {
 }
 
 impl Broker {
-    /// Fails if the broker of `backend` cannot run `plan` in `network`.
-    pub fn check(backend: Backend, plan: &Plan, network: &BrokerNetwork) -> Result<()> {
+    /// Fails if the broker of `backend` cannot run `plan`.
+    pub fn check(backend: Backend, plan: &Plan) -> Result<()> {
         match backend {
-            Backend::Userland
-                if !plan.publish.is_empty() && network.addressing() == SocketAddressing::Host =>
-            {
-                Err(invalid(
-                    "the publish annotations (io.litebox.publish.*) are refused in a network \
-                     namespace of the container's own, where guest sockets bind its ports directly",
-                ))
-            }
             Backend::Userland => Ok(()),
             Backend::Vm(vmm) => vm::check(vmm, plan),
         }

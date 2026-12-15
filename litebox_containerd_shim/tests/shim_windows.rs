@@ -644,7 +644,8 @@ impl TestNetwork {
     const NETWORK: u128 = 0x6c697465_626f_7874_6573_740000000001;
     const ENDPOINT: u128 = 0x6c697465_626f_7874_6573_740000000002;
     const NAMESPACE: u128 = 0x6c697465_626f_7874_6573_740000000003;
-    const DNS_SERVER: &str = "192.0.2.53";
+    /// A private network's gateway, so guests keep it only if they use the namespace's addresses.
+    const DNS_SERVER: &str = "10.0.2.1";
     const DNS_SEARCH: &str = "litebox.test";
 
     fn create() -> Self {
@@ -1531,9 +1532,11 @@ fn directory_binds_cover_but_do_not_nest() {
     shim.finish(pid);
 }
 
+/// In an HCN namespace of the container's own, a guest server is at the namespace's address and
+/// port.
 #[test]
 #[ignore = "needs administrator rights, the Containers feature and LITEBOX_TEST_WINDOWS_LAYERS"]
-fn a_network_namespace_gives_the_guest_its_dns_and_serves_its_listeners() {
+fn a_network_namespace_gives_the_guest_its_dns_and_its_sockets() {
     let mut network = TestNetwork::create();
     let mut shim = Shim::launch(&process(&["guest", "serve"]));
     shim.configure(|spec| {
@@ -1562,6 +1565,8 @@ fn a_network_namespace_gives_the_guest_its_dns_and_serves_its_listeners() {
         .unwrap_or_else(|error| panic!("cannot connect to {server}: {error}"));
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     assert_eq!(io::read_to_string(stream).unwrap(), "hello");
+    // The guest's socket is the namespace's own, at the endpoint's address.
+    shim.wait_output("c.out", &format!("accepted at {server}\n"));
     assert_eq!(shim.wait(""), 0);
     shim.finish(pid);
     network.created.delete();
