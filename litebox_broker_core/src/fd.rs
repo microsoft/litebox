@@ -3,12 +3,14 @@
 
 //! Per-process descriptor numbers and descriptor flags.
 
+mod socket;
+
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FD_LIST_STRIDE, FdInfo, FdIoTarget, FdKind, FdPollEvent, FdResponse,
-    GuestFd, MAX_FD_ENTRIES, MAX_FD_IO_SIZE, PidfdWaitTarget,
+    DupTarget, EpollControl, FD_LIST_STRIDE, FdInfo, FdIoMode, FdIoTarget, FdKind, FdPollEvent,
+    FdResponse, GuestFd, MAX_FD_ENTRIES, MAX_FD_IO_SIZE, PidfdWaitTarget,
 };
 use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
@@ -17,7 +19,7 @@ use litebox_broker_protocol::readiness_queue::ReadyEvent;
 use litebox_broker_protocol::terminal::TerminalOperation;
 use litebox_broker_protocol::timer::TimerSetting;
 use litebox_broker_protocol::{ObjectHandle, ThreadId};
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 use spin::{Mutex, RwLock};
 
 use crate::object::{self, ObjectEntry, ObjectRights};
@@ -88,6 +90,9 @@ pub(crate) struct OpenFile {
     pub(crate) identity: ObjectHandle,
     rights: ObjectRights,
     pub(crate) offset: Option<u64>,
+    read_progress: bool,
+    // A blocked pipe write must finish its current window before starting a new one.
+    pipe_write_remaining: Option<u32>,
     // A blocked SCM_RIGHTS send pins the original objects, even if their fd numbers are reused.
     pub(crate) unix_send: Option<crate::unix_socket::Carrying>,
     // Keep readiness live even after the last descriptor has been closed.
@@ -532,20 +537,22 @@ impl BrokerProcess {
             identity,
             rights: reference.rights,
             offset: None,
+            read_progress: false,
+            pipe_write_remaining: None,
             unix_send: None,
             _readiness: reference.readiness.clone(),
         })
     }
 
     pub(crate) fn fd_file(&self, fd: GuestFd) -> Result<Option<crate::fs::File>> {
-        self.fd_file_with_rights(fd, None).map(|(file, _)| file)
+        self.fd_file_with_rights(fd, None).map(|(file, _, _)| file)
     }
 
     pub(crate) fn fd_file_with_rights(
         &self,
         fd: GuestFd,
         expected: Option<ObjectHandle>,
-    ) -> Result<(Option<crate::fs::File>, ObjectRights)> {
+    ) -> Result<(Option<crate::fs::File>, ObjectRights, ObjectHandle)> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
         if expected.is_some_and(|handle| handle != file.identity) {
             return Err(BrokerError::UnknownObject);
@@ -555,20 +562,16 @@ impl BrokerProcess {
             ObjectEntry::File(file) => Some(file.clone()),
             _ => None,
         };
-        Ok((fs_file, file.rights))
+        Ok((fs_file, file.rights, file.identity))
     }
 
     pub(crate) fn io_target(&self, target: FdIoTarget) -> Result<OpenFile> {
         let mut table = self.files.0.lock();
-        let (fd, handle, offset) = match target {
-            FdIoTarget::Number { fd, handle } => (fd, handle, None),
-            FdIoTarget::Positioned { fd, handle, offset } => (fd, handle, Some(offset)),
+        let (fd, offset) = match target {
+            FdIoTarget::Number { fd, offset } => (fd, offset),
             FdIoTarget::Retry(retry) => return table.take_retry(retry),
         };
         let mut file = self.open_fd_locked(&table, fd)?;
-        if file.identity != handle {
-            return Err(BrokerError::UnknownObject);
-        }
         file.offset = offset;
         Ok(file)
     }
@@ -599,26 +602,70 @@ impl BrokerProcess {
         &self,
         target: FdIoTarget,
         mut buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
-        write: bool,
-        more: bool,
+        mode: FdIoMode,
+        has_more: bool,
     ) -> Result<FdResponse> {
         const WORD_SIZE: u32 = u64::BITS / 8;
         let mut file = self.io_target(target)?;
+        let mode = if let FdIoMode::ReadNext { object, mapping } = mode {
+            if object != file.identity {
+                return Err(BrokerError::UnknownObject);
+            }
+            file.read_progress = true;
+            if mapping {
+                FdIoMode::Map
+            } else {
+                FdIoMode::Read
+            }
+        } else {
+            mode
+        };
         let len = u32::try_from(buffer.len()).map_err(|_| BrokerError::InvalidArgument)?;
-        if len > MAX_FILE_TRANSFER_SIZE || (more && len == 0) {
+        if let FdIoMode::Sendfile { out } = mode {
+            self.open_fd_locked(&self.files.0.lock(), out)?;
+            if len == 0 {
+                return Ok(FdResponse::Io(0));
+            }
+        }
+        let valid = match mode {
+            FdIoMode::Write { valid } | FdIoMode::WriteVector { valid } => valid,
+            _ => len,
+        };
+        if valid > len || len > MAX_FILE_TRANSFER_SIZE || (has_more && len == 0) {
+            return Err(BrokerError::InvalidArgument);
+        }
+        let write = matches!(
+            mode,
+            FdIoMode::Write { .. } | FdIoMode::WriteVector { .. } | FdIoMode::EventWords { .. }
+        );
+        let (kind, fs_file) = {
+            let object = file.object.read();
+            let fs_file = match &*object {
+                ObjectEntry::File(file) => Some(file.clone()),
+                _ => None,
+            };
+            (object.transferred_fd_kind(), fs_file)
+        };
+        if mode == FdIoMode::EmptyVector {
+            return Ok(if fs_file.is_none() && file.offset.is_some() {
+                FdResponse::FileFailed(FileError::NonSeekable)
+            } else {
+                FdResponse::Io(0)
+            });
+        }
+        if matches!(mode, FdIoMode::EventWords { .. }) && kind != Some(FdKind::Event) {
             return Err(BrokerError::InvalidArgument);
         }
         let mut transferred = 0;
-        let fs_file = match &*file.object.read() {
-            ObjectEntry::File(file) => Some(file.clone()),
-            _ => None,
-        };
         if let Some(fs_file) = fs_file {
             file.require(if write {
                 ObjectRights::WRITE
             } else {
                 ObjectRights::WAIT
             })?;
+            if write && valid < len {
+                return Ok(FdResponse::Fault);
+            }
             match if write {
                 fs_file.write(&&*buffer, file.offset)
             } else {
@@ -626,20 +673,36 @@ impl BrokerProcess {
             } {
                 Ok(Ok(count)) => {
                     transferred = u32::try_from(count).map_err(|_| BrokerError::Internal)?;
-                    if !write || count == 0 || (!more && transferred == len) {
+                    if !write {
+                        let continue_read = count != 0 && has_more && transferred == len;
+                        return Ok(if continue_read || mode == FdIoMode::Map {
+                            FdResponse::FileRead {
+                                count: transferred,
+                                object: file.identity,
+                                more: continue_read,
+                            }
+                        } else {
+                            FdResponse::Io(transferred)
+                        });
+                    }
+                    if count == 0 || !has_more && transferred == len {
                         return Ok(FdResponse::Io(transferred));
                     }
                     file.offset = file
                         .offset
                         .map(|offset| offset.saturating_add(u64::from(transferred)));
-                    return self
+                    return Ok(self
                         .retain_io(file)
-                        .map_or(Ok(FdResponse::Io(transferred)), |retry| {
-                            Ok(FdResponse::Continue { retry, transferred })
-                        });
+                        .map_or(FdResponse::Io(transferred), |retry| {
+                            if transferred < len {
+                                FdResponse::WriteRemainder { retry, transferred }
+                            } else {
+                                FdResponse::Continue { retry, transferred }
+                            }
+                        }));
                 }
                 Ok(Err(error)) => return Ok(FdResponse::FileFailed(error)),
-                Err(BrokerError::WouldBlock) if !write && more => {
+                Err(BrokerError::WouldBlock) if file.read_progress => {
                     return Err(BrokerError::NonBlockingWouldBlock);
                 }
                 Err(BrokerError::WouldBlock) => {
@@ -654,8 +717,55 @@ impl BrokerProcess {
                 Err(error) => return Err(error),
             }
         }
-        if len > MAX_FD_IO_SIZE || file.offset.is_some() || (more && !write) {
+        if mode == FdIoMode::Map {
+            return Ok(FdResponse::FileFailed(FileError::NoSuchDevice));
+        }
+        if file.offset.is_some() {
+            return Ok(FdResponse::FileFailed(FileError::NonSeekable));
+        }
+        let Some(kind) = kind else {
             return Err(BrokerError::InvalidArgument);
+        };
+        if matches!(mode, FdIoMode::Sendfile { .. })
+            || matches!(kind, FdKind::Epoll | FdKind::Pidfd)
+        {
+            return Err(BrokerError::InvalidArgument);
+        }
+        match kind {
+            FdKind::Inet(socket_type) => {
+                return self.fd_inet_plain_io(file, socket_type, buffer, write, has_more, valid);
+            }
+            FdKind::Unix(socket_type) => {
+                return self.fd_unix_plain_io(file, socket_type, buffer, write, has_more, valid);
+            }
+            FdKind::Vsock => return self.fd_vsock_plain_io(file, buffer, write, has_more, valid),
+            _ => (),
+        }
+        let limit = match kind {
+            FdKind::PipeRead if write => return Err(BrokerError::InvalidRights),
+            FdKind::PipeWrite if !write => return Err(BrokerError::InvalidRights),
+            FdKind::PipeWrite => file.pipe_write_remaining.take().unwrap_or(MAX_FD_IO_SIZE),
+            FdKind::Timer if write => return Err(BrokerError::InvalidArgument),
+            FdKind::Event if matches!(mode, FdIoMode::WriteVector { .. }) => {
+                file.require(ObjectRights::WRITE)?;
+                // Eventfd writev retries with one staged word per iovec so per-iovec and fault
+                // boundaries match Linux; pin before applying any word.
+                return Ok(FdResponse::EventWords(self.retain_io(file)?));
+            }
+            FdKind::Event if matches!(mode, FdIoMode::EventWords { .. }) => MAX_FD_IO_SIZE,
+            FdKind::Event | FdKind::Timer => WORD_SIZE,
+            _ => MAX_FD_IO_SIZE,
+        };
+        let pipe_continues = has_more || len > limit;
+        let len = len.min(limit);
+        if matches!(kind, FdKind::Event | FdKind::Timer) && limit == WORD_SIZE && len < WORD_SIZE {
+            return Err(BrokerError::InvalidArgument);
+        }
+        if len > valid {
+            return Ok(FdResponse::Fault);
+        }
+        if matches!(mode, FdIoMode::EventWords { fault: true }) && len == 0 {
+            return Ok(FdResponse::Fault);
         }
         let result = (|| {
             let mut object = file.object.write();
@@ -666,22 +776,21 @@ impl BrokerProcess {
                     ObjectRights::WAIT
                 })?;
                 if write {
-                    transferred = u32::try_from(pipe.write(buffer)?)
-                        .map_err(|_| BrokerError::InvalidArgument)?;
+                    transferred =
+                        u32::try_from(pipe.write(&(&*buffer).sub_buffer(0, len as usize))?)
+                            .map_err(|_| BrokerError::InvalidArgument)?;
                     if !pipe.nonblocking() {
                         if transferred < len {
                             return Err(BrokerError::WouldBlock);
                         }
-                        return Ok(more);
+                        return Ok(pipe_continues);
                     }
                 } else {
-                    transferred = u32::try_from(pipe.read(buffer)?)
-                        .map_err(|_| BrokerError::InvalidArgument)?;
+                    transferred =
+                        u32::try_from(pipe.read(&mut (&mut *buffer).sub_buffer(0, len as usize))?)
+                            .map_err(|_| BrokerError::InvalidArgument)?;
                 }
                 return Ok(false);
-            }
-            if more {
-                return Err(BrokerError::InvalidArgument);
             }
             if write {
                 let event = match &mut *object {
@@ -718,6 +827,9 @@ impl BrokerProcess {
         let result = match result {
             Ok(true) | Err(BrokerError::WouldBlock) => (|| {
                 let object = file.identity;
+                if kind == FdKind::PipeWrite && result == Err(BrokerError::WouldBlock) {
+                    file.pipe_write_remaining = Some(len - transferred);
+                }
                 let retry = self.retain_io(file)?;
                 Ok(if result == Ok(true) {
                     FdResponse::Continue { retry, transferred }
@@ -729,6 +841,9 @@ impl BrokerProcess {
                     }
                 })
             })(),
+            Err(BrokerError::PeerClosed) if write && kind == FdKind::PipeWrite => {
+                Ok(FdResponse::WriteClosed)
+            }
             result => result.map(|_| FdResponse::Io(transferred)),
         };
         // Report bytes already transferred even if the attempt cannot continue.

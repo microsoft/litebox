@@ -598,6 +598,10 @@ impl From<litebox_broker_protocol::socket::SocketError> for Errno {
             E::AlreadyInProgress => Self::EALREADY,
             E::Shutdown => Self::EPIPE,
             E::DestinationAddressRequired => Self::EDESTADDRREQ,
+            E::MessageTooLarge => Self::EMSGSIZE,
+            E::NotSocket => Self::ENOTSOCK,
+            E::WrongFamily => Self::EAFNOSUPPORT,
+            E::NoOption => Self::ENOPROTOOPT,
             E::ResourceExhausted => Self::ENOBUFS,
             E::UnsupportedOperation => Self::EOPNOTSUPP,
             _ => Self::EIO,
@@ -689,6 +693,7 @@ impl From<litebox_broker_protocol::unix_socket::UnixSocketError> for Errno {
                 FileError::ReadOnlyFs => Errno::EROFS,
                 FileError::AlreadyExists => Errno::EADDRINUSE,
                 FileError::InvalidPathname => Errno::EINVAL,
+                FileError::BadDescriptor => Errno::EBADF,
                 FileError::ComponentNotDirectory | FileError::NotDirectory => Errno::ENOTDIR,
                 _ => Errno::EIO,
             },
@@ -703,6 +708,7 @@ impl From<litebox::fs::errors::SharedObjectError> for Errno {
             litebox::fs::errors::SharedObjectError::ClosedFd
             | litebox::fs::errors::SharedObjectError::PathOnly => Errno::EBADF,
             litebox::fs::errors::SharedObjectError::IsDirectory
+            | litebox::fs::errors::SharedObjectError::NotAFile
             | litebox::fs::errors::SharedObjectError::Unsupported => Errno::ENODEV,
             litebox::fs::errors::SharedObjectError::NotForReading => Errno::EACCES,
             litebox::fs::errors::SharedObjectError::Overflow => Errno::EOVERFLOW,

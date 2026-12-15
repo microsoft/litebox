@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdIoTarget, FdOperation, FdRequest, FdResponse,
+    FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::process::{AllocateChildRequest, ProcessStartupData};
@@ -22,8 +22,12 @@ use litebox_broker_protocol::shared_buffer::{
 };
 #[cfg(target_os = "linux")]
 use litebox_broker_protocol::{
-    fd::{InetOperation, InetTransfer},
-    socket::{AddressFamily, CreateSocketRequest, IpProtocol, ReceiveFlags, SocketType},
+    fd::{
+        FdSocketAddress, FdSocketOperation as Op, SocketBuffer, SocketDestination, SocketReceive,
+        SocketSend, SocketTarget,
+    },
+    fs::FileUser,
+    socket::{AddressFamily, CreateSocketRequest, IpProtocol, SocketType},
 };
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_broker_transport::control_ring::{ControlRing, ControlRingLayout};
@@ -316,16 +320,19 @@ fn run_fake_runner(args: &[OsString]) {
         };
         let tcp = create(SocketType::Stream, IpProtocol::Tcp);
         let mut socket = tcp.into();
-        let operation = InetOperation::Connect {
-            address: std::net::SocketAddrV4::new(gateway, tcp_port),
+        let operation = Op::Connect {
+            address: Some(FdSocketAddress::Inet(std::net::SocketAddrV4::new(
+                gateway, tcp_port,
+            ))),
             restart: false,
+            user: FileUser::ROOT,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match fd_request(FdOperation::Inet { socket, operation }) {
+            match fd_request(FdOperation::Socket { socket, operation }) {
                 FdResponse::Done => break,
                 FdResponse::InetWouldBlock { retry, .. } if Instant::now() < deadline => {
-                    socket = litebox_broker_protocol::fd::InetTarget::Retry(retry);
+                    socket = SocketTarget::Retry(retry);
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 response => panic!("unexpected connect response: {response:?}"),
@@ -343,13 +350,21 @@ fn run_fake_runner(args: &[OsString]) {
                 .unwrap()
         };
         let sent = local
-            .fd_inet_io(
+            .fd_socket_io(
                 None,
-                udp.into(),
-                sequence(0, request.len()),
-                InetTransfer::Send {
-                    destination: Some(std::net::SocketAddrV4::new(gateway, udp_port)),
-                    nonblocking: true,
+                FdOperation::Socket {
+                    socket: udp.into(),
+                    operation: Op::Send {
+                        buffer: SocketBuffer::new(sequence(0, request.len())).unwrap(),
+                        send: SocketSend {
+                            destination: SocketDestination::Inet(std::net::SocketAddrV4::new(
+                                gateway, udp_port,
+                            )),
+                            nonblocking: true,
+                            valid: u32::try_from(request.len()).unwrap(),
+                            ..SocketSend::default()
+                        },
+                    },
                 },
                 &mut request,
             )
@@ -359,16 +374,20 @@ fn run_fake_runner(args: &[OsString]) {
         let mut reply = [0; 16];
         let mut socket = udp.into();
         let received = loop {
+            let length = u32::try_from(reply.len()).unwrap();
             match local
-                .fd_inet_io(
+                .fd_socket_io(
                     None,
-                    socket,
-                    sequence(1, reply.len()),
-                    InetTransfer::Receive {
-                        flags: ReceiveFlags::NONE,
-                        more: false,
-                        nonblocking: false,
-                        preserve_error: false,
+                    FdOperation::Socket {
+                        socket,
+                        operation: Op::Receive {
+                            buffer: SocketBuffer::new(sequence(1, reply.len())).unwrap(),
+                            receive: SocketReceive {
+                                capacity: length,
+                                writable: length,
+                                ..SocketReceive::default()
+                            },
+                        },
                     },
                     &mut reply,
                 )
@@ -376,7 +395,7 @@ fn run_fake_runner(args: &[OsString]) {
             {
                 FdResponse::InetDatagram(received) => break received,
                 FdResponse::InetWouldBlock { retry, .. } if Instant::now() < deadline => {
-                    socket = litebox_broker_protocol::fd::InetTarget::Retry(retry);
+                    socket = SocketTarget::Retry(retry);
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 response => panic!("unexpected UDP receive response: {response:?}"),
@@ -481,12 +500,9 @@ fn run_fake_runner(args: &[OsString]) {
         local
             .fd_io(
                 None,
-                FdIoTarget::Number {
-                    fd: fd.number,
-                    handle: fd.handle
-                },
+                FdIoTarget::from(fd),
                 buffer,
-                true,
+                FdIoMode::Write { valid: 8 },
                 false,
                 &mut 1u64.to_ne_bytes()
             )
@@ -523,12 +539,11 @@ fn run_fake_runner(args: &[OsString]) {
         local
             .fd_io(
                 None,
-                FdIoTarget::Number {
-                    fd: writer.number,
-                    handle: writer.handle
-                },
+                FdIoTarget::from(writer),
                 write_buffer,
-                true,
+                FdIoMode::Write {
+                    valid: write_buffer.length()
+                },
                 true,
                 &mut data
             )
@@ -541,12 +556,9 @@ fn run_fake_runner(args: &[OsString]) {
         local
             .fd_io(
                 None,
-                FdIoTarget::Number {
-                    fd: reader.number,
-                    handle: reader.handle
-                },
+                FdIoTarget::from(reader),
                 read_buffer,
-                false,
+                FdIoMode::Read,
                 false,
                 &mut received
             )

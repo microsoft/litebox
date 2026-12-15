@@ -8,10 +8,12 @@ wire_newtype!(VsockPort: u32);
 
 #[cfg(test)]
 mod tests {
+    use crate::RequestId;
     use crate::fd::{
-        FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd, VsockOperation,
+        FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation as Op,
+        FdSocketQuery, GuestFd, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
     };
-    use crate::fs::FileOpenFlags;
+    use crate::fs::{FileMode, FileOpenFlags, FileUser};
     use crate::message::{BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult};
     use crate::shared_buffer::{SharedBufferSequence, SharedBufferSlotIndex};
     use crate::socket::{ShutdownMode, SocketError, SocketType};
@@ -19,7 +21,6 @@ mod tests {
     use crate::wire::{
         WireError, decode_request, decode_response, encode_request, encode_response,
     };
-    use crate::{ObjectHandle, RequestId};
 
     const HOST: VsockAddress = VsockAddress {
         cid: VsockCid::HOST,
@@ -28,13 +29,11 @@ mod tests {
 
     #[test]
     fn vsock_fd_operations_round_trip() {
-        let socket = FdIoTarget::Number {
-            fd: GuestFd(3),
-            handle: ObjectHandle(9),
-        };
-        let retry = FdIoTarget::Retry(11);
+        let socket = SocketTarget::Number(GuestFd(3));
+        let retry = SocketTarget::Retry(11);
         let buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(2)], 64).unwrap();
-        let op = |socket, operation| FdOperation::Vsock { socket, operation };
+        let op = |socket, operation| FdOperation::Socket { socket, operation };
+        let address = FdSocketAddress::Vsock(HOST);
         let create = |object| FdOperation::Create {
             object,
             cloexec: true,
@@ -48,35 +47,63 @@ mod tests {
                 None,
             ),
             (
-                create(FdCreate::AcceptVsock {
-                    listener: retry,
-                    flags: FileOpenFlags::NONE,
-                }),
-                None,
-            ),
-            (op(socket, VsockOperation::Bind(HOST)), None),
-            (op(socket, VsockOperation::Listen(128)), None),
-            (op(socket, VsockOperation::Connect(HOST)), None),
-            (op(retry, VsockOperation::CheckConnect), None),
-            (op(retry, VsockOperation::CancelConnect), None),
-            (op(socket, VsockOperation::TakeError), None),
-            (op(socket, VsockOperation::Name { peer: true }), None),
-            (
-                op(socket, VsockOperation::Shutdown(ShutdownMode::Write)),
+                op(
+                    retry,
+                    Op::Accept {
+                        name: None,
+                        flags: FileOpenFlags::NONE,
+                        cloexec: false,
+                    },
+                ),
                 None,
             ),
             (
-                op(socket, VsockOperation::Probe { nonblocking: false }),
+                op(
+                    socket,
+                    Op::Bind {
+                        address,
+                        user: FileUser::ROOT,
+                        mode: FileMode::empty(),
+                    },
+                ),
+                None,
+            ),
+            (op(socket, Op::Listen(128)), None),
+            (
+                op(
+                    socket,
+                    Op::Connect {
+                        address: Some(address),
+                        user: FileUser::ROOT,
+                        restart: false,
+                    },
+                ),
                 None,
             ),
             (
                 op(
                     retry,
-                    VsockOperation::Io {
-                        buffer,
-                        write: true,
-                        more: true,
-                        nonblocking: false,
+                    Op::Connect {
+                        address: None,
+                        user: FileUser::ROOT,
+                        restart: false,
+                    },
+                ),
+                None,
+            ),
+            (op(retry, Op::CancelConnect), None),
+            (op(socket, Op::GetOption(FdSocketQuery::Error)), None),
+            (op(socket, Op::Name { peer: true, buffer }), Some(buffer)),
+            (op(socket, Op::Shutdown(ShutdownMode::Write)), None),
+            (
+                op(
+                    retry,
+                    Op::Send {
+                        buffer: SocketBuffer::new(buffer).unwrap(),
+                        send: SocketSend {
+                            more: true,
+                            ..SocketSend::default()
+                        },
                     },
                 ),
                 Some(buffer),
@@ -84,11 +111,13 @@ mod tests {
             (
                 op(
                     socket,
-                    VsockOperation::Io {
-                        buffer,
-                        write: false,
-                        more: false,
-                        nonblocking: true,
+                    Op::Receive {
+                        buffer: SocketBuffer::new(buffer).unwrap(),
+                        receive: SocketReceive {
+                            capacity: 64,
+                            writable: 64,
+                            ..SocketReceive::default()
+                        },
                     },
                 ),
                 Some(buffer),

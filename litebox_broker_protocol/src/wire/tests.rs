@@ -6,9 +6,10 @@ use core::time::Duration;
 
 use crate::error::ErrorCode;
 use crate::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoTarget, FdKind, FdOperation,
-    FdRequest, FdResponse, FileAttributeOperation, FileTarget, GuestFd, InetOperation, InetTarget,
-    InetTransfer, PidfdWaitTarget, UnixIoTarget, UnixOperation, VsockOperation,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoMode, FdIoTarget, FdKind,
+    FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery,
+    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, SocketBuffer,
+    SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -186,28 +187,31 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::Io {
             file: FdIoTarget::Number {
                 fd: GuestFd(3),
-                handle: ObjectHandle(u64::MAX)
+                offset: None,
             },
             buffer: sequence(2, 32),
-            write: false,
+            mode: FdIoMode::Read,
             more: false,
         }),
         fd(FdOperation::Io {
             file: FdIoTarget::Retry(u64::MAX),
             buffer: sequence(15, SHARED_BUFFER_SLOT_SIZE),
-            write: true,
+            mode: FdIoMode::Write {
+                valid: SHARED_BUFFER_SLOT_SIZE
+            },
             more: true,
         }),
         BrokerOperation::Fd(FdRequest {
             pending_child: Some(process_id(5)),
             operation: FdOperation::Io {
-                file: FdIoTarget::Positioned {
+                file: FdIoTarget::Number {
                     fd: GuestFd(3),
-                    handle,
-                    offset: u64::MAX
+                    offset: Some(u64::MAX)
                 },
                 buffer: largest_sequence,
-                write: false,
+                mode: FdIoMode::Sendfile {
+                    out: GuestFd(u32::MAX)
+                },
                 more: false,
             },
         }),
@@ -366,7 +370,6 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::File {
             fd: GuestFd(7),
             operation: FdFileOperation::Seek {
-                handle,
                 offset: -19,
                 whence: FileSeekWhence::RelativeToCurrentOffset,
             }
@@ -430,7 +433,7 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::Terminal {
             file: FdIoTarget::Number {
                 fd: GuestFd(7),
-                handle
+                offset: None,
             },
             operation: crate::terminal::TerminalOperation::SetSettings {
                 settings: crate::terminal::TerminalSettings::default(),
@@ -727,52 +730,40 @@ fn request_codec_round_trips_all_variants() {
             name: sequence(0, 0),
         })),
         BrokerOperation::Fd(FdRequest {
-            pending_child: None,
-            operation: FdOperation::Unix {
-                socket: UnixIoTarget::Number {
-                    fd: GuestFd(u32::MAX),
-                    handle,
-                },
-                operation: UnixOperation::Bind {
-                    buffer: largest_sequence,
+            pending_child: Some(process_id(u32::MAX)),
+            operation: FdOperation::Socket {
+                socket: SocketTarget::Retry(u64::MAX),
+                operation: FdSocketOperation::Bind {
+                    address: FdSocketAddress::Unix(largest_sequence),
                     user: FileUser {
                         user: 1000,
-                        group: u32::MAX,
+                        group: u32::MAX
                     },
                     mode: FileMode::from_bits(0o755).unwrap(),
                 },
             },
         }),
-        BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(u32::MAX)),
-            operation: FdOperation::Unix {
-                socket: UnixIoTarget::Number {
-                    fd: GuestFd(u32::MAX),
-                    handle
-                },
-                operation: UnixOperation::Send {
-                    buffer: largest_sequence,
+        fd(FdOperation::Socket {
+            socket: SocketTarget::Number(GuestFd(u32::MAX)),
+            operation: FdSocketOperation::Send {
+                buffer: SocketBuffer::new(sequence(0, 2048)).unwrap(),
+                send: SocketSend {
                     fds: 253,
-                    address_length: 109,
-                    user: FileUser {
-                        user: u32::MAX,
-                        group: u32::MAX
-                    },
+                    destination: SocketDestination::Unix(109),
                     nonblocking: true,
                     more: true,
+                    valid: 99,
+                    ..SocketSend::default()
                 },
             },
         }),
-        BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(u32::MAX)),
-            operation: FdOperation::Unix {
-                socket: UnixIoTarget::Number {
-                    fd: GuestFd(u32::MAX),
-                    handle
-                },
-                operation: UnixOperation::Receive {
-                    buffer: largest_sequence,
-                    capacity: u32::MAX,
+        fd(FdOperation::Socket {
+            socket: SocketTarget::Number(GuestFd(u32::MAX)),
+            operation: FdSocketOperation::Receive {
+                buffer: SocketBuffer::new(sequence(0, 2048)).unwrap(),
+                receive: SocketReceive {
+                    capacity: 256,
+                    writable: 200,
                     options: ReceiveOptions {
                         peek: true,
                         source: true,
@@ -780,6 +771,7 @@ fn request_codec_round_trips_all_variants() {
                         cloexec: true,
                         max_fds: 253
                     },
+                    ..SocketReceive::default()
                 },
             },
         }),
@@ -822,79 +814,52 @@ fn request_codec_round_trips_all_variants() {
             pending_child: None,
             operation: FdOperation::Exec(Some(largest_sequence)),
         }),
-        // The codec can carry a positioned target even where the operation rejects it.
-        BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(u32::MAX)),
-            operation: FdOperation::Vsock {
-                socket: FdIoTarget::Positioned {
-                    fd: GuestFd(3),
-                    handle,
-                    offset: u64::MAX
-                },
-                operation: VsockOperation::Io {
-                    buffer: largest_sequence,
-                    write: true,
-                    more: true,
-                    nonblocking: true,
-                },
-            },
+        fd(FdOperation::Create {
+            object: FdCreate::Inet(CreateSocketRequest {
+                address_family: AddressFamily::Ipv4,
+                socket_type: SocketType::Stream,
+                protocol: IpProtocol::Tcp,
+                flags: FileOpenFlags::NONE
+            }),
+            cloexec: true,
         }),
     ];
-    let target = InetTarget::Number {
-        fd: GuestFd(3),
-        handle,
-    };
-    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
-    let inet = [
-        InetOperation::Bind(address),
-        InetOperation::Listen(16),
-        InetOperation::Connect {
+    let address = FdSocketAddress::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
+    let socket_operations = [
+        FdSocketOperation::Bind {
             address,
+            user: FileUser::ROOT,
+            mode: FileMode::empty(),
+        },
+        FdSocketOperation::Listen(16),
+        FdSocketOperation::Connect {
+            address: Some(address),
+            user: FileUser::ROOT,
             restart: false,
         },
-        InetOperation::Name { peer: true },
-        InetOperation::Shutdown(ShutdownMode::Both),
-        InetOperation::GetOption(SocketOptionName::ReceiveTimeout),
-        InetOperation::SetOption(SocketOptionValue::NoDelay(true)),
-        InetOperation::TakeError,
-        InetOperation::ReceiveErrors(Some(true)),
-        InetOperation::Io {
-            buffer: largest_sequence,
-            transfer: InetTransfer::Send {
-                destination: Some(address),
-                nonblocking: true,
-            },
+        FdSocketOperation::Name {
+            peer: true,
+            buffer: sequence(0, 64),
         },
-    ]
-    .map(|operation| FdOperation::Inet {
-        socket: target,
-        operation,
-    });
-    let create = [
-        FdCreate::Inet(CreateSocketRequest {
-            address_family: AddressFamily::Ipv4,
-            socket_type: SocketType::Stream,
-            protocol: IpProtocol::Tcp,
-            flags: FileOpenFlags::NONE,
-        }),
-        FdCreate::AcceptInet {
-            listener: InetTarget::Retry(u64::MAX),
+        FdSocketOperation::Shutdown(ShutdownMode::Both),
+        FdSocketOperation::GetOption(FdSocketQuery::Value(SocketOptionName::ReceiveTimeout)),
+        FdSocketOperation::SetOption(FdSocketSetting::Value(SocketOptionValue::NoDelay(true))),
+        FdSocketOperation::SetOption(FdSocketSetting::ReceiveErrors(true)),
+        FdSocketOperation::Accept {
+            name: Some(sequence(0, 64)),
             flags: FileOpenFlags::NONBLOCKING,
+            cloexec: true,
         },
     ]
-    .map(|object| FdOperation::Create {
-        object,
-        cloexec: true,
-    });
-    let inet_operations = inet.into_iter().chain(create).map(|operation| {
-        BrokerOperation::Fd(FdRequest {
-            pending_child: Some(process_id(u32::MAX)),
+    .map(|operation| {
+        fd(FdOperation::Socket {
+            socket: SocketTarget::Number(GuestFd(3)),
             operation,
         })
     });
     let mut maximum_encoded_size = 0;
 
-    for operation in operations.into_iter().chain(inet_operations) {
+    for operation in operations.into_iter().chain(socket_operations) {
         let request = BrokerRequest {
             request_id: TEST_REQUEST_ID,
             operation,
@@ -916,36 +881,7 @@ fn request_codec_round_trips_all_variants() {
 
 #[test]
 fn flag_bits_round_trip_unmasked() {
-    // The codec carries flags verbatim so the core can reject unsupported
-    // bits; masking them here would hide them from that check, and a
-    // dropped field would make an unsupported flag look like none at all.
-    let handle = ObjectHandle(13);
-    let buffer = sequence(15, 3);
     let unsupported = 0x8000_0001;
-    let request = BrokerRequest {
-        request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Fd(FdRequest {
-            pending_child: None,
-            operation: FdOperation::Inet {
-                socket: InetTarget::Number {
-                    fd: GuestFd(3),
-                    handle,
-                },
-                operation: InetOperation::Io {
-                    buffer,
-                    transfer: InetTransfer::Receive {
-                        flags: ReceiveFlags(unsupported),
-                        more: true,
-                        nonblocking: false,
-                        preserve_error: true,
-                    },
-                },
-            },
-        }),
-    };
-    assert_eq!(request.operation.shared_buffer(), Some(buffer));
-    assert_eq!(decode_request(&encode_request(&request)).unwrap(), request);
-
     assert!(SendFlags(unsupported).has_unsupported_bits());
     assert!(ReceiveFlags(unsupported).has_unsupported_bits());
     // No send flag exists yet, so every bit is unsupported there.
@@ -1012,7 +948,8 @@ fn file_lock_wire_values_are_stable_and_round_trip() {
                 operation: FdOperation::File {
                     fd: GuestFd(7),
                     operation: FdFileOperation::Lock {
-                        handle: ObjectHandle(13),
+                        expected: Some(ObjectHandle(13)),
+                        wait: true,
                         operation,
                     },
                 },
@@ -1045,7 +982,8 @@ fn file_lock_wire_rejects_invalid_operations() {
             operation: FdOperation::File {
                 fd: GuestFd(7),
                 operation: FdFileOperation::Lock {
-                    handle: ObjectHandle(13),
+                    expected: Some(ObjectHandle(13)),
+                    wait: true,
                     operation: FileLockOperation::Shared,
                 },
             },
@@ -1259,10 +1197,11 @@ fn response_codec_round_trips_all_variants() {
             times: None,
         })),
         BrokerResult::Fd(FdResponse::Polled(u32::MAX)),
-        BrokerResult::Fd(FdResponse::UnixWouldBlock {
+        BrokerResult::Fd(FdResponse::SocketWouldBlock {
             object: handle,
             retry: u64::MAX,
-            timeout: Some(Duration::new(u64::MAX, 999_999_999))
+            timeout: Some(Duration::new(u64::MAX, 999_999_999)),
+            interest: ReadinessFlags::READ | ReadinessFlags::WRITE,
         }),
         BrokerResult::Fd(FdResponse::UnixReceived {
             received: 1,
@@ -1765,10 +1704,10 @@ fn decode_rejects_malformed_request_frames() {
             operation: FdOperation::Io {
                 file: FdIoTarget::Number {
                     fd: GuestFd(3),
-                    handle: ObjectHandle(7),
+                    offset: None,
                 },
                 buffer: sequence(0, 8),
-                write: false,
+                mode: FdIoMode::Read,
                 more: false,
             },
         }),

@@ -8,7 +8,6 @@
 
 use crate::syscalls::signal::SyscallRestart;
 use crate::{ShimPlatform, Task};
-use litebox_common_linux::errno::Errno;
 
 pub(crate) struct WaitState<Platform: ShimPlatform>(litebox::event::wait::WaitState<Platform>);
 
@@ -59,19 +58,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         #[cfg(feature = "alarm_fallback")]
         self.check_alarm_deadline();
         self.take_signals(false);
-    }
-}
-
-/// Converts the error of a failed wait with an optional `timeout`.
-///
-/// Like Linux (e.g., `sock_intr_errno`), an interrupted wait with a timeout fails with `EINTR`
-/// instead of restarting, since restarting it would restart its whole timeout.
-pub(crate) fn wait_errno(timeout: Option<core::time::Duration>, error: impl Into<Errno>) -> Errno {
-    let errno = error.into();
-    if timeout.is_some() {
-        errno.without_restart()
-    } else {
-        errno
     }
 }
 

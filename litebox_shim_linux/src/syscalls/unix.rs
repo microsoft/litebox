@@ -5,35 +5,19 @@
 //!
 use alloc::{string::String, vec::Vec};
 use core::mem::{offset_of, size_of};
-use litebox::{
-    event::{
-        Events,
-        wait::{WaitContext, WaitError},
-    },
-    guest_fd::FdIoError,
-};
 use litebox_broker_protocol::{
-    fd::{
-        FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdResponse, GuestFd, ReceivedFd,
-        UnixOperation,
-    },
-    fs::{FileMode as Mode, FileOpenFlags, FileUser},
-    shared_buffer::SharedBufferSequence,
+    fd::{GuestFd, ReceivedFd},
+    fs::FileUser,
     socket::SocketType,
-    unix_socket::{
-        MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions, UNIX_SOCKET_BUFFER_SIZE, UNIX_SOCKET_NAME_SLOT,
-        UnixSocketName,
-    },
+    unix_socket::{MAX_UNIX_SOCKET_OBJECTS, UnixSocketName},
 };
 use litebox_common_linux::{
-    AddressFamily, CmsgHdr, ReceiveFlags, SCM_MAX_FD, SendFlags, SockType,
-    SocketControlMessageName, SocketControlMessageType, SocketOption, SocketOptionLevel,
-    SocketOptionName, UnixProtocol, errno::Errno,
+    AddressFamily, CmsgHdr, SCM_MAX_FD, SockType, SocketControlMessageName,
+    SocketControlMessageType, SocketOptionLevel, UnixProtocol, errno::Errno,
 };
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use zerocopy::IntoBytes as _;
 
-use super::{fd_cache::fd_errno, net::control_messages};
+use super::net::control_messages;
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 
 /// C-compatible structure for Unix socket addresses.
@@ -134,18 +118,6 @@ impl From<UnixSocketName> for UnixSocketAddr {
     }
 }
 
-fn io_errno(error: FdIoError) -> Errno {
-    match error {
-        FdIoError::Unix(error) => error.into(),
-        FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
-        FdIoError::Wait(WaitError::TimedOut) => Errno::EAGAIN,
-        FdIoError::TimedSocketInterrupted => Errno::EINTR,
-        FdIoError::Fault => Errno::EFAULT,
-        FdIoError::Broker(error) => fd_errno(error, Errno::ENOBUFS),
-        _ => Errno::EIO,
-    }
-}
-
 /// Descriptors that data received from a Unix socket carried, which the broker installed.
 #[derive(Default)]
 pub(super) struct ReceivedFds {
@@ -160,7 +132,7 @@ pub(super) struct ReceivedFds {
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Removes received descriptors the guest will not learn of. Rolling back by install
     /// revision leaves alone a number another thread has since reused.
-    fn rollback_received_fds(&self, fds: &[ReceivedFd]) {
+    pub(super) fn rollback_received_fds(&self, fds: &[ReceivedFd]) {
         if fds.is_empty() {
             return;
         }
@@ -169,330 +141,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         for fd in fds {
             self.rollback_fds(&mutation, fd.info.number, None, fd.revision);
         }
-    }
-
-    fn unix_request(&self, fd: FdInfo, operation: UnixOperation) -> Result<FdResponse, Errno> {
-        match self.fd_request(FdOperation::Unix {
-            socket: fd.into(),
-            operation,
-        })? {
-            FdResponse::UnixFailed(error) => Err(error.into()),
-            response => Ok(response),
-        }
-    }
-
-    pub(super) fn unix_control(&self, fd: FdInfo, operation: UnixOperation) -> Result<(), Errno> {
-        match self.unix_request(fd, operation)? {
-            FdResponse::Done => Ok(()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    /// Binds the socket to `address`, applying the task's umask to any filesystem node created.
-    pub(super) fn unix_bind(&self, fd: FdInfo, address: UnixSocketAddr) -> Result<(), Errno> {
-        let mode = (Mode::RWXU | Mode::RWXG | Mode::RWXO) & !self.fs.borrow().umask();
-        let user = acting_user(self);
-        self.unix_address(fd, address, |buffer| UnixOperation::Bind {
-            buffer,
-            user,
-            mode,
-        })
-    }
-
-    pub(super) fn unix_connect(&self, fd: FdInfo, address: UnixSocketAddr) -> Result<(), Errno> {
-        let user = acting_user(self);
-        self.unix_address(fd, address, |buffer| UnixOperation::Connect {
-            buffer,
-            user,
-        })
-    }
-
-    fn unix_address(
-        &self,
-        fd: FdInfo,
-        address: UnixSocketAddr,
-        operation: impl Fn(SharedBufferSequence) -> UnixOperation,
-    ) -> Result<(), Errno> {
-        let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
-        let length = UnixSocketName::try_from(address)?
-            .encode(&mut bytes)
-            .ok_or(Errno::EINVAL)?;
-        match self
-            .global
-            .litebox
-            .fd_unix_buffered(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                &mut bytes[..usize::from(length)],
-                |socket, buffer| FdOperation::Unix {
-                    socket,
-                    operation: operation(buffer),
-                },
-            )
-            .map_err(io_errno)?
-        {
-            FdResponse::Done => Ok(()),
-            FdResponse::UnixFailed(error) => Err(error.into()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn unix_accept(
-        &self,
-        fd: FdInfo,
-        flags: FileOpenFlags,
-        cloexec: bool,
-        peer: bool,
-    ) -> Result<(FdResponse, Option<UnixSocketAddr>), Errno> {
-        let pending = self.pending_fd_child();
-        let cx = self.wait_cx();
-        let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
-        let response = if peer {
-            self.global.litebox.fd_unix_buffered(
-                pending,
-                fd,
-                &cx,
-                &mut bytes,
-                |listener, buffer| FdOperation::Create {
-                    object: FdCreate::AcceptUnix {
-                        listener,
-                        flags,
-                        name: Some(buffer),
-                    },
-                    cloexec,
-                },
-            )
-        } else {
-            self.global.litebox.wait_fd(
-                pending,
-                fd,
-                &cx,
-                Events::IN,
-                |listener| FdOperation::Create {
-                    object: FdCreate::AcceptUnix {
-                        listener: listener.try_into().expect("unpositioned accept"),
-                        flags,
-                        name: None,
-                    },
-                    cloexec,
-                },
-                None,
-            )
-        }
-        .map_err(io_errno)?;
-        let peer = if let FdResponse::Installed {
-            peer: Some(FdPeer::Unix(length)),
-            ..
-        } = response
-        {
-            Some(
-                UnixSocketName::decode(bytes.get(..usize::from(length)).ok_or(Errno::EIO)?)
-                    .ok_or(Errno::EIO)?
-                    .into(),
-            )
-        } else {
-            None
-        };
-        Ok((response, peer))
-    }
-
-    pub(super) fn unix_send(
-        &self,
-        fd: FdInfo,
-        buf: impl WriteBuffer,
-        flags: SendFlags,
-        addr: Option<UnixSocketAddr>,
-        fds: &[GuestFd],
-    ) -> Result<usize, Errno> {
-        // MSG_EOR is redundant for sequenced packets; Linux ignores their destination.
-        let supported = SendFlags::DONTWAIT | SendFlags::NOSIGNAL | SendFlags::EOR;
-        if flags.intersects(supported.complement()) {
-            log_unsupported!("Unsupported sendto flags: {:?}", flags);
-            return Err(Errno::EINVAL);
-        }
-        let address = if fd.kind == FdKind::Unix(SocketType::SeqPacket) {
-            None
-        } else {
-            addr.map(UnixSocketName::try_from).transpose()?
-        };
-        self.global
-            .litebox
-            .fd_unix_send(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                buf,
-                address,
-                fds,
-                acting_user(self),
-                flags.contains(SendFlags::DONTWAIT),
-            )
-            .map_err(io_errno)
-    }
-
-    /// Receives into `buf`, returning the full message length for datagrams and sequenced
-    /// packets, even if it exceeds the buffer size. The caller handles `MSG_TRUNC`.
-    ///
-    /// LiteBox bounds the receive by the socket's receive timeout. This path does not support
-    /// `MSG_WAITALL`.
-    ///
-    /// For datagrams and sequenced packets, `source` can receive the sender's name. Carried
-    /// descriptors are stored in `fds` up to its limit; unreported descriptors are discarded
-    /// unless peeking.
-    pub(super) fn unix_receive(
-        &self,
-        fd: FdInfo,
-        cx: &WaitContext<'_, Platform>,
-        mut buf: impl ReadBuffer,
-        flags: ReceiveFlags,
-        source: Option<&mut Option<UnixSocketAddr>>,
-        fds: Option<&mut ReceivedFds>,
-    ) -> Result<usize, Errno> {
-        let supported = ReceiveFlags::DONTWAIT
-            | ReceiveFlags::PEEK
-            | ReceiveFlags::TRUNC
-            | ReceiveFlags::CMSG_CLOEXEC;
-        if flags.intersects(supported.complement()) {
-            log_unsupported!("Unsupported recvfrom flags: {:?}", flags);
-            return Err(Errno::EINVAL);
-        }
-        let options = ReceiveOptions {
-            peek: flags.contains(ReceiveFlags::PEEK),
-            nonblocking: flags.contains(ReceiveFlags::DONTWAIT),
-            cloexec: flags.contains(ReceiveFlags::CMSG_CLOEXEC),
-            source: source.is_some() && fd.kind != FdKind::Unix(SocketType::Stream),
-            max_fds: fds
-                .as_ref()
-                .map_or(0, |fds| u32::try_from(fds.limit).expect("bounded fd count")),
-        };
-        let files = (options.max_fds != 0).then(|| self.files.borrow().clone());
-        let mutation = files.as_ref().map(|files| files.mutation());
-        let received = self
-            .global
-            .litebox
-            .fd_unix_receive(self.pending_fd_child(), fd, cx, buf.len(), options)
-            .map_err(io_errno)?;
-        // Like Linux, which discards carried descriptors when the data copy faults.
-        if !received.data.is_empty() && buf.copy_from_slice_at(0, &received.data).is_err() {
-            self.rollback_received_fds(&received.fds);
-            return Err(Errno::EFAULT);
-        }
-        if let Some(fds) = fds {
-            fds.truncated = received.truncated;
-            for fd in &received.fds {
-                let Some(mutation) = &mutation else {
-                    self.rollback_received_fds(&received.fds);
-                    return Err(Errno::EIO);
-                };
-                self.finalize_closed(mutation.install(fd.revision, fd.info));
-            }
-            fds.installed = received.fds;
-        }
-        if let (Some(source), Some(received)) = (source, received.source) {
-            *source = Some(received.into());
-        }
-        Ok(received.length)
-    }
-
-    pub(super) fn unix_name(&self, fd: FdInfo, peer: bool) -> Result<UnixSocketAddr, Errno> {
-        let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
-        match self
-            .global
-            .litebox
-            .fd_unix_buffered(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                &mut bytes,
-                |socket, buffer| FdOperation::Unix {
-                    socket,
-                    operation: UnixOperation::Name { buffer, peer },
-                },
-            )
-            .map_err(io_errno)?
-        {
-            FdResponse::UnixName(length) => UnixSocketName::decode(&bytes[..usize::from(length)])
-                .map(Into::into)
-                .ok_or(Errno::EIO),
-            FdResponse::UnixFailed(error) => Err(error.into()),
-            _ => Err(Errno::EIO),
-        }
-    }
-
-    pub(super) fn unix_setsockopt(
-        &self,
-        fd: FdInfo,
-        optname: SocketOptionName,
-        optval: UserPtr<u8>,
-        optlen: usize,
-    ) -> Result<(), Errno> {
-        match self
-            .global
-            .setsockopt_common(optname, optval, optlen, |value| {
-                self.unix_control(fd, UnixOperation::SetOption(value))
-            }) {
-            Err(Errno::ENOPROTOOPT) => {}
-            other => return other,
-        }
-        match optname {
-            SocketOptionName::Socket(SocketOption::RCVBUF | SocketOption::SNDBUF) => {
-                // These advisory hints do not change the fixed queue capacity.
-                Ok(())
-            }
-            SocketOptionName::Socket(_) => Err(Errno::ENOPROTOOPT),
-            _ => Err(Errno::EOPNOTSUPP),
-        }
-    }
-
-    pub(super) fn unix_getsockopt(
-        &self,
-        fd: FdInfo,
-        optname: SocketOptionName,
-        optval: UserPtrMut<u8>,
-        len: u32,
-    ) -> Result<usize, Errno> {
-        match self.global.getsockopt_common(optname, optval, len, |name| {
-            match self.unix_request(fd, UnixOperation::GetOption(name))? {
-                FdResponse::UnixOption(value) => Ok(value),
-                _ => Err(Errno::EIO),
-            }
-        }) {
-            Err(Errno::ENOPROTOOPT) => {}
-            other => return other,
-        }
-        let value = match optname {
-            SocketOptionName::Socket(SocketOption::ERROR) => 0,
-            SocketOptionName::Socket(SocketOption::TYPE) => match fd.kind {
-                FdKind::Unix(SocketType::Stream) => SockType::Stream as u32,
-                FdKind::Unix(SocketType::SeqPacket) => SockType::SeqPacket as u32,
-                _ => SockType::Datagram as u32,
-            },
-            SocketOptionName::Socket(SocketOption::RCVBUF | SocketOption::SNDBUF) => {
-                UNIX_SOCKET_BUFFER_SIZE
-            }
-            SocketOptionName::Socket(SocketOption::PEERCRED) => {
-                if fd.kind == FdKind::Unix(SocketType::Datagram) {
-                    return Err(Errno::EOPNOTSUPP);
-                }
-                match self.unix_name(fd, true) {
-                    Err(Errno::ENOTCONN) => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => return Err(Errno::EOPNOTSUPP),
-                }
-                return super::write_to_user::<_, Platform>(
-                    litebox_common_linux::Ucred {
-                        pid: 0,
-                        uid: u32::MAX,
-                        gid: u32::MAX,
-                    },
-                    optval,
-                    len,
-                );
-            }
-            _ => return Err(Errno::EOPNOTSUPP),
-        };
-        super::write_to_user::<_, Platform>(value, optval, len)
     }
 }
 
@@ -593,7 +241,7 @@ pub(super) fn socket_type(sock_type: SockType, protocol: u8) -> Result<SocketTyp
     }
 }
 
-fn acting_user<Platform: ShimPlatform>(task: &Task<Platform>) -> FileUser {
+pub(super) fn acting_user<Platform: ShimPlatform>(task: &Task<Platform>) -> FileUser {
     task.fs.borrow().context.read().acting_user()
 }
 
@@ -632,7 +280,7 @@ mod tests {
         flags: SockFlags,
     ) -> Result<GuestFd, Errno> {
         let raw_server_fd = create_unix_socket(task, SockType::Stream, flags);
-        let server_fd = typed_socket(task, raw_server_fd);
+        let server_fd = raw_server_fd;
         if let Err(error) = task.do_bind(&server_fd, SocketAddress::Unix(addr)) {
             close_socket(task, raw_server_fd);
             return Err(error);
@@ -647,13 +295,6 @@ mod tests {
     fn close_socket(task: &TestTask, fd: GuestFd) {
         task.sys_close(i32::try_from(fd.0).unwrap())
             .expect("close socket failed");
-    }
-
-    fn typed_socket(task: &TestTask, fd: GuestFd) -> crate::syscalls::net::SocketFd {
-        task.files
-            .borrow()
-            .socket_from_raw(i32::try_from(fd.0).unwrap())
-            .unwrap()
     }
 
     fn ppoll(task: &TestTask, fd: GuestFd, events: Events) {
@@ -684,8 +325,8 @@ mod tests {
         for _ in 0..10 {
             let raw_server_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
             let raw_client_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
-            let server_fd = typed_socket(&task, raw_server_fd);
-            let client_fd = typed_socket(&task, raw_client_fd);
+            let server_fd = raw_server_fd;
+            let client_fd = raw_client_fd;
             let server_addr =
                 SocketAddress::Unix(UnixSocketAddr::Abstract(b"datagram-server".to_vec()));
             let client_addr =
@@ -761,8 +402,8 @@ mod tests {
             let raw_server_fd =
                 create_unix_server_socket(&task, addr.clone(), SockFlags::empty()).unwrap();
             let raw_client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-            let server_fd = typed_socket(&task, raw_server_fd);
-            let client_fd = typed_socket(&task, raw_client_fd);
+            let server_fd = raw_server_fd;
+            let client_fd = raw_client_fd;
             task.do_connect(&client_fd, SocketAddress::Unix(addr))
                 .unwrap();
 
@@ -770,7 +411,7 @@ mod tests {
             let raw_server_conn = task
                 .do_accept(&server_fd, Some(&mut peer_addr), SockFlags::empty())
                 .unwrap();
-            let server_conn = typed_socket(&task, raw_server_conn);
+            let server_conn = raw_server_conn;
             assert!(matches!(
                 peer_addr,
                 SocketAddress::Unix(UnixSocketAddr::Unnamed)
@@ -813,7 +454,7 @@ mod tests {
     fn test_unix_stream_socket_refused() {
         let task = init_platform();
         let raw_client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let client_fd = raw_client_fd;
         let addr = "/unix_stream_socket_refused.sock";
         let result = task.do_connect(
             &client_fd,
@@ -829,7 +470,7 @@ mod tests {
         )
         .unwrap();
         let raw_client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let client_fd = raw_client_fd;
         let result = task.do_connect(
             &client_fd,
             SocketAddress::Unix(UnixSocketAddr::Path(addr.to_string())),
@@ -840,7 +481,7 @@ mod tests {
         close_socket(&task, raw_server_fd);
 
         let raw_another_client = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-        let another_client = typed_socket(&task, raw_another_client);
+        let another_client = raw_another_client;
         let result = task.do_connect(
             &another_client,
             SocketAddress::Unix(UnixSocketAddr::Path(addr.to_string())),
@@ -858,7 +499,7 @@ mod tests {
         )
         .unwrap();
         let raw_client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let client_fd = raw_client_fd;
 
         // remove the sock file
         task.sys_unlinkat(-1, addr, AtFlags::empty()).unwrap();
@@ -887,7 +528,7 @@ mod tests {
             },
         )
         .unwrap();
-        let server_fd = typed_socket(&task, raw_server_fd);
+        let server_fd = raw_server_fd;
 
         let client_addr = addr.clone();
         let client = task.spawn_clone_for_test(move |task| {
@@ -902,7 +543,7 @@ mod tests {
                         SockFlags::empty()
                     },
                 );
-                let client_fd = typed_socket(&task, raw_client_fd);
+                let client_fd = raw_client_fd;
                 // A listener never polls writable, so a non-blocking connect
                 // retries while the backlog is full.
                 loop {
@@ -953,7 +594,7 @@ mod tests {
             if is_nonblocking {
                 ppoll(&task, *raw_server_conn_fd, Events::IN);
             }
-            let server_conn_fd = typed_socket(&task, *raw_server_conn_fd);
+            let server_conn_fd = *raw_server_conn_fd;
             let n = task
                 .do_recvfrom(&server_conn_fd, &mut buf, ReceiveFlags::empty(), None)
                 .expect("recvfrom failed");
@@ -990,7 +631,7 @@ mod tests {
                 SockFlags::NONBLOCK,
             )
             .unwrap();
-            let server1_fd = typed_socket(&task, raw_server1_fd);
+            let server1_fd = raw_server1_fd;
             let err = create_unix_server_socket(
                 &task,
                 UnixSocketAddr::Path(addr.to_string()),
@@ -1007,9 +648,9 @@ mod tests {
                 SockFlags::NONBLOCK,
             )
             .unwrap();
-            let server2_fd = typed_socket(&task, raw_server2_fd);
+            let server2_fd = raw_server2_fd;
             let raw_client1_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-            let client1_fd = typed_socket(&task, raw_client1_fd);
+            let client1_fd = raw_client1_fd;
             task.do_connect(
                 &client1_fd,
                 SocketAddress::Unix(UnixSocketAddr::Path(addr.to_string())),
@@ -1031,7 +672,7 @@ mod tests {
             // close server one and connect again
             close_socket(&task, raw_server1_fd);
             let raw_client2_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-            let client2_fd = typed_socket(&task, raw_client2_fd);
+            let client2_fd = raw_client2_fd;
             task.do_connect(
                 &client2_fd,
                 SocketAddress::Unix(UnixSocketAddr::Path(addr.to_string())),
@@ -1059,7 +700,7 @@ mod tests {
         for _ in 0..10 {
             let addr = "/unix_datagram_socket_server.sock";
             let raw_server_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
-            let server_fd = typed_socket(&task, raw_server_fd);
+            let server_fd = raw_server_fd;
             task.do_bind(
                 &server_fd,
                 SocketAddress::Unix(UnixSocketAddr::Path(addr.to_string())),
@@ -1067,7 +708,7 @@ mod tests {
             .unwrap();
 
             let raw_server_fd2 = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
-            let server_fd2 = typed_socket(&task, raw_server_fd2);
+            let server_fd2 = raw_server_fd2;
             let err = task
                 .do_bind(
                     &server_fd2,
@@ -1079,7 +720,7 @@ mod tests {
 
             task.sys_unlinkat(-1, addr, AtFlags::empty()).unwrap();
             let raw_server_fd2 = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
-            let server_fd2 = typed_socket(&task, raw_server_fd2);
+            let server_fd2 = raw_server_fd2;
             task.do_bind(
                 &server_fd2,
                 SocketAddress::Unix(UnixSocketAddr::Path(addr.to_string())),
@@ -1107,8 +748,8 @@ mod tests {
 
         let raw_sock1 = GuestFd(sv_ptr[0]);
         let raw_sock2 = GuestFd(sv_ptr[1]);
-        let sock1 = typed_socket(&task, raw_sock1);
-        let sock2 = typed_socket(&task, raw_sock2);
+        let sock1 = raw_sock1;
+        let sock2 = raw_sock2;
 
         // Receive on sock2 (from sock1)
         let receiver2 = task.spawn_clone_for_test(move |task| {
@@ -1116,7 +757,7 @@ mod tests {
             if is_nonblocking {
                 ppoll(&task, raw_sock2, Events::IN);
             }
-            let sock2 = typed_socket(&task, raw_sock2);
+            let sock2 = raw_sock2;
             let n = task
                 .do_recvfrom(&sock2, &mut buf, ReceiveFlags::empty(), None)
                 .expect("recvfrom failed");
@@ -1135,7 +776,7 @@ mod tests {
             if is_nonblocking {
                 ppoll(&task, raw_sock1, Events::IN);
             }
-            let sock1 = typed_socket(&task, raw_sock1);
+            let sock1 = raw_sock1;
             let n = task
                 .do_recvfrom(&sock1, &mut buf, ReceiveFlags::empty(), None)
                 .expect("recvfrom failed");
@@ -1240,9 +881,8 @@ mod tests {
         assert_eq!(&head, b"a");
         assert_eq!(&tail[..5], b"bcdef");
 
-        let receiver_typed = typed_socket(&task, receiver);
         assert_eq!(
-            task.do_recvfrom(&receiver_typed, &mut short, ReceiveFlags::DONTWAIT, None),
+            task.do_recvfrom(&receiver, &mut short, ReceiveFlags::DONTWAIT, None),
             Err(Errno::EAGAIN)
         );
         close_socket(&task, sender);
@@ -1298,7 +938,7 @@ mod tests {
                 |_, _| Ok(()),
             )
             .expect("socketpair failed");
-        let sock1 = typed_socket(&task, raw_sock1);
+        let sock1 = raw_sock1;
         let timeout = Duration::from_millis(200);
         let tv = litebox_common_linux::TimeVal::from(timeout);
         let optval = UserPtr::from_usize((&raw const tv).cast::<u8>() as usize);
@@ -1420,7 +1060,7 @@ mod tests {
             SockFlags::empty(),
         )
         .unwrap();
-        let server_fd = typed_socket(&task, raw_server_fd);
+        let server_fd = raw_server_fd;
 
         // Server socket should have its bound address
         let server_addr = task.do_getsockname(&server_fd).unwrap();
@@ -1431,7 +1071,7 @@ mod tests {
 
         // Create client and connect
         let raw_client_fd = create_unix_socket(&task, SockType::Stream, SockFlags::empty());
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let client_fd = raw_client_fd;
 
         // Before connect, client should have unnamed address
         let client_addr = task.do_getsockname(&client_fd).unwrap();
@@ -1465,7 +1105,7 @@ mod tests {
         let raw_server_conn = task
             .do_accept(&server_fd, None, SockFlags::empty())
             .unwrap();
-        let server_conn = typed_socket(&task, raw_server_conn);
+        let server_conn = raw_server_conn;
 
         // Server connection's local address should be the server's bound address
         let server_conn_local = task.do_getsockname(&server_conn).unwrap();
@@ -1496,8 +1136,8 @@ mod tests {
 
         let raw_server_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
         let raw_client_fd = create_unix_socket(&task, SockType::Datagram, SockFlags::empty());
-        let server_fd = typed_socket(&task, raw_server_fd);
-        let client_fd = typed_socket(&task, raw_client_fd);
+        let server_fd = raw_server_fd;
+        let client_fd = raw_client_fd;
 
         // Before bind, both should have unnamed addresses
         let server_addr = task.do_getsockname(&server_fd).unwrap();

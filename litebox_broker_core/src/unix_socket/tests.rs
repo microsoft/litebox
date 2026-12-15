@@ -285,8 +285,9 @@ impl Fixture {
 
     fn accept(&self, listener: GuestFd) -> Result<UnixSocketResult<GuestFd>> {
         let process = &self.process;
-        match process.fd_accept_unix(
-            process.fd_info(listener)?.into(),
+        match process.accept_unix_fd(
+            process
+                .io_target(litebox_broker_protocol::fd::SocketTarget::Number(listener).into())?,
             FileOpenFlags::NONE,
             None,
             false,
@@ -294,7 +295,7 @@ impl Fixture {
         )? {
             FdResponse::Installed { first, .. } => Ok(Ok(first.number)),
             FdResponse::UnixFailed(error) => Ok(Err(error)),
-            FdResponse::UnixWouldBlock { retry, .. } => {
+            FdResponse::SocketWouldBlock { retry, .. } => {
                 process.cancel_fd_io(retry)?;
                 Err(BrokerError::WouldBlock)
             }

@@ -31,6 +31,7 @@ use crate::readiness::{ReadinessRegistration, ReadinessSink, SharedReadinessWatc
 use crate::{BrokerCore, BrokerError, BrokerProcess, ProcessKey, Result};
 
 mod fd;
+pub(crate) use fd::{InetOperation, InetTransfer};
 
 pub mod stream;
 
@@ -2932,7 +2933,7 @@ fn write_socket<T>(
 ///
 /// This holds the object lock so that publications follow state changes in
 /// order.
-fn sync_readiness(object: &RwLock<ObjectEntry>) {
+pub(crate) fn sync_readiness(object: &RwLock<ObjectEntry>) {
     if let ObjectEntry::Socket(socket) = &*object.read() {
         socket.sync_readiness();
     }

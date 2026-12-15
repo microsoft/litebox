@@ -329,6 +329,14 @@ wire_enum! {
         /// The socket does not support the operation.
         #[error("socket operation unsupported")]
         UnsupportedOperation,
+        #[error("message is too large for the socket")]
+        MessageTooLarge,
+        #[error("file descriptor is not a socket")]
+        NotSocket,
+        #[error("address uses the wrong socket family")]
+        WrongFamily,
+        #[error("socket option unavailable")]
+        NoOption,
     }
 }
 

@@ -12,10 +12,11 @@ use litebox_broker_core::{CallerCredential, ProcessKey};
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, InetOperation, InetTarget,
-    InetTransfer,
+    DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress,
+    FdSocketOperation as Op, FdSocketSetting, SocketBuffer, SocketDestination, SocketReceive,
+    SocketSend, SocketTarget,
 };
-use litebox_broker_protocol::fs::FileOpenFlags;
+use litebox_broker_protocol::fs::{FileOpenFlags, FileUser};
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult};
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
 use litebox_broker_protocol::socket::{
@@ -240,17 +241,16 @@ fn fd_socket_io_uses_association_shared_buffers() {
         };
         first
     };
-    let inet = |socket, operation| FdOperation::Inet { socket, operation };
+    let inet = |socket, operation| FdOperation::Socket { socket, operation };
     let tcp = create(SocketType::Stream, IpProtocol::Tcp);
     let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080);
-    let connect = InetOperation::Connect {
-        address: peer,
+    let connect_to = |address| Op::Connect {
+        address: Some(FdSocketAddress::Inet(address)),
+        user: FileUser::ROOT,
         restart: false,
     };
-    let other = InetOperation::Connect {
-        address: SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080),
-        restart: false,
-    };
+    let connect = connect_to(peer);
+    let other = connect_to(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 8080));
     let fd = |response| BrokerResult::Fd(response);
     assert_eq!(
         response(inet(tcp.into(), other)),
@@ -263,31 +263,42 @@ fn fd_socket_io_uses_association_shared_buffers() {
     };
     assert_eq!(object, tcp.handle);
     assert_eq!(
-        response(inet(InetTarget::Retry(retry), connect)),
+        response(inet(SocketTarget::Retry(retry), connect)),
         fd(FdResponse::Done)
     );
     assert_eq!(
-        response(inet(tcp.into(), InetOperation::Name { peer: false })),
+        response(inet(
+            tcp.into(),
+            Op::Name {
+                peer: false,
+                buffer: single_slot_sequence(0, 0)
+            }
+        )),
         fd(FdResponse::InetName(Some(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             49152
         ))))
     );
 
-    let send = |slot, length, destination| InetOperation::Io {
-        buffer: single_slot_sequence(slot, length),
-        transfer: InetTransfer::Send {
-            destination,
-            nonblocking: false,
+    let buffer = |slot, length| SocketBuffer::new(single_slot_sequence(slot, length)).unwrap();
+    let send = |slot, length, destination: Option<_>| Op::Send {
+        buffer: buffer(slot, length),
+        send: SocketSend {
+            destination: destination.map_or(SocketDestination::None, SocketDestination::Inet),
+            valid: length,
+            ..SocketSend::default()
         },
     };
-    let receive = |slot, length, flags| InetOperation::Io {
-        buffer: single_slot_sequence(slot, length),
-        transfer: InetTransfer::Receive {
-            flags,
-            more: false,
-            nonblocking: false,
-            preserve_error: false,
+    let receive = |slot, length, capacity| Op::Receive {
+        buffer: buffer(slot, length),
+        receive: SocketReceive {
+            capacity,
+            writable: capacity,
+            options: litebox_broker_protocol::unix_socket::ReceiveOptions {
+                peek: true,
+                ..Default::default()
+            },
+            ..SocketReceive::default()
         },
     };
     buffers.write(SharedBufferSlotIndex(2), &[1, 2, 3]).unwrap();
@@ -296,21 +307,18 @@ fn fd_socket_io_uses_association_shared_buffers() {
         fd(FdResponse::Io(3))
     );
     assert_eq!(
-        response(inet(tcp.into(), receive(4, 4, ReceiveFlags::PEEK))),
+        response(inet(tcp.into(), receive(4, 4, 4))),
         fd(FdResponse::Io(3))
     );
     let mut read = [0; 3];
     buffers.read(SharedBufferSlotIndex(4), &mut read).unwrap();
     assert_eq!(read, [4, 5, 6]);
     assert_eq!(
-        request(inet(tcp.into(), receive(4, 4, ReceiveFlags(1 << 31)))),
-        Err(RequestFailure::Abort(ErrorCode::MalformedRequest))
+        request(inet(tcp.into(), receive(4, 4, 5))),
+        Err(RequestFailure::Respond(ErrorCode::InvalidArgument))
     );
     assert_eq!(
-        response(inet(
-            tcp.into(),
-            InetOperation::Shutdown(ShutdownMode::Both)
-        )),
+        response(inet(tcp.into(), Op::Shutdown(ShutdownMode::Both))),
         fd(FdResponse::Done)
     );
 
@@ -321,7 +329,7 @@ fn fd_socket_io_uses_association_shared_buffers() {
         fd(FdResponse::Io(2))
     );
     assert_eq!(
-        response(inet(udp.into(), receive(5, 2, ReceiveFlags::PEEK))),
+        response(inet(udp.into(), receive(5, 2, 2))),
         fd(FdResponse::InetDatagram(ReceiveFromSocketResponse {
             received: 2,
             datagram_length: 4,
@@ -336,22 +344,27 @@ fn fd_socket_io_uses_association_shared_buffers() {
     let listener = create(SocketType::Stream, IpProtocol::Tcp);
     let timeout = Some(core::time::Duration::from_millis(50));
     assert_eq!(
-        response(inet(listener.into(), InetOperation::Listen(1))),
+        response(inet(listener.into(), Op::Listen(1))),
         fd(FdResponse::Done)
     );
     assert_eq!(
         response(inet(
             listener.into(),
-            InetOperation::SetOption(SocketOptionValue::ReceiveTimeout(timeout))
+            Op::SetOption(FdSocketSetting::Value(SocketOptionValue::ReceiveTimeout(
+                timeout
+            )))
         )),
         fd(FdResponse::Done)
     );
-    let accept = |listener| FdOperation::Create {
-        object: FdCreate::AcceptInet {
+    let accept = |listener| {
+        inet(
             listener,
-            flags: FileOpenFlags::NONE,
-        },
-        cloexec: false,
+            Op::Accept {
+                flags: FileOpenFlags::NONE,
+                cloexec: false,
+                name: None,
+            },
+        )
     };
     let BrokerResult::Fd(FdResponse::InetWouldBlock {
         object,
@@ -379,14 +392,14 @@ fn fd_socket_io_uses_association_shared_buffers() {
         retry,
         timeout: observed,
         ..
-    }) = response(accept(InetTarget::Retry(retry)))
+    }) = response(accept(SocketTarget::Retry(retry)))
     else {
         panic!("accept retargeted instead of waiting on the original listener")
     };
     assert_eq!((object, observed), (listener.handle, timeout));
     assert_eq!(response(FdOperation::CancelIo(retry)), fd(FdResponse::Done));
     assert_eq!(
-        request(accept(listener.into())),
-        Err(RequestFailure::Respond(ErrorCode::UnknownObject))
+        response(accept(listener.into())),
+        fd(FdResponse::SocketFailed(SocketError::UnsupportedOperation))
     );
 }

@@ -17,21 +17,21 @@ use litebox::{
     process::ProcessError,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
 };
-use litebox_broker_protocol::ProcessGroupId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdKind, FdOperation, FdResponse,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdOperation, FdResponse,
     FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
-    FileNodeInfo, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags,
-    FileTimeUpdate, FileTimestamp, FileType, FileUser, MountOperation, SetFileTimes,
+    FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate,
+    FileTimestamp, FileUser, MountOperation, SetFileTimes,
 };
 use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
     ChangeTiming, TerminalOperation, TerminalResponse, TerminalSettings,
 };
+use litebox_broker_protocol::{ObjectHandle, ProcessGroupId};
 use litebox_common_linux::{
     AccessFlags, AtFlags, CloseRangeFlags, EfdFlags, EpollCreateFlags, EpollOp, FcntlArg,
     FileDescriptorFlags, FileStat, InodeType, IoReadVec, IoWriteVec, IoctlArg, OFlags, PAGE_SIZE,
@@ -40,7 +40,7 @@ use litebox_common_linux::{
 use litebox_platform::buffer::{Buffer as _, ReadBuffer, WriteBuffer};
 use litebox_platform::time::{Instant as _, TimeProvider};
 
-use super::{fd_cache::fd_errno, inet, process::RestartBlock};
+use super::{fd_cache::fd_errno, process::RestartBlock};
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 #[cfg(test)]
@@ -724,9 +724,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `ftruncate`
     pub(crate) fn sys_ftruncate(&self, fd: i32, length: usize) -> Result<(), Errno> {
-        if self.fd(fd)?.kind != FdKind::File {
-            return Err(Errno::EINVAL);
-        }
         self.fd_file_done(
             fd,
             FdFileOperation::Truncate(length as u64),
@@ -884,77 +881,37 @@ impl<Platform: ShimPlatform> Task<Platform> {
         buf: impl ReadBuffer,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        self.read_fd(&self.fd(fd)?, buf, offset)
-    }
-
-    fn read_fd(
-        &self,
-        info: &FdInfo,
-        buf: impl ReadBuffer,
-        offset: Option<usize>,
-    ) -> Result<usize, Errno> {
-        if info.kind == FdKind::Epoll {
-            return Err(Errno::EINVAL);
-        }
-        if info.kind != FdKind::File {
-            espipe_for_non_seekable_offset(offset)?;
-        }
-        if info.kind == FdKind::Pidfd {
-            return Err(Errno::EINVAL);
-        }
-        if matches!(info.kind, FdKind::Inet(_)) {
-            let len = buf.len();
-            return if len == 0 {
-                Ok(0)
-            } else {
-                self.inet_receive(
-                    *info,
-                    &self.wait_cx(),
-                    buf,
-                    litebox_common_linux::ReceiveFlags::empty(),
-                    false,
-                )
-                .map(|(count, _)| count.min(len))
-            };
-        }
-        if info.kind == FdKind::Vsock {
-            return if buf.is_empty() {
-                Ok(0)
-            } else {
-                self.vsock_receive(
-                    *info,
-                    &self.wait_cx(),
-                    buf,
-                    litebox_common_linux::ReceiveFlags::empty(),
-                )
-            };
-        }
-        if matches!(info.kind, FdKind::Unix(_)) {
-            let len = buf.len();
-            return self
-                .unix_receive(
-                    *info,
-                    &self.wait_cx(),
-                    buf,
-                    litebox_common_linux::ReceiveFlags::empty(),
-                    None,
-                    None,
-                )
-                .map(|count| count.min(len));
-        }
-        self.read_broker_fd(*info, buf, offset)
+        self.read_broker_fd(
+            GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
+            buf,
+            offset,
+            FdIoMode::Read,
+            None,
+        )
     }
 
     pub(crate) fn read_broker_fd(
         &self,
-        info: FdInfo,
+        fd: GuestFd,
         buf: impl ReadBuffer,
         offset: Option<usize>,
+        mode: FdIoMode,
+        mapping_key: Option<ObjectHandle>,
     ) -> Result<usize, Errno> {
         self.global
             .litebox
-            .fd_read(self.pending_fd_child(), info, &self.wait_cx(), buf, offset)
+            .fd_read(
+                self.pending_fd_child(),
+                fd,
+                &self.wait_cx(),
+                buf,
+                offset,
+                mode,
+                mapping_key,
+            )
             .map_err(|error| match error {
+                FdIoError::File(FileError::NoSuchDevice) if mode == FdIoMode::Map => Errno::ENODEV,
+                FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
                 FdIoError::File(error) => ReadError::from(error).into(),
                 error => fd_io_errno(error),
             })
@@ -970,70 +927,36 @@ impl<Platform: ShimPlatform> Task<Platform> {
         buf: impl WriteBuffer,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        self.write_fd(&self.fd(fd)?, buf, offset)
+        self.write_fd(
+            GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
+            buf,
+            offset,
+            None,
+        )
     }
 
     fn write_fd(
         &self,
-        info: &FdInfo,
+        fd: GuestFd,
         buf: impl WriteBuffer,
         offset: Option<usize>,
+        event_words: Option<&dyn Fn() -> Result<alloc::vec::Vec<u8>, FdIoError>>,
     ) -> Result<usize, Errno> {
-        if info.kind == FdKind::Epoll {
-            return Err(Errno::EINVAL);
-        }
-        // Timerfds reject writes without reading guest data or checking the offset.
-        if !matches!(info.kind, FdKind::Timer | FdKind::File) {
-            espipe_for_non_seekable_offset(offset)?;
-        }
-        if matches!(info.kind, FdKind::Inet(_)) {
-            let flags = litebox_common_linux::SendFlags::empty();
-            let result = self.inet_send(*info, buf, flags, None);
-            self.send_sigpipe_on_epipe(&result, !inet::is_stream(*info), flags);
-            return result;
-        }
-        if info.kind == FdKind::Vsock {
-            let flags = litebox_common_linux::SendFlags::empty();
-            let result = self.vsock_send(*info, buf, flags, false);
-            self.send_sigpipe_on_epipe(&result, false, flags);
-            return result;
-        }
-        if let FdKind::Unix(kind) = info.kind {
-            let flags = litebox_common_linux::SendFlags::empty();
-            let result = self.unix_send(*info, buf, flags, None, &[]);
-            self.send_sigpipe_on_epipe(
-                &result,
-                kind != litebox_broker_protocol::socket::SocketType::Stream,
-                flags,
-            );
-            return result;
-        }
-        let len = match info.kind {
-            FdKind::PipeRead => return Err(Errno::EBADF),
-            FdKind::Pidfd => return Err(Errno::EINVAL),
-            FdKind::File | FdKind::PipeWrite => buf.len(),
-            FdKind::Event if buf.len() >= size_of::<u64>() => size_of::<u64>(),
-            FdKind::Event | FdKind::Timer => 0,
-            _ => unreachable!("descriptor handled above"),
-        };
-        let result = self
-            .global
-            .litebox
-            .fd_write(
-                self.pending_fd_child(),
-                *info,
-                &self.wait_cx(),
-                (&buf).sub_buffer(0, len),
-                offset.filter(|_| info.kind == FdKind::File),
-            )
-            .map_err(|error| match error {
-                FdIoError::File(error) => WriteError::from(error).into(),
-                FdIoError::Broker(ErrorCode::PeerClosed) if info.kind == FdKind::PipeWrite => {
-                    Errno::EPIPE
-                }
-                error => fd_io_errno(error),
-            });
-        self.send_sigpipe_on_epipe(&result, false, litebox_common_linux::SendFlags::empty());
+        let result = self.global.litebox.fd_write(
+            self.pending_fd_child(),
+            fd,
+            &self.wait_cx(),
+            buf,
+            offset,
+            event_words,
+        );
+        let sigpipe = matches!(result, Err(FdIoError::WriteClosed));
+        let result = result.map_err(|error| match error {
+            FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
+            FdIoError::File(error) => WriteError::from(error).into(),
+            error => fd_io_errno(error),
+        });
+        self.send_sigpipe_on_epipe(&result, !sigpipe, litebox_common_linux::SendFlags::empty());
         result
     }
 
@@ -1062,8 +985,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
         offset_ptr: Option<UserPtrMut<i64>>,
         count: usize,
     ) -> Result<usize, Errno> {
-        let input = self.fd(in_fd)?;
-        let out_fd = self.fd(out_fd)?;
+        let input = GuestFd::try_from(in_fd).map_err(|_| Errno::EBADF)?;
+        let out_fd = GuestFd::try_from(out_fd).map_err(|_| Errno::EBADF)?;
 
         // TODO: Linux rejects `sendfile` with `EINVAL` when `out_fd` has `O_APPEND` set.
         let mut cur_off = offset_ptr
@@ -1075,21 +998,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 usize::try_from(off).map_err(|_| Errno::EINVAL)
             })
             .transpose()?;
+        let mode = FdIoMode::Sendfile { out: out_fd };
         let mut kernel_buf = vec![0u8; count.min(PAGE_SIZE)];
         let mut total: usize = 0;
+        if count == 0 {
+            self.read_broker_fd(input, &mut kernel_buf[..], cur_off, mode, None)?;
+        }
 
         while total < count {
             let to_read = (count - total).min(kernel_buf.len());
-            let input = match input {
-                info if info.kind == FdKind::File => info,
-                _ if cur_off.is_some() => return Err(Errno::ESPIPE),
-                _ => return Err(Errno::EINVAL),
-            };
             let rewind = |unread| {
                 let offset = isize::try_from(unread).map_err(|_| Errno::EOVERFLOW)?;
                 self.seek_broker_fd(input, -offset, SeekWhence::RelativeToCurrentOffset)
             };
-            let read_result = self.read_broker_fd(input, &mut kernel_buf[..to_read], cur_off);
+            let read_result =
+                self.read_broker_fd(input, &mut kernel_buf[..to_read], cur_off, mode, None);
             let read_n = match read_result {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -1097,7 +1020,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Err(_) => break,
             };
 
-            let write_result = self.write_fd(&out_fd, &kernel_buf[..read_n], None);
+            let write_result = self.write_fd(out_fd, &kernel_buf[..read_n], None, None);
             let write_n = match write_result {
                 Ok(n) => n,
                 Err(e) => {
@@ -1146,20 +1069,16 @@ fn chown_id(id: u32) -> Option<u32> {
 
 fn fd_io_errno(error: FdIoError) -> Errno {
     match error {
-        FdIoError::File(_) | FdIoError::Unix(_) | FdIoError::TimedSocketInterrupted => Errno::EIO,
+        FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
+        FdIoError::File(_) => Errno::EIO,
+        FdIoError::Unix(error) => error.into(),
+        FdIoError::TimedSocketInterrupted => Errno::EINTR,
+        FdIoError::WriteClosed => Errno::EPIPE,
         FdIoError::Socket(error) => error.into(),
         FdIoError::Broker(error) => fd_errno(error, Errno::ENOMEM),
         FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
-        FdIoError::Wait(WaitError::TimedOut) => Errno::ETIMEDOUT,
+        FdIoError::Wait(WaitError::TimedOut) => Errno::EAGAIN,
         FdIoError::Fault => Errno::EFAULT,
-    }
-}
-
-fn espipe_for_non_seekable_offset(offset: Option<usize>) -> Result<(), Errno> {
-    if offset.is_some() {
-        Err(Errno::ESPIPE)
-    } else {
-        Ok(())
     }
 }
 
@@ -1179,23 +1098,22 @@ pub(crate) fn try_into_whence(value: i16) -> Result<SeekWhence, i16> {
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `lseek`
     pub fn sys_lseek(&self, fd: i32, offset: isize, whence: SeekWhence) -> Result<usize, Errno> {
-        let info = self.fd(fd)?;
-        if info.kind != FdKind::File {
-            return Err(Errno::ESPIPE);
-        }
-        self.seek_broker_fd(info, offset, whence)
+        self.seek_broker_fd(
+            GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
+            offset,
+            whence,
+        )
     }
 
     fn seek_broker_fd(
         &self,
-        info: FdInfo,
+        fd: GuestFd,
         offset: isize,
         whence: SeekWhence,
     ) -> Result<usize, Errno> {
         match self.fd_request(FdOperation::File {
-            fd: info.number,
+            fd,
             operation: FdFileOperation::Seek {
-                handle: info.handle,
                 offset: offset as i64,
                 whence,
             },
@@ -1484,17 +1402,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let fd = self.fd(fd)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoReadVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
             .ok_or(Errno::EFAULT)?;
         let buf = GuestReadBuffer::<Platform>::new(iovs)?;
-        // Like Linux, an empty vector reads nothing without reaching the file.
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        self.read_fd(&fd, buf, offset)
+        let mode = if buf.is_empty() {
+            FdIoMode::EmptyVector
+        } else {
+            FdIoMode::Read
+        };
+        self.read_broker_fd(fd, buf, offset, mode, None)
     }
 
     /// Writes from the `iovcnt` iovecs at `iovec`, at `offset` if given.
@@ -1505,50 +1424,47 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        let fd = self.fd(fd)?;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoWriteVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
             .ok_or(Errno::EFAULT)?;
         let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
-        // Like Linux, an empty vector writes nothing without reaching the file.
         if buf.is_empty() {
-            return Ok(0);
+            return self.read_broker_fd(fd, &mut [][..], offset, FdIoMode::EmptyVector, None);
         }
-        let info = &fd;
-        if info.kind != FdKind::Event {
-            return self.write_fd(&fd, buf, offset);
-        }
-        espipe_for_non_seekable_offset(offset)?;
-        // Linux falls back to one write per iovec and stops on a short write or error.
-        // Stage that prefix in one request, without merging bytes across iovec boundaries.
-        let mut bytes = alloc::vec::Vec::new();
-        let mut word = [0; size_of::<u64>()];
-        bytes
-            .try_reserve_exact(iovs.len() * word.len())
-            .map_err(|_| Errno::ENOMEM)?;
-        for iov in iovs.iter().filter(|iov| iov.iov_len != 0) {
-            if iov.iov_len < word.len() {
-                break;
-            }
-            if GuestWriteBuffer::<Platform>::single(iov)
-                .copy_to_slice_at(0, &mut word)
-                .is_err()
-            {
-                if bytes.is_empty() {
-                    return Err(Errno::EFAULT);
+        self.write_fd(
+            fd,
+            buf,
+            offset,
+            Some(&|| {
+                // Linux stops after the first short write or error without merging iovecs.
+                let mut bytes = alloc::vec::Vec::new();
+                let mut word = [0; size_of::<u64>()];
+                bytes
+                    .try_reserve_exact(iovs.len() * word.len())
+                    .map_err(|_| ErrorCode::OutOfMemory)?;
+                for iov in iovs.iter().filter(|iov| iov.iov_len != 0) {
+                    if iov.iov_len < word.len() {
+                        break;
+                    }
+                    if GuestWriteBuffer::<Platform>::single(iov)
+                        .copy_to_slice_at(0, &mut word)
+                        .is_err()
+                    {
+                        if bytes.is_empty() {
+                            return Err(FdIoError::Fault);
+                        }
+                        break;
+                    }
+                    bytes.extend_from_slice(&word);
+                    if iov.iov_len > word.len() {
+                        break;
+                    }
                 }
-                break;
-            }
-            bytes.extend_from_slice(&word);
-            if iov.iov_len > word.len() {
-                break;
-            }
-        }
-        self.global
-            .litebox
-            .fd_write_staged(self.pending_fd_child(), *info, &self.wait_cx(), &mut bytes)
-            .map_err(fd_io_errno)
+                Ok(bytes)
+            }),
+        )
     }
 }
 
@@ -1670,7 +1586,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 Self::do_access_mode(status.mode, status.owner, caller, &mode)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let status = self.fd_stat(fd)?;
+                let status = self.broker_stat(file_target(fd)?)?;
                 Self::do_access_mode(status.mode, status.owner, caller, &mode)
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
@@ -1702,32 +1618,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
-    fn fd_stat(&self, fd: i32) -> Result<FileStatus, Errno> {
-        let (file_type, mode, blksize) = match self.fd(fd)? {
-            info if info.kind == FdKind::Epoll => {
-                (FileType::AnonymousInode, Mode::RUSR | Mode::WUSR, 4096)
-            }
-            // XXX: Socket metadata is synthesized locally to avoid a broker round trip.
-            info if !matches!(info.kind, FdKind::Vsock | FdKind::Inet(_) | FdKind::Unix(_)) => {
-                return self.broker_stat(FileTarget::Fd(info.number));
-            }
-            _ => (FileType::Socket, Mode::RWXU | Mode::RWXG | Mode::RWXO, 4096),
-        };
-        Ok(FileStatus {
-            file_type,
-            mode,
-            size: 0,
-            owner: FileUser::ROOT,
-            node_info: FileNodeInfo {
-                dev: 0,
-                ino: 0,
-                rdev: None,
-            },
-            blksize,
-            times: None,
-        })
-    }
-
     pub(crate) fn broker_stat(&self, target: FileTarget) -> Result<FileStatus, Errno> {
         match self.fd_request(FdOperation::Stat(target))? {
             FdResponse::Stat(status) => Ok(status),
@@ -1777,7 +1667,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `fstat`
     pub fn sys_fstat(&self, fd: i32) -> Result<FileStat, Errno> {
-        self.fd_stat(fd)?.try_into()
+        self.broker_stat(file_target(fd)?)?.try_into()
     }
 
     /// Handle syscall `statfs`.
@@ -1807,7 +1697,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 T::try_from(self.broker_stat(FileTarget::Cwd)?)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                T::try_from(self.fd_stat(fd)?)
+                T::try_from(self.broker_stat(file_target(fd)?)?)
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { fd, path } => {
@@ -1884,26 +1774,26 @@ impl<Platform: ShimPlatform> Task<Platform> {
             LOCK_UN => FileLockOperation::Unlock,
             _ => return Err(Errno::EINVAL),
         };
-        let info = self.fd(fd)?;
-        if info.kind != FdKind::File {
-            return Ok(());
-        }
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         let cx = self.wait_cx();
         debug_assert!(
             cx.deadline().is_none(),
             "flock waits must not have a deadline"
         );
+        let mut expected = None;
         loop {
-            match self.fd_file_done(
+            match self.fd_request(FdOperation::File {
                 fd,
-                FdFileOperation::Lock {
-                    handle: info.handle,
+                operation: FdFileOperation::Lock {
+                    expected,
+                    wait: operation & LOCK_NB == 0,
                     operation: lock,
                 },
-                |error| LockError::from(error).into(),
-            ) {
-                Err(Errno::EAGAIN) if operation & LOCK_NB == 0 => {}
-                result => return result,
+            })? {
+                FdResponse::Done => return Ok(()),
+                FdResponse::FileFailed(error) => return Err(LockError::from(error).into()),
+                FdResponse::LockBlocked(object) => expected = Some(object),
+                _ => return Err(Errno::EIO),
             }
             // XXX: flock waits poll every 10ms; replace with broker lock-release readiness
             // (latency, fairness).
@@ -1940,34 +1830,37 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
         let setfl_mask =
             OFlags::APPEND | OFlags::NONBLOCK | OFlags::NDELAY | OFlags::DIRECT | OFlags::NOATIME;
-        let info = self.fd(fd)?;
         match arg {
             FcntlArg::GETFL => match self.fd_request(FdOperation::GetStatus(number))? {
                 FdResponse::Status(flags) => Ok(linux_status_flags(flags)?.bits()),
                 _ => Err(Errno::EIO),
             },
             FcntlArg::SETFL(flags) => self.set_broker_status(number, setfl_mask, flags),
-            FcntlArg::GETLK(lock) if info.kind == FdKind::File => {
+            FcntlArg::GETLK(lock) => {
+                self.fd_file_done(fd, FdFileOperation::RecordLock, |error| {
+                    LockError::from(error).into()
+                })?;
                 let mut flock = lock.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
                 let lock_type = litebox_common_linux::FlockType::try_from(flock.type_)
                     .map_err(|_| Errno::EINVAL)?;
                 if let litebox_common_linux::FlockType::Unlock = lock_type {
                     return Err(Errno::EINVAL);
                 }
-                // XXX: POSIX record locks are not tracked.
                 flock.type_ = litebox_common_linux::FlockType::Unlock as i16;
                 lock.write_at_offset::<Platform>(0, flock)
                     .ok_or(Errno::EFAULT)?;
                 Ok(0)
             }
-            FcntlArg::SETLK(lock) | FcntlArg::SETLKW(lock) if info.kind == FdKind::File => {
+            FcntlArg::SETLK(lock) | FcntlArg::SETLKW(lock) => {
+                self.fd_file_done(fd, FdFileOperation::RecordLock, |error| {
+                    LockError::from(error).into()
+                })?;
                 let flock = lock.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
                 let _ = litebox_common_linux::FlockType::try_from(flock.type_)
                     .map_err(|_| Errno::EINVAL)?;
                 Ok(0)
             }
-            _ if info.kind == FdKind::File => Err(Errno::EINVAL),
-            _ => Err(Errno::EBADF),
+            _ => Err(Errno::EINVAL),
         }
     }
 
@@ -2163,19 +2056,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     fn fd_terminal_control(
         &self,
-        info: FdInfo,
+        fd: GuestFd,
         operation: TerminalOperation,
     ) -> Result<TerminalResponse, Errno> {
         self.global
             .litebox
-            .fd_terminal(self.pending_fd_child(), info, &self.wait_cx(), operation)
+            .fd_terminal(self.pending_fd_child(), fd, &self.wait_cx(), operation)
             .map_err(|error| match error {
                 FdIoError::File(error) => TerminalControlError::from(error).into(),
                 error => fd_io_errno(error),
             })
     }
 
-    fn terminal_ioctl(&self, file: FdInfo, arg: &IoctlArg) -> Result<u32, Errno> {
+    fn terminal_ioctl(&self, file: GuestFd, arg: &IoctlArg) -> Result<u32, Errno> {
         // Only pseudo-terminal managers support these, and Linux fails them with `ENOTTY` on
         // other terminals.
         let manager_only = matches!(
@@ -2238,7 +2131,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Handles a job-control ioctl, which `file` must be the controlling terminal for.
-    fn job_control_ioctl(&self, file: FdInfo, arg: &IoctlArg) -> Result<u32, Errno> {
+    fn job_control_ioctl(&self, file: GuestFd, arg: &IoctlArg) -> Result<u32, Errno> {
         // Like Linux, rejects the descriptor (`EBADF` for `O_PATH`, `ENOTTY` for a non-terminal)
         // before reporting `error`.
         let reject = |error: Errno| {
@@ -2254,7 +2147,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match arg {
             IoctlArg::TIOCGPGRP(ptr) | IoctlArg::TIOCGSID(ptr) => {
                 let foreground = litebox
-                    .get_foreground_group(self.pending_fd_child(), file.number)
+                    .get_foreground_group(self.pending_fd_child(), file)
                     .map_err(process_error)?;
                 let id = if matches!(arg, IoctlArg::TIOCGPGRP(_)) {
                     foreground.process_group.0
@@ -2274,7 +2167,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 litebox
                     .set_foreground_group(
                         self.pending_fd_child(),
-                        file.number,
+                        file,
                         ProcessGroupId(process_group.cast_unsigned()),
                     )
                     .map_err(process_error)?;
@@ -2283,7 +2176,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // matters when the broker denies the request anyway.
             IoctlArg::TIOCSCTTY(_) => {
                 litebox
-                    .set_controlling_terminal(self.pending_fd_child(), file.number)
+                    .set_controlling_terminal(self.pending_fd_child(), file)
                     .map_err(process_error)?;
             }
             _ => unreachable!("non-job-control ioctl"),
@@ -2296,13 +2189,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         match arg {
             IoctlArg::FIONBIO(arg) => {
                 let val = arg.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
-                let fd = self.fd(fd)?;
+                let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
                 let flags = if val != 0 {
                     OFlags::NONBLOCK
                 } else {
                     OFlags::empty()
                 };
-                self.set_broker_status(fd.number, OFlags::NONBLOCK, flags)
+                self.set_broker_status(fd, OFlags::NONBLOCK, flags)
             }
             IoctlArg::FIOCLEX => {
                 let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
@@ -2330,29 +2223,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
             | IoctlArg::TIOCGPTLCK(..)
             | IoctlArg::TIOCSPTLCK(..)
             | IoctlArg::TIOCGWINSZ(..) => {
-                let info = self.fd(fd)?;
-                if info.kind != FdKind::File {
-                    return Err(Errno::ENOTTY);
-                }
-                self.terminal_ioctl(info, &arg)
+                self.terminal_ioctl(GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?, &arg)
             }
             IoctlArg::TIOCGPGRP(..)
             | IoctlArg::TIOCSPGRP(..)
             | IoctlArg::TIOCGSID(..)
             | IoctlArg::TIOCSCTTY(..) => {
-                let info = self.fd(fd)?;
-                if info.kind != FdKind::File {
-                    return Err(Errno::ENOTTY);
-                }
-                self.job_control_ioctl(info, &arg)
+                self.job_control_ioctl(GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?, &arg)
             }
             _ => {
                 log_unsupported!("ioctl with arg {:?}", arg);
                 // Like Linux, an unknown request fails with `ENOTTY` on any usable descriptor.
-                let info = self.fd(fd)?;
-                if info.kind == FdKind::File
-                    && let FdResponse::Status(status) =
-                        self.fd_request(FdOperation::GetStatus(info.number))?
+                let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+                if let FdResponse::Status(status) = self.fd_request(FdOperation::GetStatus(fd))?
                     && status.flags.contains(FileOpenFlags::PATH)
                 {
                     return Err(Errno::EBADF);
@@ -2830,11 +2713,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         dirp: UserPtrMut<u8>,
         count: usize,
     ) -> Result<usize, Errno> {
-        let info = self.fd(fd)?;
-        if info.kind != FdKind::File {
-            return Err(Errno::ENOTDIR);
-        }
-        let fd = info.number;
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         let budget = DirectoryRecordBudget {
             capacity: u32::try_from(count).unwrap_or(u32::MAX),
             fixed: u16::try_from(DIRENT_STRUCT_BYTES_WITHOUT_NAME + 1).unwrap(),

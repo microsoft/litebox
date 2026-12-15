@@ -19,12 +19,15 @@ use crate::shared_buffer::{
     MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
 };
 use crate::socket::{
-    CreateSocketRequest, ReceiveFlags, ReceiveFromSocketResponse, ShutdownMode, SocketError,
-    SocketOptionName, SocketOptionValue, SocketType,
+    CreateSocketRequest, MAX_SOCKET_PEEK_SIZE, ReceiveFromSocketResponse, ShutdownMode,
+    SocketError, SocketOptionName, SocketOptionValue, SocketType,
 };
 use crate::terminal::{TerminalOperation, TerminalResponse};
 use crate::timer::{CreateTimerRequest, TimerSetting, TimerSpec};
-use crate::unix_socket::{CreateUnixSocketRequest, ReceiveOptions, UnixSocketError};
+use crate::unix_socket::{
+    CreateUnixSocketRequest, MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions, UNIX_SOCKET_NAME_SLOT,
+    UnixSocketError,
+};
 use crate::vsock_socket::{CreateVsockSocketRequest, VsockAddress};
 use crate::wire::{Decoder, Encoder, Wire, WireError};
 use crate::{ObjectHandle, ProcessId};
@@ -179,11 +182,6 @@ wire_enum! {
         Unix(CreateUnixSocketRequest),
         UnixPair(CreateUnixSocketRequest),
         Vsock(CreateVsockSocketRequest),
-        /// Accepts one connection from a TCP listener. `flags` sets only the new socket's
-        /// status flags and must be within [`FileOpenFlags::STATUS`].
-        AcceptInet { listener: InetTarget, flags: FileOpenFlags },
-        AcceptUnix { listener: UnixIoTarget, flags: FileOpenFlags, name: Option<SharedBufferSequence> },
-        AcceptVsock { listener: FdIoTarget, flags: FileOpenFlags },
         /// An eventfd; semaphore mode consumes one credit per read instead of the full count.
         Event { initial_count: u64, flags: FileOpenFlags, semaphore: bool },
         Timer(CreateTimerRequest),
@@ -196,12 +194,10 @@ wire_enum! {
     /// Looks up a descriptor number or resumes I/O on the previously resolved open file.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdIoTarget {
-        /// Start I/O only if this descriptor number still refers to the expected open file.
-        Number { fd: GuestFd, handle: ObjectHandle },
+        /// If positioned, leave the file's cursor unchanged.
+        Number { fd: GuestFd, offset: Option<u64> },
         /// Resume I/O using the ID from `FdResponse::WouldBlock` or `FdResponse::Continue`.
         Retry(u64),
-        /// File I/O at an explicit position, without advancing the cursor.
-        Positioned { fd: GuestFd, handle: ObjectHandle, offset: u64 },
     }
 }
 
@@ -209,46 +205,7 @@ impl From<FdInfo> for FdIoTarget {
     fn from(info: FdInfo) -> Self {
         Self::Number {
             fd: info.number,
-            handle: info.handle,
-        }
-    }
-}
-
-wire_enum! {
-    /// Socket I/O cannot be positioned; omitting the offset keeps Unix requests in one control slot.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum UnixIoTarget {
-        Number { fd: GuestFd, handle: ObjectHandle },
-        Retry(u64),
-    }
-}
-
-impl From<UnixIoTarget> for FdIoTarget {
-    fn from(target: UnixIoTarget) -> Self {
-        match target {
-            UnixIoTarget::Number { fd, handle } => Self::Number { fd, handle },
-            UnixIoTarget::Retry(retry) => Self::Retry(retry),
-        }
-    }
-}
-
-impl TryFrom<FdIoTarget> for UnixIoTarget {
-    type Error = crate::error::ErrorCode;
-
-    fn try_from(target: FdIoTarget) -> Result<Self, Self::Error> {
-        match target {
-            FdIoTarget::Number { fd, handle } => Ok(Self::Number { fd, handle }),
-            FdIoTarget::Retry(retry) => Ok(Self::Retry(retry)),
-            FdIoTarget::Positioned { .. } => Err(Self::Error::InvalidArgument),
-        }
-    }
-}
-
-impl From<FdInfo> for UnixIoTarget {
-    fn from(info: FdInfo) -> Self {
-        Self::Number {
-            fd: info.number,
-            handle: info.handle,
+            offset: None,
         }
     }
 }
@@ -272,116 +229,6 @@ impl ReceivedFd {
 
     pub fn decode(bytes: &[u8; Self::STRIDE]) -> Result<Self, WireError> {
         crate::wire::decode_padded(bytes)
-    }
-}
-
-wire_enum! {
-    /// Operations on an open Unix socket.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub enum UnixOperation {
-        Bind { buffer: SharedBufferSequence, user: FileUser, mode: FileMode },
-        Listen(u32),
-        Connect { buffer: SharedBufferSequence, user: FileUser },
-        Shutdown(ShutdownMode),
-        Name { buffer: SharedBufferSequence, peer: bool },
-        SetOption(SocketOptionValue),
-        GetOption(SocketOptionName),
-        /// An optional encoded destination, then `fds` little-endian u32 numbers, then data.
-        Send { buffer: SharedBufferSequence, fds: u8, address_length: u8,
-            user: FileUser, nonblocking: bool, more: bool },
-        /// Data space, a name slot if requested, and space for `options.max_fds` records.
-        Receive { buffer: SharedBufferSequence, capacity: u32, options: ReceiveOptions },
-    }
-}
-
-wire_enum! {
-    /// Starts IPv4 socket I/O by descriptor number or resumes on the retained open file.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum InetTarget {
-        /// Start only if the descriptor still refers to the expected open file.
-        Number { fd: GuestFd, handle: ObjectHandle },
-        /// Resume using the ID from [`FdResponse::InetWouldBlock`] or [`FdResponse::Continue`].
-        Retry(u64),
-    }
-}
-
-impl From<FdInfo> for InetTarget {
-    fn from(info: FdInfo) -> Self {
-        Self::Number {
-            fd: info.number,
-            handle: info.handle,
-        }
-    }
-}
-
-impl From<InetTarget> for FdIoTarget {
-    fn from(target: InetTarget) -> Self {
-        match target {
-            InetTarget::Number { fd, handle } => Self::Number { fd, handle },
-            InetTarget::Retry(retry) => Self::Retry(retry),
-        }
-    }
-}
-
-wire_enum! {
-    /// Operations on an open IPv4 socket.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum InetOperation {
-        /// Binds to a local IPv4 address. Port zero requests an ephemeral port.
-        Bind(SocketAddrV4),
-        /// Starts listening on a TCP socket with the given maximum backlog.
-        Listen(u32),
-        /// Starts a connect to `address` or checks its progress on retry. A blocking call also
-        /// waits for an earlier attempt; with `restart` set, it replaces that attempt if it
-        /// was abandoned without connecting.
-        Connect { address: SocketAddrV4, restart: bool },
-        /// Reads the local address, or the connected peer's address if `peer` is set.
-        Name { peer: bool },
-        /// Shuts down one or both directions. Shutting down a TCP listener's read side stops
-        /// it listening without closing the socket.
-        Shutdown(ShutdownMode),
-        GetOption(SocketOptionName),
-        SetOption(SocketOptionValue),
-        /// Takes the oldest pending socket error, if any.
-        TakeError,
-        /// Sets (`Some`) or reads (`None`) the UDP `IP_RECVERR` flag. This does not enable
-        /// an error queue.
-        ReceiveErrors(Option<bool>),
-        /// Sends staged bytes or receives bytes into the leased shared-buffer region.
-        Io { buffer: SharedBufferSequence, transfer: InetTransfer },
-    }
-}
-
-wire_enum! {
-    /// Transfer on an IPv4 socket. The broker selects stream or datagram I/O.
-    /// `nonblocking` is per call; a nonblocking socket also returns without waiting.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum InetTransfer {
-        /// Sends stream bytes or one complete datagram. TCP ignores `destination`; UDP
-        /// uses the connected peer when no destination is specified.
-        Send { destination: Option<SocketAddrV4>, nonblocking: bool },
-        /// `more` indicates a subsequent stream window in a consuming WAITALL receive.
-        /// `preserve_error` leaves a suppressed network error pending after partial progress.
-        Receive { flags: ReceiveFlags, more: bool, nonblocking: bool, preserve_error: bool },
-    }
-}
-
-wire_enum! {
-    /// Operations on an open vsock socket.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum VsockOperation {
-        Bind(VsockAddress),
-        Listen(u32),
-        Connect(VsockAddress),
-        CheckConnect,
-        CancelConnect,
-        TakeError,
-        Name { peer: bool },
-        Shutdown(ShutdownMode),
-        /// Wait for data or EOF without consuming data.
-        Probe { nonblocking: bool },
-        /// Transfer one stream window. `more` marks a write followed by more data.
-        Io { buffer: SharedBufferSequence, write: bool, more: bool, nonblocking: bool },
     }
 }
 
@@ -410,13 +257,14 @@ wire_enum! {
     /// Operations specific to open filesystem objects.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdFileOperation {
-        Seek { handle: ObjectHandle, offset: i64, whence: FileSeekWhence },
+        Seek { offset: i64, whence: FileSeekWhence },
         Truncate(u64),
         Directory { buffer: SharedBufferSequence, budget: DirectoryRecordBudget },
         MapShared { end: u64, write: bool },
-        Lock { handle: ObjectHandle, operation: FileLockOperation },
+        Lock { expected: Option<ObjectHandle>, wait: bool, operation: FileLockOperation },
         Chdir(FileUser),
         Sync { data_only: bool },
+        RecordLock,
     }
 }
 
@@ -442,6 +290,255 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// How to interpret an fd transfer buffer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdIoMode {
+        Read,
+        /// Another read window following a successful file read, not a blocking retry.
+        ReadNext { object: ObjectHandle, mapping: bool },
+        /// The number of valid input bytes before a guest copy fault, if any.
+        Write { valid: u32 },
+        /// As for Write, but the broker must request word staging on an eventfd.
+        WriteVector { valid: u32 },
+        /// An eventfd writev retry. Each staged word represents one iovec.
+        EventWords { fault: bool },
+        /// A transfer out of a regular file, for sendfile.
+        Sendfile { out: GuestFd },
+        /// Load bytes for a private file mapping.
+        Map,
+        /// Resolve and validate an fd, without transferring data for an empty iovec array.
+        EmptyVector,
+    }
+}
+
+wire_enum! {
+    /// An address supplied with a socket call; Unix names use staged bytes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdSocketAddress {
+        Inet(SocketAddrV4),
+        Unix(SharedBufferSequence),
+        Vsock(VsockAddress),
+        Other,
+    }
+}
+
+wire_enum! {
+    /// Looks up a socket by fd number, or uses the socket retained by a blocked call.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SocketTarget {
+        Number(GuestFd),
+        Retry(u64),
+    }
+}
+
+impl From<GuestFd> for SocketTarget {
+    fn from(fd: GuestFd) -> Self {
+        Self::Number(fd)
+    }
+}
+
+impl From<FdInfo> for SocketTarget {
+    fn from(info: FdInfo) -> Self {
+        info.number.into()
+    }
+}
+
+impl From<SocketTarget> for FdIoTarget {
+    fn from(target: SocketTarget) -> Self {
+        match target {
+            SocketTarget::Number(fd) => Self::Number { fd, offset: None },
+            SocketTarget::Retry(retry) => Self::Retry(retry),
+        }
+    }
+}
+
+wire_enum! {
+    /// A socket option the shim requests after interpreting Linux's level and option numbers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdSocketQuery {
+        Value(SocketOptionName),
+        Error,
+        Type,
+        Domain,
+        Protocol,
+        BufferSize,
+        PeerCredentials,
+        ReceiveErrors,
+        UnsupportedTcp { stream_only: bool },
+        UnsupportedIp,
+        Unknown,
+    }
+}
+
+wire_enum! {
+    /// Options that may be changed or accepted as advisory hints.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdSocketSetting {
+        Value(SocketOptionValue),
+        BufferSize,
+        TrafficClass,
+        ReceiveErrors(bool),
+        Tcp { stream_only: bool, accepted: bool },
+        InvalidValue { fault: bool, internet_only: bool, stream_only: bool, datagram_only: bool },
+        UnsupportedSocket,
+        UnsupportedIp,
+        Unknown,
+    }
+}
+
+wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SocketFamily {
+        Inet,
+        Unix,
+        Vsock,
+    }
+}
+
+/// Largest staged peek, allowing space for Unix ancillary outputs before the family is known.
+pub const MAX_SOCKET_PEEK_BUFFER_SIZE: usize = MAX_SOCKET_PEEK_SIZE as usize
+    + UNIX_SOCKET_NAME_SLOT
+    + MAX_UNIX_SOCKET_OBJECTS as usize * ReceivedFd::STRIDE;
+const SOCKET_BUFFER_SLOTS: usize =
+    MAX_SOCKET_PEEK_BUFFER_SIZE.div_ceil(SHARED_BUFFER_SLOT_SIZE as usize);
+const _: () = assert!(SOCKET_BUFFER_SLOTS <= MAX_SHARED_BUFFER_SEQUENCE_SLOTS);
+
+/// The bounded sequence leaves control-slot room for the rest of the socket request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketBuffer(SharedBufferSequence);
+
+impl SocketBuffer {
+    pub fn new(sequence: SharedBufferSequence) -> Result<Self, WireError> {
+        if sequence.slot_indices().len() > SOCKET_BUFFER_SLOTS {
+            return Err(WireError::InvalidTag);
+        }
+        Ok(Self(sequence))
+    }
+
+    #[must_use]
+    pub const fn sequence(self) -> SharedBufferSequence {
+        self.0
+    }
+}
+
+impl Wire for SocketBuffer {
+    const MAX_SIZE: usize = 1 + SOCKET_BUFFER_SLOTS * u32::MAX_SIZE + u32::MAX_SIZE;
+
+    fn encode(&self, encoder: &mut Encoder) {
+        self.0.encode(encoder);
+    }
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, WireError> {
+        Self::new(SharedBufferSequence::decode(decoder)?)
+    }
+}
+
+wire_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SocketDestination {
+        None,
+        Inet(SocketAddrV4),
+        Unix(u8),
+        InvalidUnix,
+        Other,
+        Invalid,
+    }
+}
+
+wire_struct! {
+    /// Family-neutral staging for sendto/sendmsg. Unix name bytes and SCM_RIGHTS numbers precede data.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SocketSend {
+        pub destination: SocketDestination,
+        pub user: FileUser,
+        pub fds: u8,
+        pub unix_control: Option<UnixSocketError>,
+        pub inet_control: bool,
+        pub udp_control: bool,
+        pub inet_unsupported: bool,
+        pub unix_unsupported: bool,
+        pub out_of_band: bool,
+        pub nonblocking: bool,
+        pub valid: u32,
+        pub more: bool,
+    }
+}
+
+impl Default for SocketSend {
+    fn default() -> Self {
+        Self {
+            destination: SocketDestination::None,
+            user: FileUser::ROOT,
+            fds: 0,
+            unix_control: None,
+            inet_control: false,
+            udp_control: false,
+            inet_unsupported: false,
+            unix_unsupported: false,
+            out_of_band: false,
+            nonblocking: false,
+            valid: 0,
+            more: false,
+        }
+    }
+}
+
+wire_struct! {
+    /// One receive window; space for an optional Unix name and descriptor records follows the data.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct SocketReceive {
+        pub capacity: u32,
+        pub writable: u32,
+        pub options: ReceiveOptions,
+        pub more: bool,
+        pub wait_all: bool,
+        pub truncate: bool,
+        pub unix_unsupported: bool,
+        pub vsock_unsupported: bool,
+        pub preserve_error: bool,
+    }
+}
+
+wire_enum! {
+    /// Operations that resolve and dispatch sockets in the broker.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FdSocketOperation {
+        Bind { address: FdSocketAddress, user: FileUser, mode: FileMode },
+        Connect { address: Option<FdSocketAddress>, user: FileUser, restart: bool },
+        CancelConnect,
+        Listen(u32),
+        Accept { flags: FileOpenFlags, cloexec: bool, name: Option<SharedBufferSequence> },
+        Name { peer: bool, buffer: SharedBufferSequence },
+        Shutdown(ShutdownMode),
+        GetOption(FdSocketQuery),
+        SetOption(FdSocketSetting),
+        Send { buffer: SocketBuffer, send: SocketSend },
+        Receive { buffer: SocketBuffer, receive: SocketReceive },
+        /// The shim rejected an argument, but fd and socket validity take precedence.
+        Reject,
+    }
+}
+
+impl FdSocketOperation {
+    #[must_use]
+    pub const fn buffer(self) -> Option<SharedBufferSequence> {
+        match self {
+            Self::Bind {
+                address: FdSocketAddress::Unix(buffer),
+                ..
+            }
+            | Self::Connect {
+                address: Some(FdSocketAddress::Unix(buffer)),
+                ..
+            }
+            | Self::Name { buffer, .. } => Some(buffer),
+            Self::Accept { name, .. } => name,
+            Self::Send { buffer, .. } | Self::Receive { buffer, .. } => Some(buffer.sequence()),
+            _ => None,
+        }
+    }
+}
+
+wire_enum! {
     /// Operations on one broker descriptor table.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum FdOperation {
@@ -460,7 +557,7 @@ wire_enum! {
         /// Pipe I/O transfers at most one slot. `more` marks a nonempty pipe write window
         /// followed by more data; a blocking write then retains the file across windows.
         /// On a file read, `more` means a previous window already succeeded; do not wait.
-        Io { file: FdIoTarget, buffer: SharedBufferSequence, write: bool, more: bool },
+        Io { file: FdIoTarget, buffer: SharedBufferSequence, mode: FdIoMode, more: bool },
         CancelIo(u64),
         Stat(FileTarget),
         /// Reads access mode and status flags from the open file description.
@@ -485,12 +582,10 @@ wire_enum! {
         PidfdWait { target: PidfdWaitTarget, nohang: bool },
         /// Select no namespaces to check that the source still has joinable namespaces.
         PidfdJoin { fd: GuestFd, children_pid_namespace: bool, mount_view: bool },
-        Vsock { socket: FdIoTarget, operation: VsockOperation },
         EpollCtl { queue: GuestFd, target: GuestFd, control: EpollControl },
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
-        Unix { socket: UnixIoTarget, operation: UnixOperation },
-        Inet { socket: InetTarget, operation: InetOperation },
+        Socket { socket: SocketTarget, operation: FdSocketOperation },
     }
 }
 
@@ -558,7 +653,7 @@ wire_enum! {
         EpollCtlFailed(ReadinessQueueError),
         /// Ready events written to the shared buffer, and the identity to wait on if empty.
         EpollReady { object: ObjectHandle, count: u32 },
-        UnixWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration> },
+        SocketWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration>, interest: ReadinessFlags },
         UnixName(u8),
         UnixOption(SocketOptionValue),
         UnixReceived { received: u32, length: u32, source_length: u8,
@@ -571,5 +666,23 @@ wire_enum! {
         /// The open socket's identity and retry ID. The timeout is the socket's limit for this
         /// operation, or `None` to wait indefinitely.
         InetWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration>, already_connecting: bool },
+        /// The eventfd is pinned without applying any bytes from the vector write.
+        EventWords(u64),
+        Fault,
+        /// The peer is closed, and Linux delivers SIGPIPE unless suppressed.
+        WriteClosed,
+        SocketType(SocketType),
+        SocketFamily(SocketFamily),
+        SocketValue(u32),
+        NoPeerCredentials,
+        /// An IPv4 stream consumed bytes without copying them for MSG_TRUNC.
+        Discarded(u32),
+        ContinueDiscarded { retry: u64, transferred: u32 },
+        /// The shim's flock retry must still refer to the open file that was blocked.
+        LockBlocked(ObjectHandle),
+        /// File data with the identity to check on a succeeding read window or when mapping.
+        FileRead { count: u32, object: ObjectHandle, more: bool },
+        /// The broker consumed only a prefix of a staged filesystem write window.
+        WriteRemainder { retry: u64, transferred: u32 },
     }
 }

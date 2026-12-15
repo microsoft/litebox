@@ -11,8 +11,8 @@ use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FD_LIST_BUFFER_SIZE, FdInfo, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse,
-    GuestFd, InetTarget, InetTransfer,
+    FD_LIST_BUFFER_SIZE, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest,
+    FdResponse, GuestFd,
 };
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode, FileOpenFlags,
@@ -501,30 +501,12 @@ pub(crate) trait BrokerControl: SegmentControl {
         &self,
         pending_child: Option<ProcessId>,
         file: FdIoTarget,
-        write: bool,
+        transfer: FdIoMode,
         more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError>;
 
-    fn fd_vsock_io(
-        &self,
-        pending_child: Option<ProcessId>,
-        socket: FdIoTarget,
-        write: bool,
-        more: bool,
-        nonblocking: bool,
-        bytes: &mut [u8],
-    ) -> Result<FdResponse, BrokerControlError>;
-
-    fn fd_inet_io(
-        &self,
-        pending_child: Option<ProcessId>,
-        socket: InetTarget,
-        transfer: InetTransfer,
-        bytes: &mut [u8],
-    ) -> Result<FdResponse, BrokerControlError>;
-
-    fn fd_unix_io(
+    fn fd_socket_io(
         &self,
         pending_child: Option<ProcessId>,
         operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
@@ -1516,58 +1498,24 @@ where
         &self,
         pending_child: Option<ProcessId>,
         file: FdIoTarget,
-        write: bool,
+        transfer: FdIoMode,
         more: bool,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError> {
         let lease = self.acquire_shared_buffer(bytes.len())?;
-        self.request(|local| local.fd_io(pending_child, file, lease.sequence(), write, more, bytes))
-    }
-
-    fn fd_vsock_io(
-        &self,
-        pending_child: Option<ProcessId>,
-        socket: FdIoTarget,
-        write: bool,
-        more: bool,
-        nonblocking: bool,
-        bytes: &mut [u8],
-    ) -> Result<FdResponse, BrokerControlError> {
-        let lease = self.acquire_shared_buffer(bytes.len())?;
         self.request(|local| {
-            local.fd_vsock_io(
-                pending_child,
-                socket,
-                lease.sequence(),
-                write,
-                more,
-                nonblocking,
-                bytes,
-            )
+            local.fd_io(pending_child, file, lease.sequence(), transfer, more, bytes)
         })
     }
 
-    fn fd_inet_io(
-        &self,
-        pending_child: Option<ProcessId>,
-        socket: InetTarget,
-        transfer: InetTransfer,
-        bytes: &mut [u8],
-    ) -> Result<FdResponse, BrokerControlError> {
-        let lease = self.acquire_shared_buffer(bytes.len())?;
-        self.request(|local| {
-            local.fd_inet_io(pending_child, socket, lease.sequence(), transfer, bytes)
-        })
-    }
-
-    fn fd_unix_io(
+    fn fd_socket_io(
         &self,
         pending_child: Option<ProcessId>,
         operation: &dyn Fn(SharedBufferSequence) -> FdOperation,
         bytes: &mut [u8],
     ) -> Result<FdResponse, BrokerControlError> {
         let lease = self.acquire_shared_buffer(bytes.len())?;
-        self.request(|local| local.fd_unix_io(pending_child, operation(lease.sequence()), bytes))
+        self.request(|local| local.fd_socket_io(pending_child, operation(lease.sequence()), bytes))
     }
 
     fn list_fds(
@@ -1653,7 +1601,6 @@ mod tests {
     fn fd_io_observes_only_its_endpoint_before_the_reply() {
         use crate::event::wait::{WaitError, WaitState};
         use crate::guest_fd::FdIoError;
-        use litebox_broker_protocol::fd::FdKind;
         use std::sync::OnceLock;
 
         struct Channel(Arc<OnceLock<Arc<BrokerPollableRegistry<MockPlatform>>>>);
@@ -1667,19 +1614,15 @@ mod tests {
                 };
                 let response = match operation {
                     FdOperation::Io {
-                        file: FdIoTarget::Number { fd, handle },
-                        write: false,
+                        file: FdIoTarget::Number { fd, offset: None },
+                        mode: FdIoMode::Read,
                         ..
                     } => {
-                        let ready = if fd == GuestFd(1) {
-                            handle
-                        } else {
-                            ObjectHandle(7)
-                        };
+                        let handle = ObjectHandle(6 + u64::from(fd.0));
                         self.0
                             .get()
                             .unwrap()
-                            .notify_readiness(ready, ReadinessFlags::CLOSED);
+                            .notify_readiness(ObjectHandle(7), ReadinessFlags::CLOSED);
                         FdResponse::WouldBlock {
                             object: handle,
                             retry: u64::from(fd.0),
@@ -1710,25 +1653,91 @@ mod tests {
         assert!(registry.set(litebox.broker_pollable_registry()).is_ok());
         let wait = WaitState::new(platform);
         // Observe notifications delivered during the request, without waiting for any later wake.
-        let read = |number, handle| {
-            let fd = FdInfo {
-                number,
-                handle: ObjectHandle(handle),
-                kind: FdKind::PipeRead,
-            };
+        let read = |fd| {
             litebox.fd_read(
                 None,
                 fd,
                 &wait.context().with_timeout(Duration::ZERO),
                 &mut [0u8][..],
                 None,
+                FdIoMode::Read,
+                None,
             )
         };
-        assert!(matches!(read(GuestFd(1), 7), Ok(0)));
+        assert!(matches!(read(GuestFd(1)), Ok(0)));
         assert!(matches!(
-            read(GuestFd(2), 8),
+            read(GuestFd(2)),
             Err(FdIoError::Wait(WaitError::TimedOut))
         ));
+    }
+
+    #[test]
+    fn socket_peek_stages_full_tcp_limit_with_room_for_ancillary_output() {
+        use crate::event::wait::WaitState;
+        use crate::guest_fd::SocketReceived;
+        use litebox_broker_protocol::fd::{
+            FdSocketOperation, MAX_SOCKET_PEEK_BUFFER_SIZE, SocketReceive,
+        };
+        use litebox_broker_protocol::socket::MAX_SOCKET_PEEK_SIZE;
+        use litebox_broker_protocol::unix_socket::{MAX_UNIX_SOCKET_OBJECTS, ReceiveOptions};
+
+        struct Channel;
+
+        impl LocalCallChannel for Channel {
+            type Error = Infallible;
+
+            fn call(&self, request: BrokerRequest) -> Result<BrokerResponse, Self::Error> {
+                let BrokerOperation::Fd(FdRequest {
+                    operation:
+                        FdOperation::Socket {
+                            operation: FdSocketOperation::Receive { buffer, receive },
+                            ..
+                        },
+                    ..
+                }) = request.operation
+                else {
+                    panic!("expected a socket receive");
+                };
+                assert!(receive.options.peek && receive.wait_all);
+                assert_eq!(receive.capacity, MAX_SOCKET_PEEK_SIZE);
+                assert_eq!(receive.writable, MAX_SOCKET_PEEK_SIZE);
+                assert_eq!(
+                    buffer.sequence().length() as usize,
+                    MAX_SOCKET_PEEK_BUFFER_SIZE
+                );
+                Ok(BrokerResponse {
+                    request_id: request.request_id,
+                    result: BrokerResult::Fd(FdResponse::Io(MAX_SOCKET_PEEK_SIZE)),
+                })
+            }
+        }
+
+        let local = test_broker_local(Channel, Arc::new(TestSharedMemory::new()));
+        let platform = MockPlatform::new();
+        let litebox = crate::LiteBox::new_with_broker_local(platform, local);
+        let wait = WaitState::new(platform);
+        let mut output = alloc::vec![0xff; MAX_SOCKET_PEEK_SIZE as usize + 1];
+        let result = litebox.fd_socket_receive(
+            None,
+            GuestFd(1),
+            &wait.context(),
+            output.as_mut_slice(),
+            SocketReceive {
+                writable: MAX_SOCKET_PEEK_SIZE + 1,
+                wait_all: true,
+                options: ReceiveOptions {
+                    peek: true,
+                    source: true,
+                    max_fds: MAX_UNIX_SOCKET_OBJECTS,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(result, Ok(SocketReceived::Bytes { copied, .. }) if copied == MAX_SOCKET_PEEK_SIZE as usize)
+        );
+        assert_eq!(output[MAX_SOCKET_PEEK_SIZE as usize - 1..], [0, 0xff]);
     }
 
     #[test]
@@ -1787,18 +1796,18 @@ mod tests {
             let mut bytes = *b"first";
             let file = FdIoTarget::Number {
                 fd: GuestFd(1),
-                handle: ObjectHandle(1),
+                offset: None,
             };
-            first_control.fd_io(None, file, true, false, &mut bytes)
+            first_control.fd_io(None, file, FdIoMode::Write { valid: 5 }, false, &mut bytes)
         });
         let second_control = Arc::clone(&control);
         let second = std::thread::spawn(move || {
             let mut bytes = *b"second";
             let file = FdIoTarget::Number {
                 fd: GuestFd(2),
-                handle: ObjectHandle(2),
+                offset: None,
             };
-            second_control.fd_io(None, file, true, false, &mut bytes)
+            second_control.fd_io(None, file, FdIoMode::Write { valid: 6 }, false, &mut bytes)
         });
 
         let first_observed = observed_receiver
@@ -1842,10 +1851,12 @@ mod tests {
             let mut data = [0; 3];
             let file = FdIoTarget::Number {
                 fd: number,
-                handle: ObjectHandle(u64::from(number.0)),
+                offset: None,
             };
             assert_eq!(
-                control.fd_io(None, file, false, false, &mut data).unwrap(),
+                control
+                    .fd_io(None, file, FdIoMode::Read, false, &mut data)
+                    .unwrap(),
                 FdResponse::Io(3)
             );
             data
@@ -1948,7 +1959,7 @@ mod tests {
                 operation:
                     FdOperation::Io {
                         buffer,
-                        write: true,
+                        mode: FdIoMode::Write { .. },
                         more: false,
                         ..
                     },
@@ -1994,7 +2005,7 @@ mod tests {
                     FdOperation::Io {
                         file: FdIoTarget::Number { fd, .. },
                         buffer,
-                        write: false,
+                        mode: FdIoMode::Read,
                         more: false,
                     },
                 ..

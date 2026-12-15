@@ -2,16 +2,18 @@
 // Licensed under the MIT license.
 
 use alloc::sync::Arc;
+use core::{net::SocketAddrV4, ops::Range};
 use litebox_broker_protocol::{
-    fd::{FdKind, FdPeer, FdResponse, InetOperation, InetTarget, InetTransfer},
+    fd::{FdKind, FdPeer, FdResponse},
     fs::FileOpenFlags,
     socket::{
         MAX_SOCKET_PEEK_SIZE, MAX_SOCKET_TRANSFER_SIZE, MAX_TCP_LISTEN_BACKLOG,
         MAX_UDP_DATAGRAM_SIZE, ReceiveFlags, ReceiveFromFlags, ReceiveFromSocketResponse,
-        SendFlags, ShutdownMode, SocketConnectionStatus, SocketError, SocketOutcome, SocketType,
+        SendFlags, ShutdownMode, SocketConnectionStatus, SocketError, SocketOptionName,
+        SocketOptionValue, SocketOutcome, SocketType,
     },
 };
-use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
+use litebox_platform::buffer::{Buffer, ReadBuffer, WriteBuffer};
 
 use super::{
     PlatformStreamReceive, accept_socket, check_connect_stream, connect_socket, is_tcp,
@@ -24,18 +26,46 @@ use crate::{
     readiness::ReadinessSink,
 };
 
+pub(crate) enum InetOperation {
+    Bind(SocketAddrV4),
+    Listen(u32),
+    Connect {
+        address: SocketAddrV4,
+        restart: bool,
+    },
+    Name {
+        peer: bool,
+    },
+    Shutdown(ShutdownMode),
+    GetOption(SocketOptionName),
+    SetOption(SocketOptionValue),
+    TakeError,
+    ReceiveErrors(Option<bool>),
+}
+
+pub(crate) enum InetTransfer {
+    Send {
+        destination: Option<SocketAddrV4>,
+        nonblocking: bool,
+    },
+    Receive {
+        flags: ReceiveFlags,
+        more: bool,
+        nonblocking: bool,
+        preserve_error: bool,
+    },
+}
+
 impl BrokerProcess {
     /// Accepts one pending TCP connection and installs its descriptor in the selected table.
-    /// The installed response includes the peer's address.
-    pub fn fd_accept_inet(
+    pub(crate) fn accept_inet_fd(
         &self,
         caller: &Self,
-        listener: InetTarget,
+        file: OpenFile,
         flags: FileOpenFlags,
         cloexec: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let file = self.io_target(listener.into())?;
         let stream = file.inet(ObjectRights::WAIT)?;
         if !stream {
             return Ok(FdResponse::SocketFailed(SocketError::UnsupportedOperation));
@@ -62,20 +92,14 @@ impl BrokerProcess {
         }
     }
 
-    /// Operates on a guest IPv4 descriptor, retaining its open file during blocking I/O.
-    pub fn fd_inet(
+    pub(crate) fn inet_fd(
         &self,
-        target: InetTarget,
+        file: OpenFile,
         operation: InetOperation,
-        buffer: Option<&mut (impl ReadBuffer + WriteBuffer)>,
+        retry: bool,
     ) -> Result<FdResponse> {
         use InetOperation as Op;
-        let file = self.io_target(target.into())?;
         let stream = file.inet(match operation {
-            Op::Io {
-                transfer: InetTransfer::Receive { .. },
-                ..
-            } => ObjectRights::WAIT,
             Op::Name { .. } | Op::GetOption(_) | Op::TakeError | Op::ReceiveErrors(None) => {
                 ObjectRights::WAIT | ObjectRights::WRITE
             }
@@ -95,20 +119,19 @@ impl BrokerProcess {
                 Op::Listen(_) => return Err(BrokerError::InvalidArgument),
                 Op::Connect { address, restart } => {
                     use SocketConnectionStatus::{Connected, Connecting, Unconnected};
-                    let (status, already_connecting) =
-                        if stream && matches!(target, InetTarget::Retry(_)) {
-                            match check_connect_stream(&object)? {
-                                SocketOutcome::Completed(Unconnected) if restart => {
-                                    (connect_socket(self, &object, address)?, false)
-                                }
-                                SocketOutcome::Completed(Unconnected) => {
-                                    (SocketOutcome::Failed(SocketError::ConnectionRefused), false)
-                                }
-                                status => (status, restart),
+                    let (status, already_connecting) = if stream && retry {
+                        match check_connect_stream(&object)? {
+                            SocketOutcome::Completed(Unconnected) if restart => {
+                                (connect_socket(self, &object, address)?, false)
                             }
-                        } else {
-                            (connect_socket(self, &object, address)?, false)
-                        };
+                            SocketOutcome::Completed(Unconnected) => {
+                                (SocketOutcome::Failed(SocketError::ConnectionRefused), false)
+                            }
+                            status => (status, restart),
+                        }
+                    } else {
+                        (connect_socket(self, &object, address)?, false)
+                    };
                     match status {
                         SocketOutcome::Completed(Connecting)
                         | SocketOutcome::Failed(SocketError::AlreadyInProgress) => {
@@ -173,34 +196,87 @@ impl BrokerProcess {
                         socket.receive_errors
                     })?)
                 }
-                Op::Io { transfer, .. } => {
-                    let buffer = buffer.ok_or(BrokerError::InvalidArgument)?;
-                    return self.inet_io(file, stream, transfer, buffer);
-                }
             })
         })();
         sync_readiness(&object);
         response
     }
 
-    fn inet_io(
+    pub(crate) fn fd_inet_plain_io(
+        &self,
+        file: OpenFile,
+        socket_type: SocketType,
+        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
+        write: bool,
+        more: bool,
+        valid: u32,
+    ) -> Result<FdResponse> {
+        let stream = socket_type == SocketType::Stream;
+        let limit = if stream {
+            MAX_SOCKET_TRANSFER_SIZE
+        } else {
+            MAX_UDP_DATAGRAM_SIZE
+        } as usize;
+        if write && !stream && (more || buffer.len() > limit) {
+            return Ok(FdResponse::SocketFailed(SocketError::MessageTooLarge));
+        }
+        let len = buffer.len().min(limit);
+        if !write && len == 0 {
+            return Ok(FdResponse::Io(0));
+        }
+        if len > valid as usize {
+            return Ok(FdResponse::Fault);
+        }
+        file.require(if write {
+            ObjectRights::WRITE
+        } else {
+            ObjectRights::WAIT
+        })?;
+        let transfer = if write {
+            InetTransfer::Send {
+                destination: None,
+                nonblocking: false,
+            }
+        } else {
+            InetTransfer::Receive {
+                flags: ReceiveFlags::NONE,
+                more: false,
+                nonblocking: false,
+                preserve_error: false,
+            }
+        };
+        let object = file.object.clone();
+        let response = self.inet_io(file, stream, transfer, buffer, 0..len);
+        sync_readiness(&object);
+        Ok(match response? {
+            FdResponse::InetDatagram(data) => FdResponse::Io(data.received),
+            FdResponse::SocketFailed(SocketError::Shutdown) if write && stream => {
+                FdResponse::WriteClosed
+            }
+            response => response,
+        })
+    }
+
+    pub(crate) fn inet_io(
         &self,
         file: OpenFile,
         stream: bool,
         transfer: InetTransfer,
-        buffer: &mut (impl ReadBuffer + WriteBuffer),
+        buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
+        range: Range<usize>,
     ) -> Result<FdResponse> {
         let object = &*file.object;
-        let len = buffer.len();
+        let len = range.len();
         match transfer {
             InetTransfer::Send {
                 destination,
                 nonblocking,
             } => {
+                let buffer = (&*buffer).sub_buffer(range.start, len);
                 let result = if stream && len <= MAX_SOCKET_TRANSFER_SIZE as usize {
-                    send_stream(object, buffer, SendFlags::NONE)
+                    send_stream(object, &buffer, SendFlags::NONE)
                 } else if !stream && len <= MAX_UDP_DATAGRAM_SIZE as usize {
-                    send_datagram(self, object, buffer, SendFlags::NONE, destination)
+                    send_datagram(self, object, &buffer, SendFlags::NONE, destination)
                 } else {
                     return Err(BrokerError::InvalidArgument);
                 };
@@ -243,6 +319,7 @@ impl BrokerProcess {
                 {
                     return Err(BrokerError::InvalidArgument);
                 }
+                let mut buffer = (&mut *buffer).sub_buffer(range.start, len);
                 let result = if stream && len == 0 {
                     Ok(FdResponse::Io(0))
                 } else if stream {
@@ -257,7 +334,7 @@ impl BrokerProcess {
                     match receive_stream(
                         object,
                         file.identity,
-                        buffer,
+                        &mut buffer,
                         flags,
                         0,
                         if peek { count(len)? } else { 0 },
@@ -297,7 +374,7 @@ impl BrokerProcess {
                     } else {
                         ReceiveFromFlags::NONE
                     };
-                    match receive_datagram(object, buffer, flags) {
+                    match receive_datagram(object, &mut buffer, flags) {
                         Ok(SocketOutcome::Completed(data)) => {
                             Ok(FdResponse::InetDatagram(ReceiveFromSocketResponse {
                                 received: count(data.received)?,

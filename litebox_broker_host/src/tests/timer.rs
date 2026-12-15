@@ -15,7 +15,9 @@ use crate::tests::{
 
 #[test]
 fn active_requests_operate_timers() {
-    use litebox_broker_protocol::fd::{FdCreate, FdIoTarget, FdOperation, FdRequest, FdResponse};
+    use litebox_broker_protocol::fd::{
+        FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse,
+    };
 
     let (broker, clock) = test_broker();
     let process = broker
@@ -59,7 +61,7 @@ fn active_requests_operate_timers() {
         request(FdOperation::Io {
             file,
             buffer: single_slot_sequence(0, 8),
-            write: false,
+            mode: FdIoMode::Read,
             more: false,
         })
     };

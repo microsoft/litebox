@@ -5,19 +5,14 @@ use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
-    FdOperation, FdPollEvent, FdRequest, FdResponse, GuestFd, InetOperation, InetTransfer,
-    UnixOperation, VsockOperation,
+    FdOperation, FdPollEvent, FdRequest, FdResponse, FdSocketOperation, GuestFd,
+    MAX_SOCKET_PEEK_BUFFER_SIZE,
 };
 use litebox_broker_protocol::fs::{
     FileAccessMode, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE,
 };
 use litebox_broker_protocol::readiness_queue::{MAX_READINESS_QUEUE_EVENTS, READY_EVENT_SIZE};
-use litebox_broker_protocol::socket::{
-    MAX_SOCKET_PEEK_SIZE, MAX_SOCKET_TRANSFER_SIZE, MAX_TCP_LISTEN_BACKLOG, MAX_UDP_DATAGRAM_SIZE,
-    ReceiveFlags,
-};
 use litebox_broker_protocol::unix_socket::{MAX_UNIX_SOCKET_TRANSFER_SIZE, UNIX_SOCKET_NAME_SLOT};
-use litebox_platform::buffer::ReadBuffer;
 use litebox_platform::buffer::WriteBuffer as _;
 
 use super::{
@@ -47,66 +42,21 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Create { object, cloexec } => {
                 create(process, target, object, cloexec, buffers, readiness)?
             }
-            FdOperation::Inet { socket, operation } => match operation {
-                InetOperation::Io { buffer, transfer } => {
-                    let limit = match transfer {
-                        InetTransfer::Receive { flags, .. } if flags.has_unsupported_bits() => {
-                            return Err(super::RequestFailure::Abort(
-                                super::ErrorCode::MalformedRequest,
-                            ));
-                        }
-                        InetTransfer::Receive { flags, .. }
-                            if flags.contains(ReceiveFlags::PEEK) =>
-                        {
-                            MAX_SOCKET_PEEK_SIZE
-                        }
-                        _ => MAX_UDP_DATAGRAM_SIZE,
-                    };
-                    let mut buffer = super::shared_buffer(buffers, buffer, limit)?;
-                    target.fd_inet(socket, operation, Some(&mut buffer))?
-                }
-                InetOperation::Listen(backlog) if backlog > MAX_TCP_LISTEN_BACKLOG => {
-                    return Err(super::RequestFailure::Abort(
-                        super::ErrorCode::MalformedRequest,
-                    ));
-                }
-                _ => target.fd_inet(socket, operation, None::<&mut super::SharedBuffer<'_>>)?,
-            },
-            FdOperation::Vsock { socket, operation } => match operation {
-                VsockOperation::Io { buffer, .. } => {
-                    let mut buffer =
-                        super::shared_buffer(buffers, buffer, MAX_SOCKET_TRANSFER_SIZE)?;
-                    target.fd_vsock(socket, operation, Some(&mut buffer))?
-                }
-                VsockOperation::Listen(backlog)
-                    if backlog
-                        > litebox_broker_protocol::vsock_socket::MAX_VSOCK_LISTEN_BACKLOG =>
-                {
-                    return Err(super::RequestFailure::Abort(
-                        super::ErrorCode::MalformedRequest,
-                    ));
-                }
-                _ => target.fd_vsock(socket, operation, None::<&mut super::SharedBuffer<'_>>)?,
-            },
-            FdOperation::Unix { socket, operation } => {
-                let mut staged = match operation {
-                    UnixOperation::Send { buffer, .. } | UnixOperation::Receive { buffer, .. } => {
-                        Some(super::shared_buffer(
-                            buffers,
-                            buffer,
-                            MAX_UNIX_SOCKET_TRANSFER_SIZE,
-                        )?)
+            FdOperation::Socket { socket, operation } => {
+                let limit = match operation {
+                    FdSocketOperation::Receive { receive, .. } if receive.options.peek => {
+                        u32::try_from(MAX_SOCKET_PEEK_BUFFER_SIZE).unwrap()
                     }
-                    UnixOperation::Bind { buffer, .. }
-                    | UnixOperation::Connect { buffer, .. }
-                    | UnixOperation::Name { buffer, .. } => Some(super::shared_buffer(
-                        buffers,
-                        buffer,
-                        u32::try_from(UNIX_SOCKET_NAME_SLOT).unwrap(),
-                    )?),
-                    _ => None,
+                    FdSocketOperation::Send { .. } | FdSocketOperation::Receive { .. } => {
+                        MAX_UNIX_SOCKET_TRANSFER_SIZE
+                    }
+                    _ => u32::try_from(UNIX_SOCKET_NAME_SLOT).unwrap(),
                 };
-                target.fd_unix(socket.into(), operation, staged.as_mut(), readiness)?
+                let mut buffer = operation
+                    .buffer()
+                    .map(|buffer| super::shared_buffer(buffers, buffer, limit))
+                    .transpose()?;
+                target.fd_socket(process, socket, operation, buffer.as_mut(), readiness)?
             }
             FdOperation::Close(fd) => FdResponse::Changed(target.close_fd(fd)?),
             FdOperation::Rollback {
@@ -159,11 +109,11 @@ pub(super) fn handle<Memory: SharedMemory>(
             FdOperation::Io {
                 file,
                 buffer,
-                write,
+                mode,
                 more,
             } => {
                 let mut buffer = super::shared_buffer(buffers, buffer, MAX_FILE_TRANSFER_SIZE)?;
-                target.fd_io(file, &mut buffer, write, more)?
+                target.fd_io(file, &mut buffer, mode, more)?
             }
             FdOperation::CancelIo(retry) => {
                 target.cancel_fd_io(retry)?;
@@ -401,34 +351,6 @@ fn create<Memory: SharedMemory>(
                 second: None,
                 peer: None,
             });
-        }
-        FdCreate::AcceptInet { listener, flags } => {
-            return Ok(target.fd_accept_inet(process, listener, flags, cloexec, readiness)?);
-        }
-        FdCreate::AcceptUnix {
-            listener,
-            flags,
-            name,
-        } => {
-            let mut staged = name
-                .map(|buffer| {
-                    super::shared_buffer(
-                        buffers,
-                        buffer,
-                        u32::try_from(UNIX_SOCKET_NAME_SLOT).unwrap(),
-                    )
-                })
-                .transpose()?;
-            return Ok(target.fd_accept_unix(
-                listener.into(),
-                flags,
-                staged.as_mut().map(|buffer| buffer as &mut dyn ReadBuffer),
-                cloexec,
-                readiness,
-            )?);
-        }
-        FdCreate::AcceptVsock { listener, flags } => {
-            return Ok(target.fd_accept_vsock(process, listener, flags, cloexec, readiness)?);
         }
         FdCreate::Event {
             initial_count,
