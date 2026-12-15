@@ -848,6 +848,9 @@ where
 
     fn open_dir(&self, dir: ResolvedDir<'_>, flags: OFlags) -> Result<DirHandle, OpenError> {
         assert_supported_oflags(flags);
+        if !flags.contains(OFlags::PATH) && flags.intersects(OFlags::TRUNC | OFlags::CREAT) {
+            return Err(OpenError::IsDirectory);
+        }
         let node = dir.into_typed::<Self>().node;
         let open = if flags.contains(OFlags::PATH) {
             None

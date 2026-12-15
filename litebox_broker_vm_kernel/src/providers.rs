@@ -3,14 +3,15 @@
 
 //! The broker core's providers: hardware randomness, timers, `/dev` (standard
 //! streams from the runner's [`StdioProvider`], `null`, `urandom`),
-//! optionally, a root over a tar, read-only host directories ([`Share`]s'
-//! binds) over FUSE, sockets, and kernel shared memory for files and segments
-//! ([`KernelMemoryProvider`]).
+//! optionally, a root over a tar, host directories ([`Share`]s' binds),
+//! read-only or writable, over FUSE, sockets, and kernel shared memory for
+//! files and segments ([`KernelMemoryProvider`]).
 
 use crate::share::{self, Bind, Share};
 use crate::shared_memory::{KernelMemoryProvider, MemoryRegistry};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_broker_core::{
     BrokerCore, BrokerCoreLimits, ObjectRights, PolicyEngine, SocketPolicy, VsockPolicy,
     fs::{
@@ -112,16 +113,24 @@ fn file_service(
         let connection = share::connect(transport)
             .unwrap_or_else(|error| panic!("connecting to the share {tag}: FUSE: {error}"));
         for Bind {
-            directory, path, ..
+            directory,
+            path,
+            writable,
+            ..
         } in binds
         {
-            composer = composer
-                .try_mount(&path, |allocator| {
+            let mounted = if writable {
+                composer.try_mount(&path, |allocator| {
                     share::open(&connection, &directory, allocator)
                 })
-                .unwrap_or_else(|error| {
-                    panic!("mounting {tag}'s {directory} at {path}: FUSE: {error}")
-                });
+            } else {
+                composer.try_mount(&path, |allocator| {
+                    share::open(&connection, &directory, allocator).map(ReadOnly::new)
+                })
+            };
+            composer = mounted.unwrap_or_else(|error| {
+                panic!("mounting {tag}'s {directory} at {path}: FUSE: {error}")
+            });
         }
     }
     let devices = composer
@@ -150,9 +159,10 @@ pub(crate) fn random() -> u64 {
 /// the processes the kernel starts.
 ///
 /// Runner processes, which the kernel vouches for, may open and use files: the
-/// devices, `root`'s, if any, and the shares' binds (read-only); sockets, to
-/// `socket_policy`'s destinations; with a `vsock` provider, vsock sockets, to
-/// and on any port; and, if `allow_process_duplication`, start child processes.
+/// devices, `root`'s, if any, and the shares' binds (read-only unless `rw`);
+/// sockets, to `socket_policy`'s destinations; with a `vsock` provider, vsock
+/// sockets, to and on any port; and, if `allow_process_duplication`, start
+/// child processes.
 ///
 /// # Panics
 ///

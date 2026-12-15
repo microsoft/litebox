@@ -2,13 +2,15 @@
 // Licensed under the MIT license.
 
 //! Host directories over FUSE ([`Share`]), e.g., virtiofsd behind a virtio-fs
-//! device: the payload's `binds` ([`parse`]) mount their directories, each
-//! read-only, like `litebox_broker_userland`'s `--mount-ro HOST:GUEST`: only
-//! [`ReadOnly`] enforces that, as the backend would write. Each is a backend
-//! of its own, with a device ID of its own, on one connection, so that
+//! device: the payload's `binds` ([`parse`]) mount their directories, as
+//! `litebox_broker_userland`'s `--mount` and `--mount-ro HOST:GUEST` do: only
+//! [`ReadOnly`] keeps a read-only one so, as the backend would write. Each is a
+//! backend of its own, with a device ID of its own, on one connection, so that
 //! directories of distinct host file systems never report the same (device,
 //! inode) pair. Symlink targets are passed through unchanged: an absolute one
 //! resolves from the guest's root, not from the share's.
+//!
+//! [`ReadOnly`]: litebox_broker_core::fs::read_only::ReadOnly
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -17,7 +19,6 @@ use core::fmt;
 use litebox_broker_core::fs::fuse::transport::Transport;
 use litebox_broker_core::fs::fuse::{self, Connection, Fuse};
 use litebox_broker_core::fs::inode_allocator::InodeAllocator;
-use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_platform_vm_kernel::VmKernel;
 
 /// A FUSE server's export, whose directories `binds` mount.
@@ -29,8 +30,7 @@ pub struct Share {
     pub binds: Vec<Bind>,
 }
 
-/// The directory `directory` of the [`Share`] `tag`'s export, read-only at
-/// `path`.
+/// The directory `directory` of the [`Share`] `tag`'s export, at `path`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Bind {
     pub tag: String,
@@ -39,6 +39,7 @@ pub struct Bind {
     /// Absolute and normalized, neither `/` nor in `/dev` or `/proc`, which
     /// the broker serves, and unlike any other bind's.
     pub path: String,
+    pub writable: bool,
 }
 
 /// Why [`parse`] rejected `binds`.
@@ -52,9 +53,9 @@ impl fmt::Display for BindsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "bind {} is not a tag, a directory and a path, each ended by a NUL, the paths \
-             absolute and normalized, the latter neither `/`, in `/dev` or `/proc`, nor another \
-             bind's",
+            "bind {} is not a tag, a directory, a path and `ro` or `rw`, each ended by a NUL, \
+             the paths absolute and normalized, the latter neither `/`, in `/dev` or `/proc`, nor \
+             another bind's, the directory nested in another of its share's only as on the host",
             self.bind
         )
     }
@@ -75,10 +76,15 @@ pub fn parse(binds: &[u8]) -> Result<Vec<Bind>, BindsError> {
     let fields: Vec<&[u8]> = (binds.strip_suffix(&[0]).ok_or(BindsError { bind: 1 })?)
         .split(|&byte| byte == 0)
         .collect();
-    for (index, fields) in fields.chunks(3).enumerate() {
+    for (index, fields) in fields.chunks(4).enumerate() {
         let error = BindsError { bind: index + 1 };
-        let &[tag, directory, path] = fields else {
+        let &[tag, directory, path, mode] = fields else {
             return Err(error);
+        };
+        let writable = match mode {
+            b"ro" => false,
+            b"rw" => true,
+            _ => return Err(error),
         };
         let text = core::str::from_utf8;
         let (Ok(tag), Ok(directory), Ok(path)) = (text(tag), text(directory), text(path)) else {
@@ -90,10 +96,25 @@ pub fn parse(binds: &[u8]) -> Result<Vec<Bind>, BindsError> {
                     .strip_prefix(served)
                     .is_some_and(|rest| rest.starts_with('/'))
         });
+        // No directory is two backends': one below another's is mounted at its place there.
+        let overlapping = (parsed.iter().filter(|bind| bind.tag == tag)).any(|bind| {
+            let nested = |outer: (&str, &str), inner: (&str, &str)| {
+                below(inner.0, outer.0).is_some_and(|rest| inner.1 == [outer.1, rest].join("/"))
+            };
+            let (this, other) = (
+                (directory, path),
+                (bind.directory.as_str(), bind.path.as_str()),
+            );
+            let overlaps = directory == bind.directory
+                || below(directory, &bind.directory).is_some()
+                || below(&bind.directory, directory).is_some();
+            overlaps && !nested(other, this) && !nested(this, other)
+        });
         if tag.is_empty()
             || !(normalized(directory) || directory == "/")
             || !normalized(path)
             || reserved
+            || overlapping
             || parsed.iter().any(|bind| bind.path == path)
         {
             return Err(error);
@@ -102,9 +123,20 @@ pub fn parse(binds: &[u8]) -> Result<Vec<Bind>, BindsError> {
             tag: tag.into(),
             directory: directory.into(),
             path: path.into(),
+            writable,
         });
     }
     Ok(parsed)
+}
+
+/// The rest of the directory `inner` below the directory `outer`, if it is below.
+fn below<'a>(inner: &'a str, outer: &str) -> Option<&'a str> {
+    let rest = if outer == "/" {
+        inner.strip_prefix('/')
+    } else {
+        inner.strip_prefix(outer)?.strip_prefix('/')
+    };
+    rest.filter(|rest| !rest.is_empty())
 }
 
 /// Whether `path` is absolute and normalized, and not `/`: the `Composer`
@@ -117,10 +149,8 @@ fn normalized(path: &str) -> bool {
     })
 }
 
-/// A [`Bind`]'s directory, as `litebox_broker_userland`'s `--mount-ro` is a
-/// host directory: the FUSE backend in a [`ReadOnly`] view, which refuses
-/// what would change it.
-pub(crate) type ShareFs = ReadOnly<Fuse<VmKernel, Box<dyn Transport>>>;
+/// A [`Bind`]'s directory.
+pub(crate) type ShareFs = Fuse<VmKernel, Box<dyn Transport>>;
 
 /// Connects to the FUSE server at the other end of `transport`
 /// (`FUSE_INIT`).
@@ -144,7 +174,7 @@ pub(crate) fn open(
     directory: &str,
     allocator: InodeAllocator,
 ) -> Result<ShareFs, fuse::Error> {
-    Ok(ReadOnly::new(Fuse::new(connection, directory, allocator)?))
+    Fuse::new(connection, directory, allocator)
 }
 
 #[cfg(test)]
@@ -153,42 +183,56 @@ mod tests {
 
     #[test]
     fn binds_parse() {
-        let bind = |tag: &str, directory: &str, path: &str| Bind {
+        let bind = |tag: &str, directory: &str, path: &str, writable| Bind {
             tag: tag.into(),
             directory: directory.into(),
             path: path.into(),
+            writable,
         };
         assert_eq!(parse(b"").unwrap(), []);
         // As the containerd shim writes them: any name but NUL's.
         assert_eq!(
-            parse(b"a\0/\0/mnt/all\0b\0/team data\0/a\nb\0b\0/\0/procs\0").unwrap(),
+            parse(b"a\0/\0/mnt/all\0ro\0b\0/team data\0/a\nb\0rw\0b\0/x\0/procs\0ro\0").unwrap(),
             [
-                bind("a", "/", "/mnt/all"),
-                bind("b", "/team data", "/a\nb"),
-                bind("b", "/", "/procs"),
+                bind("a", "/", "/mnt/all", false),
+                bind("b", "/team data", "/a\nb", true),
+                bind("b", "/x", "/procs", false),
             ]
+        );
+        // Nested as on the host.
+        assert_eq!(
+            parse(b"a\0/0/m\0/data/m\0rw\0a\0/0\0/data\0ro\0a\0/1\0/one\0ro\0b\0/0\0/b\0ro\0")
+                .unwrap()
+                .len(),
+            4
         );
     }
 
     #[test]
     fn binds_reject_others() {
         for (binds, bad) in [
-            (&b"a\0/0\0/data"[..], 1),
-            (b"a\0/0\0", 1),
-            (b"\0/0\0/data\0", 1),
-            (b"a\0/0\0data\0", 1),
-            (b"a\x000\0/data\0", 1),
-            (b"a\0/0\0/\0", 1),
-            (b"a\0/0\0/dev\0", 1),
-            (b"a\0/0\0/dev/x\0", 1),
-            (b"a\0/0\0/proc\0", 1),
-            (b"a\0/0\0/proc/1\0", 1),
-            (b"a\0/0\0/a//b\0", 1),
-            (b"a\0/0\0/a/../b\0", 1),
-            (b"a\0/0/\0/a\0", 1),
-            (b"a\0/0\0/a\0b\0/1\0/a\0", 2),
-            (b"a\0/0\0/a\0\xff\0/0\0/b\0", 2),
-            (b"a\0/0\0/a\0b\0/1\0", 2),
+            (&b"a\0/0\0/data\0ro"[..], 1),
+            (b"a\0/0\0/data\0", 1),
+            (b"a\0/0\0/data\0rx\0", 1),
+            (b"\0/0\0/data\0ro\0", 1),
+            (b"a\0/0\0data\0ro\0", 1),
+            (b"a\x000\0/data\0ro\0", 1),
+            (b"a\0/0\0/\0ro\0", 1),
+            (b"a\0/0\0/dev\0ro\0", 1),
+            (b"a\0/0\0/dev/x\0ro\0", 1),
+            (b"a\0/0\0/proc\0ro\0", 1),
+            (b"a\0/0\0/proc/1\0ro\0", 1),
+            (b"a\0/0\0/a//b\0ro\0", 1),
+            (b"a\0/0\0/a/../b\0ro\0", 1),
+            (b"a\0/0/\0/a\0ro\0", 1),
+            (b"a\0/0\0/a\0ro\0b\0/1\0/a\0rw\0", 2),
+            (b"a\0/0\0/a\0ro\0\xff\0/0\0/b\0ro\0", 2),
+            (b"a\0/0\0/a\0ro\0b\0/1\0/b\0", 2),
+            // One directory in two backends.
+            (b"a\0/0\0/a\0ro\0a\0/0\0/b\0rw\0", 2),
+            (b"a\0/0\0/a\0ro\0a\0/0/sub\0/b\0ro\0", 2),
+            (b"a\0/0/sub\0/b\0ro\0a\0/0\0/a\0ro\0", 2),
+            (b"a\0/\0/a\0ro\0a\0/0\0/b\0ro\0", 2),
         ] {
             assert!(
                 matches!(parse(binds), Err(BindsError { bind }) if bind == bad),

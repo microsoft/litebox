@@ -2163,6 +2163,35 @@ fn test_fuse_descriptor_chmod_follows_the_open_object() {
     h.finish();
 }
 
+/// As on Linux, a directory neither truncates nor is created by an open, except for its path.
+#[test]
+fn test_fuse_directory_opens_neither_truncate_nor_create() {
+    let h = Harness::new();
+    std::fs::create_dir(h.host_path("d")).unwrap();
+    let fs = &h.fs;
+    for flags in [
+        OFlags::TRUNC,
+        OFlags::CREAT,
+        OFlags::CREAT | OFlags::DIRECTORY,
+    ] {
+        assert_err!(
+            fs.open(USER, None, "/d", OFlags::RDONLY | flags, Mode::RWXU),
+            OpenError::IsDirectory
+        );
+    }
+    drop(
+        fs.open(
+            USER,
+            None,
+            "/d",
+            OFlags::PATH | OFlags::TRUNC,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    h.finish();
+}
+
 /// A file opened as not seekable (`FOPEN_NONSEEKABLE`) cannot be seeked, but is read and written
 /// at its position, which transfers of several requests continue from each one's end.
 #[test]

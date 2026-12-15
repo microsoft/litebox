@@ -10,8 +10,8 @@
 //!
 //! Files are the devices under `/dev`, with standard streams on the
 //! runner's [`stdio::Console`], those of an optional root, writable as the
-//! userland broker's ([`Config::root`]), and read-only host directories
-//! ([`Config::shares`]).
+//! userland broker's ([`Config::root`]), and host directories, read-only or
+//! writable ([`Config::shares`]).
 //! Timers are on the kernel clock. IPv4 TCP and UDP
 //! sockets are `litebox_broker_smoltcp`'s, which mediates their traffic:
 //! between runner processes directly, and, with the runner's [`Network`]
@@ -59,19 +59,27 @@
 //!
 //! # `binds`
 //!
-//! The directories of [`Config::shares`]' exports mounted read-only
-//! ([`share::parse`]): for each, a tag, a directory and a path, each ended by
-//! a NUL, which no path holds, so that they hold any other character, e.g.,
-//! with `\0` for NUL:
+//! The directories of [`Config::shares`]' exports mounted ([`share::parse`]):
+//! for each, a tag, a directory, a path and `ro` (read-only) or `rw`
+//! (writable), each ended by a NUL, which no path holds, so that they hold any
+//! other character, e.g., with `\0` for NUL:
 //!
 //! ```text
-//! share\0/0\0/data\0share\0/\0/mnt/host\0
+//! share\0/0\0/mnt/host/0\0rw\0share\0/\0/mnt/host\0ro\0
 //! ```
 //!
-//! mounts the share `share`'s `/0` at `/data`, and all of it at `/mnt/host`.
+//! mounts all of the share `share` at `/mnt/host`, read-only, but its `/0`
+//! writable.
 //! The paths are absolute and normalized, the latter neither `/` nor in
-//! `/dev` or `/proc`, which the broker serves, and each bind's own. Without
-//! `binds`, no share is mounted.
+//! `/dev` or `/proc`, which the broker serves, and each bind's own. A
+//! directory below another bind's of its share is mounted at its place there,
+//! as on the host, so that no directory is two backends'. Without `binds`, no
+//! share is mounted.
+//!
+//! Records of three fields, without `ro` or `rw`, and other overlapping binds
+//! of one share, which earlier payloads held, are refused: a payload built
+//! outside this repository needs the fourth field, and each directory bound
+//! once.
 
 #![cfg(target_arch = "x86_64")]
 #![no_std]
@@ -172,7 +180,7 @@ pub struct Config {
     /// file system of its own, as the userland broker's `--pod-archive` does (see
     /// [`litebox_broker_core::fs::tar_ro::TarRo::container_roots`]).
     pub pod_archive: bool,
-    /// Host directories, whose binds are each mounted read-only at its path.
+    /// Host directories, whose binds are each mounted at its path.
     pub shares: Vec<share::Share>,
     /// The network sockets reach beyond the guest, if any.
     pub network: Option<&'static dyn Network>,

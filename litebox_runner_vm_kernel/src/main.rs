@@ -13,7 +13,8 @@
 //! there is one, as the payload's `policy` allows ([`init::POLICY`]), and
 //! their vsock sockets the host through the VM's socket device, if there is
 //! one; programs also see directories of the virtio-fs devices' exports,
-//! read-only, where the payload's `binds` puts them ([`init::BINDS`]).
+//! read-only or writable, where the payload's `binds` puts them
+//! ([`init::BINDS`]).
 //!
 //! Every CPU runs the processes ([`litebox_shim_vm_kernel::sched`],
 //! [`cpu_main`]).
