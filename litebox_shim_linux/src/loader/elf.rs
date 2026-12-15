@@ -44,7 +44,7 @@ impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
 
 impl<Platform: ShimPlatform> Drop for ElfFile<'_, Platform> {
     fn drop(&mut self) {
-        self.task.finalize_elf_patch(self.file_fd.handle());
+        self.task.finish_loader_patch(self.file_fd.handle());
     }
 }
 

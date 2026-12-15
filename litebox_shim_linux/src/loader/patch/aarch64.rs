@@ -44,23 +44,13 @@ impl ElfPatchState {
     }
 }
 
-/// Updates trampoline tracking after `unmapped` is unmapped, so that later
-/// `mprotect` requests stop excluding the removed trampoline.
+/// Stop excluding a partially unmapped trampoline from later `mprotect` requests.
 pub(super) fn forget_unmapped_trampoline(state: &mut ElfPatchState, unmapped: &Range<usize>) {
-    if !state.trampoline_mapped || state.trampoline_mapped_len == 0 {
-        return;
-    }
-    let trampoline_end = state
-        .trampoline_addr
-        .saturating_add(state.trampoline_mapped_len);
-    let overlaps = state.trampoline_addr < unmapped.end && unmapped.start < trampoline_end;
-    let removes_all = unmapped.start <= state.trampoline_addr && unmapped.end >= trampoline_end;
-    if overlaps && !removes_all {
+    if state.trampoline_mapped
+        && state.trampoline_addr < unmapped.end
+        && unmapped.start < state.trampoline_addr + state.trampoline_mapped_len
+    {
         state.arch.trampoline_invalidated = true;
-    }
-    if removes_all {
-        state.trampoline_mapped = false;
-        state.trampoline_mapped_len = 0;
     }
 }
 

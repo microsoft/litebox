@@ -1074,7 +1074,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                             self.rollback_received_fds(&received.fds);
                             return Err(Errno::EIO);
                         };
-                        self.finalize_closed(mutation.install(fd.revision, fd.info));
+                        mutation.install(fd.revision, fd.info);
                     }
                     fds.installed = received.fds;
                 }

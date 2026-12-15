@@ -146,6 +146,8 @@ struct ProgramBreakState {
 pub struct MemoryManager<Platform: ShimPlatform> {
     vmem: VmemManager<Platform, PAGE_SIZE>,
     brk: Mutex<Platform, ProgramBreakState>,
+    /// Patch state for the mappings, held here so a native fork child inherits it with them.
+    elf_patch_cache: Arc<Mutex<Platform, loader::patch::ElfPatchCache>>,
 }
 
 impl<Platform: ShimPlatform> MemoryManager<Platform> {
@@ -156,6 +158,7 @@ impl<Platform: ShimPlatform> MemoryManager<Platform> {
                 initial: 0,
                 current: 0,
             }),
+            elf_patch_cache: Arc::new(Mutex::new(alloc::collections::BTreeMap::new())),
         }
     }
 
@@ -500,6 +503,7 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
     /// Build the shim.
     pub fn build(self) -> LinuxShim<Platform> {
         let litebox = Arc::new(self.litebox);
+        let elf_patch_cache = Arc::clone(&self.memory_manager.elf_patch_cache);
         let global = Arc::new(GlobalState {
             platform: self.platform,
             mm: self.memory_manager,
@@ -508,7 +512,7 @@ impl<Platform: ShimPlatform> LinuxShimBuilder<Platform> {
             process_id: self.process_id,
             litebox,
             fork_launcher: self.fork_launcher,
-            elf_patch_cache: litebox::sync::Mutex::new(alloc::collections::BTreeMap::new()),
+            elf_patch_cache,
         });
         LinuxShim(global)
     }
@@ -1876,8 +1880,9 @@ struct GlobalState<Platform: ShimPlatform> {
     process_id: i32,
     /// Native fork launcher, or `None` to use only copy-based fork, if available.
     fork_launcher: Option<ForkLauncher>,
-    /// Per-process collection of ELF patching state for runtime syscall rewriting.
-    elf_patch_cache: litebox::sync::Mutex<Platform, loader::patch::ElfPatchCache>,
+    /// Per-process collection of ELF patching state for runtime syscall rewriting, owned by
+    /// the memory manager.
+    elf_patch_cache: Arc<Mutex<Platform, loader::patch::ElfPatchCache>>,
 }
 
 struct Task<Platform: ShimPlatform> {
@@ -1943,7 +1948,9 @@ impl<Platform: ShimPlatform> Drop for Task<Platform> {
         drop(self.vfork.get_mut().take());
         self.prepare_for_exit();
         // Remove the local identity before the broker can release it for reuse.
-        self.thread.remove_thread_id();
+        if self.thread.remove_thread_id() {
+            self.global.elf_patch_cache.lock().clear();
+        }
         if let Some(thread) = self.litebox_thread.take() {
             let thread_id = thread.id();
             if let Err(error) = thread.exit() {

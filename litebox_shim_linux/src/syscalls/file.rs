@@ -1303,7 +1303,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let FdResponse::Changed(revision) = self.fd_request(FdOperation::Close(number))? else {
             return Err(Errno::EIO);
         };
-        self.finalize_closed(mutation.remove(number, number, revision));
+        mutation.remove(number, number, revision);
         Ok(())
     }
 
@@ -1344,7 +1344,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EIO);
         };
         if !cloexec {
-            self.finalize_closed(mutation.remove(first, last, revision));
+            mutation.remove(first, last, revision);
         }
         Ok(())
     }

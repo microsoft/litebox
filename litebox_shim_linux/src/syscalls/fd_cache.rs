@@ -4,11 +4,11 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use litebox_broker_protocol::ProcessId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdKind, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd,
+    FdCreate, FdInfo, FdOperation, FdPeer, FdRequest, FdResponse, GuestFd,
 };
-use litebox_broker_protocol::{ObjectHandle, ProcessId};
 use litebox_common_linux::errno::Errno;
 
 use crate::{GlobalState, ShimPlatform, Task};
@@ -18,7 +18,7 @@ pub(crate) struct FilesState<P: ShimPlatform> {
 }
 
 struct Cache {
-    slots: BTreeMap<GuestFd, (u64, ObjectHandle, FdInfo)>,
+    slots: BTreeMap<GuestFd, (u64, FdInfo)>,
     // Broker replies may apply out of order; retain invalidations until all overlapping
     // in-flight requests have applied theirs.
     // XXX: Add concurrency tests for out-of-order replies (close vs. reuse, dup2 vs. install,
@@ -40,14 +40,8 @@ impl<P: ShimPlatform> FilesState<P> {
 
     pub(super) fn fd(&self, number: GuestFd) -> Result<FdInfo, Errno> {
         let cache = self.cache.read();
-        let (_, _, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
+        let (_, fd) = cache.slots.get(&number).ok_or(Errno::EBADF)?;
         Ok(*fd)
-    }
-
-    pub(crate) fn file_info(&self, handle: ObjectHandle) -> Option<FdInfo> {
-        self.cache.read().slots.values().find_map(|(_, _, info)| {
-            (info.kind == FdKind::File && info.handle == handle).then_some(*info)
-        })
     }
 
     pub(crate) fn mutation(&self) -> Mutation<'_, P> {
@@ -86,73 +80,41 @@ impl<P: ShimPlatform> Drop for Mutation<'_, P> {
 }
 
 impl<P: ShimPlatform> Mutation<'_, P> {
-    pub(crate) fn install(&self, revision: u64, info: FdInfo) -> Option<ObjectHandle> {
+    pub(crate) fn install(&self, revision: u64, info: FdInfo) {
         let mut cache = self.0.cache.write();
         if cache
             .slots
             .get(&info.number)
-            .is_some_and(|(newer, _, _)| *newer >= revision)
+            .is_some_and(|(newer, _)| *newer >= revision)
             || cache.removed.iter().any(|&(first, last, newer)| {
                 newer >= revision && (first..=last).contains(&info.number)
             })
         {
-            return None;
+            return;
         }
-        let replaced = cache
-            .slots
-            .insert(info.number, (revision, info.handle, info));
-        replaced.and_then(|(_, _, fd)| closed_file(&cache, fd))
+        cache.slots.insert(info.number, (revision, info));
     }
 
-    pub(crate) fn remove(&self, first: GuestFd, last: GuestFd, revision: u64) -> Vec<ObjectHandle> {
+    pub(crate) fn remove(&self, first: GuestFd, last: GuestFd, revision: u64) {
         let mut cache = self.0.cache.write();
         cache.removed.push((first, last, revision));
         let numbers: Vec<_> = cache
             .slots
             .range(first..=last)
-            .filter_map(|(&number, (installed, _, _))| (*installed < revision).then_some(number))
+            .filter_map(|(&number, (installed, _))| (*installed < revision).then_some(number))
             .collect();
-        numbers
-            .into_iter()
-            .filter_map(|number| {
-                let (_, _, fd) = cache.slots.remove(&number)?;
-                closed_file(&cache, fd)
-            })
-            .collect()
+        for number in numbers {
+            cache.slots.remove(&number);
+        }
     }
 
-    pub(crate) fn keep(&self, entries: &[FdInfo]) -> Vec<ObjectHandle> {
-        let mut cache = self.0.cache.write();
-        let numbers: Vec<_> = cache
-            .slots
-            .keys()
-            .copied()
-            .filter(|number| {
-                entries
-                    .binary_search_by_key(number, |entry| entry.number)
-                    .is_err()
-            })
-            .collect();
-        numbers
-            .into_iter()
-            .filter_map(|number| {
-                let (_, _, fd) = cache.slots.remove(&number)?;
-                closed_file(&cache, fd)
-            })
-            .collect()
+    pub(crate) fn keep(&self, entries: &[FdInfo]) {
+        self.0.cache.write().slots.retain(|number, _| {
+            entries
+                .binary_search_by_key(number, |entry| entry.number)
+                .is_ok()
+        });
     }
-}
-
-fn closed_file(cache: &Cache, info: FdInfo) -> Option<ObjectHandle> {
-    // XXX: The ELF patch cache is process-wide, but this only checks this descriptor table, so a
-    // close here drops patch state that another table (without `CLONE_FILES`) may still use.
-    // Keying by handle also lets a reused handle inherit state if a close is not seen here.
-    (info.kind == FdKind::File
-        && !cache
-            .slots
-            .values()
-            .any(|(_, handle, _)| *handle == info.handle))
-    .then_some(info.handle)
 }
 
 impl<P: ShimPlatform> Task<P> {
@@ -253,10 +215,10 @@ impl<P: ShimPlatform> Task<P> {
             installed,
         }) {
             if removed_first {
-                self.finalize_closed(mutation.remove(first, first, revision));
+                mutation.remove(first, first, revision);
             }
             if let Some(second) = second.filter(|_| removed_second) {
-                self.finalize_closed(mutation.remove(second, second, revision));
+                mutation.remove(second, second, revision);
             }
         }
     }
@@ -273,9 +235,9 @@ impl<P: ShimPlatform> Task<P> {
                 peer,
                 revision,
             } => {
-                self.finalize_closed(mutation.install(revision, first));
+                mutation.install(revision, first);
                 if let Some(second) = second {
-                    self.finalize_closed(mutation.install(revision, second));
+                    mutation.install(revision, second);
                 }
                 Ok((first, second, peer))
             }
@@ -291,12 +253,6 @@ impl<P: ShimPlatform> Task<P> {
         }
     }
 
-    pub(super) fn finalize_closed(&self, files: impl IntoIterator<Item = ObjectHandle>) {
-        for handle in files {
-            self.finalize_elf_patch(handle);
-        }
-    }
-
     pub(crate) fn commit_exec_fds(&self) -> Result<(), Errno> {
         let files = self.files.borrow().clone();
         let mutation = files.mutation();
@@ -305,7 +261,7 @@ impl<P: ShimPlatform> Task<P> {
             .litebox
             .list_fds(self.pending_fd_child(), true)
             .map_err(|error| fd_errno(error, Errno::ENOBUFS))?;
-        self.finalize_closed(mutation.keep(&entries));
+        mutation.keep(&entries);
         Ok(())
     }
 }
