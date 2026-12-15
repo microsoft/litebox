@@ -142,8 +142,15 @@ impl<Platform: crate::ShimPlatform> Fs<Platform> {
         mode: FileMode,
     ) -> Result<(), SetSecurityError> {
         let path = self.resolve_path(path)?;
-        self.litebox
-            .set_file_security(context, None, path.as_str(), true, None, None, Some(mode))
+        self.litebox.set_security_descriptor(
+            context,
+            None,
+            path.as_str(),
+            true,
+            None,
+            None,
+            Some(mode),
+        )
     }
 
     pub(crate) fn unlink_file(&self, context: &Context, path: &str) -> Result<(), UnlinkError> {

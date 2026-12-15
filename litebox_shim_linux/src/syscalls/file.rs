@@ -27,7 +27,7 @@ use litebox_broker_protocol::fs::{AccessMasks, Rights};
 use litebox_broker_protocol::fs::{
     DirectoryRecordBudget, FileAccessMode, FileError, FileLockOperation, FileMode as Mode,
     FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags, FileTimeUpdate,
-    FileTimestamp, MountOperation, SetFileTimes,
+    FileTimestamp, MountOperation, SecurityDescriptorChange, SetFileTimes,
 };
 use litebox_broker_protocol::readiness_queue::ReadinessQueueError;
 use litebox_broker_protocol::terminal::{
@@ -473,7 +473,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let context = self.fs_context();
         self.global
             .litebox
-            .set_file_security(
+            .set_security_descriptor(
                 &context,
                 path.anchor(self),
                 &path.path,
@@ -496,11 +496,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<(), Errno> {
         self.file_attribute_done(
             target,
-            FileAttributeOperation::SetSecurity {
+            FileAttributeOperation::SetSecurityDescriptor {
                 subject: self.fs_context().subject(),
-                owner,
-                group,
-                access,
+                change: SecurityDescriptorChange {
+                    owner,
+                    group,
+                    access,
+                },
                 allow_path,
             },
             |error| match error {
@@ -707,7 +709,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let follow_symlinks = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
         self.global
             .litebox
-            .set_file_security(
+            .set_security_descriptor(
                 &context,
                 path.anchor(self),
                 &path.path,

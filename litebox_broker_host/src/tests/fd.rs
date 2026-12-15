@@ -215,7 +215,9 @@ fn pending_children_act_as_subjects_their_creator_holds() {
     use litebox_broker_protocol::fd::{
         FdSocketAddress, FdSocketOperation, FileAttributeOperation, FileTarget,
     };
-    use litebox_broker_protocol::fs::{FileAccessMode, FileMode, OpenFileRequest, PathAnchor};
+    use litebox_broker_protocol::fs::{
+        FileAccessMode, FileMode, OpenFileRequest, PathAnchor, SecurityDescriptorChange,
+    };
     use litebox_broker_protocol::socket::SocketType;
     use litebox_broker_protocol::unix_socket::{
         CreateUnixSocketRequest, UNIX_SOCKET_NAME_SLOT, UnixSocketName,
@@ -264,11 +266,13 @@ fn pending_children_act_as_subjects_their_creator_holds() {
     assert_eq!(
         request(FdOperation::FileAttribute {
             target: FileTarget::Fd(file.number),
-            operation: FileAttributeOperation::SetSecurity {
+            operation: FileAttributeOperation::SetSecurityDescriptor {
                 subject: root,
-                owner: None,
-                group: None,
-                access: Some(FileMode::RUSR | FileMode::WUSR),
+                change: SecurityDescriptorChange {
+                    owner: None,
+                    group: None,
+                    access: Some(FileMode::RUSR | FileMode::WUSR),
+                },
                 allow_path: false,
             },
         }),

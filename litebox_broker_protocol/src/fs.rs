@@ -161,7 +161,7 @@ impl SetFileTimes {
 wire_struct! {
     /// Changes to a fs object's owner, group or access; `None` keeps a part.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetFileSecurity {
+    pub struct SecurityDescriptorChange {
         /// New owner, if changed.
         pub owner: Option<Principal>,
         /// New group, if changed.
@@ -171,14 +171,14 @@ wire_struct! {
     }
 }
 
-impl SetFileSecurity {
+impl SecurityDescriptorChange {
     /// Encodes the change followed by a UTF-8 path in one shared-buffer payload.
     #[must_use]
     pub fn encode_path(self, path: &str) -> Vec<u8> {
         encode_with_path(&self, path)
     }
 
-    /// Decodes a security change and its path from the shared buffer.
+    /// Decodes a security descriptor change and its path from the shared buffer.
     pub fn decode_path(bytes: &[u8]) -> Result<(Self, &str), WireError> {
         decode_with_path(bytes)
     }
@@ -800,11 +800,11 @@ wire_struct! {
 wire_struct! {
     /// Changes an object's owner, group or access by path.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct SetSecurityFileRequest {
+    pub struct SetSecurityDescriptorFileRequest {
         /// Explicit path anchor.
         pub dir: PathAnchor,
         /// Shared-buffer region containing the change followed by the path (see
-        /// [`SetFileSecurity::encode_path`]).
+        /// [`SecurityDescriptorChange::encode_path`]).
         pub path: SharedBufferSequence,
         /// Registered subject the request acts as.
         pub subject: ObjectHandle,

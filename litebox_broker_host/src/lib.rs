@@ -36,7 +36,7 @@ use litebox_broker_protocol::fs::{
     HandleFileStatusRequest, MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest,
     MountOperation, OpenFileRequest, OpenFileResponse, PathFileStatusRequest, ReadDirectoryRequest,
     ReadFileRequest, ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest,
-    SeekFileRequest, SeekFileResponse, SetFileSecurity, SetSecurityFileRequest,
+    SecurityDescriptorChange, SeekFileRequest, SeekFileResponse, SetSecurityDescriptorFileRequest,
     SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest,
     WriteFileResponse,
 };
@@ -930,14 +930,14 @@ fn handle_file_request<Memory: SharedMemory>(
                 },
             )
         }
-        FileRequest::SetSecurity(SetSecurityFileRequest {
+        FileRequest::SetSecurityDescriptor(SetSecurityDescriptorFileRequest {
             dir,
             path,
             subject,
             follow_symlinks,
         }) => {
             let payload = read_shared_buffer(shared_buffers, path, SHARED_BUFFER_SLOT_SIZE)?;
-            let (change, path) = SetFileSecurity::decode_path(&payload)
+            let (change, path) = SecurityDescriptorChange::decode_path(&payload)
                 .map_err(|_| RequestFailure::Abort(ErrorCode::MalformedRequest))?;
             Ok(
                 match litebox_broker_core::fs::set_security(
@@ -950,7 +950,7 @@ fn handle_file_request<Memory: SharedMemory>(
                 )
                 .map_err(RequestFailure::from)?
                 {
-                    Ok(()) => FileResponse::SetSecurity,
+                    Ok(()) => FileResponse::SetSecurityDescriptor,
                     Err(error) => FileResponse::Failed(error),
                 },
             )

@@ -13,7 +13,7 @@ use litebox_broker_protocol::fd::{FdFileOperation, FdOperation, FdRequest, FdRes
 use litebox_broker_protocol::fs::{
     AccessMasks, DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError,
     FileMode as Mode, FileOpenFlags, FileSeekWhence as SeekWhence, FileStatus, FileStatusFlags,
-    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SetFileSecurity, SetFileTimes,
+    MAX_FILE_TRANSFER_SIZE, MountOperation, PathAnchor, SecurityDescriptorChange, SetFileTimes,
 };
 use litebox_broker_protocol::{ObjectHandle, ProcessId};
 
@@ -320,7 +320,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
         clippy::too_many_arguments,
         reason = "the context, the target, and one parameter per change"
     )]
-    pub fn set_file_security<'a>(
+    pub fn set_security_descriptor<'a>(
         &self,
         context: &Context,
         dir: impl Into<DirectoryAnchor<'a, Platform>>,
@@ -332,13 +332,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider + TimeProvider> LiteBox<Platform>
     ) -> Result<(), SetSecurityError> {
         let broker = self.broker_control().ok_or(SetSecurityError::Io)?;
         let dir = Self::path_anchor(&broker, dir, path)?;
-        let change = SetFileSecurity {
+        let change = SecurityDescriptorChange {
             owner,
             group,
             access: access.map(|mode| mode & Mode::SUPPORTED),
         };
         broker
-            .set_file_security(dir, path, context.subject(), follow_symlinks, change)
+            .set_security_descriptor(dir, path, context.subject(), follow_symlinks, change)
             .map_err(|_| SetSecurityError::Io)?
             .map_err(SetSecurityError::from)
     }

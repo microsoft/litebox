@@ -18,7 +18,7 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::fs::{
     AccessMasks, DirectoryRecordBudget, FileAccessMode, FileDirectoryEntry, FileError, FileMode,
     FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags, MAX_FILE_TRANSFER_SIZE,
-    MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SetFileSecurity,
+    MountOperation, OpenFileRequest, PathAnchor, ReadDirectoryResponse, SecurityDescriptorChange,
     SetFileTimes,
 };
 use litebox_broker_protocol::process::{
@@ -401,13 +401,13 @@ pub(crate) trait BrokerControl: SegmentControl {
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
     /// Unless `follow_symlinks`, a final symbolic link is changed itself.
-    fn set_file_security(
+    fn set_security_descriptor(
         &self,
         dir: PathAnchor,
         path: &str,
         subject: ObjectHandle,
         follow_symlinks: bool,
-        change: SetFileSecurity,
+        change: SecurityDescriptorChange,
     ) -> Result<Result<(), FileError>, BrokerControlError>;
 
     fn check_file_access(
@@ -1359,18 +1359,18 @@ where
         self.request(|local| local.set_process_executable(handle))
     }
 
-    fn set_file_security(
+    fn set_security_descriptor(
         &self,
         dir: PathAnchor,
         path: &str,
         subject: ObjectHandle,
         follow_symlinks: bool,
-        change: SetFileSecurity,
+        change: SecurityDescriptorChange,
     ) -> Result<Result<(), FileError>, BrokerControlError> {
         let payload = change.encode_path(path);
         let lease = self.acquire_shared_buffer(payload.len())?;
         self.request(|local| {
-            local.set_file_security(lease.sequence(), dir, &payload, subject, follow_symlinks)
+            local.set_security_descriptor(lease.sequence(), dir, &payload, subject, follow_symlinks)
         })
     }
 

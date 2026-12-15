@@ -7,11 +7,10 @@ use core::net::SocketAddrV4;
 use core::num::TryFromIntError;
 use core::time::Duration;
 
-use crate::authority::Principal;
 use crate::fs::{
     DirectoryRecordBudget, FileError, FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence,
     FileStatus, FileStatusFlags, MapFileResponse, OpenFileRequest, ReadDirectoryResponse,
-    SetFileTimes,
+    SecurityDescriptorChange, SetFileTimes,
 };
 use crate::process::{ChildExit, JoinedNamespaces, OpenProcessHandleRequest, ResourceLimit};
 use crate::readiness::ReadinessFlags;
@@ -277,8 +276,8 @@ wire_enum! {
         SetTimes { subject: ObjectHandle, times: SetFileTimes },
         /// Changes the parts given. `allow_path` permits a path-only target (an `O_PATH` fd or
         /// the working directory) when no access is given.
-        SetSecurity { subject: ObjectHandle, owner: Option<Principal>, group: Option<Principal>,
-            access: Option<FileMode>, allow_path: bool },
+        SetSecurityDescriptor { subject: ObjectHandle, change: SecurityDescriptorChange,
+            allow_path: bool },
     }
 }
 

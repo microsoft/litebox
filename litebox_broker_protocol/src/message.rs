@@ -9,9 +9,9 @@ use crate::fs::{
     HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
     OpenFileRequest, OpenFileResponse, PathAnchor, PathFileStatusRequest, ReadDirectoryRequest,
     ReadDirectoryResponse, ReadFileRequest, ReadFileResponse, ReadLinkFileRequest,
-    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse, SetSecurityFileRequest,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    RenameFileRequest, RmdirFileRequest, SeekFileRequest, SeekFileResponse,
+    SetSecurityDescriptorFileRequest, SetStatusFlagsRequest, SetTimesFileRequest,
+    SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, CpuTime, CreateNamespacesRequest,
@@ -117,7 +117,10 @@ impl BrokerOperation {
                 | FileRequest::Write(WriteFileRequest { buffer, .. })
                 | FileRequest::ReadDirectory(ReadDirectoryRequest { buffer, .. })
                 | FileRequest::PathStatus(PathFileStatusRequest { path: buffer, .. })
-                | FileRequest::SetSecurity(SetSecurityFileRequest { path: buffer, .. })
+                | FileRequest::SetSecurityDescriptor(SetSecurityDescriptorFileRequest {
+                    path: buffer,
+                    ..
+                })
                 | FileRequest::CheckAccess(CheckAccessFileRequest { path: buffer, .. })
                 | FileRequest::Unlink(UnlinkFileRequest { path: buffer, .. })
                 | FileRequest::Rename(RenameFileRequest { paths: buffer, .. })
@@ -695,7 +698,7 @@ wire_enum! {
         /// Read the name of an open file; see [`HandleFilePathRequest`].
         HandlePath(HandleFilePathRequest),
         /// Change owner, group or access by path.
-        SetSecurity(SetSecurityFileRequest),
+        SetSecurityDescriptor(SetSecurityDescriptorFileRequest),
         /// Check a subject's access to an object.
         CheckAccess(CheckAccessFileRequest),
         /// Remove a file by path.
@@ -768,8 +771,8 @@ wire_enum! {
         SetTimes,
         /// Handle-path response.
         HandlePath(FilePathResponse),
-        /// Security change completed.
-        SetSecurity,
+        /// Security descriptor change completed.
+        SetSecurityDescriptor,
         /// The subject holds the checked rights.
         CheckAccess,
         /// File removal completed.

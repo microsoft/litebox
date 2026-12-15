@@ -13,7 +13,7 @@ use litebox_broker_protocol::fs::{
     MAX_FILE_TRANSFER_SIZE, MkdirFileRequest, MountFileRequest, MountOperation, OpenFileRequest,
     PathAnchor, PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse,
     ReadFileRequest, ReadLinkFileRequest, RenameFileRequest, RmdirFileRequest, SeekFileRequest,
-    SetFileTimes, SetSecurityFileRequest, SetTimesFileRequest, SymlinkFileRequest,
+    SetFileTimes, SetSecurityDescriptorFileRequest, SetTimesFileRequest, SymlinkFileRequest,
     UnlinkFileRequest, WriteFileRequest, try_decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
@@ -338,13 +338,13 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
 
     /// Changes the owner, group or access of the object at an optionally anchored path; unless
     /// `follow_symlinks`, a final symbolic link is changed itself. `payload` is the change
-    /// followed by the path (see [`litebox_broker_protocol::fs::SetFileSecurity::encode_path`]).
+    /// followed by the path (see [`litebox_broker_protocol::fs::SecurityDescriptorChange::encode_path`]).
     ///
     /// # Panics
     ///
     /// Panics if the buffer sequence is inconsistent or the broker returns
     /// a response for another file operation.
-    pub fn set_file_security(
+    pub fn set_security_descriptor(
         &self,
         buffer: SharedBufferSequence,
         dir: PathAnchor,
@@ -353,13 +353,15 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         follow_symlinks: bool,
     ) -> Result<FileOperationResult<()>, Channel::Error> {
         self.write_file_buffer(buffer, payload, SHARED_BUFFER_SLOT_SIZE)?;
-        match self.request_file(FileRequest::SetSecurity(SetSecurityFileRequest {
-            dir,
-            path: buffer,
-            subject,
-            follow_symlinks,
-        }))? {
-            FileResponse::SetSecurity => Ok(Ok(())),
+        match self.request_file(FileRequest::SetSecurityDescriptor(
+            SetSecurityDescriptorFileRequest {
+                dir,
+                path: buffer,
+                subject,
+                follow_symlinks,
+            },
+        ))? {
+            FileResponse::SetSecurityDescriptor => Ok(Ok(())),
             FileResponse::Failed(error) => Ok(Err(error)),
             response => {
                 panic!("broker returned unexpected file set-security response: {response:?}")

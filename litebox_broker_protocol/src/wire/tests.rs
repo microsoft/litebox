@@ -24,9 +24,9 @@ use crate::fs::{
     MountFileRequest, MountOperation, OpenFileRequest, OpenFileResponse, PathAnchor,
     PathFileStatusRequest, ReadDirectoryRequest, ReadDirectoryResponse, ReadFileRequest,
     ReadFileResponse, ReadLinkFileRequest, RenameFileRequest, Rights, RmdirFileRequest,
-    SeekFileRequest, SeekFileResponse, SetFileSecurity, SetFileTimes, SetSecurityFileRequest,
-    SetStatusFlagsRequest, SetTimesFileRequest, SymlinkFileRequest, UnlinkFileRequest,
-    WriteFileRequest, WriteFileResponse,
+    SecurityDescriptorChange, SeekFileRequest, SeekFileResponse, SetFileTimes,
+    SetSecurityDescriptorFileRequest, SetStatusFlagsRequest, SetTimesFileRequest,
+    SymlinkFileRequest, UnlinkFileRequest, WriteFileRequest, WriteFileResponse,
 };
 use crate::message::{
     BrokerOperation, BrokerResult, FileRequest, FileResponse, ProcessGroupRequest,
@@ -388,14 +388,16 @@ fn request_codec_round_trips_all_variants() {
         }),
         fd(FdOperation::FileAttribute {
             target: FileTarget::Fd(GuestFd(7)),
-            operation: FileAttributeOperation::SetSecurity {
+            operation: FileAttributeOperation::SetSecurityDescriptor {
                 subject: handle,
-                owner: Some(Principal {
-                    domain: DomainId(1),
-                    id: PrincipalId(5),
-                }),
-                group: None,
-                access: None,
+                change: SecurityDescriptorChange {
+                    owner: Some(Principal {
+                        domain: DomainId(1),
+                        id: PrincipalId(5),
+                    }),
+                    group: None,
+                    access: None,
+                },
                 allow_path: true,
             }
         }),
@@ -456,31 +458,37 @@ fn request_codec_round_trips_all_variants() {
                 timing: crate::terminal::ChangeTiming::Now,
             },
         }),
-        BrokerOperation::File(FileRequest::SetSecurity(SetSecurityFileRequest {
-            dir: PathAnchor::Object(handle),
-            path: sequence(6, 9),
-            subject: handle,
-            follow_symlinks: false,
-        })),
+        BrokerOperation::File(FileRequest::SetSecurityDescriptor(
+            SetSecurityDescriptorFileRequest {
+                dir: PathAnchor::Object(handle),
+                path: sequence(6, 9),
+                subject: handle,
+                follow_symlinks: false,
+            }
+        )),
         fd(FdOperation::FileAttribute {
             target: FileTarget::Fd(GuestFd(7)),
-            operation: FileAttributeOperation::SetSecurity {
+            operation: FileAttributeOperation::SetSecurityDescriptor {
                 subject: handle,
-                owner: None,
-                group: None,
-                access: Some(FileMode::from_bits(0o640).unwrap()),
+                change: SecurityDescriptorChange {
+                    owner: None,
+                    group: None,
+                    access: Some(FileMode::from_bits(0o640).unwrap()),
+                },
                 allow_path: false,
             }
         }),
-        BrokerOperation::File(FileRequest::SetSecurity(SetSecurityFileRequest {
-            dir: PathAnchor::PendingFd {
-                child: process_id(u32::MAX),
-                fd: GuestFd(u32::MAX),
-            },
-            path: largest_sequence,
-            subject: ObjectHandle(u64::MAX),
-            follow_symlinks: true,
-        })),
+        BrokerOperation::File(FileRequest::SetSecurityDescriptor(
+            SetSecurityDescriptorFileRequest {
+                dir: PathAnchor::PendingFd {
+                    child: process_id(u32::MAX),
+                    fd: GuestFd(u32::MAX),
+                },
+                path: largest_sequence,
+                subject: ObjectHandle(u64::MAX),
+                follow_symlinks: true,
+            }
+        )),
         BrokerOperation::File(FileRequest::CheckAccess(CheckAccessFileRequest {
             dir: PathAnchor::Fd(GuestFd(7)),
             path: sequence(7, 0),
@@ -606,14 +614,16 @@ fn request_codec_round_trips_all_variants() {
             pending_child: Some(ProcessId(77)),
             operation: FdOperation::FileAttribute {
                 target: FileTarget::Cwd,
-                operation: FileAttributeOperation::SetSecurity {
+                operation: FileAttributeOperation::SetSecurityDescriptor {
                     subject: handle,
-                    owner: Some(Principal {
-                        domain: DomainId(1),
-                        id: PrincipalId(23),
-                    }),
-                    group: None,
-                    access: None,
+                    change: SecurityDescriptorChange {
+                        owner: Some(Principal {
+                            domain: DomainId(1),
+                            id: PrincipalId(23),
+                        }),
+                        group: None,
+                        access: None,
+                    },
                     allow_path: true,
                 },
             },
@@ -1559,7 +1569,7 @@ fn response_codec_round_trips_all_variants() {
                 crate::terminal::TerminalSettings::default()
             )
         )),
-        BrokerResult::File(FileResponse::SetSecurity),
+        BrokerResult::File(FileResponse::SetSecurityDescriptor),
         BrokerResult::File(FileResponse::CheckAccess),
         BrokerResult::File(FileResponse::Unlink),
         BrokerResult::File(FileResponse::Mkdir),
@@ -2394,8 +2404,8 @@ fn decode_rejects_malformed_fs_request_frames() {
 }
 
 #[test]
-fn set_file_security_payload_round_trips() {
-    let largest = SetFileSecurity {
+fn security_descriptor_change_payload_round_trips() {
+    let largest = SecurityDescriptorChange {
         owner: Some(Principal {
             domain: DomainId(u32::MAX),
             id: PrincipalId(u32::MAX),
@@ -2406,7 +2416,7 @@ fn set_file_security_payload_round_trips() {
         }),
         access: Some(FileMode::all()),
     };
-    let unchanged = SetFileSecurity {
+    let unchanged = SecurityDescriptorChange {
         owner: None,
         group: None,
         access: None,
@@ -2414,7 +2424,7 @@ fn set_file_security_payload_round_trips() {
     for change in [largest, unchanged] {
         for path in ["", "/a/b", "relative"] {
             assert_eq!(
-                SetFileSecurity::decode_path(&change.encode_path(path)),
+                SecurityDescriptorChange::decode_path(&change.encode_path(path)),
                 Ok((change, path))
             );
         }
@@ -2422,17 +2432,20 @@ fn set_file_security_payload_round_trips() {
     // A path of Linux's PATH_MAX still fits one slot behind the largest change.
     let path = "a".repeat(4096);
     let payload = largest.encode_path(&path);
-    assert_eq!(payload.len(), SetFileSecurity::MAX_SIZE + path.len());
+    assert_eq!(
+        payload.len(),
+        SecurityDescriptorChange::MAX_SIZE + path.len()
+    );
     assert!(payload.len() <= SHARED_BUFFER_SLOT_SIZE as usize);
     assert_eq!(
-        SetFileSecurity::decode_path(&payload),
+        SecurityDescriptorChange::decode_path(&payload),
         Ok((largest, path.as_str()))
     );
 }
 
 #[test]
-fn set_file_security_payload_rejects_malformed_prefixes() {
-    let change = SetFileSecurity {
+fn security_descriptor_change_payload_rejects_malformed_prefixes() {
+    let change = SecurityDescriptorChange {
         owner: Some(Principal {
             domain: DomainId(1),
             id: PrincipalId(2),
@@ -2444,7 +2457,7 @@ fn set_file_security_payload_rejects_malformed_prefixes() {
     let prefix = payload.len() - "/file".len();
     for length in 0..prefix {
         assert_eq!(
-            SetFileSecurity::decode_path(&payload[..length]),
+            SecurityDescriptorChange::decode_path(&payload[..length]),
             Err(WireError::TruncatedFrame)
         );
     }
@@ -2455,14 +2468,14 @@ fn set_file_security_payload_rejects_malformed_prefixes() {
         let mut invalid = payload.clone();
         invalid[at] = value;
         assert_eq!(
-            SetFileSecurity::decode_path(&invalid),
+            SecurityDescriptorChange::decode_path(&invalid),
             Err(WireError::InvalidTag)
         );
     }
     let mut invalid_path = payload;
     invalid_path.push(0xff);
     assert_eq!(
-        SetFileSecurity::decode_path(&invalid_path),
+        SecurityDescriptorChange::decode_path(&invalid_path),
         Err(WireError::InvalidTag)
     );
 }

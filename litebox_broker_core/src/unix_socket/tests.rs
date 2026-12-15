@@ -11,7 +11,7 @@ use crate::test_support::{TestBrokerBuilder, deployment_setting};
 use crate::{CallerCredential, PolicyEngine};
 use litebox_broker_protocol::authority::{Privileges, Subject};
 use litebox_broker_protocol::fd::FdInfo;
-use litebox_broker_protocol::fs::SetFileSecurity;
+use litebox_broker_protocol::fs::SecurityDescriptorChange;
 use litebox_broker_protocol::unix_socket::MAX_UNIX_SOCKET_TRANSFER_SIZE;
 use std::vec;
 
@@ -652,7 +652,7 @@ fn path_connections_require_write_permission() {
                 "/server",
                 subject,
                 true,
-                SetFileSecurity {
+                SecurityDescriptorChange {
                     owner: None,
                     group: None,
                     access: Some(mode),

@@ -10,8 +10,8 @@ use litebox_broker_protocol::fs::{
     FileStatusFlags, FileTimeUpdate, FileTimestamp, FileTimestamps, FileType,
     HandleFilePathRequest, HandleFileStatusRequest, MkdirFileRequest, MountFileRequest,
     MountOperation, OpenFileRequest, PathFileStatusRequest, ReadDirectoryRequest, ReadFileRequest,
-    ReadFileResponse, SeekFileRequest, SeekFileResponse, SetFileSecurity, SetFileTimes,
-    SetSecurityFileRequest, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest,
+    ReadFileResponse, SecurityDescriptorChange, SeekFileRequest, SeekFileResponse, SetFileTimes,
+    SetSecurityDescriptorFileRequest, SetStatusFlagsRequest, SetTimesFileRequest, WriteFileRequest,
     WriteFileResponse, decode_directory_entries,
 };
 use litebox_broker_protocol::message::{BrokerOperation, BrokerResult, FileRequest, FileResponse};
@@ -248,7 +248,7 @@ fn set_security_reads_its_change_ahead_of_the_path() {
     ) else {
         panic!("expected successful file open");
     };
-    let payload = SetFileSecurity {
+    let payload = SecurityDescriptorChange {
         owner: None,
         group: None,
         access: Some(FileMode::from_bits(0o640).unwrap()),
@@ -258,12 +258,14 @@ fn set_security_reads_its_change_ahead_of_the_path() {
         .write(SharedBufferSlotIndex(1), &payload)
         .unwrap();
     let set_security = |length| {
-        BrokerOperation::File(FileRequest::SetSecurity(SetSecurityFileRequest {
-            dir: litebox_broker_protocol::fs::PathAnchor::None,
-            path: single_slot_sequence(1, length),
-            subject: root,
-            follow_symlinks: true,
-        }))
+        BrokerOperation::File(FileRequest::SetSecurityDescriptor(
+            SetSecurityDescriptorFileRequest {
+                dir: litebox_broker_protocol::fs::PathAnchor::None,
+                path: single_slot_sequence(1, length),
+                subject: root,
+                follow_symlinks: true,
+            },
+        ))
     };
     assert_eq!(
         handle_test_request_with_buffers(
@@ -271,7 +273,7 @@ fn set_security_reads_its_change_ahead_of_the_path() {
             set_security(u32::try_from(payload.len()).unwrap()),
             &shared_buffers,
         ),
-        BrokerResult::File(FileResponse::SetSecurity)
+        BrokerResult::File(FileResponse::SetSecurityDescriptor)
     );
     let BrokerResult::File(FileResponse::HandleStatus(status)) = handle_test_request_with_buffers(
         &process,

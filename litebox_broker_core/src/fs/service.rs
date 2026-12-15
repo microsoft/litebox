@@ -14,7 +14,7 @@ use litebox_broker_protocol::fd::{
 use litebox_broker_protocol::fs::{
     AccessMasks, DirectoryRecordBudget, DirectoryTransferError, FileAccessMode, FileError,
     FileLockOperation, FileMode, FileOpenFlags, FileSeekWhence, FileStatus, FileStatusFlags,
-    MAX_FILE_TRANSFER_SIZE, PathAnchor, ReadDirectoryResponse, Rights, SetFileSecurity,
+    MAX_FILE_TRANSFER_SIZE, PathAnchor, ReadDirectoryResponse, Rights, SecurityDescriptorChange,
     SetFileTimes, encode_directory_entries_chunk,
 };
 use litebox_broker_protocol::readiness::ReadinessFlags;
@@ -1486,12 +1486,11 @@ pub fn file_attribute_operation(
     // Whether a path-only target (an `O_PATH` fd or the working directory) is refused.
     let (subject, rejects_path_only) = match operation {
         FileAttributeOperation::SetTimes { subject, .. } => (subject, false),
-        FileAttributeOperation::SetSecurity {
+        FileAttributeOperation::SetSecurityDescriptor {
             subject,
-            access,
+            change,
             allow_path,
-            ..
-        } => (subject, !allow_path || access.is_some()),
+        } => (subject, !allow_path || change.access.is_some()),
     };
     let subject = caller.subject(subject)?;
     let context = Context::new(&subject, Caller::new(process));
@@ -1500,17 +1499,20 @@ pub fn file_attribute_operation(
             let Some(file) = process.fd_file(fd)? else {
                 return Ok(match operation {
                     FileAttributeOperation::SetTimes { .. } => FdResponse::Done,
-                    FileAttributeOperation::SetSecurity {
-                        owner,
-                        group,
-                        access: None,
+                    FileAttributeOperation::SetSecurityDescriptor {
+                        change:
+                            SecurityDescriptorChange {
+                                owner,
+                                group,
+                                access: None,
+                            },
                         ..
                     } => {
                         process.require_object_rights(ObjectRights::WRITE)?;
                         non_file_chown(owner, group)
                             .map_or_else(FdResponse::FileFailed, |()| FdResponse::Done)
                     }
-                    FileAttributeOperation::SetSecurity { .. } => {
+                    FileAttributeOperation::SetSecurityDescriptor { .. } => {
                         FdResponse::FileFailed(FileError::NotSupported)
                     }
                 });
@@ -1534,14 +1536,9 @@ pub fn file_attribute_operation(
     };
     let response = match operation {
         FileAttributeOperation::SetTimes { times, .. } => file.state.set_times(context, &times)?,
-        FileAttributeOperation::SetSecurity {
-            owner,
-            group,
-            access,
-            ..
-        } => file
+        FileAttributeOperation::SetSecurityDescriptor { change, .. } => file
             .state
-            .set_security_handle(context, security_change(owner, group, access))?,
+            .set_security_handle(context, security_change(change))?,
     };
     Ok(response.map_or_else(FdResponse::FileFailed, |()| FdResponse::Done))
 }
@@ -1557,15 +1554,13 @@ fn non_file_chown(owner: Option<Principal>, group: Option<Principal>) -> FileRes
     }
 }
 
-fn security_change(
-    owner: Option<Principal>,
-    group: Option<Principal>,
-    access: Option<FileMode>,
-) -> SecurityChange {
+fn security_change(change: SecurityDescriptorChange) -> SecurityChange {
     SecurityChange {
-        owner,
-        group,
-        access: access.map(|mode| Access::Mode(mode & FileMode::SUPPORTED)),
+        owner: change.owner,
+        group: change.group,
+        access: change
+            .access
+            .map(|mode| Access::Mode(mode & FileMode::SUPPORTED)),
     }
 }
 
@@ -2145,13 +2140,8 @@ pub fn set_security(
     path: &str,
     subject: ObjectHandle,
     follow_symlinks: bool,
-    change: SetFileSecurity,
+    change: SecurityDescriptorChange,
 ) -> Result<FileResult<()>> {
-    let SetFileSecurity {
-        owner,
-        group,
-        access,
-    } = change;
     process.require_object_rights(ObjectRights::WRITE)?;
     let subject = process.subject(subject)?;
     with_path_anchor(process, directory, path, |dir| {
@@ -2160,7 +2150,7 @@ pub fn set_security(
             path,
             Context::new(&subject, Caller::new(process)),
             follow_symlinks,
-            security_change(owner, group, access),
+            security_change(change),
         )
     })
 }
@@ -2798,11 +2788,13 @@ mod tests {
             &process,
             &process,
             FileTarget::Fd(fd),
-            FileAttributeOperation::SetSecurity {
+            FileAttributeOperation::SetSecurityDescriptor {
                 subject: user,
-                owner: None,
-                group: None,
-                access: Some(FileMode::RUSR),
+                change: SecurityDescriptorChange {
+                    owner: None,
+                    group: None,
+                    access: Some(FileMode::RUSR),
+                },
                 allow_path: false,
             },
         );
@@ -2908,11 +2900,13 @@ mod tests {
                 &process,
                 &process,
                 FileTarget::Cwd,
-                FileAttributeOperation::SetSecurity {
+                FileAttributeOperation::SetSecurityDescriptor {
                     subject: user,
-                    owner: Some(crate::test_support::IDENTITIES.owner(123)),
-                    group: None,
-                    access: None,
+                    change: SecurityDescriptorChange {
+                        owner: Some(crate::test_support::IDENTITIES.owner(123)),
+                        group: None,
+                        access: None,
+                    },
                     allow_path: true,
                 },
             ),
@@ -3151,7 +3145,7 @@ mod tests {
                 self_exe,
                 privileged_subject(&child),
                 true,
-                SetFileSecurity {
+                SecurityDescriptorChange {
                     owner: None,
                     group: None,
                     access: Some(FileMode::RUSR),
@@ -3166,7 +3160,7 @@ mod tests {
                 self_exe,
                 privileged_subject(&child),
                 true,
-                SetFileSecurity {
+                SecurityDescriptorChange {
                     owner: None,
                     group: Some(crate::test_support::ownership(0, 1).group),
                     access: None,
