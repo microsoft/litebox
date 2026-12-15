@@ -119,6 +119,16 @@ impl Table {
         Ok(self.blocked.swap_remove(index).1)
     }
 
+    /// Returns the object and rights of the open file retained under `retry`, which stays
+    /// retained.
+    fn retained(&self, retry: u64) -> Result<(Arc<RwLock<ObjectEntry>>, ObjectRights)> {
+        self.blocked
+            .iter()
+            .find(|(id, _)| *id == retry)
+            .map(|(_, file)| (Arc::clone(&file.object), file.rights))
+            .ok_or(BrokerError::UnknownObject)
+    }
+
     fn index(&self, number: GuestFd) -> core::result::Result<usize, usize> {
         self.slots.binary_search_by_key(&number, |slot| slot.number)
     }
@@ -727,7 +737,7 @@ impl BrokerProcess {
             return Err(BrokerError::InvalidArgument);
         };
         if matches!(mode, FdIoMode::Sendfile { .. })
-            || matches!(kind, FdKind::Epoll | FdKind::Pidfd)
+            || matches!(kind, FdKind::Epoll | FdKind::Pidfd | FdKind::SignalMask)
         {
             return Err(BrokerError::InvalidArgument);
         }
@@ -795,7 +805,9 @@ impl BrokerProcess {
             if write {
                 let event = match &mut *object {
                     ObjectEntry::Event(event) => event,
-                    ObjectEntry::Timer(_) => return Err(BrokerError::InvalidArgument),
+                    ObjectEntry::Timer(_) | ObjectEntry::SignalMask(_) => {
+                        return Err(BrokerError::InvalidArgument);
+                    }
                     _ => return Err(BrokerError::UnsupportedOperation),
                 };
                 file.require(ObjectRights::WRITE)?;
@@ -1154,6 +1166,65 @@ impl BrokerProcess {
             file.require(ObjectRights::WAIT)?;
             timer.get()
         }))
+    }
+
+    /// Returns the bits and status flags of the signal mask `target` refers to, after replacing
+    /// the bits with `mask` if given.
+    ///
+    /// With `retain`, a descriptor target's open file, unless nonblocking, is retained for later
+    /// `Retry` targets, which use it without releasing it, until [`Self::cancel_fd_io`].
+    pub fn fd_signal_mask(
+        &self,
+        target: FdIoTarget,
+        mask: Option<u64>,
+        retain: bool,
+    ) -> Result<FdResponse> {
+        let (object, rights, file) = match target {
+            FdIoTarget::Number { fd, offset: None } => {
+                let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+                (Arc::clone(&file.object), file.rights, Ok(file))
+            }
+            FdIoTarget::Retry(retry) => {
+                let (object, rights) = self.files.0.lock().retained(retry)?;
+                (object, rights, Err(retry))
+            }
+            FdIoTarget::Number {
+                offset: Some(_), ..
+            } => return Err(BrokerError::InvalidArgument),
+        };
+        let required = if mask.is_some() {
+            ObjectRights::WRITE
+        } else {
+            ObjectRights::WAIT
+        };
+        if !rights.intersects(required) {
+            return Err(BrokerError::InvalidRights);
+        }
+        let bits = if let Some(mask) = mask {
+            let ObjectEntry::SignalMask(signal_mask) = &mut *object.write() else {
+                return Err(BrokerError::InvalidArgument);
+            };
+            signal_mask.set(mask);
+            mask
+        } else {
+            let ObjectEntry::SignalMask(signal_mask) = &*object.read() else {
+                return Err(BrokerError::InvalidArgument);
+            };
+            signal_mask.mask()
+        };
+        let flags = object::get_status_flags(&object)?.flags;
+        let retry = match file {
+            Ok(file) if retain && !flags.contains(FileOpenFlags::NONBLOCKING) => {
+                Some(self.retain_io(file)?)
+            }
+            Ok(_) => None,
+            Err(retry) => Some(retry),
+        };
+        Ok(FdResponse::SignalMask {
+            mask: bits,
+            flags,
+            retry,
+        })
     }
 
     /// Encodes a snapshot in the caller's shared buffer format.

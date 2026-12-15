@@ -19,7 +19,7 @@ use litebox::{
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdOperation, FdResponse,
+    DupTarget, EpollControl, FdCreate, FdFileOperation, FdIoMode, FdKind, FdOperation, FdResponse,
     FileAttributeOperation, FileTarget, GuestFd,
 };
 use litebox_broker_protocol::fs::{
@@ -898,6 +898,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mode: FdIoMode,
         mapping_key: Option<ObjectHandle>,
     ) -> Result<usize, Errno> {
+        if mode == FdIoMode::Read
+            && let Ok(info) = self.files.borrow().fd(fd)
+            && info.kind == FdKind::SignalMask
+        {
+            if offset.is_some() {
+                return Err(Errno::ESPIPE);
+            }
+            return self.read_signalfd(info, buf);
+        }
         self.global
             .litebox
             .fd_read(
@@ -1098,6 +1107,13 @@ pub(crate) fn try_into_whence(value: i16) -> Result<SeekWhence, i16> {
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `lseek`
     pub fn sys_lseek(&self, fd: i32, offset: isize, whence: SeekWhence) -> Result<usize, Errno> {
+        // Like Linux, seeking a signal file does nothing.
+        if self
+            .fd(fd)
+            .is_ok_and(|info| info.kind == FdKind::SignalMask)
+        {
+            return Ok(0);
+        }
         self.seek_broker_fd(
             GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
             offset,
@@ -1402,6 +1418,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
+        self.espipe_for_positioned_signalfd(fd, offset)?;
         let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoReadVec] = &iovec
@@ -1424,6 +1441,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
+        self.espipe_for_positioned_signalfd(fd, offset)?;
         let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoWriteVec] = &iovec
@@ -1431,6 +1449,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .ok_or(Errno::EFAULT)?;
         let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
         if buf.is_empty() {
+            if self
+                .files
+                .borrow()
+                .fd(fd)
+                .is_ok_and(|info| info.kind == FdKind::SignalMask)
+            {
+                return Err(Errno::EINVAL);
+            }
             return self.read_broker_fd(fd, &mut [][..], offset, FdIoMode::EmptyVector, None);
         }
         self.write_fd(
@@ -1471,6 +1497,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
 /// Linux's `IOV_MAX` / `UIO_MAXIOV`: the kernel rejects iovec counts above this
 /// with `EINVAL` for `readv`/`writev`/`preadv`/`pwritev`.
 const IOV_MAX: usize = 1024;
+
+impl<Platform: ShimPlatform> Task<Platform> {
+    /// Positioned I/O on a signal file fails before checking the iovecs.
+    fn espipe_for_positioned_signalfd(&self, fd: i32, offset: Option<usize>) -> Result<(), Errno> {
+        if offset.is_some()
+            && self
+                .fd(fd)
+                .is_ok_and(|info| info.kind == FdKind::SignalMask)
+        {
+            return Err(Errno::ESPIPE);
+        }
+        Ok(())
+    }
+}
 
 fn check_iovcnt(iovcnt: usize) -> Result<(), Errno> {
     if iovcnt > IOV_MAX {

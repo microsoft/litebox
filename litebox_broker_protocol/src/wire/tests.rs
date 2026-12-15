@@ -229,6 +229,14 @@ fn request_codec_round_trips_all_variants() {
             mask: FileOpenFlags::STATUS,
             flags: FileOpenFlags::APPEND
         }),
+        fd(FdOperation::SignalMask {
+            file: FdIoTarget::Number {
+                fd: GuestFd(3),
+                offset: Some(u64::MAX)
+            },
+            mask: Some(u64::MAX),
+            retain: true,
+        }),
         BrokerOperation::ReadClocks,
         fd(FdOperation::Create {
             object: FdCreate::Epoll,
@@ -1168,6 +1176,11 @@ fn response_codec_round_trips_all_variants() {
             value_ns: 5,
             interval_ns: u64::MAX
         })),
+        BrokerResult::Fd(FdResponse::SignalMask {
+            mask: u64::MAX,
+            flags: FileOpenFlags::NONBLOCKING,
+            retry: Some(u64::MAX),
+        }),
         BrokerResult::Fd(FdResponse::Io(8)),
         BrokerResult::Fd(FdResponse::WouldBlock {
             object: handle,

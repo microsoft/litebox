@@ -92,6 +92,18 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
         sequence: usize,
         interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
     ) -> Result<(), FdIoError> {
+        self.wait_or(cx, sequence, interests, || false)
+    }
+
+    /// Like [`Self::wait`], but also ends the wait once `retry` returns true, which it checks
+    /// each time the thread wakes, even for a wakeup, such as an interruption, that ends no wait.
+    pub fn wait_or(
+        &mut self,
+        cx: &WaitContext<'_, P>,
+        sequence: usize,
+        interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(), FdIoError> {
         for (object, mask) in interests {
             let watch = if let Some(watch) = self.watches.get_mut(&object) {
                 watch
@@ -134,7 +146,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
             && self.registry.notified_since(sequence, |object| {
                 self.watches.get(&object).is_some_and(|watch| watch.changed)
             });
-        cx.wait_until(|| missed || self.observer.is_ready())?;
+        cx.wait_until(|| missed || self.observer.is_ready() || retry())?;
         Ok(())
     }
 }

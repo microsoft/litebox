@@ -63,6 +63,7 @@ wire_enum! {
         Timer,
         Epoll,
         Pidfd,
+        SignalMask,
     }
 }
 
@@ -187,6 +188,8 @@ wire_enum! {
         Timer(CreateTimerRequest),
         Epoll,
         Pidfd(OpenProcessHandleRequest),
+        /// A signal mask whose bits the guest assigns, shared by every reference to it.
+        SignalMask { mask: u64, flags: FileOpenFlags },
     }
 }
 
@@ -567,6 +570,10 @@ wire_enum! {
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
+        /// Returns a signal mask's bits and status flags after replacing the bits with `mask`, if
+        /// given. With `retain`, keeps the open file, unless nonblocking, for later `Retry`
+        /// requests, which do not release it, until `CancelIo`.
+        SignalMask { file: FdIoTarget, mask: Option<u64>, retain: bool },
         /// The buffer starts with `bitmap_len` bytes (bit `fd % 8` of byte `fd / 8`).
         /// The reply overwrites it with one record per requested installed descriptor.
         /// `nfds` is the syscall's count; it must be at least the number of bits set.
@@ -632,6 +639,7 @@ wire_enum! {
         Stat(FileStatus),
         Status(FileStatusFlags),
         Timer(TimerSpec),
+        SignalMask { mask: u64, flags: FileOpenFlags, retry: Option<u64> },
         /// Number of `FdPollEvent` records written to the shared buffer.
         Polled(u32),
         /// Some or all bytes were transferred. Continue on the same open file without
