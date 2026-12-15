@@ -72,10 +72,10 @@ use litebox_common_vm_abi::envelope::Envelope;
 use litebox_common_vm_abi::{
     ABI_VERSION, CallId, CloneKind, DERIVED_KEY_LEN, DeriveKeyReply, DeriveKeyRequest,
     IDENTITY_LEN, Image, KernelCall, LogLevel, LogRequest, MAX_IMAGES, MAX_KDF_CONTEXT_LEN,
-    MAX_LOG_LEN, MapReply, MapRequest, Message, PAGE_SIZE, Placement, Populate, Prot,
-    ProtectRequest, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Registers, ReleaseRequest, Request,
-    RestrictRequest, SetTimerRequest, Sharing, StartupInfo, Status, UnmapRequest, UpcallFlags,
-    UpcallFrame, UpcallKind, UserRange, WallClock,
+    MAX_LOG_LEN, MAX_REQUEST_SIZE, MapReply, MapRequest, Message, PAGE_SIZE, Placement, Populate,
+    Prot, ProtectRequest, RUNNER_MANAGED_MAX, RUNNER_MANAGED_MIN, Registers, ReleaseRequest,
+    Request, RestrictRequest, SetTimerRequest, Sharing, StartupInfo, Status, UnmapRequest,
+    UpcallFlags, UpcallFrame, UpcallKind, UserRange, WallClock,
 };
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 #[cfg(doc)]
@@ -86,7 +86,8 @@ use zerocopy::IntoBytes;
 
 use claim::{Claim, Owned};
 use memory::{
-    Mappings, MemoryRef, Paged, SharedRegion, checked_range, copy_from_user, copy_to_user,
+    Mappings, MemoryRef, Paged, SharedRegion, checked_range, copy_from_user, copy_from_user_into,
+    copy_to_user,
 };
 use sched::Scheduler;
 use thread::{FutexWait, Thread};
@@ -894,6 +895,9 @@ fn hmac_kdf(prk: &[u8], params: litebox::platform::KDFParams) -> Result<(), Stat
 /// derived key.
 const KDF_LABEL: &[u8] = b"litebox-vm-userland-key-v1\0";
 
+// The stack budget of `Inner::dispatch`'s request buffer.
+const _: () = assert!(MAX_REQUEST_SIZE <= 256);
+
 impl Inner {
     /// A dead process keeps its cause of death.
     fn kill(&self, reason: &'static str) {
@@ -1062,8 +1066,11 @@ impl Inner {
         if ctx.rsi != id.request_size() || ctx.r10 != id.reply_size() {
             return Flow::Return(Err(Status::BadSize));
         }
-        let request = match copy_from_user(ctx.rdi as u64, id.request_size())
-            .and_then(|bytes| Request::decode(id, &bytes))
+        // No `request_size` exceeds `MAX_REQUEST_SIZE` (asserted in the ABI).
+        let mut bytes = [0; MAX_REQUEST_SIZE];
+        let bytes = &mut bytes[..id.request_size()];
+        let request = match copy_from_user_into(ctx.rdi as u64, bytes)
+            .and_then(|()| Request::decode(id, bytes))
         {
             Ok(request) => request,
             Err(status) => return Flow::Return(Err(status)),

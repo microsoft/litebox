@@ -95,7 +95,9 @@ pub(crate) fn decode_padded<T: Wire>(slot: &[u8]) -> Result<T, WireError> {
 }
 
 fn encode_frame<T: Wire>(phase: u8, value: &T) -> Vec<u8> {
-    let mut encoder = Encoder::default();
+    let mut encoder = Encoder {
+        bytes: Vec::with_capacity(1 + T::MAX_SIZE),
+    };
     phase.encode(&mut encoder);
     value.encode(&mut encoder);
     encoder.finish()
@@ -155,7 +157,9 @@ pub fn decode_response(frame: &[u8]) -> Result<BrokerResponse, WireError> {
 
 /// Encodes a broker notification body, including its non-empty enum tag.
 pub fn encode_notification(notification: &BrokerNotification) -> Vec<u8> {
-    let mut encoder = Encoder::default();
+    let mut encoder = Encoder {
+        bytes: Vec::with_capacity(MAX_ENCODED_NOTIFICATION_SIZE),
+    };
     notification.encode(&mut encoder);
     encoder.finish()
 }
