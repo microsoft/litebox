@@ -9,11 +9,12 @@ arrayvec = { version = "0.7.6", default-features = false }
 base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
 litebox = { version = "0.1.0", path = "../litebox" }
 litebox_bootloader = { version = "0.1.0", path = "../litebox_bootloader" }
-# `test-support` provides the in-process test broker and its association (see
-# src/broker.rs).
+# `test-support` provides the in-process test broker (see src/broker.rs).
 litebox_broker_core = { version = "0.1.0", path = "../litebox_broker_core", features = ["test-support"] }
-litebox_broker_host = { version = "0.1.0", path = "../litebox_broker_host", features = ["test-support"] }
+litebox_broker_host = { version = "0.1.0", path = "../litebox_broker_host" }
 litebox_broker_local = { version = "0.1.0", path = "../litebox_broker_local" }
+litebox_broker_protocol = { version = "0.1.0", path = "../litebox_broker_protocol" }
+litebox_broker_transport = { version = "0.1.0", path = "../litebox_broker_transport" }
 litebox_hal = { version = "0.1.0", path = "../litebox_hal" }
 litebox_common_linux = { version = "0.1.0", path = "../litebox_common_linux" }
 litebox_common_optee = { version = "0.1.0", path = "../litebox_common_optee" }

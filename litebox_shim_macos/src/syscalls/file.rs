@@ -992,12 +992,14 @@ mod tests {
         },
         test_support::{FailingRandomProvider, TestBrokerBuilder, TestStdioProvider},
     };
-    use litebox_broker_host::test_support::InProcessBrokerSetup;
+    use litebox_broker_host::in_process::InProcessBrokerSetup;
     use litebox_broker_local::BrokerLocal;
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileMode, FileOpenFlags, FileSeekWhence, FileTimeUpdate, FileTimestamp,
         FileUser, SetFileTimes,
     };
+    use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
+    use litebox_broker_transport::shared_memory::HeapSharedMemory;
     use litebox_common_linux::{PtRegs, vmem::CreatePagesFlags};
     use litebox_common_macos::{
         MmapFlags, PAGE_SIZE, TaskParams, VmProtection,
@@ -1027,15 +1029,16 @@ mod tests {
         .with_file_service(Arc::new(Resolver::<Platform, _>::new(fs)))
         .build()
         .unwrap();
-        let setup = InProcessBrokerSetup::new(
+        let setup = InProcessBrokerSetup::with_shared_memory(
             broker
                 .create_process(CallerCredential::Unauthenticated)
                 .unwrap(),
+            Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE)),
         );
         let readiness = setup.readiness_sink();
         let (local, _startup, ()) = BrokerLocal::negotiate(setup, |setup| {
             let memory = setup.shared_memory();
-            Ok((setup.activate(), memory, ()))
+            Ok((setup.activate()?, memory, ()))
         })
         .unwrap();
         let litebox = LiteBox::new_with_broker_local(platform, local);

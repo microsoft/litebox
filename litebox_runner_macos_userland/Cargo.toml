@@ -10,9 +10,10 @@ litebox_common_macos = { path = "../litebox_common_macos", version = "0.1.0" }
 litebox_platform_macos_userland = { path = "../litebox_platform_macos_userland", version = "0.1.0" }
 litebox_shim_macos = { path = "../litebox_shim_macos", version = "0.1.0" }
 litebox_broker_core = { path = "../litebox_broker_core", version = "0.1.0", features = ["test-support"], optional = true }
-litebox_broker_host = { path = "../litebox_broker_host", version = "0.1.0", features = ["test-support"], optional = true }
+litebox_broker_host = { path = "../litebox_broker_host", version = "0.1.0", optional = true }
 litebox_broker_local = { path = "../litebox_broker_local", version = "0.1.0", optional = true }
 litebox_broker_protocol = { path = "../litebox_broker_protocol", version = "0.1.0", optional = true }
+litebox_broker_transport = { path = "../litebox_broker_transport", version = "0.1.0", optional = true }
 litebox = { path = "../litebox", version = "0.1.0", optional = true }
 getrandom = { version = "0.3.4", default-features = false, optional = true }
 libc = "0.2"
@@ -27,7 +28,7 @@ litebox = { path = "../litebox", version = "0.1.0" }
 
 [features]
 # Development-only in-process broker fixture.
-test-broker = ["dep:getrandom", "dep:litebox", "dep:litebox_broker_core", "dep:litebox_broker_host", "dep:litebox_broker_local", "dep:litebox_broker_protocol", "litebox_platform_macos_userland/shared_cache"]
+test-broker = ["dep:getrandom", "dep:litebox", "dep:litebox_broker_core", "dep:litebox_broker_host", "dep:litebox_broker_local", "dep:litebox_broker_protocol", "dep:litebox_broker_transport", "litebox_platform_macos_userland/shared_cache"]
 
 [lints]
 workspace = true

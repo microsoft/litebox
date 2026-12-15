@@ -12,8 +12,10 @@ use litebox_broker_core::{
     random::{RandomProvider, RandomProviderError},
     test_support::TestBrokerBuilder,
 };
-use litebox_broker_host::test_support::InProcessBrokerSetup;
+use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
+use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
+use litebox_broker_transport::shared_memory::HeapSharedMemory;
 use litebox_platform_vm_kernel::VmKernel;
 
 /// The HAL's hardware CSPRNG as the broker's randomness.
@@ -40,11 +42,14 @@ pub fn litebox(platform: &'static VmKernel) -> LiteBox<VmKernel> {
     let root = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap_or_else(|error| panic!("in-kernel broker: {error:?}"));
-    let setup = InProcessBrokerSetup::new(root);
+    let setup = InProcessBrokerSetup::with_shared_memory(
+        root,
+        Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE)),
+    );
     let readiness = setup.readiness_sink();
     let (local, _startup, ()) = BrokerLocal::negotiate(setup, |setup| {
         let memory = setup.shared_memory();
-        Ok((setup.activate(), memory, ()))
+        Ok((setup.activate()?, memory, ()))
     })
     .unwrap_or_else(|error| panic!("in-kernel broker negotiation: {error:?}"));
     let litebox = LiteBox::new_with_broker_local(platform, local);

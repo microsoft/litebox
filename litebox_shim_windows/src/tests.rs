@@ -631,13 +631,17 @@ fn host_nt_duplicate_object_failure_and_access_matrix() {
 
 /// Holds the broker call that records a thread's exit until the test releases it.
 struct BlockingThreadExitChannel {
-    inner: litebox_broker_host::test_support::InProcessBrokerChannel,
+    inner: litebox_broker_host::in_process::InProcessBrokerChannel<
+        litebox_broker_transport::shared_memory::HeapSharedMemory,
+    >,
     exit_started: std::sync::mpsc::SyncSender<()>,
     exit_release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl litebox_broker_transport::channel::LocalCallChannel for BlockingThreadExitChannel {
-    type Error = <litebox_broker_host::test_support::InProcessBrokerChannel as litebox_broker_transport::channel::LocalCallChannel>::Error;
+    type Error = <litebox_broker_host::in_process::InProcessBrokerChannel<
+        litebox_broker_transport::shared_memory::HeapSharedMemory,
+    > as litebox_broker_transport::channel::LocalCallChannel>::Error;
 
     fn call(
         &self,

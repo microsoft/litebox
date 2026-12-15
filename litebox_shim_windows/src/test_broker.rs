@@ -26,10 +26,11 @@ use litebox_broker_core::{
 };
 use litebox_broker_host::{
     BrokerHostError,
-    test_support::{InProcessBrokerChannel, InProcessBrokerSetup},
+    in_process::{InProcessBrokerChannel, InProcessBrokerSetup},
 };
 use litebox_broker_local::BrokerLocal;
-use litebox_broker_transport::channel::LocalCallChannel;
+use litebox_broker_protocol::shared_buffer::SHARED_BUFFER_POOL_SIZE;
+use litebox_broker_transport::{channel::LocalCallChannel, shared_memory::HeapSharedMemory};
 
 use crate::tests::TestPlatform;
 
@@ -138,7 +139,7 @@ fn connect(
 /// Panics if a broker core already exists in this process.
 pub(super) fn litebox_with_channel<Channel>(
     platform: &'static TestPlatform,
-    wrap_channel: impl FnOnce(InProcessBrokerChannel) -> Channel,
+    wrap_channel: impl FnOnce(InProcessBrokerChannel<HeapSharedMemory>) -> Channel,
 ) -> (litebox::LiteBox<TestPlatform>, usize)
 where
     Channel: LocalCallChannel<Error = BrokerHostError<Infallible>> + Send + Sync + 'static,
@@ -149,7 +150,7 @@ where
 fn connect_with_channel<Channel>(
     platform: &'static TestPlatform,
     broker: TestBroker,
-    wrap_channel: impl FnOnce(InProcessBrokerChannel) -> Channel,
+    wrap_channel: impl FnOnce(InProcessBrokerChannel<HeapSharedMemory>) -> Channel,
 ) -> (litebox::LiteBox<TestPlatform>, usize)
 where
     Channel: LocalCallChannel<Error = BrokerHostError<Infallible>> + Send + Sync + 'static,
@@ -157,11 +158,14 @@ where
     let root = broker
         .create_process(CallerCredential::Unauthenticated)
         .expect("the test broker must create a root process");
-    let setup = InProcessBrokerSetup::new(root);
+    let setup = InProcessBrokerSetup::with_shared_memory(
+        root,
+        Arc::new(HeapSharedMemory::new(SHARED_BUFFER_POOL_SIZE)),
+    );
     let readiness = setup.readiness_sink();
     let (broker_local, _startup, ()) = BrokerLocal::negotiate(setup, |setup| {
         let memory = setup.shared_memory();
-        Ok((wrap_channel(setup.activate()), memory, ()))
+        Ok((wrap_channel(setup.activate()?), memory, ()))
     })
     .unwrap();
     let process_id = broker_local.process_id().0 as usize;

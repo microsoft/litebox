@@ -422,6 +422,7 @@ jobs:
         -p litebox
         -p litebox_broker_core
         -p litebox_broker_host
+        -p litebox_broker_in_process
         -p litebox_broker_local
         -p litebox_broker_local_userland
         -p litebox_broker_platform_linux_userland
@@ -507,6 +508,7 @@ jobs:
         -p litebox
         -p litebox_broker_core
         -p litebox_broker_host
+        -p litebox_broker_in_process
         -p litebox_broker_local
         -p litebox_broker_local_userland
         -p litebox_broker_platform_linux_userland
@@ -529,7 +531,7 @@ jobs:
       # Non-default features shared by the explicit TP configurations. The
       # x18 and PACGA modes are mutually exclusive on Linux AArch64.
       # Keep in sync with non-mode features of AARCH64_CRATES.
-      AARCH64_COMMON_FEATURES: litebox/lock_tracing,litebox/panic_on_unclosed_fd_drop,litebox/enforce_singleton_litebox_instance,litebox_broker_core/test-support,litebox_broker_host/test-support,litebox_broker_local/test-support,litebox_broker_transport/std,litebox_broker_userland/lock_tracing,litebox_platform_linux_userland/optee_syscall,litebox_shim_linux/alarm_fallback,litebox_runner_linux_userland/aarch64_copy_based_fork
+      AARCH64_COMMON_FEATURES: litebox/lock_tracing,litebox/panic_on_unclosed_fd_drop,litebox/enforce_singleton_litebox_instance,litebox_broker_core/test-support,litebox_broker_local/test-support,litebox_broker_transport/std,litebox_broker_userland/lock_tracing,litebox_platform_linux_userland/optee_syscall,litebox_shim_linux/alarm_fallback,litebox_runner_linux_userland/aarch64_copy_based_fork
     steps:
       - name: Check out repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
