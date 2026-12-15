@@ -457,8 +457,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         dirfd: i32,
         linkpath: &str,
     ) -> Result<(), Errno> {
-        // Report long targets as ENAMETOOLONG rather than as broker slot overflow (EIO).
-        if target.len() > PATH_MAX {
+        // Report long targets as ENAMETOOLONG rather than as broker slot overflow (EIO). As
+        // Linux, `PATH_MAX` counts the terminating NUL.
+        if target.len() >= PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
         let linkpath = self.lookup_path_at(dirfd, linkpath)?;
@@ -3179,6 +3180,20 @@ mod tests {
 
         assert!(task.sys_stat("/cwd_test/file.txt").is_ok());
         assert_eq!(task.sys_stat("/cwd_test/subdir"), Err(Errno::ENOENT));
+    }
+
+    #[test]
+    fn symlink_targets_fit_path_max_with_their_nul() {
+        use crate::syscalls::tests::init_platform;
+
+        let task = init_platform();
+        let symlink =
+            |target: &str, link| task.sys_symlinkat(target, litebox_common_linux::AT_FDCWD, link);
+        assert_eq!(
+            symlink(&"a".repeat(PATH_MAX), "/long"),
+            Err(Errno::ENAMETOOLONG)
+        );
+        symlink(&"a".repeat(PATH_MAX - 1), "/longest").unwrap();
     }
 
     #[test]

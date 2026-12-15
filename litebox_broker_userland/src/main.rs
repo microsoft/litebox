@@ -511,14 +511,21 @@ where
         .map(|mount| (mount, false))
         .chain(read_only_mounts.iter().map(|mount| (mount, true)));
     for (mount, read_only) in mounts {
+        // A pod's containers see their mounts as a Linux bind mount shows them.
+        let local = |allocator| {
+            let local = LocalFs::new(&mount.host, allocator)?;
+            Ok::<_, IoError>(if pod_archive {
+                local.with_verbatim_links()
+            } else {
+                local
+            })
+        };
         let result = if read_only {
             builder.try_mount(&mount.guest, |allocator| {
-                LocalFs::new(&mount.host, allocator).map(ReadOnly::new)
+                local(allocator).map(ReadOnly::new)
             })
         } else {
-            builder.try_mount(&mount.guest, |allocator| {
-                LocalFs::new(&mount.host, allocator)
-            })
+            builder.try_mount(&mount.guest, local)
         };
         builder = result.map_err(|error| {
             IoError::new(

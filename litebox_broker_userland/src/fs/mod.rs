@@ -10,7 +10,8 @@
 //! reported as an equivalent relative target so it stays correct wherever the backend is mounted.
 //! An indirect absolute target, such as a tool alternative, is reported as the first target below
 //! the root that its host link chain reaches. Any other absolute target is reported as a guest
-//! path, as with a Linux bind mount.
+//! path, as with a Linux bind mount. With [`LocalFs::with_verbatim_links`], as for a pod's
+//! containers, every target is reported as stored, and guests may create links.
 //!
 //! External host namespace changes may occur between broker operations, but must not race
 //! an operation's checks and subsequent filesystem access. Windows pins directory path
@@ -119,6 +120,8 @@ fn check_offset(offset: u64) -> std::io::Result<()> {
 
 #[cfg(unix)]
 use io_errors::chown_error;
+#[cfg(target_os = "linux")]
+use io_errors::symlink_error;
 use io_errors::{
     chmod_error, invalid_path, mkdir_error, open_error, rename_error, rmdir_error,
     stale_handle_error, unlink_error, unsupported_object, walk_error,
@@ -147,6 +150,8 @@ pub struct LocalFs {
     /// Shared with bind mounts' backends, whose files keep their inode numbers.
     allocator: Arc<InodeAllocator>,
     identities: Arc<Mutex<HashMap<HostIdentity, NodeInfo>>>,
+    /// Whether link targets are reported as stored (see [`Self::with_verbatim_links`]).
+    verbatim_links: bool,
 }
 
 /// Directory handle owned by [`LocalFs`].
@@ -607,7 +612,18 @@ impl LocalFs {
             instance_tag: BackendInstanceTag::new(),
             allocator: Arc::new(allocator),
             identities: Arc::default(),
+            verbatim_links: false,
         })
+    }
+
+    /// Reports link targets as stored, for the guest to resolve, as a Linux bind mount does, and
+    /// lets the guest create links: for a pod's mounts. Otherwise, an absolute target is translated
+    /// by the host's paths (see `read_link_at`), for programs run on the host's own trees, which
+    /// would translate a guest's link too.
+    #[must_use]
+    pub fn with_verbatim_links(mut self) -> Self {
+        self.verbatim_links = true;
+        self
     }
 
     /// [`Self::check_dir`], with its failures mapped to path errors (else `io`).
@@ -839,13 +855,19 @@ impl Backend for LocalFs {
         let dir = dir.get_typed::<Self>();
         self.check_walked_dir(dir, WalkError::Io)?;
         let target = dir.location.read_link_at(name).map_err(walk_error)?;
-        // The guest root is wherever this backend is mounted, so an absolute target below the host
-        // root becomes the equivalent path relative to the link's directory, as does one whose
-        // host link chain reaches a name below the root. Any other absolute target is a guest path,
-        // which the resolver follows in the guest namespace; Windows targets naming a drive or
-        // volume have no guest equivalent and are rejected.
-        if matches!(
-            target.components().next(),
+        // Unless verbatim, as the guest root is wherever this backend is mounted, an absolute
+        // target below the host root becomes the equivalent path relative to the link's directory,
+        // as does one whose host link chain reaches a name below the root. Any other absolute
+        // target is a guest path, which the resolver follows in the guest namespace; Windows
+        // targets naming a drive or volume have no guest equivalent and are rejected.
+        let first = target.components().next();
+        if self.verbatim_links {
+            // A Windows drive or UNC prefix names no guest path.
+            if matches!(first, Some(std::path::Component::Prefix(_))) {
+                return Err(PathError::InvalidPathname.into());
+            }
+        } else if matches!(
+            first,
             Some(std::path::Component::Prefix(_) | std::path::Component::RootDir)
         ) {
             let (root, dir_name) = dir
@@ -1382,15 +1404,31 @@ impl Backend for LocalFs {
 
     fn symlink_at(
         &self,
-        _dir: ResolvedDir<'_>,
-        _name: &str,
-        _target: &str,
+        dir: ResolvedDir<'_>,
+        name: &str,
+        target: &str,
         _metadata: CreationMetadata,
     ) -> Result<(), SymlinkError> {
-        // Guest-created host symlinks would let the guest race path checks against later opens
-        // to escape the root. Validating the target alone cannot make the path-based non-Linux
-        // variants safe; supporting this requires confining host access atomically on every host.
-        unimplemented!()
+        guard_path_operations!(self, Err(SymlinkError::Io));
+        // Only with verbatim links, whose targets read back as given and resolve in the guest's
+        // namespace.
+        if !self.verbatim_links {
+            return Err(SymlinkError::NotSupported);
+        }
+        validate_name(name)?;
+        let dir = dir.into_typed::<Self>();
+        self.check_walked_dir(&dir, SymlinkError::Io)?;
+        #[cfg(target_os = "linux")]
+        {
+            rustix::fs::symlinkat(target, &*dir.location.pin, name)
+                .map_err(|error| symlink_error(error.into()))
+        }
+        // Their path-based walks could follow a link the guest swaps in.
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = target;
+            Err(SymlinkError::NotSupported)
+        }
     }
 
     fn mkdir_at(
@@ -1722,6 +1760,7 @@ impl Backend for LocalFs {
             instance_tag: BackendInstanceTag::new(),
             allocator: Arc::clone(&self.allocator),
             identities: Arc::clone(&self.identities),
+            verbatim_links: self.verbatim_links,
         };
         Ok(if read_only {
             Box::new(litebox_broker_core::fs::read_only::ReadOnly::new(local))

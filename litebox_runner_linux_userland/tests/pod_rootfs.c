@@ -3,8 +3,11 @@
 
 // Checks a pod's archive (the userland broker's `--pod-archive`): a container's root file system
 // is a mount of its own, with `/proc` and `/dev`, which a container's init can move onto `/`.
+// Given a target, a host link at /vol/self, in a host directory, reads back as it, as stored, and
+// a guest makes one there.
 
 #include "helpers.h"
+#include <limits.h>
 #include <sys/mount.h>
 
 #define ROOTFS "/run/containers/a/rootfs"
@@ -21,7 +24,17 @@ static dev_t device(const char *path) {
     return status.st_dev;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        char target[PATH_MAX] = {0};
+        ssize_t length = readlink("/vol/self", target, sizeof target - 1);
+        TEST_ASSERT(length >= 0 && strcmp(target, argv[1]) == 0,
+                    "a host link reads back as stored");
+        memset(target, 0, sizeof target);
+        TEST_ASSERT(symlink("/elsewhere", "/vol/made") == 0, "a guest makes a link");
+        length = readlink("/vol/made", target, sizeof target - 1);
+        TEST_ASSERT(length >= 0 && strcmp(target, "/elsewhere") == 0, "it reads back as made");
+    }
     TEST_ASSERT(device(ROOTFS) != device("/"), "the root file system is a mount of its own");
     TEST_ASSERT(device(ROOTFS "/proc") != device(ROOTFS), "/proc is a mount below it");
     TEST_ASSERT(device(ROOTFS "/dev") != device(ROOTFS), "/dev is a mount below it");

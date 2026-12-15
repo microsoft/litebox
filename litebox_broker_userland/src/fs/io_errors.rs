@@ -9,6 +9,8 @@
 use litebox_broker_core::fs::errors::ChownError;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use litebox_broker_core::fs::errors::SetTimesError;
+#[cfg(target_os = "linux")]
+use litebox_broker_core::fs::errors::SymlinkError;
 use litebox_broker_core::fs::errors::{
     ChmodError, MkdirError, OpenError, PathError, RenameError, RmdirError, SyncError, UnlinkError,
     WalkError,
@@ -90,6 +92,24 @@ pub(super) fn mkdir_error(error: std::io::Error) -> MkdirError {
         | std::io::ErrorKind::NotADirectory
         | std::io::ErrorKind::InvalidInput => path_error(&error).into(),
         _ => unmapped(&error, MkdirError::Io),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn symlink_error(error: std::io::Error) -> SymlinkError {
+    // The file system cannot make symlinks; `PermissionDenied` would also be `EACCES`'s.
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return SymlinkError::NotSupported;
+    }
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => SymlinkError::AlreadyExists,
+        std::io::ErrorKind::PermissionDenied => SymlinkError::NoWritePerms,
+        std::io::ErrorKind::ReadOnlyFilesystem => SymlinkError::ReadOnlyFileSystem,
+        std::io::ErrorKind::Unsupported => SymlinkError::NotSupported,
+        std::io::ErrorKind::NotFound
+        | std::io::ErrorKind::NotADirectory
+        | std::io::ErrorKind::InvalidInput => path_error(&error).into(),
+        _ => unmapped(&error, SymlinkError::Io),
     }
 }
 

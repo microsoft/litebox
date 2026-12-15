@@ -115,7 +115,7 @@ fn test_utimensat_through_broker_mount() {
 
     let target = common::compile("./tests/utimensat.c", "utimensat_broker_mount", true, false);
     let host = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    // LocalFs does not support guest-created symlinks.
+    // LocalFs makes guest symlinks only with verbatim links, which only a pod's mounts use.
     std::os::unix::fs::symlink("file", host.path().join("link")).unwrap();
     let output = Runner::new(&target, "utimensat_broker_mount")
         .mount(host.path(), "/timestamps")
@@ -174,7 +174,7 @@ fn run_test_through_broker_mount(
 #[test]
 #[cfg(target_os = "linux")]
 fn test_dirfd_rename_through_broker_mount() {
-    // LocalFs does not support guest-created symlinks.
+    // LocalFs makes guest symlinks only with verbatim links, which only a pod's mounts use.
     run_test_through_broker_mount(
         "./tests/dirfd_rename.c",
         "dirfd_rename_broker_mount",
@@ -188,7 +188,7 @@ fn test_dirfd_rename_through_broker_mount() {
 #[test]
 #[cfg(target_os = "linux")]
 fn test_cwd_rename_through_broker_mount() {
-    // LocalFs does not support guest-created symlinks.
+    // LocalFs makes guest symlinks only with verbatim links, which only a pod's mounts use.
     run_test_through_broker_mount(
         "./tests/cwd_rename.c",
         "cwd_rename_broker_mount",
@@ -242,7 +242,8 @@ fn test_fchown_through_broker_mount() {
         "fchown_broker_mount",
         "fchown: OK",
         |runner| {
-            // LocalFs does not support guest-created symlinks.
+            // LocalFs makes guest symlinks only with verbatim links, which only a pod's mounts
+            // use.
             runner.arg("no-symlinks").env(NONOWNER_DIR);
         },
     );
@@ -421,8 +422,15 @@ fn setns_joins_a_process_s_mount_namespace() {
 #[test]
 fn a_pod_s_container_root_file_system_is_a_mount_of_its_own() {
     let target = common::compile("./tests/pod_rootfs.c", "pod_rootfs", true, false);
+    // A volume's host link, whose target names it by its host path.
+    let volume = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let volume_path = std::fs::canonicalize(volume.path()).unwrap();
+    let link = volume_path.join("file");
+    std::os::unix::fs::symlink(&link, volume_path.join("self")).unwrap();
     let output = Runner::new(&target, "pod_rootfs")
         .use_userland_broker()
+        .mount(&volume_path, "/vol")
+        .arg(link.to_str().unwrap())
         // With `--unstable`, which this passes.
         .allow_process_duplication()
         .broker_arg("--pod-archive")
