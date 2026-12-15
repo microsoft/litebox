@@ -4,7 +4,8 @@
 //! Positional, little-endian broker control-channel codec, without padding.
 //!
 //! Family DTO modules declare types and their wire layouts together. This module
-//! keeps framing and the per-family codecs for special values and bitflags.
+//! keeps framing, the per-family codecs for special values and bitflags, and the
+//! codecs for variable-size values carried in shared buffers.
 //! Enum tags are zero-based declaration ordinals; options use a strict boolean
 //! followed by the value only when present. Handshake and active frames start
 //! with distinct phase bytes. Notifications have their own channel and no phase.
@@ -12,10 +13,12 @@
 use alloc::vec::Vec;
 use thiserror::Error;
 
+use crate::authority::{AuthorityTerm, MAX_AUTHORITY_TERMS, Subject};
 use crate::message::{
     BrokerHandshakeRequest, BrokerHandshakeResponse, BrokerNotification, BrokerRequest,
     BrokerResponse,
 };
+use crate::shared_buffer::{MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE};
 
 pub(crate) use primitive::{Decoder, Encoder};
 
@@ -54,6 +57,10 @@ pub enum WireError {
     WrongMessagePhase,
     #[error("broker wire offset overflow")]
     OffsetOverflow,
+    #[error("broker wire value exceeds the protocol size limits")]
+    TooLarge,
+    #[error("broker wire value allocation failed")]
+    OutOfMemory,
 }
 
 pub(crate) trait Wire: Sized {
@@ -171,6 +178,82 @@ pub fn decode_notification(frame: &[u8]) -> Result<BrokerNotification, WireError
     let notification = BrokerNotification::decode(&mut decoder)?;
     decoder.finish()?;
     Ok(notification)
+}
+
+/// Maximum byte length of authority terms as [`encode_terms`] encodes them,
+/// which fits one shared-buffer sequence.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion below bounds the size"
+)]
+pub const MAX_ENCODED_TERMS_SIZE: u32 =
+    authority::list_size(MAX_AUTHORITY_TERMS, AuthorityTerm::MAX_SIZE) as u32;
+const _: () = assert!(
+    MAX_ENCODED_TERMS_SIZE as usize
+        <= MAX_SHARED_BUFFER_SEQUENCE_SLOTS * SHARED_BUFFER_SLOT_SIZE as usize
+);
+
+/// Maximum byte length of a subject as [`encode_subject`] encodes it, which
+/// fits one shared-buffer slot.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion below bounds the size"
+)]
+pub const MAX_ENCODED_SUBJECT_SIZE: u32 = Subject::MAX_SIZE as u32;
+const _: () = assert!(MAX_ENCODED_SUBJECT_SIZE <= SHARED_BUFFER_SLOT_SIZE);
+
+/// An encoder with room for exactly `size` bytes.
+fn reserved_encoder(size: usize) -> Result<Encoder, WireError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| WireError::OutOfMemory)?;
+    Ok(Encoder { bytes })
+}
+
+/// Encodes `terms` for a shared buffer, as given: the broker validates and
+/// canonicalizes the terms it decodes.
+///
+/// Fails with [`WireError::TooLarge`] if there are more than
+/// [`MAX_AUTHORITY_TERMS`] terms, even repeated ones, or one is not
+/// [`AuthorityTerm::within_size_limits`].
+pub fn encode_terms(terms: &[AuthorityTerm]) -> Result<Vec<u8>, WireError> {
+    if terms.len() > MAX_AUTHORITY_TERMS || !terms.iter().all(AuthorityTerm::within_size_limits) {
+        return Err(WireError::TooLarge);
+    }
+    let mut encoder = reserved_encoder(authority::terms_size(terms))?;
+    authority::encode_list(terms, &mut encoder);
+    Ok(encoder.finish())
+}
+
+/// Decodes terms that [`encode_terms`] encoded, in their encoded order.
+pub fn decode_terms(bytes: &[u8]) -> Result<Vec<AuthorityTerm>, WireError> {
+    let mut decoder = Decoder::new(bytes);
+    let terms = authority::decode_list(&mut decoder, MAX_AUTHORITY_TERMS)?;
+    decoder.finish()?;
+    Ok(terms)
+}
+
+/// Encodes `subject` for a shared buffer, as given: the broker canonicalizes
+/// the subject it decodes.
+///
+/// Fails with [`WireError::TooLarge`] if the subject is not
+/// [`Subject::within_size_limits`].
+pub fn encode_subject(subject: &Subject) -> Result<Vec<u8>, WireError> {
+    if !subject.within_size_limits() {
+        return Err(WireError::TooLarge);
+    }
+    let mut encoder = reserved_encoder(authority::subject_size(subject))?;
+    subject.encode(&mut encoder);
+    Ok(encoder.finish())
+}
+
+/// Decodes a subject that [`encode_subject`] encoded.
+pub fn decode_subject(bytes: &[u8]) -> Result<Subject, WireError> {
+    let mut decoder = Decoder::new(bytes);
+    let subject = Subject::decode(&mut decoder)?;
+    decoder.finish()?;
+    Ok(subject)
 }
 
 #[cfg(test)]

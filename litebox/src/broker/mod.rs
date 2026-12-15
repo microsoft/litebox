@@ -9,10 +9,7 @@ use alloc::{
 
 use hashbrown::HashMap;
 use litebox_broker_local::BrokerLocal;
-use litebox_broker_protocol::authority::{
-    AuthorityTerm, CredentialCodecError, MAX_ENCODED_TERMS_SIZE, Subject, encode_subject,
-    encode_terms,
-};
+use litebox_broker_protocol::authority::{AuthorityTerm, Subject};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest,
@@ -41,6 +38,9 @@ use litebox_broker_protocol::segment::{
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence};
 use litebox_broker_protocol::shared_futex::{SharedFutexKey, SharedMemoryId};
 use litebox_broker_protocol::signal::{SignalEvent, SignalTarget};
+use litebox_broker_protocol::wire::{
+    MAX_ENCODED_TERMS_SIZE, WireError, encode_subject, encode_terms,
+};
 use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
 use litebox_platform::time::TimeProvider;
@@ -811,11 +811,11 @@ where
 }
 
 /// Credentials beyond the protocol's size limits exhaust its resources.
-fn credential_encoding_failure(error: CredentialCodecError) -> BrokerControlError {
+fn credential_encoding_failure(error: WireError) -> BrokerControlError {
     BrokerControlError::Broker(match error {
-        CredentialCodecError::TooLarge => ErrorCode::ResourceExhausted,
-        CredentialCodecError::OutOfMemory => ErrorCode::OutOfMemory,
-        CredentialCodecError::Malformed => unreachable!("encoding never finds malformed input"),
+        WireError::TooLarge => ErrorCode::ResourceExhausted,
+        WireError::OutOfMemory => ErrorCode::OutOfMemory,
+        error => unreachable!("encoding fails only for size or memory: {error}"),
     })
 }
 

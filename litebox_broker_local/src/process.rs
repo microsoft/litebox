@@ -3,9 +3,7 @@
 
 use alloc::vec::Vec;
 
-use litebox_broker_protocol::authority::{
-    AuthorityTerm, CredentialCodecError, RestrictAuthorityRequest, decode_terms,
-};
+use litebox_broker_protocol::authority::{AuthorityTerm, RestrictAuthorityRequest};
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::message::{
     BrokerOperation, BrokerResult, ProcessRequest, ProcessResponse,
@@ -21,6 +19,7 @@ use litebox_broker_protocol::process::{
     StartChildWithExistingRunnerRequest, ThreadInfo, WriteChildMemoryRequest,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSequence;
+use litebox_broker_protocol::wire::{WireError, decode_terms};
 use litebox_broker_protocol::{ObjectHandle, ProcessId, SharedObjectToken, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
 
@@ -515,7 +514,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
 
     /// Returns this process's authority, read through `buffer`, or `None` if
     /// its encoding is longer than `buffer`. A buffer of
-    /// [`MAX_ENCODED_TERMS_SIZE`](litebox_broker_protocol::authority::MAX_ENCODED_TERMS_SIZE)
+    /// [`MAX_ENCODED_TERMS_SIZE`](litebox_broker_protocol::wire::MAX_ENCODED_TERMS_SIZE)
     /// bytes always suffices.
     ///
     /// # Panics
@@ -541,14 +540,14 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         self.read_shared_buffer(buffer, &mut data);
         match decode_terms(&data) {
             Ok(terms) => Ok(Some(terms)),
-            Err(CredentialCodecError::OutOfMemory) => Err(out_of_memory()),
+            Err(WireError::OutOfMemory) => Err(out_of_memory()),
             Err(error) => panic!("broker returned a malformed authority: {error}"),
         }
     }
 
     /// Replaces the authority of this process or of its pending child
     /// `process_id` with `terms`, encoded as by
-    /// [`encode_terms`](litebox_broker_protocol::authority::encode_terms), if
+    /// [`encode_terms`](litebox_broker_protocol::wire::encode_terms), if
     /// they restrict it.
     ///
     /// `buffer` carries the terms, so its length must be theirs. Returns
@@ -579,7 +578,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     }
 
     /// Registers `subject`, encoded as by
-    /// [`encode_subject`](litebox_broker_protocol::authority::encode_subject),
+    /// [`encode_subject`](litebox_broker_protocol::wire::encode_subject),
     /// for this process's later requests, returning its handle.
     ///
     /// `buffer` carries the subject, so its length must be its. Returns

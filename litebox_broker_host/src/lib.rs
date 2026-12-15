@@ -29,10 +29,7 @@ use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
     BrokerError, BrokerProcess, CallerCredential, ChildImage, ProcessImage, ProcessKey,
 };
-use litebox_broker_protocol::authority::{
-    CredentialCodecError, MAX_ENCODED_SUBJECT_SIZE, MAX_ENCODED_TERMS_SIZE,
-    RestrictAuthorityRequest, decode_subject, decode_terms, encode_terms,
-};
+use litebox_broker_protocol::authority::RestrictAuthorityRequest;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{
     CheckAccessFileRequest, FileError, FilePathResponse, HandleFilePathRequest,
@@ -63,6 +60,10 @@ use litebox_broker_protocol::shared_buffer::{
 };
 use litebox_broker_protocol::signal::OpenSignalsResponse;
 use litebox_broker_protocol::timer::ReadClocksResponse;
+use litebox_broker_protocol::wire::{
+    MAX_ENCODED_SUBJECT_SIZE, MAX_ENCODED_TERMS_SIZE, WireError, decode_subject, decode_terms,
+    encode_terms,
+};
 use litebox_broker_protocol::{
     BROKER_PROTOCOL_VERSION, ObjectHandle, ProcessId, RequestId, SharedObjectToken,
 };
@@ -667,12 +668,10 @@ fn get_authority<Memory: SharedMemory>(
 /// Encoded credentials a caller sent that do not decode are malformed, while
 /// lack of memory fails only the request. The broker's own authority always
 /// encodes but for lack of memory.
-fn credential_codec_failure(error: CredentialCodecError) -> RequestFailure {
+fn credential_codec_failure(error: WireError) -> RequestFailure {
     match error {
-        CredentialCodecError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
-        CredentialCodecError::TooLarge | CredentialCodecError::Malformed => {
-            RequestFailure::Abort(ErrorCode::MalformedRequest)
-        }
+        WireError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
+        _ => RequestFailure::Abort(ErrorCode::MalformedRequest),
     }
 }
 

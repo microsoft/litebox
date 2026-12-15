@@ -225,8 +225,7 @@ mod tests {
 
     use litebox_broker_local::test_support::test_broker_local;
     use litebox_broker_protocol::authority::{
-        DomainId, MAX_ENCODED_TERMS_SIZE, MAX_SET_PRINCIPALS, Principal, PrincipalId, Privileges,
-        decode_subject, encode_terms,
+        DomainId, MAX_SET_PRINCIPALS, Principal, PrincipalId, Privileges,
     };
     use litebox_broker_protocol::error::ErrorCode;
     use litebox_broker_protocol::message::{
@@ -236,6 +235,7 @@ mod tests {
     use litebox_broker_protocol::shared_buffer::{
         SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SHARED_BUFFER_SLOT_SIZE,
     };
+    use litebox_broker_protocol::wire::{MAX_ENCODED_TERMS_SIZE, decode_subject, encode_terms};
     use litebox_broker_transport::channel::LocalCallChannel;
     use litebox_broker_transport::shared_memory::{HeapSharedMemory, SharedBufferPool};
 

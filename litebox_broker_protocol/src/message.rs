@@ -394,22 +394,22 @@ wire_enum! {
         /// child together, or leave all its namespaces unchanged.
         CreateNamespaces(CreateNamespacesRequest),
         /// Read the caller's authority, encoded as by
-        /// [`crate::authority::encode_terms`], into the buffer if it fits.
+        /// [`crate::wire::encode_terms`], into the buffer if it fits.
         ///
         /// A buffer longer than
-        /// [`MAX_ENCODED_TERMS_SIZE`](crate::authority::MAX_ENCODED_TERMS_SIZE),
+        /// [`MAX_ENCODED_TERMS_SIZE`](crate::wire::MAX_ENCODED_TERMS_SIZE),
         /// which always fits the authority, makes the request malformed.
         GetAuthority(SharedBufferSequence),
         /// Replace the authority of the caller or of its pending child with the
         /// proposed terms if they restrict it, or else leave it unchanged.
         ///
         /// The terms are encoded in the buffer as by
-        /// [`crate::authority::encode_terms`]. The broker returns
+        /// [`crate::wire::encode_terms`]. The broker returns
         /// `UnknownObject` if the process is neither, and `PolicyDenied` if the
         /// terms are invalid or do not restrict the authority.
         RestrictAuthority(RestrictAuthorityRequest),
         /// Register the subject encoded in the buffer, as by
-        /// [`crate::authority::encode_subject`], for the caller's later
+        /// [`crate::wire::encode_subject`], for the caller's later
         /// requests.
         ///
         /// The subject's handle has no rights, cannot be duplicated, and is

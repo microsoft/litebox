@@ -6,10 +6,8 @@ use alloc::vec;
 use core::time::Duration;
 
 use crate::authority::{
-    AuthorityTerm, CredentialCodecError, DomainId, MAX_AUTHORITY_TERMS, MAX_ENCODED_SUBJECT_SIZE,
-    MAX_ENCODED_TERMS_SIZE, MAX_SET_DOMAINS, MAX_SET_PRINCIPALS, Principal, PrincipalId,
-    PrincipalPattern, Privileges, RestrictAuthorityRequest, Subject, decode_subject, decode_terms,
-    encode_subject, encode_terms,
+    AuthorityTerm, DomainId, MAX_AUTHORITY_TERMS, MAX_SET_DOMAINS, MAX_SET_PRINCIPALS, Principal,
+    PrincipalId, PrincipalPattern, Privileges, RestrictAuthorityRequest, Subject,
 };
 use crate::error::ErrorCode;
 use crate::fd::{
@@ -1003,16 +1001,13 @@ fn credential_codec_round_trips_values_as_given() {
 #[test]
 fn credential_codec_rejects_values_beyond_protocol_limits() {
     let terms = vec![AuthorityTerm::default(); MAX_AUTHORITY_TERMS + 1];
-    assert_eq!(encode_terms(&terms), Err(CredentialCodecError::TooLarge));
+    assert_eq!(encode_terms(&terms), Err(WireError::TooLarge));
     let mut term = largest_term();
     term.optional.domains.push(DomainId(1));
-    assert_eq!(encode_terms(&[term]), Err(CredentialCodecError::TooLarge));
+    assert_eq!(encode_terms(&[term]), Err(WireError::TooLarge));
     let mut subject = largest_subject();
     subject.identities.push(Principal::UNMAPPED);
-    assert_eq!(
-        encode_subject(&subject),
-        Err(CredentialCodecError::TooLarge)
-    );
+    assert_eq!(encode_subject(&subject), Err(WireError::TooLarge));
 
     // A count above its limit is rejected even if its elements follow.
     let default_term = encode_terms(&[AuthorityTerm::default()]).unwrap();
@@ -1023,15 +1018,12 @@ fn credential_codec_rejects_values_beyond_protocol_limits() {
             .unwrap()
             .to_le_bytes(),
     );
-    assert_eq!(decode_terms(&encoded), Err(CredentialCodecError::Malformed));
+    assert_eq!(decode_terms(&encoded), Err(WireError::TooLarge));
     let mut encoded = encode_subject(&largest_subject()).unwrap();
     let identities_end = encoded.len() - 4;
     encoded.splice(identities_end..identities_end, [0; 8]);
     encoded[16..18].copy_from_slice(&u16::try_from(MAX_SET_PRINCIPALS + 1).unwrap().to_le_bytes());
-    assert_eq!(
-        decode_subject(&encoded),
-        Err(CredentialCodecError::Malformed)
-    );
+    assert_eq!(decode_subject(&encoded), Err(WireError::TooLarge));
 }
 
 #[test]
@@ -1040,17 +1032,18 @@ fn credential_codec_rejects_malformed_encodings() {
     let subject = encode_subject(&largest_subject()).unwrap();
     let mut trailing = terms.clone();
     trailing.push(0);
-    for encoded in [&terms[..terms.len() - 1], &trailing] {
-        assert_eq!(decode_terms(encoded), Err(CredentialCodecError::Malformed));
-    }
+    assert_eq!(
+        decode_terms(&terms[..terms.len() - 1]),
+        Err(WireError::TruncatedFrame)
+    );
+    assert_eq!(decode_terms(&trailing), Err(WireError::TrailingBytes));
     let mut trailing = subject.clone();
     trailing.push(0);
-    for encoded in [&subject[..subject.len() - 1], &trailing] {
-        assert_eq!(
-            decode_subject(encoded),
-            Err(CredentialCodecError::Malformed)
-        );
-    }
+    assert_eq!(
+        decode_subject(&subject[..subject.len() - 1]),
+        Err(WireError::TruncatedFrame)
+    );
+    assert_eq!(decode_subject(&trailing), Err(WireError::TrailingBytes));
 }
 
 #[test]

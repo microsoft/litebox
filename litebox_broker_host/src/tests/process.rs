@@ -9,8 +9,7 @@ use litebox_broker_core::{
     ProcessImage, ProcessKey,
 };
 use litebox_broker_protocol::authority::{
-    Principal, PrincipalId, Privileges, RestrictAuthorityRequest, Subject, encode_subject,
-    encode_terms,
+    Principal, PrincipalId, Privileges, RestrictAuthorityRequest, Subject,
 };
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::message::{
@@ -21,6 +20,7 @@ use litebox_broker_protocol::process::{
     ProcessStartupData, SetHostNameRequest, StartChildWithExistingRunnerRequest,
 };
 use litebox_broker_protocol::shared_buffer::SharedBufferSlotIndex;
+use litebox_broker_protocol::wire::{encode_subject, encode_terms};
 use litebox_broker_protocol::{ProcessId, SharedObjectToken};
 use std::sync::{Arc, Mutex};
 
