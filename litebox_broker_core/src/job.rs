@@ -49,6 +49,11 @@ struct JobState {
 }
 
 impl Job {
+    /// Returns this job's thread counter.
+    pub(crate) fn threads(&self) -> &AtomicUsize {
+        &self.threads
+    }
+
     /// Creates an empty job. If `lifecycle_sink` is given, the job publishes
     /// its processes' lifecycle changes to it.
     #[must_use]

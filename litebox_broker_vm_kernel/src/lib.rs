@@ -120,7 +120,7 @@ use litebox_broker_protocol::message::{
 };
 use litebox_broker_protocol::process::ProcessStartupData;
 use litebox_broker_protocol::process::{
-    CpuTime, PidNamespaceOptions, ProcessExitStatus, ResourceKind,
+    CpuTime, PidNamespaceOptions, ProcessExitStatus, ResourceKind, ResourceLimit,
 };
 use litebox_broker_protocol::shared_buffer::{SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE};
 use litebox_broker_protocol::wire::{self, WireError};
@@ -1454,7 +1454,7 @@ fn install_enforcement(process: &BrokerProcess, enforcement: &Arc<Enforcement>) 
         cpu::notify_all();
     }));
     let limits = enforcement.clone();
-    process.enforce_resource_limits(Arc::new(move |resource, limit| {
+    process.enforce_resource_limits(Arc::new(move |resource, limit: ResourceLimit| {
         // A lower limit may come first, from a call that raced this one.
         if resource == ResourceKind::CpuTime {
             limits
