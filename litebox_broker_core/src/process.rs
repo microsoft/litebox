@@ -605,7 +605,7 @@ struct BrokerProcessState {
     /// Final termination status reported by the running process.
     reported_exit_status: Option<ProcessExitStatus>,
     /// Children retained until this process requests their startup, as many as
-    /// [`BrokerCoreLimits::max_pending_children_per_process`] allows.
+    /// [`crate::BrokerCoreLimits::max_pending_children_per_process`] allows.
     pending_children: Vec<PendingChild>,
     retirement: ProcessRetirement,
     shutdown_request: ProcessShutdownRequest,
@@ -1205,7 +1205,7 @@ impl BrokerProcess {
     /// even if it exits before starting its own runner.
     ///
     /// A process may hold several pending children at once, up to
-    /// [`BrokerCoreLimits::max_pending_children_per_process`]; past that, this returns
+    /// [`crate::BrokerCoreLimits::max_pending_children_per_process`]; past that, this returns
     /// `WouldBlock`.
     ///
     /// The child gets its IDs in this process's namespace for its children
