@@ -4,6 +4,7 @@
 //! Shared broker ID allocation for processes, threads and shared segments.
 
 use hashbrown::HashMap;
+use vstd::prelude::*;
 
 use crate::{BrokerError, Result};
 
@@ -14,6 +15,7 @@ use crate::{BrokerError, Result};
 /// identity and never allocates it to a guest process or thread.
 pub(crate) const MAX_ALLOCATED_ID: u32 = 0x3fff_fffe;
 
+#[verus_verify]
 pub(crate) struct IdAllocator {
     next: u32,
     max_id: u32,

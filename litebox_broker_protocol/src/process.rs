@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 use core::time::Duration;
+use vstd::prelude::*;
 
 use crate::fs::FileOpenFlags;
 use crate::process_group::ProcessGroupMembership;
@@ -214,6 +215,7 @@ impl CpuTime {
 wire_enum! {
     /// A kind of resource the broker keeps limits on for each process.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[verus_verify]
     pub enum ResourceKind {
         /// CPU time the process uses, in seconds.
         ///
@@ -261,6 +263,7 @@ impl ResourceKind {
 /// limits of the process that created it, or the resource's default, and can
 /// lower its hard limit but never raise it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[verus_verify]
 pub struct ResourceLimit {
     soft: u64,
     hard: u64,

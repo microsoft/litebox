@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use thiserror::Error;
+use vstd::prelude::*;
 
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_platform::buffer::Fault;
@@ -9,6 +10,7 @@ use litebox_platform::buffer::Fault;
 /// Broker authority error category.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+#[verus_verify]
 pub enum BrokerError {
     #[error("broker policy denied the operation")]
     PolicyDenied,
