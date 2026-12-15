@@ -429,12 +429,12 @@ impl<Platform: ShimPlatform> ThreadState<Platform> {
         self.restart_block.set(None);
     }
 
-    /// Removes this thread's ID from its process; the process keeps counting the thread until
-    /// this state is dropped.
-    pub(crate) fn remove_thread_id(&self) {
-        if let Some(tid) = self.tid.take() {
-            self.process.remove_thread(tid);
-        }
+    /// Removes this thread's ID and returns whether it was the last attached thread.
+    /// The process keeps counting the thread until this state is dropped.
+    pub(crate) fn remove_thread_id(&self) -> bool {
+        self.tid
+            .take()
+            .is_some_and(|tid| self.process.remove_thread(tid))
     }
 
     fn tid(&self) -> i32 {
@@ -804,9 +804,13 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
     ///
     /// # Panics
     /// Panics if the thread ID does not exist in this process.
-    fn remove_thread(&self, tid: i32) {
-        let data = self.inner.lock().threads.remove(&tid);
+    fn remove_thread(&self, tid: i32) -> bool {
+        let mut inner = self.inner.lock();
+        let data = inner.threads.remove(&tid);
+        let last = inner.threads.is_empty();
+        drop(inner);
         assert!(data.is_some());
+        last
     }
 
     /// Stops counting a thread whose `ThreadState` is being dropped, after the rest of its task.
@@ -1943,7 +1947,8 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// has a single thread, a copy of the calling one; the parent's other threads pause while the
     /// parent is copied.
     ///
-    /// A process in a `vfork` window or with an ELF file mid-load cannot fork (`EAGAIN`).
+    /// A process in a `vfork` window cannot fork (`EAGAIN`), nor can one whose mapped code still
+    /// needs ELF patch state when it would fork by copy, which does not carry that state.
     /// Without [`COPY_BASED_FORK`], a process that cannot fork natively fails with `ENOSYS`.
     /// A process with shared mappings additionally needs a native launcher, through which the
     /// child shares them and keeps read-only copies of files read-only; otherwise this fails with
@@ -1968,9 +1973,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let has_shared_mappings = self.global.mm.has_shared_mappings();
         let inherit_segments = self.global.mm.has_sysv_attachments();
         let native_only = has_shared_mappings || inherit_segments;
-        if self.elf_patch_state_holds_off_fork()
-            || (native_only && self.global.fork_launcher.is_none())
-        {
+        if native_only && self.global.fork_launcher.is_none() {
             return Err(Errno::EAGAIN);
         }
         if has_shared_mappings {
@@ -2076,6 +2079,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 "fork without native fork; copy-based fork needs the aarch64_copy_based_fork feature"
             );
             return Err(Errno::ENOSYS);
+        }
+        if self.elf_patch_state_holds_off_fork() {
+            litebox_util_log::warn!(
+                "fork refused: runtime-patched ELF code is mapped; \
+                 copy-based fork does not inherit patch state"
+            );
+            return Err(Errno::EAGAIN);
         }
         (startup.initial_program_break, startup.program_break) = self.global.mm.program_break();
         startup.regions = self
@@ -4275,10 +4285,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
         unsafe { self.global.mm.release_memory() }.expect("failed to release memory mappings");
         self.release_ended_sysv(self.global.mm.take_sysv_attachments());
 
-        // AArch64 and RISC-V patch state contains addresses from the discarded image.
-        // TODO: clear x86-64 patch state here too; it also contains addresses
-        // from the discarded image.
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         self.global.elf_patch_cache.lock().clear();
 
         // TODO: on AArch64 and RISC-V, clear the platform's cached syscall

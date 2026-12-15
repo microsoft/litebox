@@ -58,7 +58,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             MmapPlacement::GUEST,
             |pointer| {
                 if let Some(start) = fixed_start {
-                    self.clear_file_mappings_for_range(start, len);
+                    self.clear_file_mappings_for_range(start, len, None);
                 }
                 op(pointer)
             },
@@ -183,14 +183,27 @@ impl<Platform: ShimPlatform> Task<Platform> {
             }
             Ok(copied)
         };
-        let ptr = self
-            .do_mmap(suggested_addr, len, ProtFlags::PROT_READ_WRITE, flags, op)
-            .map_err(|error| read_error.unwrap_or_else(|| error.into()))?;
+        let mapped = self.release_ended_sysv(self.global.mm.do_mmap(
+            suggested_addr,
+            len,
+            ProtFlags::PROT_READ_WRITE,
+            flags,
+            MmapPlacement::GUEST,
+            op,
+        ));
+        if let Some(start) = suggested_addr.filter(|_| flags.contains(MapFlags::MAP_FIXED)) {
+            if mapped.is_ok() {
+                self.clear_file_mappings_for_range(start, len, Some(file.identity()));
+            } else {
+                self.clear_replaced_file_mappings(start, len, false);
+            }
+        }
+        let ptr = mapped.map_err(|error| read_error.unwrap_or_else(|| error.into()))?;
         if prot != ProtFlags::PROT_READ_WRITE && self.sys_mprotect_raw(ptr, len, prot).is_err() {
             // TODO: Protection may be unsupported (e.g. write-only), or another thread may
             // have unmapped the range. Best-effort cleanup may unmap a replacement
             // mapping if another thread unmaps and remaps this range before cleanup.
-            let _ = self.sys_munmap_raw(ptr, len);
+            let _ = self.sys_munmap(ptr, len);
             return Err(MappingError::from(VmemProtectError::UnsupportedProtection).into());
         }
         Ok(ptr)
@@ -305,7 +318,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// `start` replaced, or, if it failed (`!replaced`), unmapped.
     pub(super) fn clear_replaced_file_mappings(&self, start: usize, len: usize, replaced: bool) {
         if replaced || self.global.mm.is_unmapped(start, len) {
-            self.clear_file_mappings_for_range(start, len);
+            self.clear_file_mappings_for_range(start, len, None);
         }
     }
 
@@ -314,7 +327,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_munmap(&self, addr: UserPtrMut<u8>, len: usize) -> Result<(), Errno> {
         let result = self.sys_munmap_raw(addr, len);
         if result.is_ok() {
-            self.clear_file_mappings_for_range(addr.as_usize(), len.next_multiple_of(PAGE_SIZE));
+            self.clear_file_mappings_for_range(
+                addr.as_usize(),
+                len.next_multiple_of(PAGE_SIZE),
+                None,
+            );
         }
         result
     }
@@ -381,10 +398,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let old_size = old_size.next_multiple_of(PAGE_SIZE);
         let new_size = new_size.next_multiple_of(PAGE_SIZE);
         if result.as_usize() != old_addr.as_usize() {
-            self.clear_file_mappings_for_range(old_addr.as_usize(), old_size);
-            self.clear_file_mappings_for_range(result.as_usize(), new_size);
+            self.clear_file_mappings_for_range(old_addr.as_usize(), old_size, None);
+            self.clear_file_mappings_for_range(result.as_usize(), new_size, None);
         } else if new_size < old_size {
-            self.clear_file_mappings_for_range(old_addr.as_usize() + new_size, old_size - new_size);
+            self.clear_file_mappings_for_range(
+                old_addr.as_usize() + new_size,
+                old_size - new_size,
+                None,
+            );
         }
         Ok(result)
     }

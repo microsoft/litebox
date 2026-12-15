@@ -131,18 +131,20 @@ impl ElfPatchMetadata {
     }
 }
 
-/// Per-descriptor state for the shim's runtime ELF syscall rewriter.
+/// Per-file mapping state for the shim's runtime ELF syscall rewriter.
 ///
 /// Tracks base address and trampoline write cursor for each ELF file that
 /// has executable segments mapped via `do_mmap_file()`.
 pub(crate) struct ElfPatchState {
-    /// Whether this file is already pre-patched (trampoline magic found at file tail).
+    /// Whether the file skips runtime rewriting. This includes unpatched files on platforms
+    /// that reflect their syscalls; those have a zero-sized trampoline in this state.
     pre_patched: bool,
     /// For pre-patched binaries: file offset and size of the trampoline data.
     trampoline_file_offset: u64,
     trampoline_file_size: usize,
-    /// Inaccessible pages owned until a pre-patched trampoline is populated.
-    pre_patched_trampoline_reservation: Option<Range<usize>>,
+    /// Descriptor captured at mmap time for a deferred trampoline read. The broker checks
+    /// its handle as part of the read, without an extra lookup or retained reference.
+    guest_fd: Option<FdInfo>,
     /// Actual trampoline address, or the required address for pre-patched code.
     trampoline_addr: usize,
     /// Page-aligned guest address span enclosing all PT_LOAD segments, including gaps.
@@ -161,10 +163,10 @@ pub(crate) struct ElfPatchState {
     arch: arch::ArchPatchState,
     /// Pre-scanned, page-aligned trampoline capacity.
     trampoline_capacity: usize,
-    /// Tracks the address coverage of file-backed mappings for this fd.
-    /// Used to find mappings that need patching when mprotect adds PROT_EXEC.
-    /// Cleared on munmap to allow re-patching.
+    /// Live file-backed mappings. Also used to find code when mprotect adds PROT_EXEC.
     file_mappings: RangeSet<usize>,
+    /// Mappings that have been executable, via mmap or mprotect.
+    executable_mappings: RangeSet<usize>,
     /// Ranges that have already been patched by the runtime rewriter.
     /// This is a performance guard only — re-running the rewriter on
     /// already-patched code is safe because the second run will not see
@@ -179,7 +181,7 @@ pub(crate) enum MappedFile<'a, Platform: ShimPlatform> {
 }
 
 impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
-    fn identity(&self) -> ObjectHandle {
+    pub(crate) fn identity(&self) -> ObjectHandle {
         match self {
             Self::Private(file) => file.handle(),
             Self::Guest(_, info) => info.handle,
@@ -207,13 +209,7 @@ impl<Platform: ShimPlatform> MappedFile<'_, Platform> {
     }
 }
 
-/// Per-process ELF patching state, keyed by retained descriptor identity.
-///
-/// TODO: Deferred patching currently assumes the descriptor remains open until its
-/// mappings gain `PROT_EXEC`. Closing the descriptor removes its entry even if
-/// mappings survive, so `mmap -> close -> mprotect(PROT_EXEC)` can skip patching.
-/// Supporting that sequence requires patch state to follow mapping lifetime,
-/// independently of descriptor lifetime.
+/// Per-process ELF patching state, keyed by the original open file's broker identity.
 pub(crate) type ElfPatchCache = BTreeMap<ObjectHandle, ElfPatchState>;
 
 /// Fills `data` from `file` at `offset`, failing with `EIO` at end of file.
@@ -350,28 +346,48 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .release_with(|segments| ended.extend(segments));
     }
 
-    /// Clear `file_mappings` entries for any segments that overlap the
-    /// unmapped range, so that re-mapping the same file region will be
-    /// re-patched instead of skipped.
-    pub(crate) fn clear_file_mappings_for_range(&self, unmap_start: usize, unmap_len: usize) {
+    /// Forget unmapped coverage and drop state when the last file mapping or the whole
+    /// trampoline is gone. A same-file MAP_FIXED keeps the load base for its replacement.
+    // XXX: A native fork child's descriptors have new broker handles, so its MAP_FIXED over
+    // inherited mappings of the same file counts as a different file and drops their state.
+    pub(crate) fn clear_file_mappings_for_range(
+        &self,
+        unmap_start: usize,
+        unmap_len: usize,
+        replacing: Option<ObjectHandle>,
+    ) {
         let unmap_end = unmap_start.saturating_add(unmap_len);
-        let mut cache = self.global.elf_patch_cache.lock();
-        for state in cache.values_mut() {
-            arch::forget_unmapped_trampoline(state, &(unmap_start..unmap_end));
-            state.file_mappings.remove(unmap_start..unmap_end);
-            if state
-                .pre_patched_trampoline_reservation
-                .as_ref()
-                .is_some_and(|reserved| reserved.start < unmap_end && unmap_start < reserved.end)
-            {
-                // The pages were released or replaced; never unmap them on close.
-                state.pre_patched_trampoline_reservation = None;
+        let unmapped = unmap_start..unmap_end;
+        self.global.elf_patch_cache.lock().retain(|&key, state| {
+            let removes_trampoline = state.trampoline_mapped
+                && unmap_start <= state.trampoline_addr
+                && unmap_end
+                    >= state
+                        .trampoline_addr
+                        .saturating_add(state.trampoline_mapped_len);
+            if removes_trampoline {
+                // The private x86 ELF loader maps the trampoline over its earlier copy.
+                if Some(key) != replacing || state.guest_fd.is_some() {
+                    return false;
+                }
+            } else {
+                arch::forget_unmapped_trampoline(state, &unmapped);
+            }
+            let removed_file_pages = state.file_mappings.overlaps(&unmapped);
+            state.file_mappings.remove(unmapped.clone());
+            state.executable_mappings.remove(unmapped.clone());
+            if Some(key) == replacing {
+                state.file_mappings.insert(unmapped.clone());
             }
             state.patched_ranges.retain(|&(vaddr, seg_len)| {
                 let seg_end = vaddr.saturating_add(seg_len);
                 seg_end <= unmap_start || vaddr >= unmap_end
             });
-        }
+            // XXX: Reclaim still-owned unused trampoline reservations when the last file
+            // mapping disappears. Until ownership can be checked atomically with unmap,
+            // these reservations can survive until exec or exit.
+            !removed_file_pages || !state.file_mappings.is_empty()
+        });
     }
 
     fn restore_page_permissions(&self, protections: &[ProtectionRange]) -> Result<(), Errno> {
@@ -507,9 +523,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let key = pending.key;
         let len = pending.len;
         let is_exec = pending.prot.contains(ProtFlags::PROT_EXEC);
+        let was_tracked = pending.metadata.is_none();
         if let Some(metadata) = pending.metadata.take() {
             let init = match metadata {
-                Ok(metadata) => self.init_elf_patch_state(key, mapped.as_usize(), metadata),
+                Ok(metadata) => self.init_elf_patch_state(file, mapped.as_usize(), metadata),
                 Err(init) => init,
             };
             pending.inserted = init == ElfPatchInit::Ready;
@@ -520,28 +537,34 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::ENOMEM);
             }
         }
-        if is_exec {
-            // Map a pre-patched file's trampoline, or patch the PROT_EXEC
-            // segment in place where the platform patches at load.
-            if pending.syscall_entry != 0 {
-                let restore_protections = [(mapped.as_usize(), len, pending.prot)];
-                self.maybe_patch_exec_segment(
-                    mapped,
-                    len,
-                    key,
-                    Some(file),
-                    pending.syscall_entry,
-                    Some(pending.offset),
-                    &restore_protections,
-                )
-                .map_err(|_| Errno::ENOMEM)?;
+        {
+            let mut cache = self.global.elf_patch_cache.lock();
+            if let Some(state) = cache.get_mut(&key) {
+                let start = mapped.as_usize();
+                state.file_mappings.insert(start..start + len);
+                if is_exec {
+                    state.executable_mappings.insert(start..start + len);
+                }
+            } else if pending.syscall_entry != 0 && was_tracked {
+                // The tracked entry disappeared while mapping (e.g. MAP_FIXED replaced its
+                // trampoline). Don't publish code that still needs that trampoline.
+                return Err(Errno::ENOMEM);
             }
-        } else if let Some(state) = self.global.elf_patch_cache.lock().get_mut(&key) {
-            // Track non-exec file mappings so we can patch them if they later
-            // gain PROT_EXEC via mprotect.
-            state
-                .file_mappings
-                .insert(mapped.as_usize()..mapped.as_usize() + len);
+        }
+        // Map a pre-patched file's trampoline, or patch the PROT_EXEC
+        // segment in place where the platform patches at load.
+        if is_exec && pending.syscall_entry != 0 {
+            let restore_protections = [(mapped.as_usize(), len, pending.prot)];
+            self.maybe_patch_exec_segment(
+                mapped,
+                len,
+                key,
+                Some(file),
+                pending.syscall_entry,
+                Some(pending.offset),
+                &restore_protections,
+            )
+            .map_err(|_| Errno::ENOMEM)?;
         }
         // | <------------- Reservation -----------------> |
         // | mapped file | unused reservation | trampoline |
@@ -554,33 +577,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     tail_start - len,
                 )?;
             }
-            let unused = mapped.as_usize() + tail_start..mapped.as_usize() + extent.end;
-            self.retain_pre_patched_reservation(key, unused, pending.inserted)?;
-        }
-        Ok(())
-    }
-
-    /// Keeps `unused`, the reserved pages of a not-yet-populated pre-patched
-    /// trampoline, until the trampoline is mapped or the file is closed.
-    ///
-    /// If a concurrent mapping cached the patch state (`inserted` is false),
-    /// its trampoline lies elsewhere and `unused` is released immediately.
-    fn retain_pre_patched_reservation(
-        &self,
-        fd: ObjectHandle,
-        unused: Range<usize>,
-        inserted: bool,
-    ) -> Result<(), Errno> {
-        let mut cache = self.global.elf_patch_cache.lock();
-        let Some(state) = cache.get_mut(&fd).filter(|state| state.pre_patched) else {
-            litebox_util_log::warn!("pre-patched ELF changed during mapping");
-            return Err(Errno::ENOMEM);
-        };
-        if !inserted {
-            drop(cache);
-            self.sys_munmap_raw(UserPtrMut::from_usize(unused.start), unused.len())?;
-        } else if !state.trampoline_mapped {
-            state.pre_patched_trampoline_reservation = Some(unused);
+            // If another mapping installed the state, its trampoline is elsewhere.
+            if !pending.inserted {
+                self.sys_munmap_raw(
+                    UserPtrMut::from_usize(mapped.as_usize() + tail_start),
+                    extent.end - tail_start,
+                )?;
+            }
         }
         Ok(())
     }
@@ -606,9 +609,17 @@ impl<Platform: ShimPlatform> Task<Platform> {
         // not split; if part of it is unmapped, making it writable fails and
         // the mprotect is rejected, as it would be anyway.
         let to_patch: alloc::vec::Vec<PatchRange> = {
-            let cache = self.global.elf_patch_cache.lock();
+            let mut cache = self.global.elf_patch_cache.lock();
             let mut result = alloc::vec::Vec::new();
-            for (fd, state) in cache.iter() {
+            for (fd, state) in cache.iter_mut() {
+                let gaining_exec: alloc::vec::Vec<_> = state
+                    .file_mappings
+                    .overlapping(mprotect_start..mprotect_end)
+                    .map(|r| r.start.max(mprotect_start)..r.end.min(mprotect_end))
+                    .collect();
+                for range in gaining_exec {
+                    state.executable_mappings.insert(range);
+                }
                 if state.pre_patched && !arch::PATCH_PRE_PATCHED_ON_MPROTECT_EXEC {
                     continue;
                 }
@@ -821,10 +832,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Relocate parsed ELF metadata and cache patch state after mapping succeeds.
     fn init_elf_patch_state(
         &self,
-        fd: ObjectHandle,
+        file: &MappedFile<'_, Platform>,
         mapped_addr: usize,
         metadata: ElfPatchMetadata,
     ) -> ElfPatchInit {
+        let fd = file.identity();
         let mut cache = self.global.elf_patch_cache.lock();
         if cache.contains_key(&fd) {
             return ElfPatchInit::AlreadyTracked;
@@ -848,7 +860,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             match trampoline_layout {
                 // Zero-sized trampoline
                 Some(layout) if layout.size == 0 => (true, layout.file_offset, 0, 0),
-                // Nor a file not rewritten, where the platform does not patch at load.
+                // The platform reflects unpatched syscalls, so no trampoline is needed.
                 None if !Platform::patches_syscalls_at_load() => (true, 0, 0, 0),
                 Some(layout) => {
                     let base = if e_type == ET_DYN {
@@ -900,7 +912,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 pre_patched,
                 trampoline_file_offset,
                 trampoline_file_size,
-                pre_patched_trampoline_reservation: None,
+                guest_fd: match file {
+                    MappedFile::Guest(_, info) => Some(*info),
+                    MappedFile::Private(_) => None,
+                },
                 trampoline_addr,
                 load_span,
                 trampoline_cursor: 0,
@@ -910,6 +925,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 arch,
                 trampoline_capacity,
                 file_mappings: RangeSet::new(),
+                executable_mappings: RangeSet::new(),
                 patched_ranges: BTreeSet::new(),
             },
         );
@@ -1040,9 +1056,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             self.unmap_trampoline(UserPtrMut::from_usize(actual_addr), tramp_len, ended);
             return Err(Errno::ENOMEM);
         }
-        // The trampoline replaced any reservation, and failures below unmap it.
-        state.pre_patched_trampoline_reservation = None;
-
         let tramp_ptr = UserPtrMut::<u8>::from_usize(tramp_addr);
 
         // Write syscall entry point to the callback slot in the first 8 bytes.
@@ -1107,22 +1120,25 @@ impl<Platform: ShimPlatform> Task<Platform> {
         file_offset: Option<usize>,
         restore_protections: &[ProtectionRange],
     ) -> Result<(), Errno> {
-        let trampoline = self
-            .global
-            .elf_patch_cache
-            .lock()
-            .get(&fd)
-            .and_then(|state| {
+        let (trampoline, guest_fd) = {
+            let cache = self.global.elf_patch_cache.lock();
+            let Some(state) = cache.get(&fd) else {
+                return Ok(());
+            };
+            let trampoline =
                 (state.pre_patched && !state.trampoline_mapped && state.trampoline_file_size != 0)
-                    .then_some((state.trampoline_file_offset, state.trampoline_file_size))
-            });
+                    .then_some((state.trampoline_file_offset, state.trampoline_file_size));
+            (trampoline, state.guest_fd)
+        };
         let staged = if let Some((offset, size)) = trampoline {
             let guest;
             let file = if let Some(file) = file {
                 file
             } else {
-                let info = self.files.borrow().file_info(fd).ok_or(Errno::ENOMEM)?;
-                guest = MappedFile::Guest(self, info);
+                // XXX: This read resolves the descriptor number, so it fails once the fd is
+                // closed (or from a fork child's table). Read the trampoline by broker handle
+                // so that `mmap -> close -> mprotect(PROT_EXEC)` works for pre-patched files.
+                guest = MappedFile::Guest(self, guest_fd.ok_or(Errno::ENOMEM)?);
                 &guest
             };
             let mut data = alloc::vec![0; size];
@@ -1456,30 +1472,28 @@ impl<Platform: ShimPlatform> Task<Platform> {
         panic!("fatal: {reason}");
     }
 
-    /// Whether patch state keeps `fork` from copying the process: any does
-    /// where the platform patches at load, else only a file's with a trampoline.
+    /// Whether the process still needs patch state that a copy-based fork child would not
+    /// inherit.
     pub(crate) fn elf_patch_state_holds_off_fork(&self) -> bool {
-        let patches = Platform::patches_syscalls_at_load();
-        let holds = |state: &ElfPatchState| patches || state.trampoline_file_size != 0;
+        let holds = |state: &ElfPatchState| {
+            // Only code mappings can need patch state in the child. Code that skips
+            // runtime rewriting needs it only if its embedded trampoline is not usable.
+            // XXX: Send patch state with a copy-based fork's startup so that runtime code
+            // doesn't keep it blocked.
+            // XXX: A copy-based child that later makes an inherited non-executable mapping
+            // executable runs it unpatched; tracking such mappings here would refuse ordinary
+            // forks.
+            !state.executable_mappings.is_empty()
+                && (!state.pre_patched
+                    || (state.trampoline_file_size != 0
+                        && (!state.trampoline_mapped || state.arch.trampoline_invalidated())))
+        };
         self.global.elf_patch_cache.lock().values().any(holds)
     }
 
-    /// Finalize the ELF patching state for `fd`.
-    ///
-    /// Removes the cache entry and unmaps any trampoline that was allocated but never used.
-    pub(crate) fn finalize_elf_patch(&self, fd: ObjectHandle) {
+    /// Finishes a private loader open, whose mappings do not need deferred patching.
+    pub(crate) fn finish_loader_patch(&self, fd: ObjectHandle) {
         let state = self.global.elf_patch_cache.lock().remove(&fd);
-        if let Some(reservation) = state
-            .as_ref()
-            .and_then(|state| state.pre_patched_trampoline_reservation.clone())
-            && let Err(error) =
-                self.sys_munmap_raw(UserPtrMut::from_usize(reservation.start), reservation.len())
-        {
-            litebox_util_log::warn!(
-                error:? = error, range:? = reservation;
-                "failed to release unused pre-patched trampoline reservation"
-            );
-        }
         if let Some(state) = state
             && state.trampoline_mapped
             && !state.pre_patched
@@ -1525,7 +1539,7 @@ mod tests {
             pre_patched: false,
             trampoline_file_offset: 0,
             trampoline_file_size: 0,
-            pre_patched_trampoline_reservation: None,
+            guest_fd: None,
             trampoline_addr,
             load_span: None,
             trampoline_cursor: 0,
@@ -1535,6 +1549,7 @@ mod tests {
             arch: super::arch::ArchPatchState::default(),
             trampoline_capacity: 64 * PAGE_SIZE,
             file_mappings,
+            executable_mappings: RangeSet::new(),
             patched_ranges: BTreeSet::new(),
         }
     }
@@ -1788,12 +1803,10 @@ mod tests {
             {
                 let cache = task.global.elf_patch_cache.lock();
                 let state = &cache[&elf_patch_key(&task, fd)];
-                assert_eq!(
-                    state.pre_patched_trampoline_reservation,
-                    Some(trampoline.clone())
-                );
+                assert_eq!(state.trampoline_addr, trampoline.start);
                 assert!(!state.trampoline_mapped);
             }
+            assert!(!task.elf_patch_state_holds_off_fork());
             assert_eq!(
                 mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
                 MemoryRegionPermissions::empty(),
@@ -1819,11 +1832,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(trampoline_mapping(&task, fd), Some(trampoline.clone()));
-            assert!(
-                task.global.elf_patch_cache.lock()[&elf_patch_key(&task, fd)]
-                    .pre_patched_trampoline_reservation
-                    .is_none()
-            );
             assert_eq!(
                 neighbor
                     .to_owned_slice::<Platform>(contents.len())
@@ -1832,6 +1840,7 @@ mod tests {
                 contents.as_slice(),
             );
             task.sys_close(fd).unwrap();
+            assert!(!task.elf_patch_state_holds_off_fork());
             assert_eq!(
                 mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
                 MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
@@ -1845,7 +1854,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_or_failed_pre_patched_mapping_releases_trampoline_reservation() {
+    fn close_keeps_pre_patched_state_but_failed_mapping_releases_its_reservation() {
         for malformed in [false, true] {
             let task = init_platform();
             let before = task.global.mm.mappings();
@@ -1873,29 +1882,19 @@ mod tests {
                 assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
             } else {
                 let address = address.unwrap();
-                let trampoline = task.global.elf_patch_cache.lock()[&key]
-                    .pre_patched_trampoline_reservation
-                    .clone()
-                    .unwrap();
-                assert_eq!(
-                    trampoline,
-                    address.as_usize() + 3 * PAGE_SIZE..address.as_usize() + 5 * PAGE_SIZE
-                );
                 task.sys_close(fd).unwrap();
-                assert!(
-                    task.global
-                        .mm
-                        .get_memory_permissions(
-                            NonZeroAddress::new(trampoline.start).unwrap(),
-                            NonZeroPageSize::new(trampoline.len()).unwrap(),
-                        )
-                        .is_none()
-                );
+                assert!(task.global.elf_patch_cache.lock().contains_key(&key));
                 assert_eq!(
                     mapping_permissions(&task, address),
                     MemoryRegionPermissions::READ
                 );
                 task.sys_munmap(address, PAGE_SIZE).unwrap();
+                assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
+                // XXX: The unused trampoline reservation outlives the last mapping
+                // (see `clear_file_mappings_for_range`); nothing else may leak.
+                let reservation = address.as_usize() + 3 * PAGE_SIZE;
+                task.sys_munmap(UserPtrMut::from_usize(reservation), 2 * PAGE_SIZE)
+                    .unwrap();
             }
             if malformed {
                 task.sys_close(fd).unwrap();
@@ -2110,28 +2109,29 @@ mod tests {
             range
         };
         let first_cursor = task.global.elf_patch_cache.lock()[&key].trampoline_cursor;
+        task.sys_close(fd).unwrap();
         task.sys_mprotect(
             UserPtrMut::from_usize(address.as_usize() + PAGE_SIZE),
             PAGE_SIZE,
             ProtFlags::PROT_READ_EXEC,
         )
         .unwrap();
-        assert_eq!(trampoline_mapping(&task, fd), Some(trampoline.clone()));
         assert!(task.global.elf_patch_cache.lock()[&key].trampoline_cursor > first_cursor);
         let before = task.global.mm.mappings();
         task.sys_mprotect(address, PAGE_SIZE, ProtFlags::PROT_READ)
             .unwrap();
         task.sys_mprotect(address, PAGE_SIZE, ProtFlags::PROT_READ_EXEC)
             .unwrap();
-        assert_eq!(trampoline_mapping(&task, fd), Some(trampoline.clone()));
         assert_eq!(task.global.mm.mappings(), before);
-        task.sys_close(fd).unwrap();
         assert_eq!(
             mapping_permissions(&task, UserPtrMut::from_usize(trampoline.start)),
             MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
         );
-        assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
+        assert!(task.global.elf_patch_cache.lock().contains_key(&key));
         task.sys_munmap(address, 2 * PAGE_SIZE).unwrap();
+        assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
+        task.sys_munmap(UserPtrMut::from_usize(trampoline.start), trampoline.len())
+            .unwrap();
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -2186,10 +2186,14 @@ mod tests {
                     if case == 1 { PAGE_SIZE } else { 0 }
                 );
                 if state.trampoline_mapped {
+                    let ptr = UserPtrMut::from_usize(state.trampoline_addr);
                     assert_eq!(
-                        mapping_permissions(&task, UserPtrMut::from_usize(state.trampoline_addr)),
+                        mapping_permissions(&task, ptr),
                         MemoryRegionPermissions::READ | MemoryRegionPermissions::EXEC,
                     );
+                    drop(cache);
+                    task.sys_munmap(ptr, PAGE_SIZE).unwrap();
+                    assert!(!task.global.elf_patch_cache.lock().contains_key(&key));
                 }
             }
             let patched = address.to_owned_slice::<Platform>(PAGE_SIZE).unwrap();
@@ -2368,17 +2372,10 @@ mod tests {
                 PAGE_SIZE,
             )
             .unwrap();
-        let reservation = task.global.elf_patch_cache.lock()[&key]
-            .pre_patched_trampoline_reservation
-            .clone()
-            .unwrap();
+        let start = task.global.elf_patch_cache.lock()[&key].trampoline_addr;
+        let reservation = start..start + 2 * PAGE_SIZE;
         task.sys_munmap(UserPtrMut::from_usize(reservation.start), reservation.len())
             .unwrap();
-        assert!(
-            task.global.elf_patch_cache.lock()[&key]
-                .pre_patched_trampoline_reservation
-                .is_none()
-        );
         let neighbor = task
             .do_mmap(
                 Some(reservation.start),
@@ -2475,11 +2472,10 @@ mod tests {
                 );
                 state.trampoline_addr..state.trampoline_addr + state.trampoline_mapped_len
             };
-            let key = elf_patch_key(&task, fd);
-            task.global.elf_patch_cache.lock().remove(&key).unwrap();
+            task.sys_munmap(address, PAGE_SIZE).unwrap();
+            assert!(task.global.elf_patch_cache.lock().is_empty());
             task.sys_munmap(UserPtrMut::from_usize(trampoline.start), trampoline.len())
                 .unwrap();
-            task.sys_munmap(address, PAGE_SIZE).unwrap();
         }
         task.sys_close(fd).unwrap();
     }
@@ -2545,7 +2541,7 @@ mod tests {
         state.patched_ranges.insert((start, 4 * PAGE_SIZE));
         task.global.elf_patch_cache.lock().insert(key, state);
 
-        task.clear_file_mappings_for_range(start + PAGE_SIZE, PAGE_SIZE);
+        task.clear_file_mappings_for_range(start + PAGE_SIZE, PAGE_SIZE, None);
         {
             let cache = task.global.elf_patch_cache.lock();
             assert_eq!(
@@ -2558,8 +2554,8 @@ mod tests {
             );
             assert!(cache[&key].patched_ranges.is_empty());
         }
-        task.clear_file_mappings_for_range(start, PAGE_SIZE);
-        task.clear_file_mappings_for_range(end - PAGE_SIZE, PAGE_SIZE);
+        task.clear_file_mappings_for_range(start, PAGE_SIZE, None);
+        task.clear_file_mappings_for_range(end - PAGE_SIZE, PAGE_SIZE, None);
         {
             let cache = task.global.elf_patch_cache.lock();
             assert_eq!(
@@ -2592,15 +2588,18 @@ mod tests {
                 } else {
                     PAGE_SIZE
                 },
+                None,
             );
-            let state = task.global.elf_patch_cache.lock().remove(&key).unwrap();
-            assert!(!state.trampoline_is_populated());
-            assert_eq!(state.arch.trampoline_invalidated, !removes_all);
-            assert_eq!(state.trampoline_mapped, !removes_all);
-            assert_eq!(
-                state.trampoline_mapped_len,
-                if removes_all { 0 } else { 2 * PAGE_SIZE },
-            );
+            let state = task.global.elf_patch_cache.lock().remove(&key);
+            if removes_all {
+                assert!(state.is_none());
+            } else {
+                let state = state.unwrap();
+                assert!(!state.trampoline_is_populated());
+                assert!(state.arch.trampoline_invalidated);
+                assert!(state.trampoline_mapped);
+                assert_eq!(state.trampoline_mapped_len, 2 * PAGE_SIZE);
+            }
         }
         task.sys_close(fd).unwrap();
     }
