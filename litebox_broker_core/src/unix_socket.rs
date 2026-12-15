@@ -170,13 +170,13 @@ impl BrokerTask<'_> {
     /// Accepts on the retained listener and installs the connection in this table.
     pub(crate) fn accept_unix_fd(
         &self,
-        mut file: OpenFile,
+        file: OpenFile,
         flags: FileOpenFlags,
         peer: Option<&mut dyn ReadBuffer>,
         cloexec: bool,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let lease = Lease::new(&mut file, ObjectRights::WAIT)?;
+        let lease = Lease::new(&file, ObjectRights::WAIT)?;
         let pending = self.reserve_fds::<1>(cloexec)?;
         if peer
             .as_ref()
@@ -220,7 +220,7 @@ impl BrokerTask<'_> {
             Op::Name { .. } | Op::GetOption(_) => ObjectRights::WAIT | ObjectRights::WRITE,
             _ => ObjectRights::WRITE,
         };
-        let lease = Lease::new(&mut file, rights)?;
+        let lease = Lease::new(&file, rights)?;
         let socket = &lease.socket;
         let done = |result: UnixSocketResult<()>| {
             result.map_or_else(FdResponse::UnixFailed, |()| FdResponse::Done)
@@ -349,14 +349,14 @@ impl BrokerTask<'_> {
 
     pub(crate) fn receive_unix_fd(
         &self,
-        mut file: OpenFile,
+        file: OpenFile,
         buffer: &mut (impl ReadBuffer + WriteBuffer),
         capacity: u32,
         writable: u32,
         mut options: ReceiveOptions,
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
-        let lease = Lease::new(&mut file, ObjectRights::WAIT)?;
+        let lease = Lease::new(&file, ObjectRights::WAIT)?;
         let capacity = capacity as usize;
         let max_fds = options.max_fds as usize;
         let fd_offset = capacity
@@ -411,7 +411,13 @@ impl BrokerTask<'_> {
             }
             Ok(Ok((received, delivery))) => {
                 let source_length = if let Some(source) = received.source {
-                    write_name(buffer, capacity, &source)?
+                    match write_name(buffer, capacity, &source) {
+                        Ok(length) => length,
+                        Err(error) => {
+                            delivery.abandon(&self.core.unix_sockets);
+                            return Err(error);
+                        }
+                    }
                 } else {
                     0
                 };
@@ -441,7 +447,7 @@ impl BrokerTask<'_> {
         })
     }
 
-    pub(crate) fn unix_peer_credentials(file: &mut OpenFile) -> Result<FdResponse> {
+    pub(crate) fn unix_peer_credentials(file: &OpenFile) -> Result<FdResponse> {
         let lease = Lease::new(file, ObjectRights::WAIT | ObjectRights::WRITE)?;
         Ok(
             if lease.socket.kind == SocketType::Datagram || name(&lease.socket, true).is_ok() {
@@ -454,7 +460,7 @@ impl BrokerTask<'_> {
 
     pub(crate) fn fd_unix_plain_io(
         &self,
-        mut file: OpenFile,
+        file: OpenFile,
         socket_type: SocketType,
         buffer: &mut (impl ReadBuffer + WriteBuffer + ?Sized),
         write: bool,
@@ -475,7 +481,7 @@ impl BrokerTask<'_> {
             return Ok(FdResponse::Fault);
         }
         let lease = Lease::new(
-            &mut file,
+            &file,
             if write {
                 ObjectRights::WRITE
             } else {
@@ -518,7 +524,10 @@ impl BrokerTask<'_> {
                 max_fds: 0,
             };
             match receive(&lease, &mut (&mut *buffer).sub_buffer(0, len), options) {
-                Ok(Ok((result, _))) => Ok(FdResponse::Io(bounded_count(result.received))),
+                Ok(Ok((result, delivery))) => {
+                    delivery.abandon(&self.core.unix_sockets);
+                    Ok(FdResponse::Io(bounded_count(result.received)))
+                }
                 Ok(Err(error)) => Ok(FdResponse::UnixFailed(error)),
                 Err(BrokerError::WouldBlock) => self.unix_would_block(
                     file,
@@ -816,7 +825,7 @@ fn send(
 ) -> Result<UnixSocketResult<usize>> {
     let nonblocking = nonblocking || lease.nonblocking;
     let socket = &lease.socket;
-    match socket.kind {
+    let result = match socket.kind {
         SocketType::Stream => socket.send_stream(address.is_some(), data, carrying, nonblocking),
         SocketType::Datagram => {
             // The node stays open until the send finishes, as for `connect`.
@@ -833,7 +842,9 @@ fn send(
         }
         SocketType::SeqPacket => socket.send_record(data, carrying, nonblocking),
         _ => Err(BrokerError::Internal),
-    }
+    };
+    socket.sockets.collect_after_queuing();
+    result
 }
 
 /// What a receive from a Unix socket got.
@@ -1096,41 +1107,55 @@ struct Lease {
 }
 
 impl Lease {
-    fn new(file: &mut OpenFile, rights: ObjectRights) -> Result<Self> {
+    fn new(file: &OpenFile, rights: ObjectRights) -> Result<Self> {
         file.require(rights)?;
         if file.offset.is_some() {
             return Err(BrokerError::InvalidArgument);
         }
-        let (socket, nonblocking) = {
-            let entry = file.object.read();
-            let socket = entry.as_unix_socket()?;
-            (Arc::clone(&socket.socket), socket.status.nonblocking())
-        };
-        file.unix_release = Some(ReleaseCheck {
-            object: Arc::downgrade(&file.object),
-            socket: Arc::clone(&socket),
-        });
+        let entry = file.object.read();
+        let socket = entry.as_unix_socket()?;
         Ok(Self {
-            socket,
-            nonblocking,
+            socket: Arc::clone(&socket.socket),
+            nonblocking: socket.status.nonblocking(),
         })
     }
 }
 
-/// Reclaims garbage once an open file of a Unix socket drops, if it held
-/// the last reference to the socket besides the carried ones.
-pub(crate) struct ReleaseCheck {
-    object: Weak<RwLock<ObjectEntry>>,
-    socket: Arc<Socket>,
+/// A process's hold on a Unix socket, through a reference or an open file,
+/// which keeps the socket from being garbage while it lasts.
+///
+/// Other clones of a socket's object, such as those a readiness check takes,
+/// do not hold it, so the collector disregards them.
+pub(crate) struct SocketHold(Arc<Socket>);
+
+impl SocketHold {
+    /// Holds the socket `entry` is, if it is one.
+    pub(crate) fn new(entry: &ObjectEntry) -> Option<Self> {
+        match entry {
+            ObjectEntry::UnixSocket(socket) => Some(Self::of(&socket.socket)),
+            _ => None,
+        }
+    }
+
+    fn of(socket: &Arc<Socket>) -> Self {
+        socket.holders.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(socket))
+    }
+
+    /// Returns another hold on the same socket.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self::of(&self.0)
+    }
 }
 
-impl Drop for ReleaseCheck {
+impl Drop for SocketHold {
     fn drop(&mut self) {
-        // A close that raced the operation leaves carried references the only
-        // ones once the open file drops.
-        let carried = self.socket.carried.load(Ordering::SeqCst);
-        if carried != 0 && self.object.strong_count() <= carried {
-            self.socket.sockets.collect_all_garbage();
+        // The last hold on a carried socket leaves it reached only by
+        // messages, which may be garbage.
+        if self.0.holders.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.0.carried.load(Ordering::SeqCst) != 0
+        {
+            self.0.sockets.collect_possible_garbage();
         }
     }
 }
@@ -1140,13 +1165,17 @@ impl Drop for ReleaseCheck {
 pub(crate) struct UnixSockets {
     /// Socket holding each bound name.
     names: RwLock<HashMap<NameKey, Weak<Socket>>>,
-    /// Sockets that queued messages carry. Every carried socket joins and
-    /// leaves flight under this lock, which the collector holds throughout.
+    /// Sockets that messages carry, whether queued, being sent, or being
+    /// received. Every carried socket joins and leaves flight under this
+    /// lock, which the collector holds throughout.
     in_flight: Mutex<InFlight>,
     /// Nonzero while messages queued for carried sockets may carry sockets
     /// themselves, which garbage needs. Each such queuing changes it, so a
     /// collection that found none clears it only if none raced it.
     cyclic: AtomicUsize,
+    /// Whether a queuing moved a socket that nothing holds into a carried
+    /// socket's queue, after which a sender must collect.
+    recheck: AtomicBool,
     /// Bytes charged for data queued in every socket. Processes' charges
     /// change only under this lock too, so a charge commits both or neither.
     queued: Mutex<usize>,
@@ -1164,6 +1193,7 @@ impl UnixSockets {
             names: RwLock::new(HashMap::new()),
             in_flight: Mutex::new(InFlight::default()),
             cyclic: AtomicUsize::new(0),
+            recheck: AtomicBool::new(false),
             queued: Mutex::new(0),
             max_queued: limits.max_total_unix_socket_bytes,
             max_queued_per_process: limits.max_unix_socket_bytes_per_process,
@@ -1216,36 +1246,39 @@ impl UnixSockets {
     /// which may close a cycle of carried sockets if the messages carry a
     /// socket and `receiver` is carried itself or reached only through its
     /// listener's backlog.
+    ///
+    /// Called with `receiver`'s incoming channel locked, so a collection
+    /// either sees the queued messages or ran before the check here.
     fn note_queued(&self, receiver: &Socket, objects: &[InFlightObject]) {
         if objects.iter().any(InFlightObject::is_socket)
             && (receiver.carried.load(Ordering::SeqCst) != 0
                 || receiver.unaccepted.load(Ordering::SeqCst))
         {
             self.cyclic.fetch_add(1, Ordering::SeqCst);
+            // A socket whose last hold went while the send carried it was
+            // live then only through the send.
+            if objects.iter().any(|object| {
+                object
+                    .socket
+                    .as_ref()
+                    .is_some_and(|socket| socket.holders.load(Ordering::SeqCst) == 0)
+            }) {
+                self.recheck.store(true, Ordering::SeqCst);
+            }
         }
     }
 
-    /// Drops `object`, a reference to a Unix socket that its process closed,
-    /// then reclaims any garbage that leaves.
-    pub(crate) fn release_reference(&self, object: Arc<RwLock<ObjectEntry>>) {
-        // Only a socket in flight can become garbage through a closed
-        // reference; closing one that carries sockets releases them as it
-        // tears down, which marks garbage possible itself.
-        let carried = match &*object.read() {
-            ObjectEntry::UnixSocket(socket) => socket.socket.carried.load(Ordering::SeqCst) != 0,
-            _ => false,
-        };
-        drop(object);
-        if carried {
-            self.collect_all_garbage();
-        } else {
-            self.collect_garbage();
+    /// Collects the garbage a queuing may have left, once the sender holds no
+    /// lock.
+    fn collect_after_queuing(&self) {
+        if self.recheck.swap(false, Ordering::SeqCst) {
+            self.collect_possible_garbage();
         }
     }
 
-    /// Reclaims garbage even if no carried reference was discarded since the
-    /// last collection.
-    pub(crate) fn collect_all_garbage(&self) {
+    /// Reclaims garbage even if none was noted since the last collection,
+    /// while queued messages may carry sockets in a cycle.
+    pub(crate) fn collect_possible_garbage(&self) {
         if self.cyclic.load(Ordering::SeqCst) != 0 {
             self.in_flight.lock().maybe_garbage = true;
             self.collect_garbage();
@@ -1253,17 +1286,16 @@ impl UnixSockets {
     }
 
     /// Reclaims the carried sockets that only messages queued in such sockets
-    /// reach, discarding the messages queued for them, if a carried reference
-    /// was discarded since the last collection and queued messages may carry
+    /// reach, discarding the messages queued for them, if garbage may have
+    /// been left since the last collection and queued messages may carry
     /// sockets in a cycle.
     ///
-    /// Like Linux's collector, this finds the carried sockets every
-    /// reference to which is a carried one, and keeps those that messages
-    /// queued in other sockets reach, directly or through such sockets. The
-    /// rest are garbage: no process can receive from them, since receiving
-    /// needs a reference that only a receive from one of them could give.
-    /// Discarding their messages drops the carried references that keep them
-    /// alive.
+    /// Like Linux's collector, this finds the carried sockets that no process
+    /// holds, and keeps those that messages queued in other sockets reach,
+    /// directly or through such sockets. The rest are garbage: no process can
+    /// receive from them, since receiving needs a hold that only a receive
+    /// from one of them could give. Discarding their messages drops the
+    /// carried references that keep them alive.
     ///
     /// Carried sockets join and leave flight only under the registry lock,
     /// held throughout. A receive takes a carried reference out of a queue
@@ -1316,7 +1348,7 @@ impl UnixSockets {
         for queue in discarded {
             teardown.discard(queue);
         }
-        teardown.run();
+        let _ = teardown.run();
         drop(candidates);
         drop(held);
     }
@@ -1351,9 +1383,7 @@ fn purge_garbage(
         .map_err(|_| BrokerError::OutOfMemory)?;
     for (&key, carried) in &in_flight.sockets {
         let count = carried.socket.carried.load(Ordering::SeqCst);
-        // Each carried reference is one strong reference, so this finds the
-        // sockets that nothing else reaches.
-        if carried.object.strong_count() == count {
+        if carried.socket.holders.load(Ordering::SeqCst) == 0 {
             candidates.insert(
                 key,
                 Candidate {
@@ -1418,21 +1448,20 @@ fn purge_garbage(
     Ok(nested)
 }
 
-/// The sockets that queued messages carry, keyed by their objects'
+/// The sockets that messages carry, keyed by their objects'
 /// addresses.
 #[derive(Default)]
 struct InFlight {
     sockets: HashMap<usize, CarriedSocket>,
-    /// Whether a carried reference was discarded since the last collection,
-    /// which only then may have left garbage.
+    /// Whether garbage may have been left since the last collection.
     maybe_garbage: bool,
 }
 
-/// A socket that queued messages carry, as many times as its
+/// A socket that messages carry, as many times as its
 /// [`Socket::carried`] counts.
 struct CarriedSocket {
     /// The socket's object, kept allocated so its key stays unique.
-    object: Weak<RwLock<ObjectEntry>>,
+    _object: Weak<RwLock<ObjectEntry>>,
     socket: Arc<Socket>,
 }
 
@@ -1475,7 +1504,7 @@ impl InFlightObject {
                 .sockets
                 .entry(key_of(&object))
                 .or_insert_with(|| CarriedSocket {
-                    object: Arc::downgrade(&object),
+                    _object: Arc::downgrade(&object),
                     socket: Arc::clone(socket),
                 });
             socket.carried.fetch_add(1, Ordering::SeqCst);
@@ -1501,38 +1530,45 @@ impl InFlightObject {
         (Arc::clone(&self.object), self.rights)
     }
 
-    /// Takes the reference out of flight once its receiver holds its own.
-    fn land(mut self) {
-        self.stop_counting(false);
+    /// Takes the reference out of flight once its receiver holds its own,
+    /// returning whether that hold went first, leaving possible garbage.
+    fn land(mut self) -> bool {
+        self.stop_counting(false)
     }
 
     /// Takes the reference out of flight to discard it.
     fn discard(mut self) -> Arc<RwLock<ObjectEntry>> {
-        self.stop_counting(true);
+        let _ = self.stop_counting(true);
         Arc::clone(&self.object)
     }
 
     /// Stops counting the reference in flight, noting that the carried socket
-    /// may have become garbage if `discarded`.
-    fn stop_counting(&mut self, discarded: bool) {
-        if let Some(socket) = self.socket.take() {
-            let mut in_flight = socket.sockets.in_flight.lock();
-            let removed = (socket.carried.fetch_sub(1, Ordering::SeqCst) == 1).then(|| {
-                in_flight
-                    .sockets
-                    .remove(&key_of(&self.object))
-                    .expect("a carried socket stays registered while in flight")
-            });
-            in_flight.maybe_garbage |= discarded;
-            drop(in_flight);
-            drop(removed);
-        }
+    /// may have become garbage if `discarded` or if nothing holds it while
+    /// other messages still carry it, and returns whether it noted that.
+    fn stop_counting(&mut self, discarded: bool) -> bool {
+        let Some(socket) = self.socket.take() else {
+            return false;
+        };
+        let mut in_flight = socket.sockets.in_flight.lock();
+        let remaining = socket.carried.fetch_sub(1, Ordering::SeqCst) - 1;
+        let removed = (remaining == 0).then(|| {
+            in_flight
+                .sockets
+                .remove(&key_of(&self.object))
+                .expect("a carried socket stays registered while in flight")
+        });
+        let maybe_garbage =
+            discarded || (remaining != 0 && socket.holders.load(Ordering::SeqCst) == 0);
+        in_flight.maybe_garbage |= maybe_garbage;
+        drop(in_flight);
+        drop(removed);
+        maybe_garbage
     }
 }
 
 impl Drop for InFlightObject {
     fn drop(&mut self) {
-        self.stop_counting(true);
+        let _ = self.stop_counting(true);
     }
 }
 
@@ -1598,7 +1634,9 @@ impl Carrying {
             .map_err(|_| BrokerError::OutOfMemory)?;
         let mut collected = false;
         for &fd in fds {
-            let (object, rights) = process.fd_object(fd)?;
+            // The open file holds a socket until it is counted in flight.
+            let file = process.fd_open_file(fd)?;
+            let (object, rights) = (Arc::clone(&file.object), file.rights());
             let socket = {
                 let entry = object.read();
                 if !entry.is_duplicable() {
@@ -1616,7 +1654,7 @@ impl Carrying {
                 None if !collected => {
                     // Garbage may hold the references the limits count.
                     collected = true;
-                    registry.collect_all_garbage();
+                    registry.collect_possible_garbage();
                     match InFlightCharge::new(registry, sender) {
                         Some(charge) => charge,
                         None => return Ok(Err(UnixSocketError::TooManyReferences)),
@@ -1627,6 +1665,7 @@ impl Carrying {
             carrying
                 .objects
                 .push(InFlightObject::new(object, rights, socket, charge)?);
+            drop(file);
         }
         Ok(Ok(carrying))
     }
@@ -1666,17 +1705,23 @@ impl Drop for Carrying {
 struct Teardown {
     sockets: Vec<Arc<Socket>>,
     objects: Vec<Arc<RwLock<ObjectEntry>>>,
+    /// Whether a discarded message carried a socket.
+    discarded_sockets: bool,
 }
 
 impl Teardown {
     /// Releases the objects the messages of `queue`, which no socket holds
     /// any more, carry.
     fn discard(&mut self, queue: Queue) {
-        self.objects
-            .extend(queue.into_objects().map(InFlightObject::discard));
+        for object in queue.into_objects() {
+            self.discarded_sockets |= object.is_socket();
+            self.objects.push(object.discard());
+        }
     }
 
-    fn run(mut self) {
+    /// Tears down the sockets and releases the objects, returning whether a
+    /// discarded message carried a socket.
+    fn run(mut self) -> bool {
         loop {
             if let Some(socket) = self.sockets.pop() {
                 socket.close_into(&mut self);
@@ -1688,7 +1733,7 @@ impl Teardown {
                     socket.socket.close_into(&mut self);
                 }
             } else {
-                return;
+                return self.discarded_sockets;
             }
         }
     }
@@ -1751,12 +1796,13 @@ impl Delivery {
             Some(ReceivedFd { fd, installed })
         };
         let mut installed = Vec::new();
-        let (count, peeked_sockets) = match &self {
-            Self::None => (0, false),
-            Self::Taken(objects) => (objects.len(), false),
-            Self::Peeked(objects, sockets) => (objects.len(), *sockets),
+        let count = match &self {
+            Self::None => 0,
+            Self::Taken(objects) => objects.len(),
+            Self::Peeked(objects, _) => objects.len(),
         };
         let taken = matches!(self, Self::Taken(_));
+        let mut landed_garbage = false;
         let max = count.min(options.max_fds as usize);
         if installed.try_reserve_exact(max).is_ok() {
             match self {
@@ -1768,7 +1814,7 @@ impl Delivery {
                         // lands.
                         let (object, rights) = entry.duplicate();
                         let given = give(object, rights)?;
-                        entry.land();
+                        landed_garbage |= entry.land();
                         Some(given)
                     }));
                 }
@@ -1788,16 +1834,23 @@ impl Delivery {
             drop(self);
         }
         let truncated = installed.len() < count;
-        if truncated && taken {
-            // The references discarded on the way may have been all that
-            // reached a carried socket, as their release noted.
+        if (truncated && taken) || landed_garbage {
+            // The references discarded on the way, or a hold closed before
+            // its reference landed, may have left garbage, as noted.
             process.core.unix_sockets.collect_garbage();
-        } else if truncated && peeked_sockets {
-            // The duplicates dropped on the way may have been all that reached
-            // a carried socket besides carried references.
-            process.core.unix_sockets.collect_all_garbage();
         }
         (installed, truncated)
+    }
+
+    /// Releases objects that a plain read or failed receive cannot install.
+    fn abandon(self, registry: &UnixSockets) {
+        let taken = matches!(self, Self::Taken(_));
+        drop(self);
+        if taken {
+            // The discarded references may have been all that reached a
+            // carried socket, as their release noted.
+            registry.collect_garbage();
+        }
     }
 }
 
@@ -1848,9 +1901,12 @@ struct Socket {
     /// Registrations that receive the socket's readiness. Their lock
     /// serializes publications, so the last one reflects the latest state.
     watchers: Mutex<ReadinessWatchers>,
-    /// Number of references to the socket that queued messages carry, which
-    /// changes only under the registry lock.
+    /// Number of references to the socket that messages carry, whether
+    /// queued, being sent, or being received, which changes only under the
+    /// registry lock.
     carried: AtomicUsize,
+    /// Number of [`SocketHold`]s on the socket.
+    holders: AtomicUsize,
     /// Whether the socket is a connection waiting in a listener's backlog,
     /// whose messages only that listener reaches.
     unaccepted: AtomicBool,
@@ -2021,6 +2077,7 @@ impl Socket {
             incoming: Channel::new(Queue::default(), CAPACITY),
             watchers: Mutex::new(ReadinessWatchers::default()),
             carried: AtomicUsize::new(0),
+            holders: AtomicUsize::new(0),
             unaccepted: AtomicBool::new(false),
         }
     }
@@ -2756,7 +2813,11 @@ impl Socket {
     fn close(&self) {
         let mut teardown = Teardown::default();
         self.close_into(&mut teardown);
-        teardown.run();
+        if teardown.run() {
+            // The discarded messages may have held the last references from
+            // outside a cycle.
+            self.sockets.collect_garbage();
+        }
     }
 
     /// Tears the socket down, leaving the sockets and objects that releases to

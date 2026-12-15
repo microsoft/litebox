@@ -203,10 +203,15 @@ static void test_short_control_truncates(void) {
     close(first[0]);
     close(second[0]);
     // No room installs none.
-    TEST_ASSERT(send_fds(pair[0], "y", &pair[0], 1) == 1, "send one descriptor");
+    int carried[2];
+    socket_pair(SOCK_STREAM, carried);
+    TEST_ASSERT(send_fds(pair[0], "y", &carried[0], 1) == 1, "send one descriptor");
+    close(carried[0]);
     received = recv_fds(pair[1], CMSG_LEN(0), MSG_DONTWAIT);
     TEST_ASSERT(received.count == 0 && (received.flags & MSG_CTRUNC), "truncated to none");
     TEST_ASSERT(received.controllen == 0, "no control bytes");
+    TEST_ASSERT(pipe_ends(carried[1]), "the descriptor is released");
+    close(carried[1]);
     close(pair[0]);
     close(pair[1]);
 }
@@ -522,6 +527,30 @@ static void test_sockets_sent_over_themselves(void) {
     close(pipe_fds[0]);
 }
 
+static int hung_up(int fd) {
+    struct pollfd entry = {.fd = fd, .events = POLLIN};
+    return poll(&entry, 1, 0) == 1 && (entry.revents & POLLHUP);
+}
+
+static void test_listeners_sent_over_their_backlogs(void) {
+    struct sockaddr_un address;
+    socklen_t size = test_socket_address(&address, "scm_rights_listener", 1);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_ASSERT(listener >= 0, "socket");
+    TEST_ASSERT(bind(listener, (struct sockaddr *)&address, size) == 0, "bind");
+    TEST_ASSERT(listen(listener, 1) == 0, "listen");
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    TEST_ASSERT(client >= 0, "socket");
+    TEST_ASSERT(connect(client, (struct sockaddr *)&address, size) == 0, "connect");
+    TEST_ASSERT(send_fds(client, "x", &listener, 1) == 1, "send the listener to its backlog");
+    TEST_ASSERT(!hung_up(client), "the connection waits in the backlog");
+    close(listener);
+    // Only the unaccepted connection's queued message reaches the listener now, so the garbage
+    // collector reclaims it, resetting the connection.
+    TEST_ASSERT(eventually(hung_up, client), "the cycle is collected");
+    close(client);
+}
+
 static void test_other_descriptor_kinds(void) {
     int pair[2];
     socket_pair(SOCK_DGRAM, pair);
@@ -689,6 +718,7 @@ int main(void) {
     test_large_stream_send();
     test_polling_a_passed_descriptor();
     test_sockets_sent_over_themselves();
+    test_listeners_sent_over_their_backlogs();
     test_other_descriptor_kinds();
     test_peeking_a_datagram_passes_its_descriptors();
     test_queued_descriptors_are_released();

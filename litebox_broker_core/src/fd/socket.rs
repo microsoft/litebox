@@ -40,7 +40,7 @@ impl BrokerTask<'_> {
         readiness: &Arc<dyn ReadinessSink>,
     ) -> Result<FdResponse> {
         use FdSocketOperation as Op;
-        let mut file = self.io_target(target.into())?;
+        let file = self.io_target(target.into())?;
         let kind = file.object.read().transferred_fd_kind();
         let retry = matches!(target, SocketTarget::Retry(_));
         let Some(kind @ (FdKind::Inet(_) | FdKind::Unix(_) | FdKind::Vsock)) = kind else {
@@ -194,7 +194,7 @@ impl BrokerTask<'_> {
                         Query::BufferSize => {
                             return Ok(FdResponse::SocketValue(UNIX_SOCKET_BUFFER_SIZE));
                         }
-                        Query::PeerCredentials => return Self::unix_peer_credentials(&mut file),
+                        Query::PeerCredentials => return Self::unix_peer_credentials(&file),
                         Query::Domain => return Ok(FdResponse::SocketFamily(SocketFamily::Unix)),
                         Query::Protocol | Query::Unknown => return unknown_option,
                         _ => return unsupported,
