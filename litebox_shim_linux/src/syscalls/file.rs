@@ -2378,11 +2378,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 epfd,
                 &self.wait_cx().with_timeout(timeout),
                 maxevents,
+                &mut super::signal::SignalFileReadiness::new(self),
             )
             .map_err(|error| match error {
                 FdIoError::Wait(WaitError::Interrupted) => Errno::EINTR,
                 error => fd_io_errno(error),
             })?;
+        // TODO: like Linux, keep the events that fail to copy ready instead of losing one-shot
+        // entries and edges, which needs the broker to release their takes and claims.
         for (index, event) in epoll_events.iter().enumerate() {
             let index = isize::try_from(index).expect("bounded epoll event count");
             events

@@ -12,18 +12,28 @@ use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags
 /// [`FileOpenFlags::STATUS`].
 pub fn create(process: &BrokerProcess, mask: u64, flags: FileOpenFlags) -> Result<ObjectHandle> {
     let status = StatusFlags::new(flags)?;
-    process.create_object_reference(ObjectEntry::SignalFile(SignalFileObject { mask, status }))
+    process.create_object_reference(ObjectEntry::SignalFile(SignalFileObject {
+        mask,
+        generation: 0,
+        status,
+    }))
 }
 
 /// A signal file whose references share its mask and status flags.
 pub(crate) struct SignalFileObject {
     mask: u64,
+    generation: u32,
     status: StatusFlags,
 }
 
 impl SignalFileObject {
     pub(crate) fn set_mask(&mut self, mask: u64) {
         self.mask = mask;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
     }
 
     pub(crate) fn mask(&self) -> u64 {

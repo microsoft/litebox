@@ -99,6 +99,7 @@ impl BrokerOperation {
                     | FdOperation::Io { buffer, .. }
                     | FdOperation::Poll { buffer, .. }
                     | FdOperation::EpollTake { buffer, .. }
+                    | FdOperation::EpollListGuest { buffer, .. }
                     | FdOperation::File {
                         operation: FdFileOperation::Directory { buffer, .. },
                         ..

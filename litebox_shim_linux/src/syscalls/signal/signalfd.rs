@@ -3,8 +3,10 @@
 
 //! Signal files.
 
+use core::sync::atomic::Ordering;
+use litebox::event::Events;
 use litebox::event::wait::WaitError;
-use litebox::guest_fd::SignalMaskReader;
+use litebox::guest_fd::{GuestReadiness, SignalMaskReader};
 use litebox_broker_protocol::fd::{
     FdCreate, FdInfo, FdKind, FdOperation, FdResponse, SignalMaskOperation,
 };
@@ -89,6 +91,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         else {
             return Err(Errno::EIO);
         };
+        // Like Linux, an edge-triggered entry may report the new mask's pending signals.
+        self.signals
+            .pending
+            .borrow()
+            .lock()
+            .signalfd_edge
+            .fetch_add(1, Ordering::SeqCst);
         self.interrupt_siblings();
         Ok(())
     }
@@ -171,5 +180,75 @@ impl<Platform: ShimPlatform> Task<Platform> {
             None => self.signals.shared_pending.lock().pending,
         };
         thread | process
+    }
+}
+
+/// Decides the readiness of an epoll instance's signal file entries, whose state is the signal
+/// file's mask, for the waiting or polling thread, which the broker asks only about the entries
+/// its process added.
+///
+/// Like Linux, an edge-triggered entry is reported again once another signal is queued for the
+/// process or a signal file's mask is replaced in it.
+pub(crate) struct SignalFileReadiness<'a, Platform: ShimPlatform> {
+    task: &'a Task<Platform>,
+    armed: bool,
+    /// Whether this scan already saw the signals sent before this process was notified of them.
+    refreshed: bool,
+}
+
+impl<'a, Platform: ShimPlatform> SignalFileReadiness<'a, Platform> {
+    pub(crate) fn new(task: &'a Task<Platform>) -> Self {
+        Self {
+            task,
+            armed: false,
+            refreshed: false,
+        }
+    }
+}
+
+impl<Platform: ShimPlatform> Drop for SignalFileReadiness<'_, Platform> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.task
+                .process()
+                .signalfd_waiters
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl<Platform: ShimPlatform> GuestReadiness for SignalFileReadiness<'_, Platform> {
+    fn begin_scan(&mut self) {
+        self.refreshed = false;
+    }
+
+    fn check(&mut self, state: u64) -> (Events, u64) {
+        // Register before sampling the edge and stay registered across sleep. With
+        // SeqCst, either the sender sees a waiter or this scan sees the new edge.
+        if !self.armed {
+            self.task
+                .process()
+                .signalfd_waiters
+                .fetch_add(1, Ordering::SeqCst);
+            self.armed = true;
+        }
+        let mask = SigSet::from_u64(state);
+        if !self.refreshed {
+            // Even an already readable mask may have a new, not yet notified edge.
+            self.task.take_signals(true);
+            self.refreshed = true;
+        }
+        let ready = !(self.task.signalfd_pending_set() & mask).is_empty();
+        // Every queue of the process, including a vfork child's, shares the edge.
+        let edge = self
+            .task
+            .signals
+            .pending
+            .borrow()
+            .lock()
+            .signalfd_edge
+            .load(Ordering::SeqCst);
+        let events = if ready { Events::IN } else { Events::empty() };
+        (events, edge)
     }
 }

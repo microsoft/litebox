@@ -131,6 +131,8 @@ pub enum FdPollState {
         flags: ReadinessFlags,
     },
     SignalMask(u64),
+    /// A queue with no broker-ready events but enabled entries for this caller to check.
+    GuestQueue(ObjectHandle),
 }
 
 // Replies only include installed fds, so this guarantees a maximal poll reply fits in one
@@ -161,6 +163,10 @@ impl FdPollEvent {
                 bytes[4..12].copy_from_slice(&mask.to_le_bytes());
                 bytes[13] = 1;
             }
+            FdPollState::GuestQueue(object) => {
+                bytes[4..12].copy_from_slice(&object.0.to_le_bytes());
+                bytes[13] = 2;
+            }
         }
         bytes
     }
@@ -178,6 +184,7 @@ impl FdPollEvent {
                 flags: ReadinessFlags(u32::from(bytes[12])),
             },
             1 if bytes[12] == 0 => FdPollState::SignalMask(payload),
+            2 if bytes[12] == 0 => FdPollState::GuestQueue(ObjectHandle(payload)),
             _ => return Err(WireError::InvalidTag),
         };
         Ok(Self {
@@ -628,6 +635,32 @@ wire_enum! {
         EpollCtl { queue: GuestFd, target: GuestFd, control: EpollControl },
         /// Takes events without waiting. A retry must still address the original queue.
         EpollTake { queue: GuestFd, expected: Option<ObjectHandle>, buffer: SharedBufferSequence },
+        /// Writes up to `buffer.length() / GUEST_ENTRY_SIZE` encoded `GuestEntry`s of the
+        /// queue's enabled entries whose readiness the guest decides that the caller added, in ID
+        /// order from the first after `after`, or if `None`, after the caller's last claim,
+        /// wrapping around. Entries whose targets closed are removed instead.
+        EpollListGuest {
+            queue: GuestFd,
+            expected: Option<ObjectHandle>,
+            after: Option<u64>,
+            buffer: SharedBufferSequence,
+        },
+        /// Claims the report of an entry whose readiness the guest decides, as listed at
+        /// `revision`, atomically with other claims. With no edge, validate the snapshot
+        /// without consuming the event or advancing the cursor.
+        ///
+        /// The claim fails if the entry was removed, disabled, revised, or its target closed
+        /// since. Otherwise a one-shot entry is disabled until modified, and an edge-triggered
+        /// entry is claimed only if `edge`, a value the guest changes once the entry may be
+        /// ready again, differs from the edge it was last claimed at, which it records,
+        /// revising the entry. A level-triggered entry is always claimed.
+        EpollClaimGuest {
+            queue: GuestFd,
+            expected: Option<ObjectHandle>,
+            id: u64,
+            revision: u64,
+            edge: Option<u64>,
+        },
         Socket { socket: SocketTarget, operation: FdSocketOperation },
     }
 }
@@ -697,7 +730,16 @@ wire_enum! {
         ConnectInterrupted,
         EpollCtlFailed(ReadinessQueueError),
         /// Ready events written to the shared buffer, and the identity to wait on if empty.
-        EpollReady { object: ObjectHandle, count: u32 },
+        ///
+        /// `guest_entries` counts the queue's enabled entries whose readiness the guest decides
+        /// that the caller added, which `EpollListGuest` lists. `guest_turn` reports that the
+        /// take left the queue's ready entries for a later take so that the caller reports those
+        /// entries first: while both kinds may be ready, the caller's takes alternate which kind goes first.
+        EpollReady { object: ObjectHandle, count: u32, guest_entries: u32, guest_turn: bool },
+        /// Number of `GuestEntry` records written to the shared buffer.
+        EpollGuestEntries(u32),
+        /// Whether `EpollClaimGuest` claimed the entry.
+        EpollClaimed(bool),
         SocketWouldBlock { object: ObjectHandle, retry: u64, timeout: Option<Duration>, interest: ReadinessFlags },
         UnixName(u8),
         UnixOption(SocketOptionValue),

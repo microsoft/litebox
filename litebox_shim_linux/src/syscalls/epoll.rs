@@ -21,6 +21,7 @@ use litebox_broker_protocol::{
 use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
 use super::fd_cache::fd_errno;
+use super::signal::SignalFileReadiness;
 use crate::{ShimPlatform, Task};
 
 bitflags::bitflags! {
@@ -143,12 +144,13 @@ impl PollSet {
     ) -> Result<(), Errno> {
         let mut wait = task.global.litebox.fd_readiness_wait(cx);
         let mut samples = Vec::new();
+        let mut guest = SignalFileReadiness::new(task);
         let mut state = Ok(PollState::WaitForAnyWake);
         let waited = cx.wait_until(|| {
             if matches!(state, Ok(PollState::WaitForFd)) && !wait.is_notified() {
                 return false;
             }
-            state = self.scan(cx, task, nfds, &mut wait, &mut samples);
+            state = self.scan(cx, task, nfds, &mut wait, &mut samples, &mut guest);
             matches!(state, Ok(PollState::Complete) | Err(_))
         });
         match waited {
@@ -167,6 +169,7 @@ impl PollSet {
         nfds: u32,
         wait: &mut FdReadinessWait<P>,
         samples: &mut Vec<FdPollEvent>,
+        guest: &mut SignalFileReadiness<'_, P>,
     ) -> Result<PollState, ErrorCode> {
         loop {
             let sequence = wait.begin_scan();
@@ -177,7 +180,7 @@ impl PollSet {
                 self.distinct,
                 samples,
             )?;
-            let state = self.apply_samples(task, samples);
+            let state = self.apply_samples(task, samples, guest)?;
             if matches!(state, PollState::Complete)
                 || (cx.deadline().is_some() && cx.remaining_timeout().is_none())
             {
@@ -198,9 +201,11 @@ impl PollSet {
         &mut self,
         task: &Task<P>,
         samples: &[FdPollEvent],
-    ) -> PollState {
+        guest: &mut SignalFileReadiness<'_, P>,
+    ) -> Result<PollState, ErrorCode> {
         let mut ready = false;
         let mut pending = None;
+        let mut poll_epoll = false;
         for entry in &mut self.entries {
             entry.object = None;
             entry.revents = match entry.fd {
@@ -210,6 +215,26 @@ impl PollSet {
                         FdPollState::Ready { object, flags } => {
                             entry.object = Some(object);
                             readiness_events(flags) & entry.mask
+                        }
+                        FdPollState::GuestQueue(object) => {
+                            entry.object = Some(object);
+                            if entry.mask.contains(Events::IN) {
+                                poll_epoll = true;
+                                let result = task.global.litebox.fd_epoll_guest_ready(
+                                    task.pending_fd_child(),
+                                    fd,
+                                    Some(object),
+                                    guest,
+                                );
+                                match result {
+                                    Ok(true) => Events::IN,
+                                    Ok(false) => Events::empty(),
+                                    Err(ErrorCode::UnknownObject) => Events::NVAL,
+                                    Err(error) => return Err(error),
+                                }
+                            } else {
+                                Events::empty()
+                            }
                         }
                         FdPollState::SignalMask(mask) => {
                             let signals = *pending.get_or_insert_with(|| task.signalfd_pending());
@@ -225,14 +250,14 @@ impl PollSet {
             };
             ready |= !entry.revents.is_empty();
         }
-        if ready {
+        Ok(if ready {
             PollState::Complete
-        } else if pending.is_some() {
+        } else if pending.is_some() || poll_epoll {
             // Blocked signals and mask changes wake the thread without notifying an fd.
             PollState::WaitForAnyWake
         } else {
             PollState::WaitForFd
-        }
+        })
     }
 
     pub(super) fn revents(&self) -> impl Iterator<Item = (Option<GuestFd>, Events)> + '_ {

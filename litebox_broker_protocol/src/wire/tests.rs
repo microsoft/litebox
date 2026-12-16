@@ -269,6 +269,19 @@ fn request_codec_round_trips_all_variants() {
             expected: Some(handle),
             buffer: sequence(4, 48),
         }),
+        fd(FdOperation::EpollListGuest {
+            queue: GuestFd(3),
+            expected: None,
+            after: Some(u64::MAX),
+            buffer: sequence(5, 96),
+        }),
+        fd(FdOperation::EpollClaimGuest {
+            queue: GuestFd(3),
+            expected: Some(handle),
+            id: u64::MAX,
+            revision: u64::MAX,
+            edge: Some(u64::MAX - 1),
+        }),
         BrokerOperation::SharedFutex(SharedFutexRequest::IssueMemoryId),
         BrokerOperation::SharedFutex(SharedFutexRequest::CreateWaiter),
         BrokerOperation::SharedFutex(SharedFutexRequest::Arm(FutexArmRequest {
@@ -1258,8 +1271,12 @@ fn response_codec_round_trips_all_variants() {
         )),
         BrokerResult::Fd(FdResponse::EpollReady {
             object: handle,
-            count: u32::MAX
+            count: u32::MAX,
+            guest_entries: 7,
+            guest_turn: true,
         }),
+        BrokerResult::Fd(FdResponse::EpollGuestEntries(2)),
+        BrokerResult::Fd(FdResponse::EpollClaimed(true)),
         BrokerResult::Signal(SignalResponse::Open(OpenSignalsResponse { handle })),
         BrokerResult::Signal(SignalResponse::Sent),
         BrokerResult::Signal(SignalResponse::Take(SignalEvent::Signal(PendingSignal {

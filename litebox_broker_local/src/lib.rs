@@ -22,6 +22,7 @@ extern crate std;
 
 mod error;
 mod fd;
+pub use fd::EpollTaken;
 mod fs;
 mod process;
 mod process_group;
