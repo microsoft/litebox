@@ -347,7 +347,9 @@ struct ProcessThread {
     /// thread, which uses its process's inodes, not its internal thread ID.
     worker: Option<WorkerKey>,
     /// Distinguishes this thread from every other thread its process has had,
-    /// including earlier ones with its ID.
+    /// including earlier ones with its ID. A thread that takes another's
+    /// credential (see [`BrokerProcess::take_over_initial_thread`]) gets a new
+    /// serial.
     serial: u64,
     /// The credential object the thread holds, which other threads may share.
     ///
@@ -360,6 +362,11 @@ struct ProcessThread {
 }
 
 impl ProcessThread {
+    /// Whether this is its process's initial thread.
+    fn is_initial(&self) -> bool {
+        self.worker.is_none()
+    }
+
     /// Returns the credential object the thread holds.
     fn credential(&self) -> Arc<CredentialObject> {
         Arc::clone(&self.credential.lock())
@@ -481,6 +488,8 @@ pub struct BrokerProcess {
     // Pending fd handles are usable only via the creator's association until handoff; typed
     // shim clients borrow them and never issue Drop RPCs.
     pending_fd_access: Option<(ProcessKey, Arc<AtomicBool>)>,
+    /// Descriptor-table calls its creator is running on this pending child,
+    /// plus [`DETACHED`] once the thread that allocated it is gone.
     pending_fd_calls: AtomicUsize,
     /// Blocking opens awaiting a peer, keyed by the caller's object handle.
     pub(crate) pending_opens: Mutex<HashMap<ObjectHandle, crate::fd::PendingOpen>>,
@@ -805,12 +814,25 @@ struct BrokerProcessState {
 struct PendingChild {
     process: Arc<BrokerProcess>,
     /// The serial of the creator's thread that allocated the child, whose exit
-    /// discards it.
+    /// or take-over discards it.
     creator_serial: u64,
     /// Memory image the child starts from, once written.
     image: Option<ChildImage>,
     /// Connection the child's runner associates through.
     connection: Option<Box<dyn Any + Send>>,
+}
+
+/// Set in a pending child's descriptor-table call count once the thread that
+/// allocated it is gone. The child then stays listed, but no request can
+/// address it, and it is discarded once no call on it remains.
+const DETACHED: usize = 1 << (usize::BITS - 1);
+
+impl PendingChild {
+    /// Whether the thread that allocated this child is gone. Set and read
+    /// under the creator's state lock.
+    fn is_detached(&self) -> bool {
+        self.process.pending_fd_calls.load(Ordering::Relaxed) & DETACHED != 0
+    }
 }
 
 /// Broker-visible status of one process.
@@ -1206,10 +1228,16 @@ impl BrokerProcess {
         pid_namespace: &Arc<PidNamespace>,
         sibling: bool,
     ) -> Result<Arc<BrokerProcess>> {
+        // Whether or not this process has started.
         let credential = self
-            .read_credential(CredentialRef::Thread(self.initial_thread_id()))?
-            .credential;
-        let credential = CredentialObject::new(&self.core, credential)?;
+            .threads
+            .lock()
+            .get(&self.initial_thread_id())
+            .filter(|thread| thread.is_initial())
+            .ok_or(BrokerError::UnknownObject)?
+            .credential
+            .lock()
+            .copy(&self.core)?;
         self.create_child(pid_namespace, sibling, CloneIo::default(), credential)
     }
 
@@ -1495,7 +1523,8 @@ impl BrokerProcess {
     /// thread holds a copy of that thread's credential, a new object only it
     /// holds, which this process reaches as
     /// [`CredentialRef::PendingChild`] until the child starts. The child is
-    /// discarded if the creating thread exits first.
+    /// discarded if the creating thread exits or another thread takes it over
+    /// first.
     ///
     /// The returned IDs are in this process's namespace, plus the child's
     /// process ID in its own namespace.
@@ -1514,12 +1543,12 @@ impl BrokerProcess {
         if !self.core.policy.process_duplication_enabled() {
             return Err(BrokerError::PolicyDenied);
         }
-        let (creator_serial, creator_credential) = self
-            .threads
-            .lock()
-            .get(&creator)
-            .map(|thread| (thread.serial, thread.credential()))
-            .ok_or(BrokerError::UnknownObject)?;
+        let (creator_serial, credential) = {
+            let threads = self.threads.lock();
+            let thread = threads.get(&creator).ok_or(BrokerError::UnknownObject)?;
+            // Under the slot lock, so the copy is of the object the thread holds.
+            (thread.serial, thread.credential.lock().copy(&self.core)?)
+        };
         {
             let state = self.state.lock();
             if !self.accepts_operations(&state) {
@@ -1534,7 +1563,6 @@ impl BrokerProcess {
             Some(options) => self.new_nested_pid_namespace(options)?,
             None => self.children_namespace(),
         };
-        let credential = creator_credential.copy(&self.core)?;
         let child = self.create_child(&pid_namespace, sibling, io, credential)?;
         let result = {
             let mut state = self.state.lock();
@@ -1546,8 +1574,9 @@ impl BrokerProcess {
                 .get(&creator)
                 .is_some_and(|thread| thread.serial == creator_serial)
             {
-                // The creating thread exited meanwhile, and its exit discards
-                // only the pending children recorded before it.
+                // The creating thread exited or was taken over meanwhile, so the
+                // copy may hold a credential it no longer has, and its exit or
+                // take-over discards only the pending children recorded before.
                 Err(BrokerError::UnknownObject)
             } else if !self.may_add_pending_child(&state) {
                 Err(BrokerError::WouldBlock)
@@ -1803,10 +1832,16 @@ impl BrokerProcess {
         io: IoTarget,
         f: impl FnOnce(BrokerTask<'_>) -> core::result::Result<R, E>,
     ) -> core::result::Result<R, E> {
-        struct InFlight<'a>(&'a AtomicUsize);
+        struct InFlight<'a> {
+            creator: &'a BrokerProcess,
+            child: &'a BrokerProcess,
+        }
         impl Drop for InFlight<'_> {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Release);
+                // The last call on a detached child discards it.
+                if self.child.pending_fd_calls.fetch_sub(1, Ordering::AcqRel) == DETACHED + 1 {
+                    self.creator.discard_detached_children();
+                }
             }
         }
         let Some(pid) = io.pending_child() else {
@@ -1816,8 +1851,32 @@ impl BrokerProcess {
             child.pending_fd_calls.fetch_add(1, Ordering::Relaxed);
             Arc::clone(child)
         })?;
-        let _in_flight = InFlight(&child.pending_fd_calls);
+        let _in_flight = InFlight {
+            creator: self,
+            child: &child,
+        };
         f(child.initial_task()?)
+    }
+
+    /// Discards the detached pending children (see [`DETACHED`]) on which no
+    /// descriptor-table call remains.
+    ///
+    /// Each child is removed under the state lock, so of the calls that end
+    /// together, exactly one discards it. A child stays pending until it fails,
+    /// so its namespaces never become joinable.
+    fn discard_detached_children(&self) {
+        loop {
+            let pending = {
+                let mut state = self.state.lock();
+                let Some(index) = state.pending_children.iter().position(|pending| {
+                    pending.process.pending_fd_calls.load(Ordering::Acquire) == DETACHED
+                }) else {
+                    return;
+                };
+                state.pending_children.swap_remove(index)
+            };
+            pending.process.discard(BrokerError::PeerClosed);
+        }
     }
 
     /// Whether this process's creator hasn't started it yet, and so may still replace its
@@ -1903,10 +1962,11 @@ impl BrokerProcess {
             .pending_children
             .iter()
             .position(|pending| {
-                pending
-                    .process
-                    .process_id_in_namespace(self.pid_namespace())
-                    == Some(child_process_id)
+                !pending.is_detached()
+                    && pending
+                        .process
+                        .process_id_in_namespace(self.pid_namespace())
+                        == Some(child_process_id)
             })
             .ok_or(BrokerError::UnknownObject)?;
         let child = &state.pending_children[index].process;
@@ -3388,9 +3448,7 @@ impl BrokerProcess {
     /// the thread that prepared it. Signals sent to the thread that this
     /// process has yet to take are dropped.
     pub fn exit_thread(&self, thread_id: ThreadId) -> Result<()> {
-        let serial = self.remove_thread(thread_id, |_, _| Ok(()))?;
-        self.discard_pending_children_of(serial);
-        Ok(())
+        self.remove_thread(thread_id, None)
     }
 
     /// Lets thread `thread_id` take over this process's initial thread, as
@@ -3403,39 +3461,58 @@ impl BrokerProcess {
     /// are discarded.
     ///
     /// Returns `InvalidArgument` if `thread_id` is the initial thread, and
-    /// `UnknownObject` if this process has no thread `thread_id`.
+    /// `UnknownObject` if this process has no thread `thread_id` or no longer
+    /// has its initial thread.
     pub fn take_over_initial_thread(&self, thread_id: ThreadId) -> Result<()> {
-        let initial_thread_id = self.initial_thread_id();
-        if thread_id == initial_thread_id {
-            return Err(BrokerError::InvalidArgument);
-        }
-        let mut initial = None;
-        let serial = self.remove_thread(thread_id, |threads, thread| {
-            let initial_thread = threads
-                .get(&initial_thread_id)
-                .ok_or(BrokerError::UnknownObject)?;
-            let credential = thread.credential();
-            *initial_thread.credential.lock() = credential;
-            initial = Some(initial_thread.serial);
-            Ok(())
-        })?;
-        self.discard_pending_children_of(serial);
-        if let Some(initial) = initial {
-            self.discard_pending_children_of(initial);
-        }
-        Ok(())
+        self.remove_thread(thread_id, Some(self.initial_thread_id()))
     }
 
-    /// Removes thread `thread_id` from this process, after `before` runs on the
-    /// locked thread table and the thread, and returns its serial.
-    fn remove_thread(
-        &self,
-        thread_id: ThreadId,
-        before: impl FnOnce(&HashMap<ThreadId, ProcessThread>, &ProcessThread) -> Result<()>,
-    ) -> Result<u64> {
+    /// Removes thread `thread_id` from this process, and discards the pending
+    /// children it allocated. With a `successor`, which must be this process's
+    /// initial thread, the successor first takes the thread's credential
+    /// object, and the pending children the successor allocated are discarded
+    /// too.
+    ///
+    /// The thread table and the pending children change under the state lock
+    /// together, so no request sees the thread gone or taken over while a
+    /// pending child it allocated is still addressable. A child a call is
+    /// still using is discarded when the last such call ends.
+    ///
+    /// Fails only with `UnknownObject`, or `InvalidArgument` if `successor`
+    /// is the thread itself, changing nothing.
+    fn remove_thread(&self, thread_id: ThreadId, successor: Option<ThreadId>) -> Result<()> {
+        let state = self.state.lock();
         let mut threads = self.threads.lock();
         let thread = threads.get(&thread_id).ok_or(BrokerError::UnknownObject)?;
-        before(&threads, thread)?;
+        let (serial, credential) = (thread.serial, thread.credential());
+        let successor_serial = match successor {
+            Some(successor_id) => {
+                // An ID can be reused once its thread exits, so check that the
+                // successor is still the initial thread.
+                let successor = threads
+                    .get_mut(&successor_id)
+                    .filter(|successor| successor.is_initial())
+                    .ok_or(BrokerError::UnknownObject)?;
+                if successor_id == thread_id {
+                    return Err(BrokerError::InvalidArgument);
+                }
+                *successor.credential.lock() = credential;
+                // A new serial, so no child the successor is still allocating
+                // gets recorded with the credential it held before.
+                let next = self.next_thread_serial.fetch_add(1, Ordering::Relaxed);
+                Some(core::mem::replace(&mut successor.serial, next))
+            }
+            None => None,
+        };
+        for pending in &state.pending_children {
+            if pending.creator_serial == serial || successor_serial == Some(pending.creator_serial)
+            {
+                pending
+                    .process
+                    .pending_fd_calls
+                    .fetch_or(DETACHED, Ordering::AcqRel);
+            }
+        }
         let thread = threads.remove(&thread_id).ok_or(BrokerError::Internal)?;
         unregister_threads(core::slice::from_ref(&thread.ids));
         // Under the thread table lock, so no signal for the thread arrives later,
@@ -3443,27 +3520,12 @@ impl BrokerProcess {
         self.signals.discard_signals_of_thread(thread_id);
         let retries = self.fd_retries.lock().remove_thread(thread_id);
         drop(threads);
+        drop(state);
         drop(retries);
         self.uncount_threads(1);
         thread.ids.release();
-        Ok(thread.serial)
-    }
-
-    /// Discards every pending child that the thread with serial `serial`
-    /// allocated.
-    fn discard_pending_children_of(&self, serial: u64) {
-        loop {
-            let state = self.state.lock();
-            let Some(index) = state
-                .pending_children
-                .iter()
-                .position(|pending| pending.creator_serial == serial)
-            else {
-                return;
-            };
-            let pending = Self::remove_pending_child(state, index);
-            pending.process.discard(BrokerError::PeerClosed);
-        }
+        self.discard_detached_children();
+        Ok(())
     }
 
     /// Runs `f` on the credential slot of `holder`: a thread of this process
@@ -3479,6 +3541,10 @@ impl BrokerProcess {
     ) -> Result<R> {
         match holder {
             CredentialRef::Thread(thread_id) => {
+                let state = self.state.lock();
+                if !self.accepts_operations(&state) {
+                    return Err(BrokerError::PeerClosed);
+                }
                 let threads = self.threads.lock();
                 let thread = threads.get(&thread_id).ok_or(BrokerError::UnknownObject)?;
                 Ok(f(&thread.credential))
@@ -4539,7 +4605,7 @@ mod tests {
     };
     use litebox_broker_protocol::fd::{
         DirectoryReadMode, FdFileOperation, FdIoMode, FdKind, FdPollState, FdResponse, GuestFd,
-        PidfdWaitTarget,
+        IoTarget, PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
@@ -6248,6 +6314,61 @@ mod tests {
         parent
             .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
             .unwrap();
+    }
+
+    #[test]
+    fn detached_pending_child_is_discarded_once_its_last_call_ends() {
+        let broker = TestBrokerBuilder::new(
+            PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+                .with_process_duplication_enabled(true),
+        )
+        .build()
+        .unwrap();
+        let parent = broker
+            .create_process(CallerCredential::Unauthenticated)
+            .unwrap();
+        parent.complete_start().unwrap();
+        let creator = parent.create_thread(parent.initial_thread_id()).unwrap();
+        let process_id = parent
+            .allocate_child_process(AllocateChildRequest::new(creator))
+            .unwrap()
+            .process_id;
+        let child = parent.with_pending_child(process_id, Arc::clone).unwrap();
+
+        parent
+            .with_fd_target(IoTarget::PendingChild(process_id), |_| {
+                parent.exit_thread(creator).unwrap();
+                // The call keeps the child pending, though no request reaches it.
+                assert_eq!(child.startup_result(), None);
+                assert!(child.is_pending());
+                assert_eq!(
+                    parent.take_child_process(process_id).err(),
+                    Some(BrokerError::UnknownObject)
+                );
+                assert_eq!(
+                    parent.with_fd_target(IoTarget::PendingChild(process_id), |_| Ok::<
+                        _,
+                        BrokerError,
+                    >(
+                        ()
+                    )),
+                    Err(BrokerError::UnknownObject)
+                );
+                Ok::<_, BrokerError>(())
+            })
+            .unwrap();
+
+        assert_eq!(child.startup_result(), Some(Err(BrokerError::PeerClosed)));
+        assert!(child.is_released());
+        assert!(parent.state.lock().pending_children.is_empty());
+        drop(child);
+        assert!(
+            !broker
+                .pid_namespace
+                .id_allocator
+                .lock()
+                .is_allocated(process_id.0)
+        );
     }
 
     #[test]

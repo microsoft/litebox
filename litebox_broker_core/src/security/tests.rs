@@ -9,6 +9,26 @@ const USERS: DomainId = DomainId(0);
 const GROUPS: DomainId = DomainId(1);
 
 const STAT: FileRights = FileRights::READ_ATTRIBUTES.union(FileRights::READ_SECURITY);
+/// The owner's standing rights (design §3.3), spelled out apart from the evaluator's constant.
+const STANDING: FileRights = FileRights::WRITE_SECURITY
+    .union(FileRights::WRITE_ATTRIBUTES)
+    .union(FileRights::WRITE_OWNER)
+    .union(FileRights::TOUCH)
+    .union(FileRights::LINK);
+/// The rights a read-only node refuses (design §4.10), spelled out apart from the evaluator's
+/// constant.
+const REFUSED: FileRights = FileRights::WRITE
+    .union(FileRights::APPEND)
+    .union(FileRights::DELETE)
+    .union(FileRights::DELETE_CHILD)
+    .union(FileRights::REMOVE)
+    .union(FileRights::REPARENT)
+    .union(FileRights::TOUCH)
+    .union(FileRights::LINK)
+    .union(FileRights::WRITE_ATTRIBUTES)
+    .union(FileRights::WRITE_XATTR)
+    .union(FileRights::WRITE_SECURITY)
+    .union(FileRights::WRITE_OWNER);
 const KINDS: [NodeKind; 7] = [
     NodeKind::RegularFile,
     NodeKind::Directory,
@@ -18,6 +38,17 @@ const KINDS: [NodeKind; 7] = [
     NodeKind::Socket,
     NodeKind::AnonymousInode,
 ];
+
+/// The rights `kind` has (design §3.2): directories have every right but `LINK`, other kinds
+/// every right but the directory-only ones.
+fn kind_rights(kind: NodeKind) -> FileRights {
+    let directory_only = FileRights::DELETE_CHILD | FileRights::REMOVE | FileRights::REPARENT;
+    if kind == NodeKind::Directory {
+        FileRights::all() - FileRights::LINK
+    } else {
+        FileRights::all() - directory_only
+    }
+}
 
 fn user(id: u32) -> Principal {
     Principal::new(USERS, id)
@@ -153,14 +184,15 @@ fn mode_encoding_is_posix_class_selection() {
         for kind in KINDS {
             assert!(sd.entries(kind).len() <= MAX_MODE_ENTRIES);
             for (class, subject) in &subjects {
-                let expected = STAT
+                let expected = (STAT
                     | match class {
-                        Class::Owner => class_rights(owner, kind) | OWNER_STANDING_RIGHTS,
+                        Class::Owner => class_rights(owner, kind) | STANDING,
                         Class::Group => class_rights(group, kind),
                         Class::Other => class_rights(other, kind),
                         // Group deny entries match, group allow entries do not.
                         Class::DenyOnlyGroup => class_rights(other & group, kind),
-                    };
+                    })
+                    & kind_rights(kind);
                 assert_eq!(
                     allowed(subject, &sd, kind),
                     expected,
@@ -168,10 +200,12 @@ fn mode_encoding_is_posix_class_selection() {
                 );
                 for right in [FileRights::DELETE, FileRights::DELETE_CHILD] {
                     let node = Node::writable(kind);
-                    assert_eq!(
-                        decide(subject, &sd, right, node, Operation::Use),
+                    let expected = if kind_rights(kind).contains(right) {
                         Decision::Undecided
-                    );
+                    } else {
+                        Decision::Deny
+                    };
+                    assert_eq!(decide(subject, &sd, right, node, Operation::Use), expected);
                 }
             }
         }
@@ -237,7 +271,7 @@ fn fail_closed_forms_grant_non_owners_nothing() {
         let posix = with_acl(0o757, HostAcl::Posix);
         assert_eq!(
             allowed(&owner, &posix, kind),
-            STAT | class_rights(0o7, kind) | OWNER_STANDING_RIGHTS
+            (STAT | class_rights(0o7, kind) | STANDING) & kind_rights(kind)
         );
         assert_eq!(allowed(&member, &posix, kind), STAT);
         assert_eq!(allowed(&other, &posix, kind), STAT);
@@ -289,12 +323,16 @@ fn read_only_nodes_refuse_storage_changes_before_privileges() {
     for kind in KINDS {
         for read_only in [ReadOnly::Mount, ReadOnly::Object] {
             let node = Node { kind, read_only };
-            let exempt = if read_only == ReadOnly::Mount && kind.moves_data_not_storage() {
+            let exempt = if read_only == ReadOnly::Mount
+                && matches!(
+                    kind,
+                    NodeKind::Device | NodeKind::Fifo | NodeKind::Socket | NodeKind::AnonymousInode
+                ) {
                 data
             } else {
                 FileRights::empty()
             };
-            let refused = READ_ONLY_REFUSED_RIGHTS - exempt;
+            let refused = REFUSED - exempt;
             for subject in [&owner, &root] {
                 let access = check(subject, &sd, FileRights::all(), node, Operation::Use);
                 assert_eq!(access.read_only, refused, "{kind:?} {read_only:?}");
@@ -358,6 +396,16 @@ fn privileges_grant_their_rights_under_their_conditions() {
         allowed(&privileged(Privileges::READ_ANY), &empty, RegularFile),
         read
     );
+    // A mode grants everyone `STAT`, so check what the privileges alone grant.
+    let granted = |privileges| {
+        let node = Node::writable(RegularFile);
+        privilege_rights(&privileged(privileges), &empty, node, Operation::Use)
+    };
+    assert_eq!(granted(Privileges::READ_ANY), read);
+    assert_eq!(
+        granted(Privileges::ACT_AS_OWNER),
+        STANDING - FileRights::WRITE_OWNER
+    );
 
     let traverse = |privileges, kind, op| {
         let node = Node::writable(kind);
@@ -392,22 +440,20 @@ fn privileges_grant_their_rights_under_their_conditions() {
         );
     }
 
-    let write = FileRights::WRITE
-        | FileRights::APPEND
-        | FileRights::REMOVE
-        | FileRights::TOUCH
-        | FileRights::REPARENT
-        | FileRights::WRITE_XATTR;
+    let file_write =
+        FileRights::WRITE | FileRights::APPEND | FileRights::TOUCH | FileRights::WRITE_XATTR;
+    let write = file_write | FileRights::REMOVE | FileRights::REPARENT;
     let write_any = privileged(Privileges::WRITE_ANY);
-    assert_eq!(allowed(&write_any, &empty, RegularFile), STAT | write);
+    assert_eq!(allowed(&write_any, &empty, RegularFile), STAT | file_write);
+    assert_eq!(allowed(&write_any, &empty, Directory), STAT | write);
     let read_write = privileged(Privileges::WRITE_ANY | Privileges::READ_ANY);
     assert_eq!(
         allowed(&read_write, &empty, RegularFile),
-        read | write | FileRights::LINK
+        read | file_write | FileRights::LINK
     );
     assert_eq!(
         allowed(&read_write, &descriptor(0o4000), RegularFile),
-        read | write
+        read | file_write
     );
     assert_eq!(allowed(&read_write, &empty, Directory), read | write);
 
@@ -428,7 +474,7 @@ fn privileges_grant_their_rights_under_their_conditions() {
     let act_as_owner = privileged(Privileges::ACT_AS_OWNER);
     assert_eq!(
         allowed(&act_as_owner, &empty, RegularFile),
-        STAT | (OWNER_STANDING_RIGHTS - FileRights::WRITE_OWNER)
+        STAT | (STANDING - FileRights::WRITE_OWNER)
     );
     assert!(has_owner_standing(&act_as_owner, &empty));
     let operations = privileged(Privileges::SET_ANY_OWNER | Privileges::MANAGE_VIEWS);
@@ -598,6 +644,47 @@ fn deletion_rule_honours_fail_closed_delete_denials() {
     let mut posix = Removing::new(subject(user(2), group(2)), 0o777);
     posix.entry.host_acl = HostAcl::Posix;
     assert_eq!(posix.removal(), Removal::Allowed);
+
+    // An NFSv4 directory denies `DELETE_CHILD`, which outweighs `REMOVE` even from a privilege; a
+    // macOS directory's `delete_child` is `REMOVE`, which `WRITE_ANY` grants.
+    let write_any = privileged(Privileges::WRITE_ANY);
+    let mut nfs4 = Removing::new(write_any.clone(), 0o777);
+    nfs4.parent.host_acl = HostAcl::Nfs4 {
+        owner_writes_security: true,
+    };
+    assert_eq!(nfs4.removal(), Removal::Denied);
+    nfs4.subject = privileged(Privileges::DELETE_ANY);
+    assert_eq!(nfs4.removal(), Removal::Allowed);
+    let mut macos = Removing::new(write_any, 0o777);
+    macos.parent.host_acl = HostAcl::MacOs;
+    assert_eq!(macos.removal(), Removal::Allowed);
+}
+
+#[test]
+fn rights_apply_only_to_their_kinds() {
+    use NodeKind::{Directory, RegularFile};
+    let node = Node::writable(RegularFile);
+    let write_any = privileged(Privileges::WRITE_ANY);
+    for right in [
+        FileRights::REMOVE,
+        FileRights::REPARENT,
+        FileRights::DELETE_CHILD,
+    ] {
+        let decision = decide(&write_any, &descriptor(0o777), right, node, Operation::Use);
+        assert_eq!(decision, Decision::Deny, "{right:?}");
+    }
+    let owner = subject(user(1), group(1));
+    for subject in [&owner, &privileged(Privileges::ACT_AS_OWNER)] {
+        let directory = Node::writable(Directory);
+        let link = decide(
+            subject,
+            &descriptor(0o777),
+            FileRights::LINK,
+            directory,
+            Operation::Use,
+        );
+        assert_eq!(link, Decision::Deny);
+    }
 }
 
 #[test]

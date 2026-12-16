@@ -151,6 +151,23 @@ pub const DEFAULT_UID: u32 = 1000;
 /// The gid a launch runs as unless its channel names one.
 pub const DEFAULT_GID: u32 = 1000;
 
+/// The most distinct supplementary groups a launch holds, Linux's `NGROUPS_MAX`.
+pub const MAX_GROUPS: usize = 65_536;
+
+/// Error building a POSIX launch.
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PosixLaunchError {
+    /// The uid, the gid or a supplementary group is `u32::MAX`, `(uid_t)-1`, which names no one.
+    #[error("the id {0} is reserved")]
+    ReservedId(u32),
+    /// The launch has more than [`MAX_GROUPS`] distinct supplementary groups.
+    #[error("more than {MAX_GROUPS} supplementary groups")]
+    TooManyGroups,
+    /// The broker's model refuses the launch.
+    #[error(transparent)]
+    Refused(#[from] SecurityError),
+}
+
 /// Builds the launch of a root process that runs as `uid` and `gid`, with the supplementary
 /// groups `groups`, in any order and possibly repeated, as `flavor` encodes them in `domains`.
 ///
@@ -164,20 +181,26 @@ pub const DEFAULT_GID: u32 = 1000;
 ///
 /// # Errors
 ///
-/// Returns the [`SecurityError`] refusing the launch, such as
-/// [`SecurityError::BindingTooLarge`] for more than
-/// [`MAX_BINDING`](litebox_broker_protocol::security::MAX_BINDING) groups.
+/// Returns [`PosixLaunchError::ReservedId`] if any id is `u32::MAX`,
+/// [`PosixLaunchError::TooManyGroups`] for more than [`MAX_GROUPS`] distinct groups, whatever the
+/// uid, and [`PosixLaunchError::Refused`] if the model refuses the launch.
 pub fn posix_launch(
     flavor: GuestFlavor,
     domains: PosixDomains,
     uid: u32,
     gid: u32,
     groups: &[u32],
-) -> Result<Launch, SecurityError> {
+) -> Result<Launch, PosixLaunchError> {
+    if let Some(&id) = [uid, gid].iter().chain(groups).find(|&&id| id == u32::MAX) {
+        return Err(PosixLaunchError::ReservedId(id));
+    }
     let groups: PrincipalSet = groups
         .iter()
         .map(|&gid| domains.group_principal(gid))
         .collect();
+    if groups.len() > MAX_GROUPS {
+        return Err(PosixLaunchError::TooManyGroups);
+    }
     let root = uid == 0;
     let privileges = if root {
         flavor.root_privileges()
@@ -239,12 +262,11 @@ mod tests {
 
     use litebox_broker_protocol::security::{
         Credential, DomainId, MAX_BINDING, MAX_CREDENTIAL_SIZE, Pattern, PrincipalSet, Privileges,
-        SecurityError,
     };
 
     use super::{
-        DEFAULT_GID, DEFAULT_UID, GuestFlavor, PosixDomains, PresentationError,
-        default_posix_launch, posix_launch,
+        DEFAULT_GID, DEFAULT_UID, GuestFlavor, MAX_GROUPS, PosixDomains, PosixLaunchError,
+        PresentationError, default_posix_launch, posix_launch,
     };
 
     const DOMAINS: PosixDomains = PosixDomains::DEFAULT;
@@ -334,11 +356,35 @@ mod tests {
         assert!(encoded.len() <= MAX_CREDENTIAL_SIZE as usize);
         assert_eq!(Credential::from_bytes(&encoded).unwrap(), credential);
 
-        let too_many: Vec<u32> = (0..=u32::try_from(MAX_BINDING).unwrap()).collect();
-        assert_eq!(
-            posix_launch(GuestFlavor::Linux, DOMAINS, 1000, 1000, &too_many),
-            Err(SecurityError::BindingTooLarge)
-        );
+        // Root binds no group, but holds no more groups than anyone else.
+        let root = posix_launch(GuestFlavor::Linux, DOMAINS, 0, 0, &groups).unwrap();
+        assert_eq!(root.subject.identities.len(), MAX_GROUPS);
+        // Repeats count once.
+        let repeated: Vec<u32> = groups.iter().chain(&[0]).copied().collect();
+        assert!(posix_launch(GuestFlavor::Linux, DOMAINS, 1000, 1000, &repeated).is_ok());
+        let too_many: Vec<u32> = (0..=u32::try_from(MAX_GROUPS).unwrap()).collect();
+        for uid in [1000, 0] {
+            assert_eq!(
+                posix_launch(GuestFlavor::Linux, DOMAINS, uid, 1000, &too_many),
+                Err(PosixLaunchError::TooManyGroups)
+            );
+        }
+    }
+
+    #[test]
+    fn launch_refuses_the_reserved_id() {
+        for (uid, gid, groups) in [
+            (u32::MAX, 0, &[][..]),
+            (0, u32::MAX, &[]),
+            (1000, 1000, &[4, u32::MAX]),
+        ] {
+            assert_eq!(
+                posix_launch(GuestFlavor::Linux, DOMAINS, uid, gid, groups),
+                Err(PosixLaunchError::ReservedId(u32::MAX))
+            );
+        }
+        let highest = u32::MAX - 1;
+        assert!(posix_launch(GuestFlavor::Linux, DOMAINS, highest, highest, &[highest]).is_ok());
     }
 
     #[test]
