@@ -14,7 +14,7 @@ use spin::{Mutex, MutexGuard};
 use crate::{
     BrokerCoreLimits, BrokerError, BrokerProcess,
     fs::shared_storage::{CreateSharedMemoryError, SharedFileMemoryProvider, SharedFileObject},
-    id::{IdAllocator, MAX_ALLOCATED_ID},
+    id::{Id, IdAllocator, MAX_ALLOCATED_ID},
     object::ObjectRights,
     pid_namespace::PerNamespaceIds,
     quota,
@@ -108,12 +108,12 @@ impl SegmentIds {
 /// A reserved ID, freed when its segment is dropped.
 struct IdLease {
     ids: Arc<SegmentIds>,
-    id: u32,
+    id: Id,
 }
 
 impl Drop for IdLease {
     fn drop(&mut self) {
-        self.ids.allocator.lock().release(self.id);
+        self.ids.allocator.lock().release(self.id.value());
     }
 }
 
@@ -606,7 +606,7 @@ impl<'a> Caller<'a> {
         {
             return Ok(found?);
         }
-        let number = SegmentId(id.id);
+        let number = SegmentId(id.id.value());
         // Live segments never outnumber the slots, which `max_segments` IDs bound.
         let slot = registry
             .take_slot(
@@ -1126,7 +1126,7 @@ mod tests {
         let ids = Arc::new(SegmentIds::with_id_range(2, 3).unwrap());
         let first = ids.reserve().ok().unwrap();
         let second = ids.reserve().ok().unwrap();
-        assert_eq!((first.id, second.id), (1, 2));
+        assert_eq!((first.id.value(), second.id.value()), (1, 2));
         assert!(matches!(
             ids.reserve(),
             Err(Failure::Segment(SegmentError::NoSpace))
@@ -1134,9 +1134,9 @@ mod tests {
         drop(first);
         // A freed ID waits until the others have been used, then wraps around.
         let last = ids.reserve().ok().unwrap();
-        assert_eq!(last.id, 3);
+        assert_eq!(last.id.value(), 3);
         drop(last);
-        assert_eq!(ids.reserve().ok().unwrap().id, 1);
+        assert_eq!(ids.reserve().ok().unwrap().id.value(), 1);
     }
 
     #[test]

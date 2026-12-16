@@ -33,7 +33,7 @@ use vstd::std_specs::iter::{IteratorSpec, rev_post};
 #[path = "specs/external/pid_namespace.rs"]
 mod external_specs;
 
-use crate::id::{IdAllocator, MAX_ALLOCATED_ID};
+use crate::id::{Id, IdAllocator, MAX_ALLOCATED_ID};
 use crate::process::BrokerThreadInfo;
 use crate::process_group::ControllingTerminals;
 use crate::quota::QuotaReservation;
@@ -281,7 +281,7 @@ impl PidNamespace {
 #[verus_verify]
 pub(crate) struct PerNamespaceIds {
     /// Each namespace and the ID allocated in it, own namespace first.
-    ids_by_namespace: Box<[(Arc<PidNamespace>, u32)]>,
+    ids_by_namespace: Box<[(Arc<PidNamespace>, Id)]>,
 }
 
 impl PerNamespaceIds {
@@ -304,7 +304,7 @@ impl PerNamespaceIds {
                 Ok(id) => ids_by_namespace.push((Arc::clone(namespace), id)),
                 Err(error) => {
                     for (namespace, id) in &ids_by_namespace {
-                        namespace.id_allocator.lock().release(*id);
+                        namespace.id_allocator.lock().release(id.value());
                     }
                     return Err(error);
                 }
@@ -318,7 +318,7 @@ impl PerNamespaceIds {
 
     /// Returns the ID in its own namespace.
     pub(crate) fn own_id(&self) -> u32 {
-        self.ids_by_namespace[0].1
+        self.ids_by_namespace[0].1.value()
     }
 
     /// Returns its own namespace, the innermost one it has an ID in.
@@ -332,7 +332,7 @@ impl PerNamespaceIds {
         let own_level = self.namespace().level();
         let index = own_level.checked_sub(pid_namespace.level())?;
         let (namespace, id) = self.ids_by_namespace.get(usize::try_from(index).ok()?)?;
-        core::ptr::eq(Arc::as_ptr(namespace), pid_namespace).then_some(*id)
+        core::ptr::eq(Arc::as_ptr(namespace), pid_namespace).then_some(id.value())
     }
 
     /// Each namespace and the ID in it, own namespace first.
@@ -345,7 +345,7 @@ impl PerNamespaceIds {
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Arc<PidNamespace>, u32)> {
         self.ids_by_namespace
             .iter()
-            .map(|(namespace, id)| (namespace, *id))
+            .map(|(namespace, id)| (namespace, id.value()))
     }
 
     /// Adds a user of every ID, so none is reused until a matching
