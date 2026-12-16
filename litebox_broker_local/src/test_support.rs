@@ -3,7 +3,7 @@
 
 //! Test-only construction helpers for active broker-local associations.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 
 use litebox_broker_protocol::{ProcessId, ThreadId};
 use litebox_broker_transport::channel::LocalCallChannel;
@@ -47,5 +47,11 @@ pub fn test_broker_local_with_process_id<Channel>(
 where
     Channel: LocalCallChannel,
 {
-    BrokerLocal::new(channel, process_id, TEST_THREAD_ID, shared_memory)
+    BrokerLocal::new(
+        channel,
+        process_id,
+        TEST_THREAD_ID,
+        Vec::new(),
+        shared_memory,
+    )
 }

@@ -1552,7 +1552,7 @@ mod tests {
             let child = process
                 .allocate_child_process(AllocateChildRequest {
                     vfork: true,
-                    ..AllocateChildRequest::default()
+                    ..AllocateChildRequest::new(process.initial_thread_id())
                 })
                 .unwrap()
                 .process_id;

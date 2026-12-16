@@ -747,7 +747,7 @@ mod tests {
     /// `broker`.
     fn process(broker: &TestBroker, parent: Option<&BrokerProcess>) -> Arc<BrokerProcess> {
         match parent {
-            Some(parent) => parent.create_child(parent.pid_namespace(), false),
+            Some(parent) => parent.create_test_child(parent.pid_namespace(), false),
             None => broker.create_process(CallerCredential::Unauthenticated),
         }
         .unwrap()
@@ -841,7 +841,7 @@ mod tests {
             Err(BrokerError::UnknownObject)
         );
         let pending = root
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(root.initial_thread_id()))
             .unwrap()
             .process_id;
         super::create_session(&root, pending).unwrap();
@@ -871,7 +871,7 @@ mod tests {
         let broker = broker();
         *broker.pid_namespace.id_allocator.lock() = IdAllocator::new(6).unwrap();
         let allocate = |parent: Option<&BrokerProcess>| match parent {
-            Some(parent) => parent.create_child(parent.pid_namespace(), false),
+            Some(parent) => parent.create_test_child(parent.pid_namespace(), false),
             None => broker.create_process(CallerCredential::Unauthenticated),
         };
         let leader = allocate(None).unwrap();
@@ -1110,7 +1110,7 @@ mod tests {
         let (broker, stdio) = terminal_broker();
         *broker.pid_namespace.id_allocator.lock() = IdAllocator::new(6).unwrap();
         let allocate = |parent: Option<&BrokerProcess>| match parent {
-            Some(parent) => parent.create_child(parent.pid_namespace(), false),
+            Some(parent) => parent.create_test_child(parent.pid_namespace(), false),
             None => broker.create_process(CallerCredential::Unauthenticated),
         };
         let root = allocate(None).unwrap();
@@ -1273,7 +1273,7 @@ mod tests {
         // it starts, here through a pseudo-terminal manager.
         let manager = open(&root, "/dev/ptmx", FileOpenFlags::NONE);
         let pending = root
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(root.initial_thread_id()))
             .unwrap()
             .process_id;
         assert_eq!(

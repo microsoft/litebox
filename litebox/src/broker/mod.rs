@@ -32,6 +32,9 @@ use litebox_broker_protocol::process_group::{ProcessGroupError, ProcessGroupMemb
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::{READY_EVENT_SIZE, ReadyEvent};
+use litebox_broker_protocol::security::{
+    CommitRejection, CommitScope, Credential, CredentialRef, CredentialVersion, MAX_CREDENTIAL_SIZE,
+};
 use litebox_broker_protocol::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
@@ -299,9 +302,34 @@ pub(crate) trait BrokerControl: SegmentControl + KeyControl {
         fd: GuestFd,
     ) -> core::result::Result<core::result::Result<(), ProcessGroupError>, BrokerControlError>;
 
-    fn create_thread(&self, io: CloneIo) -> core::result::Result<ThreadId, BrokerControlError>;
+    fn create_thread(
+        &self,
+        creator: ThreadId,
+        io: CloneIo,
+    ) -> core::result::Result<ThreadId, BrokerControlError>;
 
     fn exit_thread(&self, thread_id: ThreadId) -> core::result::Result<(), BrokerControlError>;
+
+    fn take_over_initial_thread(
+        &self,
+        thread_id: ThreadId,
+    ) -> core::result::Result<(), BrokerControlError>;
+
+    fn read_credential(
+        &self,
+        holder: CredentialRef,
+    ) -> core::result::Result<(CredentialVersion, Credential), BrokerControlError>;
+
+    fn commit_credential(
+        &self,
+        holder: CredentialRef,
+        version: CredentialVersion,
+        scope: CommitScope,
+        credential: &Credential,
+    ) -> core::result::Result<
+        core::result::Result<CredentialVersion, CommitRejection>,
+        BrokerControlError,
+    >;
 
     fn fill_random(
         &self,
@@ -1221,12 +1249,47 @@ where
         self.request(|local| local.set_controlling_terminal(io, fd))
     }
 
-    fn create_thread(&self, io: CloneIo) -> core::result::Result<ThreadId, BrokerControlError> {
-        self.request(|local| local.create_thread(io))
+    fn create_thread(
+        &self,
+        creator: ThreadId,
+        io: CloneIo,
+    ) -> core::result::Result<ThreadId, BrokerControlError> {
+        self.request(|local| local.create_thread(creator, io))
     }
 
     fn exit_thread(&self, thread_id: ThreadId) -> core::result::Result<(), BrokerControlError> {
         self.request(|local| local.exit_thread(thread_id))
+    }
+
+    fn take_over_initial_thread(
+        &self,
+        thread_id: ThreadId,
+    ) -> core::result::Result<(), BrokerControlError> {
+        self.request(|local| local.take_over_initial_thread(thread_id))
+    }
+
+    fn read_credential(
+        &self,
+        holder: CredentialRef,
+    ) -> core::result::Result<(CredentialVersion, Credential), BrokerControlError> {
+        let lease = self.acquire_shared_buffer(MAX_CREDENTIAL_SIZE as usize)?;
+        self.request(|local| local.read_credential(holder, lease.sequence()))
+    }
+
+    fn commit_credential(
+        &self,
+        holder: CredentialRef,
+        version: CredentialVersion,
+        scope: CommitScope,
+        credential: &Credential,
+    ) -> core::result::Result<
+        core::result::Result<CredentialVersion, CommitRejection>,
+        BrokerControlError,
+    > {
+        let lease = self.acquire_shared_buffer(MAX_CREDENTIAL_SIZE as usize)?;
+        self.request(|local| {
+            local.commit_credential(holder, version, scope, credential, lease.sequence())
+        })
     }
 
     fn fill_random(

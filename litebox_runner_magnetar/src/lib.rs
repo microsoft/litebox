@@ -42,6 +42,7 @@ use litebox_broker_core::random::{RandomProvider, RandomProviderError};
 use litebox_broker_core::stdio::{StdioOutputStream, StdioProvider, StdioProviderError};
 use litebox_broker_core::{ObjectRights, PolicyEngine};
 use litebox_broker_in_process::InProcessBrokerBuilder;
+use litebox_common_linux::launch::{self, GuestFlavor, PosixDomains};
 use litebox_common_linux::program_startup::{InheritedCwd, PendingSignalQueues};
 use litebox_common_linux::signal::SigSet;
 use litebox_common_linux::{PtRegs, TaskParams};
@@ -177,8 +178,16 @@ fn run(
     )
     .build(platform)
     .map_err(|error| describe("cannot start the broker", &error))?;
+    let launch = launch::posix_launch(
+        GuestFlavor::Linux,
+        PosixDomains::DEFAULT,
+        GUEST_UID,
+        GUEST_GID,
+        &[],
+    )
+    .map_err(|error| describe("cannot build the launch", &error))?;
     let (litebox, process_id, initial_thread) = broker
-        .create_root_process()
+        .create_root_process(launch)
         .map_err(|error| describe("cannot create the process", &error))?;
     let pid = i32::try_from(process_id.0).map_err(|_| "the process ID is not a pid_t")?;
     let shim =

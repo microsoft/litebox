@@ -1241,7 +1241,7 @@ fn duplicated_references_share_one_socket() {
     let fixture = Fixture::new();
     let child = fixture
         .process
-        .create_child(fixture.process.pid_namespace(), false)
+        .create_test_child(fixture.process.pid_namespace(), false)
         .unwrap();
     let (first, second) = fixture.pair(SocketType::Stream);
     let duplicated = fixture

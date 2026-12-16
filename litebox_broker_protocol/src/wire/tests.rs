@@ -28,10 +28,11 @@ use crate::key::{
     SearchKeyRequest, UnlinkKeyRequest,
 };
 use crate::message::{
-    BrokerOperation, BrokerResult, FileRequest, FileResponse, KeyRequest, KeyResponse,
-    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse,
-    ReadinessNotification, SegmentRequest, SegmentResponse, SharedFutexRequest,
-    SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
+    BrokerOperation, BrokerResult, CredentialRequest, CredentialResponse, FileRequest,
+    FileResponse, KeyRequest, KeyResponse, ProcessGroupRequest, ProcessGroupResponse,
+    ProcessRequest, ProcessResponse, ReadinessNotification, SegmentRequest, SegmentResponse,
+    SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest,
+    ThreadResponse,
 };
 use crate::process::{
     AllocateChildRequest, ChildExit, ChildSelector, ChildWaitMode, CloneIo, CpuTime,
@@ -49,6 +50,10 @@ use crate::process_group::{
 use crate::readiness::ReadinessFlags;
 use crate::readiness_queue::{
     ReadinessQueueEntryFlags, ReadinessQueueError, ReadinessQueueInterest,
+};
+use crate::security::{
+    CommitCredentialRequest, CommitScope, CredentialRef, CredentialSnapshot, CredentialVersion,
+    MAX_CREDENTIAL_SIZE, ReadCredentialRequest, SecurityError,
 };
 use crate::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
@@ -693,13 +698,29 @@ fn request_codec_round_trips_all_variants() {
             cloexec: true,
             unshare: true
         }),
-        BrokerOperation::Thread(ThreadRequest::Create(CloneIo {
-            source: IoTarget::Thread(ThreadId(32)),
-            share_fs: true,
-            share_files: false
-        })),
+        BrokerOperation::Thread(ThreadRequest::Create {
+            creator: thread_id(3),
+            io: CloneIo {
+                source: IoTarget::Thread(ThreadId(32)),
+                share_fs: true,
+                share_files: false
+            }
+        }),
         BrokerOperation::Thread(ThreadRequest::Exit(thread_id(u32::MAX))),
+        BrokerOperation::Thread(ThreadRequest::TakeOverInitial(thread_id(4))),
+        BrokerOperation::Credential(CredentialRequest::Read(ReadCredentialRequest {
+            holder: CredentialRef::Thread(thread_id(5)),
+            buffer: sequence(2, 9),
+        })),
+        BrokerOperation::Credential(CredentialRequest::Commit(CommitCredentialRequest {
+            holder: CredentialRef::PendingChild(process_id(6)),
+            version: CredentialVersion(u64::MAX),
+            scope: CommitScope::Shared,
+            length: 7,
+            buffer: sequence(3, 11),
+        })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
+            creator: thread_id(1),
             new_pid_namespace: None,
             sibling: false,
             inherit_segment_attachments: true,
@@ -707,6 +728,7 @@ fn request_codec_round_trips_all_variants() {
             io: CloneIo::SHARE,
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
+            creator: thread_id(2),
             new_pid_namespace: Some(PidNamespaceOptions::new(true, false)),
             sibling: true,
             inherit_segment_attachments: false,
@@ -714,6 +736,7 @@ fn request_codec_round_trips_all_variants() {
             io: CloneIo::default(),
         })),
         BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
+            creator: thread_id(u32::MAX),
             new_pid_namespace: Some(PidNamespaceOptions::new(false, true)),
             sibling: false,
             inherit_segment_attachments: false,
@@ -1197,12 +1220,14 @@ fn handshake_response_codec_round_trips_all_variants() {
             broker_protocol_version: ProtocolVersion(1),
             process_id: process_id(1),
             initial_thread_id: thread_id(2),
+            presentation: sequence(1, 2),
             startup: None,
         },
         BrokerHandshakeResponse::Negotiated {
             broker_protocol_version: ProtocolVersion(1),
             process_id: process_id(7),
             initial_thread_id: thread_id(8),
+            presentation: sequence(1, 8),
             startup: Some(ProcessStartupDescriptor {
                 buffer: sequence(0, 37),
             }),
@@ -1300,6 +1325,20 @@ fn response_codec_round_trips_all_variants() {
         })),
         BrokerResult::Thread(ThreadResponse::Create(thread_id(17))),
         BrokerResult::Thread(ThreadResponse::Exit),
+        BrokerResult::Thread(ThreadResponse::TakeOverInitial),
+        BrokerResult::Credential(CredentialResponse::Read(CredentialSnapshot {
+            version: CredentialVersion(1),
+            length: 300,
+        })),
+        BrokerResult::Credential(CredentialResponse::Committed(CredentialVersion(2))),
+        BrokerResult::Credential(CredentialResponse::Conflict(CredentialSnapshot {
+            version: CredentialVersion(3),
+            length: MAX_CREDENTIAL_SIZE,
+        })),
+        BrokerResult::Credential(CredentialResponse::Refused(SecurityError::NotRestriction)),
+        BrokerResult::Credential(CredentialResponse::Refused(
+            SecurityError::CredentialTooLarge,
+        )),
         BrokerResult::ObjectClosed,
         BrokerResult::Readiness(ReadinessFlags::READ),
         BrokerResult::Readiness(ReadinessFlags::WRITE),
@@ -2028,7 +2067,10 @@ fn decode_rejects_malformed_request_frames() {
 
     let mut unknown_thread_request = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
-        operation: BrokerOperation::Thread(ThreadRequest::Create(CloneIo::SHARE)),
+        operation: BrokerOperation::Thread(ThreadRequest::Create {
+            creator: thread_id(1),
+            io: CloneIo::SHARE,
+        }),
     });
     unknown_thread_request[10] = 0xff;
     assert_eq!(
@@ -2078,6 +2120,7 @@ fn decode_rejects_malformed_request_frames() {
     let allocate_child = encode_request(&BrokerRequest {
         request_id: TEST_REQUEST_ID,
         operation: BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
+            creator: thread_id(9),
             new_pid_namespace: Some(PidNamespaceOptions::new(true, true)),
             sibling: true,
             inherit_segment_attachments: true,
@@ -2085,15 +2128,18 @@ fn decode_rejects_malformed_request_frames() {
             io: CloneIo::default(),
         })),
     });
-    assert_eq!(allocate_child[10..], [0, 1, 1, 1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(
+        allocate_child[10..],
+        [0, 9, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0]
+    );
     for (index, value) in [
-        (11, 2),
-        (12, 0b100),
-        (12, 0x80),
-        (13, 2),
-        (14, 2),
         (15, 2),
-        (16, 2),
+        (16, 0b100),
+        (16, 0x80),
+        (17, 2),
+        (18, 2),
+        (19, 2),
+        (20, 2),
     ] {
         let mut invalid_allocate_child = allocate_child.clone();
         invalid_allocate_child[index] = value;
@@ -2483,6 +2529,7 @@ fn decode_rejects_malformed_handshake_response_frames() {
         broker_protocol_version: ProtocolVersion(1),
         process_id: process_id(1),
         initial_thread_id: thread_id(2),
+        presentation: sequence(1, 2),
         startup: None,
     };
     let mut invalid_startup = encode_handshake_response(&negotiated);
@@ -2511,12 +2558,14 @@ fn decode_rejects_malformed_response_frames() {
             broker_protocol_version: ProtocolVersion(1),
             process_id: process_id(1),
             initial_thread_id: thread_id(2),
+            presentation: sequence(1, 2),
             startup: None,
         },
         BrokerHandshakeResponse::Negotiated {
             broker_protocol_version: ProtocolVersion(1),
             process_id: process_id(2),
             initial_thread_id: thread_id(3),
+            presentation: sequence(1, 3),
             startup: Some(ProcessStartupDescriptor {
                 buffer: sequence(0, 5),
             }),

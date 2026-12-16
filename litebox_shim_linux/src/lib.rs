@@ -1983,8 +1983,12 @@ mod test_utils {
     use super::*;
 
     impl<Platform: ShimPlatform> GlobalState<Platform> {
-        /// Make a new task with default values for testing.
-        pub(crate) fn new_test_task(self: Arc<Self>) -> Task<Platform> {
+        /// Make a new main task of a process with default values for testing, holding the
+        /// process's `initial_thread`.
+        pub(crate) fn new_test_task(
+            self: Arc<Self>,
+            initial_thread: litebox::thread::Thread,
+        ) -> Task<Platform> {
             let pid = self.process_id;
             let credentials = Arc::new(syscalls::process::Credentials {
                 uid: 0,
@@ -2002,7 +2006,7 @@ mod test_utils {
                 litebox_thread: Cell::new(None),
                 thread: syscalls::process::ThreadState::new_process(
                     pid,
-                    None,
+                    Some(initial_thread),
                     &signals,
                     syscalls::process::ResourceLimits::<Platform>::default_values(),
                 ),
@@ -2020,7 +2024,11 @@ mod test_utils {
     impl<Platform: ShimPlatform> Task<Platform> {
         /// Returns a clone of this task with a new TID for testing.
         pub(crate) fn clone_for_test(&self) -> Option<Self> {
-            let litebox_thread = self.global.litebox.create_thread().ok()?;
+            let litebox_thread = self
+                .global
+                .litebox
+                .create_thread(self.broker_thread_id())
+                .ok()?;
             let tid = i32::try_from(litebox_thread.id())
                 .expect("the assigned thread ID must fit Linux pid_t");
             let signals = self.signals.clone_for_new_task();

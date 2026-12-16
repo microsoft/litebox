@@ -24,6 +24,7 @@ pub mod errno;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub mod hwcap;
 pub mod keyctl;
+pub mod launch;
 pub mod loader;
 pub mod mm;
 pub mod program_startup;
