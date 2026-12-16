@@ -153,8 +153,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 ] }
 
 [workspace.dependencies]
-# Keep these publications compatible with the release in dev_tools/install_verus.
-vstd = { version = "=0.0.0-2026-11-29-0413", features = ["alloc", "allow_panic"], default-features = false }
+# Keep these publications compatible with the release in dev_tools/install_verus.sh.
+vstd = { version = "=0.0.0-2026-12-13-1030", features = ["alloc", "allow_panic"], default-features = false }
 
 # Retain workspace file/line backtraces, but omit locals/types and dependency
 # debug info to reduce development build artifact sizes.
