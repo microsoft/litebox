@@ -862,7 +862,10 @@ impl VsockTransport for Bridge {
     // Hybrid vsock has no half-close: the host sees only the guest's close.
     fn shutdown_sending(&self, _id: ConnectionId) {}
 
-    fn shutdown_receiving(&self, _id: ConnectionId) {}
+    fn shutdown_receiving(&self, _id: ConnectionId) {
+        // After EOF no stream event may wake the provider to discard unread data.
+        self.wake();
+    }
 
     fn close(&self, id: ConnectionId) {
         let mut state = self.lock();
@@ -1847,6 +1850,22 @@ mod tests {
         assert_eq!(f.receive(socket, 3).unwrap(), b"bye");
         wait_until("reclaimed", || f.connections() == 0);
         assert_eq!(f.receive(socket, 16), None);
+    }
+
+    #[test]
+    fn ended_connections_shut_down_for_reading_are_reclaimed() {
+        let f = Fixture::new();
+        let listener = f.listen(PORT, 4);
+        let (mut stream, _) = f.handshake(PORT);
+        let (socket, _) = f.accept(listener);
+        stream.write_all(b"unread").unwrap();
+        drop(stream);
+        f.wait(socket, READ | HANGUP);
+        let provider = &f.vsock.as_ref().unwrap().provider;
+        wait_until("idle after EOF", || provider.next_deadline().is_none());
+        assert_eq!(f.connections(), 1);
+        f.shutdown(socket, ShutdownMode::Read);
+        wait_until("reclaimed", || f.connections() == 0);
     }
 
     #[cfg(target_os = "linux")]

@@ -336,13 +336,15 @@ struct Publication {
     republish: bool,
 }
 
-/// What a run learned, for `Tcp::update`.
+/// What a run learned, for `Tcp::update` and `Udp::readiness`.
 struct Run<'a> {
     now: Duration,
     /// The connections smoltcp timed out.
     timed_out: &'a [SocketHandle],
     /// The connections TCP segments came for, sorted.
     heard: &'a Heard,
+    /// Source ports of transmitted UDP datagrams, sorted.
+    sent_udp: &'a [u16],
     /// What is left of [`MAX_BUFFER_BYTES`].
     room: usize,
 }
@@ -366,6 +368,8 @@ struct Stack {
     last_run: Duration,
     /// The last run left packets to receive.
     ingress_pending: bool,
+    /// Earliest UDP timeout. Only the readiness pass changes these deadlines.
+    udp_deadline: Option<Duration>,
     /// The connections smoltcp timed out in this run (see
     /// [`Self::egress`]).
     timed_out: Vec<SocketHandle>,
@@ -418,6 +422,7 @@ impl Stack {
             closing: Vec::new(),
             last_run: now,
             ingress_pending: false,
+            udp_deadline: None,
             timed_out: Vec::new(),
             icmp: None,
             publications: Vec::new(),
@@ -470,6 +475,7 @@ impl Stack {
         let at = timestamp(now);
         self.timed_out.clear();
         self.ingress_pending = false;
+        self.udp_deadline = None;
         if let Some((_, device)) = &mut self.ethernet {
             device.expire(at);
         }
@@ -477,23 +483,37 @@ impl Stack {
             self.ingress_pending = self.receive(at) == MAX_FRAMES_PER_RUN;
             self.egress(at);
         }
-        self.reap(now);
+        if self.reap(now) {
+            // Freeing buffer space won't trigger another poll.
+            self.sift();
+        }
         let mut heard = self
             .ethernet
             .as_mut()
             .map_or_default(|(_, device)| core::mem::take(&mut device.heard));
         heard.sort_unstable();
         heard.dedup();
+        let mut sent_udp = self
+            .ethernet
+            .as_mut()
+            .map_or_default(|(_, device)| device.take_sent_udp());
+        sent_udp.sort_unstable();
+        sent_udp.dedup();
         let run = Run {
             now,
             timed_out: &self.timed_out,
             heard: &heard,
+            sent_udp: &sent_udp,
             room: self.sockets.room(),
         };
         for entry in self.entries.values_mut() {
             let (flags, republish) = match &mut entry.kind {
                 Kind::Tcp(tcp) => tcp.update(&mut self.sockets, &run),
-                Kind::Udp(udp) => (udp.readiness(&mut self.sockets, now), false),
+                Kind::Udp(udp) => {
+                    let flags = udp.readiness(&mut self.sockets, &run);
+                    self.udp_deadline = earliest(self.udp_deadline, udp.unsent_deadline());
+                    (flags, false)
+                }
             };
             entry.update(flags, republish, &mut self.publications);
         }
@@ -599,20 +619,22 @@ impl Stack {
             .min(),
             None => None,
         };
-        let closing = self.closing.iter().map(|closing| closing.deadline).min();
+        let closing = self.closing.iter().map(|closing| closing.deadline);
         let held = self
             .ethernet
             .as_ref()
             .is_some_and(|(_, device)| device.holds_packet());
         let pending = (self.ingress_pending || held).then_some(Duration::ZERO);
-        earliest(external.map(instant), earliest(closing, pending))
+        let local = closing.chain(self.udp_deadline).chain(pending).min();
+        earliest(external.map(instant), local)
     }
 
-    /// Removes retired sockets whose connections ended. Beyond
-    /// [`MAX_CLOSING`], resets the oldest, as Linux beyond
+    /// Returns whether any retired sockets were removed.
+    /// Beyond [`MAX_CLOSING`], resets the oldest, as Linux beyond
     /// `tcp_max_orphans`, and removes them as the next run has sent that.
-    fn reap(&mut self, now: Duration) {
+    fn reap(&mut self, now: Duration) -> bool {
         use smoltcp::socket::tcp::State;
+        let before = self.closing.len();
         let sockets = &mut self.sockets;
         self.closing.retain(|closing| {
             let socket = sockets.tcp(closing.handle);
@@ -652,6 +674,7 @@ impl Stack {
             socket.abort();
             true
         });
+        self.closing.len() != before
     }
 
     /// Hands a retired TCP socket over to finish its connection: with a
