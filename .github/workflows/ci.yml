@@ -1051,6 +1051,10 @@ jobs:
           # - `dev_tools/compat_scanner` is a host-side development tool, and
           #   thus can safely use std.
           #
+          # - `dev_tools/explicit_drop_checker` is a host-side development
+          #   tool that confirms verified code does not forget an explicit drop
+          #   it needs for verification, and thus can safely use std.
+          #
           # - `dev_tools/guest_service_test_client` is a host-side test tool
           #   for the stacked runners, and thus can safely use std.
           #
@@ -1104,6 +1108,7 @@ jobs:
             -not -path './dev_test_support/Cargo.toml' \
             -not -path './dev_bench/Cargo.toml' \
             -not -path './dev_tools/compat_scanner/Cargo.toml' \
+            -not -path './dev_tools/explicit_drop_checker/Cargo.toml' \
             -not -path './dev_tools/guest_service_test_client/Cargo.toml' \
             -not -path './dev_tools/magnetar_pack/Cargo.toml' \
             -not -path './dev_tools/magnetar_run/Cargo.toml' \
