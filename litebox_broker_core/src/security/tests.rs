@@ -1,0 +1,669 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+use litebox_broker_protocol::security::{DomainId, PrincipalSet};
+
+use super::*;
+
+const USERS: DomainId = DomainId(0);
+const GROUPS: DomainId = DomainId(1);
+
+const STAT: FileRights = FileRights::READ_ATTRIBUTES.union(FileRights::READ_SECURITY);
+const KINDS: [NodeKind; 7] = [
+    NodeKind::RegularFile,
+    NodeKind::Directory,
+    NodeKind::SymbolicLink,
+    NodeKind::Device,
+    NodeKind::Fifo,
+    NodeKind::Socket,
+    NodeKind::AnonymousInode,
+];
+
+fn user(id: u32) -> Principal {
+    Principal::new(USERS, id)
+}
+
+fn group(id: u32) -> Principal {
+    Principal::new(GROUPS, id)
+}
+
+fn principals(principals: impl IntoIterator<Item = Principal>) -> PrincipalSet {
+    principals.into_iter().collect()
+}
+
+fn subject(owner: Principal, group: Principal) -> Subject {
+    Subject::new(owner, group)
+}
+
+fn privileged(privileges: Privileges) -> Subject {
+    Subject {
+        privileges,
+        ..subject(user(2), group(2))
+    }
+}
+
+/// A descriptor owned by user 1 and group 1.
+fn descriptor(mode: u16) -> SecurityDescriptor {
+    owned(user(1), group(1), mode)
+}
+
+fn owned(owner: Principal, group: Principal, mode: u16) -> SecurityDescriptor {
+    SecurityDescriptor::from(ModeDescriptor {
+        owner,
+        group,
+        mode: FileMode::from_bits(mode).unwrap(),
+    })
+}
+
+fn with_acl(mode: u16, host_acl: HostAcl) -> SecurityDescriptor {
+    SecurityDescriptor {
+        host_acl,
+        ..descriptor(mode)
+    }
+}
+
+fn allowed(subject: &Subject, descriptor: &SecurityDescriptor, kind: NodeKind) -> FileRights {
+    check(
+        subject,
+        descriptor,
+        FileRights::all(),
+        Node::writable(kind),
+        Operation::Use,
+    )
+    .allowed
+}
+
+/// The rights POSIX gives one class with permission bits `bits` (`rwx` as 4, 2, 1), apart from
+/// the owner's standing rights and those everyone has.
+fn class_rights(bits: u16, kind: NodeKind) -> FileRights {
+    let (read, write, execute) = (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0);
+    let xattrs = matches!(
+        kind,
+        NodeKind::RegularFile | NodeKind::Directory | NodeKind::Socket
+    );
+    let mut rights = FileRights::empty();
+    rights.set(FileRights::READ, read);
+    rights.set(FileRights::READ_XATTR, read && xattrs);
+    rights.set(
+        FileRights::WRITE | FileRights::APPEND | FileRights::TOUCH,
+        write,
+    );
+    rights.set(FileRights::WRITE_XATTR, write && xattrs);
+    rights.set(
+        FileRights::REMOVE | FileRights::REPARENT,
+        write && kind == NodeKind::Directory,
+    );
+    rights.set(FileRights::EXECUTE, execute);
+    rights.set(
+        FileRights::LINK,
+        read && write && kind == NodeKind::RegularFile,
+    );
+    rights
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Class {
+    Owner,
+    Group,
+    Other,
+    /// Holds the group as a deny-only membership only.
+    DenyOnlyGroup,
+}
+
+#[test]
+fn mode_encoding_is_posix_class_selection() {
+    let subjects = [
+        (Class::Owner, subject(user(1), group(9))),
+        (Class::Owner, subject(user(1), group(1))),
+        (
+            Class::Owner,
+            Subject {
+                identities: principals([group(1)]),
+                ..subject(user(1), group(9))
+            },
+        ),
+        (Class::Group, subject(user(2), group(1))),
+        (
+            Class::Group,
+            Subject {
+                identities: principals([group(1), group(5)]),
+                ..subject(user(2), group(9))
+            },
+        ),
+        (Class::Other, subject(user(2), group(9))),
+        (
+            Class::Other,
+            Subject {
+                identities: principals([group(5), Principal::new(DomainId(7), 1)]),
+                deny_only: principals([group(6)]),
+                ..subject(user(2), group(9))
+            },
+        ),
+        (
+            Class::DenyOnlyGroup,
+            Subject {
+                deny_only: principals([group(1)]),
+                ..subject(user(2), group(9))
+            },
+        ),
+    ];
+    for mode in 0..0o1000_u16 {
+        let sd = descriptor(mode);
+        let (owner, group, other) = (mode >> 6, (mode >> 3) & 7, mode & 7);
+        for kind in KINDS {
+            assert!(sd.entries(kind).len() <= MAX_MODE_ENTRIES);
+            for (class, subject) in &subjects {
+                let expected = STAT
+                    | match class {
+                        Class::Owner => class_rights(owner, kind) | OWNER_STANDING_RIGHTS,
+                        Class::Group => class_rights(group, kind),
+                        Class::Other => class_rights(other, kind),
+                        // Group deny entries match, group allow entries do not.
+                        Class::DenyOnlyGroup => class_rights(other & group, kind),
+                    };
+                assert_eq!(
+                    allowed(subject, &sd, kind),
+                    expected,
+                    "mode {mode:o} {kind:?} {class:?}"
+                );
+                for right in [FileRights::DELETE, FileRights::DELETE_CHILD] {
+                    let node = Node::writable(kind);
+                    assert_eq!(
+                        decide(subject, &sd, right, node, Operation::Use),
+                        Decision::Undecided
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn special_bits_are_flags_and_grants() {
+    use NodeKind::{Directory, RegularFile};
+    assert!(descriptor(0o1777).restricted_deletion(Directory));
+    assert!(!descriptor(0o1777).restricted_deletion(RegularFile));
+    assert!(!descriptor(0o0777).restricted_deletion(Directory));
+    assert_eq!(
+        descriptor(0o2775).child_group(Directory),
+        ChildGroup::Parent
+    );
+    assert_eq!(
+        descriptor(0o2775).child_group(RegularFile),
+        ChildGroup::Creator
+    );
+    assert_eq!(
+        descriptor(0o0775).child_group(Directory),
+        ChildGroup::Creator
+    );
+
+    let setuid = descriptor(0o4755);
+    assert_eq!(
+        setuid.run_as_owner_grant(RegularFile),
+        Some(Term::run_as_owner(user(1)))
+    );
+    assert_eq!(setuid.run_as_owner_grant(Directory), None);
+    assert_eq!(setuid.run_as_group_grant(RegularFile), None);
+    assert_eq!(
+        descriptor(0o2715).run_as_group_grant(RegularFile),
+        Some(Term::run_as_group(group(1)))
+    );
+    // Set-group-ID without group execute grants nothing, but is still stored.
+    let locking = descriptor(0o2745);
+    assert_eq!(locking.run_as_group_grant(RegularFile), None);
+    assert!(!locking.has_elevation_grants(RegularFile));
+    assert!(locking.mode.contains(FileMode::SGID));
+    assert!(!descriptor(0o6777).has_elevation_grants(Directory));
+
+    // Elevation grants withhold LINK from rw classes, but not from the owner's standing.
+    let member = subject(user(2), group(1));
+    let other = subject(user(2), group(2));
+    for mode in [0o4666, 0o2676] {
+        let sd = descriptor(mode);
+        assert!(!allowed(&member, &sd, RegularFile).contains(FileRights::LINK));
+        assert!(!allowed(&other, &sd, RegularFile).contains(FileRights::LINK));
+        assert!(allowed(&subject(user(1), group(1)), &sd, RegularFile).contains(FileRights::LINK));
+    }
+    assert!(allowed(&other, &descriptor(0o2666), RegularFile).contains(FileRights::LINK));
+    assert!(!allowed(&other, &descriptor(0o666), Directory).contains(FileRights::LINK));
+}
+
+#[test]
+fn fail_closed_forms_grant_non_owners_nothing() {
+    let owner = subject(user(1), group(1));
+    let member = subject(user(2), group(1));
+    let other = subject(user(2), group(2));
+    for kind in [NodeKind::RegularFile, NodeKind::Directory] {
+        let posix = with_acl(0o757, HostAcl::Posix);
+        assert_eq!(
+            allowed(&owner, &posix, kind),
+            STAT | class_rights(0o7, kind) | OWNER_STANDING_RIGHTS
+        );
+        assert_eq!(allowed(&member, &posix, kind), STAT);
+        assert_eq!(allowed(&other, &posix, kind), STAT);
+
+        for (acl, owner_rights) in [
+            (HostAcl::MacOs, FileRights::WRITE_SECURITY),
+            (
+                HostAcl::Nfs4 {
+                    owner_writes_security: true,
+                },
+                FileRights::WRITE_SECURITY,
+            ),
+            (
+                HostAcl::Nfs4 {
+                    owner_writes_security: false,
+                },
+                FileRights::empty(),
+            ),
+        ] {
+            let sd = with_acl(0o777, acl);
+            assert_eq!(allowed(&owner, &sd, kind), owner_rights, "{acl:?}");
+            assert_eq!(allowed(&member, &sd, kind), FileRights::empty());
+            for subject in [&owner, &other] {
+                let node = Node::writable(kind);
+                let delete = decide(subject, &sd, FileRights::DELETE, node, Operation::Use);
+                assert_eq!(delete, Decision::Deny);
+            }
+            let delete_any = privileged(Privileges::DELETE_ANY | Privileges::EXECUTE_ANY);
+            assert_eq!(allowed(&delete_any, &sd, kind), FileRights::DELETE);
+        }
+    }
+    // Owner standing does not depend on the entries.
+    assert!(has_owner_standing(&owner, &with_acl(0o777, HostAcl::MacOs)));
+}
+
+#[test]
+fn read_only_nodes_refuse_storage_changes_before_privileges() {
+    assert_eq!(ReadOnly::new(true, true), ReadOnly::Object);
+    assert_eq!(ReadOnly::new(true, false), ReadOnly::Mount);
+    assert_eq!(ReadOnly::new(false, false), ReadOnly::No);
+
+    let owner = subject(user(1), group(1));
+    let root = Subject {
+        privileges: Privileges::all(),
+        ..owner.clone()
+    };
+    let sd = descriptor(0o777);
+    let data = FileRights::WRITE | FileRights::APPEND;
+    for kind in KINDS {
+        for read_only in [ReadOnly::Mount, ReadOnly::Object] {
+            let node = Node { kind, read_only };
+            let exempt = if read_only == ReadOnly::Mount && kind.moves_data_not_storage() {
+                data
+            } else {
+                FileRights::empty()
+            };
+            let refused = READ_ONLY_REFUSED_RIGHTS - exempt;
+            for subject in [&owner, &root] {
+                let access = check(subject, &sd, FileRights::all(), node, Operation::Use);
+                assert_eq!(access.read_only, refused, "{kind:?} {read_only:?}");
+                assert!(access.allowed.contains(FileRights::READ));
+                assert!(access.allowed.contains(exempt));
+                assert!(!access.allowed.intersects(refused));
+            }
+            let write = decide(&root, &sd, FileRights::WRITE, node, Operation::Use);
+            assert_eq!(write == Decision::Deny, !exempt.contains(FileRights::WRITE));
+
+            // Stopping access-time updates changes nothing stored.
+            let access = check(
+                &owner,
+                &sd,
+                FileRights::all(),
+                node,
+                Operation::StopAccessTime,
+            );
+            assert_eq!(access.read_only, refused - FileRights::WRITE_ATTRIBUTES);
+            assert!(access.allowed.contains(FileRights::WRITE_ATTRIBUTES));
+            assert!(!access.allowed.contains(FileRights::TOUCH));
+        }
+    }
+    let access = check(
+        &owner,
+        &sd,
+        FileRights::READ,
+        Node {
+            kind: NodeKind::RegularFile,
+            read_only: ReadOnly::Object,
+        },
+        Operation::Use,
+    );
+    assert_eq!(access.read_only, FileRights::empty());
+    assert_eq!(access.allowed, FileRights::READ);
+}
+
+#[test]
+fn decide_takes_a_single_right() {
+    let owner = subject(user(1), group(1));
+    let sd = descriptor(0o777);
+    let node = Node::writable(NodeKind::RegularFile);
+    assert_eq!(
+        decide(&owner, &sd, FileRights::READ, node, Operation::Use),
+        Decision::Allow
+    );
+    for rights in [FileRights::empty(), FileRights::READ | FileRights::WRITE] {
+        assert_eq!(
+            decide(&owner, &sd, rights, node, Operation::Use),
+            Decision::Deny
+        );
+    }
+}
+
+#[test]
+fn privileges_grant_their_rights_under_their_conditions() {
+    use NodeKind::{Directory, RegularFile};
+    let empty = descriptor(0o000);
+    let read = FileRights::READ | FileRights::READ_XATTR | STAT;
+    assert_eq!(
+        allowed(&privileged(Privileges::READ_ANY), &empty, RegularFile),
+        read
+    );
+
+    let traverse = |privileges, kind, op| {
+        let node = Node::writable(kind);
+        decide(
+            &privileged(privileges),
+            &empty,
+            FileRights::EXECUTE,
+            node,
+            op,
+        )
+    };
+    assert_eq!(
+        traverse(Privileges::LOOKUP_ANY, Directory, Operation::Use),
+        Decision::Allow
+    );
+    assert_eq!(
+        traverse(Privileges::LOOKUP_ANY, Directory, Operation::ChangeEntries),
+        Decision::Undecided
+    );
+    assert_eq!(
+        traverse(
+            Privileges::TRAVERSE_ANY,
+            Directory,
+            Operation::ChangeEntries
+        ),
+        Decision::Allow
+    );
+    for privilege in [Privileges::LOOKUP_ANY, Privileges::TRAVERSE_ANY] {
+        assert_eq!(
+            traverse(privilege, RegularFile, Operation::Use),
+            Decision::Undecided
+        );
+    }
+
+    let write = FileRights::WRITE
+        | FileRights::APPEND
+        | FileRights::REMOVE
+        | FileRights::TOUCH
+        | FileRights::REPARENT
+        | FileRights::WRITE_XATTR;
+    let write_any = privileged(Privileges::WRITE_ANY);
+    assert_eq!(allowed(&write_any, &empty, RegularFile), STAT | write);
+    let read_write = privileged(Privileges::WRITE_ANY | Privileges::READ_ANY);
+    assert_eq!(
+        allowed(&read_write, &empty, RegularFile),
+        read | write | FileRights::LINK
+    );
+    assert_eq!(
+        allowed(&read_write, &descriptor(0o4000), RegularFile),
+        read | write
+    );
+    assert_eq!(allowed(&read_write, &empty, Directory), read | write);
+
+    let execute_any = privileged(Privileges::EXECUTE_ANY);
+    let executes =
+        |mode| allowed(&execute_any, &descriptor(mode), RegularFile).contains(FileRights::EXECUTE);
+    assert!(!executes(0o666));
+    assert!(executes(0o100) && executes(0o010) && executes(0o001));
+    assert!(
+        !allowed(&execute_any, &with_acl(0o777, HostAcl::MacOs), RegularFile)
+            .contains(FileRights::EXECUTE)
+    );
+
+    assert_eq!(
+        allowed(&privileged(Privileges::DELETE_ANY), &empty, Directory),
+        STAT | FileRights::DELETE
+    );
+    let act_as_owner = privileged(Privileges::ACT_AS_OWNER);
+    assert_eq!(
+        allowed(&act_as_owner, &empty, RegularFile),
+        STAT | (OWNER_STANDING_RIGHTS - FileRights::WRITE_OWNER)
+    );
+    assert!(has_owner_standing(&act_as_owner, &empty));
+    let operations = privileged(Privileges::SET_ANY_OWNER | Privileges::MANAGE_VIEWS);
+    assert_eq!(allowed(&operations, &empty, RegularFile), STAT);
+}
+
+#[test]
+fn privileges_never_apply_to_unmapped_objects() {
+    let root = privileged(Privileges::all());
+    for sd in [
+        owned(Principal::UNMAPPED, group(1), 0o000),
+        owned(user(1), Principal::UNMAPPED, 0o000),
+    ] {
+        for kind in KINDS {
+            assert_eq!(allowed(&root, &sd, kind), STAT);
+        }
+        assert!(!has_owner_standing(&root, &sd));
+    }
+    // Holding the owner is owner standing even with an unmapped group.
+    let owner = subject(user(1), group(1));
+    assert!(has_owner_standing(
+        &owner,
+        &owned(user(1), Principal::UNMAPPED, 0)
+    ));
+
+    // An unmapped owner is held by no one, not even a subject that names it.
+    let unmapped = subject(Principal::UNMAPPED, Principal::UNMAPPED);
+    let sd = owned(Principal::UNMAPPED, Principal::UNMAPPED, 0o705);
+    assert!(!has_owner_standing(&unmapped, &sd));
+    assert_eq!(
+        allowed(&unmapped, &sd, NodeKind::RegularFile),
+        STAT | class_rights(0o5, NodeKind::RegularFile)
+    );
+}
+
+#[test]
+fn no_entry_denies_a_privilege() {
+    let deny_only_member = |privileges| Subject {
+        deny_only: principals([group(1)]),
+        privileges,
+        ..subject(user(2), group(2))
+    };
+    let sd = descriptor(0o004);
+    let node = Node::writable(NodeKind::RegularFile);
+    let read = |privileges| {
+        decide(
+            &deny_only_member(privileges),
+            &sd,
+            FileRights::READ,
+            node,
+            Operation::Use,
+        )
+    };
+    assert_eq!(read(Privileges::empty()), Decision::Deny);
+    assert_eq!(read(Privileges::READ_ANY), Decision::Allow);
+}
+
+struct Removing {
+    subject: Subject,
+    parent: SecurityDescriptor,
+    parent_node: Node,
+    entry: SecurityDescriptor,
+    entry_node: Node,
+}
+
+impl Removing {
+    fn new(subject: Subject, parent_mode: u16) -> Self {
+        Self {
+            subject,
+            parent: descriptor(parent_mode),
+            parent_node: Node::writable(NodeKind::Directory),
+            entry: owned(user(3), group(3), 0o644),
+            entry_node: Node::writable(NodeKind::RegularFile),
+        }
+    }
+
+    fn removal(&self) -> Removal {
+        removal(
+            &self.subject,
+            &self.parent,
+            self.parent_node,
+            &self.entry,
+            self.entry_node,
+        )
+    }
+}
+
+#[test]
+fn deletion_rule_follows_parent_write_and_sticky_ownership() {
+    let other = || subject(user(2), group(2));
+    assert_eq!(Removing::new(other(), 0o777).removal(), Removal::Allowed);
+    assert_eq!(Removing::new(other(), 0o755).removal(), Removal::Denied);
+    assert_eq!(
+        Removing::new(subject(user(1), group(9)), 0o755).removal(),
+        Removal::Allowed
+    );
+
+    // A sticky directory also needs its owner, or owner standing on the entry.
+    assert_eq!(Removing::new(other(), 0o1777).removal(), Removal::Denied);
+    assert_eq!(
+        Removing::new(subject(user(1), group(9)), 0o1777).removal(),
+        Removal::Allowed
+    );
+    let mut own_entry = Removing::new(other(), 0o1777);
+    own_entry.entry = owned(user(2), group(3), 0o000);
+    assert_eq!(own_entry.removal(), Removal::Allowed);
+    let act_as_owner = privileged(Privileges::ACT_AS_OWNER);
+    assert_eq!(
+        Removing::new(act_as_owner.clone(), 0o1777).removal(),
+        Removal::Allowed
+    );
+    for entry in [
+        owned(Principal::UNMAPPED, group(3), 0o644),
+        owned(user(3), Principal::UNMAPPED, 0o644),
+    ] {
+        let mut unmapped = Removing::new(act_as_owner.clone(), 0o1777);
+        unmapped.entry = entry;
+        assert_eq!(unmapped.removal(), Removal::Denied);
+    }
+    // Holding the directory's owner suffices even when the entry is unmapped.
+    let mut unmapped_entry = Removing::new(act_as_owner, 0o1777);
+    unmapped_entry.entry = owned(Principal::UNMAPPED, group(3), 0o644);
+    unmapped_entry.parent = owned(user(2), group(1), 0o1777);
+    assert_eq!(unmapped_entry.removal(), Removal::Allowed);
+
+    // WRITE_ANY grants REMOVE, which a sticky directory still restricts.
+    let write_any = privileged(Privileges::WRITE_ANY);
+    assert_eq!(
+        Removing::new(write_any.clone(), 0o755).removal(),
+        Removal::Allowed
+    );
+    assert_eq!(
+        Removing::new(write_any.clone(), 0o1755).removal(),
+        Removal::Denied
+    );
+    let mut unmapped_parent = Removing::new(write_any, 0o755);
+    unmapped_parent.parent = owned(Principal::UNMAPPED, group(1), 0o755);
+    assert_eq!(unmapped_parent.removal(), Removal::Denied);
+    let fowner = privileged(Privileges::WRITE_ANY | Privileges::ACT_AS_OWNER);
+    assert_eq!(Removing::new(fowner, 0o1755).removal(), Removal::Allowed);
+
+    // DELETE on the entry allows the removal whatever the parent says.
+    let delete_any = privileged(Privileges::DELETE_ANY);
+    assert_eq!(
+        Removing::new(delete_any, 0o1555).removal(),
+        Removal::Allowed
+    );
+}
+
+#[test]
+fn deletion_rule_honours_fail_closed_delete_denials() {
+    for acl in [
+        HostAcl::MacOs,
+        HostAcl::Nfs4 {
+            owner_writes_security: true,
+        },
+    ] {
+        for remover in [subject(user(2), group(2)), subject(user(3), group(3))] {
+            let mut removing = Removing::new(remover, 0o777);
+            removing.entry.host_acl = acl;
+            assert_eq!(removing.removal(), Removal::Denied, "{acl:?}");
+        }
+        let mut removing = Removing::new(privileged(Privileges::DELETE_ANY), 0o555);
+        removing.entry.host_acl = acl;
+        assert_eq!(removing.removal(), Removal::Allowed);
+    }
+    let mut posix = Removing::new(subject(user(2), group(2)), 0o777);
+    posix.entry.host_acl = HostAcl::Posix;
+    assert_eq!(posix.removal(), Removal::Allowed);
+}
+
+#[test]
+fn deletion_fails_with_erofs_on_read_only_nodes() {
+    let delete_any = privileged(Privileges::all());
+    for (parent, entry) in [
+        (ReadOnly::Mount, ReadOnly::Mount),
+        (ReadOnly::No, ReadOnly::Object),
+        (ReadOnly::Object, ReadOnly::No),
+    ] {
+        let mut removing = Removing::new(delete_any.clone(), 0o777);
+        removing.parent_node.read_only = parent;
+        removing.entry_node = Node {
+            kind: NodeKind::Fifo,
+            read_only: entry,
+        };
+        assert_eq!(removing.removal(), Removal::ReadOnly);
+        removing.subject = subject(user(2), group(2));
+        removing.parent = descriptor(0o000);
+        assert_eq!(removing.removal(), Removal::ReadOnly);
+    }
+}
+
+#[test]
+fn slots_are_kept_while_their_checks_pass() {
+    let subjects = [
+        subject(user(2), group(2)),
+        subject(user(1), group(2)),
+        subject(user(2), group(1)),
+    ];
+    let sd = descriptor(0o640);
+    let node = Node::writable(NodeKind::RegularFile);
+    let can = |right| {
+        move |subject: &Subject| check(subject, &sd, right, node, Operation::Use).allowed == right
+    };
+    let all = SlotSet::from_bits(0b111).unwrap();
+    let readers = retain_passing_slots(all, &subjects, can(FileRights::READ)).unwrap();
+    assert_eq!(readers.bits(), 0b110);
+    let writers = retain_passing_slots(readers, &subjects, can(FileRights::WRITE)).unwrap();
+    assert_eq!(writers.bits(), 0b010);
+    assert_eq!(
+        retain_passing_slots(
+            SlotSet::single(0).unwrap(),
+            &subjects,
+            can(FileRights::READ)
+        ),
+        None
+    );
+    assert_eq!(
+        retain_passing_slots(SlotSet::single(5).unwrap(), &subjects, |_| true),
+        None
+    );
+}
+
+#[test]
+fn node_kinds_map_from_file_types() {
+    assert_eq!(
+        NodeKind::from_file_type(FileType::AnonymousInode),
+        Some(NodeKind::AnonymousInode)
+    );
+    assert_eq!(
+        NodeKind::from_file_type(FileType::CharacterDevice),
+        Some(NodeKind::Device)
+    );
+    assert_eq!(
+        NodeKind::from_file_type(FileType::Directory),
+        Some(NodeKind::Directory)
+    );
+}
