@@ -224,7 +224,6 @@ pub(crate) struct FsState {
 
 /// What a namespace's thread registry records about one live thread with an
 /// ID there.
-#[derive(Clone, Copy)]
 #[verus_verify]
 pub(crate) struct BrokerThreadInfo {
     /// The process that owns the thread.
@@ -907,18 +906,18 @@ impl BrokerProcess {
     ) -> Result<R> {
         // Lock order: this process's thread table, then a namespace's registry.
         let threads = self.threads.lock();
-        let found = pid_namespace
+        let (owner, own_id) = pid_namespace
             .threads
             .read()
             .get(&thread)
-            .copied()
+            .map(|found| (found.owner, found.own_id))
             .ok_or(BrokerError::UnknownObject)?;
         // Compare by key: an ID alone may name a thread of another process.
-        if found.owner != self.key {
+        if owner != self.key {
             return Err(BrokerError::UnknownObject);
         }
-        debug_assert!(threads.contains_key(&found.own_id));
-        f(found.own_id)
+        debug_assert!(threads.contains_key(&own_id));
+        f(own_id)
     }
 
     /// Returns the credential authenticated for this process association.
@@ -1940,17 +1939,15 @@ impl BrokerProcess {
     ///
     /// Returns `UnknownObject` if no such thread exists.
     pub fn thread_info(&self, target: ThreadId) -> Result<ThreadInfo> {
-        let thread = self
-            .pid_namespace()
+        self.pid_namespace()
             .threads
             .read()
             .get(&target)
-            .copied()
-            .ok_or(BrokerError::UnknownObject)?;
-        Ok(ThreadInfo {
-            process_id: thread.owner_id,
-            initial: thread.initial,
-        })
+            .map(|thread| ThreadInfo {
+                process_id: thread.owner_id,
+                initial: thread.initial,
+            })
+            .ok_or(BrokerError::UnknownObject)
     }
 
     /// Duplicates object references into the pending child selected by
@@ -2828,6 +2825,8 @@ impl BrokerProcess {
 
 #[verus_verify]
 impl BrokerProcess {
+    // TODO(verus): drop this allow once the proof releases the guards explicitly.
+    #[allow(clippy::let_and_return)]
     #[verus_spec]
     fn add_thread(&self, initial: bool) -> Result<ThreadId> {
         // Creating a thread fails once the thread count reaches this
@@ -2837,110 +2836,125 @@ impl BrokerProcess {
         let max_tasks = self.resource_limits.lock().limits.tasks.soft();
         let max_tasks = usize::try_from(max_tasks).unwrap_or(usize::MAX);
         let mut threads = self.threads.lock();
-        if threads.len() >= self.core.limits.max_threads_per_process {
-            return Err(BrokerError::ResourceExhausted);
-        }
-        threads
-            .try_reserve(1)
-            .map_err(|_| BrokerError::OutOfMemory)?;
-        // A thread has an ID in every namespace its process has one in; lock
-        // their registries top level first.
-        let chain = self
-            .ids
-            .iter()
-            .map(|(namespace, _)| namespace)
-            .collect::<Vec<_>>();
-        let mut registries = chain
-            .iter()
-            .rev()
-            .map(|namespace| namespace.thread().write())
-            .collect::<Vec<_>>();
-        #[cfg_attr(
-            verus_only,
-            verus_spec(iter =>
-                invariant
-                    forall|i: int| 0 <= i < iter.index() ==>
-                        #[trigger] final(iter.seq()[i])@.value.spare_capacity() > 0,
-            )
-        )]
-        for registry in &mut registries {
-            registry
-                .try_reserve(1)
-                .map_err(|_| BrokerError::OutOfMemory)?;
-        }
-        self.job
-            .threads()
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < max_tasks).then(
-                    #[cfg_attr(verus_only, verus_spec(ret: usize => requires count < max_tasks))]
-                    || count + 1,
-                )
-            })
-            .map_err(|_| BrokerError::ResourceExhausted)?;
-        if self
-            .core
-            .active_thread_count
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < self.core.limits.max_threads).then(
-                    #[cfg_attr(
-                        verus_only,
-                        verus_spec(ret: usize => requires count < self.core.limits.max_threads)
-                    )]
-                    || count + 1,
-                )
-            })
-            .is_err()
-        {
-            self.job.threads().fetch_sub(1, Ordering::Relaxed);
-            return Err(BrokerError::ResourceExhausted);
-        }
-        let ids = match PerNamespaceIds::create(self.pid_namespace()) {
-            Ok(ids) => ids,
-            Err(error) => {
-                self.uncount_threads(1);
-                return Err(error);
+        let result = 'add: {
+            if threads.len() >= self.core.limits.max_threads_per_process {
+                break 'add Err(BrokerError::ResourceExhausted);
             }
-        };
-        let thread_id = ThreadId(ids.own_id());
-        // TODO: discharge the uniqueness assumptions with IdAllocator allocation tokens.
-        #[cfg_attr(
-            verus_only,
-            verus_spec(iter =>
-                invariant
-                    iter.iter.obeys_prophetic_iter_laws(),
-                    threads@.value.spare_capacity() > 0,
-                    forall|i: int| 0 <= i < iter.seq().len() ==>
-                        #[trigger] iter.seq()[i].0.0@.value.spare_capacity() > 0,
-            )
-        )]
-        for ((registry, (_, id)), (_, owner_id)) in registries
-            .iter_mut()
-            .zip(ids.iter().rev())
-            .zip(self.ids.iter().rev())
-        {
-            let registered = BrokerThreadInfo {
-                owner: self.key,
-                owner_id: ProcessId(owner_id),
-                own_id: thread_id,
-                initial,
+            if threads.try_reserve(1).is_err() {
+                break 'add Err(BrokerError::OutOfMemory);
+            }
+            // A thread has an ID in every namespace its process has one in; lock
+            // their registries top level first.
+            let chain = self
+                .ids
+                .iter()
+                .map(|entry: (&Arc<PidNamespace>, u32)| entry.0)
+                .collect::<Vec<_>>();
+            let mut registries = chain
+                .iter()
+                .rev()
+                .map(|namespace: &&Arc<PidNamespace>| namespace.thread().write())
+                .collect::<Vec<_>>();
+            let result = 'registered: {
+                // Indexing leaves every guard in `registries`, so each can be
+                // released if a reservation fails.
+                #[allow(clippy::needless_range_loop)]
+                #[cfg_attr(verus_only, verifier::loop_isolation(false))]
+                #[cfg_attr(
+                    verus_only,
+                    verus_spec(
+                        invariant
+                            registries@.len() == chain@.len(),
+                            forall|i: int| 0 <= i < index ==>
+                                #[trigger] registries@[i]@.value.spare_capacity() > 0,
+                    )
+                )]
+                for index in 0..registries.len() {
+                    if registries[index].try_reserve(1).is_err() {
+                        break 'registered Err(BrokerError::OutOfMemory);
+                    }
+                }
+                if self
+                    .job
+                    .threads()
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        (count < max_tasks).then(
+                            #[cfg_attr(verus_only, verus_spec(ret: usize => requires count < max_tasks))]
+                            || count + 1,
+                        )
+                    })
+                    .is_err()
+                {
+                    break 'registered Err(BrokerError::ResourceExhausted);
+                }
+                if self
+                    .core
+                    .active_thread_count
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        (count < self.core.limits.max_threads).then(
+                            #[cfg_attr(
+                                verus_only,
+                                verus_spec(ret: usize => requires count < self.core.limits.max_threads)
+                            )]
+                            || count + 1,
+                        )
+                    })
+                    .is_err()
+                {
+                    self.job.threads().fetch_sub(1, Ordering::Relaxed);
+                    break 'registered Err(BrokerError::ResourceExhausted);
+                }
+                let ids = match PerNamespaceIds::create(self.pid_namespace()) {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        self.uncount_threads(1);
+                        break 'registered Err(error);
+                    }
+                };
+                let thread_id = ThreadId(ids.own_id());
+                let pairs = registries
+                    .iter_mut()
+                    .zip(ids.iter().rev())
+                    .zip(self.ids.iter().rev());
+                // TODO: discharge the uniqueness assumptions with IdAllocator allocation tokens.
+                #[cfg_attr(
+                    verus_only,
+                    verus_spec(iter =>
+                        invariant
+                            iter.iter.obeys_prophetic_iter_laws(),
+                            threads@.value.spare_capacity() > 0,
+                            forall|i: int| 0 <= i < iter.seq().len() ==>
+                                #[trigger] iter.seq()[i].0.0@.value.spare_capacity() > 0,
+                    )
+                )]
+                for ((registry, (_, id)), (_, owner_id)) in pairs {
+                    let registered = BrokerThreadInfo {
+                        owner: self.key,
+                        owner_id: ProcessId(owner_id),
+                        own_id: thread_id,
+                        initial,
+                    };
+                    proof! {
+                        assert(registry@.value.spare_capacity() > 0);
+                        assume(thread_slot_vacant(registry@.value, ThreadId(id)));
+                    }
+                    assert!(
+                        registry.insert(ThreadId(id), registered).is_none(),
+                        "the ID allocator returned a registered thread ID"
+                    );
+                }
+                proof! {
+                    assume(thread_slot_vacant(threads@.value, thread_id));
+                }
+                assert!(
+                    threads.insert(thread_id, ids).is_none(),
+                    "the ID allocator returned an occupied thread ID"
+                );
+                Ok(thread_id)
             };
-            proof! {
-                assert(registry@.value.spare_capacity() > 0);
-                assume(thread_slot_vacant(registry@.value, ThreadId(id)));
-            }
-            assert!(
-                registry.insert(ThreadId(id), registered).is_none(),
-                "the ID allocator returned a registered thread ID"
-            );
-        }
-        proof! {
-            assume(thread_slot_vacant(threads@.value, thread_id));
-        }
-        assert!(
-            threads.insert(thread_id, ids).is_none(),
-            "the ID allocator returned an occupied thread ID"
-        );
-        Ok(thread_id)
+            result
+        };
+        result
     }
 }
 

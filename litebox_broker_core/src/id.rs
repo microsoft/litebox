@@ -174,6 +174,15 @@ impl IdAllocator {
         self.occupied.release(id);
     }
 
+    /// Removes the user of `id` that this handle owns, as [`Self::release`]
+    /// does.
+    // TODO(verus): verify in progress.
+    #[verus_verify(external)]
+    pub(crate) fn release_id(&mut self, id: Id) {
+        let value = id.value();
+        self.release(value);
+    }
+
     /// Returns how many IDs are allocated.
     #[verus_spec(count =>
         ensures
