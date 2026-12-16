@@ -71,8 +71,8 @@ impl Term {
         }
     }
 
-    /// Checks that `binding` holds at most [`MAX_BINDING`] principals and that no part names the
-    /// `UNMAPPED` domain.
+    /// Checks that `binding` holds at most [`MAX_BINDING`] principals, that no part names the
+    /// `UNMAPPED` domain, and that `privileges` holds only known privileges.
     pub fn validate(&self) -> Result<(), SecurityError> {
         if self.binding.len() > MAX_BINDING {
             return Err(SecurityError::BindingTooLarge);
@@ -83,6 +83,9 @@ impl Term {
             || self.binding.names_domain(DomainId::UNMAPPED)
         {
             return Err(SecurityError::NamesUnmapped);
+        }
+        if !Privileges::all().contains(self.privileges) {
+            return Err(SecurityError::UnknownPrivileges);
         }
         Ok(())
     }

@@ -48,6 +48,7 @@ fn credential_requests_read_and_commit_through_the_shared_buffer() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    process.complete_start().unwrap();
     let holder = CredentialRef::Thread(process.initial_thread_id());
     let shared_buffers = test_shared_buffers();
     let buffer = single_slot_sequence(2, 4096);
@@ -130,6 +131,7 @@ fn malformed_credential_requests_abort() {
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
         .unwrap();
+    process.complete_start().unwrap();
     let holder = CredentialRef::Thread(process.initial_thread_id());
     let shared_buffers = test_shared_buffers();
     let buffer = single_slot_sequence(2, 4096);

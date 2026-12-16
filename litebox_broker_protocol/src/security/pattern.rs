@@ -97,8 +97,8 @@ impl DomainPattern {
         }
     }
 
-    /// Whether the domain part holds `id`.
-    pub fn contains(&self, id: u32) -> bool {
+    /// Whether the domain part holds `id`. The part must be canonical.
+    pub(crate) fn contains(&self, id: u32) -> bool {
         self.view().contains(id)
     }
 }

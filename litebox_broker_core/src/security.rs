@@ -71,6 +71,19 @@ impl NodeKind {
         }
     }
 
+    /// The rights that apply to a node of this kind: only directories have the parent rights
+    /// `DELETE_CHILD`, `REMOVE` and `REPARENT`, and directories cannot be linked.
+    pub fn rights(self) -> FileRights {
+        const DIRECTORY_ONLY: FileRights = FileRights::DELETE_CHILD
+            .union(FileRights::REMOVE)
+            .union(FileRights::REPARENT);
+        if self == Self::Directory {
+            FileRights::all() - FileRights::LINK
+        } else {
+            FileRights::all() - DIRECTORY_ONLY
+        }
+    }
+
     fn has_xattrs(self) -> bool {
         matches!(self, Self::RegularFile | Self::Directory | Self::Socket)
     }
@@ -392,10 +405,16 @@ impl SecurityDescriptor {
                 entries.push(Who::Everyone, Effect::Deny, FileRights::DELETE);
                 entries.push(Who::Owner, Effect::Allow, FileRights::WRITE_SECURITY);
             }
+            // An NFSv4 directory's ACL can also deny `DELETE_CHILD`, which outweighs `REMOVE` in
+            // the deletion rule. A macOS `delete_child` is `REMOVE`, which privileges outweigh.
             HostAcl::Nfs4 {
                 owner_writes_security,
             } => {
-                entries.push(Who::Everyone, Effect::Deny, FileRights::DELETE);
+                let mut denied = FileRights::DELETE;
+                if kind == NodeKind::Directory {
+                    denied |= FileRights::DELETE_CHILD;
+                }
+                entries.push(Who::Everyone, Effect::Deny, denied);
                 if owner_writes_security {
                     entries.push(Who::Owner, Effect::Allow, FileRights::WRITE_SECURITY);
                 }
@@ -508,13 +527,14 @@ pub fn privilege_rights(
     if held.contains(Privileges::ACT_AS_OWNER) {
         rights |= OWNER_STANDING_RIGHTS - FileRights::WRITE_OWNER;
     }
-    rights
+    rights & node.kind.rights()
 }
 
 /// One check's inputs, computed once for every right it decides.
 struct Evaluation<'a> {
     subject: &'a Subject,
     descriptor: &'a SecurityDescriptor,
+    applicable: FileRights,
     refused: FileRights,
     privileged: FileRights,
     entries: Entries,
@@ -527,9 +547,11 @@ impl<'a> Evaluation<'a> {
         node: Node,
         op: Operation,
     ) -> Self {
+        let applicable = node.kind.rights();
         Self {
             subject,
             descriptor,
+            applicable,
             refused: read_only_refused(node, op),
             privileged: privilege_rights(subject, descriptor, node, op),
             entries: descriptor.entries(node.kind),
@@ -537,7 +559,10 @@ impl<'a> Evaluation<'a> {
     }
 
     fn decide(&self, right: FileRights) -> Decision {
-        if right.bits().count_ones() != 1 || self.refused.contains(right) {
+        if right.bits().count_ones() != 1
+            || self.refused.contains(right)
+            || !self.applicable.contains(right)
+        {
             return Decision::Deny;
         }
         if self.privileged.contains(right) {
@@ -558,8 +583,8 @@ impl<'a> Evaluation<'a> {
 /// Decides one right for `subject` on an object with `descriptor` at `node`, for `op`.
 ///
 /// The node's read-only state refuses first, then a privilege allows, then the first effective
-/// entry naming the right that matches decides it. `right` must be a single right; anything else
-/// is denied.
+/// entry naming the right that matches decides it. `right` must be a single right that applies to
+/// the node's kind; anything else is denied.
 pub fn decide(
     subject: &Subject,
     descriptor: &SecurityDescriptor,
