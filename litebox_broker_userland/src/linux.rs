@@ -95,6 +95,11 @@ pub(super) fn run(
     } else {
         build()?
     };
+    // The containerd shim's guardian's umask (`0o077`) is for the bridge's socket, bound above; a
+    // pod's guests' files take their own modes.
+    if args.pod_archive {
+        rustix::process::umask(rustix::fs::Mode::empty());
+    }
     let pid_namespace = super::create_pid_namespace(&core, &args)?;
 
     if args.in_process_runner {

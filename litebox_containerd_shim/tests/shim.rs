@@ -225,7 +225,9 @@ on_both_backends! {
         with_mount_privilege_a_pod_s_application_container_runs_from_its_image,
         with_mount_privilege_a_pod_s_application_container_has_its_directory_binds,
         with_mount_privilege_binds_copy_files_and_serve_directories,
-        with_mount_privilege_nested_binds_are_checked_as_served;
+        with_mount_privilege_nested_binds_are_checked_as_served,
+        with_mount_privilege_a_writable_directory_bind_takes_the_guest_s_writes,
+        with_litebox_user_directories_made_in_a_writable_bind_are_that_user_s;
     as root: as_root_the_broker_joins_or_creates_the_container_s_network_namespace;
     vm only: a_dead_vsock_device_stops_the_broker, qemu_takes_the_cpu_quota_and_prefers_kvm,
         a_vm_that_boots_late_starts;
@@ -1231,35 +1233,38 @@ fn with_mount_privilege_a_pod_s_application_container_has_its_directory_binds(ba
         "/etc/volume/key",
         "/etc/volume/nested/n",
     ];
-    let with_binds = |id: &str, at: &str| {
+    let with_binds = |id: &str, at: &str, access: &str| {
         let bundle = application(&shim, id, &args);
         let config = bundle.join("config.json");
         let mut spec: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
         spec["mounts"].as_array_mut().unwrap().extend([
             serde_json::json!({"destination": "/etc/volume", "type": "bind", "source": volume, "options": ["rbind", "ro"]}),
-            serde_json::json!({"destination": at, "type": "bind", "source": nested, "options": ["rbind", "ro"]}),
+            serde_json::json!({"destination": at, "type": "bind", "source": nested, "options": ["rbind", access]}),
         ]);
         std::fs::write(&config, spec.to_string()).unwrap();
         bundle
     };
-    // The read-only volume has no mount point for the nested one, nor can it get one.
-    let bundle = with_binds("e", "/etc/volume/missing");
-    let create = CreateTaskRequest {
-        id: "e".to_owned(),
-        bundle: bundle.to_str().unwrap().to_owned(),
-        ..Default::default()
-    };
-    let ttrpc::Error::RpcStatus(status) = shim.client.create(deadline(), &create).unwrap_err()
-    else {
-        unreachable!()
-    };
-    assert!(
-        status.message.contains("needs its mount point"),
-        "{status:?}"
-    );
-    assert!(!shim.state_dir().join("share/volumes/e").exists());
-    let bundle = with_binds("d", "/etc/volume/nested");
+    // The read-only volume has no mount point for the nested one, nor can it get one; nor are
+    // volumes writable.
+    for (id, at, access, why) in [
+        ("e", "/etc/volume/missing", "ro", "needs its mount point"),
+        ("w", "/etc/volume/nested", "rw", "writable directory bind"),
+    ] {
+        let bundle = with_binds(id, at, access);
+        let create = CreateTaskRequest {
+            id: id.to_owned(),
+            bundle: bundle.to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let ttrpc::Error::RpcStatus(status) = shim.client.create(deadline(), &create).unwrap_err()
+        else {
+            unreachable!()
+        };
+        assert!(status.message.contains(why), "{status:?}");
+        assert!(!shim.state_dir().join("share/volumes").join(id).exists());
+    }
+    let bundle = with_binds("d", "/etc/volume/nested", "ro");
     let create = CreateTaskRequest {
         id: "d".to_owned(),
         bundle: bundle.to_str().unwrap().to_owned(),
@@ -2446,6 +2451,78 @@ fn with_mount_privilege_nested_binds_are_checked_as_served(backend: Backend) {
     rustix::mount::unmount(shim.path("data/u"), rustix::mount::UnmountFlags::DETACH).unwrap();
 }
 
+fn with_mount_privilege_a_writable_directory_bind_takes_the_guest_s_writes(backend: Backend) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut shim = Shim::launch(
+        backend,
+        &process(&["guest", "write", "/data/sub/new", "written"]),
+    );
+    let (data, input) = (shim.path("data"), shim.path("input"));
+    for dir in [&data, &input] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    // As runc, the working directory and a nested bind's missing mount point are made in it.
+    let binds = [
+        serde_json::json!({"destination": "/data", "type": "bind", "source": data}),
+        serde_json::json!({"destination": "/data/sub/input", "type": "bind", "source": input, "options": ["rbind", "ro"]}),
+    ];
+    shim.configure(|spec| {
+        spec["mounts"].as_array_mut().unwrap().extend(binds);
+        spec["process"]["cwd"] = "/data/work".into();
+    });
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0, "{}", shim.output("c.out"));
+    assert_eq!(shim.output("data/sub/new"), "written");
+    // The guest's modes, whatever the broker's umask.
+    let mode = |path: &str| {
+        let metadata = std::fs::metadata(shim.path(path)).unwrap();
+        metadata.permissions().mode() & 0o7777
+    };
+    for (path, expected) in [
+        ("data/sub/new", 0o644),
+        ("data/sub", 0o755),
+        ("data/work", 0o755),
+    ] {
+        assert_eq!(mode(path), expected, "{path}");
+    }
+    shim.finish(pid);
+}
+
+/// What the shim makes in a writable bind is the broker's user's, who makes more there; in a
+/// set-group-ID directory of a group the user lacks, all keep the group and the bit.
+fn with_litebox_user_directories_made_in_a_writable_bind_are_that_user_s(backend: Backend) {
+    use std::os::unix::fs::MetadataExt as _;
+    let env = [("LITEBOX_USER", "4242:4243")];
+    let process = process(&["guest", "mkdir", "/data/sub/made"]);
+    let mut shim = Shim::launch_as(backend, &process, &env, 0o022);
+    // The user traverses it to the broker, the bind and the state root.
+    std::fs::set_permissions(shim.dir.path(), std::fs::Permissions::from_mode(0o711)).unwrap();
+    let (data, input) = (shim.path("data"), shim.path("input"));
+    for dir in [&data, &input] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::os::unix::fs::chown(&data, Some(4242), Some(4244)).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o2775)).unwrap();
+    let binds = [
+        serde_json::json!({"destination": "/data", "type": "bind", "source": data}),
+        serde_json::json!({"destination": "/data/sub/input", "type": "bind", "source": input, "options": ["rbind", "ro"]}),
+    ];
+    shim.configure(|spec| {
+        spec["mounts"].as_array_mut().unwrap().extend(binds);
+        spec["process"]["cwd"] = "/data/work".into();
+    });
+    let pid = shim.create().unwrap();
+    shim.start("").unwrap();
+    assert_eq!(shim.wait(""), 0, "{}", shim.output("c.out"));
+    for path in ["data/sub", "data/work", "data/sub/made"] {
+        let metadata = std::fs::metadata(shim.path(path)).unwrap();
+        let found = (metadata.uid(), metadata.gid(), metadata.mode() & 0o7777);
+        assert_eq!(found, (4242, 4244, 0o2755), "{path}");
+    }
+    shim.finish(pid);
+}
+
 fn a_container_with_a_small_memory_limit_runs(backend: Backend) {
     let mut shim = Shim::launch(backend, &process(&["guest", "exit", "3"]));
     // The VM takes the limit besides its own memory.
@@ -2667,8 +2744,7 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
             serde_json::json!({"namespaces": [{"type": "network", "path": fifo}]}),
             Code::FAILED_PRECONDITION,
         ),
-        // Not supported yet: mounts of other types, file binds in a directory bind, writable
-        // directory binds.
+        // Not supported yet: mounts of other types, file binds in a directory bind.
         (
             "mounts",
             serde_json::json!([{"destination": "/mnt", "type": "nfs", "source": "x"}]),
@@ -2680,11 +2756,6 @@ fn refused_or_unsupported_specs_and_annotations_fail_create(backend: Backend) {
                 {"destination": "/d", "type": "bind", "source": data, "options": ["ro"]},
                 {"destination": "/d/file", "type": "bind", "source": file, "options": ["ro"]},
             ]),
-            Code::UNIMPLEMENTED,
-        ),
-        (
-            "mounts",
-            serde_json::json!([{"destination": "/d", "type": "bind", "source": data}]),
             Code::UNIMPLEMENTED,
         ),
         (

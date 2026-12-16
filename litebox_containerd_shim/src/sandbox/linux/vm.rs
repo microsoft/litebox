@@ -7,8 +7,8 @@
 //!
 //! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy`, the
 //! egress rules, and the `binds` (see `litebox_broker_vm_kernel`'s docs). Directory binds, which
-//! need mount privilege, are served by one `virtiofsd` (see [`share`]), and kept read-only by the
-//! kernel; `virtiofsd` runs without its sandbox, which needs user namespaces, as the broker's user.
+//! need mount privilege, are served by one `virtiofsd` (see [`share`]); `virtiofsd` runs without
+//! its sandbox, which needs user namespaces, as the broker's user.
 //! The VM publishes no ports yet. The VMM's stdout is the kernel's log, and its stderr the
 //! processes' output. The vhost-user daemons map the guest's memory: `virtiofsd`, QEMU's
 //! `vhost-device-vsock`, and Cloud Hypervisor's passt, which faces remote peers.

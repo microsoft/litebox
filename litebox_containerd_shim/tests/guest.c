@@ -189,6 +189,12 @@ int main(int argc, char **argv) {
         printf("write: %s\n", strerror(errno));
         return 51;
     }
+    // Makes the directory argv[2]; on failure, prints why and exits 54.
+    if (strcmp(mode, "mkdir") == 0 && argc > 2) {
+        if (mkdir(argv[2], 0777) == 0) return 0;
+        printf("mkdir: %s\n", strerror(errno));
+        return 54;
+    }
     // Opens the directory argv[2], then prints the file argv[3] relative to it.
     if (strcmp(mode, "readat") == 0 && argc > 3) {
         int dir = open(argv[2], O_RDONLY | O_DIRECTORY);

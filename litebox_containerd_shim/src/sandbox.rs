@@ -133,6 +133,15 @@ impl StateDir {
         }
     }
 
+    /// The broker's user, `(uid, gid)`, if it is not the daemon's.
+    #[cfg(target_os = "linux")]
+    pub fn broker_user(&self) -> Option<(u32, u32)> {
+        match self.deprivileged {
+            Deprivileged::Broker(uid, gid) => Some((uid, gid)),
+            Deprivileged::Nobody | Deprivileged::Runners(..) => None,
+        }
+    }
+
     /// Checks (and creates) [`StateDir`]'s roots with [`private_root`].
     fn private_roots(&self) -> io::Result<()> {
         self.roots.iter().try_for_each(|root| private_root(root))
@@ -492,11 +501,15 @@ fn broker_arguments(
     for option in ["--guest-uid", "--guest-gid"] {
         arguments.extend([option.into(), GUEST_ID.to_string().into()]);
     }
-    // Only read-only ones reach here (see `RootFs::bind`).
     for bind in binds {
         let mut mount = OsString::from(&bind.source);
         mount.push(format!("::{}", bind.destination));
-        arguments.extend(["--mount-ro".into(), mount]);
+        let option = if bind.read_only {
+            "--mount-ro"
+        } else {
+            "--mount"
+        };
+        arguments.extend([option.into(), mount]);
     }
     for (option, destinations) in [
         ("--allow-tcp-destination", &plan.egress.tcp),

@@ -19,8 +19,9 @@
 //! With a root daemon, the guardian, broker and runners run without supplementary groups as
 //! `LITEBOX_USER` (a non-root numeric `uid[:gid]`). Rootful containerd defaults to
 //! `2100000000:2100000000` without a user account; rootless containerd has no default.
-//! This user needs read/execute access to the binaries, and traversal access to read-only bind
-//! sources' parents, or, in a VM, to the directories leading to each mount below a source.
+//! This user needs read/execute access to the binaries, and traversal access to bind sources'
+//! parents, or, in a VM, to the directories leading to each mount below a source, and write access
+//! to writable binds' sources.
 //! `LITEBOX_ROOT_BROKER=1` drops privileges only for runners: binds use the daemon's identity, and
 //! the state root must be at most 40 bytes long.
 //!
@@ -61,10 +62,10 @@
 //! The shim copies the broker and the runner, with any `vcruntime140.dll` next to them (Nano
 //! Server lacks it), into the container, but nothing else from their directories; they run there
 //! as `ContainerUser` (`S-1-5-93-2-2`), which must be able to read directory binds' sources: the
-//! shim maps them in read-only, but shares nothing of them. Directory binds do not nest. LiteBox
-//! does not sandbox guests on Windows yet. `binary://` logging programs are not supported. A hook
-//! gets its `path` as `args[0]`, so one whose `args[0]` is not that path, its file name or stem is
-//! refused.
+//! shim maps them in read-only, but shares nothing of them. Directory binds are read-only, and do
+//! not nest. LiteBox does not sandbox guests on Windows yet. `binary://` logging programs are not
+//! supported. A hook gets its `path` as `args[0]`, so one whose `args[0]` is not that path, its
+//! file name or stem is refused.
 //!
 //! The container joins the HCN namespace of `windows.network.networkNamespace` (a CRI pod's).
 //! Linux network namespaces, `endpointList` and `networkSharedContainerName` are refused, as are

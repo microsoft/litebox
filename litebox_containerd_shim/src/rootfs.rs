@@ -107,8 +107,9 @@ pub struct RootFs {
     image: Image,
     /// The host's guest service, which the archive holds beside the container's root.
     guest_service: PathBuf,
-    /// The directory binds, read-only, which the broker serves (`--mount-ro`), at their resolved
-    /// destinations: relative to `/` while `build` runs, absolute once it returns.
+    /// The directory binds, which the broker serves (`--mount-ro`, or `--mount` for writable ones),
+    /// at their resolved destinations: relative to `/` while `build` runs, absolute once it
+    /// returns.
     pub binds: Vec<Bind>,
     /// The init process's working directory, resolved as runc resolves it.
     pub cwd: String,
@@ -172,6 +173,103 @@ pub fn check_below(source: &Path, below: &str, at: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether [`RootFs::build`] takes writable directory binds.
+#[derive(Clone, Copy, Debug)]
+pub enum WritableBinds {
+    /// Refused, with why, before the host changes.
+    Refused(&'static str),
+    /// Taken; what the shim makes in them is the broker's user's, `(uid, gid)`, if not the
+    /// daemon's.
+    #[cfg_attr(
+        all(windows, not(test)),
+        expect(dead_code, reason = "Windows refuses writable directory binds")
+    )]
+    Taken(Option<(u32, u32)>),
+}
+
+impl WritableBinds {
+    fn owner(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Taken(owner) => owner,
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+/// Creates the missing directories of `below` in `source`, a writable bind's, as runc makes a mount
+/// point or working directory there: mode 0755 under the shim's umask, `owner`'s but for a group a
+/// set-group-ID parent passes down. A shared volume can change meanwhile, so this walks from held
+/// directories, with search permission alone and following no symlink, and removes a directory it
+/// cannot give to `owner`.
+#[cfg(target_os = "linux")]
+fn create_below(source: &Path, below: &str, at: &str, owner: Option<(u32, u32)>) -> Result<()> {
+    use rustix::fs::{AtFlags, CWD, Gid, Mode, OFlags, Uid};
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = rustix::fs::openat(
+        CWD,
+        source,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        internal(format!(
+            "cannot open {} for {at}: {error}",
+            source.display()
+        ))
+    })?;
+    let mut path = source.to_owned();
+    for component in components(below) {
+        path.push(component);
+        let failed = |what: &str, error: rustix::io::Errno| {
+            internal(format!(
+                "cannot {what} {} for {at}: {error}",
+                path.display()
+            ))
+        };
+        let opened = match rustix::fs::openat(&dir, component, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                // For `check_below`'s diagnostic.
+                return check_below(source, below, at).and(Err(invalid(format!(
+                    "{} for {at} is no directory",
+                    path.display()
+                ))));
+            }
+            opened => Some(opened.map_err(|error| failed("open", error))?),
+        };
+        dir = if let Some(opened) = opened {
+            opened
+        } else {
+            rustix::fs::mkdirat(&dir, component, Mode::from_raw_mode(0o755))
+                .map_err(|error| failed("create", error))?;
+            let made = rustix::fs::openat(&dir, component, flags, Mode::empty())
+                .map_err(|error| failed("open", error))?;
+            if let Some((uid, gid)) = owner {
+                let inherited = rustix::fs::fstat(&made).map(|stat| stat.st_mode & 0o2000 != 0);
+                let given = inherited.and_then(|inherited| {
+                    let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+                    let group = (!inherited).then_some(gid);
+                    rustix::fs::chownat(&made, "", Some(uid), group, AtFlags::EMPTY_PATH)
+                });
+                if let Err(error) = given {
+                    let _ = rustix::fs::unlinkat(&dir, component, AtFlags::REMOVEDIR);
+                    return Err(failed("give the broker's user", error));
+                }
+            }
+            made
+        };
+    }
+    Ok(())
+}
+
+/// Writable directory binds are Linux's only (see [`WritableBinds`]).
+#[cfg(not(target_os = "linux"))]
+fn create_below(_: &Path, _: &str, at: &str, _: Option<(u32, u32)>) -> Result<()> {
+    Err(unsupported(format!(
+        "the writable directory bind at {at}: no directory is made"
+    )))
 }
 
 fn components(path: &str) -> impl DoubleEndedIterator<Item = &str> {
@@ -361,7 +459,8 @@ impl Read for Slice<'_> {
 }
 
 impl RootFs {
-    /// `cwd` is created as runc creates it. `dns` gives the guest's `/etc/resolv.conf` unless a
+    /// `cwd` is created as runc creates it. `writable` takes or refuses writable directory binds,
+    /// refused ones before the host changes. `dns` gives the guest's `/etc/resolv.conf` unless a
     /// bind supplies one, when it is not looked up (see [`Dns::resolv_conf`]); a file bound there is
     /// rewritten (see [`rewrite_resolv_conf`]). Both keep only the nameservers that guests reach
     /// with the broker's `addressing` (see [`reachable`]).
@@ -372,6 +471,7 @@ impl RootFs {
         cwd: &str,
         dns: &impl DnsSource,
         addressing: SocketAddressing,
+        writable: WritableBinds,
     ) -> Result<Self> {
         let mut nodes = BTreeMap::new();
         let (image, root) = open_image(image, &mut nodes)?;
@@ -386,13 +486,22 @@ impl RootFs {
         };
         let mut bound = Vec::with_capacity(binds.len());
         for bind in binds {
-            bound.push(fs.bind(bind, addressing)?);
+            bound.push(fs.bind(bind, addressing, writable)?);
         }
         fs.set_resolv_conf(&bound, dns, addressing)?;
         fs.cwd = fs.resolve(cwd, true)?;
-        if fs.bind_above(&fs.cwd).is_none()
-            && let Err(error) = fs.create_directories(&fs.cwd.clone())
-        {
+        let covering = (fs.binds.iter())
+            .filter(|bind| is_at_or_below(&fs.cwd, &bind.destination))
+            .max_by_key(|bind| bind.destination.len());
+        let created = match covering {
+            None => fs.create_directories(&fs.cwd.clone()),
+            Some(bind) if !bind.read_only => {
+                let below = fs.cwd[bind.destination.len()..].trim_start_matches('/');
+                create_below(&bind.source, below, cwd, writable.owner())
+            }
+            Some(_) => Ok(()),
+        };
+        if let Err(error) = created {
             log::warn!("cannot create the working directory: {error:?}");
         }
         fs.passwd = fs.read_passwd();
@@ -458,13 +567,6 @@ impl RootFs {
         Ok(resolved.join("/"))
     }
 
-    /// The directory bind at or above the relative path `path`.
-    fn bind_above(&self, path: &str) -> Option<&Bind> {
-        self.binds
-            .iter()
-            .find(|bind| is_at_or_below(path, &bind.destination))
-    }
-
     /// Creates the missing directories of the relative path `path`, as runc does.
     fn create_directories(&mut self, path: &str) -> Result<()> {
         let mut directory = String::new();
@@ -525,13 +627,26 @@ impl RootFs {
     /// replaces it instead,
     /// deliberately: the image does not choose where a host file lands, and reading the old path
     /// still gives the bound content. Returns where it lands, relative to `/`.
-    fn bind(&mut self, bind: &Bind, addressing: SocketAddressing) -> Result<String> {
+    fn bind(
+        &mut self,
+        bind: &Bind,
+        addressing: SocketAddressing,
+        writable: WritableBinds,
+    ) -> Result<String> {
         let at = &bind.destination;
         let metadata = host::metadata(&bind.source).map_err(|error| {
             invalid(format!(
                 "cannot inspect the source of the bind at {at}: {error}"
             ))
         })?;
+        if let WritableBinds::Refused(why) = writable
+            && metadata.is_dir()
+            && !bind.read_only
+        {
+            return Err(unsupported(format!(
+                "the writable directory bind at {at} {why}: bind it read-only"
+            )));
+        }
         // No path holds a NUL (see `add`), which the VM's `binds` ends its fields with.
         let resolved = self.resolve(at, metadata.is_dir())?;
         let reserved = resolved.is_empty()
@@ -562,18 +677,15 @@ impl RootFs {
         }
         if let Some(enclosing) = enclosing {
             let below = &resolved[enclosing.destination.len() + 1..];
-            check_below(&enclosing.source, below, at)?;
+            if enclosing.read_only {
+                check_below(&enclosing.source, below, at)?;
+            } else {
+                create_below(&enclosing.source, below, at, writable.owner())?;
+            }
         }
         self.binds
             .retain(|bound| !is_at_or_below(&bound.destination, &resolved));
         if metadata.is_dir() {
-            // TODO: serve writable ones once the broker's `LocalFs` is confined to its root: a guest
-            // that renames entries within a writable bind can make it follow a host symlink.
-            if !bind.read_only {
-                return Err(unsupported(format!(
-                    "the writable directory bind at {at} is not supported yet: bind it read-only"
-                )));
-            }
             self.create_directories(&resolved)?;
             self.remove_below(&resolved);
             self.nodes.insert(resolved.clone(), NEW_DIRECTORY);
@@ -1124,6 +1236,7 @@ mod tests {
             "/bin/work",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         assert_eq!(fs.cwd, "/usr/bin/work");
@@ -1183,6 +1296,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         let output = dir.path().join("rootfs.tar");
@@ -1237,6 +1351,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         let output = dir.path().join("rootfs.tar");
@@ -1263,6 +1378,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         // Without some of its content, or of its header, it is not.
@@ -1275,6 +1391,7 @@ mod tests {
                 "/",
                 &Network::Daemon,
                 SocketAddressing::Isolated,
+                WritableBinds::Taken(None),
             );
             assert_eq!(code(built), crate::ttrpc::Code::INTERNAL, "{length}");
         }
@@ -1302,6 +1419,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         std::fs::remove_file(&source).unwrap();
@@ -1311,6 +1429,141 @@ mod tests {
             panic!("a file bind that cannot be read was left out");
         };
         assert!(status.message.contains("etc/hosts"), "{status:?}");
+    }
+
+    /// In a writable bind, as runc does, a missing working directory and a nested bind's missing
+    /// mount point are made, the walk there needing search permission alone; in a read-only one,
+    /// neither is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writable_binds_get_their_missing_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Each test runs in a process of its own.
+        rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        std::fs::write(&image, archive(&[])).unwrap();
+        let guest = dir.path().join("guest");
+        File::create(&guest).unwrap();
+        std::fs::create_dir(dir.path().join("input")).unwrap();
+        let bind = |source: &str, destination: &str, read_only| Bind {
+            source: dir.path().join(source),
+            destination: destination.to_owned(),
+            read_only,
+        };
+        let (data, locked) = (dir.path().join("data"), dir.path().join("data/locked"));
+        let permissions = |mode| std::fs::Permissions::from_mode(mode);
+        for read_only in [true, false] {
+            let _ = std::fs::remove_dir_all(&data);
+            std::fs::create_dir_all(&locked).unwrap();
+            std::fs::set_permissions(&locked, permissions(0o300)).unwrap();
+            let binds = [
+                bind("data", "/data", read_only),
+                bind("input", "/data/sub/input", true),
+            ];
+            let built = RootFs::build(
+                &image,
+                &guest,
+                &binds,
+                "/data/locked/work",
+                &Network::Daemon,
+                SocketAddressing::Isolated,
+                WritableBinds::Taken(None),
+            );
+            std::fs::set_permissions(&locked, permissions(0o755)).unwrap();
+            built.unwrap();
+            for path in ["data/sub", "data/sub/input", "data/locked/work"] {
+                let metadata = std::fs::metadata(dir.path().join(path));
+                let made = metadata
+                    .ok()
+                    .map(|metadata| metadata.permissions().mode() & 0o7777);
+                assert_eq!(made, (!read_only).then_some(0o755), "{path}");
+            }
+        }
+    }
+
+    /// A refused writable directory bind changes nothing on the host.
+    #[test]
+    fn refused_writable_binds_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        std::fs::write(&image, archive(&[])).unwrap();
+        let guest = dir.path().join("guest");
+        File::create(&guest).unwrap();
+        for name in ["data", "input"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let bind = |source: &str, destination: &str, read_only| Bind {
+            source: dir.path().join(source),
+            destination: destination.to_owned(),
+            read_only,
+        };
+        let binds = [
+            bind("data", "/data", false),
+            bind("input", "/data/sub/input", true),
+        ];
+        let built = RootFs::build(
+            &image,
+            &guest,
+            &binds,
+            "/data/work",
+            &Network::Daemon,
+            SocketAddressing::Isolated,
+            WritableBinds::Refused("is not supported here"),
+        );
+        assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("data")).unwrap().count(),
+            0
+        );
+    }
+
+    /// In a writable bind, the shim leaves no directory it cannot give the broker's user, for a retry
+    /// to take as made, and makes none through a symlink.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn writable_binds_keep_nothing_half_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("image.tar");
+        std::fs::write(&image, archive(&[])).unwrap();
+        let guest = dir.path().join("guest");
+        File::create(&guest).unwrap();
+        for name in ["data", "input", "elsewhere"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("data/link"))
+            .unwrap();
+        let bind = |source: &str, destination: &str, read_only| Bind {
+            source: dir.path().join(source),
+            destination: destination.to_owned(),
+            read_only,
+        };
+        let make = |input: &str, cwd, writable| {
+            let binds = [bind("data", "/data", false), bind("input", input, true)];
+            RootFs::build(
+                &image,
+                &guest,
+                &binds,
+                cwd,
+                &Network::Daemon,
+                SocketAddressing::Isolated,
+                writable,
+            )
+        };
+        let entries = |path: &str| std::fs::read_dir(dir.path().join(path)).unwrap().count();
+        if !rustix::process::geteuid().is_root() {
+            // Not the daemon's to give away.
+            let built = make(
+                "/data/sub/input",
+                "/",
+                WritableBinds::Taken(Some((4242, 4243))),
+            );
+            assert_eq!(code(built), crate::ttrpc::Code::INTERNAL);
+            assert_eq!(entries("data"), 1);
+        }
+        let built = make("/data/link/sub/input", "/", WritableBinds::Taken(None));
+        assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED);
+        assert_eq!(entries("elsewhere"), 0);
     }
 
     #[test]
@@ -1334,6 +1587,7 @@ mod tests {
                 "/",
                 &Network::Daemon,
                 SocketAddressing::Isolated,
+                WritableBinds::Taken(None),
             );
             assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED, "{at}");
         }
@@ -1365,6 +1619,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         assert_eq!(fs.binds[0].destination, "/d");
@@ -1406,6 +1661,7 @@ mod tests {
                 "/",
                 &Network::Daemon,
                 SocketAddressing::Isolated,
+                WritableBinds::Taken(None),
             );
             match expected {
                 Some(expected) => assert_eq!(code(built), expected, "{nested}"),
@@ -1445,7 +1701,16 @@ mod tests {
         std::fs::write(&image, archive(&image_entries)).unwrap();
         let isolated = SocketAddressing::Isolated;
         let resolv_conf = |binds: &[Bind], lookup: Lookup, addressing, output: &str| {
-            let fs = RootFs::build(&image, &guest, binds, "/", &lookup, addressing).unwrap();
+            let fs = RootFs::build(
+                &image,
+                &guest,
+                binds,
+                "/",
+                &lookup,
+                addressing,
+                WritableBinds::Taken(None),
+            )
+            .unwrap();
             let output = dir.path().join(output);
             fs.write_archive(&output, "/r").unwrap();
             let entries = entries(&std::fs::read(&output).unwrap());

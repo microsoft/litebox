@@ -124,7 +124,7 @@ mod tests {
     use tar_core::parse::{Limits, ParseEvent, Parser};
 
     use crate::rootfs::tests::code;
-    use crate::rootfs::{MAX_IMAGE_DEPTH, RootFs, host};
+    use crate::rootfs::{MAX_IMAGE_DEPTH, RootFs, WritableBinds, host};
     use crate::spec::{Bind, Network};
 
     fn files(root: &Path, paths: &[&str]) {
@@ -188,6 +188,7 @@ mod tests {
             "/bin/../new",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         // `..` is physical, in the image.
@@ -264,6 +265,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         let archive = dir.path().join("rootfs.tar");
@@ -326,6 +328,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         let fifo = image.join("fifo");
@@ -418,6 +421,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         )
         .unwrap();
         std::fs::create_dir(deepest.join("d")).unwrap();
@@ -428,6 +432,7 @@ mod tests {
             "/",
             &Network::Daemon,
             SocketAddressing::Isolated,
+            WritableBinds::Taken(None),
         );
         assert_eq!(code(built), crate::ttrpc::Code::UNIMPLEMENTED);
     }
