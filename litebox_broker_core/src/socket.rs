@@ -29,9 +29,11 @@ use crate::process::PendingObjectReference;
 use crate::quota::QuotaReservation;
 use crate::readiness::{ReadinessRegistration, ReadinessSink, SharedReadinessWatchers};
 use crate::{BrokerCore, BrokerError, BrokerProcess, ProcessKey, Result};
+pub(crate) use interception::TcpInterception;
 
 mod fd;
 pub(crate) use fd::{InetOperation, InetTransfer};
+mod interception;
 
 pub mod stream;
 
@@ -467,6 +469,8 @@ pub struct AcceptedPlatformSocket {
     /// Identifies the connecting peer's guest-visible source, retaining the
     /// owner of its port if the lease has one.
     pub guest_source_lease: GuestSourceLease,
+    /// See [`PlatformSocket::connect`].
+    pub original_destination: Option<SocketAddrV4>,
 }
 
 /// Failure of a platform connect operation: a broker error, or a socket error
@@ -817,11 +821,20 @@ pub trait PlatformSocket: Send + Sync {
     /// would be. A later send that omits its destination follows the
     /// connect's verdict; one that names its destination, even the peer,
     /// follows its own.
+    ///
+    /// `original_destination` is set for a TCP connect that core diverted to
+    /// a sidecar proxy at `address` (see
+    /// [`PolicyEngine::with_tcp_interception_port`](crate::PolicyEngine::with_tcp_interception_port)).
+    /// The provider picks the connector's source as for a connect there, and
+    /// hands it to the accepting end with the queued connection, so that it is
+    /// set before the proxy can accept. Core passes it only for a destination
+    /// that the provider's own listeners serve.
     fn connect(
         &self,
         address: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
         egress: SocketEgressVerdict,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError>;
 
     /// Sends bytes from the start of `data` (see [`crate::transfer`]) without
@@ -1264,13 +1277,27 @@ fn transport_connect(
         Ok(destination) => destination,
         Err(error) => return Ok(SocketOutcome::Failed(error)),
     };
+    // Held until the provider queued the connection.
+    let diverted = (process.core.tcp_interception).diverted(process, create_request, destination);
+    let (destination, original) = match &diverted {
+        Some(diverted) => (diverted.proxy, Some(destination)),
+        None => (destination, None),
+    };
 
     let host_addressing = addressing == SocketAddressing::Host;
     // Destination denial is an operation-level socket failure. Failures while
     // evaluating policy remain broker errors. With host addressing, a
     // destination the rules deny may still be served by the provider's own
-    // sockets, which the provider decides as it connects.
-    let egress = if host_addressing {
+    // sockets, which the provider decides as it connects. A diverted
+    // connection must reach only the proxy, never a host service at its
+    // address; the proxy's own connection meets the rules.
+    let egress = if original.is_some() {
+        if host_addressing {
+            SocketEgressVerdict::ServedOnly
+        } else {
+            SocketEgressVerdict::Permitted
+        }
+    } else if host_addressing {
         match process.core.policy.authorize_socket_connect_by_rules(
             process.caller_credential,
             create_request.protocol,
@@ -1351,18 +1378,17 @@ fn transport_connect(
         }
     }
     // With host addressing, the host chooses the source, and the provider
-    // names it to any listener of its own.
+    // names it to any listener of its own. A diverted connection keeps the
+    // source it would have had, as with `iptables` `REDIRECT`.
+    let routed = original.unwrap_or(destination);
     let guest_source_lease = if host_addressing {
         None
     } else {
-        if resource
-            .source_address_for_destination(destination)
-            .is_none()
-        {
+        if resource.source_address_for_destination(routed).is_none() {
             abandon_connect(object);
             return Ok(SocketOutcome::Failed(SocketError::InvalidArgument));
         }
-        match resource.source_lease_for_connect(destination) {
+        match resource.source_lease_for_connect(destination, routed) {
             Ok(lease) => lease,
             Err(error) => {
                 finish_retired_connect(object);
@@ -1371,9 +1397,11 @@ fn transport_connect(
             }
         }
     };
-    let attempt = resource
-        .platform_socket
-        .connect(destination, guest_source_lease, egress);
+    let attempt =
+        resource
+            .platform_socket
+            .connect(destination, guest_source_lease, egress, original);
+    drop(diverted);
     let status = match attempt {
         Ok(SocketConnectionStatus::Unconnected) => {
             finish_retired_connect(object);
@@ -1430,7 +1458,8 @@ fn transport_connect(
     if let ObjectEntry::Socket(socket) = &mut *object {
         socket.connect_in_flight = false;
         socket.connection_status = status;
-        socket.peer_address = Some(destination);
+        // As through NAT, the client sees where it was headed.
+        socket.peer_address = Some(original.unwrap_or(destination));
     }
     Ok(SocketOutcome::Completed(status))
 }
@@ -1516,7 +1545,7 @@ pub fn listen(
 
 fn transport_listen(
     process: &BrokerProcess,
-    object: &RwLock<ObjectEntry>,
+    object: &Arc<RwLock<ObjectEntry>>,
     backlog: u32,
 ) -> Result<SocketOutcome<SocketAddrV4>> {
     let (resource, create_request, existing_local_address) = {
@@ -1577,6 +1606,9 @@ fn transport_listen(
         }
     }
 
+    // Held from before the listen until the listener is registered, so that no connect sees it
+    // half done.
+    let proxy = (process.core.tcp_interception).listening(process, local_address);
     match resource.platform_socket.listen(backlog) {
         Ok(SocketOutcome::Completed(address)) => {
             if local_address != Some(address) {
@@ -1585,6 +1617,9 @@ fn transport_listen(
                 return Err(BrokerError::Internal);
             }
             finish_configuration(object, local_address, port_binding, true)?;
+            if let Some(proxy) = proxy {
+                proxy.listened(process, object);
+            }
             Ok(SocketOutcome::Completed(address))
         }
         Ok(SocketOutcome::Failed(error)) => {
@@ -1664,6 +1699,7 @@ fn accept_socket(
         socket,
         local_address,
         guest_source_lease,
+        original_destination,
     } = accepted;
     // With isolated addressing, a peer within the guest network holds a guest
     // port, which only core's lease retains.
@@ -1703,13 +1739,14 @@ fn accept_socket(
         account: Arc::clone(&listener_resource.account),
         addressing: listener_resource.addressing,
     });
-    let accepted_socket = SocketObject::new_connected(
+    let mut accepted_socket = SocketObject::new_connected(
         resource,
         create_request,
         status,
         local_address,
         remote_address,
     );
+    accepted_socket.original_destination = original_destination;
     accepted_socket.sync_readiness();
     let handle = reference
         .commit_with_readiness(ObjectEntry::Socket(accepted_socket), Some(registration))?;
@@ -2314,6 +2351,14 @@ fn socket_option(
     let ObjectEntry::Socket(socket) = &*object else {
         return Err(BrokerError::InvalidRights);
     };
+    if name == SocketOptionName::OriginalDestination {
+        if !is_tcp(socket.create_request) {
+            return Err(BrokerError::UnsupportedOperation);
+        }
+        return Ok(SocketOptionValue::OriginalDestination(
+            socket.original_destination,
+        ));
+    }
     if !transport_implements_option(socket, name) {
         return socket.options.get(name);
     }
@@ -3178,7 +3223,10 @@ fn transport_connect_datagram(
         SocketAddressing::Host => None,
     };
     let _datagram_connect = resource.datagram_connects.lock();
-    match resource.platform_socket.connect(destination, None, egress) {
+    match resource
+        .platform_socket
+        .connect(destination, None, egress, None)
+    {
         Ok(SocketConnectionStatus::Connected) => {
             let source = match process.core.socket_addressing {
                 SocketAddressing::Isolated => selected_source,
@@ -3486,7 +3534,9 @@ impl SocketOptions {
             SocketOptionValue::ReuseAddress(value) => self.reuse_address = value,
             SocketOptionValue::KeepAlive(value) => self.keep_alive = value,
             SocketOptionValue::Broadcast(value) => self.broadcast = value,
-            SocketOptionValue::NoDelay(_) => return Err(BrokerError::UnsupportedOperation),
+            SocketOptionValue::NoDelay(_) | SocketOptionValue::OriginalDestination(_) => {
+                return Err(BrokerError::UnsupportedOperation);
+            }
         }
         Ok(())
     }
@@ -3503,7 +3553,9 @@ impl SocketOptions {
             SocketOptionName::ReuseAddress => SocketOptionValue::ReuseAddress(self.reuse_address),
             SocketOptionName::KeepAlive => SocketOptionValue::KeepAlive(self.keep_alive),
             SocketOptionName::Broadcast => SocketOptionValue::Broadcast(self.broadcast),
-            SocketOptionName::NoDelay => return Err(BrokerError::UnsupportedOperation),
+            SocketOptionName::NoDelay | SocketOptionName::OriginalDestination => {
+                return Err(BrokerError::UnsupportedOperation);
+            }
         })
     }
 }
@@ -3525,6 +3577,8 @@ pub(crate) struct SocketObject {
     local_address: Option<SocketAddrV4>,
     /// The peer of the latest successful connection attempt.
     peer_address: Option<SocketAddrV4>,
+    /// `SO_ORIGINAL_DST` of an accepted connection that core diverted.
+    original_destination: Option<SocketAddrV4>,
     connect_in_flight: bool,
     configuration_in_flight: bool,
     listening: bool,
@@ -3561,6 +3615,7 @@ impl SocketObject {
             connection_status: SocketConnectionStatus::Unconnected,
             local_address: None,
             peer_address: None,
+            original_destination: None,
             connect_in_flight: false,
             configuration_in_flight: false,
             listening: false,
@@ -3746,9 +3801,11 @@ impl SocketResource {
             .is_some_and(|binding| GuestSocketBinding::new(binding).is_wildcard())
     }
 
+    /// `routed` picks the source: a diverted connect's original destination.
     fn source_lease_for_connect(
         &self,
         destination: SocketAddrV4,
+        routed: SocketAddrV4,
     ) -> Result<Option<GuestSourceLease>> {
         if !is_internal_socket_address(destination) {
             return Ok(None);
@@ -3756,7 +3813,7 @@ impl SocketResource {
         self.port_binding
             .lock()
             .as_ref()
-            .and_then(|binding| binding.source_lease_for(destination))
+            .and_then(|binding| binding.source_lease_for(routed))
             .map(Some)
             .ok_or(BrokerError::Internal)
     }

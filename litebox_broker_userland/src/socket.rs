@@ -202,9 +202,10 @@ impl UserlandSocketProvider {
     /// share any guest socket's port, even a listener's, and so can one that binds at an exact
     /// address where a guest socket is bound at the wildcard address.
     ///
-    /// In this mode, `publishing` may set only `tcp_sources` and `udp_sources`: the networks whose
-    /// host clients the guest's TCP listeners admit, and whose host datagrams the guest's UDP
-    /// sockets accept, by the senders' own addresses. An unconnected UDP socket also accepts
+    /// In this mode, `publishing` may set only `tcp_sources`, `udp_sources` and, on Linux,
+    /// `inbound_interception`: the networks whose host clients the guest's TCP listeners admit,
+    /// and whose host datagrams the guest's UDP sockets accept, by the senders' own addresses, and
+    /// where those listeners' host clients go instead. An unconnected UDP socket also accepts
     /// datagrams from the destinations it sent to most recently through its host socket, up to a
     /// fixed number. A connected one accepts only its peer's, as on the host. If policy lets it
     /// send to the peer, it accepts them from the connect on, before it sends anything.
@@ -245,6 +246,14 @@ impl UserlandSocketProvider {
                     "host addressing publishes no ports",
                 ));
             }
+        }
+        if publishing.inbound_interception.is_some()
+            && (addressing != SocketAddressing::Host || cfg!(not(target_os = "linux")))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "only host addressing on Linux intercepts inbound connections",
+            ));
         }
         Ok(Self {
             core: ProviderCore::start(
@@ -313,6 +322,7 @@ struct ProviderCore {
     /// With [`SocketAddressing::Host`], the networks whose senders the guest's UDP sockets accept,
     /// by the senders' own addresses.
     udp_sources: Vec<Ipv4Cidr>,
+    inbound_interception: Option<crate::publish::InboundInterception>,
     /// Ports that failed to be mirrored, each reported once.
     unmirrored: Mutex<HashSet<(Protocol, u16)>>,
     /// Bindings, listener queues, peer links, and quota accounting.
@@ -558,6 +568,7 @@ impl ProviderCore {
             published_listener_ip: publishing.listener_ip,
             tcp_sources: publishing.tcp_sources,
             udp_sources: publishing.udp_sources,
+            inbound_interception: publishing.inbound_interception,
             unmirrored: Mutex::new(HashSet::new()),
             topology: Mutex::new(Topology::default()),
             registry: RwLock::new(registry),
@@ -1082,10 +1093,12 @@ impl PlatformSocket for UserlandSocket {
             SocketOutcome::Completed(AcceptedEndpoints {
                 local_address,
                 guest_source_lease,
+                original_destination,
             }) => Ok(SocketOutcome::Completed(AcceptedPlatformSocket {
                 socket: accepted,
                 local_address,
                 guest_source_lease,
+                original_destination,
             })),
             SocketOutcome::Failed(error) => Ok(SocketOutcome::Failed(error)),
         }
@@ -1096,13 +1109,17 @@ impl PlatformSocket for UserlandSocket {
         address: SocketAddrV4,
         guest_source_lease: Option<GuestSourceLease>,
         egress: SocketEgressVerdict,
+        original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         self.call(|socket| {
             Ok(match socket.kind() {
                 SocketKind::Udp => socket.connect_udp_socket(address, egress),
-                SocketKind::Tcp => {
-                    socket.connect_tcp_destination(address, guest_source_lease, egress)
-                }
+                SocketKind::Tcp => socket.connect_tcp_destination(
+                    address,
+                    guest_source_lease,
+                    egress,
+                    original_destination,
+                ),
             })
         })
         .map_err(PlatformConnectError::PeerIndeterminate)?

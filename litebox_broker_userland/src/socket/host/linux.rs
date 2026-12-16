@@ -180,6 +180,12 @@ impl HostSocket for Socket {
         Ok((Self(socket), peer.ok_or(Errno(RustixErrno::AFNOSUPPORT))?))
     }
 
+    fn duplicate(&self) -> Result<Self, Errno> {
+        rustix::io::fcntl_dupfd_cloexec(&self.0, 0)
+            .map(Self)
+            .map_err(Errno)
+    }
+
     fn bind(&self, address: SocketAddrV4) -> Result<(), Errno> {
         bind(&self.0, &address).map_err(Errno)
     }

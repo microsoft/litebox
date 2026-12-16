@@ -3000,3 +3000,57 @@ fn a_host_addressed_udp_connect_keeps_the_peer_s_queued_datagrams() {
     assert_eq!(guest.receive(receiver), (b"later".to_vec(), peer_address));
     assert!(!guest.readable(receiver));
 }
+
+/// Only while an inbound proxy listens, it takes the other listeners' host clients, including those
+/// that waited when it stopped.
+#[test]
+fn an_inbound_proxy_takes_other_listeners_host_clients_while_it_listens() {
+    // Below the ephemeral ports, which another process's connect could take before the guest
+    // binds it.
+    let start = 10_000 + std::process::id() % 20_000;
+    let proxy_port = (start..32_768)
+        .chain(10_000..start)
+        .map(|port| u16::try_from(port).unwrap())
+        .find(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, *port)).is_ok())
+        .unwrap();
+    let publishing = Publishing {
+        tcp_sources: networks(&["127.0.0.0/8"]),
+        inbound_interception: Some(crate::publish::InboundInterception {
+            port: proxy_port,
+            excluded_ports: Vec::new(),
+        }),
+        ..Publishing::default()
+    };
+    let guest = guest_publishing(publishing, &SocketPolicy::guest_network());
+    let at = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let original = |accepted: &AcceptedBrokerSocket| {
+        let name = SocketOptionName::OriginalDestination;
+        litebox_broker_core::socket::get_option(&guest.process, accepted.handle, name).unwrap()
+    };
+    let none = SocketOptionValue::OriginalDestination(None);
+    let (app, app_address) = guest.unbound_listener();
+    let app_port = app_address.port();
+    let _before = TcpStream::connect(at(app_port)).unwrap();
+    assert_eq!(original(&guest.accept(app)), none);
+    let proxy = guest.socket();
+    let proxy_address = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, proxy_port);
+    assert_eq!(
+        guest.bind(proxy, proxy_address),
+        SocketOutcome::Completed(proxy_address)
+    );
+    assert_eq!(guest.listen(proxy), SocketOutcome::Completed(proxy_address));
+    let _diverted = TcpStream::connect(at(app_port)).unwrap();
+    let readiness = guest.readiness.clone();
+    let accepted =
+        litebox_broker_core::socket::accept(&guest.process, app, FileOpenFlags::NONE, readiness);
+    assert_eq!(accepted.err(), Some(BrokerError::WouldBlock));
+    let accepted = guest.accept(proxy);
+    assert_eq!(accepted.local_address, at(proxy_port));
+    assert_eq!(
+        original(&accepted),
+        SocketOptionValue::OriginalDestination(Some(at(app_port)))
+    );
+    let _waiting = TcpStream::connect(at(app_port)).unwrap();
+    guest.close(proxy);
+    assert_eq!(original(&guest.accept(app)), none);
+}

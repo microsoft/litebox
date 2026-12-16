@@ -101,6 +101,7 @@ impl PlatformSocket for TestPlatformSocket {
         address: SocketAddrV4,
         _guest_source_lease: Option<litebox_broker_core::socket::GuestSourceLease>,
         _egress: litebox_broker_core::socket::SocketEgressVerdict,
+        _original_destination: Option<SocketAddrV4>,
     ) -> core::result::Result<SocketConnectionStatus, PlatformConnectError> {
         let source_address = self
             .binding

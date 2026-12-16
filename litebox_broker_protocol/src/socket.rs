@@ -113,6 +113,8 @@ wire_enum! {
         Broadcast,
         /// Whether Nagle's algorithm is disabled, which only TCP sockets support.
         NoDelay,
+        /// `SO_ORIGINAL_DST` of a TCP connection that the broker diverted. Read-only.
+        OriginalDestination,
     }
 }
 
@@ -134,6 +136,8 @@ wire_enum! {
         Broadcast(bool),
         /// [`SocketOptionName::NoDelay`].
         NoDelay(bool),
+        /// [`SocketOptionName::OriginalDestination`], `None` if not diverted.
+        OriginalDestination(Option<SocketAddrV4>),
     }
 }
 
@@ -148,6 +152,7 @@ impl SocketOptionValue {
             Self::KeepAlive(_) => SocketOptionName::KeepAlive,
             Self::Broadcast(_) => SocketOptionName::Broadcast,
             Self::NoDelay(_) => SocketOptionName::NoDelay,
+            Self::OriginalDestination(_) => SocketOptionName::OriginalDestination,
         }
     }
 }

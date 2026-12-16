@@ -530,6 +530,15 @@ fn broker_arguments(
     for publish in &plan.publish {
         arguments.extend(["--publish".into(), publish.to_string().into()]);
     }
+    let interception = &plan.interception;
+    let sidecar: Vec<String> = (interception.outbound.map(|port| format!("outbound={port}")))
+        .into_iter()
+        .chain(interception.inbound.map(|port| format!("inbound={port}")))
+        .chain((interception.inbound_excluded.iter()).map(|port| format!("exclude={port}")))
+        .collect();
+    if !sidecar.is_empty() {
+        arguments.extend(["--pod-sidecar".into(), sidecar.join(",").into()]);
+    }
     arguments.extend([
         "--runner".into(),
         runner.into(),

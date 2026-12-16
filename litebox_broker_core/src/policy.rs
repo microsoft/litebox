@@ -465,6 +465,7 @@ pub struct PolicyEngine {
     socket_policy: SocketPolicy,
     vsock_policy: VsockPolicy,
     process_duplication_enabled: bool,
+    tcp_interception_port: Option<u16>,
 }
 
 impl PolicyEngine {
@@ -475,6 +476,7 @@ impl PolicyEngine {
             socket_policy: SocketPolicy::deny(),
             vsock_policy: VsockPolicy::deny(),
             process_duplication_enabled: false,
+            tcp_interception_port: None,
         }
     }
 
@@ -512,6 +514,22 @@ impl PolicyEngine {
     pub const fn with_process_duplication_enabled(mut self, enabled: bool) -> Self {
         self.process_duplication_enabled = enabled;
         self
+    }
+
+    /// Diverts guests' outbound TCP connections to a sidecar proxy, as a service mesh's `iptables`
+    /// rules do: while a socket listens at 127.0.0.1 (or the wildcard address) on `port`, each
+    /// connection to an address other than loopback goes there, except from that listener's mount
+    /// view, the proxy's container. The proxy reads the original destination with
+    /// `SO_ORIGINAL_DST`.
+    #[must_use]
+    pub const fn with_tcp_interception_port(mut self, port: Option<u16>) -> Self {
+        self.tcp_interception_port = port;
+        self
+    }
+
+    #[must_use]
+    pub const fn tcp_interception_port(&self) -> Option<u16> {
+        self.tcp_interception_port
     }
 
     /// Returns whether a process may duplicate itself into a child process.

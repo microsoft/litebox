@@ -91,6 +91,11 @@ pub fn check(vmm: Vmm, plan: &Plan) -> Result<()> {
             "the VM backend publishes no ports yet (io.litebox.publish.*)",
         ));
     }
+    if plan.interception != crate::spec::Interception::default() {
+        return Err(unsupported(
+            "the VM backend intercepts no connections yet (io.litebox.intercept.*)",
+        ));
+    }
     Ok(())
 }
 

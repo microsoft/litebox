@@ -38,6 +38,7 @@ fn publishing(rules: &[&str], source: &str) -> Publishing {
         listener_ip: None,
         tcp_sources: vec![source],
         udp_sources: vec![source],
+        inbound_interception: None,
     }
 }
 

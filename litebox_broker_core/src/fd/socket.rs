@@ -102,7 +102,9 @@ impl BrokerProcess {
                     Op::Name { peer, .. } => InetOperation::Name { peer },
                     Op::Shutdown(mode) => InetOperation::Shutdown(mode),
                     Op::GetOption(query) => match query {
-                        Query::Value(SocketOptionName::NoDelay)
+                        Query::Value(
+                            SocketOptionName::NoDelay | SocketOptionName::OriginalDestination,
+                        )
                         | Query::UnsupportedTcp { stream_only: true }
                             if !stream =>
                         {
@@ -146,7 +148,7 @@ impl BrokerProcess {
                             ..
                         } if stream => return unsupported,
                         Setting::InvalidValue { fault, .. } => return argument_error(fault),
-                        Setting::UnsupportedSocket => return no_option,
+                        Setting::UnsupportedSocket | Setting::ReadOnlyIp => return no_option,
                         Setting::Unknown => return unknown_option,
                     },
                     Op::CancelConnect => return done,
@@ -183,7 +185,9 @@ impl BrokerProcess {
                     Op::Name { peer, .. } => UnixOperation::Name { peer },
                     Op::Shutdown(mode) => UnixOperation::Shutdown(mode),
                     Op::GetOption(query) => match query {
-                        Query::Value(SocketOptionName::NoDelay) => return unsupported,
+                        Query::Value(
+                            SocketOptionName::NoDelay | SocketOptionName::OriginalDestination,
+                        ) => return unsupported,
                         Query::Value(name) => UnixOperation::GetOption(name),
                         Query::Error => return Ok(FdResponse::SocketValue(0)),
                         Query::Type => return Ok(FdResponse::SocketType(socket_type)),

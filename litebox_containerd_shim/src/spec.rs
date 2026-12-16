@@ -39,6 +39,12 @@ const PUBLISH_TCP: &str = "io.litebox.publish.tcp";
 /// guest's address or every address.
 const PUBLISH_UDP: &str = "io.litebox.publish.udp";
 
+/// `PORT`, `PORT` and `PORT,...`: the broker's `--pod-sidecar` `outbound`, `inbound` and `exclude`.
+/// A CRI pod's sandbox's apply to all its containers.
+const INTERCEPT_OUTBOUND: &str = "io.litebox.intercept.outbound";
+const INTERCEPT_INBOUND: &str = "io.litebox.intercept.inbound";
+const INTERCEPT_INBOUND_EXCLUDE: &str = "io.litebox.intercept.inbound.exclude";
+
 /// The CRI pod whose containers share the daemon and broker of its sandbox, the pause container
 /// that holds the pod, whose ID it is.
 const SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
@@ -65,6 +71,7 @@ pub struct Plan {
     pub ingress: Ingress,
     /// Host ports that serve guest ports.
     pub publish: Vec<Publish>,
+    pub interception: Interception,
     pub network: Network,
     /// The spec's `net.*` sysctls, as paths under `/proc/sys`, for a network namespace of the
     /// container's own.
@@ -347,7 +354,15 @@ fn egress(annotations: &HashMap<String, String>) -> Result<Egress> {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("io.litebox."))
             && !matches!(
                 key.as_str(),
-                EGRESS_TCP | EGRESS_UDP | INGRESS_TCP | INGRESS_UDP | PUBLISH_TCP | PUBLISH_UDP
+                EGRESS_TCP
+                    | EGRESS_UDP
+                    | INGRESS_TCP
+                    | INGRESS_UDP
+                    | PUBLISH_TCP
+                    | PUBLISH_UDP
+                    | INTERCEPT_OUTBOUND
+                    | INTERCEPT_INBOUND
+                    | INTERCEPT_INBOUND_EXCLUDE
             )
     }) {
         return Err(invalid(format!("unknown annotation {key:?}")));
@@ -390,6 +405,39 @@ fn published(annotations: &HashMap<String, String>) -> Result<Vec<Publish>> {
         published.extend(publish);
     }
     Ok(published)
+}
+
+/// The `io.litebox.intercept.*` annotations.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Interception {
+    pub outbound: Option<u16>,
+    pub inbound: Option<u16>,
+    pub inbound_excluded: Vec<u16>,
+}
+
+fn intercepted(annotations: &HashMap<String, String>) -> Result<Interception> {
+    let port = |port: &str| match port.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(port),
+        _ => Err("not a nonzero port"),
+    };
+    let one = |key| match entries(annotations, key, "PORT", port)?[..] {
+        [] => Ok(None),
+        [port] => Ok(Some(port)),
+        _ => Err(invalid(format!(
+            "annotation {key} names more than one port"
+        ))),
+    };
+    let interception = Interception {
+        outbound: one(INTERCEPT_OUTBOUND)?,
+        inbound: one(INTERCEPT_INBOUND)?,
+        inbound_excluded: entries(annotations, INTERCEPT_INBOUND_EXCLUDE, "PORT", port)?,
+    };
+    if interception.inbound.is_none() && !interception.inbound_excluded.is_empty() {
+        return Err(invalid(format!(
+            "annotation {INTERCEPT_INBOUND_EXCLUDE} needs {INTERCEPT_INBOUND}"
+        )));
+    }
+    Ok(interception)
 }
 
 /// Linux's CFS period, in microseconds, where a spec's quota has none.
@@ -547,6 +595,7 @@ pub fn plan(spec: &Spec) -> Result<Plan> {
         egress: egress(annotations)?,
         ingress: ingress(annotations)?,
         publish: published(annotations)?,
+        interception: intercepted(annotations)?,
         network,
         sysctl,
         #[cfg(target_os = "linux")]

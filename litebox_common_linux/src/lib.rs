@@ -1655,6 +1655,8 @@ pub enum UnixProtocol {
 pub enum IpOption {
     TOS = 1,
     RECVERR = 11,
+    /// `SO_ORIGINAL_DST`.
+    ORIGINAL_DST = 80,
 }
 
 #[repr(u32)]

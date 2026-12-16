@@ -4665,3 +4665,77 @@ fn many_guest_tcp_pairs_exchange_data_in_parallel() {
     wait_for_settled_readiness(&provider);
     drop(pairs);
 }
+
+/// Only while the proxy listens, and only from other mount views, outbound connections go to it.
+#[test]
+fn tcp_interception_diverts_other_views_connections_to_the_proxy() {
+    let provider = Arc::new(UserlandSocketProvider::new(16, 8).unwrap());
+    let port = 15001;
+    let broker = test_broker_core(
+        PolicyEngine::with_unauthenticated_rights(ObjectRights::all())
+            .with_socket_policy(SocketPolicy::guest_network())
+            .with_tcp_interception_port(Some(port)),
+        BrokerCoreLimits::new_with_all_limits(32, 0, 16, 16),
+        provider,
+    )
+    .unwrap();
+    let proxy_view = TestBroker {
+        fs: Arc::new(litebox_broker_core::fs::UnsupportedFileService),
+        ..broker.clone()
+    };
+    let app = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let proxy = proxy_view
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let (published, _publications) = channel();
+    let (retired, _retirements) = channel();
+    let readiness = Arc::new(TestReadinessSink { published, retired });
+    // The policy denies it.
+    let outside = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 80);
+    let connect = |process: &Arc<BrokerProcess>, destination| {
+        let socket = create_socket(process, readiness.clone());
+        let outcome = litebox_broker_core::socket::connect(process, socket, destination);
+        (socket, outcome)
+    };
+    let denied = Ok(SocketOutcome::Failed(SocketError::PolicyDenied));
+    let connected = Ok(SocketOutcome::Completed(SocketConnectionStatus::Connected));
+    // Before a proxy listens, nothing is diverted.
+    assert_eq!(connect(&app, outside).1, denied);
+    let listener = create_socket(&proxy, readiness.clone());
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let bound = litebox_broker_core::socket::bind(&proxy, listener, address);
+    assert_eq!(bound, Ok(SocketOutcome::Completed(address)));
+    let listening = litebox_broker_core::socket::listen(&proxy, listener, 4);
+    assert_eq!(listening, Ok(SocketOutcome::Completed(address)));
+    let (diverted, outcome) = connect(&app, outside);
+    assert_eq!(outcome, connected);
+    assert_eq!(
+        litebox_broker_core::socket::get_name(&app, diverted, true),
+        Ok(Some(outside))
+    );
+    let Ok(Some(source)) = litebox_broker_core::socket::get_name(&app, diverted, false) else {
+        panic!("the diverted client has no address");
+    };
+    assert_eq!(*source.ip(), GUEST_IPV4_ADDRESS);
+    let accepted = litebox_broker_core::socket::accept(
+        &proxy,
+        listener,
+        FileOpenFlags::NONE,
+        readiness.clone(),
+    );
+    let Ok(SocketOutcome::Completed(accepted)) = accepted else {
+        panic!("the proxy accepted nothing");
+    };
+    assert_eq!(accepted.remote_address, source);
+    let name = SocketOptionName::OriginalDestination;
+    let original = litebox_broker_core::socket::get_option(&proxy, accepted.handle, name);
+    assert_eq!(
+        original,
+        Ok(SocketOptionValue::OriginalDestination(Some(outside)))
+    );
+    assert_eq!(connect(&proxy, outside).1, denied);
+    proxy.close_object_reference(listener).unwrap();
+    assert_eq!(connect(&app, outside).1, denied);
+}

@@ -26,7 +26,7 @@ pub(super) fn ipv4(address: SocketAddr) -> Result<SocketAddrV4, Errno> {
 /// Linux's `struct sockaddr_in`.
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 #[repr(C, packed)]
-struct CSockInetAddr {
+pub(super) struct CSockInetAddr {
     family: i16,
     port: u16,
     addr: [u8; 4],

@@ -11,7 +11,7 @@ use litebox_broker_core::Ipv4Cidr;
 use litebox_broker_protocol::socket::Ipv4Address;
 
 /// What the broker publishes to the host, and to which clients. With host addressing, the broker
-/// publishes nothing, and only `tcp_sources` and `udp_sources` apply, as
+/// publishes nothing, and only `tcp_sources`, `udp_sources` and `inbound_interception` apply, as
 /// [`UserlandSocketProvider::with_addressing`](crate::socket::UserlandSocketProvider::with_addressing)
 /// describes.
 #[derive(Clone, Debug, Default)]
@@ -28,6 +28,32 @@ pub struct Publishing {
     /// With host addressing, the networks whose host senders the guest's UDP sockets admit, by the
     /// senders' own addresses.
     pub udp_sources: Vec<Ipv4Cidr>,
+    pub inbound_interception: Option<InboundInterception>,
+}
+
+/// Diverts host clients of the guest's TCP listeners to a sidecar proxy, as a service mesh's
+/// `iptables` rules do, while the proxy listens: the first listener on `port` at an address other
+/// than loopback, until it closes. Listeners at loopback, on `port`, or on `excluded_ports` keep
+/// theirs. The proxy's accepted connection has `port` as its local port, and the original one as
+/// `SO_ORIGINAL_DST`; unlike on Linux, it holds the application listener's host port, not the
+/// proxy's, and takes that listener's `SO_REUSEADDR`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InboundInterception {
+    pub port: u16,
+    pub excluded_ports: Vec<u16>,
+}
+
+impl InboundInterception {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn diverts(&self, local: SocketAddrV4) -> bool {
+        !local.ip().is_loopback()
+            && local.port() != self.port
+            && !self.excluded_ports.contains(&local.port())
+    }
+
+    pub(crate) fn is_proxy(&self, local: SocketAddrV4) -> bool {
+        !local.ip().is_loopback() && local.port() == self.port
+    }
 }
 
 /// Parses a canonical IPv4 CIDR, `NETWORK/PREFIX_LENGTH`.
