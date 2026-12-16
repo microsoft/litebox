@@ -282,8 +282,8 @@ fn for_each_guest_entry(
     expected: Option<ObjectHandle>,
     snapshot_count: Option<usize>,
     listed: &mut Vec<GuestEntry>,
-    mut visit: impl FnMut(&GuestEntry) -> Result<bool, FdIoError>,
-) -> Result<(), FdIoError> {
+    mut visit: impl FnMut(&GuestEntry) -> Result<bool, ErrorCode>,
+) -> Result<(), ErrorCode> {
     let page = snapshot_count
         .unwrap_or(GUEST_POLL_PAGE)
         .clamp(1, MAX_READINESS_QUEUE_EVENTS as usize);
@@ -325,6 +325,49 @@ fn for_each_guest_entry(
             return Ok(());
         }
         remaining -= count;
+    }
+}
+
+fn guest_entries_ready(
+    broker: &dyn BrokerControl,
+    pending_child: Option<ProcessId>,
+    queue: GuestFd,
+    expected: Option<ObjectHandle>,
+    snapshot_count: Option<usize>,
+    listed: &mut Vec<GuestEntry>,
+    guest: &mut dyn GuestReadiness,
+) -> Result<bool, ErrorCode> {
+    loop {
+        guest.begin_scan();
+        let mut found = false;
+        let mut stale = false;
+        for_each_guest_entry(
+            broker,
+            pending_child,
+            queue,
+            expected,
+            snapshot_count,
+            listed,
+            |entry| {
+                if guest_ready(guest, entry).is_some() {
+                    // A wait revalidates when claiming. A poll reports directly.
+                    found = snapshot_count.is_some()
+                        || broker.fd_epoll_claim_guest(
+                            pending_child,
+                            queue,
+                            expected,
+                            entry.id,
+                            entry.revision,
+                            None,
+                        )?;
+                    stale |= !found;
+                }
+                Ok(!found)
+            },
+        )?;
+        if found || !stale {
+            return Ok(found);
+        }
     }
 }
 
@@ -419,6 +462,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             let mut deferred = taken.guest_turn;
             if guest_entries > 0 && count < capacity {
                 guest.begin_scan();
+                let mut stale = false;
                 let reported = for_each_guest_entry(
                     broker,
                     pending_child,
@@ -435,7 +479,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                                     expected,
                                     entry.id,
                                     entry.revision,
-                                    edge,
+                                    Some(edge),
                                 )
                                 .map_err(ErrorCode::from)?;
                             if claimed {
@@ -444,6 +488,8 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                                     readiness: ready,
                                 };
                                 count += 1;
+                            } else {
+                                stale = true;
                             }
                         }
                         Ok(count < capacity)
@@ -452,10 +498,13 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                 // Like taken events, report claimed entries despite a failure.
                 if let Err(error) = reported {
                     if count == 0 {
-                        return Err(error);
+                        return Err(error.into());
                     }
                     events.truncate(count);
                     return Ok(events);
+                }
+                if stale && count == 0 {
+                    continue;
                 }
             }
             // The broker's ready entries waited for the guest's turn, even if the guest's
@@ -478,33 +527,28 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
             // Each check lists the guest entries again rather than reusing those the take
             // listed, whose states, such as a signal mask, may have changed before the wait
             // began, while a wakeup could not end it.
-            let mut retry = || {
-                // A concurrent take may have given the guest another turn.
-                if deferred {
+            let mut check = Ok(false);
+            let missed = wait.arm(sequence, [(taken.object, Events::IN)])?;
+            let waited = cx.wait_until(|| {
+                if missed || wait.is_notified() || deferred {
                     return true;
                 }
                 if guest_entries == 0 {
                     return false;
                 }
-                guest.begin_scan();
-                let mut found = false;
-                // A failure takes again, which reports it.
-                let result = for_each_guest_entry(
+                check = guest_entries_ready(
                     broker,
                     pending_child,
                     queue,
                     expected,
                     Some(guest_entries),
                     &mut listed,
-                    |entry| {
-                        found = guest_ready(guest, entry).is_some();
-                        Ok(!found)
-                    },
+                    guest,
                 );
-                found || result.is_err()
-            };
-            let missed = wait.arm(sequence, [(taken.object, Events::IN)])?;
-            match cx.wait_until(|| missed || wait.is_notified() || retry()) {
+                !matches!(check, Ok(false))
+            });
+            check?;
+            match waited {
                 Ok(()) => {}
                 Err(WaitError::TimedOut) => return Ok(Vec::new()),
                 Err(error) => return Err(error.into()),
@@ -520,24 +564,17 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         guest: &mut dyn GuestReadiness,
-    ) -> Result<bool, FdIoError> {
+    ) -> Result<bool, ErrorCode> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
-        guest.begin_scan();
-        let mut found = false;
-        let mut listed = Vec::new();
-        for_each_guest_entry(
+        guest_entries_ready(
             &*broker,
             pending_child,
             queue,
             expected,
             None,
-            &mut listed,
-            |entry| {
-                found = guest_ready(guest, entry).is_some();
-                Ok(!found)
-            },
-        )?;
-        Ok(found)
+            &mut Vec::new(),
+            guest,
+        )
     }
 
     /// Reads from `fd`, waiting on the same open file even if the fd number is closed.

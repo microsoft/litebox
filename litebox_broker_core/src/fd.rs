@@ -1096,14 +1096,14 @@ impl BrokerProcess {
     }
 
     /// Claims the report of the addressed queue's entry `id`, whose readiness the guest decides,
-    /// as listed at `revision`, returning whether it did.
+    /// as listed at `revision`, or only validates the listing if `edge` is `None`.
     pub fn fd_epoll_claim_guest(
         &self,
         fd: GuestFd,
         expected: Option<ObjectHandle>,
         id: u64,
-        revision: u32,
-        edge: u64,
+        revision: u64,
+        edge: Option<u64>,
     ) -> Result<bool> {
         let (_, queue) = self.epoll_queue(fd, expected)?;
         Ok(queue.claim_guest_entry(self, id, revision, edge))
@@ -1168,6 +1168,10 @@ impl BrokerProcess {
             ObjectEntry::SignalFile(signal_file) => {
                 file.require(ObjectRights::WAIT)?;
                 return Ok(FdPollState::SignalMask(signal_file.mask()));
+            }
+            ObjectEntry::ReadinessQueue(queue) => {
+                file.require(ObjectRights::WAIT)?;
+                return Ok(queue.poll_state(self, file.identity));
             }
             ObjectEntry::File(fs_file) => Some(fs_file.clone()),
             _ => None,

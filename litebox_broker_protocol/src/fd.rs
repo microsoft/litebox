@@ -131,6 +131,8 @@ pub enum FdPollState {
         flags: ReadinessFlags,
     },
     SignalMask(u64),
+    /// A queue with no broker-ready events but enabled entries for this caller to check.
+    GuestQueue(ObjectHandle),
 }
 
 // Replies only include installed fds, so this guarantees a maximal poll reply fits in one
@@ -161,6 +163,10 @@ impl FdPollEvent {
                 bytes[4..12].copy_from_slice(&mask.to_le_bytes());
                 bytes[13] = 1;
             }
+            FdPollState::GuestQueue(object) => {
+                bytes[4..12].copy_from_slice(&object.0.to_le_bytes());
+                bytes[13] = 2;
+            }
         }
         bytes
     }
@@ -178,6 +184,7 @@ impl FdPollEvent {
                 flags: ReadinessFlags(u32::from(bytes[12])),
             },
             1 if bytes[12] == 0 => FdPollState::SignalMask(payload),
+            2 if bytes[12] == 0 => FdPollState::GuestQueue(ObjectHandle(payload)),
             _ => return Err(WireError::InvalidTag),
         };
         Ok(Self {
@@ -637,7 +644,8 @@ wire_enum! {
             buffer: SharedBufferSequence,
         },
         /// Claims the report of an entry whose readiness the guest decides, as listed at
-        /// `revision`, atomically with other claims.
+        /// `revision`, atomically with other claims. With no edge, validate the snapshot
+        /// without consuming the event or advancing the cursor.
         ///
         /// The claim fails if the entry was removed, disabled, revised, or its target closed
         /// since. Otherwise a one-shot entry is disabled until modified, and an edge-triggered
@@ -648,8 +656,8 @@ wire_enum! {
             queue: GuestFd,
             expected: Option<ObjectHandle>,
             id: u64,
-            revision: u32,
-            edge: u64,
+            revision: u64,
+            edge: Option<u64>,
         },
         Socket { socket: SocketTarget, operation: FdSocketOperation },
     }

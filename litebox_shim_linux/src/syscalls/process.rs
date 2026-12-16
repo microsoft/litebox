@@ -14,7 +14,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::mem::offset_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 #[cfg(target_arch = "aarch64")]
 use litebox::arch::aarch64::vector::SveVectorLength;
@@ -528,6 +528,8 @@ pub(crate) struct ProcessState<Platform: ShimPlatform> {
     /// Number of threads in this process. Always updated under the `inner`
     /// mutex lock.
     nr_threads: <Platform as RawMutexProvider>::RawMutex,
+    /// Active epoll and poll waits that have checked a signal file entry.
+    pub(super) signalfd_waiters: AtomicUsize,
     /// One while a thread pauses the others for `fork`, which block on it. Always updated under
     /// the `inner` mutex lock.
     fork_pause: <Platform as RawMutexProvider>::RawMutex,
@@ -679,6 +681,7 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
         }));
         Self {
             nr_threads,
+            signalfd_waiters: AtomicUsize::new(0),
             fork_pause: <Platform as RawMutexProvider>::RawMutex::INIT,
             child_exits: Pollee::new(),
             child_subreaper: Mutex::new(false),
@@ -746,9 +749,11 @@ impl<Platform: ShimPlatform> ProcessState<Platform> {
             // Publish before waking, so the thread finds the signal when it rechecks. Like
             // Linux, the signal also wakes the process's signal file waiters, such as a sibling
             // whose edge-triggered entry reports its own pending signals again.
-            // TODO: Track armed signal file waiters so both self and non-self sends can skip
-            // sibling interrupts without racing a waiter going to sleep.
-            interrupt_threads(&self.inner, None);
+            if self.signalfd_waiters.load(Ordering::SeqCst) == 0 {
+                thread.interrupt();
+            } else {
+                interrupt_threads(&self.inner, None);
+            }
         }
         Ok(())
     }
@@ -4685,7 +4690,7 @@ mod tests {
     struct BlockingCallChannel {
         inner: InProcessBrokerChannel<HeapSharedMemory>,
         blocks: alloc::boxed::Box<dyn Fn(&BrokerOperation) -> bool + Send + Sync>,
-        observe: alloc::boxed::Box<dyn Fn(&BrokerResult) + Send + Sync>,
+        observe: alloc::boxed::Box<dyn Fn(&mut BrokerResult) + Send + Sync>,
         call_started: mpsc::SyncSender<()>,
         call_release: StdMutex<mpsc::Receiver<()>>,
     }
@@ -4706,8 +4711,8 @@ mod tests {
                     .expect("blocked-call release mutex poisoned")
                     .recv();
             }
-            let response = self.inner.call(request)?;
-            (self.observe)(&response.result);
+            let mut response = self.inner.call(request)?;
+            (self.observe)(&mut response.result);
             Ok(response)
         }
     }
@@ -4717,7 +4722,7 @@ mod tests {
     /// sender. `observe` receives each broker response's result.
     fn tasks_with_blocking_calls(
         blocks: impl Fn(&BrokerOperation) -> bool + Send + Sync + 'static,
-        observe: impl Fn(&BrokerResult) + Send + Sync + 'static,
+        observe: impl Fn(&mut BrokerResult) + Send + Sync + 'static,
     ) -> (TestTask, TestTask, mpsc::Receiver<()>, mpsc::SyncSender<()>) {
         use litebox_broker_core::BrokerCoreLimits;
 
@@ -5117,13 +5122,16 @@ mod tests {
         });
     }
 
-    #[test]
-    fn signalfd_poll_rechecks_mask_before_sleep() {
-        use crate::syscalls::epoll::PollSet;
+    fn replace_mask_before_sleep(
+        wait: impl FnOnce(
+            &TestTask,
+            i32,
+            &litebox::event::wait::WaitContext<'_, crate::syscalls::tests::TestPlatform>,
+        ) + Send
+        + 'static,
+    ) {
         use crate::syscalls::tests::{TestPlatform, block_and_raise};
-        use litebox::event::Events;
         use litebox::platform::ThreadProvider as _;
-        use litebox_broker_protocol::fd::GuestFd;
         use litebox_common_linux::{
             SfdFlags,
             signal::{SigSet, Signal},
@@ -5159,11 +5167,7 @@ mod tests {
                     .wait_cx()
                     .with_check_for_interrupt(&check)
                     .with_timeout(Duration::from_secs(30));
-                let mut poll = PollSet::with_capacity(1).unwrap();
-                let fd = GuestFd::try_from(fd).unwrap();
-                poll.add_fd(Some(fd), Events::IN).unwrap();
-                poll.wait(&cx, &poller, 1).unwrap();
-                assert_eq!(poll.revents().next(), Some((Some(fd), Events::IN)));
+                wait(&poller, fd, &cx);
             });
         });
         started
@@ -5172,6 +5176,104 @@ mod tests {
         assert_eq!(set_mask(fd, Signal::SIGUSR2), fd);
         release.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn signalfd_poll_rechecks_mask_before_sleep() {
+        use crate::syscalls::epoll::PollSet;
+        use litebox::event::Events;
+        use litebox_broker_protocol::fd::GuestFd;
+
+        replace_mask_before_sleep(|poller, fd, cx| {
+            let mut poll = PollSet::with_capacity(1).unwrap();
+            let fd = GuestFd::try_from(fd).unwrap();
+            poll.add_fd(Some(fd), Events::IN).unwrap();
+            poll.wait(cx, poller, 1).unwrap();
+            assert_eq!(poll.revents().next(), Some((Some(fd), Events::IN)));
+        });
+    }
+
+    #[test]
+    fn poll_propagates_epoll_guest_scan_exhaustion() {
+        use litebox_broker_protocol::{error::ErrorCode, fd::FdResponse};
+        use litebox_common_linux::{
+            EpollCreateFlags, EpollEvent, EpollOp, Pollfd, SfdFlags, TimeParam, errno::Errno,
+            signal::SigSet,
+        };
+        let (task, _sibling, _, _) = tasks_with_blocking_calls(
+            |_| false,
+            |result| {
+                if matches!(result, BrokerResult::Fd(FdResponse::EpollGuestEntries(_))) {
+                    *result = BrokerResult::Error(ErrorCode::OutOfMemory);
+                }
+            },
+        );
+        let epfd = task
+            .sys_epoll_create(EpollCreateFlags::empty())
+            .unwrap()
+            .cast_signed();
+        let poll = || {
+            let mut pfd = Pollfd {
+                fd: epfd,
+                events: 1,
+                revents: 0,
+            };
+            task.sys_poll(
+                UserPtrMut::from_ptr(&raw mut pfd),
+                1,
+                TimeParam::Milliseconds(0),
+            )
+        };
+        assert_eq!(poll(), Ok(0));
+        let mask = SigSet::empty();
+        let fd = task
+            .sys_signalfd4(
+                -1,
+                UserPtr::from_ptr(&raw const mask),
+                size_of::<SigSet>(),
+                SfdFlags::empty(),
+            )
+            .unwrap();
+        let event = EpollEvent::new(litebox::event::Events::IN.bits(), 1);
+        task.sys_epoll_ctl(
+            epfd,
+            EpollOp::EpollCtlAdd,
+            fd.cast_signed(),
+            UserPtr::from_ptr(&raw const event),
+        )
+        .unwrap();
+        assert_eq!(poll(), Err(Errno::ENOMEM));
+    }
+
+    #[test]
+    fn epoll_rechecks_a_replaced_signalfd_mask_before_sleep() {
+        use litebox_common_linux::{EpollCreateFlags, EpollEvent, EpollOp};
+
+        replace_mask_before_sleep(|waiter, fd, cx| {
+            let epfd = waiter.sys_epoll_create(EpollCreateFlags::empty()).unwrap();
+            let event = EpollEvent::new(litebox::event::Events::IN.bits(), 42);
+            waiter
+                .sys_epoll_ctl(
+                    epfd.cast_signed(),
+                    EpollOp::EpollCtlAdd,
+                    fd,
+                    UserPtr::from_ptr(&raw const event),
+                )
+                .unwrap();
+            let events = waiter
+                .global
+                .litebox
+                .fd_epoll_wait(
+                    None,
+                    litebox_broker_protocol::fd::GuestFd(epfd),
+                    cx,
+                    1,
+                    &mut crate::syscalls::signal::SignalFileReadiness::new(waiter),
+                )
+                .unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].token, 42);
+        });
     }
 
     #[test]

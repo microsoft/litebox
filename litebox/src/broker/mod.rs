@@ -502,15 +502,15 @@ pub(crate) trait BrokerControl: SegmentControl {
     ) -> Result<usize, BrokerControlError>;
 
     /// Claims the report of entry `id`, whose readiness the guest decides, as listed at
-    /// `revision`, with the guest's `edge`, returning whether it did.
+    /// `revision`, or only validates the listing if `edge` is `None`.
     fn fd_epoll_claim_guest(
         &self,
         pending_child: Option<ProcessId>,
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         id: u64,
-        revision: u32,
-        edge: u64,
+        revision: u64,
+        edge: Option<u64>,
     ) -> Result<bool, BrokerControlError>;
 
     fn fd_directory(
@@ -1530,8 +1530,8 @@ where
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         id: u64,
-        revision: u32,
-        edge: u64,
+        revision: u64,
+        edge: Option<u64>,
     ) -> Result<bool, BrokerControlError> {
         self.request(|local| {
             local.fd_epoll_claim_guest(pending_child, queue, expected, id, revision, edge)

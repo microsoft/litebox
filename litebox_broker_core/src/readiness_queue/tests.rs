@@ -447,24 +447,18 @@ fn guest_entries_are_listed_with_their_targets_state_but_never_queued() {
     assert_eq!(taken.guest_entries, 1);
     let listed = list(&process, queue, None);
     assert_eq!(listed.len(), 1);
-    assert_eq!(
-        (
-            listed[0].interest.token,
-            listed[0].state,
-            listed[0].revision
-        ),
-        (30, 0b101, 0)
-    );
+    assert_eq!((listed[0].interest.token, listed[0].state), (30, 0b101));
 
     // A claimed one-shot entry is not listed until modified, which revises it.
     let one_shot = interest(ReadinessFlags::READ, ReadinessQueueEntryFlags::ONE_SHOT, 30);
     super::modify(&process, queue, mask, 3, one_shot)
         .unwrap()
         .unwrap();
-    let id = listed[0].id;
-    assert!(!super::claim_guest_entry(&process, queue, id, 0, 0).unwrap());
-    assert!(super::claim_guest_entry(&process, queue, id, 1, 0).unwrap());
-    assert!(!super::claim_guest_entry(&process, queue, id, 1, 0).unwrap());
+    assert!(!super::claim_guest_entry(&process, queue, listed[0], 0).unwrap());
+    let armed = list(&process, queue, None)[0];
+    let competitor = list(&process, queue, None)[0];
+    assert!(super::claim_guest_entry(&process, queue, armed, 0).unwrap());
+    assert!(!super::claim_guest_entry(&process, queue, competitor, 0).unwrap());
     assert_eq!(list(&process, queue, None), []);
     assert_eq!(
         super::take_ready(&process, queue, 16)
@@ -477,14 +471,8 @@ fn guest_entries_are_listed_with_their_targets_state_but_never_queued() {
         .unwrap();
     let relisted = list(&process, queue, None);
     assert_eq!(relisted.len(), 1);
-    assert_eq!(
-        (
-            relisted[0].id,
-            relisted[0].interest.token,
-            relisted[0].revision
-        ),
-        (id, 31, 2)
-    );
+    assert_eq!(relisted[0].interest.token, 31);
+    assert!(!super::claim_guest_entry(&process, queue, armed, 0).unwrap());
 
     // An edge-triggered entry is claimed once per edge, which listing reports.
     let edge = interest(
@@ -495,13 +483,15 @@ fn guest_entries_are_listed_with_their_targets_state_but_never_queued() {
     super::modify(&process, queue, mask, 3, edge)
         .unwrap()
         .unwrap();
-    assert!(super::claim_guest_entry(&process, queue, id, 3, 9).unwrap());
-    assert!(!super::claim_guest_entry(&process, queue, id, 3, 9).unwrap());
+    let armed = list(&process, queue, None)[0];
+    let competitor = list(&process, queue, None)[0];
+    assert!(super::claim_guest_entry(&process, queue, armed, 9).unwrap());
+    assert!(!super::claim_guest_entry(&process, queue, competitor, 9).unwrap());
     let relisted = list(&process, queue, None);
     assert_eq!(relisted[0].claimed_edge, Some(9));
     // A claim for an earlier listing cannot record its edge over a newer one.
-    assert!(!super::claim_guest_entry(&process, queue, id, 3, 10).unwrap());
-    assert!(super::claim_guest_entry(&process, queue, id, relisted[0].revision, 10).unwrap());
+    assert!(!super::claim_guest_entry(&process, queue, armed, 10).unwrap());
+    assert!(super::claim_guest_entry(&process, queue, relisted[0], 10).unwrap());
 
     // Closing the target removes its entry.
     process.close_object_reference(mask).unwrap();
@@ -512,6 +502,39 @@ fn guest_entries_are_listed_with_their_targets_state_but_never_queued() {
             .guest_entries,
         0
     );
+}
+
+#[test]
+fn replacing_a_mask_invalidates_poll_and_claim_without_consuming_one_shot() {
+    let process = process(builder());
+    let sink = Arc::new(TestReadinessSink::default());
+    let queue = create(&process, &sink);
+    let mask = signal_mask(&process, 1);
+    let once = interest(ReadinessFlags::READ, ReadinessQueueEntryFlags::ONE_SHOT, 1);
+    super::add(&process, queue, mask, 0, once).unwrap().unwrap();
+    let old = list(&process, queue, None)[0];
+    let target = process
+        .authorized_object(mask, ObjectRights::WRITE)
+        .unwrap();
+    {
+        let mut object = target.write();
+        let crate::object::ObjectEntry::SignalFile(file) = &mut *object else {
+            panic!("expected signal file");
+        };
+        file.set_mask(2);
+        file.set_mask(1);
+    }
+    let poll = |entry: GuestEntry| {
+        super::authorized_queue(&process, queue, ObjectRights::WAIT)
+            .unwrap()
+            .claim_guest_entry(&process, entry.id, entry.revision, None)
+    };
+    assert!(!poll(old));
+    assert!(!super::claim_guest_entry(&process, queue, old, 0).unwrap());
+    let current = list(&process, queue, None)[0];
+    assert!(poll(current));
+    assert!(super::claim_guest_entry(&process, queue, current, 0).unwrap());
+    assert_eq!(list(&process, queue, None), []);
 }
 
 #[test]
@@ -526,7 +549,7 @@ fn guest_entries_are_claimed_only_while_their_targets_are_open() {
     let listed = list(&process, queue, None);
 
     process.close_object_reference(mask).unwrap();
-    assert!(!super::claim_guest_entry(&process, queue, listed[0].id, 0, 0).unwrap());
+    assert!(!super::claim_guest_entry(&process, queue, listed[0], 0).unwrap());
     assert_eq!(
         super::take_ready(&process, queue, 16)
             .unwrap()
@@ -553,10 +576,10 @@ fn guest_entries_are_decided_by_the_process_that_added_them() {
     let child_queue = parent
         .duplicate_object_reference_to(queue, &child, ObjectRights::all())
         .unwrap();
-    let id = list(&parent, queue, None)[0].id;
+    let parent_entry = list(&parent, queue, None)[0];
 
     assert_eq!(list(&child, child_queue, None), []);
-    assert!(!super::claim_guest_entry(&child, child_queue, id, 0, 0).unwrap());
+    assert!(!super::claim_guest_entry(&child, child_queue, parent_entry, 0).unwrap());
 
     // Nor does the parent's entry defer the child's takes of other ready entries.
     let counter = event_counter(&parent, 1);
@@ -583,12 +606,9 @@ fn guest_entries_are_decided_by_the_process_that_added_them() {
     super::add(&child, child_queue, child_mask, 3, read_interest(4))
         .unwrap()
         .unwrap();
-    assert!(super::claim_guest_entry(&parent, queue, id, 0, 0).unwrap());
+    assert!(super::claim_guest_entry(&parent, queue, parent_entry, 0).unwrap());
     let child_entry = list(&child, child_queue, None)[0];
-    assert!(
-        super::claim_guest_entry(&child, child_queue, child_entry.id, child_entry.revision, 0)
-            .unwrap()
-    );
+    assert!(super::claim_guest_entry(&child, child_queue, child_entry, 0).unwrap());
     assert_eq!(list(&parent, queue, None)[0].interest.token, 3);
 }
 
@@ -635,7 +655,7 @@ fn guest_entries_are_listed_after_the_last_claimed_one() {
     let listed = list(&process, queue, None);
     assert_eq!(tokens(listed.clone()), [0, 1, 2]);
 
-    assert!(super::claim_guest_entry(&process, queue, listed[1].id, 0, 0).unwrap());
+    assert!(super::claim_guest_entry(&process, queue, listed[1], 0).unwrap());
     assert_eq!(tokens(list(&process, queue, None)), [2, 0, 1]);
     // Pages continue after a given entry, wrapping around, and a short page
     // keeps the first entries in that order.

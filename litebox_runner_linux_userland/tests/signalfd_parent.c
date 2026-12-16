@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/signalfd.h>
 #include <sys/uio.h>
@@ -237,6 +238,12 @@ static void test_dup2_during_read(void) {
     TEST_ASSERT(close(worker.fd) == 0 && close(event) == 0, "close eventfds");
 }
 
+static void check_cpu_ticks(uint64_t reported, struct timeval usage, const char *msg) {
+    long long ticks = (usage.tv_sec * 1000000LL + usage.tv_usec) * sysconf(_SC_CLK_TCK) / 1000000;
+    // Allow two ticks for Linux's sampled SIGCHLD accounting, as in cpu_time_parent.c.
+    TEST_ASSERT(reported <= (uint64_t)(ticks + 2) && (long long)reported >= ticks - 2, msg);
+}
+
 // Blocking polls and reads wake for signals another process sends, and for SIGCHLD. The child
 // sends each signal only once the parent asks, so standard signals don't merge.
 static void test_wakeups(void) {
@@ -260,6 +267,14 @@ static void test_wakeups(void) {
         if (read(go[0], &byte, 1) != 1) {
             _exit(1);
         }
+        // Use enough CPU time to distinguish the reported usage from zero.
+        clock_t start = clock();
+        volatile unsigned long sink = 0;
+        while (clock() - start < CLOCKS_PER_SEC * 6 / 100) {
+            for (int i = 0; i < 10000; i++) {
+                sink += i;
+            }
+        }
         _exit(7);
     }
     TEST_ASSERT(close(go[0]) == 0, "close read end");
@@ -275,7 +290,10 @@ static void test_wakeups(void) {
     TEST_ASSERT(record.ssi_code == CLD_EXITED, "SIGCHLD code");
     TEST_ASSERT(record.ssi_pid == (uint32_t)child, "SIGCHLD pid");
     TEST_ASSERT(record.ssi_status == 7, "SIGCHLD status");
-    TEST_ASSERT(waitpid(child, NULL, 0) == child, "waitpid");
+    struct rusage usage;
+    TEST_ASSERT(wait4(child, NULL, 0, &usage) == child, "wait4");
+    check_cpu_ticks(record.ssi_utime, usage.ru_utime, "SIGCHLD user time");
+    check_cpu_ticks(record.ssi_stime, usage.ru_stime, "SIGCHLD system time");
     TEST_ASSERT(close(go[1]) == 0, "close write end");
     TEST_ASSERT(close(fd) == 0, "close");
 }
@@ -337,6 +355,8 @@ static void test_epoll_modes(void) {
     TEST_ASSERT(signalfd(fd, &mask, 0) == fd, "replace with the same mask");
     TEST_ASSERT(epoll_events(epoll, 0, fd) == 1, "edge after the same mask");
     TEST_ASSERT(raise(SIGUSR2) == 0, "raise outside the mask");
+    TEST_ASSERT(epoll_events(epoll, 0, fd) == 1, "unrelated signal re-reports pending edge");
+    TEST_ASSERT(epoll_events(epoll, 0, fd) == 0, "unrelated signal reports only once");
     take_all(fd);
     TEST_ASSERT(epoll_events(epoll, 0, fd) == 0, "nothing in the mask");
     sigset_t usr2 = set_of(SIGUSR2, 0);
@@ -485,7 +505,6 @@ static void test_epoll_reports_once_to_concurrent_waiters(uint32_t mode) {
                     "pthread_create");
     }
     wait_for_value(&waiters.started, 2, "waiters started");
-    sleep_ms(20);
     TEST_ASSERT(kill(getpid(), SIGUSR1) == 0, "kill");
     wait_for_value(&waiters.finished, 1, "a waiter reported the signal");
     TEST_ASSERT(write(stop[1], "x", 1) == 1, "stop the other waiter");

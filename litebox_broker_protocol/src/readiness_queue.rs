@@ -61,9 +61,8 @@ wire_struct! {
 pub struct GuestEntry {
     /// The entry's ID, stable while the entry exists.
     pub id: u64,
-    /// How many times the entry was modified or claimed at a new edge,
-    /// wrapping, so callers can tell a revised entry from the one they saw.
-    pub revision: u32,
+    /// Opaque version of both the registration and its target's guest state.
+    pub revision: u64,
     /// The entry's watched readiness, reporting mode, and token.
     pub interest: ReadinessQueueInterest,
     /// The target's guest state, which only the guest interprets.
@@ -82,10 +81,10 @@ impl GuestEntry {
         bytes[8..16].copy_from_slice(&self.interest.token.to_le_bytes());
         bytes[16..24].copy_from_slice(&self.state.to_le_bytes());
         bytes[24..28].copy_from_slice(&self.interest.readiness.0.to_le_bytes());
-        bytes[28..32].copy_from_slice(&self.revision.to_le_bytes());
-        bytes[32] = self.interest.flags.bits();
+        bytes[28..36].copy_from_slice(&self.revision.to_le_bytes());
+        bytes[36] = self.interest.flags.bits();
         if let Some(edge) = self.claimed_edge {
-            bytes[33] = 1;
+            bytes[37] = 1;
             bytes[40..48].copy_from_slice(&edge.to_le_bytes());
         }
         bytes
@@ -107,14 +106,14 @@ impl GuestEntry {
         };
         Self {
             id: u64_at(0),
-            revision: u32_at(28),
+            revision: u64_at(28),
             interest: ReadinessQueueInterest {
                 readiness: ReadinessFlags(u32_at(24)),
-                flags: ReadinessQueueEntryFlags::from_bits_truncate(bytes[32]),
+                flags: ReadinessQueueEntryFlags::from_bits_truncate(bytes[36]),
                 token: u64_at(8),
             },
             state: u64_at(16),
-            claimed_edge: (bytes[33] != 0).then(|| u64_at(40)),
+            claimed_edge: (bytes[37] != 0).then(|| u64_at(40)),
         }
     }
 }
@@ -183,7 +182,7 @@ mod tests {
     fn guest_entry_encoding_round_trips() {
         let entry = GuestEntry {
             id: 7,
-            revision: 0x0a0b_0c0d,
+            revision: 0x0102_0304_0a0b_0c0d,
             interest: ReadinessQueueInterest {
                 readiness: ReadinessFlags::READ | ReadinessFlags::ERROR,
                 flags: ReadinessQueueEntryFlags::EDGE_TRIGGERED

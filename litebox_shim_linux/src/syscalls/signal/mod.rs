@@ -12,7 +12,7 @@ mod x86_64;
 
 mod signalfd;
 
-pub(crate) use signalfd::SignalFileReadiness;
+pub(super) use signalfd::SignalFileReadiness;
 
 #[cfg(target_arch = "aarch64")]
 use aarch64 as arch;
@@ -512,7 +512,7 @@ impl PendingSignals {
         }
         self.queue.push_back(siginfo);
         self.pending.add(signal);
-        self.signalfd_edge.fetch_add(1, Ordering::Relaxed);
+        self.signalfd_edge.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1659,7 +1659,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             queue.push_unless_ignored(max_queued, signal, siginfo, &inner, init)
         })?;
         drop(inner);
-        if queued {
+        if queued && self.process().signalfd_waiters.load(Ordering::SeqCst) != 0 {
             self.interrupt_siblings();
         }
         Ok(())

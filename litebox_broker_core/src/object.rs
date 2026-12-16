@@ -186,12 +186,10 @@ impl ObjectEntry {
         }
     }
 
-    /// Returns the guest state of an object whose readiness the guest
-    /// decides, which readiness queues report with their entries for it, or
-    /// `None` if the broker publishes the object's readiness.
-    pub(crate) fn guest_readiness_state(&self) -> Option<u64> {
+    /// Returns the guest state and its generation, or `None` for broker-published readiness.
+    pub(crate) fn guest_readiness_state(&self) -> Option<(u64, u32)> {
         match self {
-            Self::SignalFile(file) => Some(file.mask()),
+            Self::SignalFile(file) => Some((file.mask(), file.generation())),
             _ => None,
         }
     }

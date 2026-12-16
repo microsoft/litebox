@@ -30,8 +30,7 @@ pub struct EpollTaken {
     pub count: usize,
     /// How many enabled entries whose readiness the guest decides this process added.
     pub guest_entries: usize,
-    /// Whether the take left the queue's ready entries for a later take, so that the caller
-    /// reports the entries whose readiness the guest decides first.
+    /// Whether guest entries have priority on this take.
     pub guest_turn: bool,
 }
 
@@ -176,15 +175,15 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     }
 
     /// Claims the report of the queue's entry `id`, whose readiness the guest decides, as listed
-    /// at `revision`, with the guest's `edge`, returning whether it did.
+    /// at `revision`, or only validates the listing if `edge` is `None`.
     pub fn fd_epoll_claim_guest(
         &self,
         pending_child: Option<ProcessId>,
         queue: GuestFd,
         expected: Option<ObjectHandle>,
         id: u64,
-        revision: u32,
-        edge: u64,
+        revision: u64,
+        edge: Option<u64>,
     ) -> Result<bool, Channel::Error> {
         match self.fd_request(FdRequest {
             pending_child,
