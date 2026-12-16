@@ -3,21 +3,32 @@
 
 //! OCI image pulling and in-memory rootfs merging.
 //!
-//! Pulls an OCI container image from a registry and merges its filesystem
-//! layers into a single in-memory rootfs that keeps directories, symlinks and
-//! hard links, for syscall rewriting and packaging.
+//! Pulls an OCI container image from a registry, or reads it from a local OCI
+//! image layout archive, and merges its filesystem layers into a single
+//! in-memory rootfs that keeps directories, symlinks and hard links, for
+//! syscall rewriting and packaging.
+
+mod archive;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
-use oci_client::client::{ClientConfig, ClientProtocol, ImageData};
+use oci_client::client::{ClientConfig, ClientProtocol, Config, ImageData, ImageLayer};
 use oci_client::config::ConfigFile;
 use oci_client::secrets::RegistryAuth;
 use oci_client::{Client, Reference};
 
 use crate::{CliTargetArch, FileObject, RootfsNode};
+
+/// Media types of the layers that can be merged, whatever the image's source.
+const LAYER_MEDIA_TYPES: [&str; 3] = [
+    oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
+    oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
+    oci_client::manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
+];
 
 /// Select the Linux manifest for the requested guest architecture.
 fn select_manifest(
@@ -44,7 +55,7 @@ pub struct ImageConfig {
     pub working_dir: Option<String>,
 }
 
-/// Result of pulling an OCI image.
+/// An OCI image pulled from a registry or read from an archive.
 pub struct PulledImage {
     /// The image's layers, merged.
     pub rootfs: Rootfs,
@@ -111,15 +122,7 @@ pub fn pull_image(
 
         // Pull the full image (manifest + all layers)
         let image_data: ImageData = client
-            .pull(
-                &reference,
-                &auth,
-                vec![
-                    oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE,
-                    oci_client::manifest::IMAGE_LAYER_MEDIA_TYPE,
-                    oci_client::manifest::IMAGE_DOCKER_LAYER_GZIP_MEDIA_TYPE,
-                ],
-            )
+            .pull(&reference, &auth, LAYER_MEDIA_TYPES.to_vec())
             .await
             .with_context(|| {
                 format!(
@@ -135,14 +138,56 @@ pub fn pull_image(
         Ok::<_, anyhow::Error>(image_data)
     })?;
 
-    let config_json = image_data.config.data.to_vec();
-    let config_file = ConfigFile::try_from(image_data.config);
+    assemble(image_data.config, &image_data.layers, target_arch, verbose)
+}
+
+/// Read an OCI image from a local OCI image layout archive and merge its
+/// layers into a [`Rootfs`].
+///
+/// The archive is a tar of an [OCI image layout] (`oci-layout`, `index.json`
+/// and `blobs/`), as `docker buildx build --output type=oci,dest=FILE` writes,
+/// whose regular files must not be sparse, nor have absolute names or names
+/// with `..` components.
+/// The image is the one manifest for linux/`target_arch` reachable from
+/// `index.json`, directly or through nested image indexes, each read once.
+/// Manifests whose descriptor names another platform, such as buildx
+/// attestation manifests (`unknown/unknown`), are skipped; a manifest whose
+/// descriptor names no platform is selected by its config's, and one whose
+/// config contradicts its descriptor's platform is an error. Indexes and
+/// manifests must have schema version 2. Only the blobs that this search
+/// visits, and the image's layers, are read from the archive, and each is
+/// checked against its descriptor's size and SHA-256 digest. The layers are
+/// then merged as [`pull_image`] merges them.
+///
+/// [OCI image layout]: https://github.com/opencontainers/image-spec/blob/main/image-layout.md
+pub fn read_archive(
+    path: &Path,
+    target_arch: CliTargetArch,
+    verbose: bool,
+) -> anyhow::Result<PulledImage> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open OCI archive {}", path.display()))?;
+    let (config, layers) = archive::read(std::io::BufReader::new(file), target_arch, verbose)
+        .with_context(|| format!("invalid OCI archive {}", path.display()))?;
+    assemble(config, &layers, target_arch, verbose)
+}
+
+/// Check the image's config against `target_arch`, merge its layers and parse
+/// its execution configuration, however the image was obtained.
+fn assemble(
+    config: Config,
+    layers: &[ImageLayer],
+    target_arch: CliTargetArch,
+    verbose: bool,
+) -> anyhow::Result<PulledImage> {
+    let config_json = config.data.to_vec();
+    let config_file = ConfigFile::try_from(config);
     if let Ok(config_file) = &config_file
         && (config_file.os != oci_spec::image::Os::Linux
             || config_file.architecture != target_arch.oci_arch())
     {
         anyhow::bail!(
-            "pulled OCI image targets {}/{}, expected linux/{}",
+            "OCI image targets {}/{}, expected linux/{}",
             config_file.os,
             config_file.architecture,
             target_arch.name(),
@@ -151,12 +196,12 @@ pub fn pull_image(
 
     // Merge layers in order (bottom layer first)
     let mut rootfs = Rootfs::default();
-    for (i, layer) in image_data.layers.iter().enumerate() {
+    for (i, layer) in layers.iter().enumerate() {
         if verbose {
             eprintln!(
                 "  Merging layer {}/{} ({} bytes)...",
                 i + 1,
-                image_data.layers.len(),
+                layers.len(),
                 layer.data.len()
             );
         }

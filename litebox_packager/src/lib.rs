@@ -23,14 +23,15 @@ use tar::{Builder, Header};
 /// Supports two modes:
 /// - **Host mode** (default): Takes local ELF files, discovers dependencies via
 ///   `ldd`, rewrites syscalls, and produces a tar.
-/// - **OCI mode** (`--oci-image`): Pulls a container image from a registry,
-///   merges its layers, rewrites all executable ELFs, and produces a tar that
-///   keeps the image's directories, symlinks and hard links.
+/// - **OCI mode** (`--oci-image` or `--oci-archive`): Pulls a container image
+///   from a registry or reads it from a local OCI image layout archive, merges
+///   its layers, rewrites all executable ELFs, and produces a tar that keeps
+///   the image's directories, symlinks and hard links.
 #[derive(Parser, Debug)]
 #[command(name = "litebox-packager")]
 pub struct CliArgs {
     /// ELF files to package (host mode). Not used in OCI mode.
-    #[arg(required_unless_present = "oci_image")]
+    #[arg(required_unless_present_any = ["oci_image", "oci_archive"])]
     pub input_files: Vec<PathBuf>,
 
     /// Pull and package an OCI container image instead of local files.
@@ -42,6 +43,17 @@ pub struct CliArgs {
         conflicts_with = "input_files"
     )]
     pub oci_image: Option<String>,
+
+    /// Package an OCI container image from a local OCI image layout archive
+    /// instead of local files: a tar of `oci-layout`, `index.json` and
+    /// `blobs/`, as `docker buildx build --output type=oci,dest=FILE` or
+    /// `buildah push IMAGE oci-archive:FILE` writes.
+    #[arg(
+        long = "oci-archive",
+        value_name = "FILE",
+        conflicts_with_all = ["input_files", "oci_image"]
+    )]
+    pub oci_archive: Option<PathBuf>,
 
     /// Output tar file path.
     #[arg(short = 'o', long = "output", default_value = "litebox_packager.tar")]
@@ -55,7 +67,7 @@ pub struct CliArgs {
     #[arg(
         long = "include",
         value_name = "HOST_PATH:TAR_PATH",
-        conflicts_with = "oci_image"
+        conflicts_with_all = ["oci_image", "oci_archive"]
     )]
     pub include: Vec<String>,
 
@@ -66,17 +78,20 @@ pub struct CliArgs {
     #[arg(long = "no-rewrite", value_name = "PATH")]
     pub no_rewrite: Vec<PathBuf>,
 
-    /// Host ABI expected by packaged AArch64 binaries; ignored for x86-64 binaries.
+    /// Host ABI expected by packaged AArch64 binaries; ignored for x86-64 and
+    /// RISC-V binaries.
     #[arg(long, value_enum, default_value_t)]
     pub target_host: CliTargetHost,
 
     /// CPU architecture of binaries selected and rewritten for the package.
-    /// Cross-architecture packaging is supported only with `--oci-image`.
+    /// Cross-architecture packaging is supported only with `--oci-image` or
+    /// `--oci-archive`.
     #[arg(long, value_enum, default_value_t)]
     pub target_arch: CliTargetArch,
 
     /// Virtualize x18 in packaged AArch64 binaries targeting Linux; ignored for
-    /// x86-64 binaries and always enabled for macOS and Windows host ABIs.
+    /// x86-64 and RISC-V binaries and always enabled for macOS and Windows host
+    /// ABIs.
     /// Requires the runner's `aarch64_virtualize_x18` feature.
     #[arg(long = "virtualize-x18")]
     pub virtualize_x18: bool,
@@ -116,6 +131,7 @@ pub enum CliTargetArch {
     #[value(name = "x86-64")]
     X86_64,
     Aarch64,
+    Riscv64,
 }
 
 impl CliTargetArch {
@@ -123,6 +139,7 @@ impl CliTargetArch {
         match self {
             Self::X86_64 => EM_X86_64,
             Self::Aarch64 => EM_AARCH64,
+            Self::Riscv64 => EM_RISCV,
         }
     }
 
@@ -130,6 +147,7 @@ impl CliTargetArch {
         match self {
             Self::X86_64 => "x86-64",
             Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
         }
     }
 
@@ -137,6 +155,7 @@ impl CliTargetArch {
         match self {
             Self::X86_64 => oci_spec::image::Arch::Amd64,
             Self::Aarch64 => oci_spec::image::Arch::ARM64,
+            Self::Riscv64 => oci_spec::image::Arch::RISCV64,
         }
     }
 }
@@ -145,6 +164,8 @@ impl Default for CliTargetArch {
     fn default() -> Self {
         if cfg!(target_arch = "aarch64") {
             Self::Aarch64
+        } else if cfg!(target_arch = "riscv64") {
+            Self::Riscv64
         } else {
             Self::X86_64
         }
@@ -164,6 +185,10 @@ impl CliArgs {
                 "--native-tpidr-el0 requires --target-arch aarch64 and --target-host linux \
                  without --virtualize-x18"
             );
+        }
+        // The RV64 rewriter has no host or x18 options and accepts only the defaults.
+        if self.target_arch == CliTargetArch::Riscv64 {
+            return Ok(litebox_syscall_rewriter::RewriteOptions::default());
         }
         let target_host = match self.target_host {
             CliTargetHost::Linux => litebox_trampoline::TargetHost::Linux,
@@ -208,7 +233,14 @@ fn parse_include(spec: &str) -> anyhow::Result<IncludeEntry> {
 pub fn run(args: CliArgs) -> anyhow::Result<()> {
     let rewrite_options = args.rewrite_options()?;
     if let Some(ref image_ref) = args.oci_image {
-        return run_oci(image_ref, &args, rewrite_options);
+        eprintln!("Pulling OCI image: {image_ref}");
+        let image = oci::pull_image(image_ref, args.target_arch, args.verbose)?;
+        return run_oci(image, &args, rewrite_options);
+    }
+    if let Some(ref archive) = args.oci_archive {
+        eprintln!("Reading OCI archive: {}", archive.display());
+        let image = oci::read_archive(archive, args.target_arch, args.verbose)?;
+        return run_oci(image, &args, rewrite_options);
     }
 
     validate_host_target_arch(args.target_arch)?;
@@ -223,7 +255,7 @@ pub fn run(args: CliArgs) -> anyhow::Result<()> {
     {
         bail!(
             "Host mode (local ELF files) is only supported on Linux. \
-             Use --oci-image to pull a container image instead."
+             Use --oci-image or --oci-archive to package a container image instead."
         );
     }
 }
@@ -384,19 +416,18 @@ fn run_host_mode(
     Ok(())
 }
 
-/// Run the packager in OCI mode: pull image, merge layers, rewrite ELFs, build tar.
+/// Run the packager in OCI mode on a pulled or read image: rewrite ELFs, build tar.
 fn run_oci(
-    image_ref: &str,
+    image: oci::PulledImage,
     args: &CliArgs,
     rewrite_options: litebox_syscall_rewriter::RewriteOptions,
 ) -> anyhow::Result<()> {
-    // --- Phase 1: Pull and merge the OCI image ---
-    eprintln!("Pulling OCI image: {image_ref}");
+    // --- Phase 1 (by the caller): Pull or read the OCI image and merge its layers ---
     let oci::PulledImage {
         mut rootfs,
         config,
         config_json,
-    } = oci::pull_image(image_ref, args.target_arch, args.verbose)?;
+    } = image;
 
     // --- Phase 2: Rewrite ELFs in parallel ---
     rewrite_executables(
@@ -408,45 +439,55 @@ fn run_oci(
     );
 
     // --- Phase 3: Store config.json and generate config_and_run.sh from image config ---
-
-    // Always store the raw OCI config JSON for future use.
-    {
-        const CONFIG_JSON_TAR_PATH: &str = "litebox/config.json";
-        if args.verbose {
-            eprintln!(
-                "  Storing {CONFIG_JSON_TAR_PATH} ({} bytes)",
-                config_json.len()
-            );
-        }
-        let file = FileObject {
-            data: config_json,
-            mode: 0o644,
-        };
-        if !rootfs.add_file(CONFIG_JSON_TAR_PATH, file) {
-            eprintln!(
-                "warning: {CONFIG_JSON_TAR_PATH} already exists or a parent does not resolve to a directory, skipping"
-            );
-        }
-    }
-
-    {
-        const CONFIG_AND_RUN_TAR_PATH: &str = "litebox/config_and_run.sh";
-        if args.verbose {
-            eprintln!("  Generating {CONFIG_AND_RUN_TAR_PATH} from image config");
-        }
-        let file = FileObject {
-            data: oci::generate_config_and_run_script(&config).into_bytes(),
-            mode: 0o755,
-        };
-        if !rootfs.add_file(CONFIG_AND_RUN_TAR_PATH, file) {
-            eprintln!(
-                "warning: {CONFIG_AND_RUN_TAR_PATH} already exists or a parent does not resolve to a directory, skipping generation"
-            );
-        }
-    }
+    add_image_files(&mut rootfs, &config, config_json, args.verbose)?;
 
     finalize_tar(&rootfs.nodes, args)?;
 
+    Ok(())
+}
+
+/// Add the image's raw OCI config JSON, `config_json`, as `litebox/config.json`,
+/// and `litebox/config_and_run.sh`, generated from `config`, to `rootfs`. Fails
+/// if the image already has either file, or a parent of one is not a directory.
+fn add_image_files(
+    rootfs: &mut oci::Rootfs,
+    config: &oci::ImageConfig,
+    config_json: Vec<u8>,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    const CONFIG_JSON_TAR_PATH: &str = "litebox/config.json";
+    const CONFIG_AND_RUN_TAR_PATH: &str = "litebox/config_and_run.sh";
+    if verbose {
+        eprintln!(
+            "  Storing {CONFIG_JSON_TAR_PATH} ({} bytes)",
+            config_json.len()
+        );
+        eprintln!("  Generating {CONFIG_AND_RUN_TAR_PATH} from image config");
+    }
+    let files = [
+        (
+            CONFIG_JSON_TAR_PATH,
+            FileObject {
+                data: config_json,
+                mode: 0o644,
+            },
+        ),
+        (
+            CONFIG_AND_RUN_TAR_PATH,
+            FileObject {
+                data: oci::generate_config_and_run_script(config).into_bytes(),
+                mode: 0o755,
+            },
+        ),
+    ];
+    for (path, file) in files {
+        if !rootfs.add_file(path, file) {
+            bail!(
+                "cannot add {path} to the image: it already exists or a parent does not resolve \
+                 to a directory"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -732,6 +773,8 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const EM_X86_64: u16 = 62;
 /// ELF e_machine value for AArch64.
 const EM_AARCH64: u16 = 183;
+/// ELF e_machine value for RISC-V.
+const EM_RISCV: u16 = 243;
 
 /// Read the ELF e_machine field using the `object` crate for proper header parsing.
 fn elf_machine(data: &[u8]) -> Option<u16> {
@@ -752,7 +795,8 @@ fn validate_host_target_arch(target_arch: CliTargetArch) -> anyhow::Result<()> {
     let build_arch = CliTargetArch::default();
     if target_arch != build_arch {
         bail!(
-            "host mode cannot target {} from {} build; use --oci-image for cross-architecture packaging",
+            "host mode cannot target {} from {} build; use --oci-image or --oci-archive for \
+             cross-architecture packaging",
             target_arch.name(),
             build_arch.name()
         );
@@ -1092,6 +1136,43 @@ mod tests {
     }
 
     #[test]
+    fn image_files_that_cannot_be_added_are_errors() {
+        let file = || RootfsNode::File(file_object(b"the image's own", 0o644));
+        let dir = || RootfsNode::Dir { mode: 0o755 };
+        for (nodes, path) in [
+            (
+                [("litebox", dir()), ("litebox/config.json", file())],
+                "litebox/config.json",
+            ),
+            (
+                [("litebox", dir()), ("litebox/config_and_run.sh", file())],
+                "litebox/config_and_run.sh",
+            ),
+            ([("litebox", file()), ("bin", dir())], "litebox/config.json"),
+        ] {
+            let mut rootfs = oci::Rootfs {
+                nodes: nodes
+                    .into_iter()
+                    .map(|(path, node)| (path.to_owned(), node))
+                    .collect(),
+            };
+            let error = add_image_files(
+                &mut rootfs,
+                &oci::ImageConfig::default(),
+                b"{}".to_vec(),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("cannot add {path} ")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn build_tar_output_round_trips_through_tar_core() {
         use std::fmt::Write as _;
         use tar_core::parse::{Limits, ParseEvent, Parser};
@@ -1272,6 +1353,25 @@ mod tests {
                 assert!(error.contains("without --virtualize-x18"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn riscv64_rewrites_with_the_rv64_defaults_whatever_the_aarch64_options() {
+        let args = CliArgs::try_parse_from([
+            "litebox-packager",
+            "--oci-archive",
+            "image.tar",
+            "--target-arch",
+            "riscv64",
+            "--target-host",
+            "macos",
+            "--virtualize-x18",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.rewrite_options().unwrap(),
+            litebox_syscall_rewriter::RewriteOptions::default()
+        );
     }
 
     #[test]
