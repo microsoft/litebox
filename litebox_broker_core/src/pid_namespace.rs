@@ -27,7 +27,7 @@ use litebox_broker_protocol::{ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
 
 use crate::id::{IdAllocator, MAX_ALLOCATED_ID};
-use crate::process::BrokerThread;
+use crate::process::BrokerThreadInfo;
 use crate::process_group::ControllingTerminals;
 use crate::quota::QuotaReservation;
 use crate::{BrokerCore, BrokerError, BrokerProcess, Result};
@@ -69,7 +69,7 @@ pub struct PidNamespace {
     ///
     /// Lock order: a process's thread table, then this lock (an ancestor
     /// namespace's before a descendant's), then the ID allocator.
-    pub(crate) threads: RwLock<HashMap<ThreadId, Weak<BrokerThread>>>,
+    pub(crate) threads: RwLock<HashMap<ThreadId, BrokerThreadInfo>>,
     /// Which terminal controls which session.
     pub(crate) controlling_terminals: ControllingTerminals,
     /// This namespace's first process. A signal sent to all processes doesn't
@@ -278,7 +278,7 @@ impl PerNamespaceIds {
     /// doesn't free them. They are taken from the top-level namespace down, and
     /// if any namespace has none left, the IDs already taken are given back
     /// and this fails.
-    pub(crate) fn create(pid_namespace: &Arc<PidNamespace>) -> Result<Arc<Self>> {
+    pub(crate) fn create(pid_namespace: &Arc<PidNamespace>) -> Result<Self> {
         let chain = pid_namespace.chain();
         let mut ids_by_namespace = Vec::new();
         ids_by_namespace
@@ -296,9 +296,9 @@ impl PerNamespaceIds {
             }
         }
         ids_by_namespace.reverse();
-        Ok(Arc::new(Self {
+        Ok(Self {
             ids_by_namespace: ids_by_namespace.into_boxed_slice(),
-        }))
+        })
     }
 
     /// Returns the ID in its own namespace.
