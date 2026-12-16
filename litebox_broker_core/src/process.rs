@@ -182,13 +182,17 @@ pub(crate) struct FsState {
     pub(crate) cwd: Mutex<Option<crate::fs::HeldFile>>,
 }
 
-/// One live broker thread of a process. Its process's thread table owns it,
-/// and the thread registry of every namespace it has an ID in refers to it.
-pub(crate) struct BrokerThread {
-    /// IDs of the process that owns this thread.
-    owner_ids: Arc<PerNamespaceIds>,
-    /// This thread's IDs in its process's namespace and every namespace above.
-    ids: Arc<PerNamespaceIds>,
+/// What a namespace's thread registry records about one live thread with an
+/// ID there.
+#[derive(Clone, Copy)]
+pub(crate) struct BrokerThreadInfo {
+    /// The process that owns the thread.
+    owner: ProcessKey,
+    /// The owner's ID in the registry's namespace.
+    owner_id: ProcessId,
+    /// The thread's ID in its process's namespace, its key in the process's
+    /// thread table.
+    own_id: ThreadId,
     /// Whether this is its process's initial thread.
     initial: bool,
 }
@@ -200,7 +204,7 @@ pub(crate) struct BrokerThread {
 /// those entries is removed. The threads all belong to one process, so they
 /// have IDs in the same namespaces, whose registries are locked top level
 /// first.
-fn unregister_threads(thread_ids: &[Arc<PerNamespaceIds>]) {
+fn unregister_threads(thread_ids: &[PerNamespaceIds]) {
     let Some(first) = thread_ids.first() else {
         return;
     };
@@ -310,10 +314,14 @@ pub struct BrokerProcess {
     pending_fd_calls: AtomicUsize,
     /// Authoritative broker threads owned by this process, by their IDs in its
     /// namespace; each is counted in the core's active thread count.
-    threads: Mutex<HashMap<ThreadId, Arc<BrokerThread>>>,
+    ///
+    /// Each entry owns the thread's IDs in its process's namespace and every
+    /// namespace above; the thread registry of each of those namespaces
+    /// describes the thread with a [`BrokerThreadInfo`].
+    threads: Mutex<HashMap<ThreadId, PerNamespaceIds>>,
     /// IDs of the threads that ended with this process, which stay allocated
     /// until teardown decides whether they can be reused.
-    ended_thread_ids: Mutex<Vec<Arc<PerNamespaceIds>>>,
+    ended_thread_ids: Mutex<Vec<PerNamespaceIds>>,
     /// Pipe capacity charged to this process by live pipe objects.
     pub(crate) reserved_pipe_capacity: Arc<AtomicUsize>,
     /// Bytes queued in Unix sockets created by this process.
@@ -859,17 +867,14 @@ impl BrokerProcess {
             .threads
             .read()
             .get(&thread)
-            .and_then(Weak::upgrade)
+            .copied()
             .ok_or(BrokerError::UnknownObject)?;
-        let own_id = ThreadId(found.ids.own_id());
-        // Compare by identity: an ID alone may name a thread of another process.
-        if !threads
-            .get(&own_id)
-            .is_some_and(|live| Arc::ptr_eq(live, &found))
-        {
+        // Compare by key: an ID alone may name a thread of another process.
+        if found.owner != self.key {
             return Err(BrokerError::UnknownObject);
         }
-        f(own_id)
+        debug_assert!(threads.contains_key(&found.own_id));
+        f(found.own_id)
     }
 
     /// Returns the credential authenticated for this process association.
@@ -1896,15 +1901,10 @@ impl BrokerProcess {
             .threads
             .read()
             .get(&target)
-            .and_then(Weak::upgrade)
+            .copied()
             .ok_or(BrokerError::UnknownObject)?;
         Ok(ThreadInfo {
-            process_id: ProcessId(
-                thread
-                    .owner_ids
-                    .id_in_namespace(self.pid_namespace())
-                    .ok_or(BrokerError::Internal)?,
-            ),
+            process_id: thread.owner_id,
             initial: thread.initial,
         })
     }
@@ -1971,7 +1971,7 @@ impl BrokerProcess {
         self.threads
             .lock()
             .get(&initial)
-            .and_then(|thread| thread.ids.id_in_namespace(pid_namespace))
+            .and_then(|ids| ids.id_in_namespace(pid_namespace))
             .map(ThreadId)
     }
 
@@ -2837,21 +2837,23 @@ impl BrokerProcess {
             }
         };
         let thread_id = ThreadId(ids.own_id());
-        let thread = Arc::new(BrokerThread {
-            owner_ids: Arc::clone(&self.ids),
-            ids,
-            initial,
-        });
-        for (registry, (_, id)) in registries.iter_mut().zip(thread.ids.iter().rev()) {
+        let owner_ids = self.ids.iter().map(|(_, id)| id).rev();
+        for ((registry, (_, id)), owner_id) in
+            registries.iter_mut().zip(ids.iter().rev()).zip(owner_ids)
+        {
+            let registered = BrokerThreadInfo {
+                owner: self.key,
+                owner_id: ProcessId(owner_id),
+                own_id: thread_id,
+                initial,
+            };
             assert!(
-                registry
-                    .insert(ThreadId(id), Arc::downgrade(&thread))
-                    .is_none(),
+                registry.insert(ThreadId(id), registered).is_none(),
                 "the ID allocator returned a registered thread ID"
             );
         }
         assert!(
-            threads.insert(thread_id, thread).is_none(),
+            threads.insert(thread_id, ids).is_none(),
             "the ID allocator returned an occupied thread ID"
         );
         Ok(thread_id)
@@ -2863,16 +2865,16 @@ impl BrokerProcess {
     /// dropped.
     pub fn exit_thread(&self, thread_id: ThreadId) -> Result<()> {
         let mut threads = self.threads.lock();
-        let thread = threads
+        let ids = threads
             .remove(&thread_id)
             .ok_or(BrokerError::UnknownObject)?;
-        unregister_threads(core::slice::from_ref(&thread.ids));
+        unregister_threads(core::slice::from_ref(&ids));
         // Under the thread table lock, so no signal for the thread arrives later,
         // and before its IDs can be reused.
         self.signals.discard_signals_of_thread(thread_id);
         drop(threads);
         self.uncount_threads(1);
-        thread.ids.release();
+        ids.release();
         Ok(())
     }
 
@@ -3613,20 +3615,16 @@ impl BrokerProcess {
     /// namespaces' thread registries, so they no longer resolve, dropping the
     /// signals pending for them, and returns their IDs. Their IDs stay
     /// allocated and they stay counted in the core's active thread count.
-    fn take_threads(&self) -> Vec<Arc<PerNamespaceIds>> {
+    fn take_threads(&self) -> Vec<PerNamespaceIds> {
         let mut table = self.threads.lock();
-        let threads = core::mem::take(&mut *table);
-        let ids = threads
-            .values()
-            .map(|thread| Arc::clone(&thread.ids))
+        let ids = core::mem::take(&mut *table)
+            .into_values()
             .collect::<Vec<_>>();
-        // Unregister before the threads drop, so every registered thread can
-        // be upgraded.
+        // Under the thread table lock, so a registered thread is always in it.
         unregister_threads(&ids);
         // Under the thread table lock, so no signal for the threads arrives later.
         self.signals.discard_signals_of_threads();
         drop(table);
-        drop(threads);
         ids
     }
 
