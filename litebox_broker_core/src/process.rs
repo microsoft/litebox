@@ -6340,8 +6340,8 @@ mod tests {
         // Their IDs are never reused.
         let mut ids = broker.pid_namespace.id_allocator.lock();
         while let Ok(id) = ids.allocate() {
-            assert_ne!(id, process_id.0);
-            assert_ne!(id, thread_id.0);
+            assert_ne!(id.value(), process_id.0);
+            assert_ne!(id.value(), thread_id.0);
         }
     }
 
@@ -6392,8 +6392,8 @@ mod tests {
         // Their IDs are never reused.
         let mut ids = broker.pid_namespace.id_allocator.lock();
         while let Ok(id) = ids.allocate() {
-            assert_ne!(id, thread_id.0);
-            assert_ne!(id, child_thread_id.0);
+            assert_ne!(id.value(), thread_id.0);
+            assert_ne!(id.value(), child_thread_id.0);
         }
     }
 
