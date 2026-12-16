@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 use litebox_broker_core::BrokerError;
+use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fd::{
     FD_LIST_BUFFER_SIZE, FD_LIST_STRIDE, FD_POLL_BITMAP_SIZE, FdCreate, FdFileOperation, FdKind,
     FdOperation, FdPollEvent, FdRequest, FdResponse, FdSocketOperation, GuestFd,
@@ -191,6 +192,9 @@ pub(super) fn handle<Memory: SharedMemory>(
                     count: u32::try_from(events.len()).expect("bounded epoll events"),
                 }
             }
+            FdOperation::SignalMask { file, operation } => {
+                target.fd_signal_mask(file, operation)?
+            }
             FdOperation::File {
                 fd,
                 operation: FdFileOperation::MapShared { end, write },
@@ -250,6 +254,26 @@ fn list<Memory: SharedMemory>(
     Ok(FdResponse::Listed {
         revision,
         entries: u32::try_from(bytes.len() / FD_LIST_STRIDE).expect("bounded snapshot size"),
+    })
+}
+
+/// Reserves one descriptor, then creates its object with `create` and installs it.
+fn install_one(
+    process: &BrokerProcess,
+    target: &BrokerProcess,
+    cloexec: bool,
+    kind: FdKind,
+    readiness: &Arc<dyn ReadinessSink>,
+    create: impl FnOnce() -> litebox_broker_core::Result<ObjectHandle>,
+) -> RequestResult<FdResponse> {
+    let pending = target.reserve_fds::<1>(cloexec)?;
+    let handle = create()?;
+    let ([first], revision) = pending.install(process, target, [(handle, kind)], readiness)?;
+    Ok(FdResponse::Installed {
+        revision,
+        first,
+        second: None,
+        peer: None,
     })
 }
 
@@ -357,49 +381,33 @@ fn create<Memory: SharedMemory>(
             flags,
             semaphore,
         } => {
-            let pending = target.reserve_fds::<1>(cloexec)?;
-            let handle = litebox_broker_core::event::create_with_mode(
-                process,
-                initial_count,
-                flags,
-                semaphore,
-            )?;
-            let ([first], revision) =
-                pending.install(process, target, [(handle, FdKind::Event)], readiness)?;
-            return Ok(FdResponse::Installed {
-                revision,
-                first,
-                second: None,
-                peer: None,
+            return install_one(process, target, cloexec, FdKind::Event, readiness, || {
+                litebox_broker_core::event::create_with_mode(
+                    process,
+                    initial_count,
+                    flags,
+                    semaphore,
+                )
             });
         }
         FdCreate::Timer(request) => {
-            let pending = target.reserve_fds::<1>(cloexec)?;
-            let handle = litebox_broker_core::timer::create(
-                process,
-                readiness,
-                request.flags,
-                request.clock,
-            )?;
-            let ([first], revision) =
-                pending.install(process, target, [(handle, FdKind::Timer)], readiness)?;
-            return Ok(FdResponse::Installed {
-                revision,
-                first,
-                second: None,
-                peer: None,
+            return install_one(process, target, cloexec, FdKind::Timer, readiness, || {
+                litebox_broker_core::timer::create(process, readiness, request.flags, request.clock)
             });
         }
+        FdCreate::SignalFile { mask, flags } => {
+            return install_one(
+                process,
+                target,
+                cloexec,
+                FdKind::SignalFile,
+                readiness,
+                || litebox_broker_core::signal_file::create(process, mask, flags),
+            );
+        }
         FdCreate::Epoll => {
-            let pending = target.reserve_fds::<1>(cloexec)?;
-            let handle = litebox_broker_core::readiness_queue::create(process, readiness)?;
-            let ([first], revision) =
-                pending.install(process, target, [(handle, FdKind::Epoll)], readiness)?;
-            return Ok(FdResponse::Installed {
-                revision,
-                first,
-                second: None,
-                peer: None,
+            return install_one(process, target, cloexec, FdKind::Epoll, readiness, || {
+                litebox_broker_core::readiness_queue::create(process, readiness)
             });
         }
         FdCreate::Pidfd(request) => {

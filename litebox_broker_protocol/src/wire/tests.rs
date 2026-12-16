@@ -8,8 +8,8 @@ use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoMode, FdIoTarget, FdKind,
     FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery,
-    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, SocketBuffer,
-    SocketDestination, SocketReceive, SocketSend, SocketTarget,
+    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget,
+    SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -228,6 +228,17 @@ fn request_codec_round_trips_all_variants() {
             fd: GuestFd(3),
             mask: FileOpenFlags::STATUS,
             flags: FileOpenFlags::APPEND
+        }),
+        fd(FdOperation::SignalMask {
+            file: FdIoTarget::Number {
+                fd: GuestFd(3),
+                offset: None
+            },
+            operation: SignalMaskOperation::Set(u64::MAX),
+        }),
+        fd(FdOperation::SignalMask {
+            file: FdIoTarget::Retry(u64::MAX),
+            operation: SignalMaskOperation::Query,
         }),
         BrokerOperation::ReadClocks,
         fd(FdOperation::Create {
@@ -1168,6 +1179,10 @@ fn response_codec_round_trips_all_variants() {
             value_ns: 5,
             interval_ns: u64::MAX
         })),
+        BrokerResult::Fd(FdResponse::SignalMask {
+            mask: u64::MAX,
+            retry: Some(u64::MAX),
+        }),
         BrokerResult::Fd(FdResponse::Io(8)),
         BrokerResult::Fd(FdResponse::WouldBlock {
             object: handle,

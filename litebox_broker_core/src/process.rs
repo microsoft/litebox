@@ -3767,7 +3767,7 @@ mod tests {
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
     use litebox_broker_protocol::fd::{
-        FdInfo, FdIoMode, FdIoTarget, FdKind, FdResponse, PidfdWaitTarget,
+        FdInfo, FdIoMode, FdIoTarget, FdKind, FdPollState, FdResponse, PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
@@ -7416,8 +7416,12 @@ mod tests {
             })
         );
 
-        let poll = || root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].readiness;
-        assert_eq!(poll(), ReadinessFlags::default());
+        let poll = || root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].state;
+        let ready = |flags| FdPollState::Ready {
+            object: handle,
+            flags,
+        };
+        assert_eq!(poll(), ready(ReadinessFlags::default()));
         run_to_exit(&child, EXITED);
         assert_eq!(other.check_readiness(duplicate), Ok(HANDLE_EXITED));
         assert_eq!(
@@ -7429,7 +7433,7 @@ mod tests {
         );
         root.collect_child_exit(ChildSelector::Process(child.id()))
             .unwrap();
-        assert_eq!(poll(), HANDLE_RELEASED);
+        assert_eq!(poll(), ready(HANDLE_RELEASED));
         for sink in [&root_sink, &other_sink] {
             assert_eq!(published(sink), [HANDLE_EXITED, HANDLE_RELEASED]);
         }
@@ -7499,8 +7503,11 @@ mod tests {
 
         run_to_exit(&first, EXITED);
         assert_eq!(
-            root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].readiness,
-            ReadinessFlags::default()
+            root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].state,
+            FdPollState::Ready {
+                object: pidfd.handle,
+                flags: ReadinessFlags::default()
+            }
         );
         run_to_exit(&other, EXITED);
         assert_eq!(published(&sink), [HANDLE_EXITED]);

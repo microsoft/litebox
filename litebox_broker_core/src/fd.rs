@@ -10,7 +10,8 @@ use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::fd::{
     DupTarget, EpollControl, FD_LIST_STRIDE, FdInfo, FdIoMode, FdIoTarget, FdKind, FdPollEvent,
-    FdResponse, GuestFd, MAX_FD_ENTRIES, MAX_FD_IO_SIZE, PidfdWaitTarget,
+    FdPollState, FdResponse, GuestFd, MAX_FD_ENTRIES, MAX_FD_IO_SIZE, PidfdWaitTarget,
+    SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
 use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
@@ -111,6 +112,8 @@ impl OpenFile {
 
 impl Table {
     fn take_retry(&mut self, retry: u64) -> Result<OpenFile> {
+        // TODO: Reserve the slot across the retry so another operation cannot take it
+        // before `retain_io` if the file blocks again.
         let index = self
             .blocked
             .iter()
@@ -739,6 +742,7 @@ impl BrokerProcess {
                 return self.fd_unix_plain_io(file, socket_type, buffer, write, has_more, valid);
             }
             FdKind::Vsock => return self.fd_vsock_plain_io(file, buffer, write, has_more, valid),
+            FdKind::SignalFile => return self.fd_signal_file_plain_io(file, mode),
             _ => (),
         }
         let limit = match kind {
@@ -1111,33 +1115,41 @@ impl BrokerProcess {
             .try_reserve_exact(files.len())
             .map_err(|_| BrokerError::OutOfMemory)?;
         for (fd, file) in files {
-            events.push(FdPollEvent {
-                fd,
+            let state = self.fd_poll_state(&file).unwrap_or(FdPollState::Ready {
                 object: file.identity,
-                readiness: self.fd_readiness(&file).unwrap_or(ReadinessFlags::ERROR),
+                flags: ReadinessFlags::ERROR,
             });
+            events.push(FdPollEvent { fd, state });
         }
         Ok(events)
     }
 
-    fn fd_readiness(&self, file: &OpenFile) -> Result<ReadinessFlags> {
+    fn fd_poll_state(&self, file: &OpenFile) -> Result<FdPollState> {
         let fs_file = match &*file.object.read() {
+            ObjectEntry::SignalFile(signal_file) => {
+                file.require(ObjectRights::WAIT)?;
+                return Ok(FdPollState::SignalMask(signal_file.mask()));
+            }
             ObjectEntry::File(fs_file) => Some(fs_file.clone()),
             _ => None,
         };
-        if let Some(fs_file) = fs_file {
-            let flags = match fs_file.status(self)? {
+        let flags = if let Some(fs_file) = fs_file {
+            match fs_file.status(self)? {
                 Ok(status) if status.file_type == FileType::RegularFile => {
                     ReadinessFlags::READ | ReadinessFlags::WRITE
                 }
                 Ok(_) => fs_file.readiness().unwrap_or(ReadinessFlags::WRITE),
                 Err(_) => ReadinessFlags::ERROR,
-            };
-            return Ok(flags);
-        }
-        file.require(ObjectRights::WAIT)?;
-        crate::socket::refresh_readiness(&file.object);
-        object::readiness(&file.object)
+            }
+        } else {
+            file.require(ObjectRights::WAIT)?;
+            crate::socket::refresh_readiness(&file.object);
+            object::readiness(&file.object)?
+        };
+        Ok(FdPollState::Ready {
+            object: file.identity,
+            flags,
+        })
     }
 
     /// Gets a timer schedule or replaces it and returns the previous one.
@@ -1154,6 +1166,66 @@ impl BrokerProcess {
             file.require(ObjectRights::WAIT)?;
             timer.get()
         }))
+    }
+
+    fn fd_signal_file_plain_io(&self, file: OpenFile, mode: FdIoMode) -> Result<FdResponse> {
+        if mode != FdIoMode::Read {
+            return Err(BrokerError::InvalidArgument);
+        }
+        file.require(ObjectRights::WAIT)?;
+        let (mask, flags) = Self::signal_file_status(&file.object)?;
+        let retry = if flags.contains(FileOpenFlags::NONBLOCKING) {
+            None
+        } else {
+            Some(self.retain_io(file)?)
+        };
+        Ok(FdResponse::SignalMask { mask, retry })
+    }
+
+    fn signal_file_status(object: &RwLock<ObjectEntry>) -> Result<(u64, FileOpenFlags)> {
+        let ObjectEntry::SignalFile(file) = &*object.read() else {
+            return Err(BrokerError::InvalidArgument);
+        };
+        Ok((file.mask(), file.get_status_flags().flags))
+    }
+
+    /// Queries or replaces a signal mask without consuming a retained read.
+    pub fn fd_signal_mask(
+        &self,
+        target: FdIoTarget,
+        operation: SignalMaskOperation,
+    ) -> Result<FdResponse> {
+        let mask = match (target, operation) {
+            (FdIoTarget::Number { fd, offset: None }, SignalMaskOperation::Query) => {
+                let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+                file.require(ObjectRights::WAIT)?;
+                Self::signal_file_status(&file.object)?.0
+            }
+            (FdIoTarget::Retry(retry), SignalMaskOperation::Query) => {
+                let object = {
+                    let table = self.files.0.lock();
+                    let (_, file) = table
+                        .blocked
+                        .iter()
+                        .find(|(id, _)| *id == retry)
+                        .ok_or(BrokerError::UnknownObject)?;
+                    file.require(ObjectRights::WAIT)?;
+                    Arc::clone(&file.object)
+                };
+                Self::signal_file_status(&object)?.0
+            }
+            (FdIoTarget::Number { fd, offset: None }, SignalMaskOperation::Set(mask)) => {
+                let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+                file.require(ObjectRights::WRITE)?;
+                let ObjectEntry::SignalFile(signal_file) = &mut *file.object.write() else {
+                    return Err(BrokerError::InvalidArgument);
+                };
+                signal_file.set_mask(mask);
+                mask
+            }
+            _ => return Err(BrokerError::InvalidArgument),
+        };
+        Ok(FdResponse::SignalMask { mask, retry: None })
     }
 
     /// Encodes a snapshot in the caller's shared buffer format.

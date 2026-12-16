@@ -476,7 +476,7 @@ fn run_fake_runner(args: &[OsString]) {
 
     let fd = create_eventfd(&local, 0);
     let poll = || {
-        use litebox_broker_protocol::fd::FdPollEvent;
+        use litebox_broker_protocol::fd::{FdPollEvent, FdPollState};
         let mut bitmap = vec![0; (fd.number.0 as usize / 8) + 1];
         bitmap[fd.number.0 as usize / 8] = 1 << (fd.number.0 % 8);
         let buffer = SharedBufferSequence::new(
@@ -491,8 +491,11 @@ fn run_fake_runner(args: &[OsString]) {
         let [event] = events.as_slice() else {
             panic!("expected one poll record");
         };
-        assert_eq!((event.fd, event.object), (fd.number, fd.handle));
-        event.readiness
+        let FdPollState::Ready { object, flags } = event.state else {
+            panic!("expected eventfd readiness");
+        };
+        assert_eq!((event.fd, object), (fd.number, fd.handle));
+        flags
     };
     assert_eq!(poll(), ReadinessFlags::WRITE);
     let buffer = SharedBufferSequence::new(&[SharedBufferSlotIndex(0)], 8).unwrap();

@@ -11,8 +11,8 @@ use litebox_broker_protocol::{
     error::ErrorCode,
     fd::{
         FdIoMode, FdIoTarget, FdOperation, FdPollEvent, FdRequest, FdResponse, FdSocketOperation,
-        GuestFd, ReceivedFd, SocketBuffer, SocketDestination, SocketReceive, SocketSend,
-        SocketTarget,
+        GuestFd, ReceivedFd, SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive,
+        SocketSend, SocketTarget,
     },
     fs::{FileError, MAX_FILE_TRANSFER_SIZE},
     readiness_queue::{MAX_READINESS_QUEUE_EVENTS, ReadyEvent},
@@ -41,6 +41,56 @@ use crate::{
 };
 
 pub use crate::broker::readiness_events;
+
+/// A completed byte transfer or a signal read for the caller to finish.
+pub enum FdReadResult {
+    Bytes(usize),
+    SignalMask(SignalMaskReader),
+}
+
+/// A signal mask sampled at the start of a read. Blocking reads retain the original
+/// open file across descriptor replacement until the reader is dropped.
+pub struct SignalMaskReader {
+    broker: Arc<dyn BrokerControl>,
+    pending_child: Option<ProcessId>,
+    retry: Option<u64>,
+    pub initial_mask: u64,
+}
+
+impl SignalMaskReader {
+    /// Whether this read can wait for matching signals.
+    pub fn is_blocking(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    /// Samples the retained file's current mask, or returns the initial nonblocking snapshot.
+    pub fn refresh(&self) -> Result<u64, ErrorCode> {
+        let Some(retry) = self.retry else {
+            return Ok(self.initial_mask);
+        };
+        match self.broker.fd_request(FdRequest {
+            pending_child: self.pending_child,
+            operation: FdOperation::SignalMask {
+                file: FdIoTarget::Retry(retry),
+                operation: SignalMaskOperation::Query,
+            },
+        })? {
+            FdResponse::SignalMask { mask, retry: None } => Ok(mask),
+            _ => Err(ErrorCode::Internal),
+        }
+    }
+}
+
+impl Drop for SignalMaskReader {
+    fn drop(&mut self) {
+        if let Some(retry) = self.retry {
+            let _ = self.broker.fd_request(FdRequest {
+                pending_child: self.pending_child,
+                operation: FdOperation::CancelIo(retry),
+            });
+        }
+    }
+}
 
 /// Failure of descriptor I/O or its interruptible wait.
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +142,23 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
         sequence: usize,
         interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
     ) -> Result<(), FdIoError> {
+        let missed = self.arm(sequence, interests)?;
+        cx.wait_until(|| missed || self.is_notified())?;
+        Ok(())
+    }
+
+    /// Whether a watched descriptor has notified this waiter since `begin_scan`.
+    pub fn is_notified(&self) -> bool {
+        self.observer.is_ready()
+    }
+
+    /// Updates watches after a scan. Returns true if a notification may have been
+    /// missed before a watch was armed and the caller must rescan before sleeping.
+    pub fn arm(
+        &mut self,
+        sequence: usize,
+        interests: impl IntoIterator<Item = (ObjectHandle, Events)>,
+    ) -> Result<bool, ErrorCode> {
         for (object, mask) in interests {
             let watch = if let Some(watch) = self.watches.get_mut(&object) {
                 watch
@@ -130,12 +197,10 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> FdReadinessWait<P> {
             }
             true
         });
-        let missed = changed
+        Ok(changed
             && self.registry.notified_since(sequence, |object| {
                 self.watches.get(&object).is_some_and(|watch| watch.changed)
-            });
-        cx.wait_until(|| missed || self.observer.is_ready())?;
-        Ok(())
+            }))
     }
 }
 
@@ -249,7 +314,7 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
         offset: Option<usize>,
         mode: FdIoMode,
         mapping_key: Option<ObjectHandle>,
-    ) -> Result<usize, FdIoError> {
+    ) -> Result<FdReadResult, FdIoError> {
         let broker = self.broker_control().ok_or(ErrorCode::Internal)?;
         let mut mode = mode;
         with_staging(
@@ -263,40 +328,42 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                         fd,
                         offset: offset.map(|offset| (offset as u64).saturating_add(copied as u64)),
                     };
-                    let response = self
-                        .wait_fd_attempt(
-                            pending_child,
-                            target,
-                            cx,
-                            Events::IN,
-                            |file, _| {
-                                broker.fd_io(
-                                    pending_child,
-                                    file,
-                                    mode,
-                                    left > len,
-                                    &mut staging[..len],
-                                )
-                            },
-                            None,
-                        )
-                        .and_then(|response| match response {
-                            FdResponse::FileRead {
-                                count,
-                                object,
-                                more,
-                            } => {
-                                if mapping_key.is_none_or(|key| key == object) {
-                                    Ok((count as usize, more.then_some(object)))
-                                } else {
-                                    Err(ErrorCode::UnknownObject.into())
-                                }
+                    let response = self.wait_fd_attempt(
+                        pending_child,
+                        target,
+                        cx,
+                        Events::IN,
+                        |file, _| {
+                            broker.fd_io(pending_child, file, mode, left > len, &mut staging[..len])
+                        },
+                        None,
+                    );
+                    let response = match response {
+                        Ok(FdResponse::SignalMask { mask, retry }) => {
+                            return Ok(FdReadResult::SignalMask(SignalMaskReader {
+                                broker,
+                                pending_child,
+                                retry,
+                                initial_mask: mask,
+                            }));
+                        }
+                        Ok(FdResponse::FileRead {
+                            count,
+                            object,
+                            more,
+                        }) => {
+                            if mapping_key.is_none_or(|key| key == object) {
+                                Ok((count as usize, more.then_some(object)))
+                            } else {
+                                Err(ErrorCode::UnknownObject.into())
                             }
-                            response => io_response(response).map(|(count, _)| (count, None)),
-                        });
+                        }
+                        Ok(response) => io_response(response).map(|(count, _)| (count, None)),
+                        Err(error) => Err(error),
+                    };
                     let (count, next) = match response {
                         Ok(result) => result,
-                        Err(_) if copied != 0 => return Ok(copied),
+                        Err(_) if copied != 0 => return Ok(FdReadResult::Bytes(copied)),
                         Err(error) => return Err(error),
                     };
                     // XXX: A guest copy fault loses the data the broker already consumed.
@@ -308,12 +375,12 @@ impl<P: RawSyncPrimitivesProvider + TimeProvider> LiteBox<P> {
                         return if copied == 0 {
                             Err(FdIoError::Fault)
                         } else {
-                            Ok(copied)
+                            Ok(FdReadResult::Bytes(copied))
                         };
                     }
                     copied += count;
                     let Some(object) = next else {
-                        return Ok(copied);
+                        return Ok(FdReadResult::Bytes(copied));
                     };
                     mode = FdIoMode::ReadNext {
                         object,

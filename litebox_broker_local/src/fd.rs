@@ -65,7 +65,10 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
         let mut record = [0; FdPollEvent::SIZE];
         for index in 0..count {
             self.read_shared_buffer_at(buffer, index * record.len(), &mut record);
-            events.push(FdPollEvent::decode(&record));
+            events.push(
+                FdPollEvent::decode(&record)
+                    .map_err(|_| BrokerLocalError::Broker(ErrorCode::Internal))?,
+            );
         }
         Ok(())
     }
@@ -160,6 +163,7 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
             {
                 transferred as usize
             }
+            FdResponse::SignalMask { .. } if transfer == FdIoMode::Read => return Ok(response),
             FdResponse::FileFailed(_)
             | FdResponse::SocketFailed(_)
             | FdResponse::UnixFailed(_)

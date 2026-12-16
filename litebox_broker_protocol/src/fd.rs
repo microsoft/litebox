@@ -63,6 +63,7 @@ wire_enum! {
         Timer,
         Epoll,
         Pidfd,
+        SignalFile,
     }
 }
 
@@ -119,8 +120,17 @@ pub const FD_POLL_BITMAP_SIZE: usize = ResourceLimit::MAX_OPEN_FILES.div_ceil(8)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FdPollEvent {
     pub fd: GuestFd,
-    pub object: ObjectHandle,
-    pub readiness: ReadinessFlags,
+    pub state: FdPollState,
+}
+
+/// Broker readiness or a mask the caller must compare with its pending signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdPollState {
+    Ready {
+        object: ObjectHandle,
+        flags: ReadinessFlags,
+    },
+    SignalMask(u64),
 }
 
 // Replies only include installed fds, so this guarantees a maximal poll reply fits in one
@@ -129,7 +139,7 @@ const _: () = assert!(FdPollEvent::SIZE <= FD_LIST_STRIDE);
 
 impl FdPollEvent {
     /// Byte stride of the fixed-size records in a poll reply.
-    pub const SIZE: usize = 13;
+    pub const SIZE: usize = 14;
 
     /// Maximum output capacity for a poll of `count` distinct descriptors.
     #[must_use]
@@ -142,22 +152,38 @@ impl FdPollEvent {
     pub fn encode(self) -> [u8; Self::SIZE] {
         let mut bytes = [0; Self::SIZE];
         bytes[..4].copy_from_slice(&self.fd.0.to_le_bytes());
-        bytes[4..12].copy_from_slice(&self.object.0.to_le_bytes());
-        bytes[12] = self.readiness.0.to_le_bytes()[0];
+        match self.state {
+            FdPollState::Ready { object, flags } => {
+                bytes[4..12].copy_from_slice(&object.0.to_le_bytes());
+                bytes[12] = flags.0.to_le_bytes()[0];
+            }
+            FdPollState::SignalMask(mask) => {
+                bytes[4..12].copy_from_slice(&mask.to_le_bytes());
+                bytes[13] = 1;
+            }
+        }
         bytes
     }
 
     /// Decodes one reply record.
-    pub fn decode(bytes: &[u8; Self::SIZE]) -> Self {
+    pub fn decode(bytes: &[u8; Self::SIZE]) -> Result<Self, WireError> {
         let mut fd = [0; 4];
         fd.copy_from_slice(&bytes[..4]);
-        let mut object = [0; 8];
-        object.copy_from_slice(&bytes[4..12]);
-        Self {
+        let mut payload = [0; 8];
+        payload.copy_from_slice(&bytes[4..12]);
+        let payload = u64::from_le_bytes(payload);
+        let state = match bytes[13] {
+            0 => FdPollState::Ready {
+                object: ObjectHandle(payload),
+                flags: ReadinessFlags(u32::from(bytes[12])),
+            },
+            1 if bytes[12] == 0 => FdPollState::SignalMask(payload),
+            _ => return Err(WireError::InvalidTag),
+        };
+        Ok(Self {
             fd: GuestFd(u32::from_le_bytes(fd)),
-            object: ObjectHandle(u64::from_le_bytes(object)),
-            readiness: ReadinessFlags(u32::from(bytes[12])),
-        }
+            state,
+        })
     }
 }
 
@@ -187,6 +213,19 @@ wire_enum! {
         Timer(CreateTimerRequest),
         Epoll,
         Pidfd(OpenProcessHandleRequest),
+        /// A signal mask whose bits the guest assigns, shared by every reference to it.
+        SignalFile { mask: u64, flags: FileOpenFlags },
+    }
+}
+
+wire_enum! {
+    /// Operations on a shared signal mask.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SignalMaskOperation {
+        /// A retained read keeps its retry ID until cancellation.
+        Query,
+        /// Replace the mask for all references to this open file.
+        Set(u64),
     }
 }
 
@@ -196,7 +235,7 @@ wire_enum! {
     pub enum FdIoTarget {
         /// If positioned, leave the file's cursor unchanged.
         Number { fd: GuestFd, offset: Option<u64> },
-        /// Resume I/O using the ID from `FdResponse::WouldBlock` or `FdResponse::Continue`.
+        /// Refer to the open file retained by an earlier I/O response.
         Retry(u64),
     }
 }
@@ -567,6 +606,8 @@ wire_enum! {
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
+        /// Returns the resulting mask.
+        SignalMask { file: FdIoTarget, operation: SignalMaskOperation },
         /// The buffer starts with `bitmap_len` bytes (bit `fd % 8` of byte `fd / 8`).
         /// The reply overwrites it with one record per requested installed descriptor.
         /// `nfds` is the syscall's count; it must be at least the number of bits set.
@@ -632,6 +673,8 @@ wire_enum! {
         Stat(FileStatus),
         Status(FileStatusFlags),
         Timer(TimerSpec),
+        /// A blocking read retains the open file until `CancelIo`; other requests return no ID.
+        SignalMask { mask: u64, retry: Option<u64> },
         /// Number of `FdPollEvent` records written to the shared buffer.
         Polled(u32),
         /// Some or all bytes were transferred. Continue on the same open file without
