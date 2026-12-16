@@ -14,6 +14,7 @@ use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fs::FileError;
 use litebox_broker_protocol::process::HostNames;
 use litebox_broker_protocol::readiness::ReadinessFlags;
+use litebox_broker_protocol::security::{DomainId, Launch, Pattern, Principal, Subject, Term};
 use litebox_broker_protocol::socket::{ReceiveFlags, ReceiveFromFlags, SocketOutcome};
 use litebox_broker_protocol::terminal::{
     TerminalEvents, TerminalOperation, TerminalResponse, TerminalSettings, WindowSize,
@@ -56,6 +57,27 @@ pub struct TestBrokerBuilder {
     fs: Arc<dyn FileService>,
     lifecycle_sink: Option<Arc<dyn ProcessLifecycleSink>>,
     host_names: HostNames,
+    launch: Launch,
+}
+
+/// Returns the launch test roots get by default: one owner and one group, in
+/// different domains, with no privileges, user, native data or presentation
+/// map.
+#[must_use]
+pub fn test_launch() -> Launch {
+    let owner = Principal::new(DomainId(1), 1);
+    let group = Principal::new(DomainId(2), 1);
+    Launch {
+        term: Term {
+            owners: Pattern::principal(owner),
+            groups: Pattern::principal(group),
+            ..Term::default()
+        },
+        subject: Subject::new(owner, group),
+        user: None,
+        native: Vec::new(),
+        presentation: Vec::new(),
+    }
 }
 
 impl TestBrokerBuilder {
@@ -73,6 +95,7 @@ impl TestBrokerBuilder {
             fs: Arc::new(UnsupportedFileService),
             lifecycle_sink: None,
             host_names: HostNames::default(),
+            launch: test_launch(),
         }
     }
 
@@ -144,6 +167,13 @@ impl TestBrokerBuilder {
         self
     }
 
+    /// Sets the launch root processes start with, [`test_launch`] by default.
+    #[must_use]
+    pub fn with_launch(mut self, launch: Launch) -> Self {
+        self.launch = launch;
+        self
+    }
+
     /// Constructs the broker core, a PID namespace on it, and a job.
     ///
     /// A process may construct only one broker core for its lifetime; test
@@ -166,12 +196,13 @@ impl TestBrokerBuilder {
             fs: self.fs,
             job: Job::new(self.lifecycle_sink),
             host_names: self.host_names,
+            launch: self.launch,
         })
     }
 }
 
-/// A broker core, and the PID namespace, file service, job and initial host
-/// names of the root processes a test creates.
+/// A broker core, and the PID namespace, file service, job, initial host
+/// names and launch of the root processes a test creates.
 #[derive(Clone)]
 pub struct TestBroker {
     /// The core.
@@ -184,6 +215,8 @@ pub struct TestBroker {
     pub job: Arc<Job>,
     /// The host names each root starts with.
     pub host_names: HostNames,
+    /// The launch each root starts with.
+    pub launch: Launch,
 }
 
 impl TestBroker {
@@ -210,11 +243,12 @@ impl TestBroker {
             &self.job,
             self.host_names.clone(),
             terminal,
+            self.launch.clone(),
         )
     }
 
-    /// Returns a broker on this core with this file service and host names,
-    /// `pid_namespace` and a new job.
+    /// Returns a broker on this core with this file service, host names and
+    /// launch, `pid_namespace` and a new job.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn with_pid_namespace(&self, pid_namespace: Arc<PidNamespace>) -> Self {
@@ -224,6 +258,7 @@ impl TestBroker {
             fs: Arc::clone(&self.fs),
             job: Job::new(None),
             host_names: self.host_names.clone(),
+            launch: self.launch.clone(),
         }
     }
 }

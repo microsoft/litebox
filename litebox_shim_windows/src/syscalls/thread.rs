@@ -487,7 +487,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let Some(ntdll) = self.process.ntdll else {
             return NtStatus::NOT_SUPPORTED;
         };
-        let mut litebox_thread = match self.global.litebox.create_thread() {
+        let mut litebox_thread = match self.global.litebox.create_thread(self.broker_thread_id()) {
             Ok(thread) => Some(thread),
             Err(error) => {
                 litebox_util_log::error!(

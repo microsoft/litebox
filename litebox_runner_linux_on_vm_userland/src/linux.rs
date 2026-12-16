@@ -57,6 +57,7 @@ use alloc::vec::Vec;
 use litebox::platform::ForkError;
 use litebox::process::ProcessError;
 use litebox::utils::TruncateExt as _;
+use litebox_broker_protocol::ThreadId;
 use litebox_broker_protocol::process::{
     AllocateChildRequest, ProcessExitStatus, ProcessStartupData,
 };
@@ -133,7 +134,7 @@ fn serve_requests(
     kcall::restrict(SERVING_CALLS, ProtSet::ALL)
         .unwrap_or_else(|status| panic!("lockdown: {status:?}"));
     if cfg!(debug_assertions) {
-        check_process_clones(shim.litebox());
+        check_process_clones(shim.litebox(), &initial_thread);
     }
     // Safety: mapped for the process's lifetime; the kernel writes it only
     // while the runner waits for a request.
@@ -189,11 +190,12 @@ fn serve_requests(
 /// `litebox_common_vm_abi`, `CloneKind::Process`), left for the kernel to end,
 /// which debug kernels check it freed once init ends, and of their adoption: a
 /// child of `litebox`'s process runs only on the clone it has, its latest.
+/// `creator`, the process's initial thread, creates the children.
 ///
 /// # Panics
 ///
 /// On a failed check.
-fn check_process_clones(litebox: &litebox::LiteBox<Platform>) {
+fn check_process_clones(litebox: &litebox::LiteBox<Platform>, creator: &litebox::thread::Thread) {
     use litebox_common_vm_abi::{
         CloneKind, CloneRequest, NewThread, Status, encode_clone_descriptor,
     };
@@ -222,7 +224,7 @@ fn check_process_clones(litebox: &litebox::LiteBox<Platform>) {
     let pending = encode_clone_descriptor(pending);
     for descriptor in [&replaced[..], &unissued, &zero, &pending[..4]] {
         let child = litebox
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(ThreadId(creator.id())))
             .expect("a child process");
         assert_eq!(
             child.start_with_existing_runner(descriptor, &[]),

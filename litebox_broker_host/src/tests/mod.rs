@@ -25,6 +25,7 @@ use crate::{complete_request, handle_request};
 
 mod association;
 mod channel;
+mod credential;
 mod fd;
 mod file;
 mod in_process;

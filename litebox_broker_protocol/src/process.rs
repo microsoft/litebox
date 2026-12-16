@@ -96,8 +96,14 @@ impl PidNamespaceOptions {
 
 wire_struct! {
     /// Creates a pending child process and its initial thread.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    ///
+    /// The child's initial thread holds a copy of the creating thread's credential, which the
+    /// caller reaches as [`CredentialRef::PendingChild`](crate::security::CredentialRef) until
+    /// the child starts. The broker discards the child if the creating thread exits first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct AllocateChildRequest {
+        /// The caller's thread that creates the child.
+        pub creator: ThreadId,
         /// If set, the child is the first process of a new PID namespace with
         /// these options, nested in the caller's. Otherwise, the child goes into
         /// the PID namespace for the caller's children.
@@ -109,6 +115,22 @@ wire_struct! {
         pub inherit_segment_attachments: bool,
         /// Whether to publish the pending child's readiness to the caller during vfork.
         pub vfork: bool,
+    }
+}
+
+impl AllocateChildRequest {
+    /// A request from `creator` for a child in the PID namespace for the caller's children,
+    /// whose parent is the caller, which starts without the caller's segment attachments, and
+    /// whose readiness is not published during vfork.
+    #[must_use]
+    pub const fn new(creator: ThreadId) -> Self {
+        Self {
+            creator,
+            new_pid_namespace: None,
+            sibling: false,
+            inherit_segment_attachments: false,
+            vfork: false,
+        }
     }
 }
 

@@ -12,9 +12,16 @@ use litebox_broker_core::{
     random::{RandomProvider, RandomProviderError},
     stdio::{StdioOutputStream, StdioProvider, StdioProviderError},
     test_platform::TestRawMutex,
+    test_support::test_launch,
 };
-use litebox_broker_in_process::InProcessBrokerBuilder;
+use litebox_broker_in_process::{InProcessBroker, InProcessBrokerBuilder};
+use litebox_broker_protocol::ThreadId;
+use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fs::{FileAccessMode, FileMode, FileOpenFlags};
+use litebox_broker_protocol::security::{
+    CommitRejection, CommitScope, Credential, CredentialRef, Launch, Privileges, SecurityError,
+    Term,
+};
 use litebox_platform::buffer::{ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{RawMutexProvider, WaitWakerProvider};
 use litebox_platform::time::{Instant, SystemTime, TimeProvider};
@@ -119,18 +126,84 @@ fn tar_with_file(path: &str, contents: &[u8]) -> &'static [u8] {
     archive.leak()
 }
 
-#[test]
-fn litebox_reads_the_root_file_system_and_writes_standard_output() {
-    let stdio = Arc::new(RecordingStdio::default());
-    let broker = InProcessBrokerBuilder::new(
+/// Returns a broker serving `rootfs` that writes standard output to `stdio`.
+fn broker(rootfs: &'static [u8], stdio: Arc<RecordingStdio>) -> InProcessBroker<TestPlatform> {
+    InProcessBrokerBuilder::new(
         PolicyEngine::with_host_guaranteed_rights(ObjectRights::all()),
-        tar_with_file("hello.txt", b"hello from the image\n"),
-        stdio.clone(),
+        rootfs,
+        stdio,
         Arc::new(FixedRandom),
     )
     .build(Box::leak(Box::new(TestPlatform)))
-    .unwrap();
-    let (litebox, _process_id, _thread) = broker.create_root_process().unwrap();
+    .unwrap()
+}
+
+#[test]
+fn litebox_reads_and_commits_broker_held_credentials() {
+    let broker = broker(tar_with_file("empty", b""), Arc::default());
+    let launch = Launch {
+        presentation: vec![7, 8],
+        ..test_launch()
+    };
+    let (litebox, _process_id, initial) = broker.create_root_process(launch.clone()).unwrap();
+    assert_eq!(litebox.presentation(), [7, 8]);
+    let initial_holder = CredentialRef::Thread(ThreadId(initial.id()));
+    let (launched, credential) = litebox.read_credential(initial_holder).unwrap();
+    assert_eq!(credential, launch.into_parts().0);
+
+    // A new thread shares its creator's credential.
+    let thread = litebox.create_thread(initial.id()).unwrap();
+    let thread_holder = CredentialRef::Thread(ThreadId(thread.id()));
+    let read = |holder| litebox.read_credential(holder);
+    assert_eq!(read(thread_holder), Ok((launched, credential.clone())));
+
+    let changed = Credential {
+        native: vec![1],
+        ..credential.clone()
+    };
+    let commit = |version, credential: &Credential| {
+        litebox
+            .commit_credential(initial_holder, version, CommitScope::Holder, credential)
+            .unwrap()
+    };
+    let committed = commit(launched, &changed).unwrap();
+    assert_eq!(read(initial_holder), Ok((committed, changed.clone())));
+    assert_eq!(read(thread_holder), Ok((launched, credential.clone())));
+    assert_eq!(
+        commit(launched, &credential),
+        Err(CommitRejection::Conflict {
+            version: committed,
+            credential: Box::new(changed.clone()),
+        })
+    );
+    assert_eq!(
+        commit(
+            committed,
+            &Credential {
+                term: Term {
+                    privileges: Privileges::READ_ANY,
+                    ..changed.term.clone()
+                },
+                ..changed
+            }
+        ),
+        Err(CommitRejection::Refused(SecurityError::NotRestriction))
+    );
+
+    // The initial thread goes on with the thread's credential.
+    thread.take_over_initial().unwrap();
+    assert_eq!(read(initial_holder), Ok((launched, credential)));
+    assert_eq!(read(thread_holder), Err(ErrorCode::UnknownObject));
+}
+
+#[test]
+fn litebox_reads_the_root_file_system_and_writes_standard_output() {
+    let stdio = Arc::new(RecordingStdio::default());
+    let broker = broker(
+        tar_with_file("hello.txt", b"hello from the image\n"),
+        stdio.clone(),
+    );
+    let (litebox, _process_id, _thread) = broker.create_root_process(test_launch()).unwrap();
     let context = Context::new();
 
     let file = litebox

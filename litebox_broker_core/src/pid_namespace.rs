@@ -397,7 +397,7 @@ mod tests {
     /// `broker`.
     fn create(broker: &TestBroker, parent: Option<&BrokerProcess>) -> Arc<BrokerProcess> {
         match parent {
-            Some(parent) => parent.create_child(parent.pid_namespace(), false),
+            Some(parent) => parent.create_test_child(parent.pid_namespace(), false),
             None => broker.create_process(CallerCredential::Unauthenticated),
         }
         .unwrap()
@@ -609,7 +609,7 @@ mod tests {
         // is untouched.
         for created in [
             first.create_process(CallerCredential::Unauthenticated),
-            running.create_child(running.pid_namespace(), false),
+            running.create_test_child(running.pid_namespace(), false),
         ] {
             assert_eq!(
                 created.map(|process| process.id()),
@@ -637,10 +637,15 @@ mod tests {
         });
 
         // Each job reaches its own limit, counting a starting child's thread.
-        first_root.create_thread().unwrap();
+        first_root
+            .create_thread(first_root.initial_thread_id())
+            .unwrap();
         let _starting = create(&second, Some(&second_root));
         for root in [&first_root, &second_root] {
-            assert_eq!(root.create_thread(), Err(BrokerError::ResourceExhausted));
+            assert_eq!(
+                root.create_thread(root.initial_thread_id()),
+                Err(BrokerError::ResourceExhausted)
+            );
         }
 
         // The broker's limit spans jobs, and a thread it refuses leaves its
@@ -652,9 +657,11 @@ mod tests {
                 ResourceLimit::UNLIMITED,
             )
             .unwrap();
-        first_root.create_thread().unwrap();
+        first_root
+            .create_thread(first_root.initial_thread_id())
+            .unwrap();
         assert_eq!(
-            first_root.create_thread(),
+            first_root.create_thread(first_root.initial_thread_id()),
             Err(BrokerError::ResourceExhausted)
         );
         assert_eq!(first.job.threads.load(Ordering::Relaxed), 3);
@@ -716,10 +723,10 @@ mod tests {
         let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
         let first_process = nested_child(&root);
         let first = first_process
-            .create_child(first_process.pid_namespace(), false)
+            .create_test_child(first_process.pid_namespace(), false)
             .unwrap();
         let second = first_process
-            .create_child(first_process.pid_namespace(), false)
+            .create_test_child(first_process.pid_namespace(), false)
             .unwrap();
         let targets = [&root, &first_process, &first, &second]
             .map(|process| (process.as_ref(), open_signals(process)));
@@ -897,7 +904,7 @@ mod tests {
         let identity = process.allocate_child_process(AllocateChildRequest {
             new_pid_namespace,
             sibling,
-            ..AllocateChildRequest::default()
+            ..AllocateChildRequest::new(process.initial_thread_id())
         })?;
         process.take_child_process(identity.process_id)
     }
@@ -960,7 +967,7 @@ mod tests {
             let identity = root
                 .allocate_child_process(AllocateChildRequest {
                     new_pid_namespace,
-                    ..AllocateChildRequest::default()
+                    ..AllocateChildRequest::new(root.initial_thread_id())
                 })
                 .unwrap();
             let child = root.take_child_process(identity.process_id).unwrap();
@@ -1029,7 +1036,9 @@ mod tests {
         let first = allocate(&root, Some(PidNamespaceOptions::new(true, false)), false).unwrap();
         let namespace = Arc::clone(first.pid_namespace());
         first.complete_start().unwrap();
-        let other = first.create_child(first.pid_namespace(), false).unwrap();
+        let other = first
+            .create_test_child(first.pid_namespace(), false)
+            .unwrap();
         other.complete_start().unwrap();
         let nested =
             PidNamespace::new_child(&namespace, &first, PidNamespaceOptions::default()).unwrap();
@@ -1041,11 +1050,13 @@ mod tests {
         // gone.
         assert!(other.shutdown_was_expected());
         assert_eq!(
-            other.create_child(other.pid_namespace(), false).map(|_| ()),
+            other
+                .create_test_child(other.pid_namespace(), false)
+                .map(|_| ()),
             Err(BrokerError::PeerClosed)
         );
         assert_eq!(
-            root.create_child(&nested, false).map(|_| ()),
+            root.create_test_child(&nested, false).map(|_| ()),
             Err(BrokerError::PeerClosed)
         );
         let collect = || root.collect_child_exit(ChildSelector::Process(first_id));
@@ -1092,7 +1103,7 @@ mod tests {
         assert!(first.is_first_process());
         let _ = first.fail_start(BrokerError::PeerClosed, false, true);
         assert_eq!(
-            root.create_child(&namespace, false).map(|_| ()),
+            root.create_test_child(&namespace, false).map(|_| ()),
             Err(BrokerError::PeerClosed)
         );
     }
@@ -1161,9 +1172,13 @@ mod tests {
         let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
         let first = allocate(&root, Some(PidNamespaceOptions::new(false, true)), false).unwrap();
         first.complete_start().unwrap();
-        let middle = first.create_child(first.pid_namespace(), false).unwrap();
+        let middle = first
+            .create_test_child(first.pid_namespace(), false)
+            .unwrap();
         middle.complete_start().unwrap();
-        let orphan = middle.create_child(middle.pid_namespace(), false).unwrap();
+        let orphan = middle
+            .create_test_child(middle.pid_namespace(), false)
+            .unwrap();
         orphan.complete_start().unwrap();
 
         exit(&middle);
@@ -1228,7 +1243,7 @@ mod tests {
         let identity = root
             .allocate_child_process(AllocateChildRequest {
                 new_pid_namespace: Some(PidNamespaceOptions::default()),
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(root.initial_thread_id())
             })
             .unwrap();
         let child = root.take_child_process(identity.process_id).unwrap();
@@ -1240,7 +1255,7 @@ mod tests {
     fn a_mount_view_cannot_be_joined_before_its_creator_starts_it() {
         let (_broker, root) = duplicating_broker(BrokerCoreLimits::DEFAULT);
         let identity = root
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(root.initial_thread_id()))
             .unwrap();
         let fd = open_pidfd(&root, identity.process_id);
         let join_mount_view = || root.join_pidfd_namespaces(&root, fd, false, true);
@@ -1274,7 +1289,7 @@ mod tests {
         let namespace =
             PidNamespace::new_child(root.pid_namespace(), &root, PidNamespaceOptions::default())
                 .unwrap();
-        let first = root.create_child(&namespace, false).unwrap();
+        let first = root.create_test_child(&namespace, false).unwrap();
         let fd = open_pidfd(
             &root,
             first.process_id_in_namespace(root.pid_namespace()).unwrap(),

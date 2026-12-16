@@ -821,6 +821,15 @@ struct Task<Platform: ShimPlatform> {
 }
 
 impl<Platform: ShimPlatform> Task<Platform> {
+    /// Returns the ID of this task's LiteBox thread, the broker thread it acts as.
+    fn broker_thread_id(&self) -> u32 {
+        self.litebox_thread
+            .lock()
+            .as_ref()
+            .expect("a live Windows task must own its LiteBox thread")
+            .id()
+    }
+
     fn complete_current_thread(&self) {
         let thread_id = self.thread_object.thread_id();
         self.thread_object.complete(|| {

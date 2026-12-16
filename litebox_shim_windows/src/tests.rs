@@ -120,14 +120,15 @@ fn map_csr_server_shared_memory(
 }
 
 pub(crate) fn test_task() -> Task<TestPlatform> {
-    let (litebox, process_id) = crate::test_broker::litebox(test_platform());
-    test_task_from_litebox_with_process_id(litebox, process_id, None)
+    let (litebox, process_id, initial_thread) = crate::test_broker::litebox(test_platform());
+    test_task_from_litebox_with_process_id(litebox, process_id, initial_thread, None)
 }
 
 /// Like [`test_task`], but broker randomness succeeds with a fixed byte pattern.
 pub(crate) fn test_task_with_random() -> Task<TestPlatform> {
-    let (litebox, process_id) = crate::test_broker::litebox_with_random(test_platform());
-    test_task_from_litebox_with_process_id(litebox, process_id, None)
+    let (litebox, process_id, initial_thread) =
+        crate::test_broker::litebox_with_random(test_platform());
+    test_task_from_litebox_with_process_id(litebox, process_id, initial_thread, None)
 }
 
 /// Returns a task whose broker serves `files` from an in-memory filesystem.
@@ -185,20 +186,18 @@ pub(crate) fn test_task_with_broker_files_and_stdio(
         )
     }));
 
-    let (litebox, process_id) =
+    let (litebox, process_id, initial_thread) =
         crate::test_broker::litebox_with_broker_files_and_stdio(test_platform(), entries, stdio);
-    test_task_from_litebox_with_process_id(litebox, process_id, None)
+    test_task_from_litebox_with_process_id(litebox, process_id, initial_thread, None)
 }
 
 fn test_task_from_litebox_with_process_id(
     litebox: litebox::LiteBox<TestPlatform>,
     process_id: usize,
+    initial_thread: litebox::thread::Thread,
     parent_id: Option<usize>,
 ) -> Task<TestPlatform> {
     let platform = test_platform();
-    let initial_thread = litebox
-        .create_thread()
-        .expect("the test broker must create an initial thread");
     let initial_thread_id = initial_thread.id();
     let shim_builder = crate::WindowsShimBuilder::<TestPlatform>::new_with_litebox(
         platform,
@@ -288,7 +287,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     pub(crate) fn clone_for_test_with_teb(&self, teb_address: usize) -> Option<Self> {
-        let litebox_thread = self.global.litebox.create_thread().ok()?;
+        let litebox_thread = self
+            .global
+            .litebox
+            .create_thread(self.broker_thread_id())
+            .ok()?;
         let thread_id = litebox_thread.id() as usize;
         let thread_object = Arc::new(crate::syscalls::thread::ThreadObject::new(
             thread_id,
@@ -675,7 +678,7 @@ fn thread_stays_counted_until_the_broker_records_its_exit() {
 
     let (exit_started_tx, exit_started_rx) = mpsc::sync_channel(1);
     let (exit_release_tx, exit_release_rx) = mpsc::sync_channel(1);
-    let (litebox, process_id) =
+    let (litebox, process_id, initial_thread) =
         crate::test_broker::litebox_with_channel(test_platform(), move |inner| {
             BlockingThreadExitChannel {
                 inner,
@@ -683,7 +686,7 @@ fn thread_stays_counted_until_the_broker_records_its_exit() {
                 exit_release: std::sync::Mutex::new(exit_release_rx),
             }
         });
-    let task = test_task_from_litebox_with_process_id(litebox, process_id, None);
+    let task = test_task_from_litebox_with_process_id(litebox, process_id, initial_thread, None);
     let process = Arc::clone(&task.process);
     let thread_id = task.thread_object.thread_id();
 

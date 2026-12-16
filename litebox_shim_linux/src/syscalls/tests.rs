@@ -55,9 +55,9 @@ pub(crate) fn test_platform() -> &'static TestPlatform {
 #[must_use]
 pub(crate) fn init_platform() -> crate::Task<TestPlatform> {
     let platform = test_platform();
-    let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+    let (litebox, process_id, initial_thread) = crate::syscalls::test_broker::litebox(platform);
     let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
-    shim_builder.build().0.new_test_task()
+    shim_builder.build().0.new_test_task(initial_thread)
 }
 
 /// Blocks `signal` for `task`, then sends it to `task`, so it stays pending.

@@ -25,6 +25,10 @@ use crate::process_group::{
     SetForegroundGroupRequest, SetProcessGroupRequest,
 };
 use crate::readiness::ReadinessFlags;
+use crate::security::{
+    CommitCredentialRequest, CredentialSnapshot, CredentialVersion, ReadCredentialRequest,
+    SecurityError,
+};
 use crate::segment::{
     AttachedSegment, GetSegmentRequest, ReleaseSegmentRequest, SegmentError, SegmentId,
     SegmentInfo, SegmentSlotStatus, SegmentSlotStatusRequest, SegmentStatus, SetSegmentRequest,
@@ -80,6 +84,8 @@ wire_enum! {
         Segment(SegmentRequest),
         /// Guest descriptor table request.
         Fd(FdRequest),
+        /// Credential request family.
+        Credential(CredentialRequest),
     }
 }
 
@@ -144,6 +150,10 @@ impl BrokerOperation {
                 })
                 | ProcessRequest::GetHostNames(GetHostNamesRequest { buffer, .. })
                 | ProcessRequest::SetHostName(SetHostNameRequest { name: buffer, .. }),
+            )
+            | Self::Credential(
+                CredentialRequest::Read(ReadCredentialRequest { buffer, .. })
+                | CredentialRequest::Commit(CommitCredentialRequest { buffer, .. }),
             ) => Some(*buffer),
             Self::Thread(_)
             | Self::Fd(_)
@@ -210,6 +220,10 @@ wire_enum! {
             process_id: ProcessId,
             /// Assigned initial thread ID.
             initial_thread_id: ThreadId,
+            /// The process's presentation map (see
+            /// [`Launch::presentation`](crate::security::Launch::presentation)), which every
+            /// process of a launch receives unchanged.
+            presentation: SharedBufferSequence,
             /// Child startup data, absent for the initial process.
             startup: Option<ProcessStartupDescriptor>,
         },
@@ -276,10 +290,32 @@ wire_enum! {
     /// Request about the caller's threads.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum ThreadRequest {
-        /// Create another thread in the caller.
-        Create,
+        /// Create another thread in the caller, holding the credential of the named thread of
+        /// the caller that creates it.
+        Create(ThreadId),
         /// Record a thread's exit after its local teardown completes.
         Exit(ThreadId),
+        /// Record that the named thread, which is not the caller's initial thread, goes on as the
+        /// initial thread, as a guest's exec from a thread other than its leader does.
+        ///
+        /// The initial thread takes the named thread's credential, replacing its own. The
+        /// pending children either thread created are discarded, and the named thread's exit is
+        /// recorded.
+        TakeOverInitial(ThreadId),
+    }
+}
+
+wire_enum! {
+    /// Request about the credentials the caller's threads and pending children hold.
+    ///
+    /// The broker returns `UnknownObject` if the holder is not one of the caller's, and
+    /// `ResourceExhausted` if a credential it writes does not fit the request's buffer.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CredentialRequest {
+        /// Read a holder's credential.
+        Read(ReadCredentialRequest),
+        /// Replace a holder's credential.
+        Commit(CommitCredentialRequest),
     }
 }
 
@@ -478,6 +514,8 @@ wire_enum! {
         Segment(SegmentResponse),
         /// Guest descriptor table response.
         Fd(FdResponse),
+        /// Credential response family.
+        Credential(CredentialResponse),
     }
 }
 
@@ -542,6 +580,24 @@ wire_enum! {
         Create(ThreadId),
         /// The thread's exit was recorded.
         Exit,
+        /// The named thread took over the initial thread.
+        TakeOverInitial,
+    }
+}
+
+wire_enum! {
+    /// Response to a credential request.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CredentialResponse {
+        /// The broker wrote the holder's credential into the buffer.
+        Read(CredentialSnapshot),
+        /// The holder holds the new credential, at this version.
+        Committed(CredentialVersion),
+        /// The holder no longer has the version read; the broker wrote its current credential
+        /// into the buffer instead of committing.
+        Conflict(CredentialSnapshot),
+        /// The broker refused the new credential.
+        Refused(SecurityError),
     }
 }
 
