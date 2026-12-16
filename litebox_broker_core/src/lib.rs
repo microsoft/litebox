@@ -673,7 +673,7 @@ impl BrokerCore {
             if let Some(parent) = parent {
                 parent.reserve_child()?;
             }
-            let ids = PerNamespaceIds::create(pid_namespace)?;
+            let ids = Arc::new(PerNamespaceIds::create(pid_namespace)?);
             let process = Arc::new(BrokerProcess::new(
                 Arc::clone(self),
                 Arc::clone(fs),
