@@ -8,11 +8,8 @@ use crate::{
 use alloc::vec::Vec;
 use ecdsa::hazmat::sign_prehashed_rfc6979;
 use hmac::{Hmac, KeyInit, Mac};
-use litebox::{
-    platform::{
-        ComputeParams, DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _,
-        RootKey,
-    },
+use litebox::platform::{
+    ComputeParams, DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _, RootKey,
 };
 use litebox_common_linux::errno::Errno;
 use litebox_common_optee::PAGE_SIZE;
