@@ -1402,6 +1402,9 @@ where
         prot: ProtFlags,
     ) -> Result<Option<MprotectRequest>, Errno> {
         let start = addr.as_usize();
+        if prot.contains(ProtFlags::PROT_GROWSDOWN | ProtFlags::PROT_GROWSUP) {
+            return Err(Errno::EINVAL);
+        }
         if start & !PAGE_MASK != 0 {
             return Err(Errno::EINVAL);
         }
@@ -1411,9 +1414,12 @@ where
         let end = len
             .checked_next_multiple_of(PAGE_SIZE)
             .and_then(|len| start.checked_add(len))
-            .filter(|&end| end <= Platform::TASK_ADDR_MAX)
             .ok_or(Errno::ENOMEM)?;
         let permissions = memory_region_permissions(prot).ok_or(Errno::EINVAL)?;
+        // Linux reports ranges past the end of user memory as unmapped, after checking `prot`.
+        if end > Platform::TASK_ADDR_MAX {
+            return Err(Errno::ENOMEM);
+        }
         Ok(Some(MprotectRequest {
             range: start..end,
             permissions,
