@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use crate::alloc_crate::boxed::Box;
 use crate::alloc_crate::sync::Weak;
 use crate::alloc_crate::vec::Vec;
 use core::alloc::{Allocator, Layout};
@@ -28,6 +29,11 @@ pub assume_specification<'a, T, A: Allocator>[ <&'a mut Vec<T, A> as core::iter:
         IteratorSpec::remaining(&iter).len() == old(vec).len(),
         IteratorSpec::produces(&iter).all(|p: bool| p),
         IteratorSpec::decrease(&iter) is Some,
+;
+
+pub assume_specification<T, A: Allocator>[ Vec::<T, A>::into_boxed_slice ](vec: Vec<T, A>) -> (slice: Box<[T], A>)
+    ensures
+        slice@ == vec@,
 ;
 
 } // verus!

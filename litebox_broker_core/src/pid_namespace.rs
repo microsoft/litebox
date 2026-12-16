@@ -25,6 +25,8 @@ use hashbrown::HashMap;
 use litebox_broker_protocol::process::PidNamespaceOptions;
 use litebox_broker_protocol::{ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
+#[cfg(verus_only)]
+use vlitebox_externals::spin_s::ExplicitDrop;
 use vstd::prelude::*;
 #[cfg(verus_only)]
 use vstd::std_specs::iter::{IteratorSpec, rev_post};
@@ -32,6 +34,11 @@ use vstd::std_specs::iter::{IteratorSpec, rev_post};
 #[cfg(verus_only)]
 #[path = "specs/external/pid_namespace.rs"]
 mod external_specs;
+
+#[cfg(verus_only)]
+include!("specs/pid_namespace_s.rs");
+#[cfg(verus_only)]
+include!("proofs/pid_namespace_p.rs");
 
 use crate::id::{Id, IdAllocator, MAX_ALLOCATED_ID};
 use crate::process::BrokerThreadInfo;
@@ -90,6 +97,8 @@ pub struct PidNamespace {
     ///
     /// Lock order: this lock, then the process tree lock.
     pub(crate) roots: Mutex<()>,
+    #[cfg(verus_only)]
+    instance: Ghost<IdInstance>,
 }
 
 impl PidNamespace {
@@ -163,6 +172,8 @@ impl PidNamespace {
             controlling_terminals: ControllingTerminals::default(),
             first_process: Once::new(),
             roots: Mutex::new(()),
+            #[cfg(verus_only)]
+            instance: Ghost::assume_new(),
         })
     }
 
@@ -178,8 +189,14 @@ impl PidNamespace {
     }
 
     /// Returns this namespace's thread registry.
-    #[verus_spec]
+    #[verus_spec(threads =>
+        ensures
+            threads@.inv == Some(registry_lock_inv(self.instance())),
+    )]
     pub(crate) fn thread(&self) -> &RwLock<HashMap<ThreadId, BrokerThreadInfo>> {
+        proof! {
+            use_type_invariant(self);
+        }
         &self.threads
     }
 
@@ -193,11 +210,34 @@ impl PidNamespace {
     }
 
     /// Returns this namespace and every namespace above it, this one first.
+    #[cfg_attr(verus_only, verifier::exec_allows_no_decreases_clause)]
+    #[verus_spec(chain =>
+        ensures
+            nested_chain(chain@.map_values(|namespace: Arc<Self>| *namespace)),
+            chain@[0] == *self,
+    )]
     pub(crate) fn chain(self: &Arc<Self>) -> Vec<Arc<Self>> {
         let mut chain = vec![Arc::clone(self)];
+        #[cfg_attr(
+            verus_only,
+            verus_spec(
+                invariant
+                    chain@.len() > 0,
+                    chain@[0] == *self,
+                    forall|i: int| 0 <= i < chain@.len() - 1 ==> {
+                        &&& #[trigger] chain@[i].parent is Some
+                        &&& chain@[i].parent->0 == chain@[i + 1]
+                    },
+                ensures
+                    chain@.last().parent is None,
+            )
+        )]
         while let Some(parent) = &chain[chain.len() - 1].parent {
             let parent = Arc::clone(parent);
             chain.push(parent);
+        }
+        proof! {
+            assert(nested_chain(chain@.map_values(|namespace: Arc<Self>| *namespace)));
         }
         chain
     }
@@ -284,6 +324,7 @@ pub(crate) struct PerNamespaceIds {
     ids_by_namespace: Box<[(Arc<PidNamespace>, Id)]>,
 }
 
+#[verus_verify]
 impl PerNamespaceIds {
     /// Creates the IDs of a new process or thread whose own namespace is
     /// `pid_namespace`, taking one from the ID allocator of that namespace and
@@ -293,49 +334,100 @@ impl PerNamespaceIds {
     /// doesn't free them. They are taken from the top-level namespace down, and
     /// if any namespace has none left, the IDs already taken are given back
     /// and this fails.
-    // TODO(verus): drop this allow once the proof releases the guard explicitly.
-    #[allow(clippy::let_and_return)]
+    #[verus_spec(result =>
+        ensures
+            result is Ok ==> {
+                &&& result->Ok_0.wf()
+                &&& result->Ok_0.unregistered()
+                &&& result->Ok_0.own_namespace() == **pid_namespace
+                &&& result->Ok_0.own_instance() == pid_namespace.instance()
+            },
+    )]
     pub(crate) fn create(pid_namespace: &Arc<PidNamespace>) -> Result<Self> {
         let chain = pid_namespace.chain();
         let mut ids_by_namespace = Vec::new();
         ids_by_namespace
             .try_reserve_exact(chain.len())
             .map_err(|_| BrokerError::OutOfMemory)?;
+        #[cfg_attr(
+            verus_only,
+            verus_spec(iter =>
+                invariant
+                    iter.seq() == chain@.map_values(|namespace: Arc<PidNamespace>| &namespace).reverse(),
+                    nested_chain(chain@.map_values(|namespace: Arc<PidNamespace>| *namespace)),
+                    chain@[0] == *pid_namespace,
+                    ids_by_namespace@.len() == iter.index(),
+                    forall|i: int| 0 <= i < iter.index() ==> {
+                        &&& #[trigger] ids_by_namespace@[i].0 == *iter.seq()[i]
+                        &&& ids_by_namespace@[i].1.instance() == ids_by_namespace@[i].0.instance()
+                        &&& ids_by_namespace@[i].1.owns_registration()
+                    },
+            )
+        )]
         for namespace in chain.iter().rev() {
             let allocation = {
                 let mut allocator = namespace.id_allocator.lock();
+                proof! {
+                    use_type_invariant(&**namespace);
+                }
                 let allocation = allocator.allocate();
+                #[cfg(verus_only)]
+                allocator.explicit_drop();
                 allocation
             };
             match allocation {
                 Ok(id) => ids_by_namespace.push((Arc::clone(namespace), id)),
                 Err(error) => {
+                    #[cfg_attr(verus_only, verifier::loop_isolation(false))]
                     for (namespace, id) in ids_by_namespace {
                         let mut allocator = namespace.id_allocator.lock();
+                        proof! {
+                            use_type_invariant(&*namespace);
+                        }
                         allocator.release_id(id);
+                        #[cfg(verus_only)]
+                        allocator.explicit_drop();
                     }
                     return Err(error);
                 }
             }
         }
         ids_by_namespace.reverse();
+        proof! {
+            assert(ids_by_namespace@.map_values(|entry: (Arc<PidNamespace>, Id)| *entry.0)
+                =~= chain@.map_values(|namespace: Arc<PidNamespace>| *namespace));
+        }
         Ok(Self {
             ids_by_namespace: ids_by_namespace.into_boxed_slice(),
         })
     }
 
     /// Returns the ID in its own namespace.
+    #[verus_spec(id =>
+        requires
+            self.wf(),
+        ensures
+            id == self.own_value(),
+    )]
     pub(crate) fn own_id(&self) -> u32 {
         self.ids_by_namespace[0].1.value()
     }
 
     /// Returns its own namespace, the innermost one it has an ID in.
+    #[verus_spec(namespace =>
+        requires
+            self.wf(),
+        ensures
+            **namespace == self.own_namespace(),
+    )]
     pub(crate) fn namespace(&self) -> &Arc<PidNamespace> {
         &self.ids_by_namespace[0].0
     }
 
     /// Returns the ID in `pid_namespace`, or `None` if that namespace doesn't
     /// see the process or thread these IDs belong to.
+    // TODO(verus): verify in progress.
+    #[verus_verify(external)]
     pub(crate) fn id_in_namespace(&self, pid_namespace: &PidNamespace) -> Option<u32> {
         let own_level = self.namespace().level();
         let index = own_level.checked_sub(pid_namespace.level())?;
@@ -346,18 +438,31 @@ impl PerNamespaceIds {
     /// Each namespace and the ID in it, own namespace first.
     #[verus_spec(iter =>
         ensures
-            IteratorSpec::obeys_prophetic_iter_laws(&iter),
+            yields_ids(iter, self.namespaces(), self.values()),
             IteratorSpec::decrease(&iter) is Some,
-            forall|r| #[trigger] rev_post(iter, r) ==> r.obeys_prophetic_iter_laws(),
+            forall|r| #[trigger] rev_post(iter, r) ==> yields_ids(
+                r,
+                self.namespaces().reverse(),
+                self.values().reverse(),
+            ),
     )]
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Arc<PidNamespace>, u32)> {
-        self.ids_by_namespace
-            .iter()
-            .map(|entry: &(Arc<PidNamespace>, Id)| (&entry.0, entry.1.value()))
+        self.ids_by_namespace.iter().map(
+            #[cfg_attr(
+                verus_only,
+                verus_spec(ret: (&Arc<PidNamespace>, u32) =>
+                    ensures
+                        ret == (&entry.0, entry.1.value()),
+                )
+            )]
+            |entry: &(Arc<PidNamespace>, Id)| (&entry.0, entry.1.value()),
+        )
     }
 
     /// Adds a user of every ID, so none is reused until a matching
     /// [`Self::release`].
+    // TODO(verus): verify in progress.
+    #[verus_verify(external)]
     pub(crate) fn retain(&self) {
         for (namespace, id) in self.iter() {
             namespace.id_allocator.lock().retain(id);
@@ -366,6 +471,8 @@ impl PerNamespaceIds {
 
     /// Removes a user of every ID; each becomes free for reuse once it has
     /// none.
+    // TODO(verus): verify in progress.
+    #[verus_verify(external)]
     pub(crate) fn release(&self) {
         for (namespace, id) in self.iter() {
             namespace.id_allocator.lock().release(id);

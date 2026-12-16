@@ -336,6 +336,18 @@ pub broadcast axiom fn thread_id_map_components_do_not_unwind<V>()
         #[trigger] non_unwinding_map_components::<ThreadId, V, DefaultHashBuilder, Global>(),
 ;
 
+/// Borrows the value stored under `key` in tracked code, as
+/// `vstd::slice::tracked_borrow` does for slices.
+pub axiom fn tracked_borrow_value<K, V, S, A: Allocator>(
+    tracked m: &HashMap<K, V, S, A>,
+    key: K,
+) -> (tracked value: &V)
+    requires
+        m.contents().contains_key(key),
+    ensures
+        *value == m.contents()[key],
+;
+
 /// `ThreadId` derives its equality and hashing from its `u32` field.
 pub broadcast axiom fn axiom_thread_id_obeys_hash_table_key_model()
     ensures
