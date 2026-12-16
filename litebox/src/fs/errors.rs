@@ -79,6 +79,8 @@ pub enum WriteError {
     /// The storage holding the file's contents cannot grow to hold the write.
     #[error("no space is left for the file's contents")]
     NoSpace,
+    #[error("the write exceeds the caller's file size limit")]
+    SizeLimitExceeded,
     #[error("invalid file offset")]
     InvalidOffset,
 }

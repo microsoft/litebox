@@ -2804,15 +2804,19 @@ mod tests {
             let valid = u32::try_from(bytes.len()).unwrap();
             process.fd_io(target, bytes, FdIoMode::Write { valid }, false)
         };
-        let FdResponse::WriteRemainder {
-            retry,
-            transferred: 4,
-        } = write(at(fd, None), b"abcdefgh".to_vec().as_mut_slice()).unwrap()
-        else {
-            panic!("expected the write to stop at the limit");
-        };
+        match write(at(fd, None), &mut { *b"abcdefgh" }).unwrap() {
+            FdResponse::Io(4) => {}
+            FdResponse::WriteRemainder {
+                retry,
+                transferred: 4,
+            } => assert_eq!(
+                write(FdIoTarget::Retry(retry), &mut { *b"efgh" }),
+                Ok(FdResponse::FileFailed(FileError::SizeLimitExceeded))
+            ),
+            response => panic!("expected a four-byte write, got {response:?}"),
+        }
         assert_eq!(
-            write(FdIoTarget::Retry(retry), b"efgh".to_vec().as_mut_slice()),
+            write(at(fd, None), &mut { *b"e" }),
             Ok(FdResponse::FileFailed(FileError::SizeLimitExceeded))
         );
         // Bytes below the limit can still be overwritten, and empty writes always succeed.

@@ -577,7 +577,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
             // Linux truncates whenever the open succeeds, regardless of the access mode (an
             // `O_RDONLY|O_TRUNC` open of a writable file does truncate it); `O_PATH` opens ignore
             // `O_TRUNC` entirely.
-            self.truncate(&handle, 0)?;
+            self.truncate(&handle, 0, None)?;
         }
         Ok(handle)
     }
@@ -639,12 +639,20 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         Ok(storage.write_at(offset, buf)?)
     }
 
-    fn truncate(&self, h: &super::backend::FileHandle, length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        h: &super::backend::FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
         let mut file = h.get_typed::<Self>().file.write();
         let FileContents::Regular(storage) = &mut file.contents else {
             // XXX(jayb): consider a `TruncateError::NotAFile` variant.
             unreachable!("symlinks are only opened path-only, which the resolver never truncates")
         };
+        if size_limit.is_some_and(|limit| length as u64 > limit) && length > storage.len()? {
+            return Err(TruncateError::SizeLimitExceeded);
+        }
         storage.set_len(length)?;
         Ok(())
     }

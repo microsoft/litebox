@@ -773,7 +773,13 @@ where
             .write(&h.get_typed::<Self>().fid.fid, offset, buf)?)
     }
 
-    fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        h: &FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
+        super::backend::check_truncate_limit(self, h, length, size_limit)?;
         let stat = fcall::SetAttr {
             size: u64::try_from(length).map_err(|_| TruncateError::Io)?,
             ..Default::default()

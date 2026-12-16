@@ -725,22 +725,18 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
     /// Handle syscall `ftruncate`
     pub(crate) fn sys_ftruncate(&self, fd: i32, length: usize) -> Result<(), Errno> {
-        let exceeded = core::cell::Cell::new(false);
-        let result =
-            self.fd_file_done(
-                fd,
-                FdFileOperation::Truncate(length as u64),
-                |error| match error {
-                    FileError::InvalidArgument => Errno::EINVAL,
-                    FileError::SizeLimitExceeded => {
-                        exceeded.set(true);
-                        Errno::EFBIG
-                    }
-                    error => TruncateError::from(error).into(),
-                },
-            );
-        self.send_sigxfsz_on_size_limit(&result, exceeded.get());
-        result
+        if length.cast_signed() < 0 {
+            return Err(Errno::EINVAL);
+        }
+        self.fd_file_done(
+            fd,
+            FdFileOperation::Truncate(length as u64),
+            |error| match error {
+                FileError::InvalidArgument => Errno::EINVAL,
+                FileError::SizeLimitExceeded => self.send_sigxfsz_and_return_efbig(),
+                error => TruncateError::from(error).into(),
+            },
+        )
     }
 
     /// Handle syscalls `fsync` and `fdatasync`.
@@ -961,15 +957,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
             event_words,
         );
         let sigpipe = matches!(result, Err(FdIoError::WriteClosed));
-        let size_exceeded = matches!(result, Err(FdIoError::File(FileError::SizeLimitExceeded)));
         let result = result.map_err(|error| match error {
             FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
-            FdIoError::File(FileError::SizeLimitExceeded) => Errno::EFBIG,
+            FdIoError::File(FileError::SizeLimitExceeded) => self.send_sigxfsz_and_return_efbig(),
             FdIoError::File(error) => WriteError::from(error).into(),
             error => fd_io_errno(error),
         });
         self.send_sigpipe_on_epipe(&result, !sigpipe, litebox_common_linux::SendFlags::empty());
-        self.send_sigxfsz_on_size_limit(&result, size_exceeded);
         result
     }
 

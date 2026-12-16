@@ -544,7 +544,7 @@ fn canonical_root_live_io_and_open_file_handles() {
         Err(WriteError::NotForWriting)
     ));
     assert!(matches!(
-        local.truncate(&read_only, 0),
+        local.truncate(&read_only, 0, None),
         Err(TruncateError::NotForWriting)
     ));
 
@@ -559,7 +559,11 @@ fn canonical_root_live_io_and_open_file_handles() {
     assert_eq!(fs::read(root.join("file")).unwrap(), b"decoy");
     local.unlink_at(dir, "file").unwrap();
     assert_eq!(local.read(&file, &mut buf, 0).unwrap(), 7);
-    local.truncate(&file, 3).unwrap();
+    local.truncate(&file, 3, Some(2)).unwrap();
+    assert!(matches!(
+        local.truncate(&file, 4, Some(2)),
+        Err(TruncateError::SizeLimitExceeded)
+    ));
     assert_eq!(
         local
             .status(Caller::default(), HandleRef::File(&file))
@@ -1073,7 +1077,7 @@ fn direct_backend_mutations_and_flags() {
             .size,
         4097
     );
-    local.truncate(&file, 8192).unwrap();
+    local.truncate(&file, 8192, None).unwrap();
     assert_eq!(
         local
             .status(Caller::default(), HandleRef::File(&file))
@@ -1081,7 +1085,7 @@ fn direct_backend_mutations_and_flags() {
             .size,
         8192
     );
-    local.truncate(&file, 4097).unwrap();
+    local.truncate(&file, 4097, None).unwrap();
     assert!(
         local
             .open_file(

@@ -358,7 +358,12 @@ impl super::backend::Backend for TarRo {
         Err(WriteError::NotForWriting)
     }
 
-    fn truncate(&self, _h: &FileHandle, _length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        _h: &FileHandle,
+        _length: usize,
+        _size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
         Err(TruncateError::NotForWriting)
     }
 

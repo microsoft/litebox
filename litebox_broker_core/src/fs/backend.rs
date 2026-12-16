@@ -97,6 +97,24 @@ impl<'a> Caller<'a> {
     }
 }
 
+pub fn check_truncate_limit(
+    backend: &dyn Backend,
+    h: &FileHandle,
+    length: usize,
+    size_limit: Option<u64>,
+) -> Result<(), TruncateError> {
+    // TODO: Use conditional resize for FUSE and 9P when the server can serialize external writers.
+    if size_limit.is_some_and(|limit| length as u64 > limit) {
+        let status = backend
+            .status(Caller::default(), HandleRef::File(h))
+            .map_err(|_| TruncateError::Io)?;
+        if status.file_type == FileType::RegularFile && length as u64 > status.size {
+            return Err(TruncateError::SizeLimitExceeded);
+        }
+    }
+    Ok(())
+}
+
 /// A backend that can be used to support a (full or subset of) a LiteBox filesystem.
 pub trait Backend: Send + Sync + Any {
     /// Resolve the root directory.
@@ -272,7 +290,12 @@ pub trait Backend: Send + Sync + Any {
     ///
     /// If shorter than existing size, extra data is lost. If longer than existing size, resize by
     /// adding `\0`s.
-    fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError>;
+    fn truncate(
+        &self,
+        h: &FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError>;
 
     /// Flush the open object's modified state to stable storage.
     ///

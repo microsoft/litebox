@@ -343,6 +343,7 @@ impl From<litebox::fs::errors::WriteError> for Errno {
             litebox::fs::errors::WriteError::Io => Errno::EIO,
             litebox::fs::errors::WriteError::Fault => Errno::EFAULT,
             litebox::fs::errors::WriteError::NoSpace => Errno::ENOSPC,
+            litebox::fs::errors::WriteError::SizeLimitExceeded => Errno::EFBIG,
             litebox::fs::errors::WriteError::InvalidOffset => Errno::EINVAL,
             _ => unimplemented!(),
         }

@@ -40,6 +40,13 @@ int main(void) {
     TEST_ASSERT(signal(SIGXFSZ, on_xfsz) != SIG_ERR, "catch SIGXFSZ");
     set_file_size_limit(4);
 
+    TEST_ASSERT(ftruncate(fd, -1) == -1 && errno == EINVAL, "negative length");
+    int null = open("/dev/null", O_WRONLY);
+    TEST_ASSERT(null >= 0, "open /dev/null");
+    TEST_ASSERT(ftruncate(null, 5) == -1 && errno == EINVAL, "truncate /dev/null");
+    TEST_ASSERT(close(null) == 0, "close /dev/null");
+    TEST_ASSERT(xfsz_count == 0, "invalid truncations raise no signal");
+
     // A write crossing the limit stops there, without a signal.
     TEST_ASSERT(write(fd, "abcdefgh", 8) == 4, "short write at the limit");
     TEST_ASSERT(xfsz_count == 0, "short write raises no signal");
@@ -62,6 +69,9 @@ int main(void) {
     char contents[3];
     TEST_ASSERT(pread(fd, contents, sizeof(contents), 0) == 3 &&
                 memcmp(contents, "aBc", 3) == 0, "contents kept");
+    TEST_ASSERT(ftruncate(append, 2) == 0, "shrink through another open");
+    expect_efbig(ftruncate(fd, 3), 5, "regrow past the limit after shrink");
+    expect_size(fd, 2);
 
     // Pipes are not regular files.
     int pipe_fds[2];
@@ -70,7 +80,7 @@ int main(void) {
 
     // An ignored signal still fails the write.
     TEST_ASSERT(signal(SIGXFSZ, SIG_IGN) != SIG_ERR, "ignore SIGXFSZ");
-    expect_efbig(write(append, "z", 1), 4, "write with SIGXFSZ ignored");
+    expect_efbig(write(append, "z", 1), 5, "write with SIGXFSZ ignored");
 
     // A child inherits the limit, and the default action ends it.
     TEST_ASSERT(signal(SIGXFSZ, SIG_DFL) != SIG_ERR, "restore SIGXFSZ");

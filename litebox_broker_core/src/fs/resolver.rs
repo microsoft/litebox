@@ -1284,8 +1284,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         Ok(read)
     }
 
-    /// Writes at the entry's position, or `offset`, without moving the position. A write to a
-    /// position-based file stops at `size_limit`, or fails if it would start there.
+    /// Writes without moving the position.
     pub(crate) fn write_without_position_update(
         &self,
         entry: &ResolverEntry<Backend>,
@@ -1371,12 +1370,12 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
     }
 
     /// As for [`Self::write`], but a write to a position-based file stops at `size_limit`, or
-    /// fails with [`WriteError::SizeLimitExceeded`] if it would start there.
+    /// fails with [`WriteError::SizeLimitExceeded`] if it would start at or beyond the limit.
     ///
     /// # Panics
     ///
     /// Panics if the updated file offset would overflow `usize`.
-    pub fn write_with_size_limit(
+    pub(super) fn write_with_size_limit(
         &self,
         entry: &mut ResolverEntry<Backend>,
         buf: &dyn WriteBuffer,
@@ -1506,19 +1505,7 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         if !entry.write_allowed {
             return Err(TruncateError::NotForWriting);
         }
-        if size_limit.is_some_and(|limit| length as u64 > limit) {
-            let size = self
-                .backend
-                .status(Caller::default(), HandleRef::File(file))
-                .map_err(|_| TruncateError::Io)?
-                .size;
-            if length as u64 > size {
-                return Err(TruncateError::SizeLimitExceeded);
-            }
-        }
-
-        self.backend.truncate(file, length)?;
-        Ok(())
+        self.backend.truncate(file, length, size_limit)
     }
 
     /// Flush the open object to stable storage.

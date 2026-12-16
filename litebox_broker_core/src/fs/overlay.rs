@@ -1585,13 +1585,18 @@ impl<Platform: RawSyncPrimitivesProvider> Backend for Overlay<Platform> {
         }
     }
 
-    fn truncate(&self, h: &FileHandle, length: usize) -> Result<(), TruncateError> {
+    fn truncate(
+        &self,
+        h: &FileHandle,
+        length: usize,
+        size_limit: Option<u64>,
+    ) -> Result<(), TruncateError> {
         let file = h.get_typed::<Self>();
         if let Some(upper) = self.migrated(file) {
-            return self.upper.truncate(&upper, length);
+            return self.upper.truncate(&upper, length, size_limit);
         }
         match &file.layer {
-            OverlayFileLayer::Upper(handle) => self.upper.truncate(handle, length),
+            OverlayFileLayer::Upper(handle) => self.upper.truncate(handle, length, size_limit),
             OverlayFileLayer::Lower { .. } => Err(TruncateError::NotForWriting),
         }
     }

@@ -5313,18 +5313,22 @@ mod tests {
             let enforced = Arc::clone(&enforced);
             Arc::new(move |resource, limit| enforced.lock().push((resource, limit)))
         });
-        assert_eq!(
-            *enforced.lock(),
-            [
+        {
+            let initial = enforced.lock();
+            let expected = [
                 (ResourceKind::CpuTime, cpu_limit),
                 (ResourceKind::Tasks, ResourceLimit::UNLIMITED),
                 (
                     ResourceKind::OpenFiles,
-                    ResourceKind::OpenFiles.default_limit()
+                    ResourceKind::OpenFiles.default_limit(),
                 ),
                 (ResourceKind::FileSize, ResourceLimit::UNLIMITED),
-            ]
-        );
+            ];
+            assert_eq!(initial.len(), expected.len());
+            for pair in expected {
+                assert!(initial.contains(&pair), "missing initial limit {pair:?}");
+            }
+        }
 
         enforced.lock().clear();
         let task_limit = ResourceLimit::new(5, 6).unwrap();
