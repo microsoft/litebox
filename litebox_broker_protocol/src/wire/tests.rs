@@ -8,8 +8,8 @@ use crate::error::ErrorCode;
 use crate::fd::{
     DupTarget, EpollControl, FdCreate, FdFileOperation, FdInfo, FdIoMode, FdIoTarget, FdKind,
     FdOperation, FdRequest, FdResponse, FdSocketAddress, FdSocketOperation, FdSocketQuery,
-    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget, SocketBuffer,
-    SocketDestination, SocketReceive, SocketSend, SocketTarget,
+    FdSocketSetting, FileAttributeOperation, FileTarget, GuestFd, PidfdWaitTarget,
+    SignalMaskOperation, SocketBuffer, SocketDestination, SocketReceive, SocketSend, SocketTarget,
 };
 use crate::fs::{
     ChmodFileRequest, ChownFileRequest, DirectoryRecordBudget, FileAccessMode, FileError,
@@ -232,10 +232,13 @@ fn request_codec_round_trips_all_variants() {
         fd(FdOperation::SignalMask {
             file: FdIoTarget::Number {
                 fd: GuestFd(3),
-                offset: Some(u64::MAX)
+                offset: None
             },
-            mask: Some(u64::MAX),
-            retain: true,
+            operation: SignalMaskOperation::Set(u64::MAX),
+        }),
+        fd(FdOperation::SignalMask {
+            file: FdIoTarget::Retry(u64::MAX),
+            operation: SignalMaskOperation::Query { retain: true },
         }),
         BrokerOperation::ReadClocks,
         fd(FdOperation::Create {

@@ -1,15 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Signal files (`signalfd(2)`).
-//!
-//! The broker owns the descriptor and its signal mask, which duplicates, `fork` children, and
-//! `exec`'d programs share, while reads and readiness use the signals pending for the thread
-//! that reads or polls, as on Linux.
+//! Signal files.
 
 use litebox::event::Events;
 use litebox::event::wait::WaitError;
-use litebox_broker_protocol::fd::{FdCreate, FdInfo, FdIoTarget, FdKind, FdOperation, FdResponse};
+use litebox_broker_protocol::fd::{
+    FdCreate, FdInfo, FdIoTarget, FdKind, FdOperation, FdResponse, GuestFd, SignalMaskOperation,
+};
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_common_linux::SfdFlags;
 use litebox_common_linux::errno::Errno;
@@ -33,12 +31,14 @@ struct SignalfdState {
 /// Releases a signal file the broker retains for a read, once the read ends.
 struct RetainedSignalfd<'a, Platform: ShimPlatform> {
     task: &'a Task<Platform>,
-    retry: Option<u64>,
+    state: Result<SignalfdState, Errno>,
 }
 
 impl<Platform: ShimPlatform> Drop for RetainedSignalfd<'_, Platform> {
     fn drop(&mut self) {
-        if let Some(retry) = self.retry {
+        if let Ok(state) = &self.state
+            && let Some(retry) = state.retry
+        {
             let _ = self.task.fd_request(FdOperation::CancelIo(retry));
         }
     }
@@ -102,15 +102,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    /// Returns the mask and status of the signal file `file` refers to, asking the broker to
-    /// retain its open file if `retain`.
-    fn signalfd_state(&self, file: FdIoTarget, retain: bool) -> Result<SignalfdState, Errno> {
+    fn signalfd_state(
+        &self,
+        file: FdIoTarget,
+        operation: SignalMaskOperation,
+    ) -> Result<SignalfdState, Errno> {
         let FdResponse::SignalMask { mask, flags, retry } =
-            self.fd_request(FdOperation::SignalMask {
-                file,
-                mask: None,
-                retain,
-            })?
+            self.fd_request(FdOperation::SignalMask { file, operation })?
         else {
             return Err(Errno::EIO);
         };
@@ -124,11 +122,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// Replaces the mask of the signal file `info`, waking this process's readers and pollers to
     /// check it, like Linux.
     fn set_signalfd_mask(&self, info: FdInfo, mask: SigSet) -> Result<(), Errno> {
-        self.fd_request(FdOperation::SignalMask {
-            file: info.into(),
-            mask: Some(mask.as_u64()),
-            retain: false,
-        })?;
+        self.signalfd_state(info.into(), SignalMaskOperation::Set(mask.as_u64()))?;
         self.interrupt_siblings();
         Ok(())
     }
@@ -147,20 +141,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
         if capacity == 0 {
             return Err(Errno::EINVAL);
         }
-        let mut file = info.into();
         let mut retained = RetainedSignalfd {
             task: self,
-            retry: None,
+            state: self.signalfd_state(info.into(), SignalMaskOperation::Query { retain: true }),
         };
         let mut count = 0;
         loop {
-            // Like Linux, use the mask current at each attempt, which another thread may replace.
-            // The first attempt retains a blocking file's open file for the later ones.
-            let state = self.signalfd_state(file, retained.retry.is_none())?;
-            if let Some(retry) = state.retry {
-                retained.retry = Some(retry);
-                file = FdIoTarget::Retry(retry);
-            }
+            let state = retained.state.as_ref().map_err(|error| *error)?;
             // Like `rt_sigtimedwait`, the first take also sees the signals other processes sent
             // before this process was notified of them.
             while count < capacity
@@ -186,15 +173,21 @@ impl<Platform: ShimPlatform> Task<Platform> {
             if state.nonblocking {
                 return Err(Errno::EAGAIN);
             }
-            if retained.retry.is_none() {
-                // The broker retains every blocking file it is asked to.
-                return Err(Errno::EIO);
-            }
+            let mut retry = state.retry.ok_or(Errno::EIO)?;
             self.wait_cx()
                 .wait_until(|| {
-                    // A failure ends the wait, so the next attempt reports it.
-                    self.signalfd_state(file, false)
-                        .map_or(true, |state| self.signals_pending_in(state.mask))
+                    retained.state = self.signalfd_state(
+                        FdIoTarget::Retry(retry),
+                        SignalMaskOperation::Query { retain: true },
+                    );
+                    let Ok(state) = &retained.state else {
+                        return true;
+                    };
+                    let Some(next) = state.retry else {
+                        return true;
+                    };
+                    retry = next;
+                    self.signals_pending_in(state.mask)
                 })
                 .map_err(|error| match error {
                     WaitError::Interrupted => Errno::ERESTARTSYS,
@@ -203,11 +196,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    /// Returns the poll events of the signal file `info` for this thread: readable while a
+    /// Returns the poll events of the signal file `fd` for this thread: readable while a
     /// signal it selects is pending for this thread or its process.
-    pub(crate) fn signalfd_poll(&self, info: FdInfo) -> Events {
-        let file = info.into();
-        let mask = match self.signalfd_state(file, false) {
+    pub(crate) fn signalfd_poll(&self, fd: GuestFd) -> Events {
+        let file = FdIoTarget::Number { fd, offset: None };
+        let mask = match self.signalfd_state(file, SignalMaskOperation::Query { retain: false }) {
             Ok(state) => state.mask,
             Err(Errno::EBADF) => return Events::NVAL,
             Err(_) => return Events::ERR,

@@ -899,12 +899,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mapping_key: Option<ObjectHandle>,
     ) -> Result<usize, Errno> {
         if mode == FdIoMode::Read
+            && offset.is_none()
             && let Ok(info) = self.files.borrow().fd(fd)
             && info.kind == FdKind::SignalMask
         {
-            if offset.is_some() {
-                return Err(Errno::ESPIPE);
-            }
             return self.read_signalfd(info, buf);
         }
         self.global
@@ -1107,18 +1105,12 @@ pub(crate) fn try_into_whence(value: i16) -> Result<SeekWhence, i16> {
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `lseek`
     pub fn sys_lseek(&self, fd: i32, offset: isize, whence: SeekWhence) -> Result<usize, Errno> {
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
         // Like Linux, seeking a signal file does nothing.
-        if self
-            .fd(fd)
-            .is_ok_and(|info| info.kind == FdKind::SignalMask)
-        {
+        if self.is_signalfd(fd) {
             return Ok(0);
         }
-        self.seek_broker_fd(
-            GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?,
-            offset,
-            whence,
-        )
+        self.seek_broker_fd(fd, offset, whence)
     }
 
     fn seek_broker_fd(
@@ -1418,8 +1410,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        self.espipe_for_positioned_signalfd(fd, offset)?;
-        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let fd = self.checked_io_fd(fd, offset)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoReadVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
@@ -1441,20 +1432,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         iovcnt: usize,
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
-        self.espipe_for_positioned_signalfd(fd, offset)?;
-        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+        let fd = self.checked_io_fd(fd, offset)?;
         check_iovcnt(iovcnt)?;
         let iovs: &[IoWriteVec] = &iovec
             .to_owned_slice::<Platform>(iovcnt)
             .ok_or(Errno::EFAULT)?;
         let buf = GuestWriteBuffer::<Platform>::new(iovs)?;
         if buf.is_empty() {
-            if self
-                .files
-                .borrow()
-                .fd(fd)
-                .is_ok_and(|info| info.kind == FdKind::SignalMask)
-            {
+            if offset.is_none() && self.is_signalfd(fd) {
                 return Err(Errno::EINVAL);
             }
             return self.read_broker_fd(fd, &mut [][..], offset, FdIoMode::EmptyVector, None);
@@ -1500,15 +1485,19 @@ const IOV_MAX: usize = 1024;
 
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Positioned I/O on a signal file fails before checking the iovecs.
-    fn espipe_for_positioned_signalfd(&self, fd: i32, offset: Option<usize>) -> Result<(), Errno> {
-        if offset.is_some()
-            && self
-                .fd(fd)
-                .is_ok_and(|info| info.kind == FdKind::SignalMask)
-        {
+    fn checked_io_fd(&self, fd: i32, offset: Option<usize>) -> Result<GuestFd, Errno> {
+        let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+        if offset.is_some() && self.is_signalfd(fd) {
             return Err(Errno::ESPIPE);
         }
-        Ok(())
+        Ok(fd)
+    }
+
+    fn is_signalfd(&self, fd: GuestFd) -> bool {
+        self.files
+            .borrow()
+            .fd(fd)
+            .is_ok_and(|info| info.kind == FdKind::SignalMask)
     }
 }
 

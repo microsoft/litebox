@@ -192,8 +192,8 @@ pub(super) fn handle<Memory: SharedMemory>(
                     count: u32::try_from(events.len()).expect("bounded epoll events"),
                 }
             }
-            FdOperation::SignalMask { file, mask, retain } => {
-                target.fd_signal_mask(file, mask, retain)?
+            FdOperation::SignalMask { file, operation } => {
+                target.fd_signal_mask(file, operation)?
             }
             FdOperation::File {
                 fd,

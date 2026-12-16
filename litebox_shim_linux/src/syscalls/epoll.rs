@@ -13,7 +13,7 @@ use litebox::{
 };
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FD_POLL_BITMAP_SIZE, FdInfo, FdKind, GuestFd},
+    fd::{FD_POLL_BITMAP_SIZE, FdKind, GuestFd},
     readiness::ReadinessFlags,
     readiness_queue::{ReadinessQueueEntryFlags, ReadinessQueueInterest},
 };
@@ -87,8 +87,8 @@ struct PollEntry {
     mask: Events,
     revents: Events,
     object: Option<ObjectHandle>,
-    /// The signal file `fd` referred to at the last scan.
-    signalfd: Option<FdInfo>,
+    /// Whether `fd` referred to a signal file at the last scan.
+    is_signalfd: bool,
 }
 
 impl PollSet {
@@ -126,7 +126,7 @@ impl PollSet {
             mask: mask | Events::ALWAYS_POLLED,
             revents: Events::empty(),
             object: None,
-            signalfd: None,
+            is_signalfd: false,
         });
         Ok(())
     }
@@ -156,7 +156,7 @@ impl PollSet {
             let mut signalfds = false;
             for entry in &mut self.entries {
                 entry.object = None;
-                entry.signalfd = None;
+                entry.is_signalfd = false;
                 entry.revents = match entry.fd {
                     None => Events::empty(),
                     Some(fd) => match samples.binary_search_by_key(&fd, |sample| sample.fd) {
@@ -170,9 +170,9 @@ impl PollSet {
                                     if info.kind == FdKind::SignalMask
                                         && info.handle == sample.object =>
                                 {
-                                    entry.signalfd = Some(info);
+                                    entry.is_signalfd = true;
                                     signalfds = true;
-                                    task.signalfd_poll(info) & entry.mask
+                                    task.signalfd_poll(fd) & entry.mask
                                 }
                                 _ => readiness_events(sample.readiness) & entry.mask,
                             }
@@ -188,7 +188,7 @@ impl PollSet {
             let interests = self
                 .entries
                 .iter()
-                .filter(|entry| entry.signalfd.is_none())
+                .filter(|entry| !entry.is_signalfd)
                 .filter_map(|entry| Some((entry.object?, entry.mask)));
             // A signal, even a blocked one, or a replaced mask wakes this thread without ending
             // the wait, so check the signal files again on each wakeup.
@@ -196,9 +196,10 @@ impl PollSet {
             let retry = || {
                 signalfds
                     && entries.iter().any(|entry| {
-                        entry
-                            .signalfd
-                            .is_some_and(|info| !(task.signalfd_poll(info) & entry.mask).is_empty())
+                        entry.is_signalfd
+                            && entry
+                                .fd
+                                .is_some_and(|fd| !(task.signalfd_poll(fd) & entry.mask).is_empty())
                     })
             };
             match wait.wait_or(cx, sequence, interests, retry) {

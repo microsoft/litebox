@@ -7,6 +7,7 @@ use litebox_broker_protocol::RequestId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
     FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
+    SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerRequest, BrokerResult};
@@ -207,6 +208,53 @@ fn descriptor_tables_copy_and_commit_exec() {
             .unwrap()
             .contains(ReadinessFlags::CLOSED)
     );
+}
+
+#[test]
+fn signal_mask_retries_keep_the_open_file_and_consume_each_id() {
+    let (broker, _) = test_broker();
+    let process = broker
+        .create_process(CallerCredential::Unauthenticated)
+        .unwrap();
+    let buffers = test_shared_buffers();
+    let readiness = test_readiness_sink();
+    let create = BrokerOperation::Fd(FdRequest {
+        pending_child: None,
+        operation: FdOperation::Create {
+            object: FdCreate::SignalMask {
+                mask: 7,
+                flags: FileOpenFlags::NONE,
+            },
+            cloexec: false,
+        },
+    });
+    let BrokerResult::Fd(FdResponse::Installed { first, .. }) =
+        handle_request(&process, create, &buffers, &readiness).unwrap()
+    else {
+        panic!("signal mask creation failed");
+    };
+    let read = |target| {
+        let FdResponse::SignalMask {
+            mask,
+            retry: Some(id),
+            ..
+        } = process
+            .fd_signal_mask(target, SignalMaskOperation::Query { retain: true })
+            .unwrap()
+        else {
+            panic!("expected a retained signal mask");
+        };
+        assert_eq!(mask, 7);
+        id
+    };
+    let first_id = read(io_target(first));
+    process.close_fd(first.number).unwrap();
+    let next_id = read(FdIoTarget::Retry(first_id));
+    assert_eq!(
+        process.cancel_fd_io(first_id),
+        Err(BrokerError::UnknownObject)
+    );
+    process.cancel_fd_io(next_id).unwrap();
 }
 
 #[test]

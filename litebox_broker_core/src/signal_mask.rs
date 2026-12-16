@@ -2,11 +2,6 @@
 // Licensed under the MIT license.
 
 //! Broker-owned signal masks.
-//!
-//! A signal mask holds bits the guest assigns, such as the signals a descriptor reports. The
-//! broker shares the bits and the status flags among every reference to the object, through
-//! duplication, `fork`, and `exec`, but neither interprets the bits nor reports readiness for
-//! them: which signals are pending is the guest's state.
 
 use crate::object::{ObjectEntry, StatusFlags};
 use crate::{BrokerProcess, Result};

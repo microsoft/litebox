@@ -194,6 +194,18 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Operations on a shared signal mask.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SignalMaskOperation {
+        /// If `retain` is true and the file is blocking, the broker keeps the open file
+        /// alive even if the fd is closed or reused.
+        Query { retain: bool },
+        /// Replace the mask for all references to this open file.
+        Set(u64),
+    }
+}
+
+wire_enum! {
     /// Looks up a descriptor number or resumes I/O on the previously resolved open file.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FdIoTarget {
@@ -570,10 +582,8 @@ wire_enum! {
         SetStatus { fd: GuestFd, mask: FileOpenFlags, flags: FileOpenFlags },
         TimerGet(GuestFd),
         TimerSet { fd: GuestFd, setting: TimerSetting },
-        /// Returns a signal mask's bits and status flags after replacing the bits with `mask`, if
-        /// given. With `retain`, keeps the open file, unless nonblocking, for later `Retry`
-        /// requests, which do not release it, until `CancelIo`.
-        SignalMask { file: FdIoTarget, mask: Option<u64>, retain: bool },
+        /// Returns the resulting mask and status flags.
+        SignalMask { file: FdIoTarget, operation: SignalMaskOperation },
         /// The buffer starts with `bitmap_len` bytes (bit `fd % 8` of byte `fd / 8`).
         /// The reply overwrites it with one record per requested installed descriptor.
         /// `nfds` is the syscall's count; it must be at least the number of bits set.

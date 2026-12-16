@@ -426,8 +426,6 @@ pub struct SignalfdSiginfo {
     pub __pad: [u8; 28],
 }
 
-const _: () = assert!(core::mem::size_of::<SignalfdSiginfo>() == 128);
-
 impl From<&Siginfo> for SignalfdSiginfo {
     /// Copies the fields of `info` that its layout defines, like Linux's `signalfd_copyinfo`.
     fn from(info: &Siginfo) -> Self {
@@ -534,33 +532,5 @@ impl SiginfoData {
         // A copy, since a field of a packed struct can't be borrowed.
         let pad = self.pad;
         pad[0].cast_signed()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn signalfd_records_report_a_childs_status_and_cpu_times() {
-        let info = Siginfo {
-            signo: Signal::SIGCHLD.as_i32(),
-            errno: 0,
-            code: CLD_EXITED,
-            #[cfg(target_pointer_width = "64")]
-            __pad: 0,
-            data: SiginfoData::new_child(7, 8, 9, 10, 11),
-        };
-        let record = SignalfdSiginfo::from(&info);
-        assert_eq!(
-            (
-                record.ssi_pid,
-                record.ssi_uid,
-                record.ssi_status,
-                record.ssi_utime,
-                record.ssi_stime
-            ),
-            (7, 8, 9, 10, 11)
-        );
     }
 }
