@@ -43,7 +43,7 @@ cargo build --release --target riscv64im-magnetar.json
 cd ..
 mkdir -p ROOT/bin
 cargo run --release -p litebox_syscall_rewriter -- PROGRAM -o ROOT/bin/program
-tar --format=ustar --owner=0 --group=0 --numeric-owner -C ROOT -cf rootfs.tar .
+tar --format=ustar --owner=1000 --group=1000 --numeric-owner -C ROOT -cf rootfs.tar .
 cargo run --release -p magnetar_pack -- \
     --runner target/riscv64im-magnetar/release/liblitebox_runner_magnetar.a \
     --rootfs rootfs.tar --program /bin/program -o image
@@ -52,13 +52,67 @@ cargo run --release -p magnetar_pack -- \
 `magnetar_pack` checks that the broker can mount the archive (`TarRo`) and
 that the program's code fits the image's layout for executing in place, but
 not that Magnetar accepts its instructions, which `magnetar_run` checks. It
-links with the host Rust toolchain's `rust-lld` unless given `--lld`. The
+links with the host Rust toolchain's `rust-lld` unless given `--lld`. With
+`--program`, the program runs with its path and any arguments after `--` as
+its arguments, `PATH=/bin` as its environment, and `/` as its working
+directory. `magnetar_pack` finds the program's file as the image will at
+run time: with the broker's resolver, as the program's user (see Running),
+and with the image's devices mounted at `/dev` over the archive's files. The
 program's path must:
 
-- be absolute UTF-8, at most 4096 bytes long, without `..` components, and
-  not end in `/` or `/.`;
-- name a regular file, or a hard link to one, reached without symbolic links;
-- lie outside `/dev`, where the image's devices hide the archive's files.
+- be absolute UTF-8 and at most 4096 bytes long;
+- name a regular file, or a hard link to one, that the program's user can
+  read, following at most 40 symbolic links, through directories that it can
+  search, and not in `/dev`.
+
+### From an OCI image
+
+`litebox_packager` makes such an archive from an OCI image for
+`linux/riscv64`, from a registry (`--oci-image`) or an OCI image layout
+archive (`--oci-archive`), such as `docker buildx build --platform
+linux/riscv64 --output type=oci,dest=image.oci.tar .` writes with a builder
+that exports OCI images, or `buildah push IMAGE oci-archive:image.oci.tar`.
+It merges the image's layers, rewrites its executable ELF files for the
+target architecture (warning about, and keeping as they are, any that it
+cannot rewrite; other files, such as scripts or ELF files for other
+architectures, are kept as they are without a warning), and stores the
+image's configuration as `litebox/config.json`:
+
+```sh
+cargo run --release -p litebox_packager -- \
+    --oci-archive image.oci.tar --target-arch riscv64 -o rootfs.tar
+cargo run --release -p magnetar_pack -- \
+    --runner target/riscv64im-magnetar/release/liblitebox_runner_magnetar.a \
+    --rootfs rootfs.tar -o image
+```
+
+Without `--program`, `magnetar_pack` runs the image as Docker does by that
+configuration, which must not name a user other than root, for whom the
+program's user, the owner of every file, stands (see Running):
+
+- the arguments are the entrypoint, unless it is one empty string, which
+  Docker reads as none, then the command, or instead of the command any
+  arguments after `--`;
+- the environment is the image's as Docker gives it: the last variable of
+  each name, then Docker's
+  `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` if the
+  image sets no `PATH`, and no entry without `=` (one that names `PATH` or
+  `HOSTNAME` unsets it). Docker's `HOSTNAME` and runc's `HOME` are not
+  added, but the image's own `HOSTNAME` or `HOME` is kept;
+- the working directory is the image's, or `/`, and must be a directory;
+- the program is the first argument, found as `execvp` finds it: the path
+  relative to the working directory if it holds a `/`, and otherwise the first
+  regular file of that name in the directories of `PATH` that the program's
+  user may execute, by the execute permission of the file's owner, group or
+  others, whichever the user is. As for `execvp`, but unlike runc, an empty
+  directory in `PATH`, or an empty `PATH`, means the working directory; as
+  for runc, but unlike `execvp`, with `PATH` unset only a name holding a `/`
+  is found. Its path must then be as above.
+
+The image runs that program only: a shell, for example, can run only the
+commands that it runs within its own process, such as its builtins and, in
+BusyBox's ash built with `FEATURE_SH_STANDALONE`, some applets; any other
+command needs `fork` or `execve` (see Limitations).
 
 The crate is a member of the workspace but not a default member, as it only
 builds for Magnetar; elsewhere it is empty.
@@ -117,13 +171,14 @@ which it shares with LiteBox's own code, so the segment is best placed at
 
 ## Running
 
-The program runs as the only process, with one thread, as user and group 0,
-which have no override of the archive's permissions: the program must be
-readable, and each directory on its path searchable, with the permissions that
-apply to them, which archiving as above makes the owner's. Its only argument
-is its path, its environment is `PATH=/bin`, its standard input is empty, and
-its clock is virtual: it starts at the Unix epoch, each reading advances it by
-1 µs, and blocking advances it to when the program wakes.
+The program runs as the only process, with one thread, as user and group
+1000, which own every file of an archive that `litebox_packager` makes or
+that is archived as above, so the owner's permissions apply: the program must
+be readable, and each directory on its path searchable, by its owner. Its
+arguments, environment and working directory are those that `magnetar_pack`
+packed (see Building), its standard input is empty, and its clock is virtual:
+it starts at the Unix epoch, each reading advances it by 1 µs, and blocking
+advances it to when the program wakes.
 
 Standard output and standard error go to an in-image console, which the host
 can read from the run's final memory: `LITEBOX_CONSOLE_LEN` is a
