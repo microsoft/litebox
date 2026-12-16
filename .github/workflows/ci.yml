@@ -19,7 +19,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  NEXTEST_VERSION: 0.9.114
+  NEXTEST_VERSION: 0.9.152
 
 jobs:
   build_and_test:
