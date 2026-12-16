@@ -13,6 +13,7 @@ use litebox_broker_core::{
 use litebox_broker_host::in_process::InProcessBrokerSetup;
 use litebox_broker_local::BrokerLocal;
 use litebox_broker_transport::shared_memory::OnDemandSharedMemory;
+use litebox_common_linux::launch::{self, GuestFlavor};
 use litebox_platform_vm_kernel::VmKernel;
 use litebox_platform_vm_kernel::providers::PlatformRootKeys;
 
@@ -35,6 +36,7 @@ pub fn litebox(platform: &'static VmKernel) -> LiteBox<VmKernel> {
         ObjectRights::empty(),
     ))
     .with_random_provider(Arc::new(HardwareRandom(litebox_hal::rng::hardware())))
+    .with_launch(launch::default_posix_launch(GuestFlavor::Linux))
     .build()
     .unwrap_or_else(|error| panic!("in-kernel broker: {error:?}"));
     // No attestation key: there is no per-boot root key.

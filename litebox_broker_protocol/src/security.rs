@@ -9,21 +9,27 @@
 //! evaluator over descriptors lives in broker core.
 //!
 //! Variable-size values ([`PrincipalSet`], [`Pattern`], [`Subject`] and [`Term`]) can hold tens
-//! of thousands of principals, so they do not cross the control ring; they have byte codecs
-//! (`to_bytes` and `from_bytes`) for shared-buffer payloads instead.
+//! of thousands of principals, so they do not cross the control ring. A [`Credential`] holding
+//! them crosses in a shared-buffer payload instead, through a byte codec (`to_bytes` and
+//! `from_bytes`) that encodes each distinct id list once.
 
+pub(crate) mod credential;
 mod ids;
 mod pattern;
 mod term;
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use bitflags::bitflags;
 use thiserror::Error;
 
 use crate::fs::FileMode;
+use crate::shared_buffer::{
+    MAX_SHARED_BUFFER_SEQUENCE_SLOTS, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
+};
 use crate::{ProcessId, ThreadId};
 
 /// Most principals a term's `binding` may hold (Linux `NGROUPS_MAX`).
@@ -33,6 +39,34 @@ pub const MAX_BINDING: usize = 65_536;
 
 /// Most slots a credential holds, and so the most an [`ActAs`] can name.
 pub const MAX_SLOTS: usize = 8;
+
+/// Most bytes of a credential's [`Credential::native`] data.
+///
+/// The data is a guest's own record of state the model doesn't hold, such as an NT token's
+/// small fields, so a page bounds it while keeping every credential copy cheap.
+pub const MAX_NATIVE_SIZE: usize = 4096;
+
+/// Most bytes of a launch's [`Launch::presentation`] map.
+///
+/// The map tells a guest how to present its principals, such as which domains hold its user
+/// and group ids; a page leaves ample room while bounding what every process keeps a copy of.
+pub const MAX_PRESENTATION_SIZE: usize = 4096;
+
+/// Most bytes of a credential's encoding: one operation-scoped shared-buffer sequence, in which
+/// credentials cross between a guest and the broker.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a sequence has 16 slots, which fits u32"
+)]
+pub const MAX_CREDENTIAL_SIZE: u32 =
+    MAX_SHARED_BUFFER_SEQUENCE_SLOTS as u32 * SHARED_BUFFER_SLOT_SIZE;
+
+/// Most ids a credential holds, counting each pattern, set and slot that holds an id
+/// separately: [`MAX_BINDING`] for each of a term's four parts and each slot's two sets.
+///
+/// The encoding stores a shared id list once, so its size does not bound the decoded value;
+/// this does, so that decoding a payload never expands it by more than a few megabytes.
+pub const MAX_CREDENTIAL_IDS: usize = (4 + 2 * MAX_SLOTS) * MAX_BINDING;
 
 /// An opaque principal domain, registered by the deployment.
 ///
@@ -223,24 +257,57 @@ pub struct Term {
     pub no_elevation: bool,
 }
 
-/// A refused security-model value.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SecurityError {
-    /// A term's `binding` would hold more than [`MAX_BINDING`] principals.
-    #[error("term binding holds more than MAX_BINDING principals")]
-    BindingTooLarge,
-    /// A term or subject names the reserved `UNMAPPED` domain.
-    #[error("term or subject names the UNMAPPED domain")]
-    NamesUnmapped,
+wire_enum! {
+    /// A refused security-model value.
+    ///
+    /// The broker refuses a launch or a credential commit with one of these; a refusal names
+    /// what the guest asked for, not a transport or broker failure.
+    #[derive(Clone, Copy, Debug, Error, PartialEq, Eq, Hash)]
+    #[non_exhaustive]
+    pub enum SecurityError {
+        /// A term's `binding` would hold more than [`MAX_BINDING`] principals.
+        #[error("term binding holds more than MAX_BINDING principals")]
+        BindingTooLarge,
+        /// A term, subject or user names the reserved `UNMAPPED` domain.
+        #[error("term or subject names the UNMAPPED domain")]
+        NamesUnmapped,
+        /// A credential holds no slot, or more than [`MAX_SLOTS`].
+        #[error("credential holds no slot or more than MAX_SLOTS")]
+        SlotCount,
+        /// A credential's term does not admit one of its slots.
+        #[error("credential term does not admit a slot")]
+        NotAdmitted,
+        /// A slot of a credential with a user does not hold the user.
+        #[error("credential slot does not hold the user")]
+        UserNotHeld,
+        /// A credential's term does not offer its user as an owner choice, or cannot grant it.
+        #[error("credential term does not offer the user")]
+        UserNotOffered,
+        /// A commit changes the credential's user, which is fixed for the credential's life.
+        #[error("credential user cannot change")]
+        UserChanged,
+        /// A commit's term is not a restriction of the term it replaces.
+        #[error("new term is not a restriction of the old term")]
+        NotRestriction,
+        /// A credential's native data exceeds [`MAX_NATIVE_SIZE`].
+        #[error("credential native data exceeds MAX_NATIVE_SIZE")]
+        NativeTooLarge,
+        /// A launch's presentation map exceeds [`MAX_PRESENTATION_SIZE`].
+        #[error("launch presentation exceeds MAX_PRESENTATION_SIZE")]
+        PresentationTooLarge,
+        /// A credential's encoding exceeds [`MAX_CREDENTIAL_SIZE`], or it holds more than
+        /// [`MAX_CREDENTIAL_IDS`] ids.
+        #[error("credential is too large to encode")]
+        CredentialTooLarge,
+    }
 }
 
-/// Error decoding or encoding a variable-size security payload.
+/// Error decoding or encoding a credential payload.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecurityCodecError {
-    /// The payload is longer than the caller's limit.
-    #[error("security payload exceeds its length limit")]
+    /// The payload, or the value's encoding, is longer than [`MAX_CREDENTIAL_SIZE`].
+    #[error("security payload exceeds MAX_CREDENTIAL_SIZE")]
     TooLarge,
     /// The payload ends before the value does, or a count exceeds the bytes that remain.
     #[error("truncated security payload")]
@@ -248,10 +315,11 @@ pub enum SecurityCodecError {
     /// Bytes remain after the value.
     #[error("trailing security payload bytes")]
     TrailingBytes,
-    /// Domains or ids are unsorted or repeated, or a domain has no ids where it needs some.
+    /// Domains, ids or id lists are unsorted or repeated, a domain has no ids where it needs
+    /// some, or an id list is unused.
     #[error("non-canonical security payload")]
     NonCanonical,
-    /// A tag, boolean or flag word holds an unknown value.
+    /// A tag, boolean, flag word or id-list index holds an unknown value.
     #[error("invalid security payload value")]
     InvalidValue,
     /// The decoded value is one the model refuses.
@@ -262,15 +330,137 @@ pub enum SecurityCodecError {
     OutOfMemory,
 }
 
+/// A broker-held credential: the slots a thread acts as and the term that bounds them.
+///
+/// A valid credential (see [`Credential::validate`]) holds between one and [`MAX_SLOTS`] slots,
+/// each of which its term admits.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Credential {
+    /// A principal every slot holds and the term offers as an owner, fixed for the credential's
+    /// life (an NT token's user), if any.
+    pub user: Option<Principal>,
+    /// The bound on what the credential may become.
+    pub term: Term,
+    /// The acting identities, by slot index.
+    pub slots: Vec<Subject>,
+    /// Opaque guest data, at most [`MAX_NATIVE_SIZE`] bytes, that the broker stores and copies
+    /// but never decides on.
+    pub native: Vec<u8>,
+}
+
+/// A root process's initial credential and presentation map, which its host's trusted launch
+/// channel supplies.
+///
+/// The root's initial thread holds a credential with this term, user and native data, and the
+/// subject as its only slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launch {
+    /// The initial credential's term.
+    pub term: Term,
+    /// The initial credential's slot 0.
+    pub subject: Subject,
+    /// The initial credential's user.
+    pub user: Option<Principal>,
+    /// The initial credential's native data.
+    pub native: Vec<u8>,
+    /// Opaque bytes, at most [`MAX_PRESENTATION_SIZE`], that tell the guest how to present its
+    /// principals. The broker never interprets them: every process of the launch receives them
+    /// unchanged when it connects.
+    pub presentation: Vec<u8>,
+}
+
+/// The version of one credential state.
+///
+/// The broker takes versions from one increasing counter, so a version never names two states:
+/// a commit names the version it read, and takes effect only if the holder still has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CredentialVersion(pub u64);
+
+wire_enum! {
+    /// Which holders a credential commit changes.
+    ///
+    /// A pending child's copy has no other holder, so both scopes change it alike.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CommitScope {
+        /// Only the named holder, which gets a new credential object; every other holder keeps
+        /// the old one (copy on write, as Linux credentials change).
+        Holder,
+        /// Every holder of the named holder's credential object, which changes in place (as an
+        /// NT token's adjustments or macOS set-id calls change every thread sharing it).
+        Shared,
+    }
+}
+
 wire_enum! {
     /// A credential holder of the requesting process.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     pub enum CredentialRef {
-        /// The thread's override if it has one, otherwise its own credential.
+        /// The thread's credential.
         Thread(ThreadId),
         /// The copy prepared for a pending child.
         PendingChild(ProcessId),
     }
+}
+
+wire_struct! {
+    /// Request to read a credential holder's credential.
+    ///
+    /// The broker writes the credential's encoding (see [`Credential::to_bytes`]) at the start of
+    /// the buffer; a buffer of [`MAX_CREDENTIAL_SIZE`] bytes holds every credential.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ReadCredentialRequest {
+        /// The holder to read.
+        pub holder: CredentialRef,
+        /// Where the broker writes the credential.
+        pub buffer: SharedBufferSequence,
+    }
+}
+
+wire_struct! {
+    /// Request to replace a credential holder's credential, if it still has the version read.
+    ///
+    /// If the holder has another version, the broker writes the current credential's encoding
+    /// at the start of the buffer instead, so a buffer of [`MAX_CREDENTIAL_SIZE`] bytes always
+    /// suffices.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CommitCredentialRequest {
+        /// The holder to change.
+        pub holder: CredentialRef,
+        /// The version the change is based on.
+        pub version: CredentialVersion,
+        /// Which holders the change applies to.
+        pub scope: CommitScope,
+        /// Byte length of the new credential's encoding at the start of the buffer.
+        pub length: u32,
+        /// Holds the new credential, and receives the current one on a conflict.
+        pub buffer: SharedBufferSequence,
+    }
+}
+
+wire_struct! {
+    /// A credential the broker wrote into a request's shared buffer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct CredentialSnapshot {
+        /// The credential's version.
+        pub version: CredentialVersion,
+        /// Byte length of its encoding at the start of the buffer.
+        pub length: u32,
+    }
+}
+
+/// Why the broker did not commit a credential change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitRejection {
+    /// The holder no longer has the version the commit named.
+    Conflict {
+        /// The holder's current version.
+        version: CredentialVersion,
+        /// The holder's current credential, for the caller to base a retry on. Boxed, so a
+        /// rejection, which callers pass up, stays small.
+        credential: Box<Credential>,
+    },
+    /// The model refuses the change.
+    Refused(SecurityError),
 }
 
 wire_struct! {

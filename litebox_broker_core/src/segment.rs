@@ -892,7 +892,7 @@ mod tests {
         parent
             .allocate_child_process(AllocateChildRequest {
                 inherit_segment_attachments: inherit,
-                ..AllocateChildRequest::default()
+                ..AllocateChildRequest::new(parent.initial_thread_id())
             })
             .unwrap()
             .process_id

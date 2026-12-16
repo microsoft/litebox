@@ -41,7 +41,7 @@ fn add(process: &BrokerProcess, name: &[u8], payload: &[u8]) -> super::KeyResult
 
 fn child(parent: &BrokerProcess) -> Arc<BrokerProcess> {
     let id = parent
-        .allocate_child_process(AllocateChildRequest::default())
+        .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
         .unwrap()
         .process_id;
     parent.take_child_process(id).unwrap()

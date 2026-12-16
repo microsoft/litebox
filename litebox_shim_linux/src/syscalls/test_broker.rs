@@ -72,8 +72,12 @@ pub(crate) fn stdio() -> &'static TestStdioProvider {
         .stdio
 }
 
+/// A LiteBox connected to a root process of the test broker, with the process's ID and its
+/// initial thread.
+pub(crate) type TestProcess = (litebox::LiteBox<TestPlatform>, i32, litebox::thread::Thread);
+
 /// Returns a LiteBox connected to the process-wide test broker.
-pub(crate) fn litebox(platform: &'static TestPlatform) -> (litebox::LiteBox<TestPlatform>, i32) {
+pub(crate) fn litebox(platform: &'static TestPlatform) -> TestProcess {
     litebox_with_limits(
         platform,
         BrokerCoreLimits::new(
@@ -87,7 +91,7 @@ pub(crate) fn litebox(platform: &'static TestPlatform) -> (litebox::LiteBox<Test
 pub(crate) fn litebox_with_limits(
     platform: &'static TestPlatform,
     limits: BrokerCoreLimits,
-) -> (litebox::LiteBox<TestPlatform>, i32) {
+) -> TestProcess {
     litebox_with_channel(platform, limits, |channel| channel)
 }
 
@@ -95,7 +99,7 @@ pub(crate) fn litebox_with_channel<Channel>(
     platform: &'static TestPlatform,
     limits: BrokerCoreLimits,
     wrap_channel: impl FnOnce(InProcessBrokerChannel<HeapSharedMemory>) -> Channel,
-) -> (litebox::LiteBox<TestPlatform>, i32)
+) -> TestProcess
 where
     Channel: LocalCallChannel<Error = BrokerHostError<Infallible>> + Send + Sync + 'static,
 {
@@ -113,11 +117,11 @@ where
         Ok((wrap_channel(setup.activate()?), memory, ()))
     })
     .expect("the test broker must negotiate");
-    let process_id =
-        i32::try_from(broker_local.process_id().0).expect("process ID must fit Linux pid_t");
-    let litebox = litebox::LiteBox::new_with_broker_local(platform, broker_local);
+    let (litebox, process_id, initial_thread) =
+        litebox::LiteBox::new_process_with_broker_local(platform, broker_local);
+    let process_id = i32::try_from(process_id.0).expect("process ID must fit Linux pid_t");
     readiness.attach(litebox.broker_notification_dispatcher());
-    (litebox, process_id)
+    (litebox, process_id, initial_thread)
 }
 
 fn test_broker(limits: BrokerCoreLimits) -> &'static TestBroker {

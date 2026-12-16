@@ -3273,7 +3273,9 @@ mod tests {
 
         // A child inherits the link until it loads its own, and the link survives the file's
         // removal.
-        let child = owner.create_child(owner.pid_namespace(), false).unwrap();
+        let child = owner
+            .create_test_child(owner.pid_namespace(), false)
+            .unwrap();
         child.complete_start().unwrap();
         assert_eq!(read_exe(&child, self_exe), Ok(Ok("/bin/program".into())));
         assert_eq!(
@@ -3366,8 +3368,8 @@ mod tests {
             ObjectRights::all(),
         );
         owner.complete_start().unwrap();
-        let first = owner.create_thread().unwrap();
-        let second = owner.create_thread().unwrap();
+        let first = owner.create_thread(owner.initial_thread_id()).unwrap();
+        let second = owner.create_thread(owner.initial_thread_id()).unwrap();
         let node = |path: &str| {
             path_status(&owner, None, path, FileUser::ROOT, true)
                 .unwrap()
@@ -3495,6 +3497,7 @@ mod tests {
                 &broker.job,
                 broker.host_names.clone(),
                 None,
+                broker.launch.clone(),
             )
             .unwrap();
         let user = FileUser::ROOT;
@@ -3661,6 +3664,7 @@ mod tests {
                     &broker.job,
                     broker.host_names.clone(),
                     None,
+                    broker.launch.clone(),
                 )
                 .unwrap();
             let transferred = owner
@@ -3723,6 +3727,7 @@ mod tests {
                     &broker.job,
                     broker.host_names.clone(),
                     None,
+                    broker.launch.clone(),
                 )
                 .unwrap()
         };
@@ -3814,6 +3819,7 @@ mod tests {
                     &broker.job,
                     broker.host_names.clone(),
                     None,
+                    broker.launch.clone(),
                 )
                 .unwrap();
             process.complete_start().unwrap();
@@ -3952,6 +3958,7 @@ mod tests {
                 &broker.job,
                 broker.host_names.clone(),
                 None,
+                broker.launch.clone(),
             )
             .unwrap();
         let [

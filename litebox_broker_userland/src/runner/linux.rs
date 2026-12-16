@@ -1028,7 +1028,7 @@ mod tests {
                 .unwrap();
             parent.complete_start().unwrap();
             let child = parent
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(parent.initial_thread_id()))
                 .unwrap();
             let child = parent.take_child_process(child.process_id).unwrap();
             // Held open without sending, as by a stuck clone.

@@ -10,17 +10,20 @@ use litebox_broker_transport::channel::LocalCallChannel;
 use crate::{BrokerLocal, BrokerLocalError, Result};
 
 impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
-    /// Creates a broker thread belonging to this process.
+    /// Creates a broker thread belonging to this process, holding the
+    /// credential of `creator`, the thread of this process that creates it.
     ///
     /// # Panics
     ///
     /// Panics if the broker returns a response for a different operation.
-    pub fn create_thread(&self, io: CloneIo) -> Result<ThreadId, Channel::Error> {
-        match self.request_thread(ThreadRequest::Create(io))? {
+    pub fn create_thread(
+        &self,
+        creator: ThreadId,
+        io: CloneIo,
+    ) -> Result<ThreadId, Channel::Error> {
+        match self.request_thread(ThreadRequest::Create { creator, io })? {
             ThreadResponse::Create(thread_id) => Ok(thread_id),
-            response @ ThreadResponse::Exit => {
-                panic!("broker returned unexpected thread response: {response:?}")
-            }
+            response => panic!("broker returned unexpected thread response: {response:?}"),
         }
     }
 
@@ -32,9 +35,23 @@ impl<Channel: LocalCallChannel> BrokerLocal<Channel> {
     pub fn exit_thread(&self, thread_id: ThreadId) -> Result<(), Channel::Error> {
         match self.request_thread(ThreadRequest::Exit(thread_id))? {
             ThreadResponse::Exit => Ok(()),
-            response @ ThreadResponse::Create(_) => {
-                panic!("broker returned unexpected thread response: {response:?}")
-            }
+            response => panic!("broker returned unexpected thread response: {response:?}"),
+        }
+    }
+
+    /// Records that `thread_id`, which is not the initial thread, goes on as
+    /// the initial thread, and records its exit.
+    ///
+    /// The initial thread takes the thread's credential, and the pending
+    /// children either thread created are discarded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the broker returns a response for a different operation.
+    pub fn take_over_initial_thread(&self, thread_id: ThreadId) -> Result<(), Channel::Error> {
+        match self.request_thread(ThreadRequest::TakeOverInitial(thread_id))? {
+            ThreadResponse::TakeOverInitial => Ok(()),
+            response => panic!("broker returned unexpected thread response: {response:?}"),
         }
     }
 

@@ -24,6 +24,7 @@ extern crate std;
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
+use litebox_broker_core::credential::{CommitError, HeldCredential};
 use litebox_broker_core::fs::FileResult;
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
@@ -40,9 +41,10 @@ use litebox_broker_protocol::fs::{
 };
 use litebox_broker_protocol::message::{
     BrokerHandshakeResponse, BrokerOperation, BrokerRequest, BrokerResponse, BrokerResult,
-    FileRequest, FileResponse, KeyRequest, KeyResponse, ProcessGroupRequest, ProcessGroupResponse,
-    ProcessRequest, ProcessResponse, SegmentRequest, SegmentResponse, SharedFutexRequest,
-    SharedFutexResponse, SignalRequest, SignalResponse, ThreadRequest, ThreadResponse,
+    CredentialRequest, CredentialResponse, FileRequest, FileResponse, KeyRequest, KeyResponse,
+    ProcessGroupRequest, ProcessGroupResponse, ProcessRequest, ProcessResponse, SegmentRequest,
+    SegmentResponse, SharedFutexRequest, SharedFutexResponse, SignalRequest, SignalResponse,
+    ThreadRequest, ThreadResponse,
 };
 use litebox_broker_protocol::process::{
     DuplicateObjectsToChildRequest, ExitChildProcessRequest, GetHostNamesRequest, HostName,
@@ -52,6 +54,10 @@ use litebox_broker_protocol::process::{
     StartChildProcessRequest, StartChildWithExistingRunnerRequest, WriteChildMemoryRequest,
 };
 use litebox_broker_protocol::random::MAX_RANDOM_TRANSFER_SIZE;
+use litebox_broker_protocol::security::{
+    CommitCredentialRequest, Credential, CredentialSnapshot, MAX_CREDENTIAL_SIZE,
+    ReadCredentialRequest, SecurityCodecError, SecurityError,
+};
 use litebox_broker_protocol::shared_buffer::{
     SHARED_BUFFER_LAYOUT, SHARED_BUFFER_SLOT_COUNT, SHARED_BUFFER_SLOT_SIZE, SharedBufferSequence,
     SharedBufferSlotIndex,
@@ -269,6 +275,17 @@ where
         }
         None => None,
     };
+    // Launch validation bounds the presentation map, which every process of
+    // the launch receives in its own slot.
+    let presentation = process.presentation();
+    let presentation_length = u32::try_from(presentation.len())
+        .map_err(|_| BrokerHostError::Broker(ErrorCode::Internal))?;
+    let presentation_buffer =
+        SharedBufferSequence::new(&[SharedBufferSlotIndex(1)], presentation_length)
+            .map_err(|_| BrokerHostError::Broker(ErrorCode::Internal))?;
+    shared_buffers
+        .write_sequence(presentation_buffer, 0, presentation)
+        .map_err(|error| BrokerHostError::Broker(shared_buffer_access_failure(error).into()))?;
     let limits = process.core().limits();
     // Sockets and object references (shared pipes, timers, signals, and files
     // such as stdio devices) register readiness. Add future resource limits
@@ -339,6 +356,7 @@ where
             broker_protocol_version: BROKER_PROTOCOL_VERSION,
             process_id: process.id(),
             initial_thread_id: process.initial_thread_id(),
+            presentation: presentation_buffer,
             startup,
         };
         setup_channel
@@ -520,6 +538,10 @@ fn handle_request<Memory: SharedMemory>(
         BrokerOperation::Key(request) => {
             handle_key_request(process, request, shared_buffers).map(BrokerResult::Key)
         }
+        BrokerOperation::Credential(request) => {
+            handle_credential_request(process, request, shared_buffers)
+                .map(BrokerResult::Credential)
+        }
     }
 }
 
@@ -631,14 +653,97 @@ fn handle_thread_request(
     request: ThreadRequest,
 ) -> RequestResult<ThreadResponse> {
     let response = match request {
-        ThreadRequest::Create(io) => process
-            .create_thread_with_io(io)
+        ThreadRequest::Create { creator, io } => process
+            .create_thread_with_io(creator, io)
             .map(ThreadResponse::Create),
         ThreadRequest::Exit(thread_id) => process
             .exit_thread(thread_id)
             .map(|()| ThreadResponse::Exit),
+        ThreadRequest::TakeOverInitial(thread_id) => process
+            .take_over_initial_thread(thread_id)
+            .map(|()| ThreadResponse::TakeOverInitial),
     };
     response.map_err(RequestFailure::from)
+}
+
+fn handle_credential_request<Memory: SharedMemory>(
+    process: &BrokerProcess,
+    request: CredentialRequest,
+    shared_buffers: &SharedBufferPool<Memory>,
+) -> RequestResult<CredentialResponse> {
+    match request {
+        CredentialRequest::Read(ReadCredentialRequest { holder, buffer }) => {
+            validate_shared_buffer(buffer, MAX_CREDENTIAL_SIZE)?;
+            let held = process.read_credential(holder)?;
+            write_credential(shared_buffers, buffer, &held).map(CredentialResponse::Read)
+        }
+        CredentialRequest::Commit(CommitCredentialRequest {
+            holder,
+            version,
+            scope,
+            length,
+            buffer,
+        }) => {
+            validate_shared_buffer(buffer, MAX_CREDENTIAL_SIZE)?;
+            if length > buffer.length() {
+                return Err(RequestFailure::Abort(ErrorCode::MalformedRequest));
+            }
+            let mut data = allocate_zeroed(length as usize)?;
+            shared_buffers
+                .read_sequence(buffer, 0, &mut data)
+                .map_err(shared_buffer_access_failure)?;
+            // A refused credential is the guest's to correct; a malformed
+            // encoding is a broken local endpoint.
+            let credential = match Credential::from_bytes(&data) {
+                Ok(credential) => credential,
+                Err(SecurityCodecError::Refused(error)) => {
+                    return Ok(CredentialResponse::Refused(error));
+                }
+                Err(SecurityCodecError::TooLarge) => {
+                    return Ok(CredentialResponse::Refused(
+                        SecurityError::CredentialTooLarge,
+                    ));
+                }
+                Err(SecurityCodecError::OutOfMemory) => {
+                    return Err(RequestFailure::Respond(ErrorCode::OutOfMemory));
+                }
+                Err(_) => return Err(RequestFailure::Abort(ErrorCode::MalformedRequest)),
+            };
+            drop(data);
+            match process.commit_credential(holder, version, scope, credential)? {
+                Ok(version) => Ok(CredentialResponse::Committed(version)),
+                Err(CommitError::Conflict(held)) => write_credential(shared_buffers, buffer, &held)
+                    .map(CredentialResponse::Conflict),
+                Err(CommitError::Refused(error)) => Ok(CredentialResponse::Refused(error)),
+            }
+        }
+    }
+}
+
+/// Writes `held`'s credential at the start of `buffer`, which must hold it.
+fn write_credential<Memory: SharedMemory>(
+    shared_buffers: &SharedBufferPool<Memory>,
+    buffer: SharedBufferSequence,
+    held: &HeldCredential,
+) -> RequestResult<CredentialSnapshot> {
+    // The broker holds only valid credentials, which encode within
+    // `MAX_CREDENTIAL_SIZE`.
+    let bytes = held.credential.to_bytes().map_err(|error| match error {
+        SecurityCodecError::OutOfMemory => RequestFailure::Respond(ErrorCode::OutOfMemory),
+        _ => RequestFailure::Abort(ErrorCode::Internal),
+    })?;
+    let length =
+        u32::try_from(bytes.len()).map_err(|_| RequestFailure::Abort(ErrorCode::Internal))?;
+    if length > buffer.length() {
+        return Err(RequestFailure::Respond(ErrorCode::ResourceExhausted));
+    }
+    shared_buffers
+        .write_sequence(buffer, 0, &bytes)
+        .map_err(shared_buffer_access_failure)?;
+    Ok(CredentialSnapshot {
+        version: held.version,
+        length,
+    })
 }
 
 fn handle_process_request<Memory: SharedMemory>(

@@ -912,6 +912,22 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.thread.tid()
     }
 
+    /// Returns the ID of the broker thread this task acts as: its own, or, for the main thread,
+    /// whose thread ID is the process ID, the process's initial broker thread.
+    pub(crate) fn broker_thread_id(&self) -> u32 {
+        let own = self.litebox_thread.take();
+        let id = own.as_ref().map(litebox::thread::Thread::id);
+        self.litebox_thread.set(own);
+        id.or_else(|| {
+            self.thread
+                .process
+                .initial_thread
+                .as_ref()
+                .map(litebox::thread::Thread::id)
+        })
+        .expect("a task acts as its own broker thread or as the process's initial thread")
+    }
+
     /// Recheck shared pending signals on siblings, whether sleeping or in guest code.
     pub(crate) fn interrupt_siblings(&self) {
         interrupt_threads(&self.thread.process.inner, Some(self.tid()));
@@ -1094,6 +1110,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .global
             .litebox
             .allocate_child_process(AllocateChildRequest {
+                creator: ThreadId(self.broker_thread_id()),
                 new_pid_namespace: relation
                     .new_pid_namespace
                     .then_some(PidNamespaceOptions::INIT),
@@ -1442,7 +1459,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
     }
 
     /// Transfers a surviving nonleader exec caller to the process leader
-    /// identity, releasing its former thread ID as Linux does.
+    /// identity, releasing its former thread ID as Linux does. The process's
+    /// initial broker thread, which the leader identity acts as, takes the
+    /// caller's credential.
     fn rebind_exec_identity(&self) {
         let Some(old_tid) = self.thread.rebind_for_exec(self.pid) else {
             return;
@@ -1458,11 +1477,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             "LiteBox thread ownership must match the old Linux thread ID"
         );
         let thread_id = thread.id();
-        if let Err(error) = thread.exit() {
+        if let Err(error) = thread.take_over_initial() {
             litebox_util_log::error!(
                 error:% = error,
                 thread_id;
-                "failed to record thread exit"
+                "failed to record the initial thread's takeover"
             );
         }
     }
@@ -2638,11 +2657,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let litebox_thread = self
             .global
             .litebox
-            .create_thread_with_io(CloneIo {
-                source: self.io_target(),
-                share_files: flags.contains(CloneFlags::FILES),
-                share_fs,
-            })
+            .create_thread_with_io(
+                self.broker_thread_id(),
+                CloneIo {
+                    source: self.io_target(),
+                    share_files: flags.contains(CloneFlags::FILES),
+                    share_fs,
+                },
+            )
             .map_err(|_| Errno::EAGAIN)?;
         let child_tid = i32::try_from(litebox_thread.id())
             .expect("the assigned thread ID must fit Linux pid_t");
@@ -4742,7 +4764,7 @@ mod tests {
                 super::super::test_broker::MAX_TEST_BROKER_REFERENCES,
                 BrokerCoreLimits::DEFAULT.max_total_pipe_capacity,
             );
-            let (litebox, process_id) =
+            let (litebox, process_id, initial_thread) =
                 super::super::test_broker::litebox_with_channel(platform, limits, |inner| {
                     ForkRecordingChannel {
                         inner,
@@ -4767,7 +4789,7 @@ mod tests {
                 shim.0.fork_launcher.is_some(),
                 !matches!(mode, ForkLauncherMode::Default)
             );
-            let task = shim.0.new_test_task();
+            let task = shim.0.new_test_task(initial_thread);
             let mapping = task
                 .sys_mmap(
                     0,
@@ -4922,7 +4944,7 @@ mod tests {
         .with_thread_quotas(2, 2);
         let (call_started_tx, call_started_rx) = mpsc::sync_channel(1);
         let (call_release_tx, call_release_rx) = mpsc::sync_channel(1);
-        let (litebox, process_id) =
+        let (litebox, process_id, initial_thread) =
             super::super::test_broker::litebox_with_channel(platform, limits, move |inner| {
                 BlockingCallChannel {
                     inner,
@@ -4933,7 +4955,7 @@ mod tests {
                 }
             });
         let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
-        let leader = shim_builder.build().0.new_test_task();
+        let leader = shim_builder.build().0.new_test_task(initial_thread);
         let task = leader
             .clone_for_test()
             .expect("the broker thread slot must be available");
@@ -5421,6 +5443,7 @@ mod tests {
 
     #[test]
     fn wait4_echild_drains_unnotified_ignored_child_exit() {
+        use litebox_broker_protocol::ThreadId;
         use litebox_broker_protocol::process::{AllocateChildRequest, ProcessExitStatus};
         use litebox_common_linux::{
             errno::Errno,
@@ -5433,7 +5456,9 @@ mod tests {
             let child = task
                 .global
                 .litebox
-                .allocate_child_process(AllocateChildRequest::default())
+                .allocate_child_process(AllocateChildRequest::new(ThreadId(
+                    task.broker_thread_id(),
+                )))
                 .unwrap();
             child.exit(ProcessExitStatus::Exited { code: 11 }).unwrap();
             forget_signal_notification(task);
@@ -5609,10 +5634,10 @@ mod tests {
             BrokerCoreLimits::DEFAULT.max_total_pipe_capacity,
         )
         .with_thread_quotas(2, 2);
-        let (litebox, process_id) =
+        let (litebox, process_id, initial_thread) =
             crate::syscalls::test_broker::litebox_with_limits(platform, limits);
         let shim_builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
-        let leader = shim_builder.build().0.new_test_task();
+        let leader = shim_builder.build().0.new_test_task(initial_thread);
         let task = leader
             .clone_for_test()
             .expect("the thread slot after the negotiated initial thread must be available");
@@ -5622,7 +5647,7 @@ mod tests {
         assert_ne!(old_tid, process_id);
         assert_eq!(task.sys_getpgid(old_tid), task.sys_getpgid(0));
         assert!(matches!(
-            task.global.litebox.create_thread(),
+            task.global.litebox.create_thread(task.broker_thread_id()),
             Err(CreateError::ResourceExhausted)
         ));
 
@@ -5653,7 +5678,7 @@ mod tests {
         let replacement = task
             .global
             .litebox
-            .create_thread()
+            .create_thread(task.broker_thread_id())
             .expect("exec must release the old broker thread slot");
         replacement
             .exit()
@@ -5864,7 +5889,9 @@ mod tests {
                         share_fs,
                         ..CloneIo::default()
                     },
-                    ..AllocateChildRequest::default()
+                    ..AllocateChildRequest::new(litebox_broker_protocol::ThreadId(
+                        task.broker_thread_id()
+                    ))
                 }),
                 Err(ProcessError::InvalidArgument)
             ));
@@ -5874,10 +5901,13 @@ mod tests {
             let mut ctx = PtRegs::default();
             assert_eq!(task.sys_vfork(&mut ctx), Ok(0));
             assert!(matches!(
-                litebox.create_thread_with_io(CloneIo {
-                    source: task.io_target(),
-                    ..CloneIo::SHARE
-                }),
+                litebox.create_thread_with_io(
+                    task.broker_thread_id(),
+                    CloneIo {
+                        source: task.io_target(),
+                        ..CloneIo::SHARE
+                    }
+                ),
                 Err(CreateError::InvalidArgument)
             ));
             let mut args = CloneArgs::new_zeroed();
@@ -6993,12 +7023,13 @@ mod fork_tests {
 
         let platform = test_platform();
         TestPlatform::run_test_thread(|| {
-            let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+            let (litebox, process_id, initial_thread) =
+                crate::syscalls::test_broker::litebox(platform);
             let builder = crate::LinuxShimBuilder::new_with_litebox(platform, litebox, process_id);
             let memory = Arc::clone(&builder.memory_manager);
             let parent = builder.build();
             assert!(Arc::ptr_eq(&memory, &parent.0.mm));
-            let task = parent.0.clone().new_test_task();
+            let task = parent.0.clone().new_test_task(initial_thread);
             let mapping = task
                 .sys_mmap(
                     0,
@@ -7020,7 +7051,8 @@ mod fork_tests {
             drop(task);
             drop(parent);
 
-            let (litebox, process_id) = crate::syscalls::test_broker::litebox(platform);
+            let (litebox, process_id, _initial_thread) =
+                crate::syscalls::test_broker::litebox(platform);
             // SAFETY: The old task and shim are gone, no locks are held, and this test transfers
             // the manager to a single fresh shim using the same live platform.
             let builder = unsafe {
@@ -7093,7 +7125,11 @@ mod fork_tests {
                 regions: Vec::new(),
             };
             let shim = crate::LinuxShim(task.global.clone());
-            let thread = task.global.litebox.create_thread().unwrap();
+            let thread = task
+                .global
+                .litebox
+                .create_thread(task.broker_thread_id())
+                .unwrap();
             assert!(
                 matches!(
                     shim.restore_fork(startup, thread, |_, _| unreachable!()),
@@ -7325,10 +7361,10 @@ mod fork_tests {
             crate::syscalls::test_broker::MAX_TEST_BROKER_REFERENCES,
             BrokerCoreLimits::DEFAULT.max_total_pipe_capacity,
         );
-        let (litebox, _) =
+        let (litebox, _, initial_thread) =
             crate::syscalls::test_broker::litebox_with_channel(platform, limits, StartChannel);
         let child = litebox
-            .allocate_child_process(AllocateChildRequest::default())
+            .allocate_child_process(AllocateChildRequest::new(ThreadId(initial_thread.id())))
             .unwrap();
         let launcher = launcher();
         // SAFETY: No native child is created and no guest threads or guest startup state exist.

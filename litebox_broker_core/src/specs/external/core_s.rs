@@ -46,6 +46,10 @@ pub struct ExObjectHandle(ObjectHandle);
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
+pub struct ExSecurityError(litebox_broker_protocol::security::SecurityError);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
 pub struct ExObjectReference(ObjectReference);
 
 #[verifier::external_type_specification]

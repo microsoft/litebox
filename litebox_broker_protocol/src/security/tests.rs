@@ -673,3 +673,217 @@ fn slot_sets_are_non_empty_and_bounded() {
     assert!(slots.contains(2) && !slots.contains(1) && !slots.contains(MAX_SLOTS));
     assert_eq!(SlotSet::single(3).unwrap().bits(), 0b1000);
 }
+
+/// A change to a value under test, and the error validation then returns.
+type Refusal<T> = (&'static dyn Fn(&mut T), SecurityError);
+
+fn posix_credential() -> Credential {
+    Credential {
+        user: None,
+        term: posix_term(),
+        slots: alloc::vec![posix_subject(); 5],
+        native: Vec::new(),
+    }
+}
+
+#[test]
+fn credential_validation_checks_slots_term_and_bounds() {
+    let with = |change: &dyn Fn(&mut Credential)| {
+        let mut credential = posix_credential();
+        change(&mut credential);
+        credential.validate()
+    };
+    assert_eq!(with(&|_| ()), Ok(()));
+    assert_eq!(with(&|c| c.slots.truncate(1)), Ok(()));
+    assert_eq!(
+        with(&|c| c.native = alloc::vec![7; MAX_NATIVE_SIZE]),
+        Ok(())
+    );
+    let refused: [Refusal<Credential>; 8] = [
+        (&|c| c.slots.clear(), SecurityError::SlotCount),
+        (
+            &|c| c.slots = alloc::vec![posix_subject(); MAX_SLOTS + 1],
+            SecurityError::SlotCount,
+        ),
+        (
+            &|c| c.native = alloc::vec![7; MAX_NATIVE_SIZE + 1],
+            SecurityError::NativeTooLarge,
+        ),
+        (
+            &|c| c.term.binding = groups(0..=u32::try_from(MAX_BINDING).unwrap()),
+            SecurityError::BindingTooLarge,
+        ),
+        (
+            &|c| c.term.owners = c.term.owners.union(&Pattern::all_of(DomainId::UNMAPPED)),
+            SecurityError::NamesUnmapped,
+        ),
+        (
+            &|c| c.slots[2].deny_only = set([Principal::new(DomainId::UNMAPPED, 1)]),
+            SecurityError::NamesUnmapped,
+        ),
+        (
+            &|c| c.slots[4].identities = groups([10]),
+            SecurityError::NotAdmitted,
+        ),
+        (
+            &|c| c.slots[1].privileges = Privileges::READ_ANY,
+            SecurityError::NotAdmitted,
+        ),
+    ];
+    for (change, error) in refused {
+        assert_eq!(with(change), Err(error));
+    }
+}
+
+#[test]
+fn credential_validation_bounds_encoded_size_and_ids() {
+    // Eight slots, each holding its own list of 40,000 groups, encode in more than a sequence.
+    let wide = |slot: u32| groups(slot * 40_000..(slot + 1) * 40_000);
+    let mut credential = Credential {
+        user: None,
+        term: Term {
+            grantable: Pattern::all_of(GROUPS),
+            ..posix_term()
+        },
+        slots: Vec::new(),
+        native: Vec::new(),
+    };
+    credential.term.binding = PrincipalSet::new();
+    for slot in 0..u32::try_from(MAX_SLOTS).unwrap() {
+        credential.slots.push(Subject {
+            identities: wide(slot),
+            ..posix_subject()
+        });
+    }
+    assert!(credential.encoded_len() > MAX_CREDENTIAL_SIZE as usize);
+    assert_eq!(
+        credential.validate(),
+        Err(SecurityError::CredentialTooLarge)
+    );
+    // The same lists shared by every slot encode once, so the credential is small.
+    for slot in &mut credential.slots {
+        slot.identities = wide(0);
+    }
+    assert!(credential.encoded_len() < MAX_CREDENTIAL_SIZE as usize);
+    assert_eq!(credential.validate(), Ok(()));
+}
+
+#[test]
+fn credential_user_is_held_offered_and_fixed() {
+    let mut credential = posix_credential();
+    credential.user = Some(user(1));
+    credential.term.grantable = credential
+        .term
+        .grantable
+        .union(&Pattern::principal(user(1)));
+    assert_eq!(credential.validate(), Ok(()));
+
+    let mut not_held = credential.clone();
+    not_held.slots[3].owner = user(2);
+    not_held.term.owners = Pattern::listed(USERS, [1, 2]);
+    assert_eq!(not_held.validate(), Err(SecurityError::UserNotHeld));
+
+    let mut not_grantable = posix_credential();
+    not_grantable.user = Some(user(1));
+    assert_eq!(not_grantable.validate(), Err(SecurityError::UserNotOffered));
+
+    // Every slot holds user 5 as an identity, but the term offers no slot to act as it.
+    let mut not_owner = posix_credential();
+    not_owner.user = Some(user(5));
+    not_owner.term.grantable = not_owner.term.grantable.union(&Pattern::principal(user(5)));
+    for slot in &mut not_owner.slots {
+        slot.identities.insert(user(5));
+    }
+    assert_eq!(not_owner.validate(), Err(SecurityError::UserNotOffered));
+
+    let mut unmapped = posix_credential();
+    unmapped.user = Some(Principal::UNMAPPED);
+    assert_eq!(unmapped.validate(), Err(SecurityError::NamesUnmapped));
+
+    let mut changed = credential.clone();
+    changed.user = None;
+    assert_eq!(
+        changed.validate_change(&credential),
+        Err(SecurityError::UserChanged)
+    );
+    assert_eq!(
+        credential.validate_change(&posix_credential()),
+        Err(SecurityError::UserChanged)
+    );
+}
+
+#[test]
+fn credential_changes_restrict_the_term() {
+    let old = posix_credential();
+    assert_eq!(old.validate_change(&old), Ok(()));
+
+    let mut narrowed = old.clone();
+    narrowed.term.grantable = listed_groups([1, 10]);
+    narrowed.term.binding = groups([10, 11]);
+    narrowed.slots = alloc::vec![Subject {
+        identities: groups([10]),
+        deny_only: groups([11]),
+        ..posix_subject()
+    }];
+    assert_eq!(narrowed.validate_change(&old), Ok(()));
+    assert_eq!(
+        old.validate_change(&narrowed),
+        Err(SecurityError::NotRestriction)
+    );
+
+    let mut root = old.clone();
+    root.term = root_term();
+    assert_eq!(old.validate_change(&root), Ok(()));
+    assert_eq!(
+        root.validate_change(&old),
+        Err(SecurityError::NotRestriction)
+    );
+    // A change is checked as a credential first.
+    let mut invalid = old.clone();
+    invalid.slots[0].owner = user(2);
+    assert_eq!(
+        invalid.validate_change(&root),
+        Err(SecurityError::NotAdmitted)
+    );
+}
+
+#[test]
+fn launch_validation_checks_presentation_and_initial_credential() {
+    let launch = Launch {
+        term: posix_term(),
+        subject: posix_subject(),
+        user: None,
+        native: alloc::vec![1, 2],
+        presentation: alloc::vec![3; MAX_PRESENTATION_SIZE],
+    };
+    assert_eq!(launch.validate(), Ok(()));
+    let (credential, presentation) = launch.clone().into_parts();
+    assert_eq!(
+        credential,
+        Credential {
+            user: None,
+            term: posix_term(),
+            slots: alloc::vec![posix_subject()],
+            native: alloc::vec![1, 2],
+        }
+    );
+    assert_eq!(presentation, launch.presentation);
+
+    let refused: [Refusal<Launch>; 4] = [
+        (
+            &|l| l.presentation.push(0),
+            SecurityError::PresentationTooLarge,
+        ),
+        (
+            &|l| l.native = alloc::vec![0; MAX_NATIVE_SIZE + 1],
+            SecurityError::NativeTooLarge,
+        ),
+        (&|l| l.subject.group = group(2), SecurityError::NotAdmitted),
+        (&|l| l.user = Some(user(1)), SecurityError::UserNotOffered),
+    ];
+    for (change, error) in refused {
+        let mut refused = launch.clone();
+        change(&mut refused);
+        assert_eq!(refused.validate(), Err(error));
+    }
+}

@@ -65,6 +65,10 @@ pub struct ExIoState(IoState);
 
 #[verifier::external_type_specification]
 #[verifier::external_body]
+pub struct ExCredentialObject(CredentialObject);
+
+#[verifier::external_type_specification]
+#[verifier::external_body]
 pub struct ExSessionKeyring(crate::key::SessionKeyring);
 
 #[verifier::external_type_specification]

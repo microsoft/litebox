@@ -84,7 +84,7 @@ fn invalid_exec_selector_preserves_executable_and_cloexec() {
         panic!("expected a CLOEXEC descriptor")
     };
     let child = process
-        .allocate_child_process(AllocateChildRequest::default())
+        .allocate_child_process(AllocateChildRequest::new(process.initial_thread_id()))
         .unwrap();
     for (io, error) in [
         (
