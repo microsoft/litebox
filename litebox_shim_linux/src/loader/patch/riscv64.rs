@@ -11,7 +11,7 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use litebox_common_linux::{ProtFlags, errno::Errno};
+use litebox_common_linux::{errno::Errno, mm::MprotectRequest};
 
 use super::{ElfPatchState, MappedFile};
 use crate::{ShimPlatform, Task, UserPtrMut};
@@ -112,14 +112,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
         CodeRewriter
     }
 
-    /// Applies `prot` to the whole request; RISC-V trampolines lie past the
+    /// Applies `request` to the whole range; RISC-V trampolines lie past the
     /// load span, so none are excluded.
     pub(crate) fn mprotect_around_trampolines(
         &self,
-        start: usize,
-        len: usize,
-        prot: ProtFlags,
+        request: MprotectRequest,
     ) -> Result<(), Errno> {
-        self.sys_mprotect_raw(UserPtrMut::<u8>::from_usize(start), len, prot)
+        self.global.mm.mprotect(request)
     }
 }
