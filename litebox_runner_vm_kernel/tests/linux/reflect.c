@@ -7,10 +7,10 @@
 // leave the kernel a stack pointer outside user memory to return to: one at
 // such a `syscall`, one at a page fault the kernel resolves. That must kill
 // each child's process (SIGKILL), and nothing else. With "replay", first runs
-// `int3` (here a general protection fault, which restarts the `int3`, not a
-// trap past it), and spins until a timer's signal arrives: each signal must
-// arrive once. reflect.json runs it with `replay`, so the kernel gives up on
-// the process's claim at its first entry of each kind (the `int3`'s fault,
+// `int3` (a breakpoint trap, past the `int3`, so a replay must not lose it),
+// and spins until a timer's signal arrives: each signal must arrive once.
+// reflect.json runs it with `replay`, so the kernel gives up on the process's
+// claim at its first entry of each kind (the `int3`'s trap,
 // the first reflected `syscall`, an interrupt, and the runner's first kernel
 // call and page fault), as if another CPU held it, and replays each. With
 // "restart", signals interrupt such syscalls, which must then restart at their
@@ -94,14 +94,10 @@ static void on_alarm(int signal) {
 // Runs `int3` once, then spins until a timer's signal arrives (for long, if it
 // never does), and prints how often each signal arrived.
 static int int3_and_spin(void) {
-    // int3's signal: SIGTRAP on Linux, but SIGSEGV here, where user mode may
-    // not use the kernel's breakpoint gate: the CPU raises a general
-    // protection fault instead, at the int3, past which the handler jumps.
     struct sigaction int3_signal = {.sa_handler = on_int3};
     struct sigaction timer_signal = {.sa_handler = on_alarm};
     struct itimerval timer = {.it_value = {0, 10 * 1000}};
     if (sigaction(SIGTRAP, &int3_signal, NULL) != 0 ||
-        sigaction(SIGSEGV, &int3_signal, NULL) != 0 ||
         sigaction(SIGALRM, &timer_signal, NULL) != 0) {
         perror("sigaction");
         return 1;
@@ -110,7 +106,6 @@ static int int3_and_spin(void) {
         __asm__ volatile("int3");
     }
     signal(SIGTRAP, SIG_DFL);
-    signal(SIGSEGV, SIG_DFL);
     if (setitimer(ITIMER_REAL, &timer, NULL) != 0) {
         perror("setitimer");
         return 1;
