@@ -13,6 +13,14 @@
 
 static volatile void *recover_ip = NULL;
 
+#if defined(__x86_64__)
+static volatile sig_atomic_t breakpoint_signal;
+
+static void trap_handler(int sig) {
+    breakpoint_signal = sig;
+}
+#endif
+
 static void segv_handler(int sig, siginfo_t *info, void *ucontext) {
     ucontext_t *ctx = (ucontext_t *)ucontext;
     printf("Caught signal %d (%s)\n", sig, strsignal(sig));
@@ -42,6 +50,19 @@ int main(void) {
     struct sigaction sa;
 
     sigemptyset(&sa.sa_mask);
+#if defined(__x86_64__)
+    sa.sa_handler = trap_handler;
+    sa.sa_flags = 0;
+    if (sigaction(SIGTRAP, &sa, NULL) == -1) {
+        perror("sigaction SIGTRAP");
+        return EXIT_FAILURE;
+    }
+    __asm__ volatile("int3");
+    if (breakpoint_signal != SIGTRAP) {
+        fprintf(stderr, "int3 did not deliver SIGTRAP\n");
+        return EXIT_FAILURE;
+    }
+#endif
     sa.sa_sigaction = segv_handler;
     sa.sa_flags = SA_SIGINFO;
 

@@ -59,8 +59,10 @@ fn build_idt(ignored_vectors: &[u8]) -> InterruptDescriptorTable {
             .set_handler_addr(VirtAddr::from_ptr(isr_divide_error as *const ()));
         idt.debug
             .set_handler_addr(VirtAddr::from_ptr(isr_debug as *const ()));
+        // DPL 3, as on Linux: user `int3` raises #BP (SIGTRAP), not #GP.
         idt.breakpoint
-            .set_handler_addr(VirtAddr::from_ptr(isr_breakpoint as *const ()));
+            .set_handler_addr(VirtAddr::from_ptr(isr_breakpoint as *const ()))
+            .set_privilege_level(PrivilegeLevel::Ring3);
         idt.overflow
             .set_handler_addr(VirtAddr::from_ptr(isr_overflow as *const ()));
         idt.bound_range_exceeded

@@ -2143,11 +2143,17 @@ unsafe fn exception_signal_handler(
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let sigctx = &context.uc_mcontext;
     #[cfg(target_arch = "x86_64")]
-    let (trapno, err, cr2) = (
-        sigctx.gregs[libc::REG_TRAPNO as usize].trunc(),
-        sigctx.gregs[libc::REG_ERR as usize].trunc(),
-        sigctx.gregs[libc::REG_CR2 as usize].trunc(),
-    );
+    let (trapno, err, cr2) =
+        if signum == libc::SIGTRAP && matches!(info.si_code, libc::SI_KERNEL | libc::TRAP_BRKPT) {
+            // Linux can deliver int3 with stale REG_TRAPNO and REG_ERR. #BP has no error code.
+            (isize::from(litebox::shim::Exception::BREAKPOINT.0), 0, 0)
+        } else {
+            (
+                sigctx.gregs[libc::REG_TRAPNO as usize].trunc(),
+                sigctx.gregs[libc::REG_ERR as usize].trunc(),
+                sigctx.gregs[libc::REG_CR2 as usize].trunc(),
+            )
+        };
     // AArch64 exposes no trap number or error code to userspace, so both are
     // zero; `exception_handler` recovers an exception class from the signal.
     //
