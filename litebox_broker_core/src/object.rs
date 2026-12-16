@@ -22,7 +22,7 @@ use crate::readiness::{ReadinessRegistration, ReadinessSink};
 use crate::readiness_queue::ReadinessQueueObject;
 use crate::shared_futex::FutexWaiterObject;
 use crate::signal::SignalsObject;
-use crate::signal_mask::SignalMaskObject;
+use crate::signal_file::SignalFileObject;
 use crate::socket::SocketObject;
 use crate::timer::TimerObject;
 use crate::unix_socket::UnixSocketObject;
@@ -66,7 +66,7 @@ pub(crate) enum ObjectEntry {
     Socket(SocketObject),
     VsockSocket(VsockSocketObject),
     Signals(SignalsObject),
-    SignalMask(SignalMaskObject),
+    SignalFile(SignalFileObject),
     Timer(TimerObject),
     ReadinessQueue(ReadinessQueueObject),
     FutexWaiter(FutexWaiterObject),
@@ -96,7 +96,7 @@ impl ObjectEntry {
             | Self::Timer(_)
             | Self::ReadinessQueue(_)
             | Self::Process(_)
-            | Self::SignalMask(_) => (FileType::AnonymousInode, FileMode::RUSR | FileMode::WUSR),
+            | Self::SignalFile(_) => (FileType::AnonymousInode, FileMode::RUSR | FileMode::WUSR),
             _ => return Err(BrokerError::UnsupportedOperation),
         };
         // XXX: Assign real inode identities and ownership to these objects.
@@ -124,7 +124,7 @@ impl ObjectEntry {
             Self::Timer(_) => "anon_inode:[timerfd]",
             Self::ReadinessQueue(_) => "anon_inode:[eventpoll]",
             Self::Process(_) => "anon_inode:[pidfd]",
-            Self::SignalMask(_) => "anon_inode:[signalfd]",
+            Self::SignalFile(_) => "anon_inode:[signalfd]",
             _ => return Err(BrokerError::UnsupportedOperation),
         })
     }
@@ -151,7 +151,7 @@ impl ObjectEntry {
             Self::Timer(_) => FdKind::Timer,
             Self::ReadinessQueue(_) => FdKind::Epoll,
             Self::Process(_) => FdKind::Pidfd,
-            Self::SignalMask(_) => FdKind::SignalMask,
+            Self::SignalFile(_) => FdKind::SignalFile,
             // Signals belong to their process and a futex waiter to its thread.
             Self::Signals(_) | Self::FutexWaiter(_) => return None,
         })
@@ -182,7 +182,7 @@ impl ObjectEntry {
             Self::Process(process) => watch(&|registration| process.watch(registration)),
             // A futex waiter publishes through the registration it was created with, and a
             // signal mask's readiness is the guest's.
-            Self::Signals(_) | Self::FutexWaiter(_) | Self::SignalMask(_) => Ok(None),
+            Self::Signals(_) | Self::FutexWaiter(_) | Self::SignalFile(_) => Ok(None),
         }
     }
 
@@ -205,7 +205,7 @@ impl ObjectEntry {
             Self::Signals(_)
             | Self::ReadinessQueue(_)
             | Self::FutexWaiter(_)
-            | Self::SignalMask(_) => Err(BrokerError::UnsupportedOperation),
+            | Self::SignalFile(_) => Err(BrokerError::UnsupportedOperation),
         }
     }
 }
@@ -287,7 +287,7 @@ pub(crate) fn readiness(object: &RwLock<ObjectEntry>) -> Result<ReadinessFlags> 
             ObjectEntry::FutexWaiter(waiter) => return Ok(waiter.readiness()),
             ObjectEntry::Process(process) => return Ok(process.readiness()),
             // The guest decides when the signals a mask selects are ready.
-            ObjectEntry::SignalMask(_) => return Ok(ReadinessFlags::default()),
+            ObjectEntry::SignalFile(_) => return Ok(ReadinessFlags::default()),
             ObjectEntry::Socket(socket) => socket.resource(),
             ObjectEntry::VsockSocket(socket) => socket.resource(),
         }
@@ -307,7 +307,7 @@ pub(crate) fn get_status_flags(object: &RwLock<ObjectEntry>) -> Result<FileStatu
         ObjectEntry::Socket(socket) => return Ok(socket.get_status_flags()),
         ObjectEntry::VsockSocket(socket) => return Ok(socket.get_status_flags()),
         ObjectEntry::Process(process) => return Ok(process.get_status_flags()),
-        ObjectEntry::SignalMask(mask) => return Ok(mask.get_status_flags()),
+        ObjectEntry::SignalFile(file) => return Ok(file.get_status_flags()),
         ObjectEntry::Signals(_) | ObjectEntry::FutexWaiter(_) => {
             return Err(BrokerError::InvalidRights);
         }
@@ -355,8 +355,8 @@ pub(crate) fn set_status_flags(
             process.set_status_flags(mask, flags);
             return Ok(());
         }
-        ObjectEntry::SignalMask(signal_mask) => {
-            signal_mask.set_status_flags(mask, flags);
+        ObjectEntry::SignalFile(file) => {
+            file.set_status_flags(mask, flags);
             return Ok(());
         }
         ObjectEntry::Signals(_) | ObjectEntry::FutexWaiter(_) => {

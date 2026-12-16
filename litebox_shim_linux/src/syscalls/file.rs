@@ -13,7 +13,7 @@ use litebox::{
             SetTimesError, SyncError, TerminalControlError, TruncateError, WriteError,
         },
     },
-    guest_fd::FdIoError,
+    guest_fd::{FdIoError, FdReadResult},
     process::ProcessError,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
 };
@@ -893,35 +893,29 @@ impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn read_broker_fd(
         &self,
         fd: GuestFd,
-        buf: impl ReadBuffer,
+        mut buf: impl ReadBuffer,
         offset: Option<usize>,
         mode: FdIoMode,
         mapping_key: Option<ObjectHandle>,
     ) -> Result<usize, Errno> {
-        if mode == FdIoMode::Read
-            && offset.is_none()
-            && let Ok(info) = self.files.borrow().fd(fd)
-            && info.kind == FdKind::SignalMask
-        {
-            return self.read_signalfd(info, buf);
-        }
-        self.global
-            .litebox
-            .fd_read(
-                self.pending_fd_child(),
-                fd,
-                &self.wait_cx(),
-                buf,
-                offset,
-                mode,
-                mapping_key,
-            )
-            .map_err(|error| match error {
+        match self.global.litebox.fd_read(
+            self.pending_fd_child(),
+            fd,
+            &self.wait_cx(),
+            &mut buf,
+            offset,
+            mode,
+            mapping_key,
+        ) {
+            Ok(FdReadResult::Bytes(count)) => Ok(count),
+            Ok(FdReadResult::SignalMask(reader)) => self.read_signalfd(buf, &reader),
+            Err(error) => Err(match error {
                 FdIoError::File(FileError::NoSuchDevice) if mode == FdIoMode::Map => Errno::ENODEV,
                 FdIoError::File(FileError::NonSeekable) => Errno::ESPIPE,
                 FdIoError::File(error) => ReadError::from(error).into(),
                 error => fd_io_errno(error),
-            })
+            }),
+        }
     }
 
     /// Handle syscall `write`
@@ -1497,7 +1491,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         self.files
             .borrow()
             .fd(fd)
-            .is_ok_and(|info| info.kind == FdKind::SignalMask)
+            .is_ok_and(|info| info.kind == FdKind::SignalFile)
     }
 }
 

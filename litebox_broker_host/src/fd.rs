@@ -395,14 +395,14 @@ fn create<Memory: SharedMemory>(
                 litebox_broker_core::timer::create(process, readiness, request.flags, request.clock)
             });
         }
-        FdCreate::SignalMask { mask, flags } => {
+        FdCreate::SignalFile { mask, flags } => {
             return install_one(
                 process,
                 target,
                 cloexec,
-                FdKind::SignalMask,
+                FdKind::SignalFile,
                 readiness,
-                || litebox_broker_core::signal_mask::create(process, mask, flags),
+                || litebox_broker_core::signal_file::create(process, mask, flags),
             );
         }
         FdCreate::Epoll => {

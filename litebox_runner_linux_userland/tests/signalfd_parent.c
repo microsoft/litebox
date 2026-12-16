@@ -1,11 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// Tests: signalfd/signalfd4 creation and argument validation, seeks and empty vectored I/O, reads
-// of thread- and process-directed signals with their siginfo, nonblocking reads, mask updates
-// shared with a fork child or made while another thread reads, poll and select readiness, and
-// blocking reads and polls woken by signals another process sends, including SIGCHLD.
-
 #include "helpers.h"
 
 #include <pthread.h>
@@ -106,6 +101,19 @@ static void test_reads(void) {
     TEST_ASSERT(kill(getpid(), SIGUSR1) == 0, "kill");
     expect_one(fd, SIGUSR1, SI_USER, getpid(), "killed");
 
+    TEST_ASSERT(kill(getpid(), SIGUSR1) == 0, "queue process signal");
+    TEST_ASSERT(raise(SIGRTMIN) == 0, "queue thread signal");
+    TEST_ASSERT(read_records(fd, records, 2) == 2, "mixed signal batch");
+    TEST_ASSERT(records[0].ssi_signo == (uint32_t)SIGRTMIN &&
+                records[1].ssi_signo == SIGUSR1, "thread signal first");
+
+    struct iovec vec[] = {{&records[0], sizeof(records[0])}, {(void *)8, sizeof(records[1])}};
+    TEST_ASSERT(raise(SIGUSR1) == 0, "queue for first fault");
+    expect_errno(readv(fd, &vec[1], 1), EFAULT, "first record faults");
+    TEST_ASSERT(raise(SIGUSR1) == 0 && raise(SIGRTMIN) == 0, "queue for second fault");
+    TEST_ASSERT(readv(fd, vec, 2) == sizeof(records[0]), "second fault returns first record");
+    TEST_ASSERT(records[0].ssi_signo == SIGUSR1, "first record copied");
+
     // Real-time signals queue, and one read returns several records.
     TEST_ASSERT(kill(getpid(), SIGRTMIN) == 0, "kill rt");
     TEST_ASSERT(kill(getpid(), SIGRTMIN) == 0, "kill rt again");
@@ -169,32 +177,34 @@ static void test_fork_shares_mask(void) {
 struct worker {
     int fd;
     atomic_int started;
+    int poll_first;
 };
-
-// Waits until `worker` is about to block, then gives it time to, which only makes it likelier to
-// take the path of a blocked waiter: a later one sees the same result.
-static void wait_for_worker(struct worker *worker) {
-    wait_for_value(&worker->started, 1, "worker started");
-    sleep_ms(20);
-}
 
 static void *read_one(void *arg) {
     struct worker *worker = arg;
-    struct signalfd_siginfo record;
+    union {
+        struct signalfd_siginfo record;
+        uint64_t count;
+    } value;
     atomic_store(&worker->started, 1);
-    ssize_t n = read(worker->fd, &record, sizeof(record));
-    return (void *)(intptr_t)(n == sizeof(record) ? (int)record.ssi_signo : -1);
+    if (worker->poll_first) {
+        TEST_ASSERT(readable(worker->fd, -1) == 1, "poll after mask replacement");
+    }
+    ssize_t n = read(worker->fd, &value, sizeof(value));
+    if (n == sizeof(value.count) && value.count == 1) {
+        return NULL;
+    }
+    return (void *)(intptr_t)(n == sizeof(value.record) ? (int)value.record.ssi_signo : -1);
 }
 
-// A read blocked in one thread uses the mask another thread replaces.
-static void test_mask_replaced_while_reading(void) {
+static void test_mask_replaced_while_waiting(int poll_first) {
     sigset_t mask = set_of(SIGUSR1, 0);
-    struct worker worker = {.fd = signalfd(-1, &mask, 0)};
+    struct worker worker = {.fd = signalfd(-1, &mask, 0), .poll_first = poll_first};
     int fd = worker.fd;
     TEST_ASSERT(fd >= 0, "signalfd");
     pthread_t reader;
     TEST_ASSERT(pthread_create(&reader, NULL, read_one, &worker) == 0, "pthread_create");
-    wait_for_worker(&worker);
+    wait_for_value(&worker.started, 1, "worker started");
     TEST_ASSERT(kill(getpid(), SIGUSR2) == 0, "kill");
     sigset_t usr2 = set_of(SIGUSR2, 0);
     TEST_ASSERT(signalfd(fd, &usr2, 0) == fd, "replace mask");
@@ -202,6 +212,31 @@ static void test_mask_replaced_while_reading(void) {
     TEST_ASSERT(pthread_join(reader, &signo) == 0, "pthread_join");
     TEST_ASSERT((intptr_t)signo == SIGUSR2, "read the new mask's signal");
     TEST_ASSERT(close(fd) == 0, "close");
+}
+
+static void test_dup2_during_read(void) {
+    sigset_t mask = set_of(SIGUSR1, 0);
+    struct worker worker = {.fd = signalfd(-1, &mask, 0)};
+    int event = eventfd(1, EFD_NONBLOCK);
+    TEST_ASSERT(worker.fd >= 0 && event >= 0, "create signalfd and eventfd");
+    pthread_t reader;
+    TEST_ASSERT(pthread_create(&reader, NULL, read_one, &worker) == 0, "pthread_create");
+    wait_for_value(&worker.started, 1, "worker started");
+    TEST_ASSERT(dup2(event, worker.fd) == worker.fd, "replace signalfd");
+    TEST_ASSERT(kill(getpid(), SIGUSR1) == 0, "wake original reader");
+    void *result;
+    TEST_ASSERT(pthread_join(reader, &result) == 0, "pthread_join");
+    uint64_t count;
+    if ((intptr_t)result == SIGUSR1) {
+        TEST_ASSERT(read(worker.fd, &count, sizeof(count)) == sizeof(count) && count == 1,
+                    "retained read left replacement intact");
+    } else {
+        TEST_ASSERT((intptr_t)result == 0, "late reader must read eventfd");
+        expect_errno(read(worker.fd, &count, sizeof(count)), EAGAIN, "eventfd consumed");
+        struct timespec zero = {0};
+        TEST_ASSERT(sigtimedwait(&mask, NULL, &zero) == SIGUSR1, "signal still pending");
+    }
+    TEST_ASSERT(close(worker.fd) == 0 && close(event) == 0, "close eventfds");
 }
 
 // Blocking polls and reads wake for signals another process sends, and for SIGCHLD. The child
@@ -257,7 +292,9 @@ int main(void) {
     test_create_and_validate();
     test_reads();
     test_fork_shares_mask();
-    test_mask_replaced_while_reading();
+    test_mask_replaced_while_waiting(0);
+    test_mask_replaced_while_waiting(1);
+    test_dup2_during_read();
     test_wakeups();
     printf("signalfd tests passed\n");
     return 0;

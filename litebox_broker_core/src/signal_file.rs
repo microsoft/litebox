@@ -1,29 +1,28 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Broker-owned signal masks.
+//! Broker-owned signal files.
 
 use crate::object::{ObjectEntry, StatusFlags};
 use crate::{BrokerProcess, Result};
 use litebox_broker_protocol::ObjectHandle;
 use litebox_broker_protocol::fs::{FileAccessMode, FileOpenFlags, FileStatusFlags};
 
-/// Creates a signal mask holding `mask`, with the status flags `flags`, which must be within
+/// Creates a signal file holding `mask`, with the status flags `flags`, which must be within
 /// [`FileOpenFlags::STATUS`].
 pub fn create(process: &BrokerProcess, mask: u64, flags: FileOpenFlags) -> Result<ObjectHandle> {
     let status = StatusFlags::new(flags)?;
-    process.create_object_reference(ObjectEntry::SignalMask(SignalMaskObject { mask, status }))
+    process.create_object_reference(ObjectEntry::SignalFile(SignalFileObject { mask, status }))
 }
 
-/// A signal mask, whose references share its bits and status flags.
-pub(crate) struct SignalMaskObject {
+/// A signal file whose references share its mask and status flags.
+pub(crate) struct SignalFileObject {
     mask: u64,
     status: StatusFlags,
 }
 
-impl SignalMaskObject {
-    /// Replaces the bits with `mask`.
-    pub(crate) fn set(&mut self, mask: u64) {
+impl SignalFileObject {
+    pub(crate) fn set_mask(&mut self, mask: u64) {
         self.mask = mask;
     }
 
@@ -31,7 +30,7 @@ impl SignalMaskObject {
         self.mask
     }
 
-    /// Returns the mask's access mode and status flags.
+    /// Returns the file's access mode and status flags.
     pub(crate) fn get_status_flags(&self) -> FileStatusFlags {
         self.status.get(FileAccessMode::ReadWrite)
     }

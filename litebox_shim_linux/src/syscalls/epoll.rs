@@ -9,11 +9,12 @@ use litebox::{
         Events,
         wait::{WaitContext, WaitError},
     },
-    guest_fd::{FdIoError, readiness_events},
+    guest_fd::{FdReadinessWait, readiness_events},
 };
 use litebox_broker_protocol::{
     ObjectHandle,
-    fd::{FD_POLL_BITMAP_SIZE, FdKind, GuestFd},
+    error::ErrorCode,
+    fd::{FD_POLL_BITMAP_SIZE, FdPollEvent, FdPollState, GuestFd},
     readiness::ReadinessFlags,
     readiness_queue::{ReadinessQueueEntryFlags, ReadinessQueueInterest},
 };
@@ -87,8 +88,12 @@ struct PollEntry {
     mask: Events,
     revents: Events,
     object: Option<ObjectHandle>,
-    /// Whether `fd` referred to a signal file at the last scan.
-    is_signalfd: bool,
+}
+
+enum PollState {
+    Complete,
+    WaitForFd,
+    WaitForAnyWake,
 }
 
 impl PollSet {
@@ -126,7 +131,6 @@ impl PollSet {
             mask: mask | Events::ALWAYS_POLLED,
             revents: Events::empty(),
             object: None,
-            is_signalfd: false,
         });
         Ok(())
     }
@@ -137,78 +141,97 @@ impl PollSet {
         task: &Task<P>,
         nfds: u32,
     ) -> Result<(), Errno> {
-        let litebox = &task.global.litebox;
-        let mut wait = litebox.fd_readiness_wait(cx);
-        let pending_child = task.pending_fd_child();
+        let mut wait = task.global.litebox.fd_readiness_wait(cx);
         let mut samples = Vec::new();
+        let mut state = Ok(PollState::WaitForAnyWake);
+        let waited = cx.wait_until(|| {
+            if matches!(state, Ok(PollState::WaitForFd)) && !wait.is_notified() {
+                return false;
+            }
+            state = self.scan(cx, task, nfds, &mut wait, &mut samples);
+            matches!(state, Ok(PollState::Complete) | Err(_))
+        });
+        match waited {
+            Ok(()) => state
+                .map(|_| ())
+                .map_err(|error| fd_errno(error, Errno::ENOMEM)),
+            Err(WaitError::TimedOut) => Ok(()),
+            Err(WaitError::Interrupted) => Err(Errno::ERESTARTNOHAND),
+        }
+    }
+
+    fn scan<P: ShimPlatform>(
+        &mut self,
+        cx: &WaitContext<'_, P>,
+        task: &Task<P>,
+        nfds: u32,
+        wait: &mut FdReadinessWait<P>,
+        samples: &mut Vec<FdPollEvent>,
+    ) -> Result<PollState, ErrorCode> {
         loop {
             let sequence = wait.begin_scan();
-            litebox
-                .poll_fds(
-                    pending_child,
-                    nfds,
-                    &self.bitmap,
-                    self.distinct,
-                    &mut samples,
-                )
-                .map_err(|error| fd_errno(error, Errno::ENOMEM))?;
-            let mut ready = false;
-            let mut signalfds = false;
-            for entry in &mut self.entries {
-                entry.object = None;
-                entry.is_signalfd = false;
-                entry.revents = match entry.fd {
-                    None => Events::empty(),
-                    Some(fd) => match samples.binary_search_by_key(&fd, |sample| sample.fd) {
-                        Ok(index) => {
-                            let sample = samples[index];
-                            entry.object = Some(sample.object);
-                            match task.files.borrow().fd(fd) {
-                                // A signal file's readiness is the polling thread's pending
-                                // signals, which the broker cannot see.
-                                Ok(info)
-                                    if info.kind == FdKind::SignalMask
-                                        && info.handle == sample.object =>
-                                {
-                                    entry.is_signalfd = true;
-                                    signalfds = true;
-                                    task.signalfd_poll(fd) & entry.mask
-                                }
-                                _ => readiness_events(sample.readiness) & entry.mask,
-                            }
-                        }
-                        Err(_) => Events::NVAL,
-                    },
-                };
-                ready |= !entry.revents.is_empty();
-            }
-            if ready {
-                return Ok(());
+            task.global.litebox.poll_fds(
+                task.pending_fd_child(),
+                nfds,
+                &self.bitmap,
+                self.distinct,
+                samples,
+            )?;
+            let state = self.apply_samples(task, samples);
+            if matches!(state, PollState::Complete)
+                || (cx.deadline().is_some() && cx.remaining_timeout().is_none())
+            {
+                return Ok(PollState::Complete);
             }
             let interests = self
                 .entries
                 .iter()
-                .filter(|entry| !entry.is_signalfd)
                 .filter_map(|entry| Some((entry.object?, entry.mask)));
-            // A signal, even a blocked one, or a replaced mask wakes this thread without ending
-            // the wait, so check the signal files again on each wakeup.
-            let entries = &self.entries;
-            let retry = || {
-                signalfds
-                    && entries.iter().any(|entry| {
-                        entry.is_signalfd
-                            && entry
-                                .fd
-                                .is_some_and(|fd| !(task.signalfd_poll(fd) & entry.mask).is_empty())
-                    })
-            };
-            match wait.wait_or(cx, sequence, interests, retry) {
-                Ok(()) => {}
-                Err(FdIoError::Wait(WaitError::TimedOut)) => return Ok(()),
-                Err(FdIoError::Wait(WaitError::Interrupted)) => return Err(Errno::ERESTARTNOHAND),
-                Err(FdIoError::Broker(error)) => return Err(fd_errno(error, Errno::ENOMEM)),
-                Err(_) => return Err(Errno::EIO),
+            let missed = wait.arm(sequence, interests)?;
+            if !missed {
+                return Ok(state);
             }
+        }
+    }
+
+    fn apply_samples<P: ShimPlatform>(
+        &mut self,
+        task: &Task<P>,
+        samples: &[FdPollEvent],
+    ) -> PollState {
+        let mut ready = false;
+        let mut pending = None;
+        for entry in &mut self.entries {
+            entry.object = None;
+            entry.revents = match entry.fd {
+                None => Events::empty(),
+                Some(fd) => match samples.binary_search_by_key(&fd, |sample| sample.fd) {
+                    Ok(index) => match samples[index].state {
+                        FdPollState::Ready { object, flags } => {
+                            entry.object = Some(object);
+                            readiness_events(flags) & entry.mask
+                        }
+                        FdPollState::SignalMask(mask) => {
+                            let signals = *pending.get_or_insert_with(|| task.signalfd_pending());
+                            if signals & mask != 0 {
+                                Events::IN & entry.mask
+                            } else {
+                                Events::empty()
+                            }
+                        }
+                    },
+                    Err(_) => Events::NVAL,
+                },
+            };
+            ready |= !entry.revents.is_empty();
+        }
+        if ready {
+            PollState::Complete
+        } else if pending.is_some() {
+            // Blocked signals and mask changes wake the thread without notifying an fd.
+            PollState::WaitForAnyWake
+        } else {
+            PollState::WaitForFd
         }
     }
 

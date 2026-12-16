@@ -4988,6 +4988,226 @@ mod tests {
     }
 
     #[test]
+    fn signalfd_reads_both_signal_queues_during_descriptor_replacement() {
+        use litebox_broker_protocol::fd::{DupTarget, FdOperation, FdResponse, GuestFd};
+        use litebox_common_linux::{
+            EfdFlags, Pollfd, SfdFlags, TimeParam,
+            errno::Errno,
+            signal::{SigSet, Signal, SignalfdSiginfo},
+        };
+        use zerocopy::IntoBytes as _;
+
+        let set = SigSet::empty().with(Signal::SIGUSR1).with(Signal::SIGUSR2);
+        run_with_unwatched_signals(set, |task| {
+            let event = task.sys_eventfd2(0, EfdFlags::NONBLOCK).unwrap();
+            let signal = task
+                .sys_signalfd4(
+                    -1,
+                    UserPtr::from_ptr(&raw const set),
+                    size_of::<SigSet>(),
+                    SfdFlags::NONBLOCK,
+                )
+                .unwrap();
+            // Model dup2 after the broker replaces the file but before the shim caches its reply.
+            let response = task
+                .fd_request(FdOperation::Duplicate {
+                    fd: GuestFd(signal),
+                    target: DupTarget::Exact {
+                        number: GuestFd(event),
+                        distinct: false,
+                    },
+                    cloexec: false,
+                })
+                .unwrap();
+            assert!(matches!(response, FdResponse::Installed { .. }));
+            let fd = event.cast_signed();
+            let mut records = [SignalfdSiginfo::default(), SignalfdSiginfo::default()];
+            assert_eq!(
+                task.sys_read(fd, records.as_mut_bytes(), None),
+                Err(Errno::EAGAIN)
+            );
+            task.sys_tkill(task.tid(), Signal::SIGUSR2.as_i32())
+                .unwrap();
+            let mut poll = Pollfd {
+                fd,
+                events: 1,
+                revents: 0,
+            };
+            assert_eq!(
+                task.sys_poll(
+                    UserPtrMut::from_ptr(&raw mut poll),
+                    1,
+                    TimeParam::Milliseconds(0)
+                ),
+                Ok(1)
+            );
+            assert_eq!(poll.revents, 1);
+            send_unnotified_process_signal(task, Signal::SIGUSR1);
+            assert_eq!(
+                task.sys_read(fd, records.as_mut_bytes(), None),
+                Ok(size_of_val(&records))
+            );
+            assert_eq!(
+                records[0].ssi_signo,
+                Signal::SIGUSR2.as_i32().cast_unsigned()
+            );
+            assert_eq!(
+                records[1].ssi_signo,
+                Signal::SIGUSR1.as_i32().cast_unsigned()
+            );
+        });
+    }
+
+    #[test]
+    fn signalfd_poll_rechecks_mask_before_sleep() {
+        use crate::syscalls::epoll::PollSet;
+        use crate::syscalls::tests::{TestPlatform, block_and_raise};
+        use litebox::event::Events;
+        use litebox::platform::ThreadProvider as _;
+        use litebox_broker_protocol::fd::GuestFd;
+        use litebox_common_linux::{
+            SfdFlags,
+            signal::{SigSet, Signal},
+        };
+
+        let leader = crate::syscalls::tests::init_platform();
+        let (checked, started) = mpsc::sync_channel(1);
+        let (release, resume) = mpsc::sync_channel(1);
+        let set_mask = |fd, signal| {
+            let set = SigSet::empty().with(signal);
+            leader
+                .sys_signalfd4(
+                    fd,
+                    UserPtr::from_ptr(&raw const set),
+                    size_of::<SigSet>(),
+                    SfdFlags::empty(),
+                )
+                .unwrap()
+                .cast_signed()
+        };
+        let fd = set_mask(-1, Signal::SIGUSR1);
+        let worker = leader.spawn_clone_for_test(move |poller| {
+            TestPlatform::run_test_thread(|| {
+                poller.handle_init_request(&mut litebox_common_linux::PtRegs::default());
+                block_and_raise(&poller, Signal::SIGUSR2);
+                let check = FirstCheck {
+                    task: &poller,
+                    first: core::cell::Cell::new(true),
+                    checked,
+                    resume,
+                };
+                let cx = poller
+                    .wait_cx()
+                    .with_check_for_interrupt(&check)
+                    .with_timeout(Duration::from_secs(30));
+                let mut poll = PollSet::with_capacity(1).unwrap();
+                let fd = GuestFd::try_from(fd).unwrap();
+                poll.add_fd(Some(fd), Events::IN).unwrap();
+                poll.wait(&cx, &poller, 1).unwrap();
+                assert_eq!(poll.revents().next(), Some((Some(fd), Events::IN)));
+            });
+        });
+        started
+            .recv_timeout(Duration::from_secs(30))
+            .expect("poll did not enter wait");
+        assert_eq!(set_mask(fd, Signal::SIGUSR2), fd);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn signalfd_short_reads_release_the_retained_file() {
+        use litebox_common_linux::{
+            SfdFlags,
+            errno::Errno,
+            signal::{SigSet, Signal},
+        };
+
+        let task = crate::syscalls::tests::init_platform();
+        let set = SigSet::empty().with(Signal::SIGUSR1);
+        let fd = task
+            .sys_signalfd4(
+                -1,
+                UserPtr::from_ptr(&raw const set),
+                size_of::<SigSet>(),
+                SfdFlags::empty(),
+            )
+            .unwrap()
+            .cast_signed();
+        for _ in 0..=crate::syscalls::test_broker::MAX_TEST_BROKER_REFERENCES {
+            assert_eq!(task.sys_read(fd, &mut [0u8; 1], None), Err(Errno::EINVAL));
+        }
+    }
+
+    #[test]
+    fn signalfd_blocked_read_survives_dup2() {
+        use crate::syscalls::tests::{TestPlatform, sigprocmask};
+        use litebox::platform::ThreadProvider as _;
+        use litebox_broker_protocol::fd::{FdIoTarget, FdOperation, FdRequest};
+        use litebox_common_linux::{
+            EfdFlags, SfdFlags,
+            signal::{SigSet, SigmaskHow, Signal, SignalfdSiginfo},
+        };
+        use zerocopy::IntoBytes as _;
+
+        let (leader, reader, started, release) = tasks_with_blocking_calls(
+            |op| {
+                matches!(
+                    op,
+                    BrokerOperation::Fd(FdRequest {
+                        operation: FdOperation::SignalMask {
+                            file: FdIoTarget::Retry(_),
+                            ..
+                        },
+                        ..
+                    })
+                )
+            },
+            |_| {},
+        );
+        let set = SigSet::empty().with(Signal::SIGUSR1);
+        let fd = leader
+            .sys_signalfd4(
+                -1,
+                UserPtr::from_ptr(&raw const set),
+                size_of::<SigSet>(),
+                SfdFlags::empty(),
+            )
+            .unwrap()
+            .cast_signed();
+        let replacement = leader
+            .sys_eventfd2(0, EfdFlags::NONBLOCK)
+            .unwrap()
+            .cast_signed();
+        let tid = reader.tid();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            TestPlatform::run_test_thread(|| {
+                sigprocmask(&reader, SigmaskHow::SIG_BLOCK, set);
+                let mut record = SignalfdSiginfo::default();
+                let n = reader.sys_read(fd, record.as_mut_bytes(), None);
+                done.send((n, record.ssi_signo)).unwrap();
+            });
+        });
+        let timeout = Duration::from_secs(30);
+        started
+            .recv_timeout(timeout)
+            .expect("reader did not enter wait");
+        leader.sys_dup(replacement, Some(fd), None).unwrap();
+        leader.sys_tkill(tid, Signal::SIGUSR1.as_i32()).unwrap();
+        drop(started);
+        drop(release);
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap(),
+            (
+                Ok(size_of::<SignalfdSiginfo>()),
+                Signal::SIGUSR1.as_i32().cast_unsigned()
+            )
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn sigtimedwait_takes_thread_signal_before_unnotified_process_signal() {
         use litebox_common_linux::{
             Timespec,

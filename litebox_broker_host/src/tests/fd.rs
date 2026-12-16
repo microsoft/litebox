@@ -211,7 +211,7 @@ fn descriptor_tables_copy_and_commit_exec() {
 }
 
 #[test]
-fn signal_mask_retries_keep_the_open_file_and_consume_each_id() {
+fn signal_mask_read_keeps_the_open_file_until_canceled() {
     let (broker, _) = test_broker();
     let process = broker
         .create_process(CallerCredential::Unauthenticated)
@@ -221,7 +221,7 @@ fn signal_mask_retries_keep_the_open_file_and_consume_each_id() {
     let create = BrokerOperation::Fd(FdRequest {
         pending_child: None,
         operation: FdOperation::Create {
-            object: FdCreate::SignalMask {
+            object: FdCreate::SignalFile {
                 mask: 7,
                 flags: FileOpenFlags::NONE,
             },
@@ -233,28 +233,28 @@ fn signal_mask_retries_keep_the_open_file_and_consume_each_id() {
     else {
         panic!("signal mask creation failed");
     };
-    let read = |target| {
-        let FdResponse::SignalMask {
-            mask,
-            retry: Some(id),
-            ..
-        } = process
-            .fd_signal_mask(target, SignalMaskOperation::Query { retain: true })
-            .unwrap()
-        else {
-            panic!("expected a retained signal mask");
-        };
-        assert_eq!(mask, 7);
-        id
+    let read = fd_io_operation(io_target(first), 0, 128, false, false);
+    let BrokerResult::Fd(FdResponse::SignalMask {
+        mask: 7,
+        retry: Some(id),
+        ..
+    }) = handle_request(&process, read, &buffers, &readiness).unwrap()
+    else {
+        panic!("expected a retained signal mask");
     };
-    let first_id = read(io_target(first));
     process.close_fd(first.number).unwrap();
-    let next_id = read(FdIoTarget::Retry(first_id));
+    let retry = FdIoTarget::Retry(id);
     assert_eq!(
-        process.cancel_fd_io(first_id),
-        Err(BrokerError::UnknownObject)
+        process.fd_signal_mask(retry, SignalMaskOperation::Set(0)),
+        Err(BrokerError::InvalidArgument)
     );
-    process.cancel_fd_io(next_id).unwrap();
+    let refresh = || process.fd_signal_mask(retry, SignalMaskOperation::Query);
+    assert!(matches!(
+        refresh(),
+        Ok(FdResponse::SignalMask { mask: 7, .. })
+    ));
+    process.cancel_fd_io(id).unwrap();
+    assert_eq!(refresh(), Err(BrokerError::UnknownObject));
 }
 
 #[test]

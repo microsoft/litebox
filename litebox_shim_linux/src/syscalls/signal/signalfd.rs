@@ -3,10 +3,10 @@
 
 //! Signal files.
 
-use litebox::event::Events;
 use litebox::event::wait::WaitError;
+use litebox::guest_fd::SignalMaskReader;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdIoTarget, FdKind, FdOperation, FdResponse, GuestFd, SignalMaskOperation,
+    FdCreate, FdInfo, FdKind, FdOperation, FdResponse, SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_common_linux::SfdFlags;
@@ -16,33 +16,10 @@ use litebox_platform::buffer::ReadBuffer;
 use zerocopy::IntoBytes as _;
 
 use super::read_user_sigset;
+use crate::syscalls::fd_cache::fd_errno;
 use crate::{ShimPlatform, Task, UserPtr};
 
 const RECORD_SIZE: usize = size_of::<SignalfdSiginfo>();
-
-/// A signal file's mask and status, as the broker reported them.
-struct SignalfdState {
-    mask: SigSet,
-    nonblocking: bool,
-    /// The ID under which the broker retains the open file, if asked to.
-    retry: Option<u64>,
-}
-
-/// Releases a signal file the broker retains for a read, once the read ends.
-struct RetainedSignalfd<'a, Platform: ShimPlatform> {
-    task: &'a Task<Platform>,
-    state: Result<SignalfdState, Errno>,
-}
-
-impl<Platform: ShimPlatform> Drop for RetainedSignalfd<'_, Platform> {
-    fn drop(&mut self) {
-        if let Ok(state) = &self.state
-            && let Some(retry) = state.retry
-        {
-            let _ = self.task.fd_request(FdOperation::CancelIo(retry));
-        }
-    }
-}
 
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscalls `signalfd` and `signalfd4`.
@@ -73,7 +50,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         };
         Ok(self
             .create_fds(
-                FdCreate::SignalMask {
+                FdCreate::SignalFile {
                     mask: mask.as_u64(),
                     flags: status,
                 },
@@ -89,7 +66,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
     /// descriptor and `EINVAL` if it is another kind of file.
     fn signalfd_info(&self, fd: i32) -> Result<FdInfo, Errno> {
         match self.fd(fd)? {
-            info if info.kind == FdKind::SignalMask => Ok(info),
+            info if info.kind == FdKind::SignalFile => Ok(info),
             info if info.kind == FdKind::File => {
                 match self.fd_request(FdOperation::GetStatus(info.number))? {
                     FdResponse::Status(status) if status.flags.contains(FileOpenFlags::PATH) => {
@@ -102,56 +79,41 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    fn signalfd_state(
-        &self,
-        file: FdIoTarget,
-        operation: SignalMaskOperation,
-    ) -> Result<SignalfdState, Errno> {
-        let FdResponse::SignalMask { mask, flags, retry } =
-            self.fd_request(FdOperation::SignalMask { file, operation })?
-        else {
-            return Err(Errno::EIO);
-        };
-        Ok(SignalfdState {
-            mask: SigSet::from_u64(mask),
-            nonblocking: flags.contains(FileOpenFlags::NONBLOCKING),
-            retry,
-        })
-    }
-
     /// Replaces the mask of the signal file `info`, waking this process's readers and pollers to
     /// check it, like Linux.
     fn set_signalfd_mask(&self, info: FdInfo, mask: SigSet) -> Result<(), Errno> {
-        self.signalfd_state(info.into(), SignalMaskOperation::Set(mask.as_u64()))?;
+        let FdResponse::SignalMask { .. } = self.fd_request(FdOperation::SignalMask {
+            file: info.into(),
+            operation: SignalMaskOperation::Set(mask.as_u64()),
+        })?
+        else {
+            return Err(Errno::EIO);
+        };
         self.interrupt_siblings();
         Ok(())
     }
 
-    /// Reads the signals pending for this thread or its process that the signal file `info`
+    /// Reads the signals pending for this thread or its process that the signal file
     /// selects, as one `signalfd_siginfo` record each, waiting for one unless it is nonblocking.
     ///
     /// Like Linux, a read keeps using the open file it started with even if its descriptor is
     /// closed or reused meanwhile.
     pub(crate) fn read_signalfd(
         &self,
-        info: FdInfo,
         mut buf: impl ReadBuffer,
+        reader: &SignalMaskReader,
     ) -> Result<usize, Errno> {
         let capacity = buf.len() / RECORD_SIZE;
         if capacity == 0 {
             return Err(Errno::EINVAL);
         }
-        let mut retained = RetainedSignalfd {
-            task: self,
-            state: self.signalfd_state(info.into(), SignalMaskOperation::Query { retain: true }),
-        };
+        let mut mask = Ok(SigSet::from_u64(reader.initial_mask));
         let mut count = 0;
         loop {
-            let state = retained.state.as_ref().map_err(|error| *error)?;
-            // Like `rt_sigtimedwait`, the first take also sees the signals other processes sent
-            // before this process was notified of them.
+            let selected = mask?;
+            self.take_signals(true);
             while count < capacity
-                && let Some((_, siginfo)) = self.take_next_pending_signal(!state.mask, count == 0)
+                && let Some((_, siginfo)) = self.take_next_pending_signal(!selected, false)
             {
                 let record = SignalfdSiginfo::from(&siginfo);
                 if buf
@@ -170,24 +132,19 @@ impl<Platform: ShimPlatform> Task<Platform> {
             if count > 0 {
                 return Ok(count * RECORD_SIZE);
             }
-            if state.nonblocking {
+            if !reader.is_blocking() {
                 return Err(Errno::EAGAIN);
             }
-            let mut retry = state.retry.ok_or(Errno::EIO)?;
             self.wait_cx()
                 .wait_until(|| {
-                    retained.state = self.signalfd_state(
-                        FdIoTarget::Retry(retry),
-                        SignalMaskOperation::Query { retain: true },
-                    );
-                    let Ok(state) = &retained.state else {
-                        return true;
-                    };
-                    let Some(next) = state.retry else {
-                        return true;
-                    };
-                    retry = next;
-                    self.signals_pending_in(state.mask)
+                    mask = reader
+                        .refresh()
+                        .map(SigSet::from_u64)
+                        .map_err(|error| fd_errno(error, Errno::ENOMEM));
+                    match mask {
+                        Ok(selected) => !(self.signalfd_pending_set() & selected).is_empty(),
+                        Err(_) => true,
+                    }
                 })
                 .map_err(|error| match error {
                     WaitError::Interrupted => Errno::ERESTARTSYS,
@@ -196,38 +153,23 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
-    /// Returns the poll events of the signal file `fd` for this thread: readable while a
-    /// signal it selects is pending for this thread or its process.
-    pub(crate) fn signalfd_poll(&self, fd: GuestFd) -> Events {
-        let file = FdIoTarget::Number { fd, offset: None };
-        let mask = match self.signalfd_state(file, SignalMaskOperation::Query { retain: false }) {
-            Ok(state) => state.mask,
-            Err(Errno::EBADF) => return Events::NVAL,
-            Err(_) => return Events::ERR,
-        };
-        if self.signals_pending_in(mask) {
-            return Events::IN;
-        }
+    pub(crate) fn signalfd_pending(&self) -> u64 {
         self.take_signals(true);
-        if self.signals_pending_in(mask) {
-            Events::IN
-        } else {
-            Events::empty()
-        }
+        self.signalfd_pending_set().as_u64()
     }
 
-    /// Returns whether a signal in `set` is pending for this thread or its process, after
+    /// Returns the signals pending for this thread or its process, after
     /// queueing the signals this process has been notified of.
     ///
     /// Waits must queue them in their condition: a wait queues them only in its interrupt check,
     /// after the condition, so a blocked signal it queues there would not end the wait.
-    fn signals_pending_in(&self, set: SigSet) -> bool {
+    fn signalfd_pending_set(&self) -> SigSet {
         self.queue_async_signals();
         let thread = self.signals.pending.borrow().lock().pending;
         let process = match &*self.signals.vfork_child_shared_pending.borrow() {
             Some(child_pending) => child_pending.pending,
             None => self.signals.shared_pending.lock().pending,
         };
-        !((thread | process) & set).is_empty()
+        thread | process
     }
 }

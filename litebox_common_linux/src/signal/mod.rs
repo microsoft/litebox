@@ -429,11 +429,9 @@ pub struct SignalfdSiginfo {
 impl From<&Siginfo> for SignalfdSiginfo {
     /// Copies the fields of `info` that its layout defines, like Linux's `signalfd_copyinfo`.
     fn from(info: &Siginfo) -> Self {
-        let data = info.data.as_bytes();
-        let u32_at =
-            |offset: usize| u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
-        let u64_at =
-            |offset: usize| u64::from_ne_bytes(data[offset..offset + 8].try_into().unwrap());
+        let [first, second, third, fourth, ..] = info.data.pad;
+        let address: u64 = zerocopy::transmute!([first, second]);
+        let value: u64 = zerocopy::transmute!([third, fourth]);
         let mut record = Self {
             ssi_signo: info.signo.cast_unsigned(),
             ssi_errno: info.errno,
@@ -446,7 +444,7 @@ impl From<&Siginfo> for SignalfdSiginfo {
         let own_layout = info.code > 0 && info.code < SI_KERNEL;
         match signal {
             Some(Signal::SIGCHLD) if own_layout => {
-                if let Ok((child, _)) = SiginfoChild::read_from_prefix(data) {
+                if let Ok((child, _)) = SiginfoChild::read_from_prefix(info.data.as_bytes()) {
                     record.ssi_pid = child.pid.cast_unsigned();
                     record.ssi_uid = child.uid;
                     record.ssi_status = child.status;
@@ -460,33 +458,29 @@ impl From<&Siginfo> for SignalfdSiginfo {
                 | Signal::SIGILL
                 | Signal::SIGFPE
                 | Signal::SIGTRAP,
-            ) if own_layout => record.ssi_addr = u64_at(0),
-            Some(Signal::SIGIO) if own_layout => {
-                record.ssi_band = u32_at(0);
-                record.ssi_fd = u32_at(8).cast_signed();
+            ) if own_layout => record.ssi_addr = address,
+            _ if (signal == Some(Signal::SIGIO) && own_layout) || info.code == SI_SIGIO => {
+                record.ssi_band = first;
+                record.ssi_fd = third.cast_signed();
             }
             Some(Signal::SIGSYS) if own_layout => {
-                record.ssi_call_addr = u64_at(0);
-                record.ssi_syscall = u32_at(8).cast_signed();
-                record.ssi_arch = u32_at(12);
+                record.ssi_call_addr = address;
+                record.ssi_syscall = third.cast_signed();
+                record.ssi_arch = fourth;
             }
             _ if info.code == SI_TIMER => {
-                record.ssi_tid = u32_at(0);
-                record.ssi_overrun = u32_at(4);
-                record.ssi_int = u32_at(8).cast_signed();
-                record.ssi_ptr = u64_at(8);
-            }
-            _ if info.code == SI_SIGIO => {
-                record.ssi_band = u32_at(0);
-                record.ssi_fd = u32_at(8).cast_signed();
+                record.ssi_tid = first;
+                record.ssi_overrun = second;
+                record.ssi_int = third.cast_signed();
+                record.ssi_ptr = value;
             }
             _ => {
-                record.ssi_pid = u32_at(0);
-                record.ssi_uid = u32_at(4);
+                record.ssi_pid = first;
+                record.ssi_uid = second;
                 // Like Linux, real-time layouts also report their value.
                 if info.code < 0 {
-                    record.ssi_int = u32_at(8).cast_signed();
-                    record.ssi_ptr = u64_at(8);
+                    record.ssi_int = third.cast_signed();
+                    record.ssi_ptr = value;
                 }
             }
         }

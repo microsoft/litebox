@@ -1600,7 +1600,7 @@ mod tests {
     #[test]
     fn fd_io_observes_only_its_endpoint_before_the_reply() {
         use crate::event::wait::{WaitError, WaitState};
-        use crate::guest_fd::FdIoError;
+        use crate::guest_fd::{FdIoError, FdReadResult};
         use std::sync::OnceLock;
 
         struct Channel(Arc<OnceLock<Arc<BrokerPollableRegistry<MockPlatform>>>>);
@@ -1664,7 +1664,7 @@ mod tests {
                 None,
             )
         };
-        assert!(matches!(read(GuestFd(1)), Ok(0)));
+        assert!(matches!(read(GuestFd(1)), Ok(FdReadResult::Bytes(0))));
         assert!(matches!(
             read(GuestFd(2)),
             Err(FdIoError::Wait(WaitError::TimedOut))
