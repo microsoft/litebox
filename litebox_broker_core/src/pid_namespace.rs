@@ -293,6 +293,8 @@ impl PerNamespaceIds {
     /// doesn't free them. They are taken from the top-level namespace down, and
     /// if any namespace has none left, the IDs already taken are given back
     /// and this fails.
+    // TODO(verus): drop this allow once the proof releases the guard explicitly.
+    #[allow(clippy::let_and_return)]
     pub(crate) fn create(pid_namespace: &Arc<PidNamespace>) -> Result<Self> {
         let chain = pid_namespace.chain();
         let mut ids_by_namespace = Vec::new();
@@ -300,11 +302,17 @@ impl PerNamespaceIds {
             .try_reserve_exact(chain.len())
             .map_err(|_| BrokerError::OutOfMemory)?;
         for namespace in chain.iter().rev() {
-            match namespace.id_allocator.lock().allocate() {
+            let allocation = {
+                let mut allocator = namespace.id_allocator.lock();
+                let allocation = allocator.allocate();
+                allocation
+            };
+            match allocation {
                 Ok(id) => ids_by_namespace.push((Arc::clone(namespace), id)),
                 Err(error) => {
-                    for (namespace, id) in &ids_by_namespace {
-                        namespace.id_allocator.lock().release(id.value());
+                    for (namespace, id) in ids_by_namespace {
+                        let mut allocator = namespace.id_allocator.lock();
+                        allocator.release_id(id);
                     }
                     return Err(error);
                 }
@@ -345,7 +353,7 @@ impl PerNamespaceIds {
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = (&Arc<PidNamespace>, u32)> {
         self.ids_by_namespace
             .iter()
-            .map(|(namespace, id)| (namespace, id.value()))
+            .map(|entry: &(Arc<PidNamespace>, Id)| (&entry.0, entry.1.value()))
     }
 
     /// Adds a user of every ID, so none is reused until a matching
