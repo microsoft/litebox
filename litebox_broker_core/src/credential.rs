@@ -401,6 +401,7 @@ mod tests {
             root.read_credential(pending),
             Err(BrokerError::UnknownObject)
         );
+        child.complete_start().unwrap();
         assert_eq!(
             child.read_credential(thread(child.initial_thread_id())),
             Ok(prepared)
@@ -483,5 +484,60 @@ mod tests {
                 Err(BrokerError::UnknownObject)
             );
         }
+    }
+
+    #[test]
+    fn take_over_needs_the_initial_thread_itself() {
+        let broker = broker_with_launch(test_launch());
+        // The process, its initial thread and one more thread use every ID.
+        *broker.pid_namespace.id_allocator.lock() = crate::id::IdAllocator::new(3).unwrap();
+        let root = started_root(&broker);
+        let initial = root.initial_thread_id();
+        let taker = root.create_thread(initial).unwrap();
+        root.exit_thread(initial).unwrap();
+        // The initial thread's ID is free again, so a new thread reuses it.
+        let reused = root.create_thread(taker).unwrap();
+        assert_eq!(reused, initial);
+        let before = root.read_credential(thread(reused)).unwrap();
+        commit(
+            &root,
+            thread(taker),
+            CommitScope::Holder,
+            with_native(&before, 1),
+        )
+        .unwrap();
+
+        assert_eq!(
+            root.take_over_initial_thread(taker),
+            Err(BrokerError::UnknownObject)
+        );
+        // Nor may the thread that reused the initial thread's ID take over.
+        assert_eq!(
+            root.take_over_initial_thread(reused),
+            Err(BrokerError::UnknownObject)
+        );
+        assert_eq!(root.read_credential(thread(reused)), Ok(before));
+        assert!(root.read_credential(thread(taker)).is_ok());
+    }
+
+    #[test]
+    fn ending_process_refuses_credential_requests() {
+        let broker = broker_with_launch(test_launch());
+        let root = started_root(&broker);
+        let holder = thread(root.initial_thread_id());
+        let held = root.read_credential(holder).unwrap();
+
+        root.request_cancellation();
+
+        assert_eq!(root.read_credential(holder), Err(BrokerError::PeerClosed));
+        assert_eq!(
+            root.commit_credential(
+                holder,
+                held.version,
+                CommitScope::Holder,
+                with_native(&held, 1),
+            ),
+            Err(BrokerError::PeerClosed)
+        );
     }
 }

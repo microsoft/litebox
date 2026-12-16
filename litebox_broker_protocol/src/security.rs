@@ -269,7 +269,7 @@ wire_enum! {
         #[error("term binding holds more than MAX_BINDING principals")]
         BindingTooLarge,
         /// A term, subject or user names the reserved `UNMAPPED` domain.
-        #[error("term or subject names the UNMAPPED domain")]
+        #[error("term, subject or user names the UNMAPPED domain")]
         NamesUnmapped,
         /// A credential holds no slot, or more than [`MAX_SLOTS`].
         #[error("credential holds no slot or more than MAX_SLOTS")]
@@ -299,6 +299,9 @@ wire_enum! {
         /// [`MAX_CREDENTIAL_IDS`] ids.
         #[error("credential is too large to encode")]
         CredentialTooLarge,
+        /// A term holds a privilege bit this protocol does not define.
+        #[error("term holds an unknown privilege")]
+        UnknownPrivileges,
     }
 }
 

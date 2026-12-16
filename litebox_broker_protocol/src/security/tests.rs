@@ -49,13 +49,9 @@ impl Rng {
 const MODEL_DOMAINS: u32 = 3;
 const MODEL_IDS: u32 = 6;
 const TAIL: u32 = 1 << MODEL_IDS;
-const PROBES: [u32; 9] = [0, 1, 2, 3, 4, 5, 6, 1000, u32::MAX];
+const TAIL_PROBES: [u32; 3] = [MODEL_IDS, 1000, u32::MAX];
 
 type Model = [u32; MODEL_DOMAINS as usize];
-
-fn model_bit(id: u32) -> u32 {
-    if id < MODEL_IDS { 1 << id } else { TAIL }
-}
 
 fn ids_of(mask: u32) -> Vec<u32> {
     (0..MODEL_IDS).filter(|id| mask & (1 << id) != 0).collect()
@@ -82,10 +78,18 @@ fn pattern_of(model: &Model) -> Pattern {
 fn model_of(pattern: &Pattern) -> Model {
     let mut model = [0; MODEL_DOMAINS as usize];
     for (domain, mask) in (0..MODEL_DOMAINS).zip(&mut model) {
-        for id in PROBES {
-            if pattern.contains(Principal::new(DomainId(domain), id)) {
-                *mask |= model_bit(id);
-            }
+        let held = |id| pattern.contains(Principal::new(DomainId(domain), id));
+        for id in (0..MODEL_IDS).filter(|&id| held(id)) {
+            *mask |= 1 << id;
+        }
+        // Every tail id must agree, so a pattern wrong about one of them doesn't match the model.
+        let tail = TAIL_PROBES.map(held);
+        assert!(
+            tail.iter().all(|&h| h == tail[0]),
+            "{pattern:?} splits the tail"
+        );
+        if tail[0] {
+            *mask |= TAIL;
         }
     }
     model
@@ -557,7 +561,12 @@ fn delegable_part_offers_choices_and_release() {
     assert_eq!(part, root_term());
     let placer = Subject::new(user(0), group(0));
     assert!(root.delegates(&placer, &part, None));
-    assert!(term.delegates(&posix_subject(), &term.delegable_part(None), None));
+    let placer = Subject {
+        deny_only: groups([20]),
+        ..posix_subject()
+    };
+    assert!(term.admits(&placer));
+    assert!(term.delegates(&placer, &term.delegable_part(None), None));
 }
 
 #[test]
@@ -649,6 +658,11 @@ fn validation_bounds_binding_and_refuses_unmapped() {
     for change in refused {
         assert_eq!(with(change), Err(SecurityError::NamesUnmapped));
     }
+    let unknown = Privileges::from_bits_retain(!Privileges::all().bits());
+    assert_eq!(
+        with(&|t| t.privileges = Privileges::READ_ANY | unknown),
+        Err(SecurityError::UnknownPrivileges)
+    );
     assert_eq!(Term::run_as_owner(user(1)).validate(), Ok(()));
     assert_eq!(root_term().validate(), Ok(()));
 }
@@ -766,6 +780,15 @@ fn credential_validation_bounds_encoded_size_and_ids() {
     }
     assert!(credential.encoded_len() < MAX_CREDENTIAL_SIZE as usize);
     assert_eq!(credential.validate(), Ok(()));
+    // A longer shared list still encodes once, but every slot counts its ids.
+    for slot in &mut credential.slots {
+        slot.identities = groups(0..164_000);
+    }
+    assert!(credential.encoded_len() < MAX_CREDENTIAL_SIZE as usize);
+    assert_eq!(
+        credential.validate(),
+        Err(SecurityError::CredentialTooLarge)
+    );
 }
 
 #[test]
