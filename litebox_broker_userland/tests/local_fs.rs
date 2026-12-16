@@ -1371,6 +1371,122 @@ fn root_relative_symlink_targets_name_guest_paths() {
     assert!(local.read_link(USER, None, "/drive").is_err());
 }
 
+/// With verbatim links, a guest's symlink keeps its target as given, which the guest's namespace
+/// resolves: an absolute one from the guest's root, here this backend's, never the host's file.
+/// Without them, a guest makes none: its target would be translated by the host's paths.
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_symlinks_keep_their_targets_and_never_reach_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("target"), b"inside").unwrap();
+    let outside = temp.path().join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    let translating: Resolver<TestPlatform, _> = Resolver::new(backend(&root));
+    assert!(matches!(
+        translating.symlink(USER, "target", None, "/relative"),
+        Err(SymlinkError::NotSupported)
+    ));
+    let local: Resolver<TestPlatform, _> = Resolver::new(backend(&root).with_verbatim_links());
+    let links = [
+        ("target", "/relative"),
+        (outside.to_str().unwrap(), "/absolute"),
+        ("../outside", "/climb"),
+    ];
+    for (target, link) in links {
+        local.symlink(USER, target, None, link).unwrap();
+        let host = fs::read_link(root.join(&link[1..])).unwrap();
+        assert_eq!(host, Path::new(target), "{link}");
+        assert_eq!(local.read_link(USER, None, link).unwrap(), target, "{link}");
+    }
+    let mut file = local
+        .open(USER, None, "/relative", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let mut buf = [0; 6];
+    assert_eq!(local.read(&mut file, &mut buf, Some(0)).unwrap(), 6);
+    assert_eq!(&buf, b"inside");
+    for link in ["/absolute", "/climb"] {
+        let opened = local.open(USER, None, link, OFlags::RDONLY, Mode::empty());
+        assert!(opened.is_err(), "{link}");
+    }
+    assert!(matches!(
+        local.symlink(USER, "target", None, "/relative"),
+        Err(SymlinkError::AlreadyExists)
+    ));
+}
+
+/// With verbatim links, a guest's absolute target names the guest's path, even one that is also a
+/// mounted directory's on the host.
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_symlinks_name_guest_paths_that_host_paths_overlap() {
+    let temp = tempfile::tempdir().unwrap();
+    let [data, other] = ["data", "other"].map(|name| {
+        let dir = temp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("file"), name).unwrap();
+        fs::canonicalize(dir).unwrap()
+    });
+    // `other` at the guest path that is `data`'s on the host.
+    let data_path = data.to_str().unwrap();
+    let composer = Composer::<TestPlatform>::builder()
+        .try_mount("/work", |ids| {
+            LocalFs::new(&data, ids).map(LocalFs::with_verbatim_links)
+        })
+        .unwrap()
+        .try_mount(data_path, |ids| LocalFs::new(&other, ids))
+        .unwrap()
+        .build()
+        .unwrap();
+    let resolver: Resolver<TestPlatform, _> = Resolver::new(composer);
+    let target = format!("{data_path}/file");
+    resolver.symlink(USER, &target, None, "/work/link").unwrap();
+    assert_eq!(
+        resolver.read_link(USER, None, "/work/link").unwrap(),
+        target
+    );
+    let mut file = resolver
+        .open(USER, None, "/work/link", OFlags::RDONLY, Mode::empty())
+        .unwrap();
+    let mut buf = [0; 5];
+    assert_eq!(resolver.read(&mut file, &mut buf, Some(0)).unwrap(), 5);
+    assert_eq!(&buf, b"other");
+}
+
+/// With verbatim links, host links read back as stored, for the guest to resolve: no target is
+/// translated by the host's paths.
+#[cfg(target_os = "linux")]
+#[test]
+fn verbatim_links_read_back_as_stored() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("target"), b"inside").unwrap();
+    let alternative = temp.path().join("alternative");
+    symlink(root.join("target"), &alternative).unwrap();
+    let links = [
+        ("relative", PathBuf::from("target")),
+        ("absolute", root.join("target")),
+        ("tool", alternative),
+    ];
+    for (link, target) in &links {
+        symlink(target, root.join(link)).unwrap();
+    }
+    let local = LocalFs::new(&root, InodeAllocators::new().next()).unwrap();
+    let local: Resolver<TestPlatform, _> = Resolver::new(local.with_verbatim_links());
+    for (link, target) in &links {
+        let path = format!("/{link}");
+        assert_eq!(
+            local.read_link(USER, None, &path).unwrap(),
+            target.to_str().unwrap()
+        );
+        // The guest, rooted here, has only `target`.
+        let opened = local.open(USER, None, &path, OFlags::RDONLY, Mode::empty());
+        assert_eq!(opened.is_ok(), *link == "relative", "{link}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_directory_is_not_an_empty_listing() {
