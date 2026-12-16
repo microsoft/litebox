@@ -2722,6 +2722,7 @@ fn litebox_resource_kind(resource: litebox_common_linux::RlimitResource) -> Opti
         RlimitResource::CPU => Some(ResourceKind::CpuTime),
         RlimitResource::NPROC => Some(ResourceKind::Tasks),
         RlimitResource::NOFILE => Some(ResourceKind::OpenFiles),
+        RlimitResource::FSIZE => Some(ResourceKind::FileSize),
         _ => None,
     }
 }

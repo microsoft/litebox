@@ -58,12 +58,14 @@ impl File {
         self.state.read(output, offset)
     }
 
+    /// Writes `input`, stopping a regular file at `size_limit`.
     pub(crate) fn write(
         &self,
         input: &dyn WriteBuffer,
         offset: Option<u64>,
+        size_limit: Option<u64>,
     ) -> ServiceResult<usize> {
-        self.state.write(input, offset)
+        self.state.write(input, offset, size_limit)
     }
 
     pub(crate) fn status(&self, process: &BrokerProcess) -> ServiceResult<FileStatus> {
@@ -264,9 +266,14 @@ trait OpenFile: Send + Sync {
         controlling_terminal: &dyn Fn() -> Option<Arc<dyn TerminalEndpoint>>,
     ) -> ServiceResult<File>;
     fn read(&self, output: &mut dyn ReadBuffer, offset: Option<u64>) -> ServiceResult<usize>;
-    fn write(&self, input: &dyn WriteBuffer, offset: Option<u64>) -> ServiceResult<usize>;
+    fn write(
+        &self,
+        input: &dyn WriteBuffer,
+        offset: Option<u64>,
+        size_limit: Option<u64>,
+    ) -> ServiceResult<usize>;
     fn seek(&self, offset: i64, whence: FileSeekWhence) -> ServiceResult<u64>;
-    fn truncate(&self, length: u64) -> ServiceResult<()>;
+    fn truncate(&self, length: u64, size_limit: Option<u64>) -> ServiceResult<()>;
     fn sync(&self, data_only: bool) -> ServiceResult<()>;
     fn map_shared(&self) -> ServiceResult<SharedMapping>;
     fn lock(self: Arc<Self>, operation: FileLockOperation) -> ServiceResult<()>;
@@ -335,7 +342,12 @@ impl OpenFile for PathOnlyObject {
         Ok(Err(FileError::AccessNotAllowed))
     }
 
-    fn write(&self, _input: &dyn WriteBuffer, _offset: Option<u64>) -> ServiceResult<usize> {
+    fn write(
+        &self,
+        _input: &dyn WriteBuffer,
+        _offset: Option<u64>,
+        _size_limit: Option<u64>,
+    ) -> ServiceResult<usize> {
         Ok(Err(FileError::AccessNotAllowed))
     }
 
@@ -343,7 +355,7 @@ impl OpenFile for PathOnlyObject {
         Ok(Err(FileError::AccessNotAllowed))
     }
 
-    fn truncate(&self, _length: u64) -> ServiceResult<()> {
+    fn truncate(&self, _length: u64, _size_limit: Option<u64>) -> ServiceResult<()> {
         Ok(Err(FileError::AccessNotAllowed))
     }
 
@@ -980,7 +992,12 @@ where
         Ok(Ok(read))
     }
 
-    fn write(&self, input: &dyn WriteBuffer, offset: Option<u64>) -> ServiceResult<usize> {
+    fn write(
+        &self,
+        input: &dyn WriteBuffer,
+        offset: Option<u64>,
+        size_limit: Option<u64>,
+    ) -> ServiceResult<usize> {
         let Ok(offset) = checked_offset(offset, input.len()) else {
             return Ok(Err(FileError::InvalidOffset));
         };
@@ -991,7 +1008,7 @@ where
                 return Ok(Err(FileError::AccessNotAllowed));
             }
             self.resolver
-                .write_without_position_update(&entry, input, offset)
+                .write_without_position_update(&entry, input, offset, size_limit)
                 .map(|(written, _)| written)
         } else {
             drop(entry);
@@ -999,7 +1016,8 @@ where
             if entry.is_path_only() {
                 return Ok(Err(FileError::AccessNotAllowed));
             }
-            self.resolver.write(&mut entry, input, offset)
+            self.resolver
+                .write_with_size_limit(&mut entry, input, offset, size_limit)
         };
         let written = match written {
             Ok(written) => written,
@@ -1038,7 +1056,7 @@ where
         Ok(Ok(u64::try_from(offset).map_err(|_| BrokerError::Internal)?))
     }
 
-    fn truncate(&self, length: u64) -> ServiceResult<()> {
+    fn truncate(&self, length: u64, size_limit: Option<u64>) -> ServiceResult<()> {
         let Ok(length) = usize::try_from(length) else {
             return Ok(Err(FileError::InvalidOffset));
         };
@@ -1048,7 +1066,7 @@ where
         }
         Ok(self
             .resolver
-            .truncate_without_position_update(&entry, length)
+            .truncate_without_position_update(&entry, length, size_limit)
             .map_err(file_truncate_error))
     }
 
@@ -1409,7 +1427,7 @@ pub fn write(
         return Err(BrokerError::ResourceExhausted);
     }
     let file = file(process, handle, ObjectRights::WRITE)?;
-    file.write(input, offset)
+    file.write(input, offset, process.file_size_limit()?)
 }
 
 /// Repositions the shared offset of a broker-owned open file.
@@ -1460,7 +1478,9 @@ pub fn fd_operation(
                     },
                 ));
             }
-            file.state.truncate(length)?.map(|()| FdResponse::Done)
+            file.state
+                .truncate(length, process.file_size_limit()?)?
+                .map(|()| FdResponse::Done)
         }
         FdFileOperation::Sync { data_only } => {
             file.state.sync(data_only)?.map(|()| FdResponse::Done)
@@ -2391,6 +2411,7 @@ fn file_write_error(error: WriteError) -> FileError {
         WriteError::NotAFile => FileError::NotFile,
         WriteError::NotForWriting => FileError::NotForWriting,
         WriteError::NoSpace => FileError::NoSpace,
+        WriteError::SizeLimitExceeded => FileError::SizeLimitExceeded,
         WriteError::ClosedFd | WriteError::Io | WriteError::WouldBlock | WriteError::Broker(_) => {
             FileError::Io
         }
@@ -2414,6 +2435,7 @@ fn file_truncate_error(error: TruncateError) -> FileError {
         TruncateError::IsTerminalDevice => FileError::IsTerminalDevice,
         TruncateError::Busy => FileError::Busy,
         TruncateError::NoSpace => FileError::NoSpace,
+        TruncateError::SizeLimitExceeded => FileError::SizeLimitExceeded,
         TruncateError::ClosedFd | TruncateError::Io => FileError::Io,
     }
 }
@@ -2739,6 +2761,95 @@ mod tests {
         assert!(
             matches!(process.fd_stat(fd).unwrap(), FdResponse::Stat(status) if status.size == 0)
         );
+    }
+
+    #[test]
+    fn file_size_limit_stops_writes_and_extending_truncation() {
+        use litebox_broker_protocol::fd::{FdFileOperation, FdIoMode, FdIoTarget};
+        use litebox_broker_protocol::process::{ResourceKind, ResourceLimit};
+
+        let resolver = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
+            InodeAllocators::new().next(),
+        ));
+        let (_, process, sink) = broker_with_rights(Arc::new(resolver), ObjectRights::all());
+        let open_file = |flags| {
+            let handle = open(
+                &process,
+                None,
+                "/file",
+                FileUser::ROOT,
+                FileAccessMode::ReadWrite,
+                FileOpenFlags::CREATE | flags,
+                FileMode::RUSR | FileMode::WUSR,
+                &sink,
+            )
+            .unwrap()
+            .unwrap();
+            install_file(&process, handle, &sink)
+        };
+        let set_limit = |soft| {
+            process
+                .set_resource_limit(
+                    process.id(),
+                    ResourceKind::FileSize,
+                    ResourceLimit::new(soft, ResourceLimit::INFINITY).unwrap(),
+                )
+                .unwrap();
+        };
+        let fd = open_file(FileOpenFlags::NONE);
+        let append = open_file(FileOpenFlags::APPEND);
+        set_limit(4);
+        let at = |fd, offset| FdIoTarget::Number { fd, offset };
+        let write = |target, bytes: &mut [u8]| {
+            let valid = u32::try_from(bytes.len()).unwrap();
+            process.fd_io(target, bytes, FdIoMode::Write { valid }, false)
+        };
+        let FdResponse::WriteRemainder {
+            retry,
+            transferred: 4,
+        } = write(at(fd, None), b"abcdefgh".to_vec().as_mut_slice()).unwrap()
+        else {
+            panic!("expected the write to stop at the limit");
+        };
+        assert_eq!(
+            write(FdIoTarget::Retry(retry), b"efgh".to_vec().as_mut_slice()),
+            Ok(FdResponse::FileFailed(FileError::SizeLimitExceeded))
+        );
+        // Bytes below the limit can still be overwritten, and empty writes always succeed.
+        assert_eq!(
+            write(at(fd, Some(1)), b"B".to_vec().as_mut_slice()),
+            Ok(FdResponse::Io(1))
+        );
+        assert_eq!(write(at(fd, None), &mut []), Ok(FdResponse::Io(0)));
+        // An append starts at the file's end, which is already at the limit.
+        assert_eq!(
+            write(at(append, None), b"z".to_vec().as_mut_slice()),
+            Ok(FdResponse::FileFailed(FileError::SizeLimitExceeded))
+        );
+
+        let truncate = |length| fd_operation(&process, fd, FdFileOperation::Truncate(length), None);
+        assert_eq!(
+            truncate(5),
+            Ok(FdResponse::FileFailed(FileError::SizeLimitExceeded))
+        );
+        assert_eq!(truncate(4), Ok(FdResponse::Done));
+        // Shrinking is allowed even when the file is already larger than the limit.
+        set_limit(1);
+        assert_eq!(truncate(3), Ok(FdResponse::Done));
+        assert!(
+            matches!(process.fd_stat(fd).unwrap(), FdResponse::Stat(status) if status.size == 3)
+        );
+        let mut contents = [0; 3];
+        assert_eq!(
+            process.fd_io(
+                at(fd, Some(0)),
+                contents.as_mut_slice(),
+                FdIoMode::Read,
+                false
+            ),
+            Ok(FdResponse::Io(3))
+        );
+        assert_eq!(&contents, b"aBc");
     }
 
     #[test]

@@ -1672,6 +1672,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         }
     }
 
+    /// Sends `SIGXFSZ` to this thread, from itself, if `result` is the `EFBIG` of growing a
+    /// file past `RLIMIT_FSIZE`.
+    pub(crate) fn send_sigxfsz_on_size_limit<T>(&self, result: &Result<T, Errno>, exceeded: bool) {
+        if exceeded && matches!(result, Err(Errno::EFBIG)) {
+            self.send_signal(Signal::SIGXFSZ, self.siginfo_from_self(Signal::SIGXFSZ));
+        }
+    }
+
     /// Sends a process-directed signal (stored in shared_pending).
     pub(crate) fn send_shared_signal(&self, signal: Signal, siginfo: Siginfo) {
         // The parent's flag even in a `vfork` window, unlike [`Self::is_init_process`], since
