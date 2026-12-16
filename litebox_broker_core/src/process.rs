@@ -37,11 +37,16 @@ use litebox_broker_protocol::{ObjectHandle, ProcessId, ThreadId};
 use spin::{Mutex, Once, rwlock::RwLock};
 
 #[cfg(verus_only)]
-use vlitebox_externals::{hashbrown_s::HashMapSpec, spin_s::LockGuardSpec};
+use crate::id::RegistrationToken;
+#[cfg(verus_only)]
+use vlitebox_externals::{
+    hashbrown_s::HashMapSpec,
+    spin_s::{ExplicitDrop, LockGuardSpec},
+};
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
-use vstd::std_specs::iter::IteratorSpec;
+use vstd::std_specs::iter::{IteratorSpec, zip_iter_fst, zip_iter_snd};
 
 #[cfg(verus_only)]
 #[path = "specs/external/process.rs"]
@@ -49,6 +54,8 @@ mod external_specs;
 
 #[cfg(verus_only)]
 include!("specs/process_s.rs");
+#[cfg(verus_only)]
+include!("proofs/process_p.rs");
 
 #[cfg(verus_only)]
 verus! {
@@ -235,6 +242,8 @@ pub(crate) struct BrokerThreadInfo {
     own_id: ThreadId,
     /// Whether this is its process's initial thread.
     initial: bool,
+    #[cfg(verus_only)]
+    registration: Tracked<RegistrationToken>,
 }
 
 /// Removes threads of one process from the namespaces' thread registries.
@@ -839,7 +848,14 @@ impl BrokerProcess {
 
     /// Returns this process's own PID namespace, the innermost one it has an ID
     /// in, whose processes it sees.
+    #[verus_spec(namespace =>
+        ensures
+            **namespace == self.own_namespace(),
+    )]
     pub(crate) fn pid_namespace(&self) -> &Arc<PidNamespace> {
+        proof! {
+            use_type_invariant(self);
+        }
         self.ids.namespace()
     }
 
@@ -2825,8 +2841,6 @@ impl BrokerProcess {
 
 #[verus_verify]
 impl BrokerProcess {
-    // TODO(verus): drop this allow once the proof releases the guards explicitly.
-    #[allow(clippy::let_and_return)]
     #[verus_spec]
     fn add_thread(&self, initial: bool) -> Result<ThreadId> {
         // Creating a thread fails once the thread count reaches this
@@ -2836,6 +2850,9 @@ impl BrokerProcess {
         let max_tasks = self.resource_limits.lock().limits.tasks.soft();
         let max_tasks = usize::try_from(max_tasks).unwrap_or(usize::MAX);
         let mut threads = self.threads.lock();
+        proof! {
+            use_type_invariant(self);
+        }
         let result = 'add: {
             if threads.len() >= self.core.limits.max_threads_per_process {
                 break 'add Err(BrokerError::ResourceExhausted);
@@ -2848,13 +2865,34 @@ impl BrokerProcess {
             let chain = self
                 .ids
                 .iter()
-                .map(|entry: (&Arc<PidNamespace>, u32)| entry.0)
+                .map(
+                    #[cfg_attr(
+                        verus_only,
+                        verus_spec(namespace: (&Arc<PidNamespace>) =>
+                            ensures
+                                namespace == entry.0,
+                        )
+                    )]
+                    |entry: (&Arc<PidNamespace>, u32)| entry.0,
+                )
                 .collect::<Vec<_>>();
             let mut registries = chain
                 .iter()
                 .rev()
-                .map(|namespace: &&Arc<PidNamespace>| namespace.thread().write())
+                .map(
+                    #[cfg_attr(
+                        verus_only,
+                        verus_spec(registry: (RwLockWriteGuard<HashMap<ThreadId, BrokerThreadInfo>>) =>
+                            ensures
+                                registry_guard_of(&registry, ***namespace),
+                        )
+                    )]
+                    |namespace: &&Arc<PidNamespace>| namespace.thread().write(),
+                )
                 .collect::<Vec<_>>();
+            proof_decl! {
+                let ghost namespaces = self.ids.namespaces();
+            }
             let result = 'registered: {
                 // Indexing leaves every guard in `registries`, so each can be
                 // released if a reservation fails.
@@ -2864,7 +2902,7 @@ impl BrokerProcess {
                     verus_only,
                     verus_spec(
                         invariant
-                            registries@.len() == chain@.len(),
+                            registries_locked(registries@, namespaces),
                             forall|i: int| 0 <= i < index ==>
                                 #[trigger] registries@[i]@.value.spare_capacity() > 0,
                     )
@@ -2912,39 +2950,54 @@ impl BrokerProcess {
                     }
                 };
                 let thread_id = ThreadId(ids.own_id());
+                #[cfg(verus_only)]
+                let mut ids = ids;
+                proof_decl! {
+                    ids.lemma_same_namespaces(&self.ids);
+                    let tracked mut tokens = ids.take_registrations();
+                    let ghost guards = registries@;
+                }
                 let pairs = registries
                     .iter_mut()
                     .zip(ids.iter().rev())
                     .zip(self.ids.iter().rev());
-                // TODO: discharge the uniqueness assumptions with IdAllocator allocation tokens.
+                proof! {
+                    lemma_registration_pairs(pairs, guards, namespaces, ids.values(), self.ids.values());
+                }
+                #[cfg_attr(verus_only, verifier::loop_isolation(false))]
                 #[cfg_attr(
                     verus_only,
                     verus_spec(iter =>
                         invariant
                             iter.iter.obeys_prophetic_iter_laws(),
-                            threads@.value.spare_capacity() > 0,
-                            forall|i: int| 0 <= i < iter.seq().len() ==>
-                                #[trigger] iter.seq()[i].0.0@.value.spare_capacity() > 0,
+                            iter.snapshot@ == pairs,
+                            ids.registrations(tokens, namespaces.len() - iter.index()),
+                            forall|i: int| #![trigger iter.seq()[i]] 0 <= i < iter.index() ==>
+                                final(iter.seq()[i].0.0).explicit_drop_requires(),
                     )
                 )]
                 for ((registry, (_, id)), (_, owner_id)) in pairs {
+                    proof_decl! {
+                        let ghost index = namespaces.len() - 1 - iter.index();
+                        assert(tokens.contains_key(index) && guards[iter.index()]@.value.spare_capacity() > 0);
+                        let tracked mut registration = tokens.tracked_remove(index);
+                        lemma_registry_slot_vacant(&*registry, &mut registration, namespaces[index].instance(), id);
+                    }
                     let registered = BrokerThreadInfo {
                         owner: self.key,
                         owner_id: ProcessId(owner_id),
                         own_id: thread_id,
                         initial,
+                        #[cfg(verus_only)]
+                        registration: verus_exec_expr!(Tracked(registration)),
                     };
-                    proof! {
-                        assert(registry@.value.spare_capacity() > 0);
-                        assume(thread_slot_vacant(registry@.value, ThreadId(id)));
-                    }
                     assert!(
                         registry.insert(ThreadId(id), registered).is_none(),
                         "the ID allocator returned a registered thread ID"
                     );
                 }
                 proof! {
-                    assume(thread_slot_vacant(threads@.value, thread_id));
+                    lemma_thread_slot_vacant(threads.tracked_borrow_value(), &mut ids, self.thread_instance());
                 }
                 assert!(
                     threads.insert(thread_id, ids).is_none(),
@@ -2952,8 +3005,12 @@ impl BrokerProcess {
                 );
                 Ok(thread_id)
             };
+            #[cfg(verus_only)]
+            registries.explicit_drop();
             result
         };
+        #[cfg(verus_only)]
+        threads.explicit_drop();
         result
     }
 }

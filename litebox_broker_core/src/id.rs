@@ -26,7 +26,11 @@ pub(crate) const MAX_ALLOCATED_ID: u32 = 0x3fff_fffe;
 pub(crate) struct Id {
     value: u32,
     #[cfg(verus_only)]
+    instance: Ghost<IdInstance>,
+    #[cfg(verus_only)]
     token: Tracked<AllocationToken>,
+    #[cfg(verus_only)]
+    registration: Tracked<Option<RegistrationToken>>,
 }
 
 impl Id {
@@ -64,7 +68,7 @@ impl IdAllocator {
         ensures
             ret is Ok ==> {
                 &&& ret.unwrap()@.max_id == max_id
-                &&& ret.unwrap()@.authority@.is_empty()
+                &&& ret.unwrap()@.authority.is_empty()
             },
             ret is Err <==> !(1 <= max_id <= MAX_ALLOCATED_ID),
             ret is Err ==> ret == Err(BrokerError::ResourceExhausted),
@@ -79,7 +83,7 @@ impl IdAllocator {
             occupied: IdAuthorityState {
                 counts: HashMap::new(),
                 #[cfg(verus_only)]
-                authority: verus_exec_expr!(Tracked(IdAuthority::new(Map::empty()).0)),
+                authority: verus_exec_expr!(Tracked(IdAuthority::new())),
                 failed: false,
             },
         })
@@ -90,6 +94,9 @@ impl IdAllocator {
         ensures
             result is Err
                 ==> matches!(result, Err(BrokerError::ResourceExhausted) | Err(BrokerError::OutOfMemory)),
+            final(self).instance() == old(self).instance(),
+            result is Ok ==> result->Ok_0.instance() == old(self).instance(),
+            result is Ok ==> result->Ok_0.owns_registration(),
     )]
     pub(crate) fn allocate(&mut self) -> Result<Id> {
         proof! {
@@ -140,10 +147,10 @@ impl IdAllocator {
         with
             Tracked(token): Tracked<&mut Tracked<Option<AllocationToken>>>,
         requires
-            old(self)@.authority@.contains_key(id) ==> old(self)@.authority@[id] < usize::MAX,
+            old(self)@.authority.allocated@.contains_key(id)
+                ==> old(self)@.authority.allocated@[id] < usize::MAX,
             old(token)@ is Some,
-            old(token)@->0.id() == old(self)@.authority.id(),
-            old(token)@->0.key() == id,
+            old(self)@.authority.instance().allocates(old(token)@->0, id),
         ensures
             final(self).retain_post(*old(self), id, final(token)@),
     )]
@@ -156,13 +163,18 @@ impl IdAllocator {
     }
 
     /// Removes a user of `id`, which becomes free for reuse once it has none.
+    ///
+    /// The last user returns the ID's registration claim, so it is no longer
+    /// registered.
     #[verus_spec(
         with
             Tracked(token): Tracked<&mut Tracked<Option<AllocationToken>>>,
+            Tracked(registration): Tracked<&mut Tracked<Option<RegistrationToken>>>,
         requires
             old(token)@ is Some,
-            old(token)@->0.id() == old(self)@.authority.id(),
-            old(token)@->0.key() == id,
+            old(self)@.authority.instance().allocates(old(token)@->0, id),
+            old(token)@->0.value() == 1 ==> old(registration)@ is Some,
+            registration_of(old(registration)@, old(self)@.authority.instance(), id),
         ensures
             final(self).release_post(*old(self), id, final(token)@),
     )]
@@ -170,23 +182,35 @@ impl IdAllocator {
         proof! {
             use_type_invariant(&*self);
         }
-        proof_with!(Tracked(token));
+        proof_with!(Tracked(token), Tracked(registration));
         self.occupied.release(id);
     }
 
     /// Removes the user of `id` that this handle owns, as [`Self::release`]
     /// does.
-    // TODO(verus): verify in progress.
-    #[verus_verify(external)]
+    #[verus_spec(
+        requires
+            id.instance() == old(self).instance(),
+            id.owns_registration(),
+        ensures
+            final(self).instance() == old(self).instance(),
+    )]
+    #[cfg_attr(verus_only, verifier::allow(non_exec_ghost_tracked_wrappers))]
     pub(crate) fn release_id(&mut self, id: Id) {
         let value = id.value();
+        proof_decl! {
+            use_type_invariant(&id);
+            let tracked mut token = Tracked(Some(id.token.get()));
+            let tracked mut registration = Tracked(id.registration.get());
+        }
+        proof_with!(Tracked(&mut token), Tracked(&mut registration));
         self.release(value);
     }
 
     /// Returns how many IDs are allocated.
     #[verus_spec(count =>
         ensures
-            count == self@.authority@.len(),
+            count == self.allocated_ids().len(),
     )]
     pub(crate) fn allocated(&self) -> usize {
         proof! {
@@ -207,7 +231,7 @@ impl IdAuthorityState {
     #[verus_spec(ret =>
         requires
             old(self).inv(),
-            !old(self).authority@@.contains_key(id),
+            !old(self).counts.contents().contains_key(id),
             old(self).counts.spare_capacity() > 0,
         ensures
             final(self).insert_post(*old(self), id, ret),
@@ -218,7 +242,13 @@ impl IdAuthorityState {
         Id {
             value: id,
             #[cfg(verus_only)]
-            token: verus_exec_expr!(Tracked(self.authority.borrow_mut().insert(id, 1))),
+            instance: verus_exec_expr!(Ghost(self.authority@.instance())),
+            #[cfg(verus_only)]
+            token: verus_exec_expr!(Tracked(self.authority.borrow_mut().allocated.insert(id, 1))),
+            #[cfg(verus_only)]
+            registration: verus_exec_expr!(Tracked(Some(
+                self.authority.borrow_mut().registered.insert(id)
+            ))),
         }
     }
 
@@ -228,8 +258,7 @@ impl IdAuthorityState {
         requires
             old(self).inv(),
             old(token)@ is Some,
-            old(token)@->0.id() == old(self).authority@.id(),
-            old(token)@->0.key() == id,
+            old(self).authority@.instance().allocates(old(token)@->0, id),
             old(self).counts.contents().contains_key(id) ==> old(self).counts.contents()[id]
                 < usize::MAX,
         ensures
@@ -237,30 +266,45 @@ impl IdAuthorityState {
         no_unwind
     )]
     fn retain(&mut self, id: u32) {
+        proof_decl! {
+            let ghost before = self.counts.contents();
+            token.borrow().tracked_borrow().agree(&self.authority.borrow().allocated);
+        }
         match self.counts.get_mut(&id) {
             Some(users) => *users += 1,
             None => self.failed = true,
         }
         proof! {
-            update_allocation_count(id, self.counts.contents(), self.authority.borrow_mut(), token);
+            let tracked mut registration = Tracked(None);
+            update_allocation_count(
+                id,
+                before,
+                self.counts.contents(),
+                self.authority.borrow_mut(),
+                token,
+                &mut registration,
+            );
         }
     }
 
     #[verus_spec(
         with
             Tracked(token): Tracked<&mut Tracked<Option<AllocationToken>>>,
+            Tracked(registration): Tracked<&mut Tracked<Option<RegistrationToken>>>,
         requires
             old(self).inv(),
             old(token)@ is Some,
-            old(token)@->0.id() == old(self).authority@.id(),
-            old(token)@->0.key() == id,
+            old(self).authority@.instance().allocates(old(token)@->0, id),
+            old(token)@->0.value() == 1 ==> old(registration)@ is Some,
+            registration_of(old(registration)@, old(self).authority@.instance(), id),
         ensures
             final(self).release_post(*old(self), id, final(token)@),
         no_unwind
     )]
     fn release(&mut self, id: u32) {
-        proof! {
-            token.borrow().tracked_borrow().agree(self.authority.borrow());
+        proof_decl! {
+            let ghost before = self.counts.contents();
+            token.borrow().tracked_borrow().agree(&self.authority.borrow().allocated);
         }
         let Some(users) = self.counts.get_mut(&id) else {
             self.failed = true;
@@ -271,7 +315,14 @@ impl IdAuthorityState {
             self.counts.remove(&id);
         }
         proof! {
-            update_allocation_count(id, self.counts.contents(), self.authority.borrow_mut(), token);
+            update_allocation_count(
+                id,
+                before,
+                self.counts.contents(),
+                self.authority.borrow_mut(),
+                token,
+                registration,
+            );
         }
     }
 }
