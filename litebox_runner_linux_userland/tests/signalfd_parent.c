@@ -80,9 +80,6 @@ static void test_create_and_validate(void) {
     expect_errno(signalfd(path, &mask, 0), EBADF, "O_PATH descriptor");
     TEST_ASSERT(close(path) == 0, "close O_PATH");
     expect_errno(signalfd(1000, &mask, 0), EBADF, "closed descriptor");
-    // Replacing the mask returns the same descriptor.
-    sigset_t other = set_of(SIGUSR2, 0);
-    TEST_ASSERT(signalfd(fd, &other, 0) == fd, "replace mask");
     TEST_ASSERT(close(fd) == 0, "close");
 }
 

@@ -5143,28 +5143,13 @@ mod tests {
     fn signalfd_blocked_read_survives_dup2() {
         use crate::syscalls::tests::{TestPlatform, sigprocmask};
         use litebox::platform::ThreadProvider as _;
-        use litebox_broker_protocol::fd::{FdIoTarget, FdOperation, FdRequest};
         use litebox_common_linux::{
             EfdFlags, SfdFlags,
             signal::{SigSet, SigmaskHow, Signal, SignalfdSiginfo},
         };
         use zerocopy::IntoBytes as _;
 
-        let (leader, reader, started, release) = tasks_with_blocking_calls(
-            |op| {
-                matches!(
-                    op,
-                    BrokerOperation::Fd(FdRequest {
-                        operation: FdOperation::SignalMask {
-                            file: FdIoTarget::Retry(_),
-                            ..
-                        },
-                        ..
-                    })
-                )
-            },
-            |_| {},
-        );
+        let leader = crate::syscalls::tests::init_platform();
         let set = SigSet::empty().with(Signal::SIGUSR1);
         let fd = leader
             .sys_signalfd4(
@@ -5179,24 +5164,27 @@ mod tests {
             .sys_eventfd2(0, EfdFlags::NONBLOCK)
             .unwrap()
             .cast_signed();
-        let tid = reader.tid();
+        let (ready, started) = mpsc::channel();
         let (done, result) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = leader.spawn_clone_for_test(move |reader| {
             TestPlatform::run_test_thread(|| {
+                reader.handle_init_request(&mut litebox_common_linux::PtRegs::default());
                 sigprocmask(&reader, SigmaskHow::SIG_BLOCK, set);
                 let mut record = SignalfdSiginfo::default();
+                ready.send(reader.tid()).unwrap();
                 let n = reader.sys_read(fd, record.as_mut_bytes(), None);
                 done.send((n, record.ssi_signo)).unwrap();
             });
         });
         let timeout = Duration::from_secs(30);
-        started
-            .recv_timeout(timeout)
-            .expect("reader did not enter wait");
-        leader.sys_dup(replacement, Some(fd), None).unwrap();
-        leader.sys_tkill(tid, Signal::SIGUSR1.as_i32()).unwrap();
-        drop(started);
-        drop(release);
+        let tid = started.recv_timeout(timeout).expect("reader did not start");
+        TestPlatform::run_test_thread(|| {
+            leader.handle_init_request(&mut litebox_common_linux::PtRegs::default());
+            // The reader can acknowledge the pause only once it reaches the read's wait.
+            let _pause = leader.pause_other_threads().unwrap();
+            leader.sys_dup(replacement, Some(fd), None).unwrap();
+            leader.sys_tkill(tid, Signal::SIGUSR1.as_i32()).unwrap();
+        });
         assert_eq!(
             result.recv_timeout(timeout).unwrap(),
             (

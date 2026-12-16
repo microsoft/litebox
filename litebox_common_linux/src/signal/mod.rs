@@ -18,8 +18,8 @@ use riscv64::Sigcontext;
 use x86_64::Sigcontext;
 
 use int_enum::IntEnum;
-use litebox::utils::ReinterpretSignedExt as _;
-use zerocopy::{FromBytes, Immutable, IntoBytes};
+use litebox::utils::{ReinterpretSignedExt as _, TruncateExt as _};
+use zerocopy::{FromBytes, FromZeros as _, Immutable, IntoBytes};
 
 use crate::errno::Errno;
 
@@ -380,6 +380,43 @@ pub struct SiginfoData {
     pub pad: [u32; 28],
 }
 
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable)]
+struct SiginfoSender {
+    pid: i32,
+    uid: u32,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable)]
+struct SiginfoFault {
+    addr: usize,
+}
+
+#[repr(C)]
+#[derive(FromBytes)]
+struct SiginfoPoll {
+    band: i64,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(FromBytes)]
+struct SiginfoSys {
+    call_addr: u64,
+    syscall: i32,
+    arch: u32,
+}
+
+#[repr(C)]
+#[derive(FromBytes)]
+struct SiginfoTimer {
+    tid: u32,
+    overrun: u32,
+    value: u64,
+}
+
 /// The `SIGCHLD` payload of Linux's `siginfo_t`.
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
@@ -426,12 +463,18 @@ pub struct SignalfdSiginfo {
     pub __pad: [u8; 28],
 }
 
+impl SignalfdSiginfo {
+    fn set_value(&mut self, value: u64) {
+        self.ssi_int = i32::read_from_prefix(value.as_bytes())
+            .expect("sigval contains an int")
+            .0;
+        self.ssi_ptr = value;
+    }
+}
+
 impl From<&Siginfo> for SignalfdSiginfo {
     /// Copies the fields of `info` that its layout defines, like Linux's `signalfd_copyinfo`.
     fn from(info: &Siginfo) -> Self {
-        let [first, second, third, fourth, ..] = info.data.pad;
-        let address: u64 = zerocopy::transmute!([first, second]);
-        let value: u64 = zerocopy::transmute!([third, fourth]);
         let mut record = Self {
             ssi_signo: info.signo.cast_unsigned(),
             ssi_errno: info.errno,
@@ -444,13 +487,12 @@ impl From<&Siginfo> for SignalfdSiginfo {
         let own_layout = info.code > 0 && info.code < SI_KERNEL;
         match signal {
             Some(Signal::SIGCHLD) if own_layout => {
-                if let Ok((child, _)) = SiginfoChild::read_from_prefix(info.data.as_bytes()) {
-                    record.ssi_pid = child.pid.cast_unsigned();
-                    record.ssi_uid = child.uid;
-                    record.ssi_status = child.status;
-                    record.ssi_utime = child.utime.cast_unsigned();
-                    record.ssi_stime = child.stime.cast_unsigned();
-                }
+                let child = info.data.payload::<SiginfoChild>();
+                record.ssi_pid = child.pid.cast_unsigned();
+                record.ssi_uid = child.uid;
+                record.ssi_status = child.status;
+                record.ssi_utime = child.utime.cast_unsigned();
+                record.ssi_stime = child.stime.cast_unsigned();
             }
             Some(
                 Signal::SIGSEGV
@@ -458,29 +500,31 @@ impl From<&Siginfo> for SignalfdSiginfo {
                 | Signal::SIGILL
                 | Signal::SIGFPE
                 | Signal::SIGTRAP,
-            ) if own_layout => record.ssi_addr = address,
+            ) if own_layout => record.ssi_addr = info.data.payload::<SiginfoFault>().addr as u64,
             _ if (signal == Some(Signal::SIGIO) && own_layout) || info.code == SI_SIGIO => {
-                record.ssi_band = first;
-                record.ssi_fd = third.cast_signed();
+                let poll = info.data.payload::<SiginfoPoll>();
+                record.ssi_band = poll.band.cast_unsigned().trunc();
+                record.ssi_fd = poll.fd;
             }
             Some(Signal::SIGSYS) if own_layout => {
-                record.ssi_call_addr = address;
-                record.ssi_syscall = third.cast_signed();
-                record.ssi_arch = fourth;
+                let sys = info.data.payload::<SiginfoSys>();
+                record.ssi_call_addr = sys.call_addr;
+                record.ssi_syscall = sys.syscall;
+                record.ssi_arch = sys.arch;
             }
             _ if info.code == SI_TIMER => {
-                record.ssi_tid = first;
-                record.ssi_overrun = second;
-                record.ssi_int = third.cast_signed();
-                record.ssi_ptr = value;
+                let timer = info.data.payload::<SiginfoTimer>();
+                record.ssi_tid = timer.tid;
+                record.ssi_overrun = timer.overrun;
+                record.set_value(timer.value);
             }
             _ => {
-                record.ssi_pid = first;
-                record.ssi_uid = second;
+                let sender = info.data.payload::<SiginfoSender>();
+                record.ssi_pid = sender.pid.cast_unsigned();
+                record.ssi_uid = sender.uid;
                 // Like Linux, real-time layouts also report their value.
                 if info.code < 0 {
-                    record.ssi_int = third.cast_signed();
-                    record.ssi_ptr = value;
+                    record.set_value(sender.value);
                 }
             }
         }
@@ -489,42 +533,45 @@ impl From<&Siginfo> for SignalfdSiginfo {
 }
 
 impl SiginfoData {
+    fn payload<T: FromBytes>(&self) -> T {
+        const { assert!(size_of::<T>() <= size_of::<Self>()) };
+        T::read_from_prefix(self.as_bytes())
+            .expect("payload fits in siginfo_t")
+            .0
+    }
+
+    fn from_payload<T: IntoBytes + Immutable>(payload: T) -> Self {
+        const { assert!(size_of::<T>() <= size_of::<Self>()) };
+        let mut data = Self::new_zeroed();
+        data.as_mut_bytes()[..size_of::<T>()].copy_from_slice(payload.as_bytes());
+        data
+    }
+
     pub fn new_addr(addr: usize) -> Self {
-        let mut pad = [0u32; 28];
-        pad.as_mut_bytes()[..core::mem::size_of::<usize>()].copy_from_slice(&addr.to_ne_bytes());
-        Self { pad }
+        Self::from_payload(SiginfoFault { addr })
     }
 
     /// Returns the fields of a signal sent by process `pid` of user `uid`.
     pub fn new_kill(pid: i32, uid: u32) -> Self {
-        let mut pad = [0u32; 28];
-        pad[0] = pid.cast_unsigned();
-        pad[1] = uid;
-        Self { pad }
+        Self::from_payload(SiginfoSender { pid, uid, value: 0 })
     }
 
     /// Returns the `SIGCHLD` fields for child `pid` of user `uid` that terminated with `status`
     /// after using `utime` and `stime` clock ticks of user and system CPU time.
     pub fn new_child(pid: i32, uid: u32, status: i32, utime: i64, stime: i64) -> Self {
-        let mut pad = [0u32; 28];
-        let child = SiginfoChild {
+        Self::from_payload(SiginfoChild {
             pid,
             uid,
             status,
             __pad: 0,
             utime,
             stime,
-        };
-        pad.as_mut_bytes()[..core::mem::size_of::<SiginfoChild>()]
-            .copy_from_slice(child.as_bytes());
-        Self { pad }
+        })
     }
 
     /// Returns `si_pid`: the sender of a signal from [`Self::new_kill`], or the child of a
     /// `SIGCHLD` from [`Self::new_child`].
     pub fn pid(&self) -> i32 {
-        // A copy, since a field of a packed struct can't be borrowed.
-        let pad = self.pad;
-        pad[0].cast_signed()
+        self.payload::<SiginfoSender>().pid
     }
 }

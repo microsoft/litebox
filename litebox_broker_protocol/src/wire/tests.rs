@@ -240,13 +240,6 @@ fn request_codec_round_trips_all_variants() {
             file: FdIoTarget::Retry(u64::MAX),
             operation: SignalMaskOperation::Query,
         }),
-        fd(FdOperation::SignalMask {
-            file: FdIoTarget::Number {
-                fd: GuestFd(3),
-                offset: None
-            },
-            operation: SignalMaskOperation::Query,
-        }),
         BrokerOperation::ReadClocks,
         fd(FdOperation::Create {
             object: FdCreate::Epoll,

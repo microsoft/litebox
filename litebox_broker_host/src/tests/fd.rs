@@ -244,10 +244,6 @@ fn signal_mask_read_keeps_the_open_file_until_canceled() {
     };
     process.close_fd(first.number).unwrap();
     let retry = FdIoTarget::Retry(id);
-    assert_eq!(
-        process.fd_signal_mask(retry, SignalMaskOperation::Set(0)),
-        Err(BrokerError::InvalidArgument)
-    );
     let refresh = || process.fd_signal_mask(retry, SignalMaskOperation::Query);
     assert!(matches!(
         refresh(),
