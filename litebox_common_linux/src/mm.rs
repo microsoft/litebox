@@ -52,6 +52,39 @@ impl MmapPlacement {
     };
 }
 
+/// Checked `mprotect` arguments, made by [`VmemManager::validate_mprotect`].
+#[derive(Clone, Debug)]
+pub struct MprotectRequest {
+    range: Range<usize>,
+    permissions: MemoryRegionPermissions,
+}
+
+impl MprotectRequest {
+    /// The non-empty, page-aligned range to change.
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+
+    /// The same change applied only to `range`.
+    ///
+    /// The caller must pass a non-empty, page-aligned range within this request.
+    #[must_use]
+    pub fn subrange(&self, range: Range<usize>) -> Self {
+        debug_assert!(
+            (range.start | range.end) & !PAGE_MASK == 0
+                && range.start < range.end
+                && self.range.start <= range.start
+                && range.end <= self.range.end,
+            "{range:x?} is not a page-aligned subrange of {:x?}",
+            self.range,
+        );
+        Self {
+            range,
+            permissions: self.permissions,
+        }
+    }
+}
+
 /// The outcome of an operation along with the segments of the SysV attachments it ended, one per
 /// attachment, which the caller must release.
 #[must_use = "the ended SysV attachments must be released"]
@@ -1352,23 +1385,48 @@ where
         len: usize,
         prot: ProtFlags,
     ) -> Result<(), Errno> {
-        if addr.as_usize() & !PAGE_MASK != 0 {
+        match self.validate_mprotect(addr, len, prot)? {
+            Some(request) => self.mprotect(request),
+            None => Ok(()),
+        }
+    }
+
+    /// Validates `mprotect` arguments as Linux does, without changing anything.
+    ///
+    /// Returns `None` when there is nothing to change; otherwise the request covers whole pages
+    /// and can be applied with [`Self::mprotect`].
+    pub fn validate_mprotect(
+        &self,
+        addr: UserPtrMut<u8>,
+        len: usize,
+        prot: ProtFlags,
+    ) -> Result<Option<MprotectRequest>, Errno> {
+        let start = addr.as_usize();
+        if start & !PAGE_MASK != 0 {
             return Err(Errno::EINVAL);
         }
         if len == 0 {
-            return Ok(());
+            return Ok(None);
         }
-        if addr
-            .as_usize()
-            .checked_add(len)
-            .is_none_or(|end| end > Platform::TASK_ADDR_MAX)
-        {
-            return Err(Errno::ENOMEM);
-        }
-
-        let addr = addr.to_platform_ptr::<Platform>();
+        let end = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end <= Platform::TASK_ADDR_MAX)
+            .ok_or(Errno::ENOMEM)?;
         let permissions = memory_region_permissions(prot).ok_or(Errno::EINVAL)?;
-        unsafe { self.change_page_permissions(addr, len, permissions) }.map_err(Errno::from)
+        Ok(Some(MprotectRequest {
+            range: start..end,
+            permissions,
+        }))
+    }
+
+    /// Applies an `mprotect` request from [`Self::validate_mprotect`].
+    pub fn mprotect(&self, request: MprotectRequest) -> Result<(), Errno> {
+        let MprotectRequest { range, permissions } = request;
+        let addr = UserPtrMut::<u8>::from_usize(range.start).to_platform_ptr::<Platform>();
+        // SAFETY: Host code reaches guest pages only through fault-aware copies and holds no
+        // borrow of them.
+        unsafe { self.change_page_permissions(addr, range.len(), permissions) }.map_err(Errno::from)
     }
 
     /// Handle syscall `mremap`.

@@ -7,7 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use litebox_common_linux::{PAGE_SIZE, ProtFlags, errno::Errno};
+use litebox_common_linux::{PAGE_SIZE, errno::Errno, mm::MprotectRequest};
 use litebox_syscall_rewriter::RewriteOptions;
 use litebox_syscall_rewriter::aarch64::{CodeScanRanges, ElfCodeMetadata};
 use zerocopy::FromZeros as _;
@@ -253,16 +253,14 @@ impl<Platform: ShimPlatform> Task<Platform> {
         (arch, capacity)
     }
 
-    /// Applies `prot`, excluding AOT trampolines placed inside their load spans,
+    /// Applies `request`, excluding AOT trampolines placed inside their load spans,
     /// so that loader reprotection of the holes cannot clobber them.
     /// Runtime trampolines are outside the span and are not excluded.
     pub(crate) fn mprotect_around_trampolines(
         &self,
-        start: usize,
-        len: usize,
-        prot: ProtFlags,
+        request: MprotectRequest,
     ) -> Result<(), Errno> {
-        let range = start..start.saturating_add(len);
+        let range = request.range();
         let excluded: Vec<Range<usize>> = {
             let cache = self.global.elf_patch_cache.lock();
             cache
@@ -281,13 +279,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .collect()
         };
 
-        let subranges = subtract_ranges(range.clone(), &excluded);
-        if subranges.is_empty() {
-            // Exclusions consume the whole request; no protection change is needed.
-            return self.sys_mprotect_raw(UserPtrMut::<u8>::from_usize(range.start), 0, prot);
-        }
-        for sub in subranges {
-            self.sys_mprotect_raw(UserPtrMut::<u8>::from_usize(sub.start), sub.len(), prot)?;
+        // Trampolines occupy whole pages, so every remaining piece is page-aligned.
+        // Exclusions may consume the whole request, leaving no protection change.
+        for sub in subtract_ranges(range, &excluded) {
+            self.global.mm.mprotect(request.subrange(sub))?;
         }
         Ok(())
     }

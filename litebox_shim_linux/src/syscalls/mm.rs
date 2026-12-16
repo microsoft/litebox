@@ -436,22 +436,20 @@ impl<Platform: ShimPlatform> Task<Platform> {
         len: usize,
         prot: ProtFlags,
     ) -> Result<(), Errno> {
-        if !addr.as_usize().is_multiple_of(PAGE_SIZE)
-            || !len.is_multiple_of(PAGE_SIZE)
-            || addr.as_usize().checked_add(len).is_none()
-            || prot.bits() & !ProtFlags::PROT_READ_WRITE_EXEC.bits() != 0
-        {
-            return Err(Errno::EINVAL);
-        }
+        // Validate before patching, which has side effects even if the request is rejected.
+        let Some(request) = self.global.mm.validate_mprotect(addr, len, prot)? else {
+            return Ok(());
+        };
 
         // Intercept transitions to PROT_EXEC: patch unpatched file mappings.
         if prot.contains(ProtFlags::PROT_EXEC) {
             let syscall_entry = self.global.platform.get_syscall_entry_point();
             if syscall_entry != 0 {
-                self.maybe_patch_on_mprotect_exec(addr, len, syscall_entry)?;
+                let range = request.range();
+                self.maybe_patch_on_mprotect_exec(addr, range.len(), syscall_entry)?;
             }
         }
-        self.mprotect_around_trampolines(addr.as_usize(), len, prot)
+        self.mprotect_around_trampolines(request)
     }
 
     /// Raw mprotect without exec interception — used internally by the
