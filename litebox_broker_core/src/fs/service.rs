@@ -72,6 +72,10 @@ impl File {
         self.state.handle_status(Caller::new(process))
     }
 
+    pub(crate) fn lock_key(&self) -> Option<(usize, u64)> {
+        self.state.lock_key()
+    }
+
     pub(crate) fn path(&self, process: &BrokerProcess) -> ServiceResult<String> {
         self.state.handle_path(Caller::new(process))
     }
@@ -283,6 +287,9 @@ trait OpenFile: Send + Sync {
         output: &mut dyn ReadBuffer,
         mode: DirectoryReadMode,
     ) -> ServiceResult<ReadDirectoryResponse>;
+    fn lock_key(&self) -> Option<(usize, u64)> {
+        None
+    }
     fn handle_status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus>;
     fn handle_path(&self, caller: Caller<'_>) -> ServiceResult<String>;
     fn get_status_flags(&self) -> FileStatusFlags;
@@ -1196,6 +1203,10 @@ where
             first_index,
             next_index: if cursor { None } else { next_index },
         }))
+    }
+
+    fn lock_key(&self) -> Option<(usize, u64)> {
+        self.resolver.lock_key(&self.entry.read())
     }
 
     fn handle_status(&self, caller: Caller<'_>) -> ServiceResult<FileStatus> {

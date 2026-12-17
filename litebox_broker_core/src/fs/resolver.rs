@@ -2316,6 +2316,10 @@ impl<Platform: RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'st
         self.backend.status(caller, entry.handle.as_ref())
     }
 
+    pub(super) fn lock_key(&self, entry: &ResolverEntry<Backend>) -> Option<(usize, u64)> {
+        self.backend.lock_key(entry.handle.as_ref())
+    }
+
     /// Applies, or fails without blocking, an advisory whole-file lock held by the open
     /// description `owner`.
     ///

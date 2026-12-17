@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -202,6 +203,49 @@ int main(int argc, char **argv) {
         if (unlink(argv[2]) == 0) return 0;
         printf("unlink: %s\n", strerror(errno));
         return 55;
+    }
+    // Listens on the Unix socket argv[2], then prints what its first client sends; on failure,
+    // prints why and exits 53.
+    if (strcmp(mode, "listen") == 0 && argc > 2) {
+        struct sockaddr_un addr = {.sun_family = AF_UNIX};
+        strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
+        int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        const char *step = listener < 0                                              ? "socket"
+                           : bind(listener, (struct sockaddr *)&addr, sizeof addr) ? "bind"
+                           : listen(listener, 1)                                     ? "listen"
+                                                                                     : NULL;
+        if (step) {
+            printf("%s: %s\n", step, strerror(errno));
+            return 53;
+        }
+        printf("listening\n");
+        fflush(stdout);
+        int client = accept(listener, NULL, NULL);
+        char message[64] = {0};
+        step = client < 0                                        ? "accept"
+               : read(client, message, sizeof message - 1) < 0 ? "read"
+                                                               : NULL;
+        if (step) {
+            printf("%s: %s\n", step, strerror(errno));
+            return 53;
+        }
+        printf("got=%s\n", message);
+        return 0;
+    }
+    // Sends argv[3] to the Unix socket argv[2]; on failure, prints why and exits 54.
+    if (strcmp(mode, "connect") == 0 && argc > 3) {
+        struct sockaddr_un addr = {.sun_family = AF_UNIX};
+        strncpy(addr.sun_path, argv[2], sizeof addr.sun_path - 1);
+        int client = socket(AF_UNIX, SOCK_STREAM, 0);
+        const char *step = client < 0                                              ? "socket"
+                           : connect(client, (struct sockaddr *)&addr, sizeof addr) ? "connect"
+                           : write(client, argv[3], strlen(argv[3])) < 0              ? "write"
+                                                                                      : NULL;
+        if (step) {
+            printf("%s: %s\n", step, strerror(errno));
+            return 54;
+        }
+        return 0;
     }
     // Writes argv[3] to the file argv[2]; on failure, prints why and exits 51.
     if (strcmp(mode, "write") == 0 && argc > 3) {

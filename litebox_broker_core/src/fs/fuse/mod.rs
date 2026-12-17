@@ -42,7 +42,7 @@ use crate::BrokerError;
 mod abi;
 mod client;
 #[cfg(all(test, target_os = "linux"))]
-mod tests;
+pub(crate) mod tests;
 
 pub mod transport;
 

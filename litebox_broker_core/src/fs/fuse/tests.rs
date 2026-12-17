@@ -956,7 +956,7 @@ fn readdir(path: &Path, offset: u64, size: usize, config: &Config) -> Result<Vec
     Ok(out)
 }
 
-struct ServerTransport {
+pub(crate) struct ServerTransport {
     server: Arc<Mutex<Server>>,
     payload: Vec<u8>,
     reply: Vec<u8>,
@@ -1047,6 +1047,13 @@ fn connect_with(
     allocator: InodeAllocator,
 ) -> Result<Fuse<TestPlatform, ServerTransport>, Error> {
     Fuse::new(&Connection::new(transport(server))?, "/", allocator)
+}
+
+/// A connection to a new server, which it keeps, and the host directory the server exports.
+pub(crate) fn served() -> (Connection<TestPlatform, ServerTransport>, PathBuf) {
+    let server = Server::shared(Config::default());
+    let export = server.lock().unwrap().export_dir.path().to_path_buf();
+    (Connection::new(transport(&server)).unwrap(), export)
 }
 
 fn transport(server: &Arc<Mutex<Server>>) -> ServerTransport {

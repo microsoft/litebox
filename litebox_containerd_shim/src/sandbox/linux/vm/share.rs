@@ -71,7 +71,8 @@ pub(super) fn mount(state: &StateDir, binds: &[Bind]) -> Result<Vec<u8>> {
     let mut kernel_binds = kernel_binds(&mount_table(&mounts), &staged, &binds, is_dir)?;
     // TODO: give each host file system below a pod's volumes a device ID of its own, as the staged
     // binds' mounts get (see `kernel_binds`): through one backend, their files may report the same
-    // (device, inode) pair, though their `flock`s, keyed by the server's node IDs, never contend.
+    // (device, inode) pair, though their `flock`s and Unix sockets, keyed by the server's node
+    // IDs, never meet.
     for bind in shared {
         let directory = bind.source.strip_prefix(&share).ok().and_then(Path::to_str);
         let directory = directory.ok_or_else(|| {

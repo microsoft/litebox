@@ -211,9 +211,17 @@ impl Fixture {
         let fs = Resolver::<TestPlatform, _>::new(InMem::<TestPlatform>::new(
             InodeAllocators::new().next(),
         ));
+        Self::build_with(limits, rights, Arc::new(fs))
+    }
+
+    fn build_with(
+        limits: BrokerCoreLimits,
+        rights: ObjectRights,
+        fs: Arc<dyn crate::fs::FileService>,
+    ) -> Self {
         let broker = TestBrokerBuilder::new(PolicyEngine::with_unauthenticated_rights(rights))
             .with_limits(limits)
-            .with_file_service(Arc::new(fs))
+            .with_file_service(fs)
             .build()
             .unwrap();
         let process = broker
@@ -623,6 +631,76 @@ fn path_connections_require_write_permission() {
     assert_eq!(
         fixture.connect(client, &path("/file")).unwrap(),
         Err(UnixSocketError::ConnectionRefused)
+    );
+}
+
+#[test]
+fn path_connections_check_the_path_first_by_its_owner() {
+    let fixture = Fixture::new();
+    let other = FileUser {
+        user: 1000,
+        group: 1000,
+    };
+    let client = fixture.create(SocketType::Stream);
+    // As Linux, whatever holds the name: a socket of another type, or none.
+    let datagram = fixture.create(SocketType::Datagram);
+    assert_eq!(fixture.bind(datagram, &path("/datagram")), Ok(()));
+    let closed = fixture.listener(&path("/closed"), 1);
+    fixture.close(closed);
+    for name in ["/datagram", "/closed"] {
+        assert_eq!(
+            connect(&fixture.process, client, &path(name), other).unwrap(),
+            Err(UnixSocketError::File(FileError::AccessNotAllowed)),
+            "{name}"
+        );
+    }
+    let address = path("/server");
+    let listener = fixture.listener(&address, 1);
+    let (user, group) = (Some(other.user), Some(other.group));
+    crate::fs::chown(&fixture.process, None, "/server", USER, true, user, group)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        connect(&fixture.process, client, &address, other).unwrap(),
+        Ok(())
+    );
+    assert!(fixture.accept(listener).unwrap().is_ok());
+}
+
+/// As through `virtiofsd`: two mounts of one directory, which report distinct
+/// devices, of a server that makes files its own user's.
+#[cfg(target_os = "linux")]
+#[test]
+fn path_connections_meet_through_another_mount_as_the_binder() {
+    use crate::fs::composer::Composer;
+    use crate::fs::fuse::Fuse;
+    let (connection, export) = crate::fs::fuse::tests::served();
+    std::fs::create_dir_all(export.join("b/c")).unwrap();
+    let fs = Composer::<TestPlatform>::builder()
+        .try_mount("/c", |allocator| Fuse::new(&connection, "b/c", allocator))
+        .unwrap()
+        .try_mount("/all", |allocator| Fuse::new(&connection, "/", allocator))
+        .unwrap()
+        .build()
+        .unwrap();
+    let fs = Arc::new(Resolver::<TestPlatform, _>::new(fs));
+    let fixture = Fixture::build_with(BrokerCoreLimits::DEFAULT, ObjectRights::all(), fs);
+    let user = FileUser {
+        user: 4242,
+        group: 4242,
+    };
+    let listener = fixture.create(SocketType::Stream);
+    let file = open_file(&fixture.process, listener).unwrap();
+    let lease = Lease::new(&file, ObjectRights::WRITE).unwrap();
+    let address = path("/c/sock");
+    let mode = FileMode::RUSR | FileMode::WUSR;
+    let bound = super::bind(&fixture.process, &lease.socket, address, user, mode);
+    assert_eq!(bound.unwrap(), Ok(()));
+    listen(&fixture.process, listener, 1).unwrap().unwrap();
+    let client = fixture.create(SocketType::Stream);
+    assert_eq!(
+        connect(&fixture.process, client, &path("/all/b/c/sock"), user).unwrap(),
+        Ok(())
     );
 }
 
