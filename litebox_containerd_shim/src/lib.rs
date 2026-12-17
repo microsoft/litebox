@@ -45,8 +45,10 @@
 //! The VM backends run LiteBox's VM kernel in QEMU or Cloud Hypervisor (see `sandbox::linux::vm`)
 //! as `LITEBOX_USER`, with the group of `/dev/kvm` if present, regardless of `LITEBOX_ROOT_BROKER`.
 //! The guest reaches the container's network namespace, as far as the egress annotations allow,
-//! through a NAT: QEMU's user network, or passt in Cloud Hypervisor. Both refuse the publish
-//! annotations, and serve no guest listener.
+//! through a NAT: QEMU's user network, or passt in Cloud Hypervisor. In any network namespace, as
+//! for the userland backend in the daemon's, clients reach guest servers only through the publish
+//! annotations' ports, which the VMM holds, and a publish port that cannot be bound fails Create.
+//! They publish UDP ports only at a host IP (see `sandbox::linux::vm`).
 //! Their directory binds need mount privilege.
 //!
 //! # Windows x86-64

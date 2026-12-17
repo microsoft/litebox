@@ -5,13 +5,20 @@
 //! ([`cloud_hypervisor`]), which boots the guest service as process 1. The guardian runs the VMM,
 //! whose pid is the broker's, and its daemons.
 //!
-//! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy`, the
-//! egress rules, and the `binds` (see `litebox_broker_vm_kernel`'s docs). Directory binds, which
-//! need mount privilege, are served by one `virtiofsd` (see [`share`]); `virtiofsd` runs without
-//! its sandbox, which needs user namespaces, as the broker's user.
-//! The VM publishes no ports yet. The VMM's stdout is the kernel's log, and its stderr the
-//! processes' output. The vhost-user daemons map the guest's memory: `virtiofsd`, QEMU's
-//! `vhost-device-vsock`, and Cloud Hypervisor's passt, which faces remote peers.
+//! The payload, the VMM's initrd, holds the VM's Linux runner, the root archive, the `policy` (the
+//! egress rules, the published guest ports and the ingress sources), and the `binds` (see
+//! `litebox_broker_vm_kernel`'s docs). Directory binds, which need mount privilege, are served by
+//! one `virtiofsd` (see [`share`]); `virtiofsd` runs without its sandbox, which needs user
+//! namespaces, as the broker's user.
+//! The VMM forwards each published host endpoint to its guest port through its NAT. So a UDP port
+//! is published only at a host IP, as replies from the unspecified one would leave from another IP
+//! than the client sent to; TCP clients on loopback addresses other than 127.0.0.1 also appear as
+//! 10.0.2.1, and UDP ones do through passt, but QEMU passes them on as they are, a source that the
+//! kernel drops as Linux does; and a UDP reply reaches its client only while the VMM keeps the
+//! flow, as through a Linux NAT.
+//! The VMM's stdout is the kernel's log, and its stderr the processes' output. The vhost-user
+//! daemons map the guest's memory: `virtiofsd`, QEMU's `vhost-device-vsock`, and Cloud
+//! Hypervisor's passt, which faces remote peers.
 //!
 //! The kernel and the runner are next to this executable unless `LITEBOX_VM_KERNEL` or
 //! `LITEBOX_VM_RUNNER` name them, and must be of this executable's build. The VMM, `virtiofsd` and
@@ -38,7 +45,7 @@ use tar_core::builder::EntryBuilder;
 use super::super::{StateDir, program};
 use super::guardian::LISTENER_FD;
 use crate::rootfs::{GUEST_ID, append, finish};
-use crate::spec::{Bind, Egress, Plan};
+use crate::spec::{Bind, Egress, Ingress, Plan, Protocol, Publish};
 use crate::{Result, Vmm, internal, invalid, unsupported};
 
 /// The kernel's line once its vsock device runs, which connections wait for (see
@@ -68,14 +75,21 @@ const OVERHEAD_MEMORY_MIB: u64 = 128;
 const MAX_MEMORY_MIB: u64 = (512 - 2) << 10;
 
 /// Fails if the VM of `vmm` cannot run `plan`: on hosts other than x86-64, with more egress
-/// destinations of a protocol than its kernel's broker takes, with published ports, which it does
-/// not serve yet (see the crate's docs), or as the VMM's own check fails.
+/// destinations of a protocol than its kernel's broker takes, with a UDP port published at the
+/// unspecified host IP (see the module's docs), or as the VMM's own check fails.
 pub fn check(vmm: Vmm, plan: &Plan) -> Result<()> {
     if cfg!(not(target_arch = "x86_64")) {
         return Err(unsupported("the VM backend runs on x86-64 hosts only"));
     }
     if vmm == Vmm::CloudHypervisor {
-        cloud_hypervisor::check()?;
+        cloud_hypervisor::check(plan)?;
+    }
+    let unspecified = (plan.publish.iter())
+        .find(|rule| rule.protocol == Protocol::Udp && rule.host.ip().is_unspecified());
+    if let Some(rule) = unspecified {
+        return Err(unsupported(format!(
+            "the VM backend publishes UDP only at a host IP, unlike {rule} (io.litebox.publish.udp)"
+        )));
     }
     for (protocol, destinations) in [("tcp", &plan.egress.tcp), ("udp", &plan.egress.udp)] {
         if destinations.len() > MAX_DESTINATION_RULES {
@@ -85,11 +99,6 @@ pub fn check(vmm: Vmm, plan: &Plan) -> Result<()> {
                 destinations.len()
             )));
         }
-    }
-    if !plan.publish.is_empty() {
-        return Err(unsupported(
-            "the VM backend publishes no ports yet (io.litebox.publish.*)",
-        ));
     }
     if plan.interception != crate::spec::Interception::default() {
         return Err(unsupported(
@@ -148,8 +157,10 @@ struct Vm<'a> {
     kernel: PathBuf,
     memory_mib: u64,
     cpus: usize,
-    /// Whether the guest has a network device: with egress rules only.
+    /// Whether the guest has a network device: with a nonempty `policy` only.
     network: bool,
+    /// The ports the VMM forwards.
+    publish: &'a [Publish],
     /// The share's `virtiofsd`'s socket, with directory binds.
     share: Option<PathBuf>,
 }
@@ -176,7 +187,7 @@ pub fn guardian_arguments(
         )));
     }
     let runner = program("LITEBOX_VM_RUNNER", RUNNER);
-    let policy = policy(&plan.egress);
+    let policy = policy(&plan.egress, &plan.publish, &plan.ingress);
     let kernel_binds = if binds.is_empty() {
         Vec::new()
     } else {
@@ -193,6 +204,7 @@ pub fn guardian_arguments(
         memory_mib: memory_mib(plan.resources.memory, payload_size),
         cpus: cpus(plan.resources.cpus, host_cpus),
         network: !policy.is_empty(),
+        publish: &plan.publish,
         share: (!binds.is_empty()).then(|| state.device_socket("virtiofs")),
     };
     command.env("PATH", search_path()?);
@@ -217,12 +229,22 @@ pub fn guardian_arguments(
     Ok(vm.memory_mib)
 }
 
-/// The payload's `policy` (see `litebox_broker_vm_kernel`'s docs): `egress`'s rules, a line each.
-fn policy(egress: &Egress) -> String {
+/// The payload's `policy` (see `litebox_broker_vm_kernel`'s docs): `egress`'s rules, the guest
+/// ports of `publish`, and `ingress`'s sources, a line each.
+fn policy(egress: &Egress, publish: &[Publish], ingress: &Ingress) -> String {
     let mut policy = String::new();
     for (protocol, destinations) in [("tcp", &egress.tcp), ("udp", &egress.udp)] {
         for destination in destinations {
             writeln!(policy, "egress {protocol} {destination}").expect("a `String` takes it");
+        }
+    }
+    for rule in publish {
+        let (protocol, port) = (rule.protocol, rule.guest_port);
+        writeln!(policy, "publish {protocol} {port}").expect("a `String` takes it");
+    }
+    for (protocol, sources) in [("tcp", &ingress.tcp), ("udp", &ingress.udp)] {
+        for source in sources {
+            writeln!(policy, "ingress {protocol} {source}").expect("a `String` takes it");
         }
     }
     policy
@@ -404,6 +426,24 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn more_published_ports_than_passt_takes_are_refused() {
+        let publish: Vec<String> = (1..=super::cloud_hypervisor::MAX_PASST_RULES + 1)
+            .map(|port| format!("127.0.0.1:{port}:{port}"))
+            .collect();
+        let spec: oci_spec::runtime::Spec = serde_json::from_value(serde_json::json!({
+            "ociVersion": "1.2.0",
+            "root": {"path": "rootfs"},
+            "process": {"args": ["sh"], "cwd": "/", "user": {"uid": 0, "gid": 0}},
+            "annotations": {"io.litebox.publish.tcp": publish.join(",")},
+        }))
+        .unwrap();
+        let plan = crate::spec::plan(&spec).unwrap();
+        let error = super::check(crate::Vmm::CloudHypervisor, &plan).unwrap_err();
+        assert!(format!("{error:?}").contains("passt"), "{error:?}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn more_egress_destinations_than_the_broker_takes_are_refused() {
         let destinations: Vec<String> = (1..=super::MAX_DESTINATION_RULES + 1)
             .map(|port| format!("10.1.0.0/16:{port}"))
@@ -424,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn egress_rules_are_the_kernels_policy() {
+    fn the_network_annotations_are_the_kernels_policy() {
         let spec: oci_spec::runtime::Spec = serde_json::from_value(serde_json::json!({
             "ociVersion": "1.2.0",
             "root": {"path": "rootfs"},
@@ -432,13 +472,16 @@ mod tests {
             "annotations": {
                 "io.litebox.egress.tcp": "10.1.0.0/16:80-81,0.0.0.0/0:443",
                 "io.litebox.egress.udp": "10.0.2.3/32:53",
+                "io.litebox.publish.udp": "5353:53",
+                "io.litebox.ingress.udp": "10.0.0.0/8",
             },
         }))
         .unwrap();
         let plan = crate::spec::plan(&spec).unwrap();
         assert_eq!(
-            policy(&plan.egress),
-            "egress tcp 10.1.0.0/16:80-81\negress tcp 0.0.0.0/0:443\negress udp 10.0.2.3/32:53\n"
+            policy(&plan.egress, &plan.publish, &plan.ingress),
+            "egress tcp 10.1.0.0/16:80-81\negress tcp 0.0.0.0/0:443\negress udp 10.0.2.3/32:53\n\
+             publish udp 53\ningress udp 10.0.0.0/8\n"
         );
     }
 }
