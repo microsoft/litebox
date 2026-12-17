@@ -111,6 +111,10 @@ const HEADERS_REQUIRED_PREFIX: &[(&str, &str)] = &[
         "// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n",
     ),
     (
+        "patch",
+        "# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT license.\n\n",
+    ),
+    (
         "ps1",
         "# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT license.\n\n",
     ),

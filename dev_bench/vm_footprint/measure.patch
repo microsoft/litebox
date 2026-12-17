@@ -1,0 +1,103 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+--- a/litebox_bootloader/src/heap.rs
++++ b/litebox_bootloader/src/heap.rs
+@@ -18,18 +18,29 @@
+ static KERNEL_ALLOCATOR: KernelAllocator = KernelAllocator(Allocator::new());
+ 
+ struct KernelAllocator(Allocator);
++use core::sync::atomic::{AtomicUsize, Ordering};
++static BYTES: AtomicUsize = AtomicUsize::new(0);
++static PAGES: AtomicUsize = AtomicUsize::new(0);
++pub fn stats() -> (usize, usize) {
++    (BYTES.load(Ordering::Relaxed), PAGES.load(Ordering::Relaxed))
++}
+ 
+ // Safety: forwards to the allocator, with interrupts disabled.
+ unsafe impl GlobalAlloc for KernelAllocator {
+     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+         let _no_preempt = NoPreempt::new();
+         // Safety: forwarded to the caller.
+-        unsafe { self.0.alloc(layout) }
++        let p = unsafe { self.0.alloc(layout) };
++        if !p.is_null() {
++            BYTES.fetch_add(layout.size(), Ordering::Relaxed);
++        }
++        p
+     }
+ 
+     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+         let _no_preempt = NoPreempt::new();
+         // Safety: forwarded to the caller.
++        BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+         unsafe { self.0.dealloc(ptr, layout) }
+     }
+ }
+@@ -65,12 +76,17 @@
+ unsafe impl litebox_platform_vm_kernel::mm::PageAllocator for KernelPages {
+     fn allocate_pages(&self, order: u32) -> Option<*mut u8> {
+         let _no_preempt = NoPreempt::new();
+-        KERNEL_ALLOCATOR.0.allocate_pages(order)
++        let p = KERNEL_ALLOCATOR.0.allocate_pages(order);
++        if p.is_some() {
++            PAGES.fetch_add(1 << order, Ordering::Relaxed);
++        }
++        p
+     }
+ 
+     unsafe fn free_pages(&self, ptr: *mut u8, order: u32) {
+         let _no_preempt = NoPreempt::new();
+         // Safety: forwarded to the caller.
++        PAGES.fetch_sub(1 << order, Ordering::Relaxed);
+         unsafe { KERNEL_ALLOCATOR.0.free_pages(ptr, order) }
+     }
+ }
+--- a/litebox_bootloader/src/lib.rs
++++ b/litebox_bootloader/src/lib.rs
+@@ -25,6 +25,7 @@
+ 
+ pub mod handoff;
+ mod heap;
++pub use heap::stats;
+ mod layout;
+ mod pvh;
+ 
+--- a/litebox_runner_vm_kernel/src/devices.rs
++++ b/litebox_runner_vm_kernel/src/devices.rs
+@@ -453,6 +453,11 @@
+ }
+ 
+ impl ProcessTimer for Devices {
++    fn sample(&self, deadline: u64) {
++        let now = self.platform.now().as_nanos();
++        let (bytes, pages) = litebox_bootloader::stats();
++        litebox_hal::serial_println!("[sample] {} {} {} {}", now, deadline, bytes, pages);
++    }
+     /// The calling CPU's timer, which its [`Self::halt`]s share: a bounded
+     /// halt replaces the deadline and disarms the timer afterward (the process
+     /// re-arms it as it resumes), and one without a deadline keeps it, so it
+--- a/litebox_shim_vm_kernel/src/lib.rs
++++ b/litebox_shim_vm_kernel/src/lib.rs
+@@ -127,6 +127,7 @@
+ /// deadlines and the [scheduler](sched)'s time slices share, one at a time:
+ /// the runner owns it (e.g., a local APIC's).
+ pub trait ProcessTimer: Sync {
++    fn sample(&self, deadline: u64);
+     /// Arms the calling CPU's timer, or with `None` disarms it, for a one-shot
+     /// interrupt at `deadline`, which interrupts a process running then there
+     /// (see [`EnterShim::interrupt`]). Arming replaces an earlier deadline.
+@@ -1344,7 +1345,12 @@
+                 self.exit_thread(thread, r.clear);
+                 Flow::Stop
+             }
+-            Request::Futex(r) => self.futex(thread, &r, slot),
++            Request::Futex(r) => {
++                if r.deadline != 0 {
++                    self.timer.sample(r.deadline);
++                }
++                self.futex(thread, &r, slot)
++            }
+             Request::InterruptThread(r) => respond(&r, slot, self.interrupt_thread(r)),
+             Request::ResourceUsage(r) => respond(&r, slot, self.resource_usage(thread, r)),
+             Request::Release(r) => respond(&r, slot, self.release(r)),

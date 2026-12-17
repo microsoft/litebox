@@ -1,0 +1,372 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT license.
+
+--- a/litebox_bootloader/src/lib.rs
++++ b/litebox_bootloader/src/lib.rs
+@@ -136,7 +136,9 @@
+ 
+ /// The front ends' entry; see [`handoff`].
+ fn kernel_start(boot_info: impl FnOnce() -> BootInfo) -> ! {
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Entry);
+     early_console_init();
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Banner);
+     let info = boot_info();
+     if let Some(level) = info.cmdline_value("litebox.log") {
+         log::set_max_level(level.parse().unwrap_or(log::LevelFilter::Info));
+@@ -150,11 +152,14 @@
+         info.mapped_limit.as_u64() <= 1 << 32,
+         "the boot mapping extends past 4 GiB"
+     );
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::BootInfo);
+     let ram_end = ram_end(&info);
+     // Safety: the front end maps RAM below `mapped_limit`; the heap is empty.
+     let bytes = unsafe { seed_heap(&info, PhysAddr::zero()..info.mapped_limit.min(ram_end)) };
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Seed);
+     litebox_util_log::info!(mib:% = bytes >> 20; "heap seeded from the boot mapping");
+     // ACPI tables are reachable only through the boot mapping.
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::SeedLog);
+     let cpus = find_cpus(&info);
+     find_soft_off(&info);
+     report_unused_ram(&info, ram_end);
+@@ -165,8 +170,10 @@
+         .map(|r| r.start..r.end.min(ram_end))
+         .collect();
+     let to_pa = |va: u64| PhysAddr::new(va - KERNEL_IMAGE_OFFSET);
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Acpi);
+     litebox_hal::interrupt::init_legacy_pics();
+     let clock = Clock::measure();
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Clock);
+     BOOT.call_once(|| (info, clock, cpus));
+     let clock = alloc::boxed::Box::leak(alloc::boxed::Box::new(clock));
+     // Safety: the front end established the direct and image mappings with
+@@ -194,6 +201,7 @@
+ 
+ /// [`VmKernel::boot`]'s `seed`.
+ fn seed_above_boot_mapping() {
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Platform);
+     let (boot_info, _, _) = BOOT.get().expect("boot info captured");
+     // Safety: the permanent page table maps `BootConfig::ram`, which ends at
+     // `ram_end`; `kernel_start` seeded only below `mapped_limit`.
+@@ -202,6 +210,9 @@
+ }
+ 
+ fn kernel_main(platform: &'static VmKernel) -> ! {
++    litebox_platform_vm_kernel::clock::mark(
++        litebox_platform_vm_kernel::clock::Step::PlatformFinish,
++    );
+     let (boot_info, clock, _) = BOOT.get().expect("boot info captured");
+     for m in &boot_info.modules {
+         assert!(
+--- a/litebox_platform_vm_kernel/src/lib.rs
++++ b/litebox_platform_vm_kernel/src/lib.rs
+@@ -578,6 +578,7 @@
+                 .all(|r| r.end.start_address().as_u64() <= DIRECT_MAP_LIMIT),
+             "guest RAM extends past the direct map"
+         );
++        crate::clock::mark(crate::clock::Step::PlatformStart);
+         let base_pt =
+             mm::PageTable::new_top_level().expect("Failed to allocate a new page table frame");
+         let trampoline_table =
+@@ -587,6 +588,7 @@
+             PhysFrame::containing_address(image.start),
+             PhysFrame::containing_address(image.end),
+         );
++        crate::clock::mark(crate::clock::Step::RootTables);
+         let none = PhysAddr::zero()..PhysAddr::zero();
+         for range in &ram_frame_ranges {
+             let below = PhysFrame::range(range.start, range.end.min(image_frames.start));
+@@ -600,6 +602,7 @@
+                 }
+             }
+         }
++        crate::clock::mark(crate::clock::Step::DirectMap);
+         // Safety: the image's frames stay, and only these addresses, which it
+         // runs at, reach them: the direct map leaves them out.
+         let mapped =
+--- a/litebox_platform_vm_kernel/src/boot.rs
++++ b/litebox_platform_vm_kernel/src/boot.rs
+@@ -110,8 +110,10 @@
+         &state.read_only,
+         state.clock,
+     );
++    crate::clock::mark(crate::clock::Step::KernelMap);
+     init_cpu(Some(&state.ignored_vectors));
+     (state.seed)();
++    crate::clock::mark(crate::clock::Step::SeedHigh);
+     platform.map_share_counts();
+     let entry = state.entry;
+     drop(state);
+--- a/litebox_runner_vm_kernel/src/main.rs
++++ b/litebox_runner_vm_kernel/src/main.rs
+@@ -65,10 +65,12 @@
+ 
+ fn kernel_main(kernel: Kernel) -> ! {
+     set_platform_root_key(&litebox_hal::prk::development());
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::PlatformKey);
+     let payload =
+         payload::Payload::read(kernel.boot_info).unwrap_or_else(|e| panic!("payload: {e}"));
+     let runner = payload.file(init::RUNNER);
+     let images = payload.drivers().unwrap_or_else(|e| panic!("drivers: {e}"));
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Payload);
+     let mut discovery = litebox_hal::virtio::Discovery::default();
+     let devices = devices::Devices::init(kernel.platform, kernel.clock, &images, &mut discovery);
+     let scheduler = SCHEDULER.call_once(|| Scheduler::new(devices, devices, kernel.platform));
+@@ -76,7 +78,9 @@
+     #[cfg(debug_assertions)]
+     self_check::kthreads(devices);
+     devices::init_steal_clock(kernel.platform);
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Scheduler);
+     kernel.start_cpus(devices, cpu_main);
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Smp);
+     let wall_clock = devices::wall_clock(kernel.platform, kernel.clock);
+     let Some(runner) = runner else {
+         #[cfg(feature = "optee")]
+@@ -134,6 +138,7 @@
+     }
+     // An unmounted export needs no queues or DMA buffers.
+     // Skip filesystem probing altogether when there are no binds.
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Config);
+     let probed = if binds.is_empty() {
+         Vec::new()
+     } else {
+@@ -165,6 +170,7 @@
+     }
+     // The first root handshake mounts only bound shares, requesting their
+     // decoders when the first FUSE_INIT replies arrive.
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Fs);
+     let broker = litebox_broker_vm_kernel::Broker::new(litebox_broker_vm_kernel::Config {
+         platform: kernel.platform,
+         console: devices,
+@@ -179,6 +185,7 @@
+         wall_clock,
+         events: devices,
+     });
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Broker);
+     scheduler.start_broker(&broker);
+     #[cfg(debug_assertions)]
+     let hooks = test_hooks::Boot::set(kernel.boot_info, scheduler);
+@@ -194,7 +201,8 @@
+         give_up_once: kernel.boot_info.cmdline_value(init::REPLAY_KEY) == Some("1"),
+     };
+     let handle = broker.handle();
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::BrokerStart);
+     let init = init::spawn(scheduler, devices, &handle, &config, waiting);
+     let status = init::run(
+         scheduler,
+         devices,
+@@ -205,6 +213,10 @@
+         #[cfg(debug_assertions)]
+         &hooks,
+     );
++    serial_println!(
++        "[timeline] {:?}",
++        litebox_platform_vm_kernel::clock::timeline(kernel.clock)
++    );
+     // Release builds power off without draining broker work.
+     if cfg!(debug_assertions) {
+         scheduler.shut_down_broker(broker);
+--- a/litebox_runner_vm_kernel/src/devices.rs
++++ b/litebox_runner_vm_kernel/src/devices.rs
+@@ -146,6 +146,7 @@
+         let target = apic.target(DEVICE_VECTOR);
+         // Only arm hardware queues here. A bundled ELF is not a request to
+         // create a process, and a missing device needs no service at all.
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Apic);
+         let console = images.console.and_then(|_| {
+             ConsoleDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
+                 litebox_util_log::warn!(error:% = error; "console device unusable");
+@@ -155,6 +156,7 @@
+         let console_interrupts = console
+             .as_ref()
+             .is_some_and(litebox_hal::virtio::console::mediated::MediatedConsole::interrupts);
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Console);
+         let network = images.net.and_then(|_| {
+             NetworkDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
+                 litebox_util_log::warn!(error:% = error; "network device unusable");
+@@ -162,6 +164,7 @@
+             })
+         });
+         let network_interrupts = network.as_ref().is_some_and(MediatedNet::interrupts);
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Network);
+         let vsock = images.vsock.and_then(|_| {
+             VsockDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
+                 litebox_util_log::warn!(error:% = error; "vsock device unusable");
+@@ -172,6 +175,7 @@
+             })
+         });
+         let vsock_interrupts = vsock.as_ref().is_some_and(MediatedVsock::interrupts);
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::Vsock);
+         let devices: &'static Self = Box::leak(Box::new(Self {
+             platform,
+             apic,
+@@ -456,6 +460,7 @@
+ 
+ impl ProcessTimer for Devices {
+     fn sample(&self, deadline: u64) {
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::App);
+         let now = self.platform.now().as_nanos();
+         let (bytes, pages) = litebox_bootloader::stats();
+         litebox_hal::serial_println!("[sample] {} {} {} {}", now, deadline, bytes, pages);
+--- a/litebox_shim_vm_kernel/src/lib.rs
++++ b/litebox_shim_vm_kernel/src/lib.rs
+@@ -450,6 +450,7 @@
+         scheduler.reap_ended();
+         let inner = Inner::spawn(platform, broker, config, start)?;
+         let identity = inner.identity;
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::RunnerSetup);
+         Ok(Self {
+             owned: scheduler.add(inner),
+             scheduler: scheduler.clone(),
+@@ -664,8 +665,12 @@
+         start: Start,
+     ) -> Result<Self, SpawnError> {
+         let mappings = Mappings::new(platform);
++        litebox_platform_vm_kernel::clock::mark(
++            litebox_platform_vm_kernel::clock::Step::AddressSpace,
++        );
+         let runner = loader::load(config.runner, &mappings).map_err(SpawnError::Load)?;
+ 
++        litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::RunnerElf);
+         let lazy = |region: UserRange| {
+             mappings
+                 .map(
+@@ -1211,6 +1216,9 @@
+     }
+ 
+     fn resume_handshaken(&self, thread: &Thread, ctx: &mut PtRegs, slot: u64) -> ContinueOperation {
++        litebox_platform_vm_kernel::clock::mark(
++            litebox_platform_vm_kernel::clock::Step::HandshakeEnd,
++        );
+         let reply = self
+             .association()
+             .and_then(Association::take_handshake_reply)
+@@ -1225,6 +1233,11 @@
+         };
+         // A process clone's own handshake is exempt from its inherited lockdown while
+         // its adoption's response is pending.
++        if id == CallId::BrokerHandshake {
++            litebox_platform_vm_kernel::clock::mark(
++                litebox_platform_vm_kernel::clock::Step::HandshakeStart,
++            );
++        }
+         let exempt = id == CallId::BrokerHandshake
+             && self
+                 .association()
+--- a/litebox_shim_vm_kernel/src/loader.rs
++++ b/litebox_shim_vm_kernel/src/loader.rs
+@@ -85,8 +85,11 @@
+ /// Into the current address space.
+ pub(crate) fn load(image: &[u8], mappings: &Mappings) -> Result<LoadedRunner, LoadError> {
+     let plan = plan(image)?;
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::ElfPlan);
+     // Writable until relocated.
++    let mut mapped = 0;
+     for segment in &plan.segments {
++        let start = litebox_platform_vm_kernel::clock::ticks();
+         mappings
+             .map(
+                 segment.pages.clone(),
+@@ -96,11 +99,15 @@
+                 Sharing::Private,
+             )
+             .map_err(LoadError::Map)?;
++        mapped += litebox_platform_vm_kernel::clock::ticks() - start;
+         copy_to_user(BASE + segment.vaddr.start, segment.data).map_err(LoadError::Map)?;
+     }
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::ElfCopy);
++    litebox_platform_vm_kernel::clock::map_time(mapped);
+     for &(offset, value) in &plan.relocations {
+         copy_to_user(BASE + offset, &value.to_le_bytes()).map_err(LoadError::Map)?;
+     }
++    litebox_platform_vm_kernel::clock::mark(litebox_platform_vm_kernel::clock::Step::ElfRelocate);
+     for segment in &plan.segments {
+         mappings
+             .protect(segment.pages.clone(), segment.prot)
+--- a/litebox_runner_vm_kernel/src/init.rs
++++ b/litebox_runner_vm_kernel/src/init.rs
+@@ -145,6 +145,9 @@
+     )
+     .and_then(|request| {
+         process.start_with(&mut activate).map_err(RunError::Dead)?;
++        litebox_platform_vm_kernel::clock::mark(
++            litebox_platform_vm_kernel::clock::Step::RunnerReady,
++        );
+         process.submit(&request).map_err(RunError::Dead)?;
+         scheduler.run_until(|| {
+             activate();
+--- a/litebox_platform_vm_kernel/src/clock.rs
++++ b/litebox_platform_vm_kernel/src/clock.rs
+@@ -19,3 +19,73 @@
+         self.nanos()
+     }
+ }
++
++pub use litebox_hal::clock::now as ticks;
++
++// Benchmark-only first-hit timestamps. The runner and subsequently loaded
++// drivers use the same loader, so never overwrite the first sample.
++use core::sync::atomic::{AtomicU64, Ordering};
++#[repr(usize)]
++pub enum Step {
++    Entry,
++    Banner,
++    BootInfo,
++    Seed,
++    SeedLog,
++    Acpi,
++    Clock,
++    PlatformStart,
++    RootTables,
++    DirectMap,
++    KernelMap,
++    Platform,
++    SeedHigh,
++    PlatformFinish,
++    PlatformKey,
++    Payload,
++    Apic,
++    Console,
++    Network,
++    Vsock,
++    Scheduler,
++    Smp,
++    Config,
++    Fs,
++    Broker,
++    BrokerStart,
++    AddressSpace,
++    ElfPlan,
++    ElfMap,
++    ElfCopy,
++    ElfRelocate,
++    RunnerElf,
++    RunnerSetup,
++    HandshakeStart,
++    HandshakeEnd,
++    RunnerReady,
++    App,
++}
++const COUNT: usize = Step::App as usize + 1;
++static MARKS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
++pub fn mark(step: Step) {
++    let _ = MARKS[step as usize].compare_exchange(
++        0,
++        litebox_hal::clock::now(),
++        Ordering::Relaxed,
++        Ordering::Relaxed,
++    );
++}
++// Mapping and copying alternate. Split the combined interval at the
++// cumulative mapping time, not the end of an individual segment.
++pub fn map_time(elapsed: u64) {
++    let start = MARKS[Step::ElfPlan as usize].load(Ordering::Relaxed);
++    let _ = MARKS[Step::ElfMap as usize].compare_exchange(
++        0,
++        start + elapsed,
++        Ordering::Relaxed,
++        Ordering::Relaxed,
++    );
++}
++pub fn timeline(clock: litebox_hal::clock::Clock) -> [u64; COUNT] {
++    core::array::from_fn(|i| clock.nanos_at(MARKS[i].load(Ordering::Relaxed)))
++}
