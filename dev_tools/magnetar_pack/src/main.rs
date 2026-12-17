@@ -13,12 +13,13 @@
 //! (`litebox_platform_magnetar::linker_script`). See
 //! `litebox_runner_magnetar/README.md` for what a program must be.
 //!
-//! The program, its arguments, its environment and its working directory are
-//! given on the command line, or come from the OCI image configuration that
-//! `litebox_packager` stores in the root file system. The tool finds the
-//! program's file, and checks the working directory, with the broker's
-//! resolver over the root file system as the image mounts it, as the
-//! program's user, so as the image will at run time.
+//! The program and its arguments are given on the command line, with
+//! `PATH=/bin` as its environment and `/` as its working directory, or all
+//! four come from the OCI image configuration that `litebox_packager` stores
+//! in the root file system, except that any arguments after `--` replace its
+//! command. The tool finds the program's file, and checks the working
+//! directory, with the broker's resolver over the root file system as the
+//! image mounts it, as the program's user, so as the image will at run time.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -188,9 +189,9 @@ impl Launch {
     /// one empty string, which Docker reads as none, and then its command,
     /// the environment its own as Docker gives it (see [`environment`]), and
     /// the working directory its own, or `/`. The program is found as
-    /// `execvp` finds it (see [`find_program`]). Only images that run as root
-    /// are supported, for whom the program's user, [`GUEST`], which owns every
-    /// file of a root file system that `litebox_packager` makes, stands.
+    /// `execvp` finds it (see [`find_program`]). Only images whose user is
+    /// unset or root are supported; [`GUEST`], which owns every file of a
+    /// root file system that `litebox_packager` makes, stands in for root.
     fn image(root: &RootFs, command: Vec<String>) -> Result<Self> {
         let config = root.regular_file(IMAGE_CONFIG).with_context(|| {
             format!("it holds no image configuration {IMAGE_CONFIG}: without one, pass --program")
@@ -309,10 +310,10 @@ fn environment(env: &[String]) -> Result<Vec<String>> {
 }
 
 /// The path of the program `name` in `root`, as `execvp` finds it with `path`
-/// as `PATH` and `cwd` as the working directory: `name` itself, relative to
-/// `cwd`, if it has a `/`, and otherwise the first file `name` in the
-/// directories of `path`, which are relative to `cwd`, and empty for `cwd`
-/// itself, that is a regular file that the program's user may execute (see
+/// as `PATH` and `cwd` as the working directory. A `name` with a `/` is that
+/// path, from `cwd` if relative. Otherwise it is the first file `name`, in
+/// the directories of `path` (relative ones from `cwd`, an empty one meaning
+/// `cwd`), that is a regular file that the program's user may execute (see
 /// [`can_execute`]). Without `PATH`, as under runc, only a `name` with a `/`
 /// is found.
 fn find_program(root: &RootFs, name: &str, path: Option<&str>, cwd: &str) -> Result<String> {
@@ -560,7 +561,7 @@ fn file_range(file: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
 /// the image's text and defines the package, which points at a readable copy
 /// of `guest_code`, at `rootfs`, the root file system, and at how `launch`
 /// starts the program in it: its path, its arguments and its environment,
-/// each string followed by NUL, and its working directory.
+/// each argument and variable followed by NUL, and its working directory.
 fn package_object(guest_code: &[u8], rootfs: &[u8], launch: &Launch) -> Result<Vec<u8>> {
     fn c_strings(strings: &[String]) -> Vec<u8> {
         strings
@@ -808,6 +809,7 @@ mod tests {
         );
         let launch = Launch::image(&root, strings(&["bin/sh"])).unwrap();
         assert_eq!(launch.program, "/bin/sh");
+        assert!(find_program(&root, "sh", None, "/").is_err());
     }
 
     #[test]
@@ -849,8 +851,11 @@ mod tests {
             environment(&["PATH", "PATH=/bin"]).unwrap(),
             strings(&["PATH=/bin"])
         );
+        assert_eq!(
+            environment(&["C=1", "C"]).unwrap(),
+            strings(&["C=1", &format!("PATH={DEFAULT_PATH}")])
+        );
         assert!(environment(&["=1"]).is_err());
-        assert!(find_program(&root, "sh", None, "/").is_err());
     }
 
     #[test]

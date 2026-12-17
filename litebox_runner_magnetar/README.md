@@ -29,6 +29,9 @@ and passes any further arguments to that tool, such as `--prove` to prove
 the run and verify the proof; that tool needs access to the private Magnetar
 repository.
 
+The crate is a member of the workspace but not a default member, as it only
+builds for Magnetar; elsewhere it is empty.
+
 To pack your own program: this crate is a static library that holds no program,
 which `dev_tools/magnetar_pack` links with one into an image. Build the library
 for the Magnetar target from this directory, which selects the pinned nightly
@@ -86,9 +89,10 @@ cargo run --release -p magnetar_pack -- \
     --rootfs rootfs.tar -o image
 ```
 
-Without `--program`, `magnetar_pack` runs the image as Docker does by that
-configuration, which must not name a user other than root, for whom the
-program's user, the owner of every file, stands (see Running):
+Without `--program`, the image runs the program as Docker would run the OCI
+image, by that configuration. Its user must be unset or root (`0` or `root`,
+and its group, if given, also `0` or `root`); user 1000, which owns every file
+of the archive, stands in for root (see Running):
 
 - the arguments are the entrypoint, unless it is one empty string, which
   Docker reads as none, then the command, or instead of the command any
@@ -99,23 +103,25 @@ program's user, the owner of every file, stands (see Running):
   image sets no `PATH`, and no entry without `=` (one that names `PATH` or
   `HOSTNAME` unsets it). Docker's `HOSTNAME` and runc's `HOME` are not
   added, but the image's own `HOSTNAME` or `HOME` is kept;
-- the working directory is the image's, or `/`, and must be a directory;
-- the program is the first argument, found as `execvp` finds it: the path
-  relative to the working directory if it holds a `/`, and otherwise the first
-  regular file of that name in the directories of `PATH` that the program's
-  user may execute, by the execute permission of the file's owner, group or
-  others, whichever the user is. As for `execvp`, but unlike runc, an empty
-  directory in `PATH`, or an empty `PATH`, means the working directory; as
-  for runc, but unlike `execvp`, with `PATH` unset only a name holding a `/`
-  is found. Its path must then be as above.
+- the working directory is the image's, or `/`, and must be an absolute path
+  to a directory;
+- the program is the first argument, found as `execvp` finds it: if it holds
+  a `/`, that path, from the working directory if relative; otherwise the
+  first regular file of that name in the directories of `PATH` that the
+  program's user may execute, by the execute permission of the file's owner,
+  group or others, whichever the user is. As for `execvp`, but unlike runc,
+  an empty directory in `PATH`, or an empty `PATH`, means the working
+  directory; as for runc, but unlike `execvp`, with `PATH` unset only a name
+  holding a `/` is found. Its path must then be as above.
+
+The program that the image runs must already be built as Programs describes,
+which the stripped RV64GC programs of stock `linux/riscv64` images are not:
+`litebox_packager` rewrites programs but does not convert them.
 
 The image runs that program only: a shell, for example, can run only the
 commands that it runs within its own process, such as its builtins and, in
 BusyBox's ash built with `FEATURE_SH_STANDALONE`, some applets; any other
 command needs `fork` or `execve` (see Limitations).
-
-The crate is a member of the workspace but not a default member, as it only
-builds for Magnetar; elsewhere it is empty.
 
 ## Programs
 

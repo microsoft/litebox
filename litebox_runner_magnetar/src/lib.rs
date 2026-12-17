@@ -155,8 +155,10 @@ fn run(
 ) -> Result<u32, String> {
     let program =
         str::from_utf8(package.program.get()).map_err(|_| "the program path is not UTF-8")?;
-    if program.contains('\0') {
-        return Err("the program path holds NUL".into());
+    if !program.starts_with('/') || program.contains('\0') {
+        return Err(format!(
+            "the program path {program:?} is not an absolute path"
+        ));
     }
     let argv = strings(package.argv.get()).ok_or("the arguments do not end with NUL")?;
     if argv.is_empty() {
@@ -215,8 +217,8 @@ fn run(
         .cast_unsigned())
 }
 
-/// The strings of `bytes`, each followed by a NUL, or `None` if `bytes` does
-/// not end with NUL.
+/// The strings of `bytes`, each followed by a NUL, or `None` if `bytes` is
+/// not empty and does not end with NUL.
 fn strings(bytes: &[u8]) -> Option<Vec<CString>> {
     bytes
         .split_inclusive(|&byte| byte == 0)
