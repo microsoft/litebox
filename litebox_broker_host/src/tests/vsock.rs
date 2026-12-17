@@ -228,24 +228,24 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
     else {
         panic!("expected a retained vsock receive");
     };
-    assert_eq!(object, fd.handle);
+    assert_eq!(Ok(object), process.fd_handle(fd));
     let Ok(BrokerResult::Fd(FdResponse::Installed { first: alias, .. })) =
         request(FdOperation::Duplicate {
-            fd: fd.number,
+            fd,
             target: DupTarget::Lowest,
             cloexec: false,
         })
     else {
         panic!("expected successful vsock duplication");
     };
-    assert_eq!(alias.handle, fd.handle);
-    assert!(matches!(
-        request(FdOperation::Close(fd.number)),
-        Ok(BrokerResult::Fd(FdResponse::Changed(_)))
-    ));
+    assert_eq!(Ok(object), process.fd_handle(alias));
+    assert_eq!(
+        request(FdOperation::Close(fd)),
+        Ok(BrokerResult::Fd(FdResponse::Done))
+    );
     let replacement = create();
-    assert_eq!(fd.number, replacement.number);
-    assert_ne!(fd.handle, replacement.handle);
+    assert_eq!(fd, replacement);
+    assert_ne!(object, process.fd_handle(replacement).unwrap());
 
     shared_buffers
         .write(SharedBufferSlotIndex(2), &[1, 2, 3])
@@ -254,10 +254,10 @@ fn association_shared_buffer_sequences_stage_vsock_data() {
         vsock(alias.into(), io(true, 2, 3, false)),
         ok(FdResponse::Io(3))
     );
-    assert!(matches!(
-        request(FdOperation::Close(alias.number)),
-        Ok(BrokerResult::Fd(FdResponse::Changed(_)))
-    ));
+    assert_eq!(
+        request(FdOperation::Close(alias)),
+        Ok(BrokerResult::Fd(FdResponse::Done))
+    );
     assert_eq!(
         vsock(SocketTarget::Retry(retry), receive),
         ok(FdResponse::Io(3))

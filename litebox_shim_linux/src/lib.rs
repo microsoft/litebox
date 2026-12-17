@@ -566,15 +566,11 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             egid,
         });
         let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
-        let files = Arc::new(
-            if inherited {
-                syscalls::file::FilesState::from_broker(&self.0, None)
-            } else {
-                let files = syscalls::file::FilesState::new();
-                files.initialize_stdio(&self.0, &context).map(|()| files)
-            }
-            .map_err(loader::elf::ElfLoaderError::OpenError)?,
-        );
+        if !inherited {
+            self.0
+                .initialize_stdio(&context)
+                .map_err(loader::elf::ElfLoaderError::OpenError)?;
+        }
         if let Some(litebox_common_linux::program_startup::InheritedCwd::Path(path)) = cwd {
             if !path.starts_with('/') {
                 return Err(loader::elf::ElfLoaderError::OpenError(Errno::EINVAL));
@@ -613,7 +609,6 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
                 credentials,
                 comm: [0; litebox_common_linux::TASK_COMM_LEN].into(), // set at load time
                 fs: fs_state.into(),
-                files: files.into(),
                 signals,
             },
         };
@@ -641,6 +636,7 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
             loader::elf::ElfLoader::new(&entrypoints.task, &path, &execfn)?,
             argv,
             envp,
+            true,
         )?;
         let process = LinuxShimProcess(entrypoints.task.process().clone());
         Ok(LoadedProgram {
@@ -741,8 +737,6 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
                 .restore_program_break(initial_program_break, program_break);
         }
 
-        let files = syscalls::file::FilesState::from_broker(&self.0, None)
-            .map_err(ForkRestoreError::Descriptors)?;
         let credentials = Arc::new(syscalls::process::Credentials {
             uid,
             euid,
@@ -787,7 +781,6 @@ impl<Platform: ShimPlatform> LinuxShim<Platform> {
                 credentials,
                 comm: comm.into(),
                 fs: Arc::new(fs_state).into(),
-                files: Arc::new(files).into(),
                 signals,
             },
         };
@@ -866,9 +859,6 @@ pub enum ForkRestoreError {
     /// The process image could not be read.
     #[error("failed to read the process image")]
     Image(#[source] Errno),
-    /// The broker descriptor table could not be read.
-    #[error("failed to read the broker descriptor table")]
-    Descriptors(#[source] Errno),
 }
 
 /// A handle to a process loaded via [`LinuxShim::load_program`].
@@ -1911,7 +1901,6 @@ struct Task<Platform: ShimPlatform> {
     /// Filesystem state. `RefCell` to support `unshare` in the future.
     fs: RefCell<Arc<syscalls::file::FsState<Platform>>>,
     /// File descriptors. `RefCell` to support `unshare` in the future.
-    files: RefCell<Arc<syscalls::file::FilesState<Platform>>>,
     /// Signal state
     signals: syscalls::signal::SignalState<Platform>,
     /// Declared last so a runner waiting for process completion cannot cut off the other
@@ -1938,7 +1927,6 @@ struct VforkState<Platform: ShimPlatform> {
     /// The parent's floating-point and vector state, which the child may change.
     parent_vector_state: litebox_common_linux::GuestVectorState,
     parent_fs: Arc<syscalls::file::FsState<Platform>>,
-    parent_files: Arc<syscalls::file::FilesState<Platform>>,
     parent_signals: syscalls::signal::VforkParentSignals<Platform>,
 }
 
@@ -1979,7 +1967,6 @@ mod test_utils {
         /// Make a new task with default values for testing.
         pub(crate) fn new_test_task(self: Arc<Self>) -> Task<Platform> {
             let pid = self.process_id;
-            let files = Arc::new(syscalls::file::FilesState::new());
             let credentials = Arc::new(syscalls::process::Credentials {
                 uid: 0,
                 euid: 0,
@@ -1987,7 +1974,7 @@ mod test_utils {
                 egid: 0,
             });
             let context = syscalls::file::FsState::<Platform>::context_for(&credentials);
-            files.initialize_stdio(&self, &context).unwrap();
+            self.initialize_stdio(&context).unwrap();
             let fs_state = Arc::new(syscalls::file::FsState::new(context));
             let signals = syscalls::signal::SignalState::new_process();
             Task {
@@ -2005,7 +1992,6 @@ mod test_utils {
                 credentials,
                 comm: Cell::new(*b"test\0\0\0\0\0\0\0\0\0\0\0\0"),
                 fs: fs_state.into(),
-                files: files.into(),
                 signals,
                 global: self,
             }
@@ -2034,7 +2020,6 @@ mod test_utils {
                 credentials: self.credentials.clone(),
                 comm: self.comm.clone(),
                 fs: self.fs.clone(),
-                files: self.files.clone(),
                 signals,
             };
             Some(task)

@@ -262,7 +262,7 @@ fn fd_socket_io_uses_association_shared_buffers() {
     else {
         panic!("expected an in-progress connect")
     };
-    assert_eq!(object, tcp.handle);
+    assert_eq!(Ok(object), process.fd_handle(tcp));
     assert_eq!(
         response(inet(SocketTarget::Retry(retry), connect)),
         fd(FdResponse::Done)
@@ -376,12 +376,13 @@ fn fd_socket_io_uses_association_shared_buffers() {
     else {
         panic!("expected blocked accept")
     };
-    assert_eq!((object, observed), (listener.handle, timeout));
+    let listener_handle = process.fd_handle(listener).unwrap();
+    assert_eq!((object, observed), (listener_handle, timeout));
     assert!(matches!(
         response(FdOperation::Duplicate {
-            fd: udp.number,
+            fd: udp,
             target: DupTarget::Exact {
-                number: listener.number,
+                number: listener,
                 distinct: false
             },
             cloexec: false,
@@ -397,7 +398,7 @@ fn fd_socket_io_uses_association_shared_buffers() {
     else {
         panic!("accept retargeted instead of waiting on the original listener")
     };
-    assert_eq!((object, observed), (listener.handle, timeout));
+    assert_eq!((object, observed), (listener_handle, timeout));
     assert_eq!(response(FdOperation::CancelIo(retry)), fd(FdResponse::Done));
     assert_eq!(
         response(accept(listener.into())),

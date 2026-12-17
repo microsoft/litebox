@@ -9,11 +9,12 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use litebox_broker_protocol::fd::{
-    DupTarget, EpollControl, FD_LIST_STRIDE, FdInfo, FdIoMode, FdIoTarget, FdKind, FdPollEvent,
-    FdPollState, FdResponse, GuestFd, MAX_FD_ENTRIES, MAX_FD_IO_SIZE, PidfdWaitTarget,
-    SignalMaskOperation,
+    DupTarget, EpollControl, FdIoMode, FdIoTarget, FdKind, FdPollEvent, FdPollState, FdResponse,
+    GuestFd, MAX_FD_IO_SIZE, PidfdWaitTarget, SignalMaskOperation,
 };
-use litebox_broker_protocol::fs::{FileError, FileOpenFlags, FileType, MAX_FILE_TRANSFER_SIZE};
+use litebox_broker_protocol::fs::{
+    FileError, FileOpenFlags, FileSeekWhence, FileType, MAX_FILE_TRANSFER_SIZE,
+};
 use litebox_broker_protocol::process::{OpenProcessHandleRequest, ResourceKind};
 use litebox_broker_protocol::readiness::ReadinessFlags;
 use litebox_broker_protocol::readiness_queue::ReadyEvent;
@@ -44,24 +45,12 @@ struct Slot {
     file: Option<(ObjectHandle, FdKind)>,
     /// Close-on-exec flag (`FD_CLOEXEC`).
     cloexec: bool,
-    /// Table revision at which the file was installed, so `rollback_fds` removes a slot only if
-    /// the failed syscall installed it. 0 (never a real revision) marks slots that cannot be
-    /// rolled back: reservations and slots inherited across fork.
+    /// Copyout rollback token, shared by slots installed in the same request. Zero marks
+    /// reservations, duplicates, and inherited slots that cannot be rolled back.
     installed: u64,
     /// Identifies this installation of a file at `number`, for procfs inode numbers; a new file
     /// at the same number gets a new id. 0 while only reserved.
     id: u64,
-}
-
-impl Slot {
-    fn info(self) -> Option<FdInfo> {
-        let (handle, kind) = self.file?;
-        Some(FdInfo {
-            number: self.number,
-            handle,
-            kind,
-        })
-    }
 }
 
 /// A process's descriptor table.
@@ -76,8 +65,6 @@ pub(crate) struct FdTable(Mutex<Table>);
 struct Table {
     /// Installed and reserved descriptors, sorted by number.
     slots: Vec<Slot>,
-    /// Bumped on every change; starts at 0, so 0 is never a returned revision.
-    revision: u64,
     /// Set when the process retires; refuses new reservations and pending installs.
     closed: bool,
     /// Last issued retry ID. Starts at 0; IDs are never reused within this table.
@@ -150,20 +137,9 @@ impl Table {
         if self.closed {
             return Err(BrokerError::PeerClosed);
         }
-        if self.slots.len() + count > MAX_FD_ENTRIES {
-            return Err(BrokerError::TooManyOpenFiles);
-        }
         self.slots
             .try_reserve(count)
             .map_err(|_| BrokerError::OutOfMemory)
-    }
-
-    fn changed(&mut self) -> u64 {
-        self.revision = self
-            .revision
-            .checked_add(1)
-            .expect("descriptor revision exhausted");
-        self.revision
     }
 
     fn references(&self, handle: ObjectHandle) -> bool {
@@ -204,7 +180,7 @@ impl<const N: usize> PendingFds<N> {
         target: &BrokerProcess,
         mut objects: [(ObjectHandle, FdKind); N],
         readiness: &Arc<dyn ReadinessSink>,
-    ) -> Result<([FdInfo; N], u64)> {
+    ) -> Result<([GuestFd; N], u64)> {
         if caller.key() != target.key() {
             let duplicates =
                 caller.duplicate_object_references_to(&objects.map(|(handle, _)| handle), target);
@@ -235,22 +211,19 @@ impl<const N: usize> PendingFds<N> {
             }
             return Err(error);
         }
-        let installed = table.changed();
-        let entries = core::array::from_fn(|i| {
-            let number = self.numbers[i];
+        let installed = fresh_slot_id(target);
+        for (i, (number, object)) in self.numbers.into_iter().zip(objects).enumerate() {
             let index = table.index(number).expect("reservation disappeared");
-            let (handle, kind) = objects[i];
-            table.slots[index].file = Some((handle, kind));
+            table.slots[index].file = Some(object);
             table.slots[index].installed = installed;
-            table.slots[index].id = fresh_slot_id(target);
-            FdInfo {
-                number,
-                handle,
-                kind,
-            }
-        });
+            table.slots[index].id = if i == 0 {
+                installed
+            } else {
+                fresh_slot_id(target)
+            };
+        }
         self.reserved = 0;
-        Ok((entries, installed))
+        Ok((self.numbers, installed))
     }
 }
 
@@ -292,11 +265,22 @@ impl BrokerProcess {
         Ok(pending)
     }
 
-    /// Finds the current object behind a descriptor.
-    pub fn fd_info(&self, number: GuestFd) -> Result<FdInfo> {
+    /// Finds the broker's object handle behind a descriptor.
+    pub fn fd_handle(&self, number: GuestFd) -> Result<ObjectHandle> {
         let table = self.files.0.lock();
         table.slots[table.installed(number)?]
-            .info()
+            .file
+            .map(|(handle, _)| handle)
+            .ok_or(BrokerError::Internal)
+    }
+
+    /// Finds the kind of an installed descriptor for broker test instrumentation.
+    #[cfg(feature = "test-support")]
+    pub fn fd_kind(&self, number: GuestFd) -> Result<FdKind> {
+        let table = self.files.0.lock();
+        table.slots[table.installed(number)?]
+            .file
+            .map(|(_, kind)| kind)
             .ok_or(BrokerError::Internal)
     }
 
@@ -352,12 +336,7 @@ impl BrokerProcess {
     }
 
     /// Installs a duplicate or atomically replaces the requested descriptor.
-    pub fn duplicate_fd(
-        &self,
-        fd: GuestFd,
-        target: DupTarget,
-        cloexec: bool,
-    ) -> Result<(FdInfo, u64)> {
+    pub fn duplicate_fd(&self, fd: GuestFd, target: DupTarget, cloexec: bool) -> Result<GuestFd> {
         let mut table = self.files.0.lock();
         let limit = self.fd_limit()?;
         if matches!(target, DupTarget::Exact { number, distinct: true } if fd == number) {
@@ -367,10 +346,7 @@ impl BrokerProcess {
         let (number, index, replace) = match target {
             DupTarget::Exact { number, .. } => {
                 if number == fd {
-                    return Ok((
-                        source.info().ok_or(BrokerError::Internal)?,
-                        source.installed,
-                    ));
+                    return Ok(number);
                 }
                 if u64::from(number.0) >= limit {
                     return Err(BrokerError::UnknownObject);
@@ -400,7 +376,7 @@ impl BrokerProcess {
             number,
             file: source.file,
             cloexec,
-            installed: table.changed(),
+            installed: 0,
             id: fresh_slot_id(self),
         };
         let released = if replace {
@@ -414,28 +390,26 @@ impl BrokerProcess {
             table.slots.insert(index, slot);
             None
         };
-        let revision = slot.installed;
         drop(table);
         if let Some(handle) = released {
             self.close_fd_handle(handle);
         }
-        Ok((slot.info().ok_or(BrokerError::Internal)?, revision))
+        Ok(number)
     }
 
     /// Closes one descriptor.
-    // XXX: Typed shim views still borrow the handle, so closing it here retires readiness
-    // under their blocked operations. Move those operations to the broker too.
-    pub fn close_fd(&self, number: GuestFd) -> Result<u64> {
+    // XXX: Unlike I/O retries, poll and epoll waits do not retain the open file between
+    // broker calls. Closing the last fd can retire readiness while they still watch it.
+    pub fn close_fd(&self, number: GuestFd) -> Result<()> {
         let mut table = self.files.0.lock();
         let i = table.installed(number)?;
         let (handle, _) = table.slots.remove(i).file.ok_or(BrokerError::Internal)?;
         let release = !table.references(handle);
-        let revision = table.changed();
         drop(table);
         if release {
             self.close_fd_handle(handle);
         }
-        Ok(revision)
+        Ok(())
     }
 
     /// Rolls back only the slots installed by the failed syscall.
@@ -444,7 +418,7 @@ impl BrokerProcess {
         first: GuestFd,
         second: Option<GuestFd>,
         installed: u64,
-    ) -> Result<(u64, bool, bool)> {
+    ) -> Result<()> {
         if installed == 0 {
             return Err(BrokerError::InvalidArgument);
         }
@@ -457,7 +431,6 @@ impl BrokerProcess {
                 None
             }
         });
-        let revision = table.changed();
         let release =
             [first, second].map(|handle| handle.filter(|&handle| !table.references(handle)));
         drop(table);
@@ -468,7 +441,7 @@ impl BrokerProcess {
                 self.close_fd_handle(handle);
             }
         }
-        Ok((revision, first.is_some(), second.is_some()))
+        Ok(())
     }
 
     /// Reads the close-on-exec flag, or sets it and returns its new value.
@@ -482,8 +455,13 @@ impl BrokerProcess {
         Ok(slot.cloexec)
     }
 
+    /// Closes only the descriptors marked close-on-exec.
+    pub fn close_on_exec(&self) -> Result<()> {
+        self.sweep_fds(GuestFd(0), GuestFd(u32::MAX), false, true)
+    }
+
     /// Closes or marks a range. At exec commit only marked descriptors are closed.
-    pub fn sweep_fds(&self, first: GuestFd, last: GuestFd, mark: bool, exec: bool) -> Result<u64> {
+    pub fn sweep_fds(&self, first: GuestFd, last: GuestFd, mark: bool, exec: bool) -> Result<()> {
         if first > last {
             return Err(BrokerError::InvalidArgument);
         }
@@ -495,7 +473,7 @@ impl BrokerProcess {
             for slot in table.slots.iter_mut().filter(|slot| selected(slot)) {
                 slot.cloexec = true;
             }
-            return Ok(table.revision);
+            return Ok(());
         }
         let mut dropped = Vec::new();
         dropped
@@ -510,12 +488,11 @@ impl BrokerProcess {
         dropped.sort_unstable_by_key(|handle| handle.0);
         dropped.dedup();
         dropped.retain(|&handle| !table.references(handle));
-        let revision = table.changed();
         drop(table);
         for handle in dropped {
             self.close_fd_handle(handle);
         }
-        Ok(revision)
+        Ok(())
     }
 
     pub(crate) fn retire_fds(&self) {
@@ -568,6 +545,25 @@ impl BrokerProcess {
         Ok((fs_file, file.rights, file.identity))
     }
 
+    pub(crate) fn fd_seek(
+        &self,
+        fd: GuestFd,
+        offset: i64,
+        whence: FileSeekWhence,
+    ) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        file.require(ObjectRights::WAIT | ObjectRights::WRITE)?;
+        let fs_file = match &*file.object.read() {
+            ObjectEntry::File(file) => file.clone(),
+            // Linux's signalfd seek is a no-op.
+            ObjectEntry::SignalFile(_) => return Ok(FdResponse::Offset(0)),
+            _ => return Ok(FdResponse::FileFailed(FileError::NonSeekable)),
+        };
+        Ok(fs_file
+            .seek(offset, whence)?
+            .map_or_else(FdResponse::FileFailed, FdResponse::Offset))
+    }
+
     pub(crate) fn io_target(&self, target: FdIoTarget) -> Result<OpenFile> {
         let mut table = self.files.0.lock();
         let (fd, offset) = match target {
@@ -616,12 +612,20 @@ impl BrokerProcess {
             }
             file.read_progress = true;
             if mapping {
-                FdIoMode::Map
+                FdIoMode::Map { expected: None }
             } else {
                 FdIoMode::Read
             }
         } else {
             mode
+        };
+        let mapping = if let FdIoMode::Map { expected } = mode {
+            if expected.is_some_and(|object| object != file.identity) {
+                return Err(BrokerError::UnknownObject);
+            }
+            true
+        } else {
+            false
         };
         let len = u32::try_from(buffer.len()).map_err(|_| BrokerError::InvalidArgument)?;
         if let FdIoMode::Sendfile { out } = mode {
@@ -649,12 +653,14 @@ impl BrokerProcess {
             };
             (object.transferred_fd_kind(), fs_file)
         };
-        if mode == FdIoMode::EmptyVector {
-            return Ok(if fs_file.is_none() && file.offset.is_some() {
-                FdResponse::FileFailed(FileError::NonSeekable)
+        if let FdIoMode::EmptyVector { write } = mode {
+            return if fs_file.is_none() && file.offset.is_some() {
+                Ok(FdResponse::FileFailed(FileError::NonSeekable))
+            } else if write && kind == Some(FdKind::SignalFile) {
+                Err(BrokerError::InvalidArgument)
             } else {
-                FdResponse::Io(0)
-            });
+                Ok(FdResponse::Io(0))
+            };
         }
         if matches!(mode, FdIoMode::EventWords { .. }) && kind != Some(FdKind::Event) {
             return Err(BrokerError::InvalidArgument);
@@ -678,7 +684,7 @@ impl BrokerProcess {
                     transferred = u32::try_from(count).map_err(|_| BrokerError::Internal)?;
                     if !write {
                         let continue_read = count != 0 && has_more && transferred == len;
-                        return Ok(if continue_read || mode == FdIoMode::Map {
+                        return Ok(if continue_read || mapping {
                             FdResponse::FileRead {
                                 count: transferred,
                                 object: file.identity,
@@ -720,7 +726,7 @@ impl BrokerProcess {
                 Err(error) => return Err(error),
             }
         }
-        if mode == FdIoMode::Map {
+        if mapping {
             return Ok(FdResponse::FileFailed(FileError::NoSuchDevice));
         }
         if file.offset.is_some() {
@@ -933,12 +939,12 @@ impl BrokerProcess {
             }
             result => result?,
         };
-        let ([first], revision) =
+        let ([first], installed) =
             pending.install(caller, self, [(handle, FdKind::Pidfd)], readiness)?;
         Ok(FdResponse::Installed {
             first,
             second: None,
-            revision,
+            installed,
             peer: None,
         })
     }
@@ -984,8 +990,11 @@ impl BrokerProcess {
     }
 
     /// Returns metadata for an open file or synthesized metadata for other descriptor kinds.
-    pub fn fd_stat(&self, fd: GuestFd) -> Result<FdResponse> {
+    pub fn fd_stat(&self, fd: GuestFd, expected: Option<ObjectHandle>) -> Result<FdResponse> {
         let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        if expected.is_some_and(|object| object != file.identity) {
+            return Err(BrokerError::UnknownObject);
+        }
         let object = file.object.read();
         if let ObjectEntry::File(fs_file) = &*object {
             let fs_file = fs_file.clone();
@@ -1152,22 +1161,6 @@ impl BrokerProcess {
         })
     }
 
-    /// Gets a timer schedule or replaces it and returns the previous one.
-    pub fn fd_timer(&self, fd: GuestFd, setting: Option<TimerSetting>) -> Result<FdResponse> {
-        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-        let mut object = file.object.write();
-        let ObjectEntry::Timer(timer) = &mut *object else {
-            return Err(BrokerError::InvalidArgument);
-        };
-        Ok(FdResponse::Timer(if let Some(setting) = setting {
-            file.require(ObjectRights::WRITE)?;
-            timer.set(setting)
-        } else {
-            file.require(ObjectRights::WAIT)?;
-            timer.get()
-        }))
-    }
-
     fn fd_signal_file_plain_io(&self, file: OpenFile, mode: FdIoMode) -> Result<FdResponse> {
         if mode != FdIoMode::Read {
             return Err(BrokerError::InvalidArgument);
@@ -1196,11 +1189,6 @@ impl BrokerProcess {
         operation: SignalMaskOperation,
     ) -> Result<FdResponse> {
         let mask = match (target, operation) {
-            (FdIoTarget::Number { fd, offset: None }, SignalMaskOperation::Query) => {
-                let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-                file.require(ObjectRights::WAIT)?;
-                Self::signal_file_status(&file.object)?.0
-            }
             (FdIoTarget::Retry(retry), SignalMaskOperation::Query) => {
                 let object = {
                     let table = self.files.0.lock();
@@ -1216,11 +1204,18 @@ impl BrokerProcess {
             }
             (FdIoTarget::Number { fd, offset: None }, SignalMaskOperation::Set(mask)) => {
                 let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
-                file.require(ObjectRights::WRITE)?;
-                let ObjectEntry::SignalFile(signal_file) = &mut *file.object.write() else {
-                    return Err(BrokerError::InvalidArgument);
-                };
-                signal_file.set_mask(mask);
+                match &mut *file.object.write() {
+                    ObjectEntry::SignalFile(signal_file) => {
+                        file.require(ObjectRights::WRITE)?;
+                        signal_file.set_mask(mask);
+                    }
+                    ObjectEntry::File(file)
+                        if file.get_status_flags().flags.contains(FileOpenFlags::PATH) =>
+                    {
+                        return Err(BrokerError::InvalidRights);
+                    }
+                    _ => return Err(BrokerError::InvalidArgument),
+                }
                 mask
             }
             _ => return Err(BrokerError::InvalidArgument),
@@ -1228,25 +1223,19 @@ impl BrokerProcess {
         Ok(FdResponse::SignalMask { mask, retry: None })
     }
 
-    /// Encodes a snapshot in the caller's shared buffer format.
-    pub fn list_fds(&self, capacity: usize) -> Result<(u64, Vec<u8>)> {
-        let table = self.files.0.lock();
-        let size = table
-            .slots
-            .iter()
-            .filter(|slot| slot.file.is_some())
-            .count()
-            * FD_LIST_STRIDE;
-        if size > capacity {
+    /// Gets a timer schedule or replaces it and returns the previous one.
+    pub fn fd_timer(&self, fd: GuestFd, setting: Option<TimerSetting>) -> Result<FdResponse> {
+        let file = self.open_fd_locked(&self.files.0.lock(), fd)?;
+        let mut object = file.object.write();
+        let ObjectEntry::Timer(timer) = &mut *object else {
             return Err(BrokerError::InvalidArgument);
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| BrokerError::OutOfMemory)?;
-        Ok((
-            table.revision,
-            FdInfo::encode_list(table.slots.iter().filter_map(|slot| slot.info()), bytes),
-        ))
+        };
+        Ok(FdResponse::Timer(if let Some(setting) = setting {
+            file.require(ObjectRights::WRITE)?;
+            timer.set(setting)
+        } else {
+            file.require(ObjectRights::WAIT)?;
+            timer.get()
+        }))
     }
 }

@@ -107,6 +107,8 @@ wire_struct! {
         pub sibling: bool,
         /// Whether the child starts with the caller's attachments of segments.
         pub inherit_segment_attachments: bool,
+        /// Whether to publish the pending child's readiness to the caller during vfork.
+        pub vfork: bool,
     }
 }
 

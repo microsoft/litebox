@@ -127,7 +127,7 @@ mod tests {
             .unwrap()
             .install(process, process, [(handle, FdKind::File)], &sink)
             .unwrap();
-        info.number
+        info
     }
 
     fn lock(
@@ -135,7 +135,7 @@ mod tests {
         fd: GuestFd,
         operation: FileLockOperation,
     ) -> crate::Result<fs::FileResult<()>> {
-        let handle = process.fd_info(fd)?.handle;
+        let handle = process.fd_handle(fd)?;
         match fs::fd_operation(
             process,
             fd,
@@ -250,10 +250,9 @@ mod tests {
         assert_eq!(lock(&first, file, Exclusive), Ok(Ok(())));
         let duplicate = first
             .duplicate_fd(file, litebox_broker_protocol::fd::DupTarget::Lowest, false)
-            .unwrap()
-            .0;
+            .unwrap();
         let inherited = first
-            .duplicate_object_references_to(&[duplicate.handle], &second)
+            .duplicate_object_references_to(&[first.fd_handle(duplicate).unwrap()], &second)
             .unwrap()[0];
         let inherited = install(&second, inherited);
         first.close_fd(file).unwrap();
@@ -261,7 +260,7 @@ mod tests {
             lock(&second, contender, Shared),
             Err(BrokerError::NonBlockingWouldBlock)
         );
-        first.close_fd(duplicate.number).unwrap();
+        first.close_fd(duplicate).unwrap();
         assert_eq!(lock(&second, inherited, Exclusive), Ok(Ok(())));
         assert_eq!(
             lock(&second, contender, Shared),

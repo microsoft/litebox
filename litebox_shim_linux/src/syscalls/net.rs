@@ -44,6 +44,7 @@ use zerocopy::FromBytes as _;
 
 use crate::guest_buffer::{GuestReadBuffer, GuestWriteBuffer};
 use crate::syscalls::{
+    file::installed_fds,
     inet,
     unix::{self, UnixSocketAddr},
     vsock,
@@ -295,8 +296,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 return Err(Errno::EAFNOSUPPORT);
             }
         };
-        self.create_fds(object, flags.contains(SockFlags::CLOEXEC), Errno::ENOBUFS)
-            .map(|(fd, _, _)| fd.number)
+        self.create_fd(object, flags.contains(SockFlags::CLOEXEC), Errno::ENOBUFS)
             .map_err(|error| {
                 if matches!(domain, AddressFamily::VSOCK) && error == Errno::EOPNOTSUPP {
                     Errno::EAFNOSUPPORT
@@ -495,8 +495,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
     ) -> Result<GuestFd, Errno> {
         let status = open_flags(flags);
         let cloexec = flags.contains(SockFlags::CLOEXEC);
-        let files = self.files.borrow().clone();
-        let mutation = files.mutation();
         let mut bytes = [0; UNIX_SOCKET_NAME_SLOT];
         let response = self
             .socket_control(
@@ -516,17 +514,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     error
                 }
             })?;
-        let FdResponse::Installed {
-            first,
-            peer,
-            revision,
-            ..
-        } = response
-        else {
-            return self
-                .cache_installed(&mutation, response)
-                .and(Err(Errno::EIO));
-        };
+        let (first, _, peer, installed) = installed_fds(response)?;
         let copied = (|| {
             let address = if want_peer {
                 Some(match peer {
@@ -541,11 +529,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
             publish(address)
         })();
         if let Err(error) = copied {
-            self.rollback_fds(&mutation, first.number, None, revision);
+            self.rollback_fds(first, None, installed);
             return Err(error);
         }
-        self.cache_installed(&mutation, response)?;
-        Ok(first.number)
+        Ok(first)
     }
 
     /// Handle syscall `connect`
@@ -1015,8 +1002,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 .as_ref()
                 .map_or(0, |fds| u32::try_from(fds.limit).expect("bounded fd count")),
         };
-        let files = (options.max_fds != 0).then(|| self.files.borrow().clone());
-        let mutation = files.as_ref().map(|files| files.mutation());
         let request = SocketReceive {
             options,
             capacity: 0,
@@ -1070,13 +1055,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 }
                 if let Some(fds) = fds {
                     fds.truncated = received.truncated;
-                    for fd in &received.fds {
-                        let Some(mutation) = &mutation else {
-                            self.rollback_received_fds(&received.fds);
-                            return Err(Errno::EIO);
-                        };
-                        mutation.install(fd.revision, fd.info);
-                    }
                     fds.installed = received.fds;
                 }
                 if let Some(source) = source {
@@ -1682,7 +1660,7 @@ fn receive_prefix_limit(len: usize, flags: ReceiveFlags) -> usize {
 
 fn socket_io_errno(error: FdIoError) -> Errno {
     match error {
-        FdIoError::Broker(error) => super::fd_cache::fd_errno(error, Errno::ENOBUFS),
+        FdIoError::Broker(error) => super::file::fd_errno(error, Errno::ENOBUFS),
         FdIoError::Wait(WaitError::Interrupted) => Errno::ERESTARTSYS,
         FdIoError::Wait(WaitError::TimedOut) => Errno::EAGAIN,
         FdIoError::TimedSocketInterrupted => Errno::EINTR,

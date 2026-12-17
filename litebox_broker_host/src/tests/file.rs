@@ -346,7 +346,7 @@ fn active_request_queries_file_terminal() {
             }),
             &shared_buffers,
         );
-        process.close_fd(first.number).unwrap();
+        process.close_fd(first).unwrap();
         response
     };
 

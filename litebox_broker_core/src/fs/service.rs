@@ -68,6 +68,10 @@ impl File {
         self.state.write(input, offset, size_limit)
     }
 
+    pub(crate) fn seek(&self, offset: i64, whence: FileSeekWhence) -> ServiceResult<u64> {
+        self.state.seek(offset, whence)
+    }
+
     pub(crate) fn status(&self, process: &BrokerProcess) -> ServiceResult<FileStatus> {
         self.state.handle_status(Caller::new(process))
     }
@@ -1438,7 +1442,7 @@ pub fn seek(
     whence: FileSeekWhence,
 ) -> Result<FileResult<u64>> {
     let file = file_with_any_rights(process, handle, ObjectRights::WAIT | ObjectRights::WRITE)?;
-    file.state.seek(offset, whence)
+    file.seek(offset, whence)
 }
 
 /// Performs an operation on the filesystem object installed at `fd`.
@@ -1449,6 +1453,7 @@ pub fn fd_operation(
     output: Option<&mut dyn ReadBuffer>,
 ) -> Result<FdResponse> {
     let expected = match operation {
+        FdFileOperation::Seek { offset, whence } => return process.fd_seek(fd, offset, whence),
         FdFileOperation::Lock { expected, .. } => expected,
         _ => None,
     };
@@ -1457,7 +1462,6 @@ pub fn fd_operation(
         return Ok(match operation {
             FdFileOperation::Lock { .. } => FdResponse::Done,
             FdFileOperation::RecordLock => return Err(BrokerError::InvalidRights),
-            FdFileOperation::Seek { .. } => FdResponse::FileFailed(FileError::NonSeekable),
             FdFileOperation::Truncate(_) => FdResponse::FileFailed(FileError::InvalidArgument),
             FdFileOperation::Sync { .. } => FdResponse::FileFailed(FileError::NotSyncable),
             FdFileOperation::Directory { .. } => FdResponse::FileFailed(FileError::NotDirectory),
@@ -1465,9 +1469,6 @@ pub fn fd_operation(
         });
     };
     let response = match operation {
-        FdFileOperation::Seek { offset, whence, .. } => {
-            file.state.seek(offset, whence)?.map(FdResponse::Offset)
-        }
         FdFileOperation::Truncate(length) => {
             if !rights.contains(ObjectRights::WRITE) {
                 return Ok(FdResponse::FileFailed(
@@ -1505,7 +1506,9 @@ pub fn fd_operation(
         },
         // XXX: POSIX record locks are not tracked.
         FdFileOperation::RecordLock => Ok(FdResponse::Done),
-        FdFileOperation::Chdir(_) | FdFileOperation::MapShared { .. } => {
+        FdFileOperation::Seek { .. }
+        | FdFileOperation::Chdir(_)
+        | FdFileOperation::MapShared { .. } => {
             return Err(BrokerError::InvalidArgument);
         }
     };
@@ -1795,10 +1798,17 @@ fn held_file_path(
 
 /// Reads the status of the object `target` names in `process`, including a removed working
 /// directory.
-pub fn stat(process: &BrokerProcess, target: FileTarget) -> Result<FdResponse> {
+pub fn stat(
+    process: &BrokerProcess,
+    target: FileTarget,
+    expected: Option<ObjectHandle>,
+) -> Result<FdResponse> {
     match target {
-        FileTarget::Fd(fd) => process.fd_stat(fd),
+        FileTarget::Fd(fd) => process.fd_stat(fd, expected),
         FileTarget::Cwd => {
+            if expected.is_some() {
+                return Err(BrokerError::InvalidArgument);
+            }
             process.require_object_rights(ObjectRights::WAIT)?;
             let cwd = process.fs_state.cwd.lock().clone();
             let status = match cwd {
@@ -1896,7 +1906,7 @@ pub fn path_status(
     with_path_anchor(process, directory, path, |dir| {
         if follow_symlinks
             && let Some(result) = with_proc_fd(process, directory, dir, path, |target, fd| {
-                match target.fd_stat(fd)? {
+                match target.fd_stat(fd, None)? {
                     FdResponse::Stat(status) => Ok(Ok(status)),
                     FdResponse::FileFailed(error) => Ok(Err(error)),
                     _ => Err(BrokerError::Internal),
@@ -2601,7 +2611,7 @@ mod tests {
             .unwrap()
             .install(process, process, [(handle, FdKind::File)], sink)
             .unwrap();
-        info.number
+        info
     }
 
     /// A broker serving `fs` that grants unauthenticated processes `rights`, one such process,
@@ -2721,10 +2731,7 @@ mod tests {
         };
         let handle = create("/file");
         let fd = install_file(&process, handle, &sink);
-        let alias = process
-            .duplicate_fd(fd, DupTarget::Lowest, false)
-            .unwrap()
-            .0;
+        let alias = process.duplicate_fd(fd, DupTarget::Lowest, false).unwrap();
         let first = FdIoTarget::Number {
             fd,
             offset: Some(1),
@@ -2759,7 +2766,7 @@ mod tests {
         );
         assert_eq!(&contents, b"\0ab");
         assert!(
-            matches!(process.fd_stat(fd).unwrap(), FdResponse::Stat(status) if status.size == 0)
+            matches!(process.fd_stat(fd, None).unwrap(), FdResponse::Stat(status) if status.size == 0)
         );
     }
 
@@ -2792,7 +2799,7 @@ mod tests {
             ),
             Err(BrokerError::PolicyDenied)
         );
-        let Ok(FdResponse::Stat(status)) = stat(&process, FileTarget::Cwd) else {
+        let Ok(FdResponse::Stat(status)) = stat(&process, FileTarget::Cwd, None) else {
             panic!("cwd stat failed");
         };
         assert_eq!(status.owner, FileUser::ROOT);
@@ -3142,7 +3149,7 @@ mod tests {
             .unwrap()
             .install(&process, &process, [(handle, FdKind::File)], &sink)
             .unwrap();
-        let path = alloc::format!("/proc/self/fd/{}", fd.number.0);
+        let path = alloc::format!("/proc/self/fd/{}", fd.0);
         assert!(
             open_as_user(&path, FileAccessMode::ReadOnly)
                 .unwrap()
@@ -3207,7 +3214,7 @@ mod tests {
             .unwrap()
             .install(&owner, &owner, [(imported, FdKind::File)], &sink)
             .unwrap();
-        let path = alloc::format!("/proc/self/fd/{}", fd.number.0);
+        let path = alloc::format!("/proc/self/fd/{}", fd.0);
         assert_eq!(path_status(&owner, None, &path, user, true), Ok(Ok(status)));
         assert_eq!(
             open(
@@ -3519,7 +3526,7 @@ mod tests {
             else {
                 panic!("expected a pidfd")
             };
-            process.join_pidfd_namespaces(process, first.number, false, true)
+            process.join_pidfd_namespaces(process, first, false, true)
         };
 
         let joiner = alone();

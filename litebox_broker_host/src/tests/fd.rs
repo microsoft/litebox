@@ -6,14 +6,14 @@ use litebox_broker_core::{BrokerError, CallerCredential};
 use litebox_broker_protocol::RequestId;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
+    FdCreate, FdIoMode, FdIoTarget, FdOperation, FdRequest, FdResponse, GuestFd,
     SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_broker_protocol::message::{BrokerOperation, BrokerRequest, BrokerResult};
 use litebox_broker_protocol::process::AllocateChildRequest;
 use litebox_broker_protocol::shared_buffer::{
-    SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SHARED_BUFFER_SLOT_SIZE, SharedBufferSlotIndex,
+    SHARED_BUFFER_LAYOUT, SHARED_BUFFER_POOL_SIZE, SharedBufferSlotIndex,
 };
 use litebox_broker_transport::shared_memory::SharedBufferPool;
 
@@ -25,9 +25,8 @@ use crate::{RequestFailure, handle_request};
 
 #[test]
 fn descriptor_tables_copy_and_commit_exec() {
-    use litebox_broker_protocol::fd::{
-        DupTarget, FD_LIST_STRIDE, FdCreate, FdInfo, FdOperation, FdRequest, FdResponse,
-    };
+    use litebox_broker_protocol::fd::DupTarget;
+    use litebox_broker_protocol::message::{ProcessRequest, ProcessResponse};
     use litebox_broker_protocol::process::{ResourceKind, ResourceLimit};
     use litebox_broker_protocol::readiness::ReadinessFlags;
 
@@ -79,55 +78,56 @@ fn descriptor_tables_copy_and_commit_exec() {
     let FdResponse::Installed {
         first: read,
         second: Some(write),
-        revision: installed,
+        installed,
         ..
     } = request(None, pipe()).unwrap()
     else {
         panic!("pipe not installed")
     };
-    assert_eq!((read.number, write.number), (GuestFd(0), GuestFd(1)));
+    assert_eq!((read, write), (GuestFd(0), GuestFd(1)));
+    let read_handle = parent.fd_handle(read).unwrap();
+    let write_handle = parent.fd_handle(write).unwrap();
     assert_eq!(
-        parent.close_object_reference(write.handle),
+        parent.close_object_reference(write_handle),
         Err(BrokerError::UnknownObject)
     );
     assert!(matches!(
         request(
             None,
             FdOperation::Duplicate {
-                fd: write.number,
+                fd: write,
                 target: DupTarget::AtLeast(GuestFd(1000)),
                 cloexec: true,
             }
         ),
         Ok(FdResponse::Installed {
-            first: FdInfo {
-                number: GuestFd(1000),
-                ..
-            },
+            first: GuestFd(1000),
             ..
         })
     ));
 
-    let child = parent
-        .allocate_child_process(AllocateChildRequest::default())
-        .unwrap()
-        .process_id;
-    let buffer = single_slot_sequence(0, SHARED_BUFFER_SLOT_SIZE);
-    assert!(matches!(
-        request(Some(child), FdOperation::List(buffer)),
-        Ok(FdResponse::Listed { entries: 3, .. })
-    ));
-    let mut bytes = [0; 3 * FD_LIST_STRIDE];
-    buffers.read(SharedBufferSlotIndex(0), &mut bytes).unwrap();
-    let child_write = FdInfo::read(&bytes[FD_LIST_STRIDE..2 * FD_LIST_STRIDE]).unwrap();
-    let child_dup = FdInfo::read(&bytes[2 * FD_LIST_STRIDE..]).unwrap();
-    assert_eq!(child_write.number, write.number);
-    assert_ne!(child_write.handle, write.handle);
-    assert_eq!(
-        (child_dup.number, child_dup.handle),
-        (GuestFd(1000), child_write.handle)
-    );
-    assert!(parent.check_readiness(child_write.handle).is_ok());
+    let BrokerResult::Process(ProcessResponse::AllocateChild(identity)) = handle_request(
+        &parent,
+        BrokerOperation::Process(ProcessRequest::AllocateChild(AllocateChildRequest {
+            vfork: true,
+            ..AllocateChildRequest::default()
+        })),
+        &buffers,
+        &readiness,
+    )
+    .unwrap() else {
+        panic!("expected pending child");
+    };
+    let child = identity.process_id;
+    let child_write = parent
+        .with_fd_target(Some(child), |target| {
+            let handle = target.fd_handle(write)?;
+            assert_eq!(Ok(handle), target.fd_handle(GuestFd(1000)));
+            Ok::<_, BrokerError>(handle)
+        })
+        .unwrap();
+    assert_ne!(child_write, write_handle);
+    assert!(parent.check_readiness(child_write).is_ok());
     assert_eq!(
         request(Some(child), FdOperation::GetCloexec(GuestFd(1000))),
         Ok(FdResponse::Cloexec(true))
@@ -141,31 +141,36 @@ fn descriptor_tables_copy_and_commit_exec() {
                 cloexec: true
             }
         ),
-        Ok(FdResponse::Changed(_))
+        Ok(FdResponse::Done)
     ));
     assert_eq!(
         request(None, FdOperation::GetCloexec(GuestFd(1))),
         Ok(FdResponse::Cloexec(false))
     );
-    assert!(matches!(
-        request(Some(child), FdOperation::Exec(Some(buffer))),
-        Ok(FdResponse::Listed { entries: 1, .. })
-    ));
     assert_eq!(
-        parent.check_readiness(child_write.handle),
+        request(Some(child), FdOperation::Exec),
+        Ok(FdResponse::Done)
+    );
+    assert_eq!(
+        parent.check_readiness(child_write),
         Err(BrokerError::UnknownObject)
     );
     let child = parent.take_child_process(child).unwrap();
-    let child_read = child.fd_info(GuestFd(0)).unwrap().handle;
+    assert_eq!(child.fd_handle(write), Err(BrokerError::UnknownObject));
+    assert_eq!(
+        child.fd_handle(GuestFd(1000)),
+        Err(BrokerError::UnknownObject)
+    );
+    let child_read = child.fd_handle(read).unwrap();
     assert_eq!(
         parent.check_readiness(child_read),
         Err(BrokerError::UnknownObject)
     );
     assert!(child.check_readiness(child_read).is_ok());
-    request(None, FdOperation::Close(write.number)).unwrap();
+    request(None, FdOperation::Close(write)).unwrap();
     assert!(
         !parent
-            .check_readiness(read.handle)
+            .check_readiness(read_handle)
             .unwrap()
             .contains(ReadinessFlags::CLOSED)
     );
@@ -175,7 +180,7 @@ fn descriptor_tables_copy_and_commit_exec() {
             FdOperation::Duplicate {
                 fd: GuestFd(1000),
                 target: DupTarget::Exact {
-                    number: write.number,
+                    number: write,
                     distinct: true
                 },
                 cloexec: false
@@ -185,26 +190,22 @@ fn descriptor_tables_copy_and_commit_exec() {
     ));
     // A failed copyout from the original pipe cannot close a reused fd, even when
     // the replacement points to the same open file description.
-    assert!(matches!(
+    assert_eq!(
         request(
             None,
             FdOperation::Rollback {
-                first: write.number,
+                first: write,
                 second: None,
                 installed
             }
         ),
-        Ok(FdResponse::RolledBack {
-            first: false,
-            second: false,
-            ..
-        })
-    ));
-    request(None, FdOperation::Close(write.number)).unwrap();
+        Ok(FdResponse::Done)
+    );
+    request(None, FdOperation::Close(write)).unwrap();
     request(None, FdOperation::Close(GuestFd(1000))).unwrap();
     assert!(
         parent
-            .check_readiness(read.handle)
+            .check_readiness(read_handle)
             .unwrap()
             .contains(ReadinessFlags::CLOSED)
     );
@@ -242,7 +243,7 @@ fn signal_mask_read_keeps_the_open_file_until_canceled() {
     else {
         panic!("expected a retained signal mask");
     };
-    process.close_fd(first.number).unwrap();
+    process.close_fd(first).unwrap();
     let retry = FdIoTarget::Retry(id);
     let refresh = || process.fd_signal_mask(retry, SignalMaskOperation::Query);
     assert!(matches!(
@@ -299,7 +300,10 @@ fn active_requests_retry_partial_eventfd_writes() {
     else {
         panic!("eventfd write did not block");
     };
-    assert_eq!((object, transferred), (first.handle, 16));
+    assert_eq!(
+        (object, transferred),
+        (process.fd_handle(first).unwrap(), 16)
+    );
     let read = || {
         assert_eq!(
             io(fd, 8, FdIoMode::Read),
@@ -365,9 +369,9 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
     assert!(matches!(
         request(BrokerOperation::Fd(FdRequest {
             pending_child: None,
-            operation: FdOperation::Close(writer.number),
+            operation: FdOperation::Close(writer),
         })),
-        BrokerResult::Fd(FdResponse::Changed(_))
+        BrokerResult::Fd(FdResponse::Done)
     ));
     let BrokerResult::Fd(FdResponse::Installed {
         first: replacement, ..
@@ -375,7 +379,7 @@ fn association_shared_buffer_sequences_stage_pipe_data() {
     else {
         panic!("expected a replacement descriptor");
     };
-    assert_eq!(replacement.number, writer.number);
+    assert_eq!(replacement, writer);
     shared_buffers
         .write(SharedBufferSlotIndex(2), &1u64.to_ne_bytes())
         .unwrap();
@@ -427,15 +431,15 @@ pub(super) fn read_request(request_id: u64, slot_index: u32) -> BrokerRequest {
     }
 }
 
-pub(super) fn write_request(request_id: u64, slot_index: u32, fd: FdInfo) -> BrokerRequest {
+pub(super) fn write_request(request_id: u64, slot_index: u32, fd: GuestFd) -> BrokerRequest {
     BrokerRequest {
         request_id: RequestId(request_id),
         operation: fd_io_operation(io_target(fd), slot_index, 1, true, false),
     }
 }
 
-pub(super) fn io_target(info: FdInfo) -> FdIoTarget {
-    info.into()
+pub(super) fn io_target(fd: GuestFd) -> FdIoTarget {
+    fd.into()
 }
 
 fn fd_io_operation(

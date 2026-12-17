@@ -85,10 +85,11 @@ impl CodeRewriter {
 
 impl<Platform: ShimPlatform> Task<Platform> {
     /// Returns the arch state and capacity of an unpatched file's runtime trampoline.
+    #[expect(clippy::unnecessary_wraps, reason = "shared interface with AArch64")]
     pub(super) fn plan_runtime_trampoline(
         _file: &MappedFile<'_, Platform>,
-    ) -> (ArchPatchState, usize) {
-        (ArchPatchState {}, RUNTIME_TRAMPOLINE_SIZE)
+    ) -> Result<(ArchPatchState, usize), super::ElfPatchInit> {
+        Ok((ArchPatchState {}, RUNTIME_TRAMPOLINE_SIZE))
     }
 
     /// Returns the rewriter of a mapped code segment; x86-64 keeps no per-mapping state.

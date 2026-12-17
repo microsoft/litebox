@@ -189,11 +189,11 @@ impl BrokerProcess {
         match accept(self, &lease, flags, peer, readiness) {
             Ok(Ok((handle, peer))) => {
                 let kind = FdKind::Unix(lease.socket.kind);
-                let ([first], revision) =
+                let ([first], installed) =
                     pending.install(self, self, [(handle, kind)], readiness)?;
                 Ok(FdResponse::Installed {
                     first,
-                    revision,
+                    installed,
                     second: None,
                     peer,
                 })
@@ -1364,10 +1364,10 @@ impl Delivery {
             let handle = process
                 .create_object_reference_with_rights(object, rights)
                 .ok()?;
-            let ([info], revision) = pending
+            let ([fd], installed) = pending
                 .install(process, process, [(handle, kind)], readiness)
                 .ok()?;
-            Some(ReceivedFd { info, revision })
+            Some(ReceivedFd { fd, installed })
         };
         let mut installed = Vec::new();
         let count = match &self {

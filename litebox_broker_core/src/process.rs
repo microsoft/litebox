@@ -1228,6 +1228,7 @@ impl BrokerProcess {
             new_pid_namespace,
             sibling,
             inherit_segment_attachments,
+            ..
         } = request;
         if !self.core.policy.process_duplication_enabled() {
             return Err(BrokerError::PolicyDenied);
@@ -3772,7 +3773,7 @@ mod tests {
         BrokerCoreLimits, BrokerError, CallerCredential, ObjectRights, PolicyEngine, SocketPolicy,
     };
     use litebox_broker_protocol::fd::{
-        FdInfo, FdIoMode, FdIoTarget, FdKind, FdPollState, FdResponse, PidfdWaitTarget,
+        FdIoMode, FdIoTarget, FdKind, FdPollState, FdResponse, GuestFd, PidfdWaitTarget,
     };
     use litebox_broker_protocol::fs::{
         FileAccessMode, FileError, FileMode, FileOpenFlags, FileSeekWhence, FileStatusFlags,
@@ -6500,8 +6501,8 @@ mod tests {
             target.duplicate_object_reference_to(duplicated_event, &source, ObjectRights::WRITE),
             Err(BrokerError::InvalidRights)
         );
-        target.close_fd(reader.number).unwrap();
-        target.close_fd(writer.number).unwrap();
+        target.close_fd(reader).unwrap();
+        target.close_fd(writer).unwrap();
 
         let (reader, writer) = crate::pipe::create(&source, 4, 2, FileOpenFlags::NONE).unwrap();
         let duplicated_writer = source
@@ -6554,7 +6555,7 @@ mod tests {
                 .unwrap()
                 .install(process, process, [(handle, FdKind::File)], &readiness)
                 .unwrap();
-            info.number
+            info
         };
         let source_fd = install(&source, file);
         let mapping = crate::fs::fd_map_shared(&source, source_fd, 0, true)
@@ -7354,7 +7355,7 @@ mod tests {
     fn open_pidfd(
         process: &BrokerProcess,
         target: &BrokerProcess,
-    ) -> (FdInfo, Arc<crate::readiness::tests::TestReadinessSink>) {
+    ) -> (GuestFd, Arc<crate::readiness::tests::TestReadinessSink>) {
         let sink = readiness_sink();
         let process_id = target
             .process_id_in_namespace(process.pid_namespace())
@@ -7392,7 +7393,7 @@ mod tests {
         let root = started_root(&broker);
         let child = child_of(&root);
         let (pidfd, root_sink) = open_pidfd(&root, &child);
-        let handle = pidfd.handle;
+        let handle = root.fd_handle(pidfd).unwrap();
         // A duplicate in another process and a readiness queue entry see the
         // same changes.
         let other = started_root(&broker);
@@ -7416,7 +7417,7 @@ mod tests {
             .unwrap();
         // Every reference shares the status flags.
         root.fd_status(
-            pidfd.number,
+            pidfd,
             Some((FileOpenFlags::NONBLOCKING, FileOpenFlags::NONBLOCKING)),
         )
         .unwrap();
@@ -7428,7 +7429,7 @@ mod tests {
             })
         );
 
-        let poll = || root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].state;
+        let poll = || root.fd_poll(1, &[1 << pidfd.0]).unwrap()[0].state;
         let ready = |flags| FdPollState::Ready {
             object: handle,
             flags,
@@ -7488,7 +7489,7 @@ mod tests {
         torn_down.cleanup(true);
         assert_eq!(published(&torn_down_sink), [HANDLE_RELEASED]);
         assert_eq!(
-            crate::signal::send_pidfd(&observer, torn_down_fd.number, 0),
+            crate::signal::send_pidfd(&observer, torn_down_fd, 0),
             Err(BrokerError::PeerClosed)
         );
 
@@ -7515,10 +7516,10 @@ mod tests {
 
         run_to_exit(&first, EXITED);
         assert_eq!(
-            root.fd_poll(1, &[1 << pidfd.number.0]).unwrap()[0].state,
+            root.fd_poll(1, &[1 << pidfd.0]).unwrap()[0].state,
             FdPollState::Ready {
-                object: pidfd.handle,
-                flags: ReadinessFlags::default()
+                object: root.fd_handle(pidfd).unwrap(),
+                flags: ReadinessFlags::default(),
             }
         );
         run_to_exit(&other, EXITED);
@@ -7539,7 +7540,7 @@ mod tests {
             .unwrap();
         // The process is gone for its handles, even while still held.
         assert_eq!(
-            crate::signal::send_pidfd(&root, pidfd.number, 0),
+            crate::signal::send_pidfd(&root, pidfd, 0),
             Err(BrokerError::PeerClosed)
         );
         drop(child);
@@ -7557,7 +7558,7 @@ mod tests {
         assert_eq!(reused.id(), child_id);
         let signals = crate::signal::open(&reused, readiness_sink()).unwrap();
         assert_eq!(
-            crate::signal::send_pidfd(&root, pidfd.number, 15),
+            crate::signal::send_pidfd(&root, pidfd, 15),
             Err(BrokerError::PeerClosed)
         );
         assert_eq!(
@@ -7566,7 +7567,7 @@ mod tests {
         );
         run_to_exit(&reused, EXITED);
         assert_eq!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
             Ok(FdResponse::PidfdMissing { thread: false })
         );
         assert_eq!(
@@ -7596,7 +7597,7 @@ mod tests {
 
         for signal in [0, 15] {
             assert_eq!(
-                crate::signal::send_pidfd(&nested, pidfd.number, signal),
+                crate::signal::send_pidfd(&nested, pidfd, signal),
                 Err(BrokerError::PeerClosed)
             );
         }
@@ -7617,7 +7618,7 @@ mod tests {
         let (to_itself, _) = open_pidfd(&child, &child);
         let signals = crate::signal::open(&child, readiness_sink()).unwrap();
 
-        crate::signal::send_pidfd(&root, pidfd.number, 15).unwrap();
+        crate::signal::send_pidfd(&root, pidfd, 15).unwrap();
         assert_eq!(
             crate::signal::take(&child, signals),
             Ok(SignalEvent::Signal(PendingSignal {
@@ -7627,7 +7628,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
             Ok(FdResponse::Done)
         );
         // Neither a sibling nor the caller is a child, even with an exited
@@ -7636,13 +7637,13 @@ mod tests {
         run_to_exit(&grandchild, EXITED);
         for selected in [to_sibling, to_itself] {
             assert_eq!(
-                child.fd_pidfd_wait(&child, PidfdWaitTarget::Number(selected.number), true),
+                child.fd_pidfd_wait(&child, PidfdWaitTarget::Number(selected), true),
                 Ok(FdResponse::PidfdMissing { thread: false })
             );
         }
         run_to_exit(&child, EXITED);
         assert!(matches!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), true),
             Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
         ));
     }
@@ -7655,21 +7656,21 @@ mod tests {
         let other = child_of(&root);
         let (pidfd, _) = open_pidfd(&root, &child);
         let FdResponse::WouldBlock { retry, .. } = root
-            .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd.number), false)
+            .fd_pidfd_wait(&root, PidfdWaitTarget::Number(pidfd), false)
             .unwrap()
         else {
             panic!("expected to wait for the original child")
         };
-        root.close_fd(pidfd.number).unwrap();
+        root.close_fd(pidfd).unwrap();
         let (replacement, _) = open_pidfd(&root, &other);
-        assert_eq!(replacement.number, pidfd.number);
+        assert_eq!(replacement, pidfd);
         run_to_exit(&child, EXITED);
         assert!(matches!(
             root.fd_pidfd_wait(&root, PidfdWaitTarget::Retry(retry), false),
             Ok(FdResponse::ChildExit(exit)) if exit.process_id == child.id()
         ));
         assert_eq!(
-            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(replacement.number), true),
+            root.fd_pidfd_wait(&root, PidfdWaitTarget::Number(replacement), true),
             Ok(FdResponse::Done)
         );
     }

@@ -73,7 +73,7 @@ impl BrokerProcess {
         let pending = self.reserve_fds::<1>(cloexec)?;
         match accept_socket(caller, &file.object, flags, readiness.clone()) {
             Ok(SocketOutcome::Completed(accepted)) => {
-                let ([first], revision) = pending.install(
+                let ([first], installed) = pending.install(
                     caller,
                     self,
                     [(accepted.handle, FdKind::Inet(SocketType::Stream))],
@@ -82,7 +82,7 @@ impl BrokerProcess {
                 Ok(FdResponse::Installed {
                     first,
                     second: None,
-                    revision,
+                    installed,
                     peer: Some(FdPeer::Inet(accepted.remote_address)),
                 })
             }

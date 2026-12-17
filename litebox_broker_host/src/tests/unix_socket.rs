@@ -4,7 +4,7 @@
 use litebox_broker_core::CallerCredential;
 use litebox_broker_protocol::error::ErrorCode;
 use litebox_broker_protocol::fd::{
-    DupTarget, FdCreate, FdKind, FdOperation, FdRequest, FdResponse, FdSocketAddress,
+    DupTarget, FdCreate, FdOperation, FdRequest, FdResponse, FdSocketAddress,
     FdSocketOperation as Op, ReceivedFd, SocketBuffer, SocketReceive, SocketSend, SocketTarget,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
@@ -119,7 +119,8 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     else {
         panic!("expected pipe");
     };
-    let mut staged = write.number.0.to_le_bytes().to_vec();
+    let handle = process.fd_handle(write).unwrap();
+    let mut staged = write.0.to_le_bytes().to_vec();
     staged.push(6);
     assert_eq!(
         send(
@@ -138,11 +139,11 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     else {
         panic!("expected a retained receive");
     };
-    assert_eq!(object, second.handle);
+    assert_eq!(Ok(object), process.fd_handle(second));
     request(FdOperation::Duplicate {
-        fd: read.number,
+        fd: read,
         target: DupTarget::Exact {
-            number: second.number,
+            number: second,
             distinct: true,
         },
         cloexec: false,
@@ -152,7 +153,7 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
         send(first.into(), &staged, 1),
         Ok(BrokerResult::Fd(FdResponse::Io(1)))
     );
-    request(FdOperation::Close(write.number)).unwrap();
+    request(FdOperation::Close(write)).unwrap();
     assert_eq!(
         receive(second.into(), 1, length),
         Ok(BrokerResult::Fd(FdResponse::SocketFailed(
@@ -178,12 +179,10 @@ fn association_shared_buffer_sequences_stage_unix_socket_data_and_fds() {
     );
     let received =
         ReceivedFd::decode(bytes[8 + UNIX_SOCKET_NAME_SLOT..].try_into().unwrap()).unwrap();
-    assert_eq!(received.info.kind, FdKind::PipeWrite);
-    assert_eq!(received.info.number, write.number);
-    assert_ne!(received.info.handle, write.handle);
-    assert_eq!(process.fd_info(received.info.number), Ok(received.info));
+    assert_eq!(received.fd, write);
+    assert_ne!(process.fd_handle(received.fd).unwrap(), handle);
     assert_eq!(
-        request(FdOperation::GetCloexec(received.info.number)),
+        request(FdOperation::GetCloexec(received.fd)),
         Ok(BrokerResult::Fd(FdResponse::Cloexec(true)))
     );
 }

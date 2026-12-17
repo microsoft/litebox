@@ -20,7 +20,7 @@ use litebox_broker_protocol::{
 };
 use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
-use super::fd_cache::fd_errno;
+use super::file::fd_errno;
 use crate::{ShimPlatform, Task};
 
 bitflags::bitflags! {

@@ -1047,6 +1047,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
         &self,
         relation: ChildRelation,
         inherit_segment_attachments: bool,
+        vfork: bool,
     ) -> Result<PendingChild, Errno> {
         let child = self
             .global
@@ -1057,6 +1058,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
                     .then_some(PidNamespaceOptions::INIT),
                 sibling: relation.sibling,
                 inherit_segment_attachments,
+                vfork,
             })
             .map_err(|error| match error {
                 // The child's namespace ended with its first process, as Linux's `alloc_pid`
@@ -1797,7 +1799,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .borrow_mut()
             .take()
             .expect("completed vfork window lost its parent context");
-        self.files.replace(state.parent_files);
         self.fs.replace(state.parent_fs);
         self.signals.restore_vfork_parent(state.parent_signals);
         *ctx = state.parent_context;
@@ -2029,7 +2030,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
 
         // Dropping the pending child on failure discards it, releasing any attachments it
         // inherited, so a child with attachments starts natively or not at all.
-        let child = self.allocate_child_process(relation, inherit_segments)?;
+        let child = self.allocate_child_process(relation, inherit_segments, false)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         // Like Linux, the pidfd is installed after the child's descriptors are copied. The other
@@ -2250,7 +2251,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EAGAIN);
         }
         // A vfork child shares this address space, so it maps no SysV attachments of its own.
-        let child = self.allocate_child_process(relation, false)?;
+        let child = self.allocate_child_process(relation, false, true)?;
         let child_pid = i32::try_from(child.identity().process_id.0)
             .expect("broker process IDs must fit Linux pid_t");
         let child_own_pid = (relation.new_pid_namespace || self.children_pid_namespace_nested())
@@ -2260,14 +2261,11 @@ impl<Platform: ShimPlatform> Task<Platform> {
             });
         let mut parent_context = ctx.clone();
         parent_context.set_syscall_result(child_pid.cast_unsigned() as usize);
-        let child_files =
-            super::file::FilesState::from_broker(&self.global, Some(child.identity().process_id))?;
         let resource_limits = self.thread.process.limits.get();
         // CLONE_PIDFD installs into the parent only, after the broker copied its table.
         if let Some(dest) = pidfd {
             self.install_child_pidfd(&child, dest)?;
         }
-        let parent_files = self.files.replace(Arc::new(child_files));
         let child_fs = crate::syscalls::file::FsState::clone(&self.fs.borrow());
         let parent_fs = self.fs.replace(Arc::new(child_fs));
         let child_init_process = self.process_is_init(child.identity().process_id);
@@ -2282,7 +2280,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
             // Callers may keep values in callee-saved vector registers across the call.
             parent_vector_state: self.global.platform.get_guest_vector_state(),
             parent_fs,
-            parent_files,
             parent_signals: self.signals.begin_vfork_child(clear_signal_handlers),
         }));
         if let Some(child_stack) = child_stack {
@@ -2608,7 +2605,6 @@ impl<Platform: ShimPlatform> Task<Platform> {
                         credentials: self.credentials.clone(),
                         comm: self.comm.clone(),
                         fs: fs.into(),
-                        files: self.files.clone(), // TODO: !CLONE_FILES support
                         signals,
                     },
                     litebox_thread: Arc::clone(&litebox_thread),
@@ -4159,10 +4155,10 @@ impl<Platform: ShimPlatform> Task<Platform> {
         let vfork = self.vfork.borrow();
         let child = &vfork.as_ref().expect("vfork transfer lost its child").child;
         // The broker already owns the child's cwd and descriptors. Failure after commit is fatal.
-        let committed = self.fd_request(litebox_broker_protocol::fd::FdOperation::Exec(None));
-        let started = committed
-            .map_err(|_| ProcessError::Unavailable)
-            .and_then(|_| child.start(&payload));
+        let started = match self.fd_request(FdOperation::Exec) {
+            Ok(FdResponse::Done) => child.start(&payload),
+            _ => Err(ProcessError::Unavailable),
+        };
         drop(vfork);
         if started.is_err() {
             // The broker no longer holds a pending child that could retry or exit.
@@ -4252,7 +4248,12 @@ impl<Platform: ShimPlatform> Task<Platform> {
             return Err(Errno::EBUSY);
         }
 
-        if self.commit_exec_fds().is_err() {
+        // Record the new executable and close CLOEXEC descriptors in one broker request.
+        if loader
+            .executable_file()
+            .set_process_executable(true)
+            .is_err()
+        {
             self.sys_exit_group(127);
             return Ok(0);
         }
@@ -4298,7 +4299,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             .set_arch_specific_register(&THREAD_POINTER_REGISTER, 0)
             .expect("failed to clear guest TLS on execve");
 
-        self.load_program(loader, argv_vec, envp_vec)
+        self.load_program(loader, argv_vec, envp_vec, false)
             .expect("TODO: terminate the process cleanly");
 
         self.init_thread_context(ctx);
@@ -4312,13 +4313,15 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mut loader: crate::loader::elf::ElfLoader<'_, Platform>,
         argv: Vec<alloc::ffi::CString>,
         envp: Vec<alloc::ffi::CString>,
+        record_executable: bool,
     ) -> Result<(), crate::loader::elf::ElfLoaderError> {
         let load_info = loader.load(argv, envp, self.init_auxv())?;
-
-        loader
-            .executable_file()
-            .set_process_executable()
-            .map_err(Errno::from)?;
+        if record_executable {
+            loader
+                .executable_file()
+                .set_process_executable(false)
+                .map_err(Errno::from)?;
+        }
         self.set_task_comm(loader.comm());
 
         self.thread

@@ -6,7 +6,7 @@
 use litebox::event::wait::WaitError;
 use litebox::guest_fd::SignalMaskReader;
 use litebox_broker_protocol::fd::{
-    FdCreate, FdInfo, FdKind, FdOperation, FdResponse, SignalMaskOperation,
+    FdCreate, FdOperation, FdResponse, GuestFd, SignalMaskOperation,
 };
 use litebox_broker_protocol::fs::FileOpenFlags;
 use litebox_common_linux::SfdFlags;
@@ -16,7 +16,7 @@ use litebox_platform::buffer::ReadBuffer;
 use zerocopy::IntoBytes as _;
 
 use super::read_user_sigset;
-use crate::syscalls::fd_cache::fd_errno;
+use crate::syscalls::file::fd_errno;
 use crate::{ShimPlatform, Task, UserPtr};
 
 const RECORD_SIZE: usize = size_of::<SignalfdSiginfo>();
@@ -39,9 +39,9 @@ impl<Platform: ShimPlatform> Task<Platform> {
         mask.remove(Signal::SIGKILL);
         mask.remove(Signal::SIGSTOP);
         if fd != -1 {
-            let info = self.signalfd_info(fd)?;
-            self.set_signalfd_mask(info, mask)?;
-            return Ok(info.number.0);
+            let fd = GuestFd::try_from(fd).map_err(|_| Errno::EBADF)?;
+            self.set_signalfd_mask(fd, mask)?;
+            return Ok(fd.0);
         }
         let status = if flags.contains(SfdFlags::NONBLOCK) {
             FileOpenFlags::NONBLOCKING
@@ -49,7 +49,7 @@ impl<Platform: ShimPlatform> Task<Platform> {
             FileOpenFlags::NONE
         };
         Ok(self
-            .create_fds(
+            .create_fd(
                 FdCreate::SignalFile {
                     mask: mask.as_u64(),
                     flags: status,
@@ -57,33 +57,13 @@ impl<Platform: ShimPlatform> Task<Platform> {
                 flags.contains(SfdFlags::CLOEXEC),
                 Errno::ENOMEM,
             )?
-            .0
-            .number
             .0)
     }
 
-    /// Returns the signal file at `fd`, failing like Linux with `EBADF` if `fd` is an `O_PATH`
-    /// descriptor and `EINVAL` if it is another kind of file.
-    fn signalfd_info(&self, fd: i32) -> Result<FdInfo, Errno> {
-        match self.fd(fd)? {
-            info if info.kind == FdKind::SignalFile => Ok(info),
-            info if info.kind == FdKind::File => {
-                match self.fd_request(FdOperation::GetStatus(info.number))? {
-                    FdResponse::Status(status) if status.flags.contains(FileOpenFlags::PATH) => {
-                        Err(Errno::EBADF)
-                    }
-                    _ => Err(Errno::EINVAL),
-                }
-            }
-            _ => Err(Errno::EINVAL),
-        }
-    }
-
-    /// Replaces the mask of the signal file `info`, waking this process's readers and pollers to
-    /// check it, like Linux.
-    fn set_signalfd_mask(&self, info: FdInfo, mask: SigSet) -> Result<(), Errno> {
+    /// Replaces the mask and wakes this process's readers and pollers to check it.
+    fn set_signalfd_mask(&self, fd: GuestFd, mask: SigSet) -> Result<(), Errno> {
         let FdResponse::SignalMask { .. } = self.fd_request(FdOperation::SignalMask {
-            file: info.into(),
+            file: fd.into(),
             operation: SignalMaskOperation::Set(mask.as_u64()),
         })?
         else {
