@@ -1,5 +1,5 @@
 [package]
-name = "litebox_broker_smoltcp"
+name = "litebox_broker_net"
 version = "0.1.0"
 edition = "2024"
 description = "Broker sockets on smoltcp, for brokers with a network device but no host network stack"

@@ -41,8 +41,8 @@ use litebox_broker_core::stdio::StdioOutputStream;
 use litebox_broker_core::vsock_socket::transport::{
     ConnectState, ConnectionId, ConnectionStatus, VsockTransport,
 };
+use litebox_broker_net::Network;
 use litebox_broker_protocol::vsock_socket::VsockPort;
-use litebox_broker_smoltcp::Network;
 use litebox_broker_vm_kernel::Events;
 use litebox_broker_vm_kernel::stdio::Console;
 use litebox_hal::clock::Clock;

@@ -102,7 +102,7 @@ pub(super) const IN_HEADER_SIZE: usize = 40;
 /// `fuse_out_header`.
 pub(super) const OUT_HEADER_SIZE: usize = 16;
 /// `fuse_attr`.
-const ATTR_SIZE: usize = 88;
+pub(super) const ATTR_SIZE: usize = 88;
 /// `fuse_attr_out`.
 pub(super) const ATTR_OUT_SIZE: usize = 104;
 /// `fuse_entry_out`.
@@ -118,7 +118,7 @@ pub(super) const BATCH_FORGET_IN_SIZE: usize = 8;
 /// `fuse_forget_one`.
 pub(super) const FORGET_ONE_SIZE: usize = 16;
 /// `fuse_dirent` without its name.
-const DIRENT_SIZE: usize = 24;
+pub(super) const DIRENT_SIZE: usize = 24;
 
 /// A `fuse_in_header`, then the request's arguments.
 pub(super) struct Request<'a> {
@@ -126,28 +126,11 @@ pub(super) struct Request<'a> {
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn new(buf: &'a mut Vec<u8>, opcode: Opcode, unique: u64, nodeid: u64) -> Self {
+    pub(super) fn new(buf: &'a mut Vec<u8>) -> Self {
         buf.clear();
-        let mut request = Self { buf };
-        request
-            .u32(0) // len
-            .u32(opcode as u32)
-            .u64(unique)
-            .u64(nodeid)
-            // uid and gid 0: servers such as `virtiofsd` act as themselves, as the userland
-            // broker does on host files.
-            .u32(0)
-            .u32(0)
-            .u32(0) // pid
-            .u16(0) // total_extlen
-            .u16(0); // padding
-        debug_assert_eq!(request.buf.len(), IN_HEADER_SIZE);
-        request
-    }
-
-    pub(super) fn u16(&mut self, value: u16) -> &mut Self {
-        self.buf.extend_from_slice(&value.to_le_bytes());
-        self
+        // Zero uid, gid and pid (the server acts as itself), no extensions.
+        buf.resize(IN_HEADER_SIZE, 0);
+        Self { buf }
     }
 
     pub(super) fn u32(&mut self, value: u32) -> &mut Self {
@@ -167,15 +150,26 @@ impl<'a> Request<'a> {
         self
     }
 
-    /// Fills in the length, with `payload` bytes after the arguments.
-    pub(super) fn finish(self, payload: usize) -> Result<&'a [u8], Error> {
+    /// Fills in the header, with `payload` bytes after the arguments.
+    pub(super) fn finish(
+        self,
+        payload: usize,
+        opcode: Opcode,
+        nodeid: u64,
+        unique: u64,
+    ) -> Result<&'a [u8], Error> {
         let len = self
             .buf
             .len()
             .checked_add(payload)
             .and_then(|len| u32::try_from(len).ok())
             .ok_or(Error::InvalidPathname)?;
+        // All fields are fixed by the broker. Write them directly, without
+        // a round trip to generate a header we'd have to verify byte for byte.
         self.buf[..4].copy_from_slice(&len.to_le_bytes());
+        self.buf[4..8].copy_from_slice(&(opcode as u32).to_le_bytes());
+        self.buf[8..16].copy_from_slice(&unique.to_le_bytes());
+        self.buf[16..24].copy_from_slice(&nodeid.to_le_bytes());
         Ok(self.buf)
     }
 }
@@ -282,46 +276,48 @@ impl Attr {
     pub(super) fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
         let ino = r.u64()?;
         let size = r.u64()?;
-        if size > i64::MAX.cast_unsigned() {
-            return Err(Error::InvalidResponse);
-        }
         let _blocks = r.u64()?;
         let [atime, mtime, ctime] = [r.u64()?, r.u64()?, r.u64()?];
         let [atimensec, mtimensec, ctimensec] = [r.u32()?, r.u32()?, r.u32()?];
-        let time = |seconds: u64, nanoseconds: u32| {
-            if nanoseconds >= 1_000_000_000 {
-                return Err(Error::InvalidResponse);
-            }
-            Ok(Time {
-                seconds: seconds.cast_signed(),
-                nanoseconds,
-            })
+        let time = |seconds: u64, nanoseconds| Time {
+            seconds: seconds.cast_signed(),
+            nanoseconds,
         };
         let mode = r.u32()?;
-        if !matches!(
-            mode & S_IFMT,
-            S_IFSOCK | S_IFLNK | S_IFREG | S_IFBLK | S_IFDIR | S_IFCHR | S_IFIFO
-        ) {
-            return Err(Error::InvalidResponse);
-        }
         let nlink = r.u32()?;
         let uid = r.u32()?;
         let gid = r.u32()?;
         let _rdev = r.u32()?;
         let blksize = r.u32()?;
         let _flags = r.u32()?;
-        Ok(Self {
+        Self {
             ino,
             size,
-            atime: time(atime, atimensec)?,
-            mtime: time(mtime, mtimensec)?,
-            ctime: time(ctime, ctimensec)?,
+            atime: time(atime, atimensec),
+            mtime: time(mtime, mtimensec),
+            ctime: time(ctime, ctimensec),
             mode,
             nlink,
             uid,
             gid,
             blksize,
-        })
+        }
+        .checked()
+    }
+
+    pub(super) fn checked(self) -> Result<Self, Error> {
+        if self.size > i64::MAX.cast_unsigned()
+            || [self.atime, self.mtime, self.ctime]
+                .iter()
+                .any(|t| t.nanoseconds >= 1_000_000_000)
+            || !matches!(
+                self.file_type(),
+                S_IFSOCK | S_IFLNK | S_IFREG | S_IFBLK | S_IFDIR | S_IFCHR | S_IFIFO
+            )
+        {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(self)
     }
 
     pub(super) fn file_type(&self) -> u32 {
@@ -439,8 +435,20 @@ pub(super) struct Dirent<'a> {
 
 impl<'a> Dirent<'a> {
     /// The entries in a `FUSE_READDIR` reply, each padded to 8 bytes, the last one included.
-    pub(super) fn decode_all(mut data: &'a [u8]) -> Result<Vec<Self>, Error> {
+    pub(super) fn decode_all(data: &'a [u8]) -> Result<Vec<Self>, Error> {
         let mut entries = Vec::new();
+        Self::decode_each(data, |entry| {
+            entries.try_reserve(1).map_err(out_of_memory)?;
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok(entries)
+    }
+
+    pub(super) fn decode_each(
+        mut data: &'a [u8],
+        mut emit: impl FnMut(Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         while !data.is_empty() {
             let mut r = Reader::new(data);
             let ino = r.u64()?;
@@ -454,16 +462,15 @@ impl<'a> Dirent<'a> {
             if name.is_empty() || name.contains(&0) || name.contains(&b'/') {
                 return Err(Error::InvalidResponse);
             }
-            entries.try_reserve(1).map_err(out_of_memory)?;
-            entries.push(Self {
+            let record = (DIRENT_SIZE + namelen).next_multiple_of(8);
+            data = data.get(record..).ok_or(Error::InvalidResponse)?;
+            emit(Self {
                 ino,
                 off,
                 typ,
                 name,
-            });
-            let record = (DIRENT_SIZE + namelen).next_multiple_of(8);
-            data = data.get(record..).ok_or(Error::InvalidResponse)?;
+            })?;
         }
-        Ok(entries)
+        Ok(())
     }
 }

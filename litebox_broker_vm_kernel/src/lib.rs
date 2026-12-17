@@ -13,7 +13,7 @@
 //! userland broker's ([`Config::root`]), and host directories, read-only or
 //! writable ([`Config::shares`]).
 //! Timers are on the kernel clock. IPv4 TCP and UDP
-//! sockets are `litebox_broker_smoltcp`'s, which mediates their traffic:
+//! sockets are `litebox_broker_net`'s, which mediates their traffic:
 //! between runner processes directly, and, with the runner's [`Network`]
 //! device ([`Config::network`]), to the outside on smoltcp, as
 //! [`Config::socket_policy`] allows.
@@ -109,7 +109,7 @@ use inbox::{Mismatches, Watched};
 use litebox_broker_core::readiness::ReadinessSink;
 use litebox_broker_core::{
     BrokerCore, BrokerError, BrokerProcess, CallerCredential, ChildImage, ProcessImage,
-    SocketPolicy, fs::FileService, job::Job, pid_namespace::PidNamespace,
+    SocketPolicy, job::Job, pid_namespace::PidNamespace,
 };
 use litebox_broker_host::{
     BrokerHostAssociation, BrokerHostError, ProcessLauncher, default_host_names,
@@ -139,7 +139,7 @@ use litebox_platform_vm_kernel::preempt::KernelMutex;
 use litebox_platform_vm_kernel::{Instant, PinnedUserPages, VmKernel, cpu};
 
 use litebox_broker_core::vsock_socket::transport::{VsockTransport, VsockTransportProvider};
-use litebox_broker_smoltcp::{Network, SmoltcpSocketProvider};
+use litebox_broker_net::{Network, SmoltcpSocketProvider};
 
 use memory::{PinnedControlRing, UserSharedMemory};
 use readiness::KernelReadiness;
@@ -210,7 +210,7 @@ struct BrokerState {
     /// The PID namespace of the processes the kernel starts.
     pid_namespace: Arc<PidNamespace>,
     /// Their file service.
-    fs: Arc<dyn FileService>,
+    fs: providers::Files,
     /// Their job.
     job: Arc<Job>,
     platform: &'static VmKernel,
@@ -1201,7 +1201,7 @@ impl BrokerState {
         self.core.create_process(
             CallerCredential::HostGuaranteed,
             &self.pid_namespace,
-            &self.fs,
+            self.fs.get()?,
             &self.job,
             default_host_names(),
             None,

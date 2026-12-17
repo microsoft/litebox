@@ -37,6 +37,12 @@ pub struct Reply<'a> {
 
 /// Carries FUSE requests to a server, one at a time.
 pub trait Transport: Send {
+    /// Optional isolated metadata decoder dedicated to this connection.
+    /// If it stops, fail all submissions, including those without metadata.
+    fn session(&self) -> Option<&'static dyn super::codec::Session> {
+        None
+    }
+
     /// The longest request header and arguments, at least [`MIN_REQUEST_SIZE`].
     fn max_request_size(&self) -> usize;
 
@@ -66,6 +72,10 @@ pub trait Transport: Send {
 }
 
 impl<T: Transport + ?Sized> Transport for alloc::boxed::Box<T> {
+    fn session(&self) -> Option<&'static dyn super::codec::Session> {
+        (**self).session()
+    }
+
     fn max_request_size(&self) -> usize {
         (**self).max_request_size()
     }

@@ -1804,6 +1804,7 @@ dependencies = [
  "tar-core",
  "tempfile",
  "thiserror 2.0.17",
+ "zerocopy",
 ]
 
 [[package]]
@@ -1872,6 +1873,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "litebox_broker_net"
+version = "0.1.0"
+dependencies = [
+ "litebox_broker_core",
+ "litebox_broker_protocol",
+ "litebox_platform",
+ "log",
+ "smoltcp",
+ "spin 0.10.0",
+]
+
+[[package]]
 name = "litebox_broker_platform_linux_userland"
 version = "0.1.0"
 dependencies = [
@@ -1897,18 +1910,6 @@ dependencies = [
  "bitflags 2.13.1",
  "thiserror 2.0.17",
  "vstd",
-]
-
-[[package]]
-name = "litebox_broker_smoltcp"
-version = "0.1.0"
-dependencies = [
- "litebox_broker_core",
- "litebox_broker_protocol",
- "litebox_platform",
- "log",
- "smoltcp",
- "spin 0.10.0",
 ]
 
 [[package]]
@@ -1978,8 +1979,8 @@ dependencies = [
  "litebox",
  "litebox_broker_core",
  "litebox_broker_host",
+ "litebox_broker_net",
  "litebox_broker_protocol",
- "litebox_broker_smoltcp",
  "litebox_broker_transport",
  "litebox_common_vm_abi",
  "litebox_hal",
@@ -2522,8 +2523,8 @@ dependencies = [
  "base64",
  "litebox_bootloader",
  "litebox_broker_core",
+ "litebox_broker_net",
  "litebox_broker_protocol",
- "litebox_broker_smoltcp",
  "litebox_broker_vm_kernel",
  "litebox_common_optee",
  "litebox_common_vm_abi",

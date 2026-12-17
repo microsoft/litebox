@@ -36,6 +36,8 @@
 extern crate alloc;
 
 mod device;
+pub mod egress;
+pub mod fragment;
 mod reassembly;
 mod socket;
 mod socket_pair;

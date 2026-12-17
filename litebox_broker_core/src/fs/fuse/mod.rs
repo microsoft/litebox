@@ -41,6 +41,7 @@ use crate::BrokerError;
 
 mod abi;
 mod client;
+pub mod codec;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 

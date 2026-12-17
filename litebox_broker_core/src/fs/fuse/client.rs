@@ -10,7 +10,8 @@ use hashbrown::HashSet;
 use litebox_platform::buffer::{RawBytes, ReadBuffer, WriteBuffer};
 use litebox_platform::sync::{Mutex, MutexGuard, RawSyncPrimitivesProvider};
 
-use super::abi::{self, Attr, Dirent, EntryOut, InitOut, Opcode, OpenOut, Reader, Request};
+use super::abi::{self, Attr, EntryOut, InitOut, Opcode, OpenOut, Request};
+use super::codec::{self, Decoded};
 use super::transport::{self, Transport};
 use super::{Error, out_of_memory};
 use crate::BrokerError;
@@ -36,7 +37,7 @@ const DEFAULT_MAX_PAGES: usize = 32;
 
 /// More than Linux's page: [`Client::readdir_all`] reads whole directories, a round trip per
 /// batch, and 64 KiB holds a thousand or so typical entries.
-const READDIR_ROOM: usize = 64 * 1024;
+const READDIR_ROOM: usize = codec::MAX_METADATA;
 
 /// Caps on a listing from the untrusted server, as for 9P.
 const MAX_READDIR_ENTRIES: usize = 1_000_000;
@@ -71,19 +72,28 @@ struct Payload<'a> {
 }
 
 struct Body<'a> {
+    opcode: Opcode,
+    session: Option<&'static dyn codec::Session>,
+    decoder: &'a mut codec::Decoder,
     raw: RawBytes<'a>,
     scratch: &'a mut Vec<u8>,
 }
 
 impl<'a> Body<'a> {
     /// A snapshot, which the server cannot change as it is parsed.
-    fn bytes(self) -> Result<&'a [u8], Error> {
-        let Self { raw, scratch } = self;
+    fn decoded(self) -> Result<Decoded<'a>, Error> {
+        let Self {
+            raw,
+            scratch,
+            opcode,
+            session,
+            decoder,
+        } = self;
         scratch.clear();
         scratch.try_reserve(raw.len()).map_err(out_of_memory)?;
         scratch.resize(raw.len(), 0);
         raw.copy_to_slice(scratch);
-        Ok(scratch.as_slice())
+        decoder.parse(opcode, scratch, session)
     }
 }
 
@@ -92,6 +102,7 @@ struct State<T> {
     request: Vec<u8>,
     /// Where reply bodies are copied out to be parsed.
     scratch: Vec<u8>,
+    decoder: codec::Decoder,
     /// Never zero, which servers use for notifications.
     next_unique: u64,
     failed: bool,
@@ -114,18 +125,20 @@ impl<T: Transport> State<T> {
             return Err(Error::Io);
         }
         let unique = self.next_unique;
-        self.next_unique += 1;
         let Self {
             transport,
             request,
             scratch,
+            decoder,
             failed,
             ..
         } = self;
         let payload_len = payload.map_or(0, |payload| payload.len);
-        let mut builder = Request::new(request, opcode, unique, nodeid);
+        let session = transport.session();
+        let mut builder = Request::new(request);
         args(&mut builder);
-        let request = builder.finish(payload_len)?;
+        let request = builder.finish(payload_len, opcode, nodeid, unique)?;
+        self.next_unique = unique.checked_add(1).ok_or(Error::Io)?;
         if request.len() > transport.max_request_size() {
             // Only names make requests this long.
             return Err(Error::InvalidPathname);
@@ -161,8 +174,16 @@ impl<T: Transport> State<T> {
             .ok_or(Error::InvalidResponse)?;
         match header.error {
             0 => parse(Body {
+                opcode,
+                session,
+                decoder,
                 raw: reply.body.subrange(0..body_len),
                 scratch,
+            })
+            .inspect_err(|error| {
+                if session.is_some() && matches!(error, Error::Io) {
+                    *failed = true;
+                }
             }),
             // Without a body. As Linux's client, which reserves -512 on (e.g., `ERESTARTSYS`).
             error @ -511..=-1 if body_len == 0 => Err(Error::Remote(error.unsigned_abs())),
@@ -217,10 +238,10 @@ impl<T: Transport> State<T> {
             return Err(Error::Io);
         }
         let unique = self.next_unique;
-        self.next_unique += 1;
-        let mut builder = Request::new(&mut self.request, opcode, unique, nodeid);
+        let mut builder = Request::new(&mut self.request);
         args(&mut builder);
-        let request = builder.finish(0)?;
+        let request = builder.finish(0, opcode, nodeid, unique)?;
+        self.next_unique = unique.checked_add(1).ok_or(Error::Io)?;
         self.transport.send(request).map_err(|_| {
             self.failed = true;
             Error::Io
@@ -270,6 +291,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
             transport,
             request: Vec::with_capacity(transport::MIN_REQUEST_SIZE),
             scratch: Vec::with_capacity(PAGE_SIZE),
+            decoder: codec::Decoder::default(),
             next_unique: 1,
             failed: false,
             forgets: Vec::with_capacity(FORGET_BATCH),
@@ -286,7 +308,10 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
             },
             None,
             abi::INIT_OUT_SIZE,
-            |body| InitOut::decode(&mut Reader::new(body.bytes()?)),
+            |body| match body.decoded()? {
+                Decoded::Init(init) => Ok(init),
+                _ => Err(Error::InvalidResponse),
+            },
         )?;
         // An older server answers with its own major version, expecting another `FUSE_INIT` at
         // it, which this client does not speak.
@@ -314,12 +339,12 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
         nodeid: u64,
         args: impl FnOnce(&mut Request<'_>),
         room: usize,
-        parse: impl FnOnce(&mut Reader<'_>) -> Result<R, Error>,
+        parse: impl FnOnce(Decoded<'_>) -> Result<R, Error>,
     ) -> Result<R, Error> {
         self.state
             .lock()
             .call(opcode, nodeid, args, None, room, |body| {
-                parse(&mut Reader::new(body.bytes()?))
+                parse(body.decoded()?)
             })
     }
 
@@ -346,7 +371,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                 r.string(name);
             },
             abi::ENTRY_OUT_SIZE,
-            EntryOut::decode,
+            codec::entry,
         )?;
         if entry.nodeid == 0 {
             // A negative entry.
@@ -391,7 +416,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                     .u64(fh.unwrap_or(0));
             },
             abi::ATTR_OUT_SIZE,
-            abi::decode_attr_out,
+            codec::attr,
         )
     }
 
@@ -418,22 +443,21 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                     .u32(0); // unused5
             },
             abi::ATTR_OUT_SIZE,
-            abi::decode_attr_out,
+            codec::attr,
         )
     }
 
     pub(super) fn readlink(&self, nodeid: u64) -> Result<Vec<u8>, Error> {
-        let target = self.call(
+        self.call(
             Opcode::Readlink,
             nodeid,
             |_| {},
             abi::TARGET_MAX,
-            |r| Ok(r.rest().to_vec()),
-        )?;
-        if target.is_empty() || target.contains(&0) {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(target)
+            |reply| match reply {
+                Decoded::Link(target) => Ok(target.to_vec()),
+                _ => Err(Error::InvalidResponse),
+            },
+        )
     }
 
     pub(super) fn open(&self, nodeid: u64, flags: u32, dir: bool) -> Result<OpenOut, Error> {
@@ -444,7 +468,10 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                 r.u32(flags).u32(0); // open_flags
             },
             abi::OPEN_OUT_SIZE,
-            abi::decode_open_out,
+            |reply| match reply {
+                Decoded::Open(open) => Ok(open),
+                _ => Err(Error::InvalidResponse),
+            },
         )
     }
 
@@ -540,10 +567,9 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
             }),
             abi::WRITE_OUT_SIZE,
             |body| {
-                // A whole `fuse_write_out`: the size written, then padding.
-                let mut r = Reader::new(body.bytes()?);
-                let written = r.u32()?;
-                r.skip(4)?;
+                let Decoded::Written(written) = body.decoded()? else {
+                    return Err(Error::InvalidResponse);
+                };
                 usize::try_from(written)
                     .ok()
                     .filter(|&written| written <= count)
@@ -573,7 +599,9 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                 None,
                 room,
                 |body| {
-                    let batch = Dirent::decode_all(body.bytes()?)?;
+                    let Decoded::Directory(batch) = body.decoded()? else {
+                        return Err(Error::InvalidResponse);
+                    };
                     let Some(last) = batch.last() else {
                         return Ok(None);
                     };
@@ -629,7 +657,10 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                     .string(name);
             },
             abi::ENTRY_OUT_SIZE + abi::OPEN_OUT_SIZE,
-            |r| Ok((EntryOut::decode(r)?, abi::decode_open_out(r)?)),
+            |reply| match reply {
+                Decoded::Created(entry, open) => Ok((entry, open)),
+                _ => Err(Error::InvalidResponse),
+            },
         )?;
         Ok((
             self.new_entry(entry, abi::S_IFREG, Some((open.fh, flags)))?,
@@ -649,7 +680,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                     .string(name);
             },
             abi::ENTRY_OUT_SIZE,
-            EntryOut::decode,
+            codec::entry,
         )?;
         self.new_entry(entry, abi::S_IFDIR, None)
     }
@@ -667,7 +698,7 @@ impl<Platform: RawSyncPrimitivesProvider, T: Transport> Client<Platform, T> {
                 r.string(name).string(target);
             },
             abi::ENTRY_OUT_SIZE,
-            EntryOut::decode,
+            codec::entry,
         )?;
         self.new_entry(entry, abi::S_IFLNK, None)
     }

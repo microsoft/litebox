@@ -13,10 +13,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use litebox_broker_core::fs::read_only::ReadOnly;
 use litebox_broker_core::{
-    BrokerCore, BrokerCoreLimits, ObjectRights, PolicyEngine, SocketPolicy, VsockPolicy,
+    BrokerCore, BrokerCoreLimits, BrokerError, ObjectRights, PolicyEngine, SocketPolicy,
+    VsockPolicy,
     fs::{
         FileService, Mode, UserInfo,
-        composer::Composer,
+        composer::{Composer, ComposerBuilder},
         devices::Devices,
         in_mem::{InMem, InitialNode},
         overlay::Overlay,
@@ -33,6 +34,7 @@ use litebox_broker_core::{
     vsock_socket::VsockProvider,
 };
 use litebox_broker_protocol::process::PidNamespaceOptions;
+use litebox_platform::sync::Mutex;
 use litebox_platform_vm_kernel::VmKernel;
 use litebox_platform_vm_kernel::mm::shared_memory::Reaper;
 
@@ -45,9 +47,33 @@ impl RandomProvider for HardwareRandom {
     }
 }
 
-/// # Panics
-///
-/// If a bind cannot be mounted, as `--mount` fails userland's broker.
+type PendingMounts = (ComposerBuilder<VmKernel>, Vec<Share>);
+
+/// A mediated mount needs a running scheduler: the first root's handshake
+/// performs INIT and resolves the bind roots on its broker thread. A driver
+/// cannot handshake, so it never needs the mounts it is serving. Serialize
+/// initializers with a sleeping mutex, not a spin lock held across IPC.
+pub(crate) struct Files {
+    ready: spin::Once<Arc<dyn FileService>>,
+    pending: Mutex<VmKernel, Option<PendingMounts>>,
+}
+
+impl Files {
+    pub(crate) fn get(&self) -> Result<&Arc<dyn FileService>, BrokerError> {
+        if let Some(fs) = self.ready.get() {
+            return Ok(fs);
+        }
+        let mut pending = self.pending.lock();
+        if let Some((composer, shares)) = pending.take() {
+            let fs = mount_shares(composer, shares)?;
+            return Ok(self.ready.call_once(|| fs));
+        }
+        // A failed mount must not expose a partially built namespace or
+        // silently reveal the rootfs hidden beneath the missing mount.
+        self.ready.get().ok_or(BrokerError::Internal)
+    }
+}
+
 fn file_service(
     shared_memory: &Arc<dyn SharedFileMemoryProvider>,
     root: Option<&'static [u8]>,
@@ -55,7 +81,7 @@ fn file_service(
     shares: Vec<Share>,
     stdio: Arc<dyn StdioProvider>,
     random: Arc<dyn RandomProvider>,
-) -> Arc<dyn FileService> {
+) -> Files {
     let devices = move |allocator| Devices::new(allocator, Arc::clone(&stdio), Arc::clone(&random));
     // Files move into kernel shared memory once mapped `MAP_SHARED`, keeping
     // their slots, under one limit, until deleted.
@@ -104,14 +130,33 @@ fn file_service(
             .mount(&alloc::format!("{path}/proc"), ProcFs::new)
             .mount(&alloc::format!("{path}/dev"), &devices);
     }
+    let deferred = shares
+        .iter()
+        .any(|s| !s.binds.is_empty() && s.transport.session().is_some());
+    let files = Files {
+        ready: spin::Once::new(),
+        pending: Mutex::new(Some((composer, shares))),
+    };
+    if !deferred {
+        files.get().expect("mounting the broker file service");
+    }
+    files
+}
+
+fn mount_shares(
+    mut composer: ComposerBuilder<VmKernel>,
+    shares: Vec<Share>,
+) -> Result<Arc<dyn FileService>, BrokerError> {
     for Share {
         tag,
         transport,
         binds,
     } in shares.into_iter().filter(|share| !share.binds.is_empty())
     {
-        let connection = share::connect(transport)
-            .unwrap_or_else(|error| panic!("connecting to the share {tag}: FUSE: {error}"));
+        let connection = share::connect(transport).map_err(|error| {
+            log::warn!("connecting to the share {tag}: FUSE: {error}");
+            BrokerError::Internal
+        })?;
         for Bind {
             directory,
             path,
@@ -128,15 +173,17 @@ fn file_service(
                     share::open(&connection, &directory, allocator).map(ReadOnly::new)
                 })
             };
-            composer = mounted.unwrap_or_else(|error| {
-                panic!("mounting {tag}'s {directory} at {path}: FUSE: {error}")
-            });
+            composer = mounted.map_err(|error| {
+                log::warn!("mounting {tag}'s {directory} at {path}: FUSE: {error}");
+                BrokerError::Internal
+            })?;
         }
     }
-    let devices = composer
-        .build()
-        .unwrap_or_else(|error| panic!("broker file service: {error:?}"));
-    Arc::new(Resolver::<VmKernel, _>::new(devices))
+    let devices = composer.build().map_err(|error| {
+        log::warn!("broker file service: {error:?}");
+        BrokerError::Internal
+    })?;
+    Ok(Arc::new(Resolver::<VmKernel, _>::new(devices)))
 }
 
 /// The broker core's limits, which the network stack also applies.
@@ -182,7 +229,7 @@ pub(crate) fn core(
     vsock: Option<Arc<dyn VsockProvider>>,
     allow_process_duplication: bool,
     pid_namespace: PidNamespaceOptions,
-) -> (Arc<BrokerCore>, Arc<PidNamespace>, Arc<dyn FileService>) {
+) -> (Arc<BrokerCore>, Arc<PidNamespace>, Files) {
     let random: Arc<dyn RandomProvider> = Arc::new(HardwareRandom(litebox_hal::rng::hardware()));
     let shared_memory: Arc<dyn SharedFileMemoryProvider> =
         Arc::new(KernelMemoryProvider(objects, reaper));

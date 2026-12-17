@@ -5,6 +5,7 @@
 //! over a temporary directory. The server flags protocol violations, and [`Harness::finish`]
 //! checks that the client forgot every lookup and released every handle.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
@@ -31,6 +32,8 @@ use crate::test_platform::TestPlatform;
 use crate::test_support::FaultingBuffer;
 
 use super::abi::{self, Opcode, Reader};
+use super::client::Client;
+use super::codec;
 use super::transport::{OUT_HEADER_SIZE, Reply, Transport, TransportError};
 use super::{Connection, Error, Fuse};
 
@@ -958,6 +961,7 @@ fn readdir(path: &Path, offset: u64, size: usize, config: &Config) -> Result<Vec
 
 struct ServerTransport {
     server: Arc<Mutex<Server>>,
+    session: Option<&'static dyn codec::Session>,
     payload: Vec<u8>,
     reply: Vec<u8>,
 }
@@ -969,6 +973,10 @@ impl ServerTransport {
 }
 
 impl Transport for ServerTransport {
+    fn session(&self) -> Option<&'static dyn codec::Session> {
+        self.session
+    }
+
     fn max_request_size(&self) -> usize {
         MAX_REQUEST_SIZE
     }
@@ -1052,6 +1060,7 @@ fn connect_with(
 fn transport(server: &Arc<Mutex<Server>>) -> ServerTransport {
     ServerTransport {
         server: Arc::clone(server),
+        session: None,
         payload: alloc::vec![0; MAX_PAYLOAD_SIZE],
         reply: Vec::new(),
     }
@@ -1135,6 +1144,94 @@ fn pattern(len: usize) -> Vec<u8> {
 
 fn ino(path: &Path) -> u64 {
     std::fs::symlink_metadata(path).unwrap().ino()
+}
+
+#[test]
+fn mediated_client_only_exchanges_successful_metadata() {
+    struct Decoder(Mutex<Vec<usize>>);
+    impl codec::Session for Decoder {
+        fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, TransportError> {
+            self.0.lock().unwrap().push(request.len());
+            Ok(codec::process(request))
+        }
+    }
+
+    let server = Server::shared(Config::default());
+    let mut transport = transport(&server);
+    // Like a VM endpoint, a transport's session has a static lifetime.
+    let decoder = Box::leak(Box::new(Decoder(Mutex::default())));
+    transport.session = Some(decoder);
+    let client = Client::<TestPlatform, _>::new(transport).unwrap();
+    assert_err!(client.lookup(abi::ROOT_ID, "file"), Error::Remote(_));
+    let flags = OFlags::RDWR.bits();
+    let (entry, open) = client.create(abi::ROOT_ID, "file", flags, 0o600).unwrap();
+    let id = entry.nodeid;
+    assert_eq!(client.getattr(id, None).unwrap().size, 0);
+    let mut data = pattern(MAX_WRITE);
+    let mut buf = alloc::vec![0; MAX_WRITE];
+    // Two different writes produce identical acknowledgements. Both must
+    // reach the server, but only the first requires a decode in ring 3.
+    for first in [1, 2] {
+        data[0] = first;
+        assert_eq!(
+            client.write(id, open.fh, 0, &data, 0, MAX_WRITE).unwrap(),
+            MAX_WRITE
+        );
+    }
+    assert_eq!(client.getattr(id, None).unwrap().size, MAX_WRITE as u64);
+    assert_eq!(
+        client.read(id, open.fh, 0, &mut buf, 0, MAX_WRITE).unwrap(),
+        MAX_WRITE
+    );
+    assert_eq!(buf, data);
+    // A server can replay the same acknowledgement for a shorter write.
+    // Reusing its projection must not bypass this request's byte limit.
+    server.lock().unwrap().config.tamper = Some((&[WRITE_REPLY], |r| {
+        r[OUT_HEADER_SIZE..OUT_HEADER_SIZE + 4]
+            .copy_from_slice(&u32::try_from(MAX_WRITE).unwrap().to_le_bytes());
+    }));
+    assert_err!(
+        client.write(id, open.fh, 0, &data, 0, 1),
+        Error::InvalidResponse
+    );
+    client.release(id, open.fh, flags, false);
+    client.forget(id, 1);
+    drop(client); // Flush the one-way forget too.
+    let server = server.lock().unwrap();
+    server.assert_clean();
+    assert_eq!(server.count(Opcode::Write), 3);
+    assert_eq!(server.count(Opcode::Getattr), 2);
+    assert_eq!(
+        *decoder.0.lock().unwrap(),
+        [
+            1 + abi::INIT_OUT_SIZE,
+            1 + abi::ENTRY_OUT_SIZE + abi::OPEN_OUT_SIZE,
+            1 + abi::ATTR_OUT_SIZE,
+            1 + abi::WRITE_OUT_SIZE,
+            1 + abi::ATTR_OUT_SIZE,
+        ]
+    );
+}
+
+#[test]
+fn decoder_failure_also_stops_operations_without_metadata() {
+    struct Failing;
+    impl codec::Session for Failing {
+        fn exchange(&self, request: &[u8]) -> Result<Vec<u8>, TransportError> {
+            if request.len() == 1 + abi::INIT_OUT_SIZE {
+                Ok(codec::process(request))
+            } else {
+                Err(TransportError)
+            }
+        }
+    }
+    let server = Server::shared(Config::default());
+    let mut transport = transport(&server);
+    transport.session = Some(&Failing);
+    let client = Client::<TestPlatform, _>::new(transport).unwrap();
+    assert_err!(client.getattr(abi::ROOT_ID, None), Error::Io);
+    assert_err!(client.access(abi::ROOT_ID, 0), Error::Io);
+    assert_eq!(server.lock().unwrap().log, [Opcode::Init, Opcode::Getattr]);
 }
 
 #[test]
