@@ -14,7 +14,7 @@ use litebox_broker_core::vsock_socket::transport::{
 use litebox_broker_vm_kernel::BrokerHandle;
 use litebox_common_vm_abi::envelope::{Header, Part, Protocol};
 use litebox_hal::devices as hal;
-use litebox_hal::virtio::vsock::mediated::{Batch, queues::MediatedVsock};
+use litebox_hal::virtio::vsock::{Batch, queues::VsockDevice};
 use litebox_platform_vm_kernel::cpu;
 use litebox_platform_vm_kernel::preempt::{KernelMutex, NoPreempt};
 use litebox_shim_vm_kernel::driver::Endpoint;
@@ -32,11 +32,11 @@ pub struct Proxy {
     pending: AtomicBool,
     failed: AtomicBool,
     started: spin::Once<()>,
-    queues: KernelMutex<MediatedVsock>,
+    queues: KernelMutex<VsockDevice>,
 }
 
 impl Proxy {
-    pub fn new(device: MediatedVsock) -> Self {
+    pub fn new(device: VsockDevice) -> Self {
         Self {
             interrupts: device.interrupts(),
             pending: AtomicBool::new(false),
@@ -64,7 +64,7 @@ impl Proxy {
         }
     }
 
-    fn with<R>(&self, failed: R, f: impl FnOnce(&mut MediatedVsock) -> R) -> R {
+    fn with<R>(&self, failed: R, f: impl FnOnce(&mut VsockDevice) -> R) -> R {
         if self.failed.load(Ordering::Acquire) {
             return failed;
         }
@@ -135,7 +135,7 @@ impl VsockTransport for Proxy {
     }
 
     fn take_request(&self) -> Option<ConnectionId> {
-        self.with(None, MediatedVsock::take_request).map(broker_id)
+        self.with(None, VsockDevice::take_request).map(broker_id)
     }
 
     fn accept(&self, id: ConnectionId) -> bool {

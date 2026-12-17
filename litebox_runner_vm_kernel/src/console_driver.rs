@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use litebox_broker_vm_kernel::BrokerHandle;
 use litebox_common_vm_abi::virtio_console::{Commands, Grant};
-use litebox_hal::virtio::console::mediated::MediatedConsole;
+use litebox_hal::virtio::console::queues::ConsoleDevice;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::{
     VmKernel, cpu,
@@ -20,7 +20,7 @@ use litebox_shim_vm_kernel::{driver::Endpoint, sched::Scheduler};
 pub const IMAGE: &str = "virtio-console.elf";
 
 pub struct Proxy {
-    queues: KernelMutex<MediatedConsole>,
+    queues: KernelMutex<ConsoleDevice>,
     interrupts: bool,
     pending: AtomicBool,
     stopped: AtomicBool,
@@ -29,7 +29,7 @@ pub struct Proxy {
 }
 
 impl Proxy {
-    pub fn new(mut device: MediatedConsole) -> Self {
+    pub fn new(mut device: ConsoleDevice) -> Self {
         device.arm_input();
         Self {
             interrupts: device.interrupts(),

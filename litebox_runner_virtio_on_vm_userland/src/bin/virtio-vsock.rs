@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 
 use litebox_common_vm_abi::envelope::{Envelope, Protocol};
-use litebox_hal::virtio::vsock::mediated::{Batch, Driver};
+use litebox_hal::virtio::vsock::{Batch, Driver};
 use litebox_platform_vm_userland::DriverMailbox;
 
 litebox_platform_vm_userland::entry!(driver serve);

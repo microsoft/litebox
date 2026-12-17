@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use litebox_broker_net::channels::{Service, Wake};
 use litebox_broker_vm_kernel::BrokerHandle;
-use litebox_hal::virtio::net::mediated::MediatedNet;
+use litebox_hal::virtio::net::queues::NetworkDevice;
 use litebox_platform_vm_kernel::cpu;
 use litebox_platform_vm_kernel::preempt::{KernelMutex, NoPreempt};
 use litebox_shim_vm_kernel::driver::Endpoint;
@@ -31,11 +31,11 @@ pub struct Proxy {
     pending: AtomicBool,
     failed: AtomicBool,
     started: spin::Once<()>,
-    queues: KernelMutex<MediatedNet>,
+    queues: KernelMutex<NetworkDevice>,
 }
 
 impl Proxy {
-    pub fn new(device: MediatedNet) -> Self {
+    pub fn new(device: NetworkDevice) -> Self {
         Self {
             turn: KernelMutex::new(Turn::Idle),
             mac: device.mac(),

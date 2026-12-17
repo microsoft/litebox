@@ -14,7 +14,6 @@
 //! by the driver before use.
 
 mod buffers;
-pub(crate) use buffers::Tx;
 pub mod console;
 pub mod fs;
 pub mod net;
@@ -56,7 +55,18 @@ impl Default for Discovery {
 }
 
 impl Discovery {
-    pub(crate) fn take(&mut self, wanted: u16) -> Option<Function> {
+    fn transport(
+        &mut self,
+        wanted: u16,
+        hal: &'static dyn crate::dma::Hal,
+        interrupt: crate::interrupt::InterruptTarget,
+    ) -> Result<Option<pci::PciTransport>, Error> {
+        self.take(wanted)
+            .map(|function| pci::PciTransport::new(hal, function, interrupt.msi_message()))
+            .transpose()
+    }
+
+    fn take(&mut self, wanted: u16) -> Option<Function> {
         let devices = self.bus.by_ref().filter_map(|(function, id)| {
             device_type(id, || function.subsystem_id()).map(|kind| (kind, function))
         });
@@ -81,15 +91,6 @@ impl Discovery {
         }
         None
     }
-}
-
-/// The virtio functions of type `device_type` on bus 0. Modern-only device
-/// IDs are 0x1040 + type; transitional ones (0x1000..=0x103f) give the type
-/// in the subsystem ID.
-pub fn find_pci_devices(device_type: u16) -> impl Iterator<Item = crate::pci::Function> {
-    Bus0::default().filter_map(move |(function, id)| {
-        (self::device_type(id, || function.subsystem_id()) == Some(device_type)).then_some(function)
-    })
 }
 
 #[cfg(test)]

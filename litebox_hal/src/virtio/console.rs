@@ -15,22 +15,15 @@
 //! Without `VIRTIO_CONSOLE_F_MULTIPORT` (not negotiated), the device is a
 //! single port (port 0, where a `virtconsole` attaches) on queues 0
 //! (receive) and 1 (transmit), open without control-queue traffic.
-//!
-//! Neither direction blocks: [`VirtioConsole::write`] takes what free
-//! transmit buffers hold, and [`VirtioConsole::read`] what has arrived. The
-//! device interrupts as input arrives, and as it returns a transmit buffer
-//! while output waits for room: once the driver found every one with the
-//! device, until it finds one free.
 
 use super::Error;
 use super::buffers::Buffers;
 use super::pci::PciTransport;
 use super::queue::VirtQueue;
 use crate::dma::Hal;
-use crate::interrupt::MsiMessage;
 use alloc::collections::VecDeque;
 
-pub mod mediated;
+pub mod queues;
 
 const DEVICE_TYPE: u16 = 3;
 const RECEIVE_QUEUE: u16 = 0;
@@ -49,7 +42,7 @@ const TRANSMIT_BUFFER_SIZE: usize = 512;
 pub const TRANSMIT_CAPACITY: usize = TRANSMIT_BUFFERS as usize * TRANSMIT_BUFFER_SIZE;
 
 /// A live console. Not internally synchronized.
-pub struct VirtioConsole {
+struct VirtioConsole {
     transport: PciTransport,
     receive: VirtQueue,
     receive_buffers: Buffers,
@@ -62,49 +55,7 @@ pub struct VirtioConsole {
 }
 
 impl VirtioConsole {
-    /// The first virtio console on bus 0, brought up, interrupting with
-    /// `interrupt` (if it can; see [`PciTransport::interrupts`]); `None` if
-    /// there is none.
-    ///
-    /// # Errors
-    ///
-    /// The device cannot be driven.
-    pub fn probe(
-        hal: &'static dyn Hal,
-        interrupt: Option<MsiMessage>,
-    ) -> Option<Result<Self, Error>> {
-        Self::probe_empty(
-            hal,
-            interrupt,
-            &mut super::Discovery::default(),
-            super::Tx::Eager,
-        )
-        .map(|result| {
-            result.map(|mut device| {
-                device.post_receive(device.receive_buffers.free.len());
-                device
-            })
-        })
-    }
-
-    pub(crate) fn probe_empty(
-        hal: &'static dyn Hal,
-        interrupt: Option<MsiMessage>,
-        discovery: &mut super::Discovery,
-        tx: super::Tx,
-    ) -> Option<Result<Self, Error>> {
-        let function = discovery.take(DEVICE_TYPE)?;
-        Some(
-            PciTransport::new(hal, function, interrupt)
-                .and_then(|transport| Self::bring_up(hal, transport, tx)),
-        )
-    }
-
-    fn bring_up(
-        hal: &'static dyn Hal,
-        transport: PciTransport,
-        tx: super::Tx,
-    ) -> Result<Self, Error> {
+    fn bring_up(hal: &'static dyn Hal, transport: PciTransport) -> Result<Self, Error> {
         transport.init(0)?;
         let setup = || -> Result<_, Error> {
             let receive = transport.setup_queue(hal, RECEIVE_QUEUE, RECEIVE_BUFFERS)?;
@@ -112,7 +63,7 @@ impl VirtioConsole {
             let receive_buffers =
                 Buffers::new(hal, &receive, RECEIVE_BUFFERS, RECEIVE_BUFFER_SIZE)?;
             let transmit_buffers =
-                Buffers::allocate(hal, &transmit, TRANSMIT_BUFFERS, TRANSMIT_BUFFER_SIZE, tx)?;
+                Buffers::deferred(hal, &transmit, TRANSMIT_BUFFERS, TRANSMIT_BUFFER_SIZE);
             Ok((receive, receive_buffers, transmit, transmit_buffers))
         };
         let (receive, receive_buffers, transmit, transmit_buffers) =
@@ -154,10 +105,6 @@ impl VirtioConsole {
         }
     }
 
-    pub fn transport(&self) -> &PciTransport {
-        &self.transport
-    }
-
     /// Takes back the transmit buffers the device returned: whether one is
     /// free, and if so, turns the transmit interrupt off.
     #[inline(never)] // Shared by readiness, staging, and shutdown draining.
@@ -180,31 +127,10 @@ impl VirtioConsole {
         self.transmit.enable_interrupts() && self.reclaim_transmitted()
     }
 
-    /// Whether [`Self::write`] would take output now; if not, the device
+    /// Whether a transmit buffer is available; if not, the device
     /// interrupts as it returns a buffer, unless a later call finds it first.
-    pub fn can_write(&mut self) -> bool {
+    fn can_write(&mut self) -> bool {
         self.reclaim_transmitted() || self.arm_room_interrupt()
-    }
-
-    /// Queues as much of `bytes` as free transmit buffers hold; returns how
-    /// much. A short count, zero included, means every buffer is with the
-    /// device, which then interrupts as it returns one, unless a later call
-    /// finds it first.
-    pub fn write(&mut self, bytes: &[u8]) -> usize {
-        self.reclaim_transmitted();
-        let mut written = 0;
-        for chunk in bytes.chunks(TRANSMIT_BUFFER_SIZE) {
-            let Some(buffer) = self.stage(chunk) else {
-                break;
-            };
-            self.transmit_buffers
-                .post(&mut self.transmit, buffer, chunk.len(), false);
-            written += chunk.len();
-        }
-        if written != 0 {
-            self.transport.notify(&self.transmit);
-        }
-        written
     }
 
     /// Reserve one buffer, arming and rechecking for completions if full.
@@ -220,23 +146,9 @@ impl VirtioConsole {
     }
 
     /// Whether the device took all output queued so far: it returned every transmit buffer.
-    pub fn is_drained(&mut self) -> bool {
+    fn is_drained(&mut self) -> bool {
         self.reclaim_transmitted();
         !self.transmit_buffers.any_lent()
-    }
-
-    /// Whether [`Self::read`] would return data.
-    pub fn has_input(&mut self) -> bool {
-        self.collect_received();
-        !self.received.is_empty()
-    }
-
-    /// Copies received bytes into `output`; returns how many.
-    pub fn read(&mut self, output: &mut [u8]) -> usize {
-        self.collect_received();
-        let read = self.read_ready(output);
-        self.post_receive(self.receive_buffers.free.len());
-        read
     }
 
     fn read_ready(&mut self, output: &mut [u8]) -> usize {
@@ -259,112 +171,16 @@ impl VirtioConsole {
         }
         read
     }
-
-    fn collect_received(&mut self) {
-        let mut reposted = false;
-        while let Some((buffer, len)) = self.receive_buffers.take_used(&mut self.receive) {
-            if len == 0 {
-                self.receive_buffers
-                    .post(&mut self.receive, buffer, RECEIVE_BUFFER_SIZE, true);
-                reposted = true;
-            } else {
-                self.received.push_back((buffer, len));
-            }
-        }
-        if reposted {
-            self.transport.notify(&self.receive);
-        }
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio::queue::testing::{HeapHal, Registers, device_returns};
-
-    /// A console on `registers` with 4 transmit buffers, started.
+    use crate::virtio::queue::testing::{HeapHal, Registers};
     pub(super) fn console(registers: &Registers) -> VirtioConsole {
-        console_with_tx(registers, crate::virtio::Tx::Eager)
-    }
-
-    pub(super) fn console_with_tx(registers: &Registers, mode: crate::virtio::Tx) -> VirtioConsole {
-        let queue = |index, size, backing| {
-            let queue = VirtQueue::new(&HeapHal, index, 4, 0).unwrap();
-            let buffers = Buffers::allocate(&HeapHal, &queue, 4, size, backing).unwrap();
-            (queue, buffers)
-        };
-        VirtioConsole::start(
-            registers.transport(),
-            queue(RECEIVE_QUEUE, RECEIVE_BUFFER_SIZE, crate::virtio::Tx::Eager),
-            queue(TRANSMIT_QUEUE, TRANSMIT_BUFFER_SIZE, mode),
-        )
-    }
-
-    /// Output interrupts only while it waits for room: the console asks for
-    /// the interrupt once it finds every transmit buffer with the device,
-    /// looks again after, and stops asking once it finds one free.
-    #[test]
-    fn output_interrupts_only_while_it_waits_for_room() {
-        let registers = Registers::new();
-        let mut console = console(&registers);
-        let output = [b'x'; 4 * TRANSMIT_BUFFER_SIZE];
-        assert!(!console.transmit.asks_to_interrupt(), "as started");
-        assert!(console.can_write());
-        assert_eq!(console.write(&output), output.len());
-        assert!(!console.transmit.asks_to_interrupt(), "output that fits");
-        // Heads 0 to 3 have the buffers, in turn; the device returns them in
-        // used slots 0 on.
-        device_returns(&console.transmit, 0, 0, 0);
-        assert!(console.can_write());
-        assert_eq!(console.write(&output), TRANSMIT_BUFFER_SIZE);
-        assert!(
-            console.transmit.asks_to_interrupt(),
-            "output waits for room"
-        );
-        assert!(!console.can_write());
-        // Full, then a buffer comes back, then a write, which finds room.
-        device_returns(&console.transmit, 1, 1, 0);
-        assert_eq!(console.write(&output[..1]), 1);
-        assert!(
-            !console.transmit.asks_to_interrupt(),
-            "output that found room"
-        );
-        // A buffer that comes back unannounced, before the interrupt is asked
-        // for, is found then.
-        device_returns(&console.transmit, 2, 2, 0);
-        assert!(console.arm_room_interrupt());
-        assert!(!console.transmit.asks_to_interrupt());
-    }
-
-    /// Drained once the device returned every transmit buffer, not before.
-    #[test]
-    fn drained_once_the_device_returns_every_transmit_buffer() {
-        let registers = Registers::new();
-        let mut console = console(&registers);
-        assert!(console.is_drained(), "nothing queued");
-        let output = [b'x'; 2 * TRANSMIT_BUFFER_SIZE];
-        assert_eq!(console.write(&output), output.len());
-        assert!(!console.is_drained());
-        device_returns(&console.transmit, 0, 0, 0);
-        assert!(!console.is_drained(), "one buffer still with the device");
-        device_returns(&console.transmit, 1, 1, 0);
-        assert!(console.is_drained());
-    }
-
-    /// A full queue that `can_write` finds first, before any write fails: it
-    /// says no room, and asks the device to interrupt as it returns a buffer,
-    /// which the next `can_write` finds.
-    #[test]
-    fn can_write_without_room_asks_for_the_interrupt() {
-        let registers = Registers::new();
-        let mut console = console(&registers);
-        let output = [b'x'; 4 * TRANSMIT_BUFFER_SIZE];
-        assert_eq!(console.write(&output), output.len());
-        assert!(!console.transmit.asks_to_interrupt(), "output that fits");
-        assert!(!console.can_write());
-        assert!(console.transmit.asks_to_interrupt(), "no room");
-        device_returns(&console.transmit, 0, 0, 0);
-        assert!(console.can_write());
-        assert!(!console.transmit.asks_to_interrupt(), "room");
+        let rx = VirtQueue::new(&HeapHal, RECEIVE_QUEUE, 4, 0).unwrap();
+        let tx = VirtQueue::new(&HeapHal, TRANSMIT_QUEUE, 4, 0).unwrap();
+        let receive = Buffers::new(&HeapHal, &rx, 4, RECEIVE_BUFFER_SIZE).unwrap();
+        let transmit = Buffers::deferred(&HeapHal, &tx, 4, TRANSMIT_BUFFER_SIZE);
+        VirtioConsole::start(registers.transport(), (rx, receive), (tx, transmit))
     }
 }

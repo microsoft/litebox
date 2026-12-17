@@ -2,30 +2,28 @@
 // Licensed under the MIT license.
 
 use super::*;
-use crate::virtio::vsock::mediated::Driver;
+use crate::virtio::vsock::Driver;
 use crate::virtio::vsock::tests::{Device, GUEST, ID, from_host, on, packet};
 use crate::virtio::vsock::{EVENT_TRANSPORT_RESET, Header};
 
-fn queues(device: &Device) -> MediatedVsock {
-    MediatedVsock::new(Box::new(
-        device.hardware(crate::virtio::Tx::OnDemand).unwrap(),
-    ))
+fn queues(device: &Device) -> VsockDevice {
+    VsockDevice::new(device.hardware().unwrap())
 }
 
-fn process(q: &mut MediatedVsock, driver: &mut Driver) -> Batch {
+fn process(q: &mut VsockDevice, driver: &mut Driver) -> Batch {
     let mut batch = Batch::decode(q.grant().unwrap().bytes()).unwrap();
     assert!(q.grant().is_none());
     driver.process(&mut batch);
     Batch::decode(batch.bytes()).unwrap()
 }
 
-fn run(q: &mut MediatedVsock, driver: &mut Driver) {
+fn run(q: &mut VsockDevice, driver: &mut Driver) {
     let batch = process(q, driver);
     assert!(q.submit(&batch));
     assert!(!q.submit(&batch));
 }
 
-fn connected(device: &mut Device) -> (MediatedVsock, Driver) {
+fn connected(device: &mut Device) -> (VsockDevice, Driver) {
     let mut q = queues(device);
     let mut driver = Driver::default();
     assert!(q.connect(ID));
@@ -38,7 +36,7 @@ fn connected(device: &mut Device) -> (MediatedVsock, Driver) {
     (q, driver)
 }
 
-fn receive_batch(device: &mut Device, q: &mut MediatedVsock, driver: &mut Driver, first: u8) {
+fn receive_batch(device: &mut Device, q: &mut VsockDevice, driver: &mut Driver, first: u8) {
     let header = Header {
         len: 4096.into(),
         ..from_host(op::RW)
@@ -59,6 +57,41 @@ fn polling_an_idle_device_needs_no_driver() {
     assert!(q.pending());
     run(&mut q, &mut Driver::default());
     assert_eq!(q.take_request(), Some(ID));
+}
+
+#[test]
+fn a_receive_buffer_returned_unwritten_replays_nothing() {
+    let mut device = Device::new(GUEST);
+    let mut q = queues(&device);
+    let mut driver = Driver::default();
+    let slot = device.deliver(&q.device, &packet(from_host(op::REQUEST), &[]));
+    run(&mut q, &mut driver);
+    assert_eq!(q.take_request(), Some(ID));
+    q.forget(ID);
+    run(&mut q, &mut driver);
+    assert_eq!(device.sent_ops(&q.device), [op::RST]);
+
+    // Cycle back to the reposted request buffer, then return it untouched.
+    for _ in 1..RX_BUFFERS {
+        device.deliver(&q.device, &packet(from_host(op::RST), &[]));
+    }
+    assert_eq!(device.return_unwritten(&q.device), slot);
+    run(&mut q, &mut driver);
+    assert_eq!(q.take_request(), None);
+    assert_eq!(device.sent_ops(&q.device), [] as [u16; 0]);
+}
+
+#[test]
+fn transmit_splits_payloads_at_the_hardware_slot_limit() {
+    let mut device = Device::new(GUEST);
+    let (mut q, mut driver) = connected(&mut device);
+    let bytes = alloc::vec![7; MAX_PAYLOAD + 1];
+    assert_eq!(q.write(ID, &bytes), Some(bytes.len()));
+    run(&mut q, &mut driver);
+    let sent = device.sent(&q.device);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].1, bytes[..MAX_PAYLOAD]);
+    assert_eq!(sent[1].1, bytes[MAX_PAYLOAD..]);
 }
 
 #[test]

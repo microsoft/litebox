@@ -6,6 +6,9 @@
 //! prefix of the staged TX FIFO. Broker calls can run between grant and submit.
 
 use super::{RECEIVE_BUFFERS, TRANSMIT_BUFFER_SIZE, VirtioConsole};
+use crate::dma::Hal;
+use crate::interrupt::InterruptTarget;
+use crate::virtio::{Discovery, Error};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -13,7 +16,7 @@ use core::mem::ManuallyDrop;
 
 const _: () = assert!(RECEIVE_BUFFERS == 16);
 
-pub struct MediatedConsole {
+pub struct ConsoleDevice {
     device: ManuallyDrop<Box<VirtioConsole>>,
     completed: Vec<(u16, usize)>,
     staged: VecDeque<(u16, usize)>,
@@ -21,17 +24,33 @@ pub struct MediatedConsole {
     granted: Option<(usize, usize)>,
 }
 
-impl Drop for MediatedConsole {
+impl Drop for ConsoleDevice {
     fn drop(&mut self) {
-        if self.device.transport().reset().is_ok() {
+        if self.device.transport.reset().is_ok() {
             // SAFETY: dropped only here, after the device stopped DMA.
             unsafe { ManuallyDrop::drop(&mut self.device) };
         }
     }
 }
 
-impl MediatedConsole {
-    pub(crate) fn new(device: VirtioConsole) -> Self {
+impl ConsoleDevice {
+    /// Probe a console with both queues left empty for a sandboxed driver.
+    ///
+    /// # Errors
+    ///
+    /// The device cannot be driven.
+    pub fn probe(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+    ) -> Result<Option<Self>, Error> {
+        let Some(transport) = discovery.transport(super::DEVICE_TYPE, hal, interrupt)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::new(VirtioConsole::bring_up(hal, transport)?)))
+    }
+
+    fn new(device: VirtioConsole) -> Self {
         let staged = VecDeque::with_capacity(usize::from(device.transmit.size()));
         Self {
             device: ManuallyDrop::new(Box::new(device)),
@@ -72,7 +91,7 @@ impl MediatedConsole {
         self.device.can_write()
     }
 
-    /// Reserve from the same pool as native TX. No unbounded spill buffer.
+    /// Stage a bounded prefix in the device TX pool.
     ///
     /// # Errors
     /// The first output could not allocate its DMA backing.
@@ -184,17 +203,30 @@ impl MediatedConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::virtio::console::tests::console_with_tx;
-
-    fn console(registers: &Registers) -> VirtioConsole {
-        console_with_tx(registers, crate::virtio::Tx::OnDemand)
-    }
+    use crate::virtio::console::tests::console;
     use crate::virtio::queue::testing::{Registers, device_returns};
+
+    #[test]
+    fn full_output_queue_arms_the_interrupt_until_room_returns() {
+        let registers = Registers::new();
+        let mut port = ConsoleDevice::new(console(&registers));
+        let output = [b'x'; 4 * TRANSMIT_BUFFER_SIZE];
+        assert_eq!(port.stage(&output).unwrap(), output.len());
+        assert_eq!(port.grant(&mut [0; 16]), Some((0, 4, 4)));
+        assert!(port.submit(0, 4, 4));
+        assert!(!port.device.transmit.asks_to_interrupt());
+        assert!(!port.can_write());
+        assert!(port.device.transmit.asks_to_interrupt());
+        device_returns(&port.device.transmit, 0, 0, 0);
+        assert!(port.can_write());
+        assert!(!port.device.transmit.asks_to_interrupt());
+        assert!(!port.is_drained());
+    }
 
     #[test]
     fn first_input_wakes_a_dormant_driver_but_still_requires_approval() {
         let registers = Registers::new();
-        let mut port = MediatedConsole::new(console(&registers));
+        let mut port = ConsoleDevice::new(console(&registers));
         port.arm_input();
         assert!(!port.input_pending());
         let (head, _) = port.device.receive.device_takes(0).unwrap();
@@ -213,7 +245,7 @@ mod tests {
     #[test]
     fn input_never_truncated_or_recycled_while_partially_read() {
         let registers = Registers::new();
-        let mut port = MediatedConsole::new(console(&registers));
+        let mut port = ConsoleDevice::new(console(&registers));
         let mut rx = [0; 16];
         assert!(port.device.receive.device_takes(0).is_none());
         assert_eq!(port.grant(&mut rx), Some((0, 4, 0)));
@@ -256,7 +288,7 @@ mod tests {
     #[test]
     fn output_is_bounded_ordered_and_scoped_to_one_grant() {
         let registers = Registers::new();
-        let mut port = MediatedConsole::new(console(&registers));
+        let mut port = ConsoleDevice::new(console(&registers));
         let mut rx = [0; 16];
         assert_eq!(port.stage(b"x").unwrap(), 1);
         assert_eq!(port.grant(&mut rx), Some((0, 4, 1)));

@@ -5,33 +5,51 @@
 //! both completed RX slots and TX proposals. Slots never leave the kernel.
 
 use super::{HEADER_SIZE, MAX_FRAME_SIZE, VirtioNet};
+use crate::dma::Hal;
+use crate::interrupt::InterruptTarget;
+use crate::virtio::{Discovery, Error};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 
-pub struct MediatedNet(ManuallyDrop<Box<VirtioNet>>);
+pub struct NetworkDevice(ManuallyDrop<Box<VirtioNet>>);
 
-impl Drop for MediatedNet {
+impl Drop for NetworkDevice {
     fn drop(&mut self) {
-        if self.0.transport().reset().is_ok() {
+        if self.0.transport.reset().is_ok() {
             // SAFETY: dropped only here, after the device stopped DMA.
             unsafe { ManuallyDrop::drop(&mut self.0) };
         }
     }
 }
 
-impl MediatedNet {
-    pub(crate) fn new(device: VirtioNet) -> Self {
+impl NetworkDevice {
+    /// Arm RX for first input, deferring TX DMA until the first approved output.
+    ///
+    /// # Errors
+    /// The selected network device cannot be driven.
+    pub fn probe(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+    ) -> Result<Option<Self>, Error> {
+        let Some(transport) = discovery.transport(super::DEVICE_TYPE, hal, interrupt)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::new(VirtioNet::bring_up(hal, transport)?)))
+    }
+
+    fn new(device: VirtioNet) -> Self {
         Self(ManuallyDrop::new(Box::new(device)))
     }
 
     pub fn mac(&self) -> [u8; 6] {
-        self.0.mac()
+        self.0.mac
     }
 
     pub fn interrupts(&self) -> bool {
-        self.0.transport().interrupts()
+        self.0.transport.interrupts()
     }
 
     pub fn input_pending(&self) -> bool {
@@ -106,11 +124,8 @@ mod tests {
     use crate::virtio::queue::testing::{HeapHal, Registers, device_returns};
     use alloc::vec;
 
-    fn network(registers: &Registers) -> MediatedNet {
-        MediatedNet::new(
-            VirtioNet::bring_up(&HeapHal, registers.transport(), crate::virtio::Tx::OnDemand)
-                .unwrap(),
-        )
+    fn network(registers: &Registers) -> NetworkDevice {
+        NetworkDevice::new(VirtioNet::bring_up(&HeapHal, registers.transport()).unwrap())
     }
 
     #[test]

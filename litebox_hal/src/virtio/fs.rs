@@ -200,16 +200,6 @@ pub struct VirtioFs {
 }
 
 impl VirtioFs {
-    /// Every virtio-fs device on bus 0, brought up, interrupting with
-    /// `interrupt` (if it can; see [`PciTransport::interrupts`]), or why it
-    /// cannot be driven.
-    pub fn probe_all(
-        hal: &'static dyn Hal,
-        interrupt: Option<MsiMessage>,
-    ) -> Vec<Result<Self, Error>> {
-        Self::probe_matching(hal, interrupt, &mut super::Discovery::default(), |_| true)
-    }
-
     pub(crate) fn probe_matching(
         hal: &'static dyn Hal,
         interrupt: Option<MsiMessage>,

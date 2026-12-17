@@ -7,15 +7,16 @@
 //! from an earlier incarnation cannot touch a new connection's bytes.
 
 use super::{
-    ABSENT, ACCEPT, Batch, CONNECT, CONNECTING, ConnectionId, DELIVER, DROP, EOF, FORGET, GONE,
-    KEEP, LIVE, MAX_CONNECTIONS, MAX_PAYLOAD, REQUEST, REQUESTED, RX_BUFFERS, RX_WINDOW, Row,
-    SEND_ENDED, SHUTDOWN_RCV, SHUTDOWN_SEND, TX_CAPACITY, op,
+    ABSENT, ACCEPT, BUFFER_SIZE, Batch, CONNECT, CONNECTING, ConnectionId, DELIVER, DROP, EOF,
+    FORGET, GONE, HEADER_SIZE, HOST_CID, Hardware, KEEP, LIVE, MAX_CONNECTIONS, MAX_PAYLOAD,
+    MAX_USER_CONNECTIONS, REQUEST, REQUESTED, RX_BUFFERS, RX_WINDOW, Row, SEND_ENDED,
+    SHUTDOWN_BOTH, SHUTDOWN_RCV, SHUTDOWN_SEND, TX_CAPACITY, TYPE_STREAM, make_room, op,
+    read_buffer,
 };
 use crate::devices::{ConnectState, ConnectionStatus};
-use crate::virtio::vsock::{
-    BUFFER_SIZE, HEADER_SIZE, HOST_CID, Hardware, MAX_USER_CONNECTIONS, SHUTDOWN_BOTH, TYPE_STREAM,
-    make_room, read_buffer,
-};
+use crate::dma::Hal;
+use crate::interrupt::InterruptTarget;
+use crate::virtio::{Discovery, Error};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -109,7 +110,7 @@ impl Sockets {
 /// retained until the driver classifies them; TX bytes remain private even
 /// while their lengths are on loan. No slot can be referenced by the driver
 /// outside this batch.
-pub struct MediatedVsock {
+pub struct VsockDevice {
     device: Box<Hardware>,
     sockets: Sockets,
     requests: VecDeque<ConnectionId>,
@@ -119,10 +120,25 @@ pub struct MediatedVsock {
     dirty: bool,
 }
 
-impl MediatedVsock {
-    pub(crate) fn new(device: Box<Hardware>) -> Self {
+impl VsockDevice {
+    /// Bring up just the hardware queues for an isolated stream driver.
+    ///
+    /// # Errors
+    /// The device cannot be driven.
+    pub fn probe(
+        hal: &'static dyn Hal,
+        interrupt: InterruptTarget,
+        discovery: &mut Discovery,
+    ) -> Result<Option<Self>, Error> {
+        let Some(transport) = discovery.transport(super::DEVICE_TYPE, hal, interrupt)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::new(Hardware::bring_up(hal, transport)?)))
+    }
+
+    fn new(device: Hardware) -> Self {
         Self {
-            device,
+            device: Box::new(device),
             sockets: Sockets::default(),
             requests: VecDeque::new(),
             granted: None,
@@ -296,8 +312,8 @@ impl MediatedVsock {
         }
         self.dirty = false;
         let device = &mut self.device;
-        let (_, reset) = device.collect_events();
-        if reset.is_some() {
+        let reset = device.collect_events();
+        if reset {
             self.deferred_resets.clear();
             // Never authorize a previous transport's bytes on the new CID.
             for (_, s) in &mut self.sockets.entries {
@@ -309,7 +325,7 @@ impl MediatedVsock {
         device.reclaim_tx();
         let mut batch = Batch {
             cid: device.guest_cid,
-            reset: u8::from(reset.is_some()),
+            reset: u8::from(reset),
             transmit: u16::try_from(device.tx_buffers.free.len()).unwrap_or(0),
             ..Batch::default()
         };
@@ -497,7 +513,7 @@ impl MediatedVsock {
         // A reset that arrived while ring 3 held the grant invalidates
         // every row, even if the device chose the same CID. Fail closed
         // rather than publishing old bytes on the new transport.
-        if self.device.event.has_used() && self.device.collect_events().1.is_some() {
+        if self.device.event.has_used() && self.device.collect_events() {
             return false;
         }
         if !self.valid(&grant, reply) {

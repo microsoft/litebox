@@ -44,14 +44,13 @@ use litebox_broker_protocol::vsock_socket::VsockPort;
 use litebox_broker_vm_kernel::Events;
 use litebox_broker_vm_kernel::stdio::Console;
 use litebox_hal::clock::Clock;
-use litebox_hal::devices::{
-    self as hal, ConsoleDevice, FuseDevice, NetworkDevice, Polled, VsockDevice,
-};
+use litebox_hal::devices::{self as hal, FuseDevice, Polled};
 use litebox_hal::interrupt::{LocalApic, SPURIOUS_VECTORS, StartupIpi};
 use litebox_hal::virtio::Discovery;
+use litebox_hal::virtio::console::queues::ConsoleDevice;
 use litebox_hal::virtio::fs::Shared as FuseShared;
-use litebox_hal::virtio::net::mediated::MediatedNet;
-use litebox_hal::virtio::vsock::mediated::queues::MediatedVsock;
+use litebox_hal::virtio::net::queues::NetworkDevice;
+use litebox_hal::virtio::vsock::queues::VsockDevice;
 use litebox_platform::buffer::RawBytes;
 use litebox_platform::time::{Instant as _, TimeProvider as _};
 use litebox_platform_vm_kernel::cpu::{self, CpuId, InterruptController, Ipi, MAX_CPUS};
@@ -150,28 +149,26 @@ impl Devices {
         // Only arm hardware queues here. A bundled ELF is not a request to
         // create a process, and a missing device needs no service at all.
         let console = images.console.and_then(|_| {
-            ConsoleDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
+            ConsoleDevice::probe(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "console device unusable");
                 litebox_hal::power::exit(false);
             })
         });
-        let console_interrupts = console
-            .as_ref()
-            .is_some_and(litebox_hal::virtio::console::mediated::MediatedConsole::interrupts);
+        let console_interrupts = console.as_ref().is_some_and(ConsoleDevice::interrupts);
         let network = images.net.and_then(|_| {
-            NetworkDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
+            NetworkDevice::probe(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "network device unusable");
                 None
             })
         });
-        let network_interrupts = network.as_ref().is_some_and(MediatedNet::interrupts);
+        let network_interrupts = network.as_ref().is_some_and(NetworkDevice::interrupts);
         let vsock = images.vsock.and_then(|_| {
-            VsockDevice::probe_mediated(platform, target, discovery).unwrap_or_else(|error| {
+            VsockDevice::probe(platform, target, discovery).unwrap_or_else(|error| {
                 litebox_util_log::warn!(error:% = error; "vsock device unusable");
                 None
             })
         });
-        let vsock_interrupts = vsock.as_ref().is_some_and(MediatedVsock::interrupts);
+        let vsock_interrupts = vsock.as_ref().is_some_and(VsockDevice::interrupts);
         let devices: &'static Self = Box::leak(Box::new(Self {
             platform,
             apic,

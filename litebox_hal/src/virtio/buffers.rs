@@ -11,14 +11,6 @@ use crate::dma::{DmaRegion, Hal};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Native callers expect all resources at probe. Mediated devices can
-/// fail their endpoint on first use instead of reserving dormant TX DMA.
-#[derive(Clone, Copy)]
-pub(crate) enum Tx {
-    Eager,
-    OnDemand,
-}
-
 enum Backing {
     Pending(&'static dyn Hal),
     Ready(DmaRegion),
@@ -43,28 +35,26 @@ impl Buffers {
         count: u16,
         size: usize,
     ) -> Result<Self, Error> {
-        Self::allocate(hal, queue, count, size, Tx::Eager)
+        let mut buffers = Self::deferred(hal, queue, count, size);
+        buffers.prepare()?;
+        Ok(buffers)
     }
 
-    pub(super) fn allocate(
+    /// TX slots reserve DMA only on the first submission.
+    pub(super) fn deferred(
         hal: &'static dyn Hal,
         queue: &VirtQueue,
         count: u16,
         size: usize,
-        mode: Tx,
-    ) -> Result<Self, Error> {
+    ) -> Self {
         let count = count.min(queue.size());
-        let mut buffers = Self {
+        Self {
             memory: Backing::Pending(hal),
             size,
             count,
             by_head: vec![None; usize::from(queue.size())],
             free: (0..count).rev().collect(),
-        };
-        if matches!(mode, Tx::Eager) {
-            buffers.prepare()?;
         }
-        Ok(buffers)
     }
 
     /// Before reserving the first TX slot. The backing never moves once
@@ -167,33 +157,31 @@ mod tests {
     fn full_size_vsock_slots_can_return_in_reverse_order() {
         use crate::dma::PAGE_SIZE;
         const SIZE: usize = PAGE_SIZE + 44;
-        for mode in [Tx::Eager, Tx::OnDemand] {
-            for depth in [1, 2, 4, 8, 16] {
-                let mut queue = VirtQueue::new(&HeapHal, 0, depth, 0).unwrap();
-                let mut pool = Buffers::allocate(&HeapHal, &queue, 16, SIZE, mode).unwrap();
-                pool.prepare().unwrap();
-                let base = pool.ptr(0, 0, SIZE) as u64;
-                for i in 0..depth {
-                    let slot = pool.free.pop().unwrap();
-                    let pa = pool.ptr(slot, 0, SIZE) as u64;
-                    assert_eq!(pool.ptr(slot, 44, PAGE_SIZE) as u64, pa + 44);
-                    assert_eq!(pa, base + u64::from(slot) * SIZE as u64);
-                    pool.post(&mut queue, slot, SIZE, true);
-                    let (_, desc) = queue.device_takes(i).unwrap();
-                    assert_eq!(desc.pa, pa);
-                    assert_eq!(desc.len as usize, SIZE);
-                }
-                pool.prepare().unwrap();
-                for i in 0..depth {
-                    let slot = depth - 1 - i;
-                    let (head, _) = queue.device_takes(slot).unwrap();
-                    device_returns(&queue, i, head.into(), u32::MAX);
-                    assert_eq!(pool.take_used(&mut queue), Some((slot, SIZE)));
-                    assert_eq!(
-                        pool.ptr(slot, 0, SIZE) as u64,
-                        base + u64::from(slot) * SIZE as u64
-                    );
-                }
+        for depth in [1, 2, 4, 8, 16] {
+            let mut queue = VirtQueue::new(&HeapHal, 0, depth, 0).unwrap();
+            let mut pool = Buffers::deferred(&HeapHal, &queue, 16, SIZE);
+            pool.prepare().unwrap();
+            let base = pool.ptr(0, 0, SIZE) as u64;
+            for i in 0..depth {
+                let slot = pool.free.pop().unwrap();
+                let pa = pool.ptr(slot, 0, SIZE) as u64;
+                assert_eq!(pool.ptr(slot, 44, PAGE_SIZE) as u64, pa + 44);
+                assert_eq!(pa, base + u64::from(slot) * SIZE as u64);
+                pool.post(&mut queue, slot, SIZE, true);
+                let (_, desc) = queue.device_takes(i).unwrap();
+                assert_eq!(desc.pa, pa);
+                assert_eq!(desc.len as usize, SIZE);
+            }
+            pool.prepare().unwrap();
+            for i in 0..depth {
+                let slot = depth - 1 - i;
+                let (head, _) = queue.device_takes(slot).unwrap();
+                device_returns(&queue, i, head.into(), u32::MAX);
+                assert_eq!(pool.take_used(&mut queue), Some((slot, SIZE)));
+                assert_eq!(
+                    pool.ptr(slot, 0, SIZE) as u64,
+                    base + u64::from(slot) * SIZE as u64
+                );
             }
         }
     }
@@ -206,7 +194,7 @@ mod tests {
             Buffers::new(&Exhausted, &queue, 8, 512),
             Err(Error::OutOfMemory)
         ));
-        let mut tx = Buffers::allocate(&Exhausted, &queue, 8, 512, Tx::OnDemand).unwrap();
+        let mut tx = Buffers::deferred(&Exhausted, &queue, 8, 512);
         assert_eq!(tx.prepare(), Err(Error::OutOfMemory));
         assert_eq!(tx.free.len(), 4);
         assert!(!tx.any_lent());
@@ -216,7 +204,7 @@ mod tests {
     #[test]
     fn first_output_allocates_only_negotiated_slots_and_never_replaces_live_dma() {
         let mut queue = VirtQueue::new(&HeapHal, 0, 4, 0).unwrap();
-        let mut tx = Buffers::allocate(&HeapHal, &queue, 64, 2048, Tx::OnDemand).unwrap();
+        let mut tx = Buffers::deferred(&HeapHal, &queue, 64, 2048);
         assert!(matches!(tx.memory, Backing::Pending(..)));
         tx.prepare().unwrap();
         assert_eq!(tx.slot(0).0.capacity(), 8192);
